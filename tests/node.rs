@@ -6220,6 +6220,73 @@ async fn the_text_before_a_wait_is_the_answer_when_nothing_follows() {
     rig.stop().await;
 }
 
+/// A turn may wait sixteen times. A model that then says something and wants
+/// to wait once more gets no wait: the turn ends with that text. The model
+/// wrote it for a turn that goes on, so the answer says that this one does
+/// not, and what became of the task.
+#[tokio::test]
+async fn a_turn_that_may_not_wait_again_says_so_in_its_answer() {
+    let last = long_text("what I found so far");
+    let yield_now = serde_json::json!({ "max_wait_secs": 0 });
+    let name = |n: usize| format!("c{n:02}");
+    // The last task never ends, so it still runs when the turn does.
+    let mut node_turns = gated_task(&name(17)).to_vec();
+    let mut server_turns = Vec::new();
+    for n in 1..=16 {
+        node_turns.extend(gated_task(&name(n)));
+        let mut steps = vec![
+            host_ask_step(&format!("task {}", name(n + 1)), yield_now.clone(), false),
+            serde_json::json!({"chunk": "WAIT_HOST"}),
+        ];
+        if n == 16 {
+            steps.insert(0, serde_json::json!({ "chunk": last }));
+        }
+        server_turns.push(on_result(&name(n), serde_json::json!(steps)));
+    }
+    server_turns.push(serde_json::json!({
+        "match": "wait often",
+        "steps": [
+            host_ask_step(&format!("task {}", name(1)), yield_now, false),
+            {"chunk": "WAIT_HOST"}
+        ]
+    }));
+    let rig = HostAskRig::start(server_turns, node_turns).await;
+
+    let (turn_id, mut client) = rig.ask("wait often").await;
+    // A task ends only after its turn is parked: one that ends before
+    // `host_ask` returns gives its result there, and the step has no wait.
+    let hosts = rig.srv.handles.host_agents();
+    let mut opened = Vec::new();
+    for n in 1..=16 {
+        let task = eventually("the next task", || async {
+            hosts
+                .unfinished_for_turn(turn_id)
+                .into_iter()
+                .find(|task| !opened.contains(&task.task_id))
+        })
+        .await;
+        rig.wait_parked(turn_id, "Waiting for node-a…").await;
+        rig.open(&name(n)).await;
+        opened.push(task.task_id);
+    }
+    let seen = turn_end(&mut client).await;
+    assert_eq!(
+        seen.answer(),
+        format!(
+            "{last}\n\nAfter 16 waits this turn may not wait again, so it ends here.\n\n\
+             {TASK_CANCELLED}"
+        )
+    );
+    assert_eq!(seen.shown, last);
+    assert_eq!(
+        rig.server_log().matches("<host_agent_completed").count(),
+        16
+    );
+    assert_eq!(finished_row(&rig, turn_id).await.answer, seen.answer());
+
+    rig.stop().await;
+}
+
 /// The text of a turn that waits is no answer yet. A cancel ends the turn
 /// without one, and a request that takes its place starts with nothing of it.
 #[tokio::test]

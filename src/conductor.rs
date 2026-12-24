@@ -97,7 +97,9 @@
 //! An answer whose turn still has a task running says so in one sentence of
 //! ours (`cancelled_host_tasks_notice`): the model did not wait for the task,
 //! so its text does not, and the task would end without a word. The sentence
-//! comes with the answer and is not spoken.
+//! comes with the answer and is not spoken. An answer whose turn wanted to
+//! wait and had waited `MAX_WAIT_RESUMES` times says that in the same way
+//! (`wait_limit_sentence`).
 //!
 //! A coding request from the local socket (`authorize_coding_turn`, `SEC-4`)
 //! is refused for as long as an automated thread turn, a restricted task or a
@@ -6356,6 +6358,7 @@ impl Conductor {
                 .map(|mut s| s.cancelled_convs.remove(&root_cid))
                 .unwrap_or(false);
 
+        let mut wait_limit_notice = None;
         if let Some(waiting_for) = end.waiting_for.take() {
             let (coding_manager, host_agents) = self
                 .shared
@@ -6605,6 +6608,9 @@ impl Conductor {
                             "Exceeded the maximum of {MAX_WAIT_RESUMES} wait cycles in one turn.{tasks}"
                         ),
                     );
+                } else if ask.wait_resumes >= MAX_WAIT_RESUMES {
+                    // The text was written for a turn that waits.
+                    wait_limit_notice = Some(wait_limit_sentence(&waiting_for.coding));
                 }
             }
         } else if network_recovery_candidate
@@ -6840,6 +6846,23 @@ impl Conductor {
                     SILENT_COMPLETION_TOKEN
                 }
             );
+        }
+
+        // A turn that may not wait again ends with the text that the model
+        // wrote before the wait it wanted. The answer says that this wait
+        // does not happen, where the sentence about the host tasks is said
+        // and for the same readers.
+        if let Some(notice) = wait_limit_notice
+            && let Outcome::Answer {
+                text, suppressed, ..
+            } = &mut end.outcome
+            && !(*suppressed && ask.suppress_token.is_some())
+        {
+            *suppressed = false;
+            if !text.trim().is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&notice);
         }
 
         // The end of a turn cancels the host tasks it still has running
@@ -11753,6 +11776,26 @@ fn host_tasks_cancelled_sentence(count: usize, hosts: &[String]) -> Option<Strin
     } else {
         format!("The {count} tasks on {on} were still running and have been cancelled.")
     })
+}
+
+/// What an answer says when its turn wanted to wait for `coding` sessions or
+/// for host tasks and had waited as often as a turn may. The model wrote the
+/// text for a turn that goes on, and this one does not. A coding session is
+/// not stopped when its turn ends with an answer. Of the host tasks, which
+/// are, `host_tasks_cancelled_sentence` speaks.
+fn wait_limit_sentence(coding: &[String]) -> String {
+    let sessions = match coding {
+        [] => String::new(),
+        [only] => format!("; the coding session {only} goes on without it"),
+        many => format!(
+            "; the {} coding sessions ({}) go on without it",
+            many.len(),
+            many.join(", ")
+        ),
+    };
+    format!(
+        "After {MAX_WAIT_RESUMES} waits this turn may not wait again, so it ends here{sessions}."
+    )
 }
 
 /// Said to the model with every prompt that follows text of its own turn
@@ -16768,6 +16811,25 @@ done
             Some(
                 "The 3 tasks on desk, laptop and shed were still running and have been cancelled."
             )
+        );
+    }
+
+    #[test]
+    fn an_answer_says_that_its_turn_may_not_wait_again() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            wait_limit_sentence(&[]),
+            "After 16 waits this turn may not wait again, so it ends here."
+        );
+        assert_eq!(
+            wait_limit_sentence(&ids(&["cs-1"])),
+            "After 16 waits this turn may not wait again, so it ends here; the coding session \
+             cs-1 goes on without it."
+        );
+        assert_eq!(
+            wait_limit_sentence(&ids(&["cs-1", "cs-2"])),
+            "After 16 waits this turn may not wait again, so it ends here; the 2 coding sessions \
+             (cs-1, cs-2) go on without it."
         );
     }
 
