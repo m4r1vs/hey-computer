@@ -181,11 +181,18 @@
 //!
 //! `HOSTS_ARGUMENT_CHECK` says whether the comparison decides. In `LogOnly`
 //! it does not: the name of the tool authorizes as it did before, with the
-//! same wait, and one `info` line per request says where the arguments would
-//! have decided otherwise (`host_rules_differ`: the turn, the tool, a reason,
-//! a time, and never an argument). The comparison keeps its own count of the
-//! calls there (`InflightHostsCall::bound`), so that the line says what
-//! `Enforce` would do and not what the name rule left over.
+//! same wait. The comparison runs beside it as it would run in `Enforce`: it
+//! looks when the request arrives, it keeps its own count of the calls
+//! (`InflightHostsCall::bound`), and where no call has announced the request
+//! yet, a task waits the rest of the grace for one in the request's place
+//! (`follow_argument_rule`). So a request that only came before its
+//! announcement is not taken for one that no call announced. When both have
+//! answered, an `info` line says where they differ, or that the request
+//! waited for its announcement (`host_rule_line`: the turn, the tool, the
+//! call's id, a reason, the time each took, and never an argument). At most
+//! `HOSTS_RULE_FOLLOWERS` such tasks run. A request beyond them gets a line
+//! which says that its comparison was not followed, never one which says
+//! that it would be refused.
 //!
 //! What this does not stop, in either stage: a process of the same user can
 //! send an `Ask` of its own as a person and let that turn's agent make the
@@ -234,7 +241,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::acp::{
@@ -1014,7 +1021,7 @@ pub enum HostsArgumentCheck {
 /// The stage in force. A constant, and neither a configuration key nor a
 /// value that anything can set while the daemon runs: it is a step of a
 /// rollout, and nothing a deployment should be able to turn back. The stage
-/// that is not in force is tested through [`Handle::authorize_host_call`],
+/// that is not in force is tested through `Handle::authorize_host_call`,
 /// which takes it as an argument.
 pub const HOSTS_ARGUMENT_CHECK: HostsArgumentCheck = HostsArgumentCheck::LogOnly;
 
@@ -1098,9 +1105,8 @@ fn call_label(id: &str) -> String {
 enum HostRule<'a> {
     /// A call of this tool that has not authorized a request yet.
     Name,
-    /// A call that announced the arguments of this request, which is `None`
-    /// when the request has no comparable form.
-    Arguments(Option<&'a HostsCallKey>),
+    /// A call that announced the arguments of this request.
+    Arguments(&'a HostsCallKey),
 }
 
 /// A call of a `hosts` tool that the turn's agent has in flight.
@@ -1119,11 +1125,8 @@ struct InflightHostsCall {
 }
 
 impl InflightHostsCall {
-    fn admits(&self, request: Option<&HostsCallKey>) -> bool {
-        match (&self.arguments, request) {
-            (InflightArguments::Known(announced), Some(request)) => announced.admits(request),
-            _ => false,
-        }
+    fn admits(&self, request: &HostsCallKey) -> bool {
+        matches!(&self.arguments, InflightArguments::Known(announced) if announced.admits(request))
     }
 
     /// Whether this call authorizes a request for `tool_name` under `rule`.
@@ -1147,6 +1150,9 @@ impl InflightHostsCall {
 #[derive(Default)]
 struct NoHostCall {
     same_tool: bool,
+    /// The id of the tool's call, while it is the only one: the reason is
+    /// then said of that call.
+    only: Option<String>,
     spent: bool,
     pending: bool,
     differs: bool,
@@ -1156,6 +1162,7 @@ struct NoHostCall {
 impl NoHostCall {
     fn note(&mut self, calls: &VecDeque<InflightHostsCall>, tool_name: &str, rule: HostRule<'_>) {
         for call in calls.iter().filter(|c| c.tool == tool_name) {
+            self.only = (!self.same_tool).then(|| call.id.clone());
             self.same_tool = true;
             match rule {
                 HostRule::Name => self.spent |= call.used,
@@ -1183,14 +1190,13 @@ impl NoHostCall {
             // An unused call would have authorized the request, so it came
             // between that look and this one.
             HostRule::Name => HostAuthRefusal::NoCall,
-            HostRule::Arguments(None) => HostAuthRefusal::ArgsUnreadable,
-            HostRule::Arguments(Some(_)) if self.pending => HostAuthRefusal::ArgsPending,
-            HostRule::Arguments(Some(_)) if self.unreadable && !self.differs => {
+            HostRule::Arguments(_) if self.pending => HostAuthRefusal::ArgsPending,
+            HostRule::Arguments(_) if self.unreadable && !self.differs => {
                 HostAuthRefusal::ArgsUnreadable
             }
             // Calls that announced other arguments, or that are bound to
             // the requests which had them.
-            HostRule::Arguments(Some(_)) => HostAuthRefusal::ArgsMismatch,
+            HostRule::Arguments(_) => HostAuthRefusal::ArgsMismatch,
         }
     }
 }
@@ -2030,9 +2036,6 @@ pub enum HostAuthRefusal {
     AlreadyUsed,
     /// It names no turn, and the calls of more than one would do.
     Ambiguous,
-    /// The arguments are those of another turn's call. Only the log of
-    /// [`HostsArgumentCheck::LogOnly`] says this.
-    OtherTurn,
 }
 
 impl HostAuthRefusal {
@@ -2050,7 +2053,6 @@ impl HostAuthRefusal {
             Self::ArgsMismatch => "args_mismatch",
             Self::AlreadyUsed => "already_used",
             Self::Ambiguous => "ambiguous",
-            Self::OtherTurn => "other_turn",
         }
     }
 }
@@ -2066,50 +2068,164 @@ pub struct HostAuthDenied {
 }
 
 /// A refusal before it is known how long the request waited.
-type HostRefusal = (HostAuthRefusal, String);
+struct HostRefusal {
+    reason: HostAuthRefusal,
+    message: String,
+    /// The id of the call that stood in the way, where it was the tool's
+    /// only one. For the log.
+    call: Option<String>,
+}
+
+/// A turn that a request runs under, and the id of the call that let it.
+struct HostGrant {
+    auth: NodeExecAuth,
+    call: String,
+}
 
 enum HostAuthCheck {
-    Authorized(NodeExecAuth),
+    Authorized(HostGrant),
     Denied(HostRefusal),
     PendingAcp(HostRefusal),
 }
 
-/// What [`HostsArgumentCheck::LogOnly`] writes when the two rules differ
-/// about a request: ids, the tool's name, a reason and a time, and never an
-/// argument. `None` when they agree.
-fn host_rules_differ(
-    tool_name: &str,
-    by_name: &std::result::Result<NodeExecAuth, HostRefusal>,
-    by_arguments: &HostAuthCheck,
-    waited: Duration,
-) -> Option<String> {
-    let ms = waited.as_millis();
-    match (by_name, by_arguments) {
-        (Ok(name), HostAuthCheck::Authorized(arguments)) if name.turn_id == arguments.turn_id => {
-            None
+impl HostAuthCheck {
+    /// A refusal that no announcement can change.
+    fn denied(reason: HostAuthRefusal, message: String) -> Self {
+        Self::Denied(HostRefusal {
+            reason,
+            message,
+            call: None,
+        })
+    }
+
+    /// The answer of a rule that does not wait, or waits no longer.
+    fn end(self) -> std::result::Result<HostGrant, HostRefusal> {
+        match self {
+            Self::Authorized(grant) => Ok(grant),
+            Self::Denied(refusal) | Self::PendingAcp(refusal) => Err(refusal),
         }
-        (Ok(name), by_arguments) => {
-            let reason = match by_arguments {
-                HostAuthCheck::Authorized(_) => HostAuthRefusal::OtherTurn,
-                HostAuthCheck::Denied((reason, _)) | HostAuthCheck::PendingAcp((reason, _)) => {
-                    *reason
-                }
-            };
-            Some(format!(
-                "request {}: hosts/{tool_name} allowed; the argument rule would refuse it ({}) \
-                 after {ms} ms",
-                name.turn_id,
-                reason.as_str()
-            ))
+    }
+}
+
+/// How many requests at once have a task that follows the argument rule to
+/// its end while the stage is [`HostsArgumentCheck::LogOnly`]
+/// (`Handle::follow_argument_rule`). A task lives for the grace at most, so
+/// this many requests within half a second that all came before their
+/// announcements are more than a person's turns make.
+const HOSTS_RULE_FOLLOWERS: usize = 16;
+
+/// What one of the two rules said of a request, as the log tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RuleSaid {
+    /// The turn that the request runs under, or why it does not.
+    outcome: std::result::Result<u64, HostAuthRefusal>,
+    /// The id of the call that is meant, where it is one call.
+    call: Option<String>,
+    /// The rule's first look found no call yet, so that it waited for the
+    /// announcement.
+    waited: bool,
+    /// From the arrival of the request to the rule's answer.
+    took: Duration,
+}
+
+impl RuleSaid {
+    fn of(
+        outcome: &std::result::Result<HostGrant, HostRefusal>,
+        waited: bool,
+        took: Duration,
+    ) -> Self {
+        let (outcome, call) = match outcome {
+            Ok(grant) => (Ok(grant.auth.turn_id), Some(grant.call.clone())),
+            Err(refusal) => (Err(refusal.reason), refusal.call.clone()),
+        };
+        Self {
+            outcome,
+            call,
+            waited,
+            took,
         }
-        (Err((reason, _)), HostAuthCheck::Authorized(arguments)) => Some(format!(
-            "request {}: hosts/{tool_name} refused ({}); the argument rule would allow it after \
-             {ms} ms",
-            arguments.turn_id,
+    }
+
+    /// `, call <id>` for the end of a line.
+    fn call_suffix(&self) -> String {
+        match self.call.as_deref().map(call_label) {
+            Some(label) if !label.is_empty() => format!(",{label}"),
+            _ => String::new(),
+        }
+    }
+}
+
+/// What [`HostsArgumentCheck::LogOnly`] writes about a request when both
+/// rules have answered: ids, the tool's name, reasons and times, and never an
+/// argument. `None` when they agree and neither had to wait.
+///
+/// Both times count from the arrival of the request. The first is how long
+/// the request waited, the second how long it would wait if the arguments
+/// decided. The call is the one that the argument rule means.
+fn host_rule_line(tool_name: &str, by_name: &RuleSaid, by_arguments: &RuleSaid) -> Option<String> {
+    let (name_ms, arguments_ms) = (by_name.took.as_millis(), by_arguments.took.as_millis());
+    let call = by_arguments.call_suffix();
+    match (by_name.outcome, by_arguments.outcome) {
+        (Ok(turn), Ok(same)) if turn == same => {
+            (by_name.waited || by_arguments.waited).then(|| {
+                format!(
+                    "request {turn}: hosts/{tool_name} allowed after waiting for its \
+                     announcement: {name_ms} ms by name, {arguments_ms} ms by the argument \
+                     rule{call}"
+                )
+            })
+        }
+        (Ok(turn), Ok(other)) => Some(format!(
+            "request {turn}: hosts/{tool_name} allowed by name after {name_ms} ms; the argument \
+             rule would allow it under request {other} after {arguments_ms} ms{call}"
+        )),
+        (Ok(turn), Err(reason)) => Some(format!(
+            "request {turn}: hosts/{tool_name} allowed by name after {name_ms} ms; the argument \
+             rule would refuse it ({}) after {arguments_ms} ms{call}",
             reason.as_str()
         )),
-        (Err(_), HostAuthCheck::Denied(_) | HostAuthCheck::PendingAcp(_)) => None,
+        (Err(reason), Ok(turn)) => Some(format!(
+            "request {turn}: hosts/{tool_name} refused by name ({}) after {name_ms} ms; the \
+             argument rule would allow it after {arguments_ms} ms{call}",
+            reason.as_str()
+        )),
+        (Err(_), Err(_)) => None,
     }
+}
+
+/// What [`HostsArgumentCheck::Enforce`] writes about a request that it
+/// allowed after a wait for the announcement.
+fn host_waited_line(tool_name: &str, by_arguments: &RuleSaid) -> Option<String> {
+    let turn = by_arguments.outcome.ok().filter(|_| by_arguments.waited)?;
+    Some(format!(
+        "request {turn}: hosts/{tool_name} allowed after waiting {} ms for its announcement{}",
+        by_arguments.took.as_millis(),
+        by_arguments.call_suffix()
+    ))
+}
+
+/// What is written of a request whose argument rule found no call at first
+/// and got no task to follow it. It says what is not known, and so never
+/// that the rule would refuse.
+fn host_rule_unfollowed_line(
+    tool_name: &str,
+    caller_turn_id: Option<u64>,
+    first: HostAuthRefusal,
+) -> String {
+    let request = caller_turn_id.map_or_else(String::new, |id| format!("request {id}: "));
+    format!(
+        "{request}hosts/{tool_name}: the argument rule was not followed past its first look \
+         ({}), {HOSTS_RULE_FOLLOWERS} other requests are being followed",
+        first.as_str()
+    )
+}
+
+/// What the log gets about a request: the line, or the task that will have
+/// it. Only the tests read it.
+#[cfg_attr(not(test), allow(dead_code))]
+enum RuleNote {
+    Said(Option<String>),
+    Later(JoinHandle<Option<String>>),
 }
 
 #[derive(Clone)]
@@ -2119,6 +2235,8 @@ pub struct Handle {
     state_dir: Option<PathBuf>,
     shared: Arc<Mutex<Shared>>,
     hosts_inflight_notify: Arc<Notify>,
+    /// One permit for each task of `follow_argument_rule`.
+    hosts_rule_followers: Arc<Semaphore>,
     /// The OAuth agent's conductor.
     messages: mpsc::UnboundedSender<Message>,
     automated: AutomatedRoute,
@@ -3249,10 +3367,10 @@ impl Handle {
     ) -> HostAuthCheck {
         let (is_restricted_tid, is_caller_tid, all_turns) = {
             let Ok(shared) = self.shared.lock() else {
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     HostAuthRefusal::StateUnavailable,
                     "conductor shared state unavailable".to_string(),
-                ));
+                );
             };
             let is_restricted_tid =
                 caller_turn_id.is_some_and(|tid| shared.restricted_tasks.contains_key(&tid));
@@ -3278,15 +3396,20 @@ impl Handle {
                 .lock()
                 .is_ok_and(|calls| calls.iter().any(|c| c.opens(tool_name, rule)))
         };
-        // Why none of these turns has a call for the request.
-        let no_call = |turns: &[&ActiveTurnAuth]| -> HostAuthRefusal {
+        // None of these turns has a call for the request yet: why, and
+        // which call stands in the way where it is one.
+        let no_call = |turns: &[&ActiveTurnAuth], message: String| -> HostAuthCheck {
             let mut why = NoHostCall::default();
             for turn in turns {
                 if let Ok(calls) = turn.inflight_hosts_calls.lock() {
                     why.note(&calls, tool_name, rule);
                 }
             }
-            why.reason(rule)
+            HostAuthCheck::PendingAcp(HostRefusal {
+                reason: why.reason(rule),
+                message,
+                call: why.only,
+            })
         };
         // The name rule's words are those of before the arguments counted.
         let call = match rule {
@@ -3296,22 +3419,22 @@ impl Handle {
 
         let target = if let Some(tid) = caller_turn_id {
             if is_restricted_tid {
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     HostAuthRefusal::RestrictedLane,
                     format!("`{tool_name}` is denied on restricted lane turn #{tid}"),
-                ));
+                );
             }
             if is_caller_tid {
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     HostAuthRefusal::CallerLane,
                     format!("`{tool_name}` is denied on caller lane turn #{tid}"),
-                ));
+                );
             }
             let Some(turn) = all_turns.iter().find(|t| t.turn_id == tid) else {
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     HostAuthRefusal::TurnNotRunning,
                     format!("turn #{tid} is not currently running"),
-                ));
+                );
             };
             if turn.restricted || turn.is_caller {
                 let reason = if turn.restricted {
@@ -3319,24 +3442,24 @@ impl Handle {
                 } else {
                     HostAuthRefusal::CallerLane
                 };
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     reason,
                     format!("`{tool_name}` is denied on {:?} lane", turn.lane),
-                ));
+                );
             }
             if !is_eligible(turn) {
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     HostAuthRefusal::NotHumanThread,
                     format!("`{tool_name}` requires an interactive human thread turn (SEC-4)"),
-                ));
+                );
             }
             if !has_inflight_call(turn) {
-                return HostAuthCheck::PendingAcp((
-                    no_call(&[turn]),
+                return no_call(
+                    &[turn],
                     format!(
                         "`{tool_name}` denied: turn #{tid} has no active ACP-approved `hosts/{tool_name}` {call} (SEC-4)"
                     ),
-                ));
+                );
             }
             turn
         } else {
@@ -3354,61 +3477,61 @@ impl Handle {
                     "`{tool_name}` requires an active ACP-approved `hosts/{tool_name}` {call} on an interactive human thread turn (SEC-4)"
                 );
                 if eligible.is_empty() {
-                    return HostAuthCheck::Denied((HostAuthRefusal::NoHumanTurn, fallback_err));
+                    return HostAuthCheck::denied(HostAuthRefusal::NoHumanTurn, fallback_err);
                 }
-                return HostAuthCheck::PendingAcp((no_call(&eligible), fallback_err));
+                return no_call(&eligible, fallback_err);
             } else {
-                return HostAuthCheck::Denied((
+                return HostAuthCheck::denied(
                     HostAuthRefusal::Ambiguous,
                     format!(
                         "ambiguous caller for `{tool_name}`: pass caller_turn_id from [Turn metadata: ...]"
                     ),
-                ));
+                );
             }
         };
 
         // Used up under the lock that finds it: of two requests at once, one
         // gets it.
-        let used_up = target.inflight_hosts_calls.lock().is_ok_and(|mut calls| {
-            calls
-                .iter_mut()
-                .find(|c| c.opens(tool_name, rule))
-                .map(|c| c.take(rule))
-                .is_some()
-        });
-        if !used_up {
-            return HostAuthCheck::PendingAcp((
-                no_call(&[target]),
+        let taken = target
+            .inflight_hosts_calls
+            .lock()
+            .ok()
+            .and_then(|mut calls| {
+                let call = calls.iter_mut().find(|c| c.opens(tool_name, rule))?;
+                call.take(rule);
+                Some(call.id.clone())
+            });
+        let Some(call_id) = taken else {
+            return no_call(
+                &[target],
                 format!(
                     "`{tool_name}` denied: turn #{} has no active ACP-approved `hosts/{tool_name}` {call} (SEC-4)",
                     target.turn_id
                 ),
-            ));
-        }
+            );
+        };
 
-        HostAuthCheck::Authorized(NodeExecAuth {
-            turn_id: target.turn_id,
-            conversation_id: target.conversation_id,
-            actor: target.actor,
-            lane: target.lane,
+        HostAuthCheck::Authorized(HostGrant {
+            auth: NodeExecAuth {
+                turn_id: target.turn_id,
+                conversation_id: target.conversation_id,
+                actor: target.actor,
+                lane: target.lane,
+            },
+            call: call_id,
         })
     }
 
-    /// Wait for a call that authorizes the request under `rule`, at most
-    /// `grace`.
+    /// The rest of a rule's wait, for a request whose first look found no
+    /// call yet: until a call authorizes it under `rule`, a turn that ends
+    /// settles it, or `grace` is over.
     async fn wait_host_rpc(
         &self,
         tool_name: &str,
         caller_turn_id: Option<u64>,
         rule: HostRule<'_>,
         grace: Duration,
-    ) -> std::result::Result<NodeExecAuth, HostRefusal> {
-        match self.try_authorize_host_rpc(tool_name, caller_turn_id, rule) {
-            HostAuthCheck::Authorized(auth) => return Ok(auth),
-            HostAuthCheck::Denied(err) => return Err(err),
-            HostAuthCheck::PendingAcp(_) => {}
-        }
-
+    ) -> std::result::Result<HostGrant, HostRefusal> {
         let deadline = Instant::now() + grace;
         loop {
             let notified = self.hosts_inflight_notify.notified();
@@ -3416,7 +3539,7 @@ impl Handle {
             notified.as_mut().enable();
 
             let fallback_err = match self.try_authorize_host_rpc(tool_name, caller_turn_id, rule) {
-                HostAuthCheck::Authorized(auth) => return Ok(auth),
+                HostAuthCheck::Authorized(grant) => return Ok(grant),
                 HostAuthCheck::Denied(err) => return Err(err),
                 HostAuthCheck::PendingAcp(fallback_err) => fallback_err,
             };
@@ -3429,30 +3552,101 @@ impl Handle {
             tokio::select! {
                 _ = &mut notified => continue,
                 _ = tokio::time::sleep(remaining) => {
-                    return match self.try_authorize_host_rpc(tool_name, caller_turn_id, rule) {
-                        HostAuthCheck::Authorized(auth) => Ok(auth),
-                        HostAuthCheck::Denied(err) => Err(err),
-                        HostAuthCheck::PendingAcp(fallback_err) => Err(fallback_err),
-                    };
+                    return self
+                        .try_authorize_host_rpc(tool_name, caller_turn_id, rule)
+                        .end();
                 }
             }
         }
     }
 
+    /// A rule from its first look to its answer, and whether it had to wait.
+    async fn settle_host_rpc(
+        &self,
+        first: HostAuthCheck,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        rule: HostRule<'_>,
+        grace: Duration,
+    ) -> (std::result::Result<HostGrant, HostRefusal>, bool) {
+        match first {
+            HostAuthCheck::PendingAcp(_) => {
+                let outcome = self
+                    .wait_host_rpc(tool_name, caller_turn_id, rule, grace)
+                    .await;
+                (outcome, true)
+            }
+            first => (first.end(), false),
+        }
+    }
+
+    /// Let a task follow the argument rule to its end for a request whose
+    /// first look found no call yet, and write the line when both rules have
+    /// answered. The request waits for none of it.
+    ///
+    /// The task waits as the request itself would under
+    /// [`HostsArgumentCheck::Enforce`]: for the rest of the same grace, with
+    /// the same looks, and it binds the call that it finds. So a request that
+    /// came before its announcement is told from one that no call announced,
+    /// and the calls are counted as `Enforce` would count them.
+    ///
+    /// It holds the key, which has a pushed file as its hash. It ends with
+    /// its answer, which a turn that ends gives it at once, with the grace,
+    /// with a request that is gone before the name rule answered, and at
+    /// shutdown. No lock is held while it waits.
+    ///
+    /// `None` when [`HOSTS_RULE_FOLLOWERS`] tasks run already. Otherwise
+    /// what the task takes the name rule's answer through, and the task.
+    fn follow_argument_rule(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        key: &HostsCallKey,
+        started: Instant,
+        grace: Duration,
+    ) -> Option<(oneshot::Sender<RuleSaid>, JoinHandle<Option<String>>)> {
+        let permit = Arc::clone(&self.hosts_rule_followers)
+            .try_acquire_owned()
+            .ok()?;
+        let (to_task, mut from_request) = oneshot::channel::<RuleSaid>();
+        let (handle, tool, key) = (self.clone(), tool_name.to_string(), key.clone());
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let both = async {
+                let rest = grace.saturating_sub(started.elapsed());
+                let rule = HostRule::Arguments(&key);
+                let wait = handle.wait_host_rpc(&tool, caller_turn_id, rule, rest);
+                tokio::pin!(wait);
+                let mut by_name = None;
+                let outcome = loop {
+                    tokio::select! {
+                        outcome = &mut wait => break outcome,
+                        // The request has its answer, or is gone.
+                        said = &mut from_request, if by_name.is_none() => {
+                            by_name = Some(said.ok()?);
+                        }
+                    }
+                };
+                let by_arguments = RuleSaid::of(&outcome, true, started.elapsed());
+                let by_name = match by_name {
+                    Some(said) => said,
+                    None => from_request.await.ok()?,
+                };
+                host_rule_line(&tool, &by_name, &by_arguments)
+            };
+            let line = tokio::select! {
+                line = both => line,
+                _ = handle.stop.cancelled() => None,
+            };
+            if let Some(line) = &line {
+                tracing::info!("{line}");
+            }
+            line
+        });
+        Some((to_task, task))
+    }
+
     /// [`Self::authorize_host_rpc`] with the grace and the stage given.
-    ///
-    /// In [`HostsArgumentCheck::LogOnly`] the name rule runs as it always
-    /// did, with its own wait and its own count of the calls, and its answer
-    /// is the answer. The argument rule is asked once, when the name rule has
-    /// answered, so it costs the request no time. It is asked on its own
-    /// count: a call the name gave away is still there for the request whose
-    /// arguments it announced, and the log shows what
-    /// [`HostsArgumentCheck::Enforce`] would do, not what is left over.
-    ///
-    /// Because it does not wait, the line can say that the arguments would
-    /// refuse a request which `Enforce` would have let through a moment
-    /// later: one that the name allowed on another call of its tool before
-    /// its own call was announced.
     async fn authorize_host_call(
         &self,
         tool_name: &str,
@@ -3461,31 +3655,114 @@ impl Handle {
         grace: Duration,
         check: HostsArgumentCheck,
     ) -> std::result::Result<NodeExecAuth, HostAuthDenied> {
+        // Without the note, a task that has it runs on by itself.
+        self.authorize_host_call_noted(tool_name, caller_turn_id, request, grace, check)
+            .await
+            .0
+    }
+
+    /// [`Self::authorize_host_call`], and what the log gets.
+    ///
+    /// The argument rule looks first in both stages, when the request
+    /// arrives. In [`HostsArgumentCheck::Enforce`] it then waits on the
+    /// request's own path, and its answer is the answer.
+    ///
+    /// In [`HostsArgumentCheck::LogOnly`] the name rule runs as it always
+    /// did, with its own wait and its own count of the calls, and its answer
+    /// is the answer. The argument rule runs beside it on its own count: a
+    /// call the name gave away is still there for the request whose
+    /// arguments it announced. Where its first look finds no call yet,
+    /// [`Self::follow_argument_rule`] waits in the request's place, so the
+    /// line says what `Enforce` would have decided in the end. The request
+    /// itself is kept for nothing but the name rule.
+    async fn authorize_host_call_noted(
+        &self,
+        tool_name: &str,
+        caller_turn_id: Option<u64>,
+        request: Option<&HostsCallKey>,
+        grace: Duration,
+        check: HostsArgumentCheck,
+    ) -> (std::result::Result<NodeExecAuth, HostAuthDenied>, RuleNote) {
         let started = Instant::now();
-        let by_arguments = HostRule::Arguments(request);
-        let outcome = match check {
-            HostsArgumentCheck::Enforce => {
-                self.wait_host_rpc(tool_name, caller_turn_id, by_arguments, grace)
-                    .await
+        let first = match request {
+            Some(key) => {
+                let rule = HostRule::Arguments(key);
+                self.try_authorize_host_rpc(tool_name, caller_turn_id, rule)
             }
-            HostsArgumentCheck::LogOnly => {
-                let by_name = self
-                    .wait_host_rpc(tool_name, caller_turn_id, HostRule::Name, grace)
+            // No request that the daemon asks for: each of `mcp-hosts` has
+            // a form. No call announced it, whatever it is.
+            None => HostAuthCheck::denied(
+                HostAuthRefusal::ArgsUnreadable,
+                format!(
+                    "`{tool_name}` denied: the request has no form that a `hosts/{tool_name}` call is compared in (SEC-4)"
+                ),
+            ),
+        };
+        let (outcome, note) = match (check, request) {
+            (HostsArgumentCheck::Enforce, Some(key)) => {
+                let rule = HostRule::Arguments(key);
+                let (outcome, waited) = self
+                    .settle_host_rpc(first, tool_name, caller_turn_id, rule, grace)
                     .await;
-                let would = self.try_authorize_host_rpc(tool_name, caller_turn_id, by_arguments);
-                if let Some(line) =
-                    host_rules_differ(tool_name, &by_name, &would, started.elapsed())
-                {
-                    tracing::info!("{line}");
-                }
-                by_name
+                let said = RuleSaid::of(&outcome, waited, started.elapsed());
+                (outcome, host_waited_line(tool_name, &said))
+            }
+            (HostsArgumentCheck::Enforce, None) => (first.end(), None),
+            (HostsArgumentCheck::LogOnly, _) => {
+                // Started before the name rule waits: both count the same
+                // grace from the same arrival.
+                let follower = match (&first, request) {
+                    (HostAuthCheck::PendingAcp(refusal), Some(key)) => Some(
+                        self.follow_argument_rule(tool_name, caller_turn_id, key, started, grace)
+                            .ok_or(refusal.reason),
+                    ),
+                    _ => None,
+                };
+                let by_arguments = RuleSaid::of(&first.end(), false, started.elapsed());
+
+                let first = self.try_authorize_host_rpc(tool_name, caller_turn_id, HostRule::Name);
+                let (outcome, waited) = self
+                    .settle_host_rpc(first, tool_name, caller_turn_id, HostRule::Name, grace)
+                    .await;
+                let by_name = RuleSaid::of(&outcome, waited, started.elapsed());
+                let line = match follower {
+                    Some(Ok((to_task, task))) => {
+                        // The task writes the line, when it has its answer.
+                        let _ = to_task.send(by_name);
+                        return (
+                            Self::host_auth_result(outcome, started),
+                            RuleNote::Later(task),
+                        );
+                    }
+                    Some(Err(first)) => {
+                        Some(host_rule_unfollowed_line(tool_name, caller_turn_id, first))
+                    }
+                    None => host_rule_line(tool_name, &by_name, &by_arguments),
+                };
+                (outcome, line)
             }
         };
-        outcome.map_err(|(reason, message)| HostAuthDenied {
-            reason,
-            message,
-            waited: started.elapsed(),
-        })
+        if let Some(line) = &note {
+            tracing::info!("{line}");
+        }
+        (
+            Self::host_auth_result(outcome, started),
+            RuleNote::Said(note),
+        )
+    }
+
+    fn host_auth_result(
+        outcome: std::result::Result<HostGrant, HostRefusal>,
+        started: Instant,
+    ) -> std::result::Result<NodeExecAuth, HostAuthDenied> {
+        match outcome {
+            Ok(grant) => Ok(grant.auth),
+            Err(refusal) => Err(HostAuthDenied {
+                reason: refusal.reason,
+                message: refusal.message,
+                waited: started.elapsed(),
+            }),
+        }
     }
 
     /// The name rule alone, for the tests that are older than the arguments.
@@ -3975,6 +4252,7 @@ pub fn spawn_with_full_deps(
             state_dir,
             shared,
             hosts_inflight_notify,
+            hosts_rule_followers: Arc::new(Semaphore::new(HOSTS_RULE_FOLLOWERS)),
             messages,
             automated,
             stop,
@@ -15417,6 +15695,7 @@ mod tests {
             state_dir: None,
             shared: Arc::clone(&conductor.shared),
             hosts_inflight_notify,
+            hosts_rule_followers: Arc::new(Semaphore::new(HOSTS_RULE_FOLLOWERS)),
             messages: tx,
             automated: AutomatedRoute::SameAsOAuth,
             stop: Arc::clone(&conductor.stop),
@@ -18514,6 +18793,7 @@ done
             state_dir: None,
             shared: Arc::clone(&conductor.shared),
             hosts_inflight_notify,
+            hosts_rule_followers: Arc::new(Semaphore::new(HOSTS_RULE_FOLLOWERS)),
             messages: tx,
             automated: AutomatedRoute::SameAsOAuth,
             stop: Arc::clone(&conductor.stop),
@@ -18877,6 +19157,75 @@ done
         ) -> std::result::Result<u64, HostAuthRefusal> {
             self.exec(HostsArgumentCheck::Enforce, command, named).await
         }
+
+        /// `host_exec` under the stage `check` with what the log gets.
+        async fn noted(
+            &self,
+            check: HostsArgumentCheck,
+            command: &str,
+            named: Option<u64>,
+            grace: Duration,
+        ) -> (std::result::Result<u64, HostAuthRefusal>, RuleNote) {
+            let key = exec_request(command, named);
+            let (outcome, note) = self
+                .handle
+                .authorize_host_call_noted("host_exec", named, Some(&key), grace, check)
+                .await;
+            let outcome = outcome
+                .map(|auth| auth.turn_id)
+                .map_err(|denied| denied.reason);
+            (outcome, note)
+        }
+
+        /// The same in the stage that only logs.
+        async fn logged(
+            &self,
+            command: &str,
+            named: Option<u64>,
+            grace: Duration,
+        ) -> (std::result::Result<u64, HostAuthRefusal>, RuleNote) {
+            self.noted(HostsArgumentCheck::LogOnly, command, named, grace)
+                .await
+        }
+
+        fn free_followers(&self) -> usize {
+            self.handle.hosts_rule_followers.available_permits()
+        }
+    }
+
+    /// The line of a note as it was written, from its task if a task has it.
+    async fn line_of(note: RuleNote) -> Option<String> {
+        match note {
+            RuleNote::Said(line) => line,
+            RuleNote::Later(task) => task.await.unwrap(),
+        }
+    }
+
+    /// The times of a line, in ms and in the order they stand in.
+    fn times_of(line: &str) -> Vec<u64> {
+        let mut parts: Vec<&str> = line.split(" ms").collect();
+        parts.pop();
+        parts
+            .into_iter()
+            .map(|part| part.rsplit(' ').next().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// A line with every time as `N ms`.
+    fn timeless(line: &str) -> String {
+        let mut parts: Vec<&str> = line.split(" ms").collect();
+        let end = parts.pop().unwrap();
+        let mut out = String::new();
+        for part in parts {
+            out.push_str(part.trim_end_matches(|c: char| c.is_ascii_digit()));
+            out.push_str("N ms");
+        }
+        out + end
+    }
+
+    /// [`line_of`] with every time as `N ms`.
+    async fn said(note: RuleNote) -> Option<String> {
+        line_of(note).await.map(|line| timeless(&line))
     }
 
     #[tokio::test]
@@ -18928,8 +19277,6 @@ done
                 HostAuthRefusal::ArgsMismatch,
             ),
             ("host_read_file", Some(&other_tool), HostAuthRefusal::NoCall),
-            // A request the daemon could not reduce to a key.
-            ("host_exec", None, HostAuthRefusal::ArgsUnreadable),
         ] {
             let denied = rig
                 .handle
@@ -19183,8 +19530,9 @@ done
             .handle
             .wait_host_rpc("host_exec", None, HostRule::Name, Duration::from_millis(40))
             .await
-            .expect_err("two turns have a call of this name");
-        assert_eq!(by_name.0, HostAuthRefusal::Ambiguous);
+            .map(|grant| grant.auth.turn_id)
+            .map_err(|refusal| refusal.reason);
+        assert_eq!(by_name, Err(HostAuthRefusal::Ambiguous));
         assert_eq!(rig.strict("echo two", None).await, Ok(550));
         assert_eq!(rig.strict("echo one", None).await, Ok(540));
 
@@ -19329,92 +19677,12 @@ done
         );
     }
 
-    thread_local! {
-        /// What the thread that owns it has logged, while it captures.
-        static CAPTURED_LOG: std::cell::RefCell<Option<Vec<u8>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    struct ThreadLog;
-
-    impl std::io::Write for ThreadLog {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            CAPTURED_LOG.with(|log| {
-                if let Some(log) = log.borrow_mut().as_mut() {
-                    log.extend_from_slice(buf);
-                }
-            });
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Everything logged on this thread while it lives, at every level.
-    ///
-    /// One subscriber for the whole test binary, which writes to the thread
-    /// that logs. A subscriber per test (`set_default`) loses events: while
-    /// it is the only one, a call site that another test's thread reaches
-    /// first is recorded as not interesting to anybody.
-    struct LogCapture;
-
-    impl LogCapture {
-        fn start() -> Self {
-            use tracing_subscriber::Layer;
-            use tracing_subscriber::layer::SubscriberExt;
-            static INSTALLED: std::sync::Once = std::sync::Once::new();
-            INSTALLED.call_once(|| {
-                let capturing = tracing_subscriber::filter::dynamic_filter_fn(|_, _| {
-                    CAPTURED_LOG.with(|log| log.borrow().is_some())
-                });
-                let layer = tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .with_writer(|| ThreadLog)
-                    .with_filter(capturing);
-                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
-                    .expect("no other test installs a subscriber");
-            });
-            CAPTURED_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
-            Self
-        }
-
-        fn text(&self) -> String {
-            CAPTURED_LOG.with(|log| {
-                String::from_utf8_lossy(log.borrow().as_deref().unwrap_or_default()).into_owned()
-            })
-        }
-        /// The lines of the comparison, without what the formatter puts in
-        /// front and with every time as `N ms`.
-        fn rule_lines(&self) -> Vec<String> {
-            self.text()
-                .lines()
-                .filter(|line| line.contains("the argument rule would"))
-                .map(|line| {
-                    let line = &line[line.find("request ").expect("starts with the turn")..];
-                    let (head, tail) = line.rsplit_once(" after ").expect("ends with the wait");
-                    let ms = tail.strip_suffix(" ms").expect("in ms");
-                    assert!(ms.parse::<u64>().is_ok(), "{line}");
-                    format!("{head} after N ms")
-                })
-                .collect()
-        }
-    }
-
-    impl Drop for LogCapture {
-        fn drop(&mut self) {
-            CAPTURED_LOG.with(|log| *log.borrow_mut() = None);
-        }
-    }
-
     #[tokio::test]
     async fn log_only_decides_by_name_and_says_what_the_arguments_would_do() {
-        let logs = LogCapture::start();
         let rig = HostAuthRig::new();
         let running = rig.turn(570);
-        let log_only =
-            |command: &'static str| rig.exec(HostsArgumentCheck::LogOnly, command, Some(570));
+        let grace = Duration::from_millis(40);
+        let mut lines = Vec::new();
 
         // A real call and its request agree, and nothing is said.
         announce(
@@ -19423,8 +19691,9 @@ done
             "host_exec",
             Some(exec_arguments("echo AGREE_CANARY", Some(570))),
         );
-        assert_eq!(log_only("echo AGREE_CANARY").await, Ok(570));
-        assert_eq!(logs.rule_lines(), Vec::<String>::new());
+        let (outcome, note) = rig.logged("echo AGREE_CANARY", Some(570), grace).await;
+        assert_eq!(outcome, Ok(570));
+        assert!(matches!(note, RuleNote::Said(None)));
 
         // The forged request of the strict test, here: it runs under the
         // turn's name, as it did before this check existed, and the real
@@ -19436,48 +19705,463 @@ done
             "host_exec",
             Some(exec_arguments("echo REAL_CANARY", Some(570))),
         );
-        assert_eq!(log_only("echo FORGED_CANARY").await, Ok(570));
-        assert_eq!(
-            log_only("echo REAL_CANARY").await,
-            Err(HostAuthRefusal::AlreadyUsed)
-        );
+        let (outcome, note) = rig.logged("echo FORGED_CANARY", Some(570), grace).await;
+        assert_eq!(outcome, Ok(570));
+        lines.push(line_of(note).await.unwrap());
+        let (outcome, note) = rig.logged("echo REAL_CANARY", Some(570), grace).await;
+        assert_eq!(outcome, Err(HostAuthRefusal::AlreadyUsed));
+        lines.push(line_of(note).await.unwrap());
         // A second identical request has no call left under either rule.
-        assert_eq!(
-            log_only("echo REAL_CANARY").await,
-            Err(HostAuthRefusal::AlreadyUsed)
-        );
-        assert_eq!(
-            logs.rule_lines(),
-            [
-                "request 570: hosts/host_exec allowed; the argument rule would refuse it \
-                 (args_mismatch) after N ms",
-                "request 570: hosts/host_exec refused (already_used); the argument rule would \
-                 allow it after N ms",
-            ]
-        );
+        let (outcome, note) = rig.logged("echo REAL_CANARY", Some(570), grace).await;
+        assert_eq!(outcome, Err(HostAuthRefusal::AlreadyUsed));
+        assert_eq!(line_of(note).await, None);
 
         // A call in a shape that was not seen before, and one that has not
         // said its arguments: allowed by name, and named in the log.
         announce(&running, "tc-2", "host_exec", Some(json!("SHAPE_CANARY")));
-        assert_eq!(log_only("echo ODD_CANARY").await, Ok(570));
+        let (outcome, note) = rig.logged("echo ODD_CANARY", Some(570), grace).await;
+        assert_eq!(outcome, Ok(570));
+        lines.push(line_of(note).await.unwrap());
         announce(&running, "tc-3", "host_exec", None);
-        assert_eq!(log_only("echo PENDING_CANARY").await, Ok(570));
+        let (outcome, note) = rig.logged("echo PENDING_CANARY", Some(570), grace).await;
+        assert_eq!(outcome, Ok(570));
+        lines.push(line_of(note).await.unwrap());
+
         assert_eq!(
-            logs.rule_lines()[2..],
+            lines.iter().map(|line| timeless(line)).collect::<Vec<_>>(),
             [
-                "request 570: hosts/host_exec allowed; the argument rule would refuse it \
-                 (args_unreadable) after N ms",
-                "request 570: hosts/host_exec allowed; the argument rule would refuse it \
-                 (args_pending) after N ms",
+                "request 570: hosts/host_exec allowed by name after N ms; the argument rule \
+                 would refuse it (args_mismatch) after N ms",
+                "request 570: hosts/host_exec refused by name (already_used) after N ms; the \
+                 argument rule would allow it after N ms, call tc-1",
+                "request 570: hosts/host_exec allowed by name after N ms; the argument rule \
+                 would refuse it (args_unreadable) after N ms",
+                "request 570: hosts/host_exec allowed by name after N ms; the argument rule \
+                 would refuse it (args_pending) after N ms",
             ]
         );
-
-        // Nothing that was logged, at any level, has an argument in it.
-        let text = logs.text();
-        assert!(text.contains("the argument rule would"), "{text}");
-        for argument in ["CANARY", "echo", "node-a"] {
-            assert!(!text.contains(argument), "`{argument}` in the log: {text}");
+        // The arguments refuse when the grace is over and not before, and
+        // the name refuses then too.
+        for (line, late) in [(0, 1), (1, 0), (2, 1), (3, 1)] {
+            assert!(times_of(&lines[line])[late] >= 40, "{}", lines[line]);
         }
+        // Nothing of an argument is in a line.
+        for argument in ["CANARY", "echo", "node-a"] {
+            assert!(!lines.concat().contains(argument), "{lines:?}");
+        }
+    }
+
+    /// Two calls of one tool at once, and the request of the second is there
+    /// before its announcement. By name it runs on the first call. The
+    /// arguments would have let it wait for its own, so the log must not
+    /// name it as a request that they would refuse.
+    #[tokio::test]
+    async fn a_request_that_outran_its_announcement_is_told_from_a_forged_one() {
+        let rig = HostAuthRig::new();
+        let running = rig.turn(600);
+        let long = Duration::from_secs(20);
+        announce(
+            &running,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo one", Some(600))),
+        );
+        let started = Instant::now();
+        let (outcome, note) = rig.logged("echo two", Some(600), long).await;
+        assert_eq!(outcome, Ok(600));
+        // The request has its answer, and a task has the rest.
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS - 1);
+        announce(
+            &running,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo two", Some(600))),
+        );
+        assert_eq!(
+            said(note).await.as_deref(),
+            Some(
+                "request 600: hosts/host_exec allowed after waiting for its announcement: N ms \
+                 by name, N ms by the argument rule, call tc-2"
+            )
+        );
+        assert!(started.elapsed() < long / 4);
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS);
+        // The first call is still there for its own request, and with it
+        // each call has the request that `Enforce` would have given it.
+        let (outcome, note) = rig.logged("echo one", Some(600), long).await;
+        assert_eq!(outcome, Ok(600));
+        assert!(matches!(note, RuleNote::Said(None)));
+        assert!(
+            running
+                .inflight_hosts_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call.used && call.bound)
+        );
+
+        // A request that no call announced is given the whole grace, and
+        // then named as what it is.
+        let running = rig.turn(620);
+        announce(
+            &running,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo real", Some(620))),
+        );
+        let (outcome, note) = rig
+            .logged("echo forged", Some(620), Duration::from_millis(60))
+            .await;
+        assert_eq!(outcome, Ok(620));
+        let line = line_of(note).await.unwrap();
+        assert_eq!(
+            timeless(&line),
+            "request 620: hosts/host_exec allowed by name after N ms; the argument rule would \
+             refuse it (args_mismatch) after N ms, call tc-1"
+        );
+        assert!(times_of(&line)[1] >= 60, "{line}");
+        let calls = running.inflight_hosts_calls.lock().unwrap();
+        assert!(calls[0].used && !calls[0].bound);
+    }
+
+    /// Two turns of a person, a request without a turn id, and its call not
+    /// announced yet: by name that is ambiguous at once. The arguments would
+    /// have waited and found the call, and the log says so.
+    #[tokio::test]
+    async fn a_request_that_the_name_refuses_at_once_is_followed_to_its_call() {
+        let long = Duration::from_secs(20);
+        let rig = HostAuthRig::new();
+        let (one, two) = (rig.turn(630), rig.turn(640));
+        announce(
+            &one,
+            "tc-1",
+            "host_exec",
+            Some(exec_arguments("echo one", None)),
+        );
+        announce(
+            &two,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo two", None)),
+        );
+        let (outcome, note) = rig.logged("echo three", None, long).await;
+        assert_eq!(outcome, Err(HostAuthRefusal::Ambiguous));
+        announce(
+            &two,
+            "tc-3",
+            "host_exec",
+            Some(exec_arguments("echo three", None)),
+        );
+        assert_eq!(
+            said(note).await.as_deref(),
+            Some(
+                "request 640: hosts/host_exec refused by name (ambiguous) after N ms; the \
+                 argument rule would allow it after N ms, call tc-3"
+            )
+        );
+
+        // By name on the call of one turn, by arguments on the call of the
+        // other: allowed either way, but not under the same turn.
+        let rig = HostAuthRig::new();
+        let (one, two) = (rig.turn(650), rig.turn(660));
+        announce(
+            &one,
+            "tc-a",
+            "host_exec",
+            Some(exec_arguments("echo a", None)),
+        );
+        let (outcome, note) = rig.logged("echo b", None, long).await;
+        assert_eq!(outcome, Ok(650));
+        announce(
+            &two,
+            "tc-b",
+            "host_exec",
+            Some(exec_arguments("echo b", None)),
+        );
+        assert_eq!(
+            said(note).await.as_deref(),
+            Some(
+                "request 650: hosts/host_exec allowed by name after N ms; the argument rule \
+                 would allow it under request 660 after N ms, call tc-b"
+            )
+        );
+    }
+
+    /// The tasks that follow the argument rule are few, and each ends: with
+    /// its call, with its turn, at shutdown and with its request. The one
+    /// that ends with the grace is the forged request above.
+    #[tokio::test]
+    async fn the_tasks_that_follow_the_argument_rule_are_few_and_end() {
+        let long = Duration::from_secs(60);
+        // Requests that the name refuses at once and whose calls are not
+        // announced: two turns with a call each, and no turn id.
+        let two_turns = || {
+            let rig = HostAuthRig::new();
+            let turns = (rig.turn(670), rig.turn(680));
+            for (turn, id, command) in [
+                (&turns.0, "tc-1", "echo one"),
+                (&turns.1, "tc-2", "echo two"),
+            ] {
+                announce(turn, id, "host_exec", Some(exec_arguments(command, None)));
+            }
+            (rig, turns)
+        };
+
+        let (rig, turns) = two_turns();
+        let mut notes = Vec::new();
+        for i in 0..HOSTS_RULE_FOLLOWERS {
+            let (outcome, note) = rig.logged(&format!("echo {i}"), None, long).await;
+            assert_eq!(outcome, Err(HostAuthRefusal::Ambiguous));
+            assert!(matches!(note, RuleNote::Later(_)));
+            notes.push(note);
+        }
+        assert_eq!(rig.free_followers(), 0);
+        // One more is answered like the others. Of its rule the log says
+        // that it was not followed, and not that it would refuse.
+        let (outcome, note) = rig.logged("echo more", None, long).await;
+        assert_eq!(outcome, Err(HostAuthRefusal::Ambiguous));
+        assert_eq!(
+            line_of(note).await.as_deref(),
+            Some(
+                "hosts/host_exec: the argument rule was not followed past its first look \
+                 (args_mismatch), 16 other requests are being followed"
+            )
+        );
+
+        // A task ends with its call.
+        announce(
+            &turns.1,
+            "tc-0",
+            "host_exec",
+            Some(exec_arguments("echo 0", None)),
+        );
+        assert_eq!(
+            said(notes.remove(0)).await.as_deref(),
+            Some(
+                "request 680: hosts/host_exec refused by name (ambiguous) after N ms; the \
+                 argument rule would allow it after N ms, call tc-0"
+            )
+        );
+        assert_eq!(rig.free_followers(), 1);
+
+        // The others end with their turns, and have nothing to say.
+        let started = Instant::now();
+        rig.handle.shared.lock().unwrap().human_host_auth.clear();
+        rig.handle.hosts_inflight_notify.notify_waiters();
+        for note in notes {
+            assert_eq!(line_of(note).await, None);
+        }
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS);
+
+        // At shutdown.
+        let (rig, _turns) = two_turns();
+        let (_, note) = rig.logged("echo late", None, long).await;
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS - 1);
+        rig.handle.shutdown();
+        assert_eq!(line_of(note).await, None);
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS);
+
+        // With a request that is gone before the name rule has answered.
+        let rig = HostAuthRig::new();
+        let _running = rig.turn(690);
+        let request = rig.logged("echo gone", Some(690), long);
+        let gone = tokio::time::timeout(Duration::from_millis(30), request).await;
+        assert!(gone.is_err(), "the name rule waits for a call");
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS - 1);
+        while rig.free_followers() < HOSTS_RULE_FOLLOWERS {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(started.elapsed() < long / 4, "a task outlived its request");
+        }
+        assert!(started.elapsed() < long / 4);
+    }
+
+    #[tokio::test]
+    async fn an_enforced_request_says_how_long_it_waited_for_its_announcement() {
+        let rig = HostAuthRig::new();
+        let running = rig.turn(700);
+        let long = Duration::from_secs(20);
+        let enforced = HostsArgumentCheck::Enforce;
+
+        let running_bg = running.clone();
+        let announcement = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            announce(
+                &running_bg,
+                "tc-1",
+                "host_exec",
+                Some(exec_arguments("echo late", Some(700))),
+            );
+        });
+        let (outcome, note) = rig.noted(enforced, "echo late", Some(700), long).await;
+        announcement.await.unwrap();
+        assert_eq!(outcome, Ok(700));
+        let line = line_of(note).await.unwrap();
+        assert_eq!(
+            timeless(&line),
+            "request 700: hosts/host_exec allowed after waiting N ms for its announcement, call \
+             tc-1"
+        );
+        assert!(times_of(&line)[0] >= 20, "{line}");
+
+        // A request that finds its call at once has nothing to say, and one
+        // that is refused has not either.
+        announce(
+            &running,
+            "tc-2",
+            "host_exec",
+            Some(exec_arguments("echo now", Some(700))),
+        );
+        let (outcome, note) = rig.noted(enforced, "echo now", Some(700), long).await;
+        assert_eq!(outcome, Ok(700));
+        assert!(matches!(note, RuleNote::Said(None)));
+        let (outcome, note) = rig
+            .noted(enforced, "echo never", Some(700), Duration::from_millis(40))
+            .await;
+        assert_eq!(outcome, Err(HostAuthRefusal::ArgsMismatch));
+        assert!(matches!(note, RuleNote::Said(None)));
+        // The request waits itself in this stage, and no task for it.
+        assert_eq!(rig.free_followers(), HOSTS_RULE_FOLLOWERS);
+
+        // A request without a form that a call is compared in is refused at
+        // once where the arguments decide. Where they do not, the name
+        // decides, and the log says what they would do.
+        let formless = |check| {
+            rig.handle
+                .authorize_host_call_noted("host_exec", Some(700), None, long, check)
+        };
+        announce(
+            &running,
+            "tc-3",
+            "host_exec",
+            Some(exec_arguments("echo three", Some(700))),
+        );
+        let started = Instant::now();
+        let (outcome, _) = formless(enforced).await;
+        let denied = outcome.expect_err("no call announced it");
+        assert_eq!(denied.reason, HostAuthRefusal::ArgsUnreadable);
+        assert!(started.elapsed() < long / 4);
+        let (outcome, note) = formless(HostsArgumentCheck::LogOnly).await;
+        assert_eq!(outcome.map(|auth| auth.turn_id).ok(), Some(700));
+        assert_eq!(
+            said(note).await.as_deref(),
+            Some(
+                "request 700: hosts/host_exec allowed by name after N ms; the argument rule \
+                 would refuse it (args_unreadable) after N ms"
+            )
+        );
+    }
+
+    #[test]
+    fn the_lines_say_where_the_rules_differ_and_how_long_each_took() {
+        let said = |outcome, call: Option<&str>, waited, ms| RuleSaid {
+            outcome,
+            call: call.map(str::to_string),
+            waited,
+            took: Duration::from_millis(ms),
+        };
+        let line = |by_name: &RuleSaid, by_arguments: &RuleSaid| {
+            host_rule_line("host_exec", by_name, by_arguments)
+        };
+        let refused = |reason, call, waited, ms| said(Err(reason), call, waited, ms);
+
+        // Nothing where the two agree and neither waited, and nothing
+        // where both refuse, whatever their reasons.
+        let at_once = said(Ok(7), Some("tc-1"), false, 0);
+        assert_eq!(line(&at_once, &at_once), None);
+        assert_eq!(
+            line(
+                &refused(HostAuthRefusal::NoCall, None, true, 500),
+                &refused(HostAuthRefusal::ArgsPending, Some("tc-1"), true, 500),
+            ),
+            None
+        );
+
+        // A request that waited for its announcement, under either rule:
+        // how long it did wait, and how long it would.
+        let waited = said(Ok(7), Some("tc-2"), true, 13);
+        for by_name in [&at_once, &said(Ok(7), Some("tc-1"), true, 0)] {
+            assert_eq!(
+                line(by_name, &waited).as_deref(),
+                Some(
+                    "request 7: hosts/host_exec allowed after waiting for its announcement: 0 \
+                     ms by name, 13 ms by the argument rule, call tc-2"
+                )
+            );
+        }
+        assert_eq!(
+            line(&said(Ok(7), Some("tc-1"), true, 12), &at_once).as_deref(),
+            Some(
+                "request 7: hosts/host_exec allowed after waiting for its announcement: 12 ms \
+                 by name, 0 ms by the argument rule, call tc-1"
+            )
+        );
+
+        // Where they differ. The call is the one that the arguments mean,
+        // and a call that agy gave no id has none to show.
+        assert_eq!(
+            line(
+                &at_once,
+                &refused(HostAuthRefusal::ArgsMismatch, Some("tc-1"), true, 500)
+            )
+            .as_deref(),
+            Some(
+                "request 7: hosts/host_exec allowed by name after 0 ms; the argument rule would \
+                 refuse it (args_mismatch) after 500 ms, call tc-1"
+            )
+        );
+        assert_eq!(
+            line(
+                &at_once,
+                &refused(
+                    HostAuthRefusal::ArgsPending,
+                    Some("__hosts_call"),
+                    true,
+                    500
+                )
+            )
+            .as_deref(),
+            Some(
+                "request 7: hosts/host_exec allowed by name after 0 ms; the argument rule would \
+                 refuse it (args_pending) after 500 ms"
+            )
+        );
+        assert_eq!(
+            line(&at_once, &said(Ok(8), Some("tc-9"), true, 21)).as_deref(),
+            Some(
+                "request 7: hosts/host_exec allowed by name after 0 ms; the argument rule would \
+                 allow it under request 8 after 21 ms, call tc-9"
+            )
+        );
+        assert_eq!(
+            line(
+                &refused(HostAuthRefusal::AlreadyUsed, None, true, 500),
+                &at_once
+            )
+            .as_deref(),
+            Some(
+                "request 7: hosts/host_exec refused by name (already_used) after 500 ms; the \
+                 argument rule would allow it after 0 ms, call tc-1"
+            )
+        );
+
+        // The enforced stage has one line, for a wait that ended well.
+        assert_eq!(
+            host_waited_line("host_exec", &waited).as_deref(),
+            Some(
+                "request 7: hosts/host_exec allowed after waiting 13 ms for its announcement, \
+                 call tc-2"
+            )
+        );
+        assert_eq!(host_waited_line("host_exec", &at_once), None);
+        let never = refused(HostAuthRefusal::ArgsMismatch, Some("tc-1"), true, 500);
+        assert_eq!(host_waited_line("host_exec", &never), None);
+
+        // A request that got no task says which turn it named, if any.
+        assert_eq!(
+            host_rule_unfollowed_line("host_exec", Some(7), HostAuthRefusal::ArgsPending),
+            "request 7: hosts/host_exec: the argument rule was not followed past its first look \
+             (args_pending), 16 other requests are being followed"
+        );
     }
 
     /// The stage that only logs must not change what happens. The name rule
@@ -19526,7 +20210,8 @@ done
                     rig.handle
                         .wait_host_rpc("host_exec", named, HostRule::Name, grace)
                         .await
-                        .map(|auth| auth.turn_id)
+                        .map(|grant| grant.auth.turn_id)
+                        .map_err(|refusal| (refusal.reason, refusal.message))
                 });
             }
             let used: Vec<bool> = running

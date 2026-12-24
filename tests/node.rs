@@ -4000,20 +4000,38 @@ impl InfoLog {
         })
     }
 
-    /// The lines that compare the two rules, without what the formatter puts
-    /// in front and with every time as `N ms`.
-    fn rule_lines(&self) -> Vec<String> {
-        self.text()
+    /// The lines about the two rules of a `hosts` request and about its wait
+    /// for its announcement, sorted, without what the formatter puts in
+    /// front and with every time as `N ms`.
+    ///
+    /// Read when no task can still be about to write one: a task that
+    /// follows a request writes within the grace of half a second after the
+    /// request arrived, so this waits longer than that, and then lets the
+    /// tasks that are due run before it reads.
+    async fn rule_lines(&self) -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let mut lines: Vec<String> = self
+            .text()
             .lines()
-            .filter(|line| line.contains("the argument rule would"))
+            .filter(|line| line.contains("the argument rule") || line.contains("its announcement"))
             .map(|line| {
-                let line = &line[line.find("request ").expect("starts with the turn")..];
-                let (head, tail) = line.rsplit_once(" after ").expect("ends with the wait");
-                let ms = tail.strip_suffix(" ms").expect("in ms");
-                assert!(ms.parse::<u64>().is_ok(), "{line}");
-                format!("{head} after N ms")
+                let at = line.find("request ").or_else(|| line.find("hosts/"));
+                let mut times: Vec<&str> =
+                    line[at.expect("names the tool")..].split(" ms").collect();
+                let end = times.pop().unwrap();
+                let mut timeless = String::new();
+                for part in times {
+                    timeless.push_str(part.trim_end_matches(|c: char| c.is_ascii_digit()));
+                    timeless.push_str("N ms");
+                }
+                timeless + end
             })
-            .collect()
+            .collect();
+        lines.sort();
+        lines
     }
 }
 
@@ -4212,15 +4230,15 @@ async fn a_hosts_request_that_its_call_did_not_announce() {
                  interactive human thread turn (SEC-4)"
             );
             assert_eq!(
-                logs.rule_lines(),
+                logs.rule_lines().await,
                 [
                     format!(
-                        "request {turn}: hosts/host_exec allowed; the argument rule would \
-                         refuse it (args_mismatch) after N ms"
+                        "request {turn}: hosts/host_exec allowed by name after N ms; the \
+                         argument rule would refuse it (args_mismatch) after N ms, call call-real"
                     ),
                     format!(
-                        "request {turn}: hosts/host_exec refused (already_used); the argument \
-                         rule would allow it after N ms"
+                        "request {turn}: hosts/host_exec refused by name (already_used) after N \
+                         ms; the argument rule would allow it after N ms, call call-real"
                     ),
                 ]
             );
@@ -4249,7 +4267,7 @@ async fn a_hosts_request_that_its_call_did_not_announce() {
             rig.exec("echo REAL_CANARY", None)
                 .await
                 .expect_err("the call has had its request");
-            assert_eq!(logs.rule_lines(), Vec::<String>::new());
+            assert_eq!(logs.rule_lines().await, Vec::<String>::new());
             let (ran, causes) = rig.audit();
             assert_eq!(ran, 1);
             assert_eq!(causes, ["args_mismatch", "args_mismatch", "already_used"]);
@@ -4299,9 +4317,14 @@ async fn a_push_above_the_limit_matches_no_call() {
                 refusal,
                 format!("the file is larger than the limit of {MAX_HOST_FILE_BYTES} bytes")
             );
-            let lines = logs.rule_lines();
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(lines[0].contains("(args_mismatch)"), "{lines:?}");
+            assert_eq!(
+                logs.rule_lines().await,
+                [format!(
+                    "request {}: hosts/host_push_file allowed by name after N ms; the argument \
+                     rule would refuse it (args_mismatch) after N ms, call call-real",
+                    rig.turn_id
+                )]
+            );
         }
         HostsArgumentCheck::Enforce => assert!(
             refusal.contains("`hosts/host_push_file` call with these arguments"),
@@ -4462,8 +4485,9 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
         .filter(|row| row.outcome == AuditOutcome::Denied)
         .count();
     assert_eq!(refused, 0);
-    // Where the two rules could differ, they did not.
-    assert_eq!(logs.rule_lines(), Vec::<String>::new(), "turn {turn}");
+    // Where the two rules could differ, they did not, and no request came
+    // before its announcement.
+    assert_eq!(logs.rule_lines().await, Vec::<String>::new(), "turn {turn}");
 
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
