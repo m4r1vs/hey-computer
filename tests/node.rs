@@ -3840,10 +3840,12 @@ async fn host_open_url_defaults_to_the_device_the_request_came_from() {
             let NodeRpc::OpenUrl { url } = *rpc else {
                 panic!("unexpected RPC on the phone: {rpc:?}");
             };
+            // What the app sends, not the `Ok` of a computer.
+            let data = serde_json::json!({ "opened": true, "url": url });
             seen.lock().unwrap().push(url);
             let answer = WsClientFrame::NodeRpcResponse {
                 rpc_id,
-                result: Box::new(NodeRpcResult::Ok),
+                result: Box::new(NodeRpcResult::PhoneJson { data }),
             };
             ws.send(WsMessage::Text(
                 serde_json::to_string(&answer).unwrap().into(),

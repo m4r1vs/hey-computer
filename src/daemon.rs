@@ -3273,7 +3273,11 @@ async fn dispatch_request_inner(
                 )
                 .await
             {
-                Ok(crate::protocol::NodeRpcResult::Ok) => Reply::Ok {
+                // A phone answers every request it carries out with `PhoneJson`.
+                Ok(
+                    crate::protocol::NodeRpcResult::Ok
+                    | crate::protocol::NodeRpcResult::PhoneJson { .. },
+                ) => Reply::Ok {
                     message: format!("copied to clipboard on `{}`", target_info.name),
                 },
                 Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
@@ -3348,7 +3352,11 @@ async fn dispatch_request_inner(
                 )
                 .await
             {
-                Ok(crate::protocol::NodeRpcResult::Ok) => Reply::Ok {
+                // A phone answers every request it carries out with `PhoneJson`.
+                Ok(
+                    crate::protocol::NodeRpcResult::Ok
+                    | crate::protocol::NodeRpcResult::PhoneJson { .. },
+                ) => Reply::Ok {
                     message: format!("opened URL on `{}`", target_info.name),
                 },
                 Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
