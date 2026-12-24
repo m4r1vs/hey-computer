@@ -17,7 +17,7 @@ use hey_computer::config::{AutomationAuth, Config, Context as ContextConfig};
 use hey_computer::context::{ContextProvider, SystemContext};
 use hey_computer::daemon;
 use hey_computer::ipc::{self, Client};
-use hey_computer::keyring::DbusKeyringWatcher;
+use hey_computer::keyring::{DbusKeyringWatcher, KeyringWatcher};
 use hey_computer::present::{Presentation, Presenter, Recorder};
 use hey_computer::protocol::{
     AgentState, CallerKind, FailReason, InputSource, QuestionKind, Reply, Request, StatusNoteKind,
@@ -69,6 +69,15 @@ impl Harness {
         probe: Arc<dyn ConnectivityProbe>,
         tweak: impl FnOnce(&mut Config),
     ) -> Self {
+        Self::start_with_deps(script, probe, Arc::new(DbusKeyringWatcher), tweak).await
+    }
+
+    async fn start_with_deps(
+        script: &str,
+        probe: Arc<dyn ConnectivityProbe>,
+        keyring: Arc<dyn KeyringWatcher>,
+        tweak: impl FnOnce(&mut Config),
+    ) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         // Short: a socket path must fit in 108 bytes.
         let dir = std::env::temp_dir().join(format!("hc-t{}-{n}", std::process::id()));
@@ -110,7 +119,7 @@ impl Harness {
                     &socket,
                     presenter,
                     Arc::new(SystemContext),
-                    Arc::new(DbusKeyringWatcher),
+                    keyring,
                     probe,
                     async {
                         let _ = stopped.await;
@@ -6641,6 +6650,243 @@ async fn the_next_turn_of_a_conversation_cancelled_in_the_queue_ends_as_any_othe
         .await
         .unwrap_or_else(|e| panic!("follow-up #{behind} was never answered: {e:#}"));
     assert!(answer(&reply).ends_with("and then this"), "{reply:?}");
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+/// Where in the mock's log it was prompted with `text`, and on which session.
+fn prompt_of(h: &Harness, text: &str) -> (usize, String) {
+    let lines = h.log_lines();
+    let found: Vec<(usize, &String)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("prompt ") && line.contains(text))
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "one prompt with {text:?}:\n{}",
+        lines.join("\n")
+    );
+    let (at, line) = found[0];
+    (at, line.split_whitespace().nth(1).unwrap().to_string())
+}
+
+/// The messages of one conversation were answered one after the other on the
+/// session of that conversation, and by the agent that was started first.
+fn assert_answered_in_turn_by_one_agent(h: &Harness, messages: &[&str]) {
+    let prompts: Vec<(usize, String)> = messages.iter().map(|text| prompt_of(h, text)).collect();
+    let log = h.log_lines().join("\n");
+    for pair in prompts.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "out of order:\n{log}");
+        assert_eq!(pair[0].1, pair[1].1, "not on one session:\n{log}");
+    }
+    assert_eq!(
+        h.log_count("start dir="),
+        1,
+        "the agent was started again:\n{log}"
+    );
+}
+
+async fn held_slot(h: &Harness) -> (u64, Client) {
+    let (holder, client) = ipc::ask_request(&h.socket, &ask_request("slow"))
+        .await
+        .unwrap();
+    h.wait_thread_state(holder, ThreadRunState::Running).await;
+    (holder, client)
+}
+
+async fn give_up_slot(h: &Harness, (holder, mut client): (u64, Client)) {
+    h.cancel_turn(holder).await;
+    let reply = client.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+}
+
+async fn next_reply(client: &mut Client, what: &str, h: &Harness) -> Reply {
+    client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "{what} was never answered: {e:#}\n{}",
+                h.log_lines().join("\n")
+            )
+        })
+}
+
+/// A conversation that is new has no thread while its first turn waits for a
+/// slot, so a second message to it waits in the queue as well. When slots
+/// open one by one, the second must not start beside the first: both would
+/// be prompted on the one session of the conversation.
+async fn two_messages_while_all_slots_are_held(
+    beside_an_unrelated_turn: bool,
+    the_second_interrupts: bool,
+) {
+    let slots = if beside_an_unrelated_turn { 3 } else { 2 };
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |c| {
+        c.threads.max_concurrent = slots;
+    })
+    .await;
+    let unrelated = if beside_an_unrelated_turn {
+        Some(held_slot(&h).await)
+    } else {
+        None
+    };
+    let slot_a = held_slot(&h).await;
+    let slot_b = held_slot(&h).await;
+
+    let (first, mut first_client) = ipc::ask_request(&h.socket, &ask_request("HELD_BACK"))
+        .await
+        .unwrap();
+    h.wait_thread_state(first, ThreadRunState::Queued).await;
+    let mut second_message = follow_up_request("SECOND_MESSAGE", first, false);
+    if let Request::Ask { interrupt, .. } = &mut second_message {
+        *interrupt = the_second_interrupts;
+    }
+    let (second, mut second_client) = ipc::ask_request(&h.socket, &second_message).await.unwrap();
+    h.wait_thread_state(second, ThreadRunState::Queued).await;
+
+    // One slot for the first message, then one that the second could take.
+    give_up_slot(&h, slot_a).await;
+    h.wait_thread_state(first, ThreadRunState::Running).await;
+    give_up_slot(&h, slot_b).await;
+    wait_for_follow_ups_behind(&h, first, 1).await;
+    assert_eq!(h.log_count("SECOND_MESSAGE"), 0);
+
+    delegate_signal(&h.socket, "LET_IT_GO").await;
+    let reply = next_reply(&mut first_client, "the first message", &h).await;
+    assert_eq!(answer(&reply), "held back no more");
+    let reply = next_reply(&mut second_client, "the second message", &h).await;
+    assert!(answer(&reply).ends_with("SECOND_MESSAGE"), "{reply:?}");
+    assert_answered_in_turn_by_one_agent(&h, &["HELD_BACK", "SECOND_MESSAGE"]);
+
+    if let Some((turn, mut client)) = unrelated {
+        // It still runs, and nothing has ended it.
+        h.wait_thread_state(turn, ThreadRunState::Running).await;
+        assert!(client.next(Some(Duration::from_millis(200))).await.is_err());
+        give_up_slot(&h, (turn, client)).await;
+    }
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_message_waits_for_the_first_of_its_conversation_also_when_a_slot_is_free() {
+    two_messages_while_all_slots_are_held(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_messages_to_a_new_conversation_do_not_harm_a_turn_beside_them() {
+    two_messages_while_all_slots_are_held(true, false).await;
+}
+
+/// The second message still waits in the queue when the first starts, and a
+/// third arrives while the first runs. The answers come in the order of the
+/// messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_message_does_not_pass_the_second() {
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |c| {
+        c.threads.max_concurrent = 2;
+    })
+    .await;
+    let slot_a = held_slot(&h).await;
+    let slot_b = held_slot(&h).await;
+    let (first, mut first_client) = ipc::ask_request(&h.socket, &ask_request("HELD_BACK"))
+        .await
+        .unwrap();
+    h.wait_thread_state(first, ThreadRunState::Queued).await;
+    let (second, mut second_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("SECOND_MESSAGE", first, false),
+    )
+    .await
+    .unwrap();
+    h.wait_thread_state(second, ThreadRunState::Queued).await;
+
+    // The other slot stays taken: the second message has none to start in.
+    give_up_slot(&h, slot_a).await;
+    h.wait_thread_state(first, ThreadRunState::Running).await;
+    let (_, mut third_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("THIRD_MESSAGE", first, false))
+            .await
+            .unwrap();
+    // Both wait, wherever: the count is of the queue and of the threads.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.status().await.queued_threads != 2 {
+        assert!(Instant::now() < deadline, "{:?}", h.status().await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    delegate_signal(&h.socket, "LET_IT_GO").await;
+    let reply = next_reply(&mut first_client, "the first message", &h).await;
+    assert_eq!(answer(&reply), "held back no more");
+    let reply = next_reply(&mut second_client, "the second message", &h).await;
+    assert!(answer(&reply).ends_with("SECOND_MESSAGE"), "{reply:?}");
+    let reply = next_reply(&mut third_client, "the third message", &h).await;
+    assert!(answer(&reply).ends_with("THIRD_MESSAGE"), "{reply:?}");
+    assert_answered_in_turn_by_one_agent(&h, &["HELD_BACK", "SECOND_MESSAGE", "THIRD_MESSAGE"]);
+
+    give_up_slot(&h, slot_b).await;
+    assert!(h.status().await.active_threads.is_empty());
+    h.stop().await;
+}
+
+/// With `interrupt` a message steers the turn that runs. A first message
+/// that has not started is not steered by one that waits behind it: the
+/// second is the next of its conversation, as it is behind a queued turn of
+/// a thread that exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_message_that_interrupts_waits_for_a_first_that_had_not_started() {
+    two_messages_while_all_slots_are_held(false, true).await;
+}
+
+/// The default limits, where four turns may run at once: two messages to a
+/// new conversation that both arrive while the keyring is locked are both
+/// called up when it unlocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_messages_sent_while_the_keyring_is_locked_are_answered_one_after_the_other() {
+    use hey_computer::keyring::MockKeyringWatcher;
+
+    let keyring = MockKeyringWatcher::locked();
+    let h = Harness::start_with_deps(
+        CANCELLED_CONVERSATION_SCRIPT,
+        Arc::new(hey_computer::conductor::SystemConnectivityProbe),
+        keyring.clone(),
+        |c| c.agent.wait_for_keyring = true,
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.status().await.agent != AgentState::Locked {
+        assert!(Instant::now() < deadline, "{:?}", h.status().await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (first, mut first_client) = ipc::ask_request(&h.socket, &ask_request("HELD_BACK"))
+        .await
+        .unwrap();
+    let (second, mut second_client) = ipc::ask_request(
+        &h.socket,
+        &follow_up_request("SECOND_MESSAGE", first, false),
+    )
+    .await
+    .unwrap();
+    h.wait_thread_state(first, ThreadRunState::Queued).await;
+    h.wait_thread_state(second, ThreadRunState::Queued).await;
+    assert!(
+        !h.log.exists(),
+        "the agent started while the keyring was locked"
+    );
+    // Within the time that a person's request waits for the unlock.
+    keyring.unlock();
+
+    wait_for_follow_ups_behind(&h, first, 1).await;
+    assert_eq!(h.log_count("SECOND_MESSAGE"), 0);
+    delegate_signal(&h.socket, "LET_IT_GO").await;
+    let reply = next_reply(&mut first_client, "the first message", &h).await;
+    assert_eq!(answer(&reply), "held back no more");
+    let reply = next_reply(&mut second_client, "the second message", &h).await;
+    assert!(answer(&reply).ends_with("SECOND_MESSAGE"), "{reply:?}");
+    assert_answered_in_turn_by_one_agent(&h, &["HELD_BACK", "SECOND_MESSAGE"]);
     assert!(h.status().await.active_threads.is_empty());
     h.stop().await;
 }

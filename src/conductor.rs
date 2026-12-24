@@ -771,6 +771,9 @@ pub struct Ask {
     saw_side_effect_on_failed_wake: bool,
     /// Peer `QueuedItem::Note` messages drained while recovering from an offline pause.
     pending_network_resume_notes: Vec<InboxMessage>,
+    /// Made by the daemon to wake a thread for a note
+    /// (`build_internal_wakeup_ask`), not sent by a client.
+    wakeup: bool,
 }
 
 impl Ask {
@@ -780,6 +783,19 @@ impl Ask {
 
     fn is_caller(&self) -> bool {
         self.caller.is_some()
+    }
+
+    /// Whether this is a message to its conversation, which can wait behind
+    /// a turn of it as a follow-up. What the daemon queues itself is none: a
+    /// wakeup for a note, a retry on the deep profile, and a turn that was
+    /// parked or cut off and goes on. A turn that moved to another
+    /// conversation is a message to that one (`handle_attached_turn`).
+    fn is_message(&self) -> bool {
+        !self.wakeup
+            && !self.escalated_once
+            && self.wait_resumes == 0
+            && self.network_recovery_attempts == 0
+            && self.continuation_prompt.is_none()
     }
 }
 
@@ -2614,6 +2630,7 @@ impl Handle {
             continuation_delivered_session: None,
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
+            wakeup: false,
         };
         if depth_denied {
             let message = format!(
@@ -5109,6 +5126,103 @@ impl Conductor {
         self.publish_thread_state();
     }
 
+    /// Put the messages that wait in the queue behind the turn of their
+    /// conversation that runs or is parked, as follow-ups to it.
+    ///
+    /// `enqueue_thread_ask` puts a message that comes behind a queued turn of
+    /// its conversation into the thread. A conversation that is new, or whose
+    /// thread was given up, has no thread while its first turn waits, so its
+    /// messages all wait in the queue. Launched from there one after the
+    /// other, each as a slot opens, they would be prompted on the one session
+    /// of the conversation at the same time, and the second subscription to
+    /// that session ends the first turn as if the agent had exited.
+    ///
+    /// So as soon as one of them runs, the others wait in its thread in the
+    /// order they were accepted, as they would had they come a moment later.
+    /// None is taken for the answer to a question of the turn: it was written
+    /// before the turn could ask one.
+    ///
+    /// One with `interrupt` goes before the others that wait there and does
+    /// not steer the turn, which is what `enqueue_thread_ask` does with it
+    /// behind a queued turn. Steering here would send the cancel right behind
+    /// the prompt, and nothing measured says that the agent keeps a cancel
+    /// that comes then.
+    ///
+    /// Only messages are moved (`Ask::is_message`). What the daemon queues
+    /// itself is at no time in the queue beside a turn of its conversation,
+    /// and is launched as it is.
+    async fn route_messages_behind_their_turn(&mut self) {
+        let behind_its_turn = |threads: &HashMap<u64, LiveThread>, ask: &Ask| {
+            ask.is_message()
+                && threads
+                    .get(&ask.conversation_id)
+                    .is_some_and(|thread| thread.running.is_some() || thread.suspended.is_some())
+        };
+        if !self
+            .thread_queue
+            .iter()
+            .any(|ask| behind_its_turn(&self.threads, ask))
+        {
+            return;
+        }
+        let mut behind = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.thread_queue.len());
+        while let Some(ask) = self.thread_queue.pop_front() {
+            if behind_its_turn(&self.threads, &ask) {
+                behind.push(ask);
+            } else {
+                remaining.push_back(ask);
+            }
+        }
+        self.thread_queue = remaining;
+
+        for ask in behind {
+            let conv_id = ask.conversation_id;
+            tracing::info!(
+                "thread #{conv_id} turn #{}: waits behind the turn of its conversation",
+                ask.id
+            );
+            let Some(LiveThread {
+                running: Some(running),
+                inbox,
+                ..
+            }) = self.threads.get_mut(&conv_id)
+            else {
+                // Parked, or was until a message before this one ended that:
+                // the way of any message that comes now.
+                self.enqueue_thread_ask(ask).await;
+                continue;
+            };
+            let message = InboxMessage {
+                at_ms: store::unix_timestamp_ms(),
+                from: "user".to_string(),
+                text: ask.text.clone(),
+            };
+            if let Ok(mut snap) = running.handles.snapshot.lock() {
+                snap.queued_messages.push(message.clone());
+                snap.broadcast_all_streams(|_| Reply::InboxQueued {
+                    conversation_id: conv_id,
+                    message: message.clone(),
+                });
+            }
+            let at = if ask.interrupt {
+                0
+            } else {
+                // A thread that was made for a note may hold a message
+                // already, one that came after this one.
+                inbox
+                    .iter()
+                    .position(|item| {
+                        matches!(item, QueuedItem::UserFollowUp(later)
+                            if !later.interrupt && later.id > ask.id)
+                    })
+                    .unwrap_or(inbox.len())
+            };
+            inbox.insert(at, QueuedItem::UserFollowUp(Box::new(ask)));
+        }
+        self.publish_thread_state();
+    }
+
     async fn dispatch_ready(&mut self) {
         self.evict_cancelled_queued();
         if self.stop.reason().is_some() {
@@ -5155,6 +5269,9 @@ impl Conductor {
             // In the loop: a turn that `launch_ask` ends before it runs leaves
             // its thread like one that was cancelled in the queue.
             self.requeue_stranded_follow_ups();
+            // In the loop as well: the turn that `launch_ask` has just started
+            // is the one that the other messages of its conversation wait for.
+            self.route_messages_behind_their_turn().await;
             let can_restricted = self.restricted_active.len()
                 < self.config.notifications.max_concurrent
                 && !self.restricted_queue.is_empty();
@@ -7124,6 +7241,7 @@ impl Conductor {
             continuation_delivered_session: None,
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
+            wakeup: true,
         })
     }
 
@@ -14053,6 +14171,7 @@ mod tests {
             continuation_delivered_session: None,
             saw_side_effect_on_failed_wake: false,
             pending_network_resume_notes: Vec::new(),
+            wakeup: false,
         }
     }
 
@@ -18469,5 +18588,209 @@ done
         end(&mut conductor, held_elsewhere);
         conductor.evict_cancelled_queued();
         assert!(marked_as_cancelled(&handle).is_empty());
+    }
+
+    /// A message that was accepted and waits in the queue, as one does whose
+    /// conversation had no thread when it came.
+    fn message_in_the_queue(
+        handle: &Handle,
+        conductor: &mut Conductor,
+        params: AskParams,
+        change: impl FnOnce(&mut Ask),
+    ) -> u64 {
+        let id = handle.ask(params, Sink::Present).unwrap();
+        let mut ask = take_ask(conductor);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        change(&mut ask);
+        conductor.thread_queue.push_back(ask);
+        conductor.publish_thread_state();
+        id
+    }
+
+    fn queued_for_a_person(handle: &Handle) -> usize {
+        handle.shared.lock().unwrap().human_queued_threads
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_beside_the_turn_of_its_conversation_waits_in_its_thread() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        handles.is_needs_attention.store(true, Ordering::Release);
+        let to = |text: &str| thread_params(text, Actor::Human, Some(turn));
+
+        let second = message_in_the_queue(&handle, &mut conductor, to("second"), |_| {});
+        let elsewhere = message_in_the_queue(
+            &handle,
+            &mut conductor,
+            thread_params("elsewhere", Actor::Human, None),
+            |_| {},
+        );
+        let third = message_in_the_queue(&handle, &mut conductor, to("third"), |_| {});
+        assert_eq!(queued_for_a_person(&handle), 3);
+
+        conductor.route_messages_behind_their_turn().await;
+        // In the order they came, and none as the answer to the question
+        // that the turn asks by now.
+        assert_eq!(queued_turns(&conductor), vec![elsewhere]);
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![second, third]);
+        assert!(handles.is_needs_attention.load(Ordering::Acquire));
+        assert!(!handles.steer_flag.load(Ordering::SeqCst));
+        assert_eq!(ask.token.reason(), None);
+        // They count as before, and a cancel finds each where it is now.
+        assert_eq!(queued_for_a_person(&handle), 3);
+        assert_eq!(
+            registered_turns(&handle),
+            vec![turn, second, elsewhere, third]
+        );
+        assert_eq!(
+            handle.cancel(Some(third), FailReason::Cancelled),
+            Some(third)
+        );
+        conductor.evict_cancelled_queued();
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![second]);
+        assert_eq!(handle.cancel(Some(cid), FailReason::Cancelled), Some(cid));
+        conductor.evict_cancelled_queued();
+        assert!(waiting_in_thread(&conductor, cid).is_empty());
+        assert_eq!(registered_turns(&handle), vec![turn, elsewhere]);
+        assert_eq!(queued_for_a_person(&handle), 1);
+    }
+
+    #[tokio::test]
+    async fn a_message_moved_into_a_thread_goes_before_what_came_after_it() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        let to = |text: &str| thread_params(text, Actor::Human, Some(turn));
+
+        // The thread holds a note and a message that came after the one in
+        // the queue, as a thread does that was made for the note.
+        let earlier = message_in_the_queue(&handle, &mut conductor, to("earlier"), |_| {});
+        let later = accept_and_enqueue(&handle, &mut conductor, to("later")).await;
+        conductor
+            .threads
+            .get_mut(&cid)
+            .unwrap()
+            .inbox
+            .push_front(wake_note("a note"));
+        conductor.route_messages_behind_their_turn().await;
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![earlier, later]);
+        assert!(matches!(
+            conductor.threads[&cid].inbox[0],
+            QueuedItem::Note { .. }
+        ));
+
+        // With `interrupt` it is the next, and the turn that has just started
+        // is not steered.
+        let steering = message_in_the_queue(
+            &handle,
+            &mut conductor,
+            AskParams {
+                interrupt: true,
+                ..to("now this")
+            },
+            |_| {},
+        );
+        conductor.route_messages_behind_their_turn().await;
+        assert!(matches!(
+            &conductor.threads[&cid].inbox[0],
+            QueuedItem::UserFollowUp(first) if first.id == steering
+        ));
+        assert!(!handles.steer_flag.load(Ordering::SeqCst));
+        assert_eq!(ask.token.reason(), None);
+        assert_eq!(
+            waiting_in_thread(&conductor, cid),
+            vec![steering, earlier, later]
+        );
+        assert!(queued_turns(&conductor).is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_the_daemon_queues_itself_is_not_moved_as_a_message() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, _handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        let to = |text: &str| thread_params(text, Actor::Human, Some(turn));
+
+        let wakeup = conductor
+            .build_internal_wakeup_ask(cid, "[Message from thread:#9]: hello".to_string(), 1)
+            .unwrap();
+        let wakeup_id = wakeup.id;
+        conductor.thread_queue.push_back(wakeup);
+        let retry = message_in_the_queue(&handle, &mut conductor, to("retry"), |ask| {
+            ask.escalated_once = true;
+        });
+        let resumed = message_in_the_queue(&handle, &mut conductor, to("resumed"), |ask| {
+            ask.continuation_prompt = Some("the sessions ended".to_string());
+            ask.wait_resumes = 1;
+        });
+        let recovered = message_in_the_queue(&handle, &mut conductor, to("recovered"), |ask| {
+            ask.network_recovery_attempts = 1;
+        });
+
+        conductor.route_messages_behind_their_turn().await;
+        assert_eq!(
+            queued_turns(&conductor),
+            vec![wakeup_id, retry, resumed, recovered]
+        );
+        assert!(conductor.threads[&cid].inbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_automated_message_moved_into_a_thread_keeps_its_mark() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, _handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+
+        let automated = message_in_the_queue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Automated, Some(turn)),
+            |_| {},
+        );
+        assert_eq!(coding_refused_by(&handle), Some(automated));
+        conductor.route_messages_behind_their_turn().await;
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![automated]);
+        assert_eq!(coding_refused_by(&handle), Some(automated));
+
+        // The turn that reads it is automated from then on, as with any
+        // automated follow-up.
+        assert_eq!(conductor.drain_thread_inbox(cid, true).len(), 1);
+        assert_eq!(registered_turns(&handle), vec![turn]);
+        assert_eq!(coding_refused_by(&handle), Some(turn));
+        end(&mut conductor, ask);
+        assert_eq!(coding_refused_by(&handle), None);
+    }
+
+    #[tokio::test]
+    async fn a_message_queued_beside_a_parked_turn_waits_in_its_thread() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        let thread = conductor.threads.get_mut(&cid).unwrap();
+        thread.running = None;
+        thread.suspended = Some(SuspendedTurn {
+            ask,
+            used_profile: None,
+            started: Instant::now(),
+            waiting_for: WaitSet::default(),
+            accumulated_icons: Vec::new(),
+            accumulated_notes: Vec::new(),
+            snapshot: handles.snapshot,
+            watcher_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+        });
+        conductor.publish_thread_state();
+
+        let message = message_in_the_queue(
+            &handle,
+            &mut conductor,
+            thread_params("more", Actor::Human, Some(turn)),
+            |_| {},
+        );
+        conductor.route_messages_behind_their_turn().await;
+        assert!(queued_turns(&conductor).is_empty());
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![message]);
+        assert!(conductor.threads[&cid].suspended.is_some());
+        assert_eq!(registered_turns(&handle), vec![turn, message]);
     }
 }
