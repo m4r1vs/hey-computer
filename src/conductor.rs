@@ -857,16 +857,19 @@ impl Ask {
     /// wakeup for a note, a retry on the deep profile, and a turn that was
     /// parked or cut off and goes on.
     ///
-    /// A turn that moved to another conversation is queued there as a
-    /// message (`handle_attached_turn`). It is one here unless it had been
-    /// parked or cut off before it moved: it keeps those counts, and so is
-    /// launched as it is.
+    /// The last is known by the continuation it carries, and not by the
+    /// counts of how often it went on, which stay with a turn for good. Both
+    /// places that queue such a turn give it a continuation:
+    /// `handle_wait_ready` writes one, and `handle_wait_network_recovered`
+    /// gives it the last one again, which is there because only a turn that
+    /// went on from a wait before is parked for the network
+    /// (`handle_finished`). `launch_ask` takes the continuation when the turn
+    /// starts. So a turn that went on, ran, and then moved to another
+    /// conversation (`handle_attached_turn`) carries none. It is a message
+    /// there, and told by its counts it would be launched beside the first
+    /// turn of that conversation.
     fn is_message(&self) -> bool {
-        !self.wakeup
-            && !self.escalated_once
-            && self.wait_resumes == 0
-            && self.network_recovery_attempts == 0
-            && self.continuation_prompt.is_none()
+        !self.wakeup && !self.escalated_once && self.continuation_prompt.is_none()
     }
 }
 
@@ -20109,7 +20112,12 @@ done
             ask.continuation_prompt = Some("the sessions ended".to_string());
             ask.wait_resumes = 1;
         });
+        // As `handle_wait_network_recovered` queues it: with the continuation
+        // of the wait that it went on from before it was cut off.
         let recovered = message_in_the_queue(&handle, &mut conductor, to("recovered"), |ask| {
+            ask.last_continuation = Some("the sessions ended".to_string());
+            ask.continuation_prompt = ask.last_continuation.clone();
+            ask.wait_resumes = 1;
             ask.network_recovery_attempts = 1;
         });
 
@@ -20278,5 +20286,45 @@ done
             send_note(&mut conductor, sender.id, second + 100).await,
             Err(format!("target thread #{} not found", second + 100))
         );
+    }
+
+    /// A turn that went on from a wait keeps the counts of that for as long
+    /// as it lives. Moved to another conversation it is a message there, and
+    /// must not be launched beside the first turn of that conversation.
+    #[tokio::test]
+    async fn a_turn_that_went_on_and_then_moved_waits_behind_the_turn_of_its_new_conversation() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        // The first turn of a conversation waits in the queue, with no thread.
+        let first = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("first", Actor::Human, None),
+        )
+        .await;
+
+        // The first turn of another conversation was parked and went on, was
+        // cut off and went on again. `launch_ask` took its continuation each
+        // time, and the turn ran until it asked to be moved.
+        let moved = handle
+            .ask(thread_params("moves", Actor::Human, None), Sink::Present)
+            .unwrap();
+        let mut ask = take_ask(&mut conductor);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        ask.last_continuation = Some("the sessions ended".to_string());
+        ask.wait_resumes = 1;
+        ask.network_recovery_attempts = 1;
+        assert!(ask.continuation_prompt.is_none());
+        conductor.handle_attached_turn(ask, first).await;
+        assert_eq!(queued_turns(&conductor), vec![first, moved]);
+
+        // The first turn of its new conversation runs.
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        let handles = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        conductor
+            .threads
+            .insert(first, running_thread(&ask, handles));
+        conductor.route_messages_behind_their_turn().await;
+        assert!(queued_turns(&conductor).is_empty());
+        assert_eq!(waiting_in_thread(&conductor, first), vec![moved]);
     }
 }
