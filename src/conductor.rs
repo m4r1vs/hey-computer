@@ -1251,8 +1251,9 @@ impl CodingDenied {
     }
 }
 
-/// The interactive human thread turns that run, for a coding request that
-/// says it comes from an agent turn and names none.
+/// The interactive human thread turns that a coding request can be from
+/// which says it comes from an agent turn and names none
+/// (`Shared::sole_human_turn`).
 enum SoleHumanTurn<'a> {
     None,
     One(&'a ActiveTurnAuth),
@@ -1533,8 +1534,13 @@ impl Shared {
             .min_by_key(|turn| turn.turn_id())
     }
 
-    fn sole_human_turn(&self) -> SoleHumanTurn<'_> {
-        let eligible: Vec<&ActiveTurnAuth> = self
+    /// A turn that waits for the answer to its question is not at work, and
+    /// is left out: a question that stays open in one thread must not make a
+    /// request from another thread ambiguous. With `or_waiting` such turns
+    /// count when no turn is at work, so that a request still finds the turn
+    /// it can only be from.
+    fn sole_human_turn(&self, or_waiting: bool) -> SoleHumanTurn<'_> {
+        let (waiting, at_work): (Vec<&ActiveTurnAuth>, Vec<&ActiveTurnAuth>) = self
             .human_host_auth
             .iter()
             .filter(|t| {
@@ -1545,7 +1551,16 @@ impl Shared {
                     && t.lane == Lane::Thread
                     && t.turn_id > 0
             })
-            .collect();
+            .partition(|t| {
+                self.needs_attention
+                    .get(&t.conversation_id)
+                    .is_some_and(|question| question.turn_id == t.turn_id)
+            });
+        let eligible = if at_work.is_empty() && or_waiting {
+            waiting
+        } else {
+            at_work
+        };
         match eligible.as_slice() {
             [] => SoleHumanTurn::None,
             [only] => SoleHumanTurn::One(only),
@@ -2998,8 +3013,9 @@ impl Handle {
     /// that decides, so the caller does not look it up again: a second look
     /// could see other turns than the decision did. A request that says it
     /// comes from an agent turn and names none is tied to the one interactive
-    /// human turn that runs. With several it is refused, since any choice
-    /// would be a guess at which turn's cancel stops the session.
+    /// human turn that is at work, or, when none is, to the one that waits
+    /// for an answer to its question. With several it is refused, since any
+    /// choice would be a guess at which turn's cancel stops the session.
     pub fn authorize_coding_turn(
         &self,
         parent_turn_id: Option<u64>,
@@ -3019,7 +3035,7 @@ impl Handle {
         if !from_agent_turn {
             return Ok(NodeExecAuth::direct_human_coding());
         }
-        match shared.sole_human_turn() {
+        match shared.sole_human_turn(true) {
             SoleHumanTurn::One(turn) => Ok(NodeExecAuth {
                 turn_id: turn.turn_id,
                 conversation_id: turn.conversation_id,
@@ -3039,10 +3055,10 @@ impl Handle {
 
     /// The same for an enrolled device, whose request is a person's own and
     /// needs no turn. Only a request that names a turn, or says it comes from
-    /// an agent turn while exactly one interactive human turn runs, is tied
-    /// to that turn and then held to the rules of [`Self::authorize_coding_turn`].
-    /// With several such turns the session starts untied, and the second
-    /// value says so for the client.
+    /// an agent turn while exactly one interactive human turn is at work, is
+    /// tied to that turn and then held to the rules of
+    /// [`Self::authorize_coding_turn`]. With several such turns the session
+    /// starts untied, and the second value says so for the client.
     pub fn authorize_device_coding_turn(
         &self,
         parent_turn_id: Option<u64>,
@@ -3061,7 +3077,7 @@ impl Handle {
                 .authorize_named_coding_turn(tid)
                 .map(|auth| (auth, None));
         }
-        match shared.sole_human_turn() {
+        match shared.sole_human_turn(false) {
             SoleHumanTurn::One(turn) => shared
                 .authorize_named_coding_turn(turn.turn_id)
                 .map(|auth| (auth, None)),
@@ -17851,5 +17867,53 @@ done
         .await;
         assert_eq!(waiting_in_thread(&conductor, cid), vec![automated]);
         assert_eq!(registered_turns(&handle), vec![turn, automated]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_waits_for_an_answer_does_not_make_a_request_ambiguous() {
+        use crate::protocol::DIRECT_HUMAN_CODING_TURN_ID;
+
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        register_active_host_auth(&handle, 101, 10, Actor::Human, Lane::Thread, &running);
+        register_active_host_auth(&handle, 102, 11, Actor::Human, Lane::Thread, &running);
+        let asks_its_question = |conversation_id: u64, turn_id: u64| {
+            handle.shared.lock().unwrap().needs_attention.insert(
+                conversation_id,
+                SharedNeedsAttention {
+                    turn_id,
+                    actor: Actor::Human,
+                },
+            );
+        };
+        let local = || handle.authorize_coding_turn(None, true);
+        let device = || handle.authorize_device_coding_turn(None, true);
+
+        // One thread has asked its question and waits. The request can only
+        // be from the other one.
+        asks_its_question(10, 101);
+        assert_eq!(local().unwrap().turn_id, 102);
+        assert_eq!(device().unwrap(), (local().unwrap(), None));
+
+        // Both wait, and none is at work. On the local socket a request from
+        // an agent turn needs a turn: one of these, and which is a guess. A
+        // device needs none.
+        asks_its_question(11, 102);
+        let denied = local().unwrap_err();
+        assert!(denied.message.contains("[101, 102]"), "{denied:?}");
+        let (auth, warning) = device().unwrap();
+        assert_eq!(auth.turn_id, DIRECT_HUMAN_CODING_TURN_ID);
+        assert_eq!(warning, None);
+
+        // The only turn waits: on the local socket it is that turn.
+        handle.shared.lock().unwrap().human_host_auth.truncate(1);
+        assert_eq!(local().unwrap().turn_id, 101);
+        assert_eq!(device().unwrap().0.turn_id, DIRECT_HUMAN_CODING_TURN_ID);
+
+        // The questions are answered: two turns are at work again.
+        register_active_host_auth(&handle, 102, 11, Actor::Human, Lane::Thread, &running);
+        handle.shared.lock().unwrap().needs_attention.clear();
+        assert!(local().unwrap_err().message.contains("--turn-id"));
+        assert!(device().unwrap().1.is_some());
     }
 }
