@@ -3554,7 +3554,23 @@ async fn sandbox_coding_lifecycle_pty_takeover_and_cancel_cascade() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // The request below names this turn, and a turn authorizes nothing
+    // before it runs. So wait for that, not for a while.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = daemon_status(&h.socket).await;
+            if status
+                .active_threads
+                .iter()
+                .any(|t| t.turn_id == parent_turn_id && t.status == ThreadRunState::Running)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parent turn did not start running");
 
     let hold_gate = tmp_dir.join("never-exists.gate");
     let sb2 = match ipc::request(

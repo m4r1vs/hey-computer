@@ -1999,6 +1999,9 @@ async fn background_tasks_queue_fifo_respect_max_queued_and_cancel_by_id() {
     )
     .await
     .unwrap();
+    // The daemon takes an ask in and puts it in the queue in two steps, and
+    // counts it in neither in between. So wait for the row, not for the id.
+    h.wait_thread_state(bg2, ThreadRunState::Queued).await;
     let st = h.status().await;
     assert_eq!(
         st.active_threads
