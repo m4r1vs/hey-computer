@@ -4,6 +4,7 @@ import io.github.m4r1vs.heycomputer.control.LocalAction
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
@@ -811,8 +812,11 @@ class AssistantOverlayControllerTest {
         override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> =
             error("Not implemented in fake")
 
-        override suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>> =
-            error("Not implemented in fake")
+        override suspend fun fetchConversation(
+            conversationId: Long,
+            before: Long?,
+            limit: Long,
+        ): Result<LoadedTurns> = error("Not implemented in fake")
 
         override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> =
             error("Not implemented in fake")

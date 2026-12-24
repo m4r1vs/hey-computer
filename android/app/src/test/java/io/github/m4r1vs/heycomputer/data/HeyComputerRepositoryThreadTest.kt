@@ -23,7 +23,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import mockwebserver3.MockResponse
@@ -107,18 +106,24 @@ class HeyComputerRepositoryThreadTest {
         )
     }
 
-    /** Without the flag the server stops at the turn with the given id, which is the first one. */
+    /** The id is that of the first turn, so a request that ends there would leave out all others. */
     @Test
-    fun asksForTheWholeConversation() = runBlocking {
-        reply = Reply.Conversation(turns = emptyList())
+    fun asksForAPageOfTheWholeConversation() = runBlocking {
+        reply = Reply.Conversation(turns = emptyList(), hasMore = true)
         val repository = repository()
         withTimeout(10_000) { repository.connected() }
-        assertTrue(withTimeout(10_000) { repository.fetchConversation(7L) }.isSuccess)
+        val page = withTimeout(10_000) { repository.fetchConversation(7L) }.getOrThrow()
+        assertTrue(page.hasMore)
+        assertEquals(
+            """{"type":"conversation_get","id":7,"limit":20}""",
+            requests.poll(5, TimeUnit.SECONDS).toString(),
+        )
 
-        val request = requests.poll(5, TimeUnit.SECONDS)!!
-        assertEquals("conversation_get", request.getValue("type").jsonPrimitive.content)
-        assertEquals("7", request.getValue("id").jsonPrimitive.content)
-        assertEquals(true, request["include_hidden"]?.jsonPrimitive?.booleanOrNull)
+        withTimeout(10_000) { repository.fetchConversation(7L, before = 40L) }.getOrThrow()
+        assertEquals(
+            """{"type":"conversation_get","id":7,"before":40,"limit":20}""",
+            requests.poll(5, TimeUnit.SECONDS).toString(),
+        )
     }
 
     @Test

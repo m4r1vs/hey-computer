@@ -2720,8 +2720,28 @@ pub fn conversation_turns(
     include_later: bool,
     max_turns: usize,
 ) -> Result<Vec<TurnRecord>> {
+    conversation_page(state_dir, target_id, include_later, None, max_turns).map(|page| page.turns)
+}
+
+/// Part of a conversation, `id ASC`.
+#[derive(Debug, Clone, Default)]
+pub struct ConversationPage {
+    pub turns: Vec<TurnRecord>,
+    /// There are older turns than these.
+    pub has_more: bool,
+}
+
+/// [`conversation_turns`], of which only the newest `max_turns` (`0` = all) with an id below
+/// `before`. The rest is not read.
+pub fn conversation_page(
+    state_dir: &Path,
+    target_id: u64,
+    include_later: bool,
+    before: Option<u64>,
+    max_turns: usize,
+) -> Result<ConversationPage> {
     let Some(conn) = open_reader_connection(state_dir)? else {
-        return Ok(Vec::new());
+        return Ok(ConversationPage::default());
     };
     let target_meta: Option<(i64, i64)> = conn
         .query_row(
@@ -2731,12 +2751,20 @@ pub fn conversation_turns(
         )
         .optional()?;
     let Some((root_cid, hidden_val)) = target_meta else {
-        return Ok(Vec::new());
+        return Ok(ConversationPage::default());
     };
-    let upper = if include_later {
+    let last = if include_later {
         i64::MAX
     } else {
         target_id as i64
+    };
+    let upper = before.map_or(last, |id| {
+        last.min(i64::try_from(id).unwrap_or(i64::MAX).saturating_sub(1))
+    });
+    // One more than asked for tells whether there are more. A negative limit is none in SQLite.
+    let row_limit = match max_turns {
+        0 => -1,
+        max => i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1),
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT {TURN_COLUMNS}
@@ -2745,18 +2773,17 @@ pub fn conversation_turns(
            AND id <= ?2
            AND status = 'completed'
            AND hidden = ?3
-         ORDER BY id ASC"
+         ORDER BY id DESC
+         LIMIT ?4"
     ))?;
-    let rows = stmt.query_map(params![root_cid, upper, hidden_val], row_to_turn)?;
-    let mut turns = Vec::new();
-    for row in rows {
-        turns.push(row?);
+    let rows = stmt.query_map(params![root_cid, upper, hidden_val, row_limit], row_to_turn)?;
+    let mut turns = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = max_turns > 0 && turns.len() > max_turns;
+    if has_more {
+        turns.truncate(max_turns);
     }
-    if max_turns > 0 && turns.len() > max_turns {
-        let skip = turns.len() - max_turns;
-        turns.drain(0..skip);
-    }
-    Ok(turns)
+    turns.reverse();
+    Ok(ConversationPage { turns, has_more })
 }
 
 /// Project scope for [`query_distill_candidates`].
@@ -7874,6 +7901,20 @@ mod tests {
         assert_eq!(thread[1].id, 2);
         assert_eq!(thread[1].widgets, vec![widget]);
         assert_eq!(thread[2].id, 20);
+
+        let page = |include_later, before, max| {
+            let page = conversation_page(&dir, 1, include_later, before, max).unwrap();
+            let ids = page.turns.iter().map(|t| t.id).collect::<Vec<_>>();
+            (ids, page.has_more)
+        };
+        assert_eq!(page(true, None, 0), (vec![1, 2, 20], false));
+        assert_eq!(page(true, None, 3), (vec![1, 2, 20], false));
+        assert_eq!(page(true, None, 2), (vec![2, 20], true));
+        assert_eq!(page(true, Some(2), 2), (vec![1], false));
+        assert_eq!(page(true, Some(20), 1), (vec![2], true));
+        assert_eq!(page(true, Some(1), 2), (vec![], false));
+        assert_eq!(page(true, Some(0), 2), (vec![], false));
+        assert_eq!(page(false, None, 0), (vec![1], false));
 
         let cands =
             query_distill_candidates(&dir, Some(now - 10_000), 50, &DistillScope::All).unwrap();

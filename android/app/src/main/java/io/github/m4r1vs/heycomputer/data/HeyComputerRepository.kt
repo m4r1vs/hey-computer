@@ -70,7 +70,12 @@ interface HeyComputerBackend {
 
     suspend fun fetchHistoryFeed(limit: Long = 50): Result<Reply.HistoryFeed>
 
-    suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>>
+    /** The newest [limit] completed turns, of those older than the turn [before] if it is given. */
+    suspend fun fetchConversation(
+        conversationId: Long,
+        before: Long? = null,
+        limit: Long = LoadedTurns.PAGE_SIZE,
+    ): Result<LoadedTurns>
 
     suspend fun fetchTurn(turnId: Long): Result<TurnRecord?>
 
@@ -337,12 +342,16 @@ class HeyComputerRepository(
             }
         }
 
-    // Without `includeHidden` the server stops at the turn with this id, which is the first one of the
-    // conversation. Hidden turns never come back for a visible one.
-    override suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>> =
-        singleReplyRequest(Request.ConversationGet(id = conversationId, includeHidden = true)) { reply ->
+    override suspend fun fetchConversation(
+        conversationId: Long,
+        before: Long?,
+        limit: Long,
+    ): Result<LoadedTurns> =
+        singleReplyRequest(
+            Request.ConversationGet(id = conversationId, before = before, limit = limit),
+        ) { reply ->
             when (reply) {
-                is Reply.Conversation -> Result.success(reply.turns)
+                is Reply.Conversation -> Result.success(LoadedTurns(reply.turns, reply.hasMore))
                 is Reply.Error -> Result.failure(IOException(reply.message))
                 is Reply.Failed -> Result.failure(IOException(reply.message))
                 else -> Result.failure(IOException("Unexpected reply type: $reply"))

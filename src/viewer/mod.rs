@@ -11222,8 +11222,12 @@ date: 2026-12-07
                     Request::ConversationGet { id: 1 | 2, .. } => Reply::Conversation {
                         // Mirrors `store::conversation_turns`, which returns completed turns only.
                         turns: vec![t1_bg.clone()],
+                        has_more: false,
                     },
-                    Request::ConversationGet { .. } => Reply::Conversation { turns: Vec::new() },
+                    Request::ConversationGet { .. } => Reply::Conversation {
+                        turns: Vec::new(),
+                        has_more: false,
+                    },
                     Request::HistoryFeed { .. } => Reply::HistoryFeed {
                         now_ms,
                         items: vec![HistoryItem {

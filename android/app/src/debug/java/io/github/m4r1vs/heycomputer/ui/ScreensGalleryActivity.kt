@@ -17,6 +17,7 @@ import io.github.m4r1vs.heycomputer.MainRoute
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
 import io.github.m4r1vs.heycomputer.ui.main.CardStack
@@ -185,9 +186,14 @@ private object GalleryBackend : HeyComputerBackend {
         )
     }
 
-    override suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>> {
+    override suspend fun fetchConversation(
+        conversationId: Long,
+        before: Long?,
+        limit: Long,
+    ): Result<LoadedTurns> {
         delay(NETWORK_MS)
-        return Result.success(threads[conversationId].orEmpty().toList())
+        val turns = threads[conversationId].orEmpty().filter { before == null || it.id < before }
+        return Result.success(LoadedTurns(turns.takeLast(limit.toInt()), hasMore = turns.size > limit))
     }
 
     override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> =

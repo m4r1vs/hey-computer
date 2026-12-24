@@ -2633,12 +2633,13 @@ async fn recall_cmd(
                 let mut turns = match transport
                     .request(&Request::ConversationGet {
                         id: target_id,
-                        include_hidden: true,
+                        include_later: true,
+                        before: None,
                         limit: None,
                     })
                     .await?
                 {
-                    Reply::Conversation { turns } => turns,
+                    Reply::Conversation { turns, .. } => turns,
                     other => return unexpected(other),
                 };
                 if turns.is_empty()

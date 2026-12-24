@@ -69,6 +69,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -81,6 +82,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
@@ -127,7 +129,13 @@ fun ThreadDetailScreen(
     var attachedHere by remember(conversationId) { mutableStateOf(false) }
     var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
-    var turns by remember(conversationId) { mutableStateOf<List<TurnRecord>>(emptyList()) }
+    var loaded by remember(conversationId) { mutableStateOf(LoadedTurns()) }
+    val turns = loaded.turns
+    // So that a recreated activity finds the turn it was scrolled to.
+    var loadedCount by rememberSaveable(conversationId) { mutableStateOf(0) }
+    LaunchedEffect(turns.size) { if (turns.isNotEmpty()) loadedCount = turns.size }
+    var isLoadingOlder by remember(conversationId) { mutableStateOf(false) }
+    var olderFailed by remember(conversationId) { mutableStateOf(false) }
     var isLoading by remember(conversationId) { mutableStateOf(effectiveConversationId != null) }
     var loadError by remember(conversationId) { mutableStateOf<String?>(null) }
 
@@ -188,7 +196,7 @@ fun ThreadDetailScreen(
         if (unfinished.status == TurnStatus.QUEUED) {
             // The server refuses to attach to a turn that has not started.
             val queued = repository.fetchTurn(unfinished.id).getOrNull() ?: return
-            turns = turns.filterNot { it.id == queued.id } + queued
+            loaded = loaded.copy(turns = loaded.turns.filterNot { it.id == queued.id } + queued)
         } else {
             attachedHere = true
             repository.attachToConversation(targetId)
@@ -199,13 +207,14 @@ fun ThreadDetailScreen(
         isLoading = true
         loadError = null
         scope.launch {
-            repository.fetchConversation(targetId)
+            val limit = if (loaded.turns.isEmpty()) loadedCount.toLong() else 0L
+            repository.fetchConversation(targetId, limit = limit.coerceAtLeast(LoadedTurns.PAGE_SIZE))
                 .onSuccess { fetched ->
-                    turns = fetched
+                    loaded = loaded.withNewest(fetched)
                     followUnfinishedTurn(targetId)
                     // Opened from a notification. The id is that of the thread's first turn.
                     if (title == null) {
-                        val first = fetched.firstOrNull { it.id == targetId }
+                        val first = fetched.turns.firstOrNull { it.id == targetId }
                             ?: repository.fetchTurn(targetId).getOrNull()
                         title = first?.request?.let(::threadTitle)
                     }
@@ -214,6 +223,33 @@ fun ThreadDetailScreen(
                     loadError = err.message ?: "Failed to load conversation"
                 }
             isLoading = false
+        }
+    }
+
+    fun loadOlder() {
+        val targetId = effectiveConversationId ?: return
+        val first = loaded.turns.firstOrNull()?.id ?: return
+        if (isLoadingOlder) return
+        isLoadingOlder = true
+        olderFailed = false
+        scope.launch {
+            repository.fetchConversation(targetId, before = first)
+                .onSuccess { page ->
+                    // Unless the thread was loaded anew meanwhile.
+                    if (loaded.turns.firstOrNull()?.id == first) {
+                        loaded = loaded.withOlder(page)
+                        // The list keeps the item at its top where it is. If that is the indicator, the
+                        // turns would move away below it.
+                        if (listState.firstVisibleItemIndex == 0) {
+                            val indicator = if (page.hasMore) 1 else 0
+                            val offset = listState.layoutInfo.visibleItemsInfo
+                                .firstOrNull { it.index == 1 }?.offset ?: 0
+                            listState.requestScrollToItem(indicator + page.turns.size, -offset)
+                        }
+                    }
+                }
+                .onFailure { olderFailed = true }
+            isLoadingOlder = false
         }
     }
 
@@ -226,7 +262,7 @@ fun ThreadDetailScreen(
             if (currentLive != null && currentLive.conversationId != null) {
                 repository.clearActiveTurn()
             }
-            turns = emptyList()
+            loaded = LoadedTurns()
             isLoading = false
         }
     }
@@ -248,7 +284,7 @@ fun ThreadDetailScreen(
         val targetId = effectiveConversationId
         if (targetId != null && matchingActiveTurn?.isCompleted == true) {
             repository.fetchConversation(targetId)
-                .onSuccess { turns = it }
+                .onSuccess { loaded = loaded.withNewest(it) }
         }
     }
 
@@ -260,7 +296,7 @@ fun ThreadDetailScreen(
         val targetId = effectiveConversationId
         if (attachRefused && targetId != null) {
             // Fetched first: clearing the turn restarts this effect.
-            repository.fetchConversation(targetId).onSuccess { turns = it }
+            repository.fetchConversation(targetId).onSuccess { loaded = loaded.withNewest(it) }
             attachedHere = false
             repository.clearActiveTurn()
         }
@@ -312,9 +348,18 @@ fun ThreadDetailScreen(
     var scrolledTo by rememberSaveable(conversationId) { mutableStateOf<Long?>(null) }
     LaunchedEffect(lastItem) {
         if (lastItem == null || lastItem == scrolledTo) return@LaunchedEffect
-        val index = turns.size - if (showLiveSnapshot) 0 else 1
+        val index = turns.size - (if (showLiveSnapshot) 0 else 1) + (if (loaded.hasMore) 1 else 0)
         if (scrolledTo == null) listState.scrollToItem(index) else listState.animateScrollToItem(index)
         scrolledTo = lastItem
+    }
+
+    // Not before the thread is at its end: a new list starts at its top.
+    val canLoadOlder = loaded.hasMore && scrolledTo != null
+    LaunchedEffect(canLoadOlder) {
+        if (!canLoadOlder) return@LaunchedEffect
+        snapshotFlow {
+            listState.firstVisibleItemIndex < LOAD_OLDER_WITHIN && !isLoadingOlder && !olderFailed
+        }.collect { isDue -> if (isDue) loadOlder() }
     }
 
     Scaffold(
@@ -511,6 +556,12 @@ fun ThreadDetailScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
+                    if (loaded.hasMore) {
+                        item(key = "older") {
+                            OlderTurns(hasFailed = olderFailed, onRetry = ::loadOlder)
+                        }
+                    }
+
                     items(
                         items = turns,
                         key = { "turn_${it.id}" },
@@ -554,6 +605,19 @@ fun ThreadDetailScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
+    // The same height in both states, so that nothing moves.
+    Box(modifier = Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+        if (hasFailed) {
+            TextButton(onClick = onRetry) { Text("Load older messages") }
+        } else {
+            LoadingIndicator()
         }
     }
 }
@@ -1092,6 +1156,9 @@ private fun copyTextToClipboard(context: Context, text: String) {
 
 internal fun threadTitle(request: String): String? =
     request.lineSequence().map(String::trim).firstOrNull(String::isNotEmpty)
+
+/** Older turns are loaded when this few are left above. */
+private const val LOAD_OLDER_WITHIN = 5
 
 /** Stands for a turn that has no id yet. */
 private const val PENDING_TURN = -1L

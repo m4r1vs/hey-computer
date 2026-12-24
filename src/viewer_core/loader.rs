@@ -753,11 +753,12 @@ pub fn load_thread_for_turn_with_transport(
                     t,
                     &crate::protocol::Request::ConversationGet {
                         id: target.id,
-                        include_hidden: true,
+                        include_later: true,
+                        before: None,
                         limit: Some(MAX_THREAD_TURNS),
                     },
                 )? {
-                    crate::protocol::Reply::Conversation { turns } => turns,
+                    crate::protocol::Reply::Conversation { turns, .. } => turns,
                     crate::protocol::Reply::Error { message } => {
                         anyhow::bail!("loading conversation for turn #{turn_id}: {message}");
                     }

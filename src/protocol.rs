@@ -538,6 +538,14 @@ fn default_coding_answer_action() -> String {
     "accept".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
@@ -876,11 +884,22 @@ pub enum Request {
     TurnGet {
         id: u64,
     },
-    /// Fetch chronological turns for a conversation ID.
+    /// Fetch the completed turns of the conversation that turn `id` belongs to, oldest first.
     ConversationGet {
         id: u64,
-        #[serde(default)]
-        include_hidden: bool,
+        /// `false` ends the conversation at turn `id`. Until 2026-12 this was called
+        /// `include_hidden`, which clients in use still send.
+        #[serde(
+            default = "default_true",
+            alias = "include_hidden",
+            skip_serializing_if = "is_true"
+        )]
+        include_later: bool,
+        /// Only turns older than this one: the first turn of the reply before, to go back through a
+        /// long conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u64>,
+        /// The newest this many of them; all without it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
@@ -1449,6 +1468,9 @@ pub enum Reply {
     },
     Conversation {
         turns: Vec<crate::store::TurnRecord>,
+        /// `limit` left out older turns.
+        #[serde(default)]
+        has_more: bool,
     },
     LastAnswer {
         answer: Option<crate::store::LastAnswer>,
@@ -3613,6 +3635,28 @@ mod tests {
         assert_eq!(
             busy_status.to_string(),
             "agent ready, 2 active (1 needs reply), 1 queued, speak on, 14 handled"
+        );
+    }
+
+    #[test]
+    fn conversation_get_means_the_whole_conversation_unless_told_otherwise() {
+        let parse = |json: &str| serde_json::from_str::<Request>(json).unwrap();
+        let whole = Request::ConversationGet {
+            id: 7,
+            include_later: true,
+            before: None,
+            limit: None,
+        };
+        assert_eq!(parse(r#"{"type":"conversation_get","id":7}"#), whole);
+        // The name that installed clients use.
+        assert_eq!(
+            parse(r#"{"type":"conversation_get","id":7,"include_hidden":true}"#),
+            whole
+        );
+        // A server that does not know the new name refuses it, so it is sent only when needed.
+        assert_eq!(
+            serde_json::to_string(&whole).unwrap(),
+            r#"{"type":"conversation_get","id":7}"#
         );
     }
 
