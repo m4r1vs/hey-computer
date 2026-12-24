@@ -46,7 +46,7 @@ class HeyComputerRepositoryThreadTest {
     private val requests = LinkedBlockingQueue<JsonObject>()
 
     /** Sent for every request, followed by `done`. */
-    private lateinit var reply: Reply
+    private var reply: Reply? = null
 
     @Before
     fun setUp() {
@@ -62,7 +62,7 @@ class HeyComputerRepositoryThreadTest {
                 if (frame["op"]?.jsonPrimitive?.content != "request") return
                 val reqId = frame.getValue("req_id").jsonPrimitive.content
                 requests.add(frame.getValue("request").jsonObject)
-                webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = reply))
+                reply?.let { webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = it)) }
                 webSocket.sendFrame(WsServerFrame.Done(reqId = reqId))
             }
         }
@@ -137,6 +137,15 @@ class HeyComputerRepositoryThreadTest {
         withTimeout(10_000) { repository.connected() }
         repository.attachToConversation(7L)
         assertRefused(repository, "thread #7 is not active")
+    }
+
+    @Test
+    fun anAttachWithoutALastReplyIsNotLeftRunning() = runBlocking {
+        reply = null
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        repository.attachToConversation(7L)
+        assertRefused(repository, "The live view ended. Refresh to see the answer.")
     }
 
     private suspend fun HeyComputerRepository.connected() {

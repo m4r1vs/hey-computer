@@ -242,6 +242,20 @@ fun ThreadDetailScreen(
         }
     }
 
+    // The turn ended between the feed and the attach: its answer is in the conversation by now, and the
+    // refusal is no error to show.
+    val attachRefused = attachedHere && matchingActiveTurn != null && !matchingActiveTurn.isStreaming &&
+        matchingActiveTurn.turnId == null && !matchingActiveTurn.isRevoked
+    LaunchedEffect(attachRefused) {
+        val targetId = conversationId
+        if (attachRefused && targetId != null) {
+            // Fetched first: clearing the turn restarts this effect.
+            repository.fetchConversation(targetId).onSuccess { turns = it }
+            attachedHere = false
+            repository.clearActiveTurn()
+        }
+    }
+
     LaunchedEffect(
         matchingActiveTurn?.isStreaming,
         matchingActiveTurn?.isCompleted,
@@ -270,7 +284,7 @@ fun ThreadDetailScreen(
         }
     }
 
-    val showLiveSnapshot = matchingActiveTurn != null && (
+    val showLiveSnapshot = matchingActiveTurn != null && !attachRefused && (
         matchingActiveTurn.isStreaming ||
             matchingActiveTurn.pendingQuestion != null ||
             matchingActiveTurn.errorMessage != null ||

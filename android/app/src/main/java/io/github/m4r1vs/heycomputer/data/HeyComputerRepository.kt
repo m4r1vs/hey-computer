@@ -223,6 +223,17 @@ class HeyComputerRepository(
                         else -> applyTurnReply(reply)
                     }
                 }
+                // The server may end an attached stream without a last reply.
+                _activeTurn.update { current ->
+                    if (current?.isStreaming == true) {
+                        current.copy(
+                            isStreaming = false,
+                            errorMessage = "The live view ended. Refresh to see the answer.",
+                        )
+                    } else {
+                        current
+                    }
+                }
             } catch (e: DeviceRevokedException) {
                 _activeTurn.update { current ->
                     current?.copy(
