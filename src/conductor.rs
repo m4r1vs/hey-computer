@@ -11524,6 +11524,36 @@ pub(crate) fn could_be_wait_sentinel_prefix(text: &str) -> bool {
         || could_be_suppressed_prefix(text, WAIT_HOST_TOKEN)
 }
 
+/// More than the longest spelling of a wait token (in a fence that names a
+/// language) with a few blank lines around it. An end of a text that is
+/// longer than this is not looked at as a token.
+const WAIT_TOKEN_TAIL_MAX: usize = 96;
+
+/// Where the end of `text` begins that may still become a wait token, with
+/// the white space before it: the last lines, when they are so far the
+/// beginning of a token on a line of its own, plain or wrapped as
+/// `is_wait_sentinel` accepts it. `text.len()` when there is no such end. A
+/// token in the middle of a line is prose, so the first line of `text` counts
+/// only with `at_line_start`. An end that is blank is not held: white space
+/// is streamed as it comes.
+fn wait_token_tail(text: &str, at_line_start: bool) -> usize {
+    let mut window = text.len().saturating_sub(WAIT_TOKEN_TAIL_MAX);
+    while !text.is_char_boundary(window) {
+        window += 1;
+    }
+    let first_line = (at_line_start && window == 0).then_some(0);
+    let later_lines = text[window..]
+        .match_indices('\n')
+        .map(|(at, _)| window + at + 1);
+    for start in first_line.into_iter().chain(later_lines) {
+        let rest = &text[start..];
+        if !rest.trim().is_empty() && could_be_wait_sentinel_prefix(rest) {
+            return text[..start].trim_end().len();
+        }
+    }
+    text.len()
+}
+
 /// Strip one or more leading standalone `WAIT_CODING` lines from
 /// `text` in place. Returns `true` if at least one sentinel line was removed.
 pub(crate) fn strip_leading_wait_sentinels(text: &mut String) -> bool {
@@ -11887,9 +11917,23 @@ impl TurnOutput {
     }
 
     fn on_thought_boundary(&mut self) {
-        if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
-            self.current_segment.clear();
+        self.take_wait_token();
+    }
+
+    /// Takes the wait token out of the segment when the segment is nothing
+    /// else, and says whether it was. After text that went out, the white
+    /// space that was held back with the token stays: more text may follow.
+    fn take_wait_token(&mut self) -> bool {
+        if !is_wait_sentinel(&self.current_segment) {
+            return false;
         }
+        let kept = if self.segment_flushed {
+            self.current_segment.len() - self.current_segment.trim_start().len()
+        } else {
+            0
+        };
+        self.current_segment.truncate(kept);
+        true
     }
 
     fn flush_text(&mut self, text: String, ctx: &TurnContext<'_>) {
@@ -11937,6 +11981,22 @@ impl TurnOutput {
         self.flush_text(seg, ctx);
     }
 
+    /// Streams the segment while the prompt still runs. An end of it that
+    /// may yet become the wait token (`wait_token_tail`) stays in the
+    /// segment, until more text, a tool call or the end of the prompt shows
+    /// what it is: so the token never reaches a user. A segment can
+    /// therefore be flushed and not empty.
+    fn flush_but_wait_token_tail(&mut self, ctx: &TurnContext<'_>) {
+        let at_line_start =
+            !self.segment_flushed || self.answer.is_empty() || self.answer.ends_with('\n');
+        let tail_from = wait_token_tail(&self.current_segment, at_line_start);
+        let tail = self.current_segment.split_off(tail_from);
+        let head = std::mem::replace(&mut self.current_segment, tail);
+        self.segment_flushed = true;
+        self.saw_exempt_tool_since_chunk = false;
+        self.flush_text(head, ctx);
+    }
+
     /// Buffer or stream an assistant text delta.
     fn push_chunk(&mut self, delta: &str, ctx: &TurnContext<'_>) {
         if delta.is_empty() {
@@ -11954,7 +12014,10 @@ impl TurnOutput {
             }
         }
         if self.segment_flushed {
-            self.flush_text(delta.to_string(), ctx);
+            // What the segment still holds is an end that looked like the
+            // start of the wait token.
+            self.current_segment.push_str(delta);
+            self.flush_but_wait_token_tail(ctx);
             return;
         }
         // If the prior chunk was a standalone `WAIT_CODING` sentinel
@@ -12012,7 +12075,7 @@ impl TurnOutput {
                     || crate::present::is_rich(&self.current_segment)
             })
         {
-            self.flush_segment(ctx);
+            self.flush_but_wait_token_tail(ctx);
         }
     }
 
@@ -12075,9 +12138,7 @@ impl TurnOutput {
         last_icons_len: &mut usize,
         ctx: &TurnContext<'_>,
     ) {
-        if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
-            self.current_segment.clear();
-        }
+        self.take_wait_token();
         if !self.segment_flushed && !self.current_segment.is_empty() {
             strip_leading_wait_sentinels(&mut self.current_segment);
             strip_trailing_wait_sentinels(&mut self.current_segment);
@@ -12086,15 +12147,20 @@ impl TurnOutput {
             self.saw_exempt_tool_since_chunk = true;
             return;
         }
-        let Some(max_chars) = ctx.narration_max_chars else {
-            return;
-        };
         if self.segment_flushed {
-            // Prior prose exceeded narration limits and was already streamed;
-            // reset segment tracking for post-tool text.
+            // The text before this call went out as it came. What is left of
+            // it began like the wait token and is not it. The text after the
+            // call is a segment of its own, with narration or without: only
+            // at the start of a segment are the token and its beginnings
+            // held back whole.
+            let tail = std::mem::take(&mut self.current_segment);
+            self.flush_text(tail, ctx);
             self.segment_flushed = false;
             return;
         }
+        let Some(max_chars) = ctx.narration_max_chars else {
+            return;
+        };
         let raw = std::mem::take(&mut self.current_segment);
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
@@ -12120,7 +12186,8 @@ impl TurnOutput {
         has_tools: bool,
         ctx: &TurnContext<'_>,
     ) {
-        if !self.segment_flushed && is_wait_sentinel(&self.current_segment) {
+        if self.take_wait_token() {
+            // Nothing follows it, so the white space before it ends the text.
             self.current_segment.clear();
         }
         if !self.current_segment.is_empty() {
@@ -13220,9 +13287,7 @@ async fn turn(
         && out.answer.trim().is_empty()
     {
         let mut said_token = false;
-        if !out.segment_flushed && is_wait_sentinel(&out.current_segment) {
-            out.current_segment.clear();
-        }
+        out.take_wait_token();
         if !out.current_segment.is_empty() {
             said_token |= strip_leading_wait_sentinels(&mut out.current_segment);
             said_token |= strip_trailing_wait_sentinels(&mut out.current_segment);
@@ -15854,6 +15919,210 @@ done
             out.push_chunk(".\nAll done.", &ctx);
             out.finalize(false, false, &ctx);
             assert_eq!(out.answer, "All done.");
+        }
+    }
+
+    /// The chunks that a streaming client got, each as it was sent.
+    fn sent_chunks(rx: &mut mpsc::UnboundedReceiver<StreamDelivery>) -> Vec<String> {
+        let mut chunks = Vec::new();
+        while let Ok(delivery) = rx.try_recv() {
+            if let Reply::Chunk { text, .. } = delivery.reply {
+                chunks.push(text);
+            }
+        }
+        chunks
+    }
+
+    /// A text that is streamed as it comes, with narration or without.
+    const STREAMED_TEXT: &str = "Here is what I will do on the workstation, step by step, and it \
+        is more than a status note holds, so that it goes out to the user as text while it is \
+        still being written, long before the model calls a tool or ends its step, as every \
+        long text does. That is all of it";
+
+    /// The context of a prompt whose text goes to a streaming client and is
+    /// not spoken.
+    fn streaming_ctx<'a>(
+        policy: &'a LanePolicy,
+        icons: &'a IconResolver,
+        presenter: &'a Arc<dyn Presenter>,
+        stream_tx: &'a mpsc::UnboundedSender<StreamDelivery>,
+        narration_max_chars: Option<usize>,
+    ) -> TurnContext<'a> {
+        TurnContext {
+            policy,
+            icons,
+            initial_icons: &[],
+            budgets: Budgets { max_turn: None },
+            presenter: Some(presenter),
+            emit_progress_toasts: false,
+            detach_to_present: false,
+            emit_speech: false,
+            force_speech: false,
+            stream_tx: Some(stream_tx),
+            agent_dir: None,
+            store: None,
+            id: 88,
+            conversation_id: 88,
+            profile: None,
+            project_slug: None,
+            narration_max_chars,
+            silent_token: Some(SILENT_COMPLETION_TOKEN),
+            running: None,
+        }
+    }
+
+    #[test]
+    fn the_wait_token_after_streamed_text_is_held_back() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let tool_start = |out: &mut TurnOutput, exempt: bool, ctx: &TurnContext<'_>| {
+            out.on_tool_start(exempt, &[], &mut None, &mut 0, ctx);
+        };
+        assert!(STREAMED_TEXT.chars().count() > 240);
+
+        for narration in [Some(240), None] {
+            // The token in deltas of its own, in the same message as the text.
+            for token in [
+                vec!["\n\n", "WAIT_", "HOST"],
+                vec!["\n", "WAIT_CODING", "\n"],
+                vec!["\n\nWAIT_HOST."],
+                vec!["\n", "```\n", "WAIT_HOST\n", "```"],
+                vec!["\n\n**WAIT", "_HOST**"],
+            ] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                for delta in &token {
+                    out.push_chunk(delta, &ctx);
+                }
+                let before_the_end = sent_chunks(&mut rx).concat();
+                assert_eq!(before_the_end.trim_end(), STREAMED_TEXT, "{token:?}");
+                assert!(is_wait_sentinel(&out.current_segment), "{token:?}");
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer.trim(), STREAMED_TEXT, "{token:?}");
+                assert!(!sent_chunks(&mut rx).concat().contains("WAIT"), "{token:?}");
+            }
+
+            // Text and token in one delta: the line break goes with the token.
+            {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(&format!("{STREAMED_TEXT}\n\nWAIT_HOST"), &ctx);
+                assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer, STREAMED_TEXT);
+                assert!(sent_chunks(&mut rx).concat().trim().is_empty());
+            }
+
+            // A last line that only began like the token is text, and goes
+            // out with what follows it: more text, a tool call, the end.
+            {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                out.push_chunk("\nWAIT", &ctx);
+                assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
+                out.push_chunk(" a minute.", &ctx);
+                assert_eq!(sent_chunks(&mut rx), ["\nWAIT a minute."]);
+
+                out.push_chunk("\nWAIT", &ctx);
+                tool_start(&mut out, false, &ctx);
+                assert_eq!(sent_chunks(&mut rx), ["\nWAIT"]);
+
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                out.push_chunk("\nWAIT_HO", &ctx);
+                sent_chunks(&mut rx);
+                out.finalize(false, false, &ctx);
+                assert_eq!(sent_chunks(&mut rx), ["\nWAIT_HO"]);
+            }
+
+            // The token in the middle of a line, or with text after it, is
+            // prose.
+            for prose in [
+                " Then I end the step with WAIT_HOST",
+                "\nWAIT_HOST is the token for it.",
+                "\nWAIT_HOST\nis the token for it.",
+            ] {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                out.push_chunk(prose, &ctx);
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer, format!("{STREAMED_TEXT}{prose}"));
+                assert_eq!(sent_chunks(&mut rx).concat(), out.answer);
+            }
+
+            // The token after a tool call that followed streamed text.
+            {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                tool_start(&mut out, false, &ctx);
+                out.push_chunk("WAIT_HOST", &ctx);
+                assert_eq!(sent_chunks(&mut rx), [STREAMED_TEXT]);
+                assert!(is_wait_sentinel(&out.current_segment));
+                out.finalize(false, false, &ctx);
+                assert_eq!(out.answer, STREAMED_TEXT);
+                assert!(sent_chunks(&mut rx).is_empty());
+            }
+
+            // A token that a tool call follows did not end the step. It is
+            // dropped, and what comes after the call goes out as it always
+            // did.
+            {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, narration);
+                let mut out = TurnOutput::new();
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                out.push_chunk("\nWAIT_HOST", &ctx);
+                tool_start(&mut out, false, &ctx);
+                out.push_chunk(STREAMED_TEXT, &ctx);
+                out.finalize(false, false, &ctx);
+                let sent = sent_chunks(&mut rx).concat();
+                assert_eq!(sent, format!("{STREAMED_TEXT}\n{STREAMED_TEXT}"));
+                assert_eq!(out.answer, sent);
+            }
+        }
+
+        // Without narration a remark before a tool call is streamed, however
+        // short, and the token after the call is still not.
+        {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, None);
+            let mut out = TurnOutput::new();
+            out.push_chunk("I'll ask the workstation.", &ctx);
+            tool_start(&mut out, false, &ctx);
+            out.push_chunk("WAIT_HOST", &ctx);
+            out.finalize(false, false, &ctx);
+            assert_eq!(sent_chunks(&mut rx), ["I'll ask the workstation."]);
+            assert_eq!(out.answer, "I'll ask the workstation.");
+        }
+
+        // Text without anything like the token goes out delta by delta, as
+        // it came.
+        {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, None);
+            let mut out = TurnOutput::new();
+            let deltas = [
+                "A line.\n",
+                "\n",
+                "Next ",
+                "one.\n\n",
+                "- a list\n",
+                "- of two",
+            ];
+            for delta in deltas {
+                out.push_chunk(delta, &ctx);
+            }
+            assert_eq!(sent_chunks(&mut rx), deltas);
         }
     }
 
