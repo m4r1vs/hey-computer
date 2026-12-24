@@ -6688,11 +6688,28 @@ fn assert_answered_in_turn_by_one_agent(h: &Harness, messages: &[&str]) {
     );
 }
 
+/// A turn that hangs and so holds a slot, once the agent has its prompt. The
+/// state of the turn says only that the daemon has started it. The cancel
+/// that gives the slot up would come right behind the prompt, and the mock
+/// does not keep one that comes before the prompt has begun: the daemon
+/// then waits for the turn to stop, takes the agent for stuck and starts
+/// nothing more on it.
 async fn held_slot(h: &Harness) -> (u64, Client) {
+    let prompted = || {
+        h.log_lines()
+            .iter()
+            .filter(|line| line.starts_with("prompt ") && line.ends_with(" slow"))
+            .count()
+    };
+    let before = prompted();
     let (holder, client) = ipc::ask_request(&h.socket, &ask_request("slow"))
         .await
         .unwrap();
     h.wait_thread_state(holder, ThreadRunState::Running).await;
+    h.eventually("the prompt of the turn that holds a slot", || {
+        prompted() > before
+    })
+    .await;
     (holder, client)
 }
 
