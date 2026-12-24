@@ -122,6 +122,8 @@ fun ThreadDetailScreen(
 
     var effectiveConversationId by remember(conversationId) { mutableStateOf(conversationId) }
     var startedNewTurnHere by remember(conversationId) { mutableStateOf(false) }
+    var attachedHere by remember(conversationId) { mutableStateOf(false) }
+    var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
     var turns by remember(conversationId) { mutableStateOf<List<TurnRecord>>(emptyList()) }
     var isLoading by remember(conversationId) { mutableStateOf(conversationId != null) }
@@ -148,11 +150,45 @@ fun ThreadDetailScreen(
         }
     }
 
+    // The assistant overlay shows a running active turn instead of listening, so a turn that was only
+    // watched here must not stay the active one.
+    DisposableEffect(conversationId) {
+        onDispose {
+            val watched = repository.activeTurn.value
+            if (attachedHere && !startedNewTurnHere && watched?.conversationId == conversationId) {
+                repository.clearActiveTurn()
+            }
+        }
+    }
+
     // Track conversation ID assigned to a newly started thread.
     LaunchedEffect(activeTurn?.conversationId, startedNewTurnHere) {
         val liveConvId = activeTurn?.conversationId
         if (effectiveConversationId == null && startedNewTurnHere && liveConvId != null) {
             effectiveConversationId = liveConvId
+        }
+    }
+
+    // A conversation holds completed turns only; an unfinished one is listed in the history feed.
+    suspend fun followUnfinishedTurn(targetId: Long) {
+        val unfinished = repository.fetchHistoryFeed(limit = 1).getOrNull()
+            ?.activeThreads
+            ?.firstOrNull { it.conversationId == targetId }
+        unfinishedTurnId = unfinished?.id
+        if (unfinished == null) return
+
+        val live = repository.activeTurn.value?.takeIf { it.isStreaming }
+        val alreadyFollowed = live != null && (
+            startedNewTurnHere || live.turnId == unfinished.id || live.conversationId == targetId
+            )
+        if (alreadyFollowed) return
+        if (unfinished.status == TurnStatus.QUEUED) {
+            // The server refuses to attach to a turn that has not started.
+            val queued = repository.fetchTurn(unfinished.id).getOrNull() ?: return
+            turns = turns.filterNot { it.id == queued.id } + queued
+        } else {
+            attachedHere = true
+            repository.attachToConversation(targetId)
         }
     }
 
@@ -163,17 +199,7 @@ fun ThreadDetailScreen(
             repository.fetchConversation(targetId)
                 .onSuccess { fetched ->
                     turns = fetched
-                    val last = fetched.lastOrNull()
-                    val serverActive = last != null && (
-                        last.status == TurnStatus.RUNNING ||
-                            last.status == TurnStatus.QUEUED ||
-                            last.status == TurnStatus.NEEDS_ATTENTION ||
-                            last.pendingQuestion != null
-                        )
-                    val alreadyTracked = activeTurn?.conversationId == targetId
-                    if (serverActive && !alreadyTracked) {
-                        repository.attachToConversation(targetId)
-                    }
+                    followUnfinishedTurn(targetId)
                 }
                 .onFailure { err ->
                     loadError = err.message ?: "Failed to load conversation"
@@ -201,6 +227,7 @@ fun ThreadDetailScreen(
     val matchingActiveTurn: ActiveTurnSnapshot? = activeTurn?.takeIf { snapshot ->
         when {
             effectiveConversationId != null -> snapshot.conversationId == effectiveConversationId ||
+                (snapshot.turnId != null && snapshot.turnId == unfinishedTurnId) ||
                 (startedNewTurnHere && snapshot.conversationId == null)
             else -> startedNewTurnHere
         }
@@ -252,9 +279,9 @@ fun ThreadDetailScreen(
                 turns.none { it.id == matchingActiveTurn.turnId && it.answer == matchingActiveTurn.streamedMarkdown })
         )
 
-    // Scroll to bottom when new turns arrive or streaming starts/updates.
+    // Only for a new turn: scrolling on every chunk would take a reader back to the start of the answer.
     val totalItems = turns.size + if (showLiveSnapshot) 1 else 0
-    LaunchedEffect(totalItems, matchingActiveTurn?.streamedMarkdown?.length) {
+    LaunchedEffect(totalItems) {
         if (totalItems > 0) {
             listState.animateScrollToItem(totalItems - 1)
         }
@@ -358,7 +385,8 @@ fun ThreadDetailScreen(
                 onSend = {
                     val prompt = composerText.trim()
                     if (prompt.isEmpty()) return@ThreadComposer
-                    val replyToId = turns.lastOrNull()?.id
+                    // The first turn of a thread may still be running; its id is the conversation's.
+                    val replyToId = turns.lastOrNull()?.id ?: effectiveConversationId
                     val source = if (usedVoiceInput) InputSource.VOICE else InputSource.TYPED
                     val forceNew = effectiveConversationId == null
                     composerText = ""
