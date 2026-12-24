@@ -275,17 +275,7 @@ private fun HeadingBlock(heading: Block.Heading, style: TextStyle) {
             letterSpacing = (-0.005).em,
         )
     }
-    val underline = if (level != 2) {
-        Modifier
-    } else {
-        Modifier
-            .drawBehind {
-                val line = 1.dp.toPx()
-                drawRect(theme.hairline, Offset(0f, size.height - line), Size(size.width, line))
-            }
-            .padding(bottom = (0.2f * fontSize).rem + 1.dp)
-    }
-    val modifier = underline.fillMaxWidth().semantics { heading() }.withoutTextOverflow(fontSize)
+    val modifier = Modifier.fillMaxWidth().semantics { heading() }.withoutTextOverflow(fontSize)
     InlineText(heading.content, headingStyle, modifier)
 }
 

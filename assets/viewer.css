@@ -817,11 +817,7 @@ body.show-turn-info .turn-info-strip {
 }
 
 .markdown-content h1 { font-size: 2rem; }
-.markdown-content h2 {
-  font-size: 1.56rem;
-  padding-bottom: 0.2em;
-  border-bottom: 1px solid var(--hairline-border);
-}
+.markdown-content h2 { font-size: 1.56rem; }
 .markdown-content h3 { font-size: 1.3rem; }
 .markdown-content h4 { font-size: 1.15rem; }
 .markdown-content h5,

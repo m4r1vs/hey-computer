@@ -771,7 +771,7 @@ html, body.hc-export-doc {
 }
 
 .markdown-content h1 { font-size: 1.55rem; }
-.markdown-content h2 { font-size: 1.3rem; border-bottom: 1px solid var(--hairline-border); padding-bottom: 0.25rem; }
+.markdown-content h2 { font-size: 1.3rem; }
 .markdown-content h3 { font-size: 1.12rem; }
 .markdown-content p { margin: 0 0 0.95em 0; }
 .markdown-content ul, .markdown-content ol { margin: 0 0 1em 0; padding-left: 1.55rem; }
