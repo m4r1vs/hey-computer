@@ -6909,13 +6909,14 @@ async fn two_messages_sent_while_the_keyring_is_locked_are_answered_one_after_th
 }
 
 /// A thread message names its target by the id of the conversation or of a
-/// turn in it. A follow-up that runs has an id of its own, and a message
-/// sent to that id is for the thread that runs: it must not wake the
-/// conversation beside its own turn, on the session of that turn.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_thread_message_to_a_turn_that_runs_waits_for_the_end_of_that_turn() {
-    // #1 is the conversation, #2 the turn in it that is held back and that
-    // the message names, #3 the conversation that sends it.
+/// turn in it. A follow-up has an id of its own, and a message sent to that
+/// id is for the thread of its conversation. While a turn runs there, the
+/// message must not wake the conversation beside that turn, on its session.
+///
+/// The turn that is named runs itself, or it has ended and a later one runs:
+/// then the conversation of the id is only in the store.
+async fn thread_message_to_a_turn_of_a_busy_conversation(the_named_turn_has_ended: bool) {
+    // #1 is the conversation and #2 the turn in it that the message names.
     let script = r##"{
       "turns": [
         {"match": "SEED_TARGET", "steps": [{"chunk": "ready"}]},
@@ -6939,11 +6940,18 @@ async fn a_thread_message_to_a_turn_that_runs_waits_for_the_end_of_that_turn() {
 
     let seeded = h.ask("SEED_TARGET", true).await;
     assert_eq!(answer(&seeded), "ready");
+    if the_named_turn_has_ended {
+        let (earlier, reply) = h.ask_with(&follow_up_request("EARLIER", 1, false)).await;
+        assert_eq!(earlier, 2, "the script names the turn by this id");
+        assert!(answer(&reply).ends_with("EARLIER"), "{reply:?}");
+    }
     let (turn, mut turn_client) =
         ipc::ask_request(&h.socket, &follow_up_request("HELD_BACK", 1, false))
             .await
             .unwrap();
-    assert_eq!(turn, 2, "the script names the turn by this id");
+    if !the_named_turn_has_ended {
+        assert_eq!(turn, 2, "the script names the turn by this id");
+    }
     h.wait_thread_state(turn, ThreadRunState::Running).await;
     h.wait_log("HELD_BACK").await;
 
@@ -6967,6 +6975,16 @@ async fn a_thread_message_to_a_turn_that_runs_waits_for_the_end_of_that_turn() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_message_to_a_turn_that_runs_waits_for_the_end_of_that_turn() {
+    thread_message_to_a_turn_of_a_busy_conversation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_message_to_an_earlier_turn_waits_for_the_end_of_the_one_that_runs() {
+    thread_message_to_a_turn_of_a_busy_conversation(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
