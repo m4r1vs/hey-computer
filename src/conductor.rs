@@ -12289,6 +12289,11 @@ impl TurnOutput {
     fn on_thought_boundary(&mut self, ctx: &TurnContext<'_>) {
         self.take_wait_token();
         self.flush_held_text(ctx);
+        // A thought ends the message it comes after, as a call that is no
+        // step of the work does. A remark that is still held back and what
+        // the model writes next are two messages: the token after the
+        // thought is not the end of the remark's line.
+        self.saw_exempt_tool_since_chunk = true;
         self.after_boundary = true;
     }
 
@@ -16716,6 +16721,73 @@ done
                 );
                 assert!(out.take_wait_token(), "{blank:?}");
             }
+        }
+    }
+
+    /// A short remark is held back, since it may become the note of a call.
+    /// A thought ends the message that the remark is in, as a call that is
+    /// no step of the work does. What the model writes after it is a message
+    /// of its own: the token is not the end of the remark's line, and text
+    /// is a paragraph after the remark.
+    #[test]
+    fn what_follows_a_remark_and_a_thought_is_a_message_of_its_own() {
+        let policy = LanePolicy::standard(&[]);
+        let icons = IconResolver::from_config(&Config::default(), None);
+        let recorder = crate::present::Recorder::new();
+        let presenter: Arc<dyn Presenter> = recorder.clone();
+        let remark = "Let me ask the host.";
+
+        for exempt_call in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let ctx = streaming_ctx(&policy, &icons, &presenter, &tx, Some(240));
+            let boundary = |out: &mut TurnOutput| {
+                if exempt_call {
+                    out.on_tool_start(true, &[], &mut None, &mut 0, &ctx);
+                } else {
+                    out.on_thought_boundary(&ctx);
+                }
+            };
+
+            let mut out = TurnOutput::new();
+            out.push_chunk(remark, &ctx);
+            boundary(&mut out);
+            out.push_chunk("WAIT_", &ctx);
+            out.push_chunk("HOST", &ctx);
+            assert!(sent_chunks(&mut rx).is_empty(), "{exempt_call}");
+            // The end of a prompt takes a token line from the end of a
+            // segment that did not go out, and the remark is left.
+            let mut segment = out.current_segment.clone();
+            assert!(
+                strip_trailing_wait_sentinels(&mut segment),
+                "{exempt_call}: {:?}",
+                out.current_segment
+            );
+            assert_eq!(segment.trim(), remark, "{exempt_call}");
+            // A prompt that waits for nothing has the remark as its answer.
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, remark, "{exempt_call}");
+            assert_eq!(sent_chunks(&mut rx), [remark], "{exempt_call}");
+
+            let mut out = TurnOutput::new();
+            out.push_chunk(remark, &ctx);
+            boundary(&mut out);
+            out.push_chunk("It is done.", &ctx);
+            out.finalize(false, false, &ctx);
+            assert_eq!(
+                out.answer,
+                format!("{remark}\n\nIt is done."),
+                "{exempt_call}"
+            );
+            assert_eq!(sent_chunks(&mut rx), [out.answer.as_str()], "{exempt_call}");
+
+            // The white space of the model stays as it wrote it.
+            let mut out = TurnOutput::new();
+            out.push_chunk(remark, &ctx);
+            boundary(&mut out);
+            out.push_chunk(" It is done.", &ctx);
+            out.finalize(false, false, &ctx);
+            assert_eq!(out.answer, format!("{remark} It is done."), "{exempt_call}");
+            sent_chunks(&mut rx);
         }
     }
 

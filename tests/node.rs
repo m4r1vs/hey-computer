@@ -5591,6 +5591,93 @@ async fn a_remark_before_the_token_is_a_note_after_a_coding_question() {
     rig.stop().await;
 }
 
+/// A short remark, a thought, and then the token, as the server's mock agent
+/// says them. The thought ends the message with the remark, so the token is
+/// a message of its own, and not the end of the remark's line.
+fn remark_thought_token(remark: &str) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({ "chunk": remark }),
+        serde_json::json!({"update": {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "Now I wait."}
+        }}),
+        serde_json::json!({ "chunk": "WAIT_HOST" }),
+    ]
+}
+
+/// The remark of a turn that waited is one of its notes, and the token is
+/// in none of them and in no text.
+fn assert_remark_is_a_note(seen: &TurnSeen, remark: &str) {
+    assert!(
+        seen.notes.iter().any(|note| note == remark),
+        "{:?}",
+        seen.notes
+    );
+    let read = format!("{:?} {:?} {:?}", seen.notes, seen.shown, seen.end);
+    assert!(!read.contains("WAIT_HOST"), "{read}");
+}
+
+/// A prompt that started a task ends with a remark, a thought and the token:
+/// the turn waits and the remark is its note, as with a blank line between
+/// the remark and the token.
+#[tokio::test]
+async fn a_thought_between_a_remark_and_the_token_leaves_the_remark_a_note() {
+    let remark = "Let me ask the host.";
+    let mut steps = vec![host_ask_step(
+        "task slow",
+        serde_json::json!({ "max_wait_secs": 0 }),
+        false,
+    )];
+    steps.extend(remark_thought_token(remark));
+    let rig = HostAskRig::start(
+        vec![
+            on_result("slow", serde_json::json!([{"chunk": "The host is done."}])),
+            serde_json::json!({ "match": "ask and think", "steps": steps }),
+        ],
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    let (turn_id, mut client) = rig.ask("ask and think").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    assert_remark_is_a_note(&seen, remark);
+    assert_eq!(seen.answer(), "The host is done.");
+
+    rig.stop().await;
+}
+
+/// The same in a prompt that armed nothing and was only told that the task
+/// still runs. There the token alone makes the turn wait: read as the end of
+/// the remark's line it would be an answer, and the end of the task.
+#[tokio::test]
+async fn a_thought_between_a_remark_and_the_token_keeps_a_carried_wait() {
+    let remark = "I wait for the host again.";
+    let (rig, turn_id, mut client, task_id) = resumed_for_a_coding_question(
+        serde_json::json!(remark_thought_token(remark)),
+        gated_task("slow").to_vec(),
+    )
+    .await;
+
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    assert!(matches!(
+        rig.task_on_node(&task_id).await,
+        NodeAgentTaskState::Running { .. }
+    ));
+
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    assert_remark_is_a_note(&seen, remark);
+    assert!(
+        host_block(seen.answer(), &task_id).contains("RESULT_CANARY slow"),
+        "{}",
+        seen.answer()
+    );
+
+    rig.stop().await;
+}
+
 /// Once the resumed prompt has started a task of its own, the turn waits as
 /// every turn with an armed wait does, for all of it: a short remark at its
 /// end is a note, with or without the token.
