@@ -106,7 +106,7 @@ swaync-client -sw --history 20                   # active + up to 20 recently di
 swaync-client -sw --all --list-notifications     # include hey-computer's own popups and volume/brightness OSD sliders
 swaync-client -sw --action-id <id>               # invoke a notification's default action (opens/focuses its app or chat)
 swaync-client -sw --action-id <id> <action_id>   # invoke a specific action button from .actions[].id
-swaync-client -sw --close-id <id>                # dismiss one notification by ID (or: --close-latest | -C to clear all)
+swaync-client -sw --close <id>                   # dismiss one notification by ID (or: --close-latest | -C to clear all)
 swaync-client -sw -D                             # print Do Not Disturb state (or: -d toggle | -dn on | -df off | -t toggle panel)
 ```
 
