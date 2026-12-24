@@ -1,6 +1,7 @@
 import type {
   AuditEvent,
   AuthStatusResponse,
+  DeleteDeviceResponse,
   DeviceRecord,
   DeviceRole,
   EnrollTokenResponse,
@@ -537,6 +538,13 @@ export function createEnrollToken(params: {
 export function revokeDevice(id: string): Promise<RevokeDeviceResponse> {
   return apiFetch<RevokeDeviceResponse>(`/api/v1/devices/${encodeURIComponent(id)}/revoke`, {
     method: 'POST',
+  });
+}
+
+/** Only a revoked device can be deleted; for any other the server answers `deleted: false`. */
+export function deleteDevice(id: string): Promise<DeleteDeviceResponse> {
+  return apiFetch<DeleteDeviceResponse>(`/api/v1/devices/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
   });
 }
 

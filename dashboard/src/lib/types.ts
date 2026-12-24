@@ -169,6 +169,11 @@ export interface RevokeDeviceResponse {
   revoked: boolean;
 }
 
+export interface DeleteDeviceResponse {
+  id: string;
+  deleted: boolean;
+}
+
 export interface AuditEvent {
   id: number;
   created_at: number;

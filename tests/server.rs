@@ -709,6 +709,28 @@ async fn sec1_direct_mtls_enrollment_ws_renewal_and_revocation() {
         403
     );
 
+    // 9. Deleted after the revocation: its certificate still gets 403, never the 401
+    //    on which a client keeps reconnecting.
+    {
+        let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
+        let deleted = conn
+            .execute("DELETE FROM devices WHERE id = ?1", [&device_id])
+            .unwrap();
+        assert_eq!(deleted, 1);
+    }
+    assert_eq!(
+        new_client
+            .get(format!("{api_base}/v1/whoami"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let audit = store::list_audit_events(&h.state_dir, 1).unwrap();
+    assert_eq!(audit[0].event_type, "mtls_deleted_device");
+    assert_eq!(audit[0].device_id.as_deref(), Some(device_id.as_str()));
+
     h.stop().await;
 }
 
@@ -857,13 +879,13 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
         ("GET", "/api/v1/audit"),
         ("POST", "/api/v1/devices/enroll-token"),
         ("POST", "/api/v1/devices/dev-x/revoke"),
+        ("DELETE", "/api/v1/devices/dev-x"),
     ] {
-        let req = if method == "GET" {
-            client.get(format!("{base}{path}"))
-        } else {
-            client
-                .post(format!("{base}{path}"))
-                .json(&serde_json::json!({}))
+        let url = format!("{base}{path}");
+        let req = match method {
+            "GET" => client.get(url),
+            "DELETE" => client.delete(url),
+            _ => client.post(url).json(&serde_json::json!({})),
         };
         let resp = req.send().await.unwrap();
         assert_eq!(resp.status(), 401, "{method} {path} should return 401");
@@ -1021,6 +1043,18 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
             .status(),
         403
     );
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/v1/devices/dev-x"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
 
     let su_start: serde_json::Value = client
         .post(format!("{base}/api/v1/auth/step-up/start"))
@@ -1080,7 +1114,51 @@ async fn sec2_dashboard_webauthn_csrf_step_up_and_logout() {
         200
     );
 
-    // 6. Logout revokes session.
+    // 6. A revoked device can be deleted, an active one cannot, and both are audited.
+    {
+        let conn = rusqlite::Connection::open(h.state_dir.join("history.db")).unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, name, role, created_at, revoked_at)
+             VALUES ('dev-live', 'desk', 'host_node', 1, NULL), ('dev-gone', 'phone', 'mobile', 1, 2)",
+            [],
+        )
+        .unwrap();
+    }
+    for (id, deleted) in [("dev-x", false), ("dev-live", false), ("dev-gone", true)] {
+        let resp = client
+            .delete(format!("{base}/api/v1/devices/{id}"))
+            .header(reqwest::header::COOKIE, &cookie_pair)
+            .header(reqwest::header::ORIGIN, rp_origin)
+            .header(CSRF_HEADER, &csrf_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body, serde_json::json!({ "id": id, "deleted": deleted }));
+        let audit = store::list_audit_events(&h.state_dir, 1).unwrap();
+        assert_eq!(audit[0].event_type, "device_delete");
+        assert_eq!(audit[0].device_id.as_deref(), Some(id));
+        let outcome = if deleted {
+            AuditOutcome::Ok
+        } else {
+            AuditOutcome::Error
+        };
+        assert_eq!(audit[0].outcome, outcome);
+    }
+    let left: Vec<serde_json::Value> = client
+        .get(format!("{base}/api/v1/devices"))
+        .header(reqwest::header::COOKIE, &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["id"], "dev-live");
+
+    // 7. Logout revokes session.
     assert_eq!(
         client
             .post(format!("{base}/api/v1/auth/logout"))

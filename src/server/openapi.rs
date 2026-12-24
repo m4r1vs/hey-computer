@@ -462,14 +462,14 @@ fn mtls_error_responses(s: &Schemas) -> Map<String, Value> {
         "401".into(),
         error_response(
             s,
-            "The certificate serial is not enrolled or the fingerprint does not match the enrolled device; behind a trusted proxy also a missing certificate or one not issued by the server's CA. Message: `mTLS authentication failed`.",
+            "The certificate was replaced by a renewal or its fingerprint does not match the enrolled device; behind a trusted proxy also a missing certificate or one not issued by the server's CA. Message: `mTLS authentication failed`.",
         ),
     );
     responses.insert(
         "403".into(),
         error_response(
             s,
-            "The device has been revoked. Message: `mTLS authentication failed`.",
+            "The device has been revoked, or revoked and then deleted. Message: `mTLS authentication failed`.",
         ),
     );
     responses.insert("500".into(), error_response(s, "The device lookup failed."));

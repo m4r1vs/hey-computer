@@ -26,7 +26,7 @@ use axum::http::{HeaderMap, HeaderValue, Request as HttpRequest, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,7 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             post(dashboard_create_enroll_token),
         )
         .route("/api/v1/devices/{id}/revoke", post(dashboard_revoke_device))
+        .route("/api/v1/devices/{id}", delete(dashboard_delete_device))
         .route("/api/v1/audit", get(dashboard_audit))
         .route(
             "/api/v1/integrations/health",
@@ -493,25 +494,21 @@ async fn api_cert_renew(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid CSR: {e:#}")),
     };
     let now_ms = store::unix_timestamp_ms();
-    if let Err(e) = state
+    match state
         .svc
         .store
-        .upsert_device(NewDevice {
-            id: dev.id.clone(),
-            name: dev.name,
-            role: dev.role,
-            platform: dev.platform,
-            cert_serial: Some(signed.serial_hex),
-            cert_fingerprint: Some(signed.fingerprint_sha256),
-            capabilities: dev.capabilities,
-            created_at: now_ms,
-        })
+        .renew_device_cert(dev.id.clone(), signed.serial_hex, signed.fingerprint_sha256)
         .await
     {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to persist renewed cert: {e:#}"),
-        );
+        Ok(true) => {}
+        // Revoked or deleted since `require_mtls` let this request in.
+        Ok(false) => return json_error(StatusCode::FORBIDDEN, "mTLS authentication failed"),
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist renewed cert: {e:#}"),
+            );
+        }
     }
     let _ = state
         .svc
@@ -1532,6 +1529,61 @@ async fn dashboard_revoke_device(
     (
         StatusCode::OK,
         Json(serde_json::json!({ "id": id, "revoked": revoked })),
+    )
+        .into_response()
+}
+
+/// Remove a revoked device from the list. The store refuses one that is not
+/// revoked, so there is no connection left to close here.
+async fn dashboard_delete_device(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    let deleted = match state.svc.store.delete_device(id.clone()).await {
+        Ok(d) => d,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to delete device: {e:#}"),
+            );
+        }
+    };
+    let _ = state
+        .svc
+        .store
+        .append_audit_event(NewAuditEvent {
+            created_at: store::unix_timestamp_ms(),
+            actor: "webauthn".to_string(),
+            device_id: Some(id.clone()),
+            turn_id: None,
+            event_type: "device_delete".to_string(),
+            summary: if deleted {
+                "device deleted".to_string()
+            } else {
+                "device delete requested for unknown or unrevoked id".to_string()
+            },
+            outcome: if deleted {
+                AuditOutcome::Ok
+            } else {
+                AuditOutcome::Error
+            },
+            meta: serde_json::json!({ "deleted": deleted }),
+        })
+        .await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "id": id, "deleted": deleted })),
     )
         .into_response()
 }
