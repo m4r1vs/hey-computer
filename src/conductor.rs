@@ -1191,7 +1191,9 @@ struct ThreadTurnEntry {
     token: Arc<CancelToken>,
     /// Whose turn this is for the coding refusal (`Shared::untrusted_turn`).
     /// It is not always the ask's: every turn of the API-key agent is
-    /// automated here, and a turn that was automated stays so.
+    /// automated here, a turn that was automated stays so, and a person's
+    /// turn that took in an automated follow-up is automated from then on
+    /// (`Shared::absorb_thread_turn`).
     actor: Actor,
 }
 
@@ -1486,6 +1488,21 @@ impl Shared {
             remove_active_work_lock(path);
         }
         self.active_work_lock_held = false;
+    }
+
+    /// Take out the entry of a follow-up that gets no turn of its own because
+    /// turn `into` took in what it said. What it was goes with it: an
+    /// automated follow-up makes `into` automated, or its text would go on
+    /// working in a turn that counts as a person's.
+    fn absorb_thread_turn(&mut self, absorbed: u64, into: Option<u64>) {
+        let Some(entry) = self.thread_turns.remove(&absorbed) else {
+            return;
+        };
+        if entry.actor == Actor::Automated
+            && let Some(into) = into.and_then(|id| self.thread_turns.get_mut(&id))
+        {
+            into.actor = Actor::Automated;
+        }
     }
 
     /// The automated thread turn, restricted task or caller task with the
@@ -4561,11 +4578,16 @@ impl Conductor {
             .get(&conv_id)
             .is_some_and(|t| t.running.is_some());
         if is_running_target {
+            // Only a follow-up of the same kind answers the question, as in
+            // `Handle::ask`: what automated work sends into a person's thread
+            // is no answer of that person. It waits like any follow-up.
             if self
                 .threads
                 .get(&conv_id)
                 .and_then(|t| t.running.as_ref())
-                .is_some_and(|r| r.handles.is_needs_attention.load(Ordering::Acquire))
+                .is_some_and(|r| {
+                    r.handles.is_needs_attention.load(Ordering::Acquire) && r.actor == ask.actor
+                })
                 && !ask.new
             {
                 let answer_text = ask.text.clone();
@@ -4597,7 +4619,7 @@ impl Conductor {
                     );
                 }
                 if let Ok(mut shared) = self.shared.lock() {
-                    shared.thread_turns.remove(&ask_id);
+                    shared.absorb_thread_turn(ask_id, expected_turn_id);
                     shared.handled += 1;
                 }
                 self.publish_thread_state();
@@ -7791,7 +7813,10 @@ impl Conductor {
                             );
                         }
                         if let Ok(mut shared) = self.shared.lock() {
-                            shared.thread_turns.remove(&follow.id);
+                            shared.absorb_thread_turn(
+                                follow.id,
+                                thread.running.as_ref().map(|r| r.turn_id),
+                            );
                             shared.handled += 1;
                         }
                     } else {
@@ -17730,5 +17755,101 @@ done
                 .values()
                 .all(|thread| thread.inbox.is_empty())
         );
+    }
+
+    /// A person's turn that runs, as `launch_ask` leaves it.
+    async fn running_human_turn(
+        handle: &Handle,
+        conductor: &mut Conductor,
+    ) -> (Ask, RunningHandles) {
+        accept_and_enqueue(
+            handle,
+            conductor,
+            thread_params("hello", Actor::Human, None),
+        )
+        .await;
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        let handles = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        conductor
+            .threads
+            .insert(ask.conversation_id, running_thread(&ask, handles.clone()));
+        conductor.publish_thread_state();
+        (ask, handles)
+    }
+
+    fn coding_refused_by(handle: &Handle) -> Option<u64> {
+        handle
+            .authorize_coding_turn(None, false)
+            .err()
+            .and_then(|denied| denied.blocking_turn_id)
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_takes_in_an_automated_follow_up_is_automated_from_then_on() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, _handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        let own_request = || handle.authorize_coding_turn(Some(turn), true);
+        assert_eq!(coding_refused_by(&handle), None);
+        assert_eq!(own_request().unwrap().turn_id, turn);
+
+        // It reads a person's follow-up: it stays a person's turn.
+        accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("more", Actor::Human, Some(turn)),
+        )
+        .await;
+        assert_eq!(conductor.drain_thread_inbox(cid, true).len(), 1);
+        assert_eq!(coding_refused_by(&handle), None);
+        assert_eq!(own_request().unwrap().turn_id, turn);
+
+        // An automated follow-up waits in the thread, and is in the way.
+        let automated = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("job", Actor::Automated, Some(turn)),
+        )
+        .await;
+        assert_eq!(coding_refused_by(&handle), Some(automated));
+        // The turn reads it. The follow-up is gone, and what it said is now
+        // part of a turn that goes on.
+        assert_eq!(conductor.drain_thread_inbox(cid, true).len(), 1);
+        assert_eq!(registered_turns(&handle), vec![turn]);
+        assert_eq!(coding_refused_by(&handle), Some(turn));
+        let denied = own_request().unwrap_err();
+        assert!(denied.message.contains("automated turn"), "{denied:?}");
+        assert_eq!(denied.blocking_turn_id, Some(turn));
+
+        end(&mut conductor, ask);
+        assert_eq!(coding_refused_by(&handle), None);
+    }
+
+    #[tokio::test]
+    async fn an_automated_follow_up_does_not_answer_the_question_of_a_persons_turn() {
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+        let (ask, handles) = running_human_turn(&handle, &mut conductor).await;
+        let (turn, cid) = (ask.id, ask.conversation_id);
+        handles.is_needs_attention.store(true, Ordering::Release);
+
+        // From automated work it waits like any follow-up.
+        let automated = accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("yes", Actor::Automated, Some(turn)),
+        )
+        .await;
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![automated]);
+        assert_eq!(registered_turns(&handle), vec![turn, automated]);
+
+        // From a person it is the answer, and gets no turn of its own.
+        accept_and_enqueue(
+            &handle,
+            &mut conductor,
+            thread_params("yes", Actor::Human, Some(turn)),
+        )
+        .await;
+        assert_eq!(waiting_in_thread(&conductor, cid), vec![automated]);
+        assert_eq!(registered_turns(&handle), vec![turn, automated]);
     }
 }
