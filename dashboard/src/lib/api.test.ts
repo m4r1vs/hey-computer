@@ -4,6 +4,7 @@ import {
   apiFetch,
   base64urlToBytes,
   bytesToBase64url,
+  deleteDevice,
   finishGoogleWorkspaceOAuth,
   getCsrfToken,
   getIntegrationsHealth,
@@ -95,6 +96,17 @@ describe('api.ts', () => {
     expect(stepUp).toHaveBeenCalledTimes(1);
     expect(calls).toBe(2);
     expect(res.token).toBe('enroll-tok-1');
+  });
+
+  it('deletes a device by its encoded id', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      jsonResponse(200, { id: 'dev/1', deleted: true })
+    );
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    await expect(deleteDevice('dev/1')).resolves.toEqual({ id: 'dev/1', deleted: true });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/devices/dev%2F1');
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('DELETE');
   });
 
   it('does not retry more than once if retry still returns 403 step-up', async () => {

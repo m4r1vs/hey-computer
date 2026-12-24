@@ -22,7 +22,9 @@ use webauthn_rs::prelude::{
 
 use crate::config::ServerConfig;
 use crate::server::ca::{PrivateCa, first_cert_der_from_pem};
-use crate::store::{self, AuditOutcome, DeviceRole, NewAuditEvent, Store, WebSessionRecord};
+use crate::store::{
+    self, AuditOutcome, DeviceRecord, DeviceRole, NewAuditEvent, Store, WebSessionRecord,
+};
 
 pub const CSRF_HEADER: &str = "x-hc-csrf";
 pub const HEADER_SSL_CLIENT_VERIFY: &str = "x-ssl-client-verify";
@@ -147,6 +149,17 @@ pub fn insert_set_cookie(headers: &mut HeaderMap, cookie: HeaderValue) {
     headers.insert(SET_COOKIE, cookie);
 }
 
+/// What the store knows about a client certificate that this server's CA signed.
+enum CertDevice {
+    Enrolled(DeviceRecord),
+    /// The device the certificate was issued to has no record any more, so it
+    /// was revoked and then deleted. It is answered like a revoked one, because
+    /// a client stops reconnecting on `403` and keeps trying on `401`.
+    Deleted(String),
+    /// The device exists with another certificate: a renewal replaced this one.
+    UnknownSerial,
+}
+
 /// Authenticate an mTLS API request using either the direct `rustls` peer cert
 /// extension or (when explicitly enabled on loopback) proxy-forwarded headers.
 pub async fn authenticate_mtls_request(
@@ -184,31 +197,50 @@ pub async fn authenticate_mtls_request(
 
     let sd = state_dir.to_path_buf();
     let serial = verified.serial_hex.clone();
-    let device =
-        match tokio::task::spawn_blocking(move || store::get_device_by_cert_serial(&sd, &serial))
-            .await
-        {
-            Ok(Ok(Some(dev))) => dev,
-            Ok(Ok(None)) => {
-                record_denied(
-                    store,
-                    "mtls",
-                    None,
-                    "mtls_unknown_device",
-                    "cert serial not enrolled",
-                )
-                .await;
-                return Err(StatusCode::UNAUTHORIZED);
-            }
-            Ok(Err(e)) => {
-                tracing::error!("device lookup failed during mTLS auth: {e:#}");
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            Err(e) => {
-                tracing::error!("device lookup task panicked during mTLS auth: {e}");
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        };
+    let cert_device_id = verified.common_name.clone();
+    let lookup = tokio::task::spawn_blocking(move || -> Result<CertDevice> {
+        if let Some(dev) = store::get_device_by_cert_serial(&sd, &serial)? {
+            return Ok(CertDevice::Enrolled(dev));
+        }
+        match cert_device_id {
+            Some(id) if store::get_device(&sd, &id)?.is_none() => Ok(CertDevice::Deleted(id)),
+            _ => Ok(CertDevice::UnknownSerial),
+        }
+    })
+    .await;
+    let device = match lookup {
+        Ok(Ok(CertDevice::Enrolled(dev))) => dev,
+        Ok(Ok(CertDevice::Deleted(id))) => {
+            record_denied(
+                store,
+                "mtls",
+                Some(id),
+                "mtls_deleted_device",
+                "device deleted",
+            )
+            .await;
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(Ok(CertDevice::UnknownSerial)) => {
+            record_denied(
+                store,
+                "mtls",
+                None,
+                "mtls_unknown_device",
+                "cert serial not enrolled",
+            )
+            .await;
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Err(e)) => {
+            tracing::error!("device lookup failed during mTLS auth: {e:#}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Err(e) => {
+            tracing::error!("device lookup task panicked during mTLS auth: {e}");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
 
     if device.revoked_at.is_some() {
         record_denied(

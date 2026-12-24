@@ -457,6 +457,16 @@ enum StoreCmd {
         revoked_at: i64,
         reply: oneshot::Sender<Result<bool>>,
     },
+    DeleteDevice {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    RenewDeviceCert {
+        id: String,
+        cert_serial: String,
+        cert_fingerprint: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     CreateEnrollmentToken {
         token: NewEnrollmentToken,
         reply: oneshot::Sender<Result<EnrollmentTokenRecord>>,
@@ -876,6 +886,22 @@ impl Store {
                         } => {
                             let res = revoke_device_conn(&conn, &id, revoked_at);
                             let _ = reply.send(res);
+                        }
+                        StoreCmd::DeleteDevice { id, reply } => {
+                            let _ = reply.send(delete_device_conn(&conn, &id));
+                        }
+                        StoreCmd::RenewDeviceCert {
+                            id,
+                            cert_serial,
+                            cert_fingerprint,
+                            reply,
+                        } => {
+                            let _ = reply.send(renew_device_cert_conn(
+                                &conn,
+                                &id,
+                                &cert_serial,
+                                &cert_fingerprint,
+                            ));
                         }
                         StoreCmd::CreateEnrollmentToken { token, reply } => {
                             let _ = reply.send(create_enrollment_token_conn(&conn, &token));
@@ -1297,6 +1323,38 @@ impl Store {
             .send(StoreCmd::RevokeDevice {
                 id,
                 revoked_at,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Delete a revoked device, which frees its name. Returns `false`, and
+    /// changes nothing, for an unknown device or one that is not revoked.
+    pub async fn delete_device(&self, id: String) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::DeleteDevice { id, reply })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Replace the certificate of an enrolled device. Returns `false`, and
+    /// changes nothing, if the device was revoked or deleted in the meantime.
+    pub async fn renew_device_cert(
+        &self,
+        id: String,
+        cert_serial: String,
+        cert_fingerprint: String,
+    ) -> Result<bool> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::RenewDeviceCert {
+                id,
+                cert_serial,
+                cert_fingerprint,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
@@ -6568,6 +6626,32 @@ fn revoke_device_conn(conn: &Connection, id: &str, revoked_at: i64) -> Result<bo
     Ok(changed > 0)
 }
 
+fn delete_device_conn(conn: &Connection, id: &str) -> Result<bool> {
+    // The condition is here and not in the callers: a device deleted without a
+    // revocation would keep its open connections.
+    let changed = conn.execute(
+        "DELETE FROM devices WHERE id = ?1 AND revoked_at IS NOT NULL",
+        params![id],
+    )?;
+    Ok(changed > 0)
+}
+
+fn renew_device_cert_conn(
+    conn: &Connection,
+    id: &str,
+    cert_serial: &str,
+    cert_fingerprint: &str,
+) -> Result<bool> {
+    // An update and never an upsert: a renewal that was authenticated just
+    // before the device was revoked and deleted must not enroll it again.
+    let changed = conn.execute(
+        "UPDATE devices SET cert_serial = ?2, cert_fingerprint = ?3
+         WHERE id = ?1 AND revoked_at IS NULL",
+        params![id, cert_serial, cert_fingerprint],
+    )?;
+    Ok(changed > 0)
+}
+
 pub fn list_devices(state_dir: &Path) -> Result<Vec<DeviceRecord>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(Vec::new());
@@ -10188,6 +10272,56 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deletes_only_revoked_devices_and_never_renews_them_back() {
+        let dir = scratch("device-delete");
+        let now = unix_timestamp_ms();
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let phone = |id: &str, serial: &str| NewDevice {
+            id: id.to_string(),
+            name: "phone".to_string(),
+            role: DeviceRole::Mobile,
+            platform: "android".to_string(),
+            cert_serial: Some(serial.to_string()),
+            cert_fingerprint: Some(format!("fp-{serial}")),
+            capabilities: Vec::new(),
+            created_at: now,
+        };
+        let renew = |serial: &str| {
+            store.renew_device_cert(
+                "dev-1".to_string(),
+                serial.to_string(),
+                format!("fp-{serial}"),
+            )
+        };
+        store.upsert_device(phone("dev-1", "S1")).await.unwrap();
+
+        // Neither an unknown nor an active device can be deleted.
+        assert!(!store.delete_device("dev-x".to_string()).await.unwrap());
+        assert!(!store.delete_device("dev-1".to_string()).await.unwrap());
+        assert!(renew("S2").await.unwrap());
+        let active = get_device(&dir, "dev-1").unwrap().unwrap();
+        assert_eq!(active.cert_serial.as_deref(), Some("S2"));
+        assert_eq!(active.cert_fingerprint.as_deref(), Some("fp-S2"));
+
+        // A revoked device keeps its certificate and its name.
+        store.revoke_device("dev-1".to_string(), now).await.unwrap();
+        assert!(!renew("S3").await.unwrap());
+        let revoked = get_device(&dir, "dev-1").unwrap().unwrap();
+        assert_eq!(revoked.cert_serial.as_deref(), Some("S2"));
+        assert!(store.upsert_device(phone("dev-2", "S4")).await.is_err());
+
+        // Deleting it frees the name, and a late renewal does not bring it back.
+        assert!(store.delete_device("dev-1".to_string()).await.unwrap());
+        assert!(!store.delete_device("dev-1".to_string()).await.unwrap());
+        assert!(!renew("S5").await.unwrap());
+        assert!(list_devices(&dir).unwrap().is_empty());
+        store.upsert_device(phone("dev-2", "S4")).await.unwrap();
 
         store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

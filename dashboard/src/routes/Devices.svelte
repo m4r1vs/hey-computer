@@ -5,6 +5,7 @@
   import {
     ApiError,
     createEnrollToken,
+    deleteDevice,
     listAudit,
     listDevices,
     revokeDevice,
@@ -46,6 +47,7 @@
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let revokingId = $state<string | null>(null);
+  let deletingId = $state<string | null>(null);
 
   // Audit filters
   let auditOutcomeFilter = $state<'all' | AuditOutcome>('all');
@@ -161,6 +163,33 @@
           : 'Failed to revoke device.';
     } finally {
       revokingId = null;
+    }
+  }
+
+  async function handleDelete(dev: DeviceRecord) {
+    if (
+      !window.confirm(
+        `Delete "${dev.name}" (${dev.id})? It disappears from this list and its name can be used again. The audit log is kept.`
+      )
+    ) {
+      return;
+    }
+    deletingId = dev.id;
+    error = null;
+    notice = null;
+    try {
+      const res = await deleteDevice(dev.id);
+      notice = res.deleted
+        ? `Deleted device "${dev.name}".`
+        : `Device "${dev.name}" was already deleted or is not revoked.`;
+      await loadAll();
+    } catch (err) {
+      error =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to delete device.';
+    } finally {
+      deletingId = null;
     }
   }
 
@@ -316,7 +345,14 @@
                         {revokingId === dev.id ? 'Revoking…' : 'Revoke'}
                       </button>
                     {:else}
-                      <span class="xs muted tabular">{formatTimestamp(dev.revoked_at)}</span>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        disabled={deletingId === dev.id}
+                        onclick={() => handleDelete(dev)}
+                      >
+                        {deletingId === dev.id ? 'Deleting…' : 'Delete'}
+                      </button>
                     {/if}
                   </td>
                 </tr>

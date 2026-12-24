@@ -27,7 +27,8 @@ certificate is audited and answered `{"type":"error","message":"mTLS authenticat
 
 1. The certificate parses, is not a CA, is within validity and verifies against the private CA,
    else `401` (behind the proxy, missing or invalid headers are also `401`).
-2. Its serial belongs to an enrolled device, else `401` (`500` if the lookup fails).
+2. Its serial belongs to an enrolled device. Otherwise `403` if the device it was issued to has been
+   deleted, `401` if that device now has another certificate (`500` if the lookup fails).
 3. The device is not revoked, else `403`.
 4. Its SHA-256 fingerprint equals the stored one, else `401`.
 
@@ -85,7 +86,8 @@ re-enrolling. Open WebSockets survive. The host node renews when fewer than
 
 **Revoke** (`server revoke`, dashboard, or local `device_revoke`) is immediate and final: HTTP gets
 `403`; open `/v1/ws` and PTY sockets close with `4403 device revoked` (the PTY's terminal is
-terminated first); a node's pending calls fail. Stop reconnecting on `403` or `4403`.
+terminated first); a node's pending calls fail. Stop reconnecting on `403` or `4403`. A revoked
+device keeps its name until it is deleted in the dashboard; its certificate gets `403` after that too.
 
 ## Transports
 
