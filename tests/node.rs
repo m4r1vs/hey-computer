@@ -5484,6 +5484,10 @@ async fn a_coding_question_resumes_the_turn_and_its_host_task_runs_on() {
     rig.stop().await;
 }
 
+/// What an answer says of the one task on the rig's node that the end of its
+/// turn cancels.
+const TASK_CANCELLED: &str = "The task on node-a was still running and has been cancelled.";
+
 /// The prompt that resumes the turn for the question armed nothing: it was
 /// told that the task still runs. What the model says then without the token
 /// is its answer, however short, and the task ends with the turn.
@@ -5497,7 +5501,8 @@ async fn an_answer_to_a_coding_question_ends_the_turn_and_its_host_task() {
     .await;
 
     let seen = turn_end(&mut client).await;
-    assert_eq!(seen.answer(), question);
+    // The model did not say what becomes of the task, so the answer does.
+    assert_eq!(seen.answer(), format!("{question}\n\n{TASK_CANCELLED}"));
     assert!(
         !seen.notes.iter().any(|note| note.contains(question)),
         "{:?}",
@@ -5850,13 +5855,22 @@ async fn an_answer_in_place_of_the_token_drops_the_wait_and_cancels_the_task() {
     )
     .await;
 
+    // The answer says what the model did not: its task is stopped. That
+    // sentence is ours and comes with the answer, not with the stream.
+    let told = format!("{long}\n\n{TASK_CANCELLED}");
     let (early_id, mut early) = rig.ask("answer early").await;
-    assert_eq!(turn_end(&mut early).await.answer(), long);
+    let seen = turn_end(&mut early).await;
+    assert_eq!(seen.answer(), told);
+    assert_eq!(seen.shown, long);
     let task_id = rig.started_task(early_id).await;
     rig.wait_cancelled_on_node(&task_id).await;
+    let row = store::get_turn(&rig.srv.state_dir, early_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.answer, told);
 
     let (talk_id, mut talk) = rig.ask("talk and stop").await;
-    assert_eq!(turn_end(&mut talk).await.answer(), long);
+    assert_eq!(turn_end(&mut talk).await.answer(), told);
     let task_id = rig.started_task(talk_id).await;
     rig.wait_cancelled_on_node(&task_id).await;
     assert!(!rig.server_log().contains("<host_agent_completed"));

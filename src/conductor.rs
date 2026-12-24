@@ -81,6 +81,10 @@
 //! (the retry on the deep profile, the move to another thread) cancel as well.
 //! A task whose start is still on its way is covered: it is registered before
 //! the RPC is sent, and `handle_host_ask_wait` cancels it when its turn is gone.
+//! An answer whose turn still has a task running says so in one sentence of
+//! ours (`cancelled_host_tasks_notice`): the model did not wait for the task,
+//! so its text does not, and the task would end without a word. The sentence
+//! comes with the answer and is not spoken.
 //!
 //! A coding request from the local socket (`authorize_coding_turn`, `SEC-4`)
 //! is refused for as long as an automated thread turn, a restricted task or a
@@ -6563,10 +6567,14 @@ impl Conductor {
                 }) {
                     end.outcome = cancelled(reason);
                 } else if nothing_said && ask.wait_resumes >= MAX_WAIT_RESUMES {
+                    let tasks = self
+                        .cancelled_host_tasks_notice(&ask)
+                        .map(|notice| format!(" {notice}"))
+                        .unwrap_or_default();
                     end.outcome = Outcome::failed(
                         FailReason::LimitReached,
                         format!(
-                            "Exceeded the maximum of {MAX_WAIT_RESUMES} wait cycles in one turn."
+                            "Exceeded the maximum of {MAX_WAIT_RESUMES} wait cycles in one turn.{tasks}"
                         ),
                     );
                 }
@@ -6704,6 +6712,11 @@ impl Conductor {
             }
         }
 
+        // What the model said in the last prompt, for a turn that is spoken.
+        let last_spoken = match &end.outcome {
+            Outcome::Answer { text, .. } if end.speech_started => Some(text.clone()),
+            _ => None,
+        };
         let kept_text = std::mem::take(&mut ask.answer_prefix);
         let effective_suppress_token = ask.suppress_token.as_deref().or_else(|| {
             allows_silent_completion(&self.config, &ask).then_some(SILENT_COMPLETION_TOKEN)
@@ -6799,6 +6812,46 @@ impl Conductor {
                     SILENT_COMPLETION_TOKEN
                 }
             );
+        }
+
+        // The end of a turn cancels the host tasks it still has running
+        // (`finish_request_inner`). A model that answers while one runs did
+        // not wait for it, and its text does not say what happens to it. So
+        // the answer does, in every place that shows it. An answer that
+        // would be silent is shown for this. One that is suppressed with a
+        // token of its request has no reader.
+        if let Outcome::Answer {
+            text, suppressed, ..
+        } = &mut end.outcome
+            && !(*suppressed && ask.suppress_token.is_some())
+            && let Some(notice) = self.cancelled_host_tasks_notice(&ask)
+        {
+            *suppressed = false;
+            if !text.trim().is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&notice);
+        }
+
+        // Speech ends with what the model said last. The text before a wait
+        // was an utterance of its own, and the sentence about a cancelled
+        // task is for the eye.
+        let mut speech_started = end.speech_started;
+        if let Some(spoken) = last_spoken
+            && let Outcome::Answer {
+                text,
+                suppressed: false,
+                widgets,
+                ..
+            } = &end.outcome
+            && *text != spoken
+        {
+            self.presenter.present(Presentation::SpeechFinish {
+                id: ask.id,
+                full_text: spoken,
+                has_widgets: !widgets.is_empty(),
+            });
+            speech_started = false;
         }
 
         if end.alive {
@@ -7058,7 +7111,6 @@ impl Conductor {
         log_outcome(ask.id, &end.outcome, started);
         let display_profile = self.display_profile_name(used_profile.as_deref());
         let steer_cancelled = end.steer_cancelled;
-        let speech_started = end.speech_started;
         self.finish_request_inner(
             ask,
             end.outcome,
@@ -9466,6 +9518,24 @@ impl Conductor {
         }
     }
 
+    /// The sentence about the host tasks that a turn and the turns it
+    /// absorbed still have running, which the end of the turn cancels. A task
+    /// that has ended is not named, read or not: nothing is stopped there.
+    fn cancelled_host_tasks_notice(&self, ask: &Ask) -> Option<String> {
+        let hosts = self.host_agents()?;
+        let mut count = 0;
+        let mut names: Vec<String> = Vec::new();
+        for turn_id in std::iter::once(ask.id).chain(ask.absorbed_turn_ids.iter().copied()) {
+            for task in hosts.unfinished_for_turn(turn_id) {
+                count += 1;
+                if !names.contains(&task.host) {
+                    names.push(task.host);
+                }
+            }
+        }
+        host_tasks_cancelled_sentence(count, &names)
+    }
+
     /// A host task belongs to its turn: when the turn is over, or starts
     /// again from its request, nobody reads what its tasks bring.
     fn cancel_host_tasks_of(&self, ask: &Ask) {
@@ -11640,6 +11710,21 @@ pub(crate) fn is_wait_sentinel(text: &str) -> bool {
 pub(crate) fn could_be_wait_sentinel_prefix(text: &str) -> bool {
     could_be_suppressed_prefix(text, WAIT_CODING_TOKEN)
         || could_be_suppressed_prefix(text, WAIT_HOST_TOKEN)
+}
+
+/// What an answer says of `count` host tasks on `hosts` that the end of its
+/// turn cancels. `None` without a task.
+fn host_tasks_cancelled_sentence(count: usize, hosts: &[String]) -> Option<String> {
+    let on = match hosts {
+        [] => return None,
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    };
+    Some(if count == 1 {
+        format!("The task on {on} was still running and has been cancelled.")
+    } else {
+        format!("The {count} tasks on {on} were still running and have been cancelled.")
+    })
 }
 
 /// Said to the model with every prompt that follows text of its own turn
@@ -16390,6 +16475,26 @@ done
         out.push_chunk("\n\nWAIT_HO", &ctx);
         out.on_thought_boundary();
         assert!(!out.said_wait_token);
+    }
+
+    #[test]
+    fn an_answer_names_the_host_tasks_that_its_end_cancels() {
+        let hosts = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(host_tasks_cancelled_sentence(0, &[]), None);
+        assert_eq!(
+            host_tasks_cancelled_sentence(1, &hosts(&["desk"])).as_deref(),
+            Some("The task on desk was still running and has been cancelled.")
+        );
+        assert_eq!(
+            host_tasks_cancelled_sentence(2, &hosts(&["desk"])).as_deref(),
+            Some("The 2 tasks on desk were still running and have been cancelled.")
+        );
+        assert_eq!(
+            host_tasks_cancelled_sentence(3, &hosts(&["desk", "laptop", "shed"])).as_deref(),
+            Some(
+                "The 3 tasks on desk, laptop and shed were still running and have been cancelled."
+            )
+        );
     }
 
     #[test]
