@@ -4495,6 +4495,8 @@ async fn the_calls_of_a_real_turn_pass_the_comparison_of_arguments() {
     // Where the two rules could differ, they did not, and no request came
     // before its announcement.
     assert_eq!(logs.rule_lines().await, Vec::<String>::new(), "turn {turn}");
+    // Each call was announced more than once, and each time the same.
+    assert!(!logs.text().contains("announced again"), "{}", logs.text());
 
     let _ = shutdown.send(());
     task.await.unwrap().unwrap();
@@ -4544,6 +4546,7 @@ async fn a_host_ask_passes_the_comparison_of_arguments() {
         .count();
     assert_eq!(refused, 0);
     assert_eq!(logs.rule_lines().await, Vec::<String>::new());
+    assert!(!logs.text().contains("announced again"), "{}", logs.text());
     rig.stop().await;
 }
 

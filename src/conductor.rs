@@ -3591,9 +3591,11 @@ impl Handle {
     /// and the calls are counted as `Enforce` would count them.
     ///
     /// It holds the key, which has a pushed file as its hash. It ends with
-    /// its answer, which a turn that ends gives it at once, with the grace,
-    /// with a request that is gone before the name rule answered, and at
-    /// shutdown. No lock is held while it waits.
+    /// its answer, with the grace, with a request that is gone before the
+    /// name rule answered, and at shutdown. A turn that ends is an answer at
+    /// once when the request named it, or when no turn of a person is left;
+    /// a request without a turn id is followed to the grace while another
+    /// such turn runs. No lock is held while it waits.
     ///
     /// `None` when [`HOSTS_RULE_FOLLOWERS`] tasks run already. Otherwise
     /// what the task takes the name rule's answer through, and the task.
