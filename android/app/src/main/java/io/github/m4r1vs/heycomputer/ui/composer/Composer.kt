@@ -96,7 +96,8 @@ fun Composer(
         ) {
             Row(
                 modifier = Modifier
-                    .animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec())
+                    // It grows upwards: the button at its lower end does not move.
+                    .animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec(), Alignment.BottomStart)
                     .padding(4.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
