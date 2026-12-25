@@ -36,7 +36,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +52,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
+import kotlinx.coroutines.flow.drop
 
 enum class ComposerAction { DICTATE, STOP, SEND, CANCEL }
 
@@ -61,6 +64,8 @@ internal fun ComposerButton(
     enabled: Boolean,
     label: String,
     level: () -> Float,
+    /** The burst of [ComposerAction.STOP] turned by one of its points. */
+    onStopBeat: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -112,6 +117,11 @@ internal fun ComposerButton(
         )
     } else {
         null
+    }
+    val stopBeat by rememberUpdatedState(onStopBeat)
+    LaunchedEffect(action, turn) {
+        if (action != ComposerAction.STOP || turn == null) return@LaunchedEffect
+        snapshotFlow { (turn.value * BURST_POINTS / 360f).toInt() }.drop(1).collect { stopBeat() }
     }
     val path = remember { Path() }
 
@@ -171,3 +181,6 @@ private val ComposerAction.icon: ImageVector
     }
 
 private const val TURN_MS = 9_000
+
+/** Of [MaterialShapes.SoftBurst]. */
+private const val BURST_POINTS = 10

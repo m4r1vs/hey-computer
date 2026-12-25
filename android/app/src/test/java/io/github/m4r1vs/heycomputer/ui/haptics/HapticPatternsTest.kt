@@ -48,4 +48,24 @@ class HapticPatternsTest {
             }
         }
     }
+    @Test
+    fun ambientOnesWaitForACueAndNotTheOtherWayRound() {
+        val turns = HapticTurns()
+        val open = HapticPatternCatalog.recipeFor(HapticCue.OVERLAY_OPEN)
+        val sent = HapticPatternCatalog.recipeFor(HapticCue.MESSAGE_SENT)
+        val beat = HapticPatternCatalog.recipeFor(HapticCue.LISTENING_BEAT)
+
+        assertTrue(turns.take(open, nowMs = 1_000L))
+        // Its second tick comes after 280 ms.
+        assertFalse(turns.take(beat, nowMs = 1_300L))
+        assertTrue(turns.take(beat, nowMs = 1_650L))
+        assertTrue(turns.take(sent, nowMs = 1_651L))
+        assertFalse(turns.take(beat, nowMs = 1_652L))
+    }
+
+    @Test
+    fun onlyBeatsAndStepsAreAmbient() {
+        val ambient = HapticCue.entries.filter { HapticPatternCatalog.recipeFor(it).isAmbient }
+        assertEquals(listOf(HapticCue.LISTENING_BEAT, HapticCue.THINKING_BEAT, HapticCue.THINKING_STEP), ambient)
+    }
 }

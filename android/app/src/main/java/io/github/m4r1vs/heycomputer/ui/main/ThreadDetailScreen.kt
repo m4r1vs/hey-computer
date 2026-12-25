@@ -59,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -533,6 +534,7 @@ internal fun ThreadDetailScreen(
                                     }
                                 },
                                 onOpenSetup = onOpenSetup,
+                                haptics = haptics,
                             )
                         }
                     }
@@ -632,6 +634,7 @@ private fun ActiveTurnItem(
     onCopy: (String) -> Unit,
     onAnswerQuestion: (Long, String) -> Unit,
     onOpenSetup: () -> Unit,
+    haptics: HapticsPlayer,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -642,7 +645,13 @@ private fun ActiveTurnItem(
         }
 
         if (snapshot.isStreaming) {
-            ThinkingWave(step = snapshot.progressStatus)
+            ThinkingWave(
+                step = snapshot.progressStatus,
+                // The assistant may be open on top of this, with a wave of its own for the same turn.
+                isThinking = snapshot.streamedMarkdown.isEmpty() && snapshot.pendingQuestion == null &&
+                    LocalWindowInfo.current.isWindowFocused,
+                haptics = haptics,
+            )
         } else if (!snapshot.isCompleted) {
             Text(
                 text = "Turn stopped",

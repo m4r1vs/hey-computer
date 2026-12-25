@@ -27,7 +27,7 @@ ELEMENTS = {
            lambda t: t.any("@Send").button()),
     "X7": ("Input button: cancel", f"{B}:ComposerButton", "turning nine-sided cookie on errorContainer, while a turn runs and the bar is empty",
            lambda t: t.any("@Cancel request").button()),
-    "X8": ("Input button: stop", f"{B}:ComposerButton", "turning burst on primary, grows with the voice",
+    "X8": ("Input button: stop", f"{B}:ComposerButton", "turning burst on primary, grows with the voice; in the assistant a light tick at each of its points",
            lambda t: t.any("@Stop dictation", "@Stop listening and send").button()),
     "X9": ("Input text", f"{I}:Composer", "bodyLarge; what is heard while dictating",
            lambda t: t.any("Reply in thread…", "Ask Hey Computer…", "Ask a follow-up…", "Keeps running*", "When does the next train to the office*",
@@ -84,7 +84,7 @@ ELEMENTS = {
     "T12": ("Steps card", f"{Q}:TurnSteps", "T11 opened, 20 dp corners; bodySmall with dots, in the assistant 200 dp high at most",
             lambda t: t("Reading the calendar").up(3)),
     "T13": ("Answer text", f"{M}:AssistantMarkdown", "Reforma 1969, full width, no card; its parts are M1 to M18", lambda t: t.span("Leave by*", "The bike garage*")),
-    "T20": ("Progress wave", f"{W}:ThinkingWave", "a rolling, changing shape on a wave, 44 dp high; jumps at each new step", lambda t: t.progress()),
+    "T20": ("Progress wave", f"{W}:ThinkingWave", "a rolling, changing shape on a wave, 44 dp high; jumps at each new step; a light tick at both until there is an answer", lambda t: t.progress()),
     "T24": ("Question box", f"{T}:PendingQuestionCard", "tertiaryContainer, large corners, padding 14", lambda t: t("Question").up()),
     "T25": ("Question label", f"{T}:PendingQuestionCard", "labelMedium, semibold", lambda t: t("Question")),
     "T26": ("Question text", f"{T}:PendingQuestionCard", "bodyMedium", lambda t: t("Question").next()),
@@ -190,7 +190,7 @@ ELEMENTS = {
 
     "A40": ("Drop at the side key", f"{E}:EdgeMorph", "black, 60 dp, runs out of the edge, tears off and floats 20 dp beside it; trembles with the voice; a tap or a swipe down turns it into X4",
             lambda t: t.any("@Listening. Tap to type.")),
-    "A41": ("Listening shape", f"{E}:EdgeMorph", "LoadingIndicator, 44 dp, the lighter primary, grows with the voice", lambda t: t.progress()),
+    "A41": ("Listening shape", f"{E}:EdgeMorph", "moves like a LoadingIndicator, 44 dp, the lighter primary, grows with the voice; a light tick at each new shape", lambda t: t.progress()),
 
     # What an answer can hold.
     "M1": ("Heading 1", f"{M}:HeadingBlock", "the sizes are in MarkdownTheme.kt", lambda t: t("Heading 1")),

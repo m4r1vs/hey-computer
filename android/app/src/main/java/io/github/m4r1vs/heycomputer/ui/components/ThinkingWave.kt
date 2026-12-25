@@ -4,7 +4,6 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,9 +15,7 @@ import androidx.compose.material3.toPath
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
@@ -33,6 +30,8 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
@@ -42,21 +41,26 @@ import kotlinx.coroutines.currentCoroutineContext
 /**
  * Shows that a turn is running: a shape rolls to and fro on a wave, which is highest around it, and
  * keeps changing into other shapes. It jumps at each new [step].
+ *
+ * Both can be felt while it [isThinking], and not while there is an answer to read or to give.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun ThinkingWave(step: Any?, modifier: Modifier = Modifier) {
-    var millis by remember { mutableLongStateOf(START_MS) }
-    LaunchedEffect(Unit) {
-        // Still for those who switched animations off.
-        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
-        val start = withInfiniteAnimationFrameMillis { it } - START_MS
-        while (true) withInfiniteAnimationFrameMillis { millis = it - start }
+fun ThinkingWave(
+    step: Any?,
+    isThinking: Boolean,
+    haptics: HapticsPlayer,
+    modifier: Modifier = Modifier,
+) {
+    val millis by rememberBeatClock(SHAPE_MS, START_MS) {
+        if (isThinking) haptics.play(HapticCue.THINKING_BEAT)
     }
 
     val jump = remember { Animatable(0f) }
     LaunchedEffect(step) {
         if (step == null) return@LaunchedEffect
+        val isMoving = currentCoroutineContext()[MotionDurationScale]?.scaleFactor != 0f
+        if (isThinking && isMoving) haptics.play(HapticCue.THINKING_STEP)
         jump.animateTo(0f, spring(Spring.DampingRatioHighBouncy, Spring.StiffnessMediumLow), initialVelocity = 9f)
     }
 

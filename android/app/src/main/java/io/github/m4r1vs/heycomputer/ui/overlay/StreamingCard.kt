@@ -45,6 +45,7 @@ import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 
@@ -55,6 +56,7 @@ internal fun StreamingCard(
     onAnswerQuestion: (String) -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
+    haptics: HapticsPlayer,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -73,7 +75,11 @@ internal fun StreamingCard(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        ThinkingWave(step = state.progressStatus)
+        ThinkingWave(
+            step = state.progressStatus,
+            isThinking = state.streamedMarkdown.isEmpty() && state.pendingQuestion == null && !state.isCancelling,
+            haptics = haptics,
+        )
 
         Spacer(modifier = Modifier.height(4.dp))
         TurnSteps(

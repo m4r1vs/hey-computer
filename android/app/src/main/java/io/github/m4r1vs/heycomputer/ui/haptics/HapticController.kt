@@ -1,6 +1,8 @@
 package io.github.m4r1vs.heycomputer.ui.haptics
 
 import android.content.Context
+import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.VibratorManager
@@ -20,12 +22,17 @@ class AndroidHapticController(
     private val vibrator = context.applicationContext
         .getSystemService(VibratorManager::class.java)
         ?.defaultVibrator
+    private val power = context.applicationContext.getSystemService(PowerManager::class.java)
+    private val turns = HapticTurns()
 
     override fun play(cue: HapticCue) {
         if (!isEnabled()) return
         val vib = vibrator ?: return
         if (!vib.hasVibrator()) return
         val recipe = HapticPatternCatalog.recipeFor(cue)
+        // The assistant's window still draws for a while after the screen went off.
+        if (recipe.isAmbient && power?.isInteractive == false) return
+        if (!turns.take(recipe, SystemClock.uptimeMillis())) return
         val effect = try {
             val primitiveIds = recipe.steps.map { it.primitive.toAndroidId() }.toIntArray()
             if (vib.areAllPrimitivesSupported(*primitiveIds)) {
@@ -44,6 +51,9 @@ class AndroidHapticController(
                     recipe.fallbackAmplitudes,
                     -1,
                 )
+            } else if (recipe.isAmbient) {
+                // Without a way to make it weak, it would be a full click each time.
+                return
             } else {
                 val predefined = if (cue == HapticCue.ERROR || cue == HapticCue.SWITCH_TO_TYPING) {
                     VibrationEffect.EFFECT_TICK

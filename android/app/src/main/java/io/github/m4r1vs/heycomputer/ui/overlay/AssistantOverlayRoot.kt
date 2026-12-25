@@ -81,6 +81,9 @@ import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 
 @Composable
 fun AssistantOverlayRoot(
@@ -105,6 +108,7 @@ fun AssistantOverlayRoot(
     modifier: Modifier = Modifier,
     onSendLocalPromptToAssistant: () -> Unit = {},
     onCancelAutoDismiss: () -> Unit = {},
+    haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -157,6 +161,7 @@ fun AssistantOverlayRoot(
             level = { (state as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f },
             isListening = isAtEdge,
             onOpen = onTapToEdit,
+            onBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
         )
 
         if (!isAtEdge) {
@@ -201,6 +206,7 @@ fun AssistantOverlayRoot(
                                 onAnswerQuestion = onAnswerQuestion,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
+                                haptics = haptics,
                             )
 
                             is OverlayUiState.Completed -> CompletedCard(
@@ -236,6 +242,7 @@ fun AssistantOverlayRoot(
                             onStartFollowUpVoice = onStartFollowUpVoice,
                             onStartVoiceFromEditing = onStartVoiceFromEditing,
                             onCancelTurn = onCancelTurn,
+                            onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
                         )
                     }
                 }
@@ -336,6 +343,7 @@ private fun OverlayComposer(
     onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
     onStartVoiceFromEditing: () -> Unit,
     onCancelTurn: () -> Unit,
+    onListeningBeat: () -> Unit,
 ) {
     val completed = state as? OverlayUiState.Completed
     val editing = state as? OverlayUiState.Editing
@@ -372,6 +380,7 @@ private fun OverlayComposer(
                 onStop = onStopListening,
                 stopLabel = "Stop listening and send",
                 onEdit = onTapToEdit,
+                onBeat = onListeningBeat,
             )
         },
         cancel = streaming?.let { ComposerCancel(it.turnId != null && !it.isCancelling, onCancelTurn) },

@@ -52,6 +52,8 @@ class ComposerListening(
     val stopLabel: String = "Stop dictation",
     /** A tap on the transcript. */
     val onEdit: () -> Unit = onStop,
+    /** The turning button got as far as from one of its points to the next. */
+    val onBeat: () -> Unit = {},
 )
 
 /** A running turn that can be cancelled, as soon as it [isReady]. */
@@ -128,6 +130,7 @@ fun Composer(
                         ComposerAction.CANCEL -> "Cancel request"
                     },
                     level = listening?.level ?: { 0f },
+                    onStopBeat = listening?.onBeat ?: {},
                     onClick = {
                         when (action) {
                             ComposerAction.DICTATE -> onDictate()

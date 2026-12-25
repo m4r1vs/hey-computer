@@ -8,6 +8,15 @@ enum class HapticCue {
     LOCAL_ACTION_DONE,
     QUESTION_ASKED,
     ERROR,
+
+    /** The listening animation takes its next shape. */
+    LISTENING_BEAT,
+
+    /** The thinking animation takes its next shape. */
+    THINKING_BEAT,
+
+    /** The thinking animation jumps at a new step. */
+    THINKING_STEP,
 }
 
 enum class HapticPrimitive {
@@ -27,6 +36,8 @@ data class HapticRecipe(
     val fallbackTimingsMs: LongArray,
     val fallbackAmplitudes: IntArray,
     val isGesture: Boolean = false,
+    /** Goes along with an animation again and again, so any other cue is more important. */
+    val isAmbient: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -34,7 +45,8 @@ data class HapticRecipe(
         return steps == other.steps &&
             fallbackTimingsMs.contentEquals(other.fallbackTimingsMs) &&
             fallbackAmplitudes.contentEquals(other.fallbackAmplitudes) &&
-            isGesture == other.isGesture
+            isGesture == other.isGesture &&
+            isAmbient == other.isAmbient
     }
 
     override fun hashCode(): Int {
@@ -42,6 +54,7 @@ data class HapticRecipe(
         result = 31 * result + fallbackTimingsMs.contentHashCode()
         result = 31 * result + fallbackAmplitudes.contentHashCode()
         result = 31 * result + isGesture.hashCode()
+        result = 31 * result + isAmbient.hashCode()
         return result
     }
 }
@@ -111,5 +124,36 @@ object HapticPatternCatalog {
             fallbackTimingsMs = longArrayOf(0, 16, 48, 14),
             fallbackAmplitudes = intArrayOf(0, 115, 0, 82),
         )
+
+        // The weakest: the microphone is open.
+        HapticCue.LISTENING_BEAT -> ambient(HapticPrimitive.LOW_TICK, 0.18f, fallbackAmplitude = 36)
+
+        HapticCue.THINKING_BEAT -> ambient(HapticPrimitive.LOW_TICK, 0.24f, fallbackAmplitude = 48)
+
+        HapticCue.THINKING_STEP -> ambient(HapticPrimitive.TICK, 0.30f, fallbackAmplitude = 75)
+    }
+
+    private fun ambient(primitive: HapticPrimitive, scale: Float, fallbackAmplitude: Int) = HapticRecipe(
+        steps = listOf(HapticStep(primitive, scale)),
+        fallbackTimingsMs = longArrayOf(0, 10),
+        fallbackAmplitudes = intArrayOf(0, fallbackAmplitude),
+        isAmbient = true,
+    )
+}
+
+/** Android ends a vibration when the next one starts, so an ambient one waits until no other plays. */
+internal class HapticTurns {
+    private var busyUntilMs = Long.MIN_VALUE
+
+    /** Whether [recipe] may play at [nowMs]; if so, it is taken to play from then on. */
+    fun take(recipe: HapticRecipe, nowMs: Long): Boolean {
+        if (recipe.isAmbient && nowMs < busyUntilMs) return false
+        busyUntilMs = nowMs + recipe.fallbackTimingsMs.sum() + MARGIN_MS
+        return true
+    }
+
+    private companion object {
+        /** A primitive can last some 100 ms, longer than what the fallback has for it. */
+        const val MARGIN_MS = 200L
     }
 }

@@ -19,8 +19,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
@@ -90,14 +88,17 @@ internal class EdgeMorphState {
     }
 }
 
-/** A tap on the drop or a swipe down calls [onOpen] while it listens. */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+/**
+ * A tap on the drop or a swipe down calls [onOpen] while it listens. [onBeat] is called each time that the
+ * shape in it starts to change into the next one.
+ */
 @Composable
 internal fun EdgeMorph(
     state: EdgeMorphState,
     level: () -> Float,
     isListening: Boolean,
     onOpen: () -> Unit,
+    onBeat: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val pill = colors.surfaceContainerHighest
@@ -193,8 +194,9 @@ internal fun EdgeMorph(
                         },
                     ),
             ) {
-                LoadingIndicator(
+                ListeningShape(
                     color = shape,
+                    onBeat = { if (isListening) onBeat() },
                     modifier = Modifier
                         .align(Alignment.Center)
                         .size(44.dp)

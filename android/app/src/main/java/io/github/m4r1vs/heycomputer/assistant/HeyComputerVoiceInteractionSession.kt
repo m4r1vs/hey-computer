@@ -153,6 +153,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         onOpenLink = { url -> openLink(url) },
                         onSendLocalPromptToAssistant = { overlayController.onSendLocalPromptToAssistant() },
                         onCancelAutoDismiss = { overlayController.cancelAutoDismiss() },
+                        haptics = (context.applicationContext as HeyComputerApp).container.hapticController,
                     )
                 }
             }
