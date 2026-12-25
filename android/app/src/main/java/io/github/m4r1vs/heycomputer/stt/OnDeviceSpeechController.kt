@@ -15,6 +15,7 @@ import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -51,6 +52,9 @@ sealed interface SpeechEvent {
     ) : SpeechEvent
 
     data object NoMatch : SpeechEvent
+
+    /** Another one listens now, such as the assistant over the app, or nobody does any more. */
+    data object Interrupted : SpeechEvent
 
     data class Unavailable(val reason: String) : SpeechEvent
 
@@ -224,6 +228,7 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = ContextCompat.getMainExecutor(appContext)
     private val sessionCounter = AtomicLong(0L)
+    private val currentListener = AtomicReference<((SpeechEvent) -> Unit)?>(null)
 
     // Only accessed on the main thread.
     private var recognizer: SpeechRecognizer? = null
@@ -496,6 +501,7 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
         onEvent: (SpeechEvent) -> Unit,
     ) {
         val sessionId = sessionCounter.incrementAndGet()
+        replaceListener(onEvent)
         runOnMain {
             if (sessionId != sessionCounter.get()) return@runOnMain
 
@@ -608,12 +614,18 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
 
     override fun cancelListening() {
         sessionCounter.incrementAndGet()
+        replaceListener(null)
         runOnMain {
             try {
                 recognizer?.cancel()
             } catch (_: Throwable) {
             }
         }
+    }
+
+    private fun replaceListener(next: ((SpeechEvent) -> Unit)?) {
+        val interrupted = currentListener.getAndSet(next) ?: return
+        runOnMain { interrupted(SpeechEvent.Interrupted) }
     }
 
     override fun release() {

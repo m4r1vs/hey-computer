@@ -754,6 +754,7 @@ class AssistantOverlayController(
                     )
                 }
 
+                SpeechEvent.Interrupted,
                 is SpeechEvent.ModelDownloading,
                 is SpeechEvent.ModelDownloadComplete,
                 is SpeechEvent.ModelDownloadFailed,

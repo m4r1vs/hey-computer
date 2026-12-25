@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,12 +57,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -367,16 +366,24 @@ internal fun ThreadDetailScreen(
     SideEffect { dock.thread = input }
     DisposableEffect(dock) { onDispose { dock.thread = null } }
 
-    // The text moves with the input bar, when the keyboard opens or a request gets longer.
-    val density = LocalDensity.current
-    LaunchedEffect(dock) {
-        var last = dock.height
-        snapshotFlow { dock.height }.collect {
-            // Not before the list was measured with the new height and has room to scroll.
-            withFrameNanos {}
-            val height = dock.height
-            if (last > 0.dp) listState.dispatchRawDelta(with(density) { (height - last).toPx() })
-            last = height
+    // The text moves with the input bar, when the keyboard opens or a request gets longer: the last item
+    // on the screen stays as far above the bar as it was. The list only has the room to scroll after it
+    // was laid out with the new padding, and at its end it corrects itself.
+    LaunchedEffect(listState) {
+        var padding = -1
+        var held = -1
+        var above = 0
+        snapshotFlow { listState.layoutInfo }.collect { layout ->
+            if (padding >= 0 && layout.afterContentPadding != padding) {
+                val item = layout.visibleItemsInfo.firstOrNull { it.index == held }
+                if (item != null) listState.dispatchRawDelta((item.offset - layout.barTop - above).toFloat())
+            }
+            val now = listState.layoutInfo
+            padding = now.afterContentPadding
+            now.visibleItemsInfo.lastOrNull { it.offset < now.barTop }?.let {
+                held = it.index
+                above = it.offset - now.barTop
+            }
         }
     }
 
@@ -880,6 +887,8 @@ private fun MetaPill(
         )
     }
 }
+
+private val LazyListLayoutInfo.barTop: Int get() = viewportEndOffset - afterContentPadding
 
 private fun copyTextToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return

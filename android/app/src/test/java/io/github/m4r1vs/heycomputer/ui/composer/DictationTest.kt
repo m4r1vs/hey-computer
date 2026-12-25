@@ -66,6 +66,28 @@ class DictationTest {
     }
 
     @Test
+    fun anInterruptedOneKeepsWhatWasHeard() = runTest {
+        val dictation = started()
+        speech.emit(SpeechEvent.PartialResult("what if it"))
+        speech.emit(SpeechEvent.Interrupted)
+        assertFalse(dictation.isListening)
+        assertEquals(listOf("what if it"), results)
+        assertNull(dictation.error)
+    }
+
+    @Test
+    fun lateEventsOfAnEarlierOneDoNotEndTheNext() = runTest {
+        val dictation = started()
+        val earlier = speech.callback!!
+        speech.emit(SpeechEvent.NoMatch)
+        dictation.start("en-US", results::add)
+        advanceUntilIdle()
+        earlier(SpeechEvent.Interrupted)
+        assertTrue(dictation.isListening)
+        dictation.cancel()
+    }
+
+    @Test
     fun anErrorEndsItAndIsGoneWithTheNextStart() = runTest {
         val dictation = started()
         speech.emit(SpeechEvent.NoMatch)
@@ -81,7 +103,7 @@ class DictationTest {
         var starts = 0
         var stops = 0
         var cancels = 0
-        private var callback: ((SpeechEvent) -> Unit)? = null
+        var callback: ((SpeechEvent) -> Unit)? = null
 
         fun emit(event: SpeechEvent) = callback!!.invoke(event)
 

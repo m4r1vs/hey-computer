@@ -30,23 +30,31 @@ class Dictation(
     var error by mutableStateOf<String?>(null)
         private set
     private var starting: Job? = null
+    private var session = 0
 
     fun start(languageTag: String, onResult: (String) -> Unit) {
         error = null
         transcript = ""
         level = 0f
         isListening = true
+        val current = ++session
         starting = scope.launch {
             val support = speech.checkSupport(languageTag.ifBlank { null })
             val primary = support.resolvedLanguageTag ?: support.configuredLanguages.firstOrNull() ?: "en-US"
             speech.startListening(primary, support.readyLanguages.ifEmpty { listOf(primary) }) { event ->
-                if (!isListening) return@startListening
+                // Those of an earlier one come late.
+                if (current != session || !isListening) return@startListening
                 when (event) {
                     is SpeechEvent.PartialResult -> transcript = event.text
                     is SpeechEvent.RmsChanged -> level = speechLevel(event.rmsDb)
                     is SpeechEvent.FinalResult -> {
                         end()
                         onResult(event.text)
+                    }
+                    SpeechEvent.Interrupted -> {
+                        val heard = transcript
+                        end()
+                        if (heard.isNotBlank()) onResult(heard)
                     }
                     SpeechEvent.NoMatch -> end("No speech detected.")
                     is SpeechEvent.Unavailable -> end(event.reason)
@@ -65,8 +73,9 @@ class Dictation(
 
     fun cancel() {
         starting?.cancel()
-        if (isListening) speech.cancelListening()
+        val wasListening = isListening
         end()
+        if (wasListening) speech.cancelListening()
     }
 
     fun dismissError() {
