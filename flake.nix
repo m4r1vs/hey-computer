@@ -20,8 +20,9 @@
       flake = false;
     };
 
-    # Only for nix/android.nix: nixpkgs' rustc has no standard library for
-    # Android targets.
+    # rust-lang's own builds of the compiler: for nix/android.nix, because
+    # nixpkgs' rustc has no standard library for Android targets, and for the
+    # Linux packages, see `rustPlatformFor`.
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -96,6 +97,24 @@
           ));
       };
 
+    # rust-lang builds the compiler for Linux with PGO, BOLT and LTO, nixpkgs without. It is the same
+    # version, and takes a third less time. On macOS the difference is small.
+    rustToolchainFor = pkgs: let
+      toolchains = (rust-overlay.lib.mkRustBin {} pkgs).stable;
+      inherit (pkgs.rustc) version;
+      toolchain = toolchains.${version}.minimal.override {extensions = ["clippy"];};
+    in
+      # A consumer's nixpkgs may be newer than our rust-overlay
+      if pkgs.stdenv.hostPlatform.isLinux && toolchains ? ${version}
+      then {
+        cargo = toolchain;
+        rustc = toolchain;
+        clippy = toolchain;
+      }
+      else {inherit (pkgs) cargo rustc clippy;};
+
+    rustPlatformFor = pkgs: pkgs.makeRustPlatform {inherit (rustToolchainFor pkgs) cargo rustc;};
+
     cargoArtifacts = pkgs:
       import ./nix/cargo-artifacts.nix {
         inherit (pkgs) lib stdenv zstd;
@@ -157,7 +176,7 @@
     mkPlainPackage = pkgs: let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
     in
-      pkgs.rustPlatform.buildRustPackage (
+      (rustPlatformFor pkgs).buildRustPackage (
         {
           pname = "hey-computer";
           version = "0.1.0";
@@ -251,7 +270,7 @@
     mkServerPackage = pkgs: withCargoArtifacts pkgs (mkPlainServerPackage pkgs);
 
     mkPlainServerPackage = pkgs:
-      pkgs.rustPlatform.buildRustPackage {
+      (rustPlatformFor pkgs).buildRustPackage {
         pname = "hey-computer-server";
         version = "0.1.0";
         src = srcFor pkgs false;
@@ -595,7 +614,7 @@
             runHook postBuild
           '';
           doCheck = true;
-          nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
+          nativeBuildInputs = old.nativeBuildInputs ++ [(rustToolchainFor pkgs).clippy];
           nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
           cargoTestFlags = ["--workspace"];
           installPhase = "touch $out";
@@ -709,9 +728,9 @@
             ];
           packages = with pkgs;
             [
-              cargo
-              rustc
-              clippy
+              (rustToolchainFor pkgs).cargo
+              (rustToolchainFor pkgs).rustc
+              (rustToolchainFor pkgs).clippy
               rustfmt
               rust-analyzer
               alejandra
