@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
@@ -83,7 +84,7 @@ pub async fn serve(
     config: Config,
     socket: &Path,
     presenter: Arc<dyn Presenter>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
     serve_with_context(config, socket, presenter, Arc::new(SystemContext), shutdown).await
 }
@@ -94,7 +95,7 @@ pub async fn serve_with_context(
     socket: &Path,
     presenter: Arc<dyn Presenter>,
     context: Arc<dyn ContextProvider>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
     serve_with_deps(
         config,
@@ -202,7 +203,7 @@ pub async fn serve_with_deps(
     presenter: Arc<dyn Presenter>,
     context: Arc<dyn ContextProvider>,
     keyring: Arc<dyn KeyringWatcher>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
     serve_with_full_deps(
         config,
@@ -225,7 +226,7 @@ pub async fn serve_with_full_deps(
     context: Arc<dyn ContextProvider>,
     keyring: Arc<dyn KeyringWatcher>,
     connectivity: Arc<dyn conductor::ConnectivityProbe>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send,
 ) -> Result<()> {
     serve_with_full_deps_and_ready(
         config,
@@ -250,7 +251,7 @@ pub async fn serve_with_full_deps_and_ready(
     context: Arc<dyn ContextProvider>,
     keyring: Arc<dyn KeyringWatcher>,
     connectivity: Arc<dyn conductor::ConnectivityProbe>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send,
     ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
 ) -> Result<()> {
     serve_with_full_deps_ready_and_pty(
@@ -277,7 +278,7 @@ pub async fn serve_with_full_deps_ready_and_pty(
     context: Arc<dyn ContextProvider>,
     keyring: Arc<dyn KeyringWatcher>,
     connectivity: Arc<dyn conductor::ConnectivityProbe>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = ()> + Send,
     ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
     pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
 ) -> Result<()> {
@@ -298,15 +299,73 @@ pub async fn serve_with_full_deps_ready_and_pty(
 
 /// Like [`serve_with_full_deps_ready_and_pty`], also allowing callers and
 /// offline integration tests to inject a [`SandboxBackend`].
+///
+/// Boxes the future here, so that the daemon is compiled once, in this crate. The body of an
+/// `async fn` is otherwise compiled again in every crate that awaits it, which is each integration
+/// test.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_with_full_deps_ready_and_backends(
+pub fn serve_with_full_deps_ready_and_backends<'a>(
+    config: Config,
+    socket: &'a Path,
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    connectivity: Arc<dyn conductor::ConnectivityProbe>,
+    shutdown: impl Future<Output = ()> + Send + 'a,
+    ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
+    pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
+    sandbox_backend: Option<Arc<dyn SandboxBackend>>,
+) -> BoxFuture<'a, Result<()>> {
+    serve_boxed(
+        config,
+        socket,
+        presenter,
+        context,
+        keyring,
+        connectivity,
+        Box::pin(shutdown),
+        ready_tx,
+        pty_backend,
+        sandbox_backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_boxed<'a>(
+    config: Config,
+    socket: &'a Path,
+    presenter: Arc<dyn Presenter>,
+    context: Arc<dyn ContextProvider>,
+    keyring: Arc<dyn KeyringWatcher>,
+    connectivity: Arc<dyn conductor::ConnectivityProbe>,
+    shutdown: BoxFuture<'a, ()>,
+    ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
+    pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
+    sandbox_backend: Option<Arc<dyn SandboxBackend>>,
+) -> BoxFuture<'a, Result<()>> {
+    Box::pin(serve_until(
+        config,
+        socket,
+        presenter,
+        context,
+        keyring,
+        connectivity,
+        shutdown,
+        ready_tx,
+        pty_backend,
+        sandbox_backend,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_until(
     config: Config,
     socket: &Path,
     presenter: Arc<dyn Presenter>,
     context: Arc<dyn ContextProvider>,
     keyring: Arc<dyn KeyringWatcher>,
     connectivity: Arc<dyn conductor::ConnectivityProbe>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: BoxFuture<'_, ()>,
     ready_tx: Option<oneshot::Sender<Option<crate::server::ServerHandles>>>,
     pty_backend: Option<Arc<dyn crate::server::pty_ws::PtyAttachBackend>>,
     sandbox_backend: Option<Arc<dyn SandboxBackend>>,
