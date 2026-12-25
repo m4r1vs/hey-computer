@@ -84,3 +84,7 @@ webauthn-authenticator-rs = { version = "0.6", default-features = false, feature
 
 [profile.release]
 strip = true
+# By default rustc optimizes once more across the parts it compiles a crate in ("thin local LTO"),
+# which took a third of the time of our crate. Without it, code that only computes (Markdown, JSON)
+# runs about 15 % slower, and this program mostly waits.
+lto = "off"
