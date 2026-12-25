@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 
 @Composable
 internal fun CompletedCard(
@@ -38,7 +39,7 @@ internal fun CompletedCard(
 
         if (state.statusNotes.isNotEmpty()) {
             Spacer(modifier = Modifier.height(6.dp))
-            CollapsibleStatusNotes(notes = state.statusNotes)
+            TurnSteps(notes = state.statusNotes, maxListHeight = STEPS_HEIGHT)
         }
 
         Spacer(modifier = Modifier.height(8.dp))

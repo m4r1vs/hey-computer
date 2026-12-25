@@ -16,7 +16,6 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,6 +40,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
+import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
@@ -309,7 +309,7 @@ private fun HeyComputerRoot(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                LoadingIndicator()
+                LateLoadingIndicator()
             }
             return@Surface
         }

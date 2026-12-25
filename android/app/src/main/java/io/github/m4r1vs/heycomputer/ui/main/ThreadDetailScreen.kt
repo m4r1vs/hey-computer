@@ -3,7 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,8 +24,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
@@ -36,7 +33,6 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ShapeDefaults
@@ -49,10 +45,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -72,14 +68,15 @@ import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
-import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import kotlinx.coroutines.launch
@@ -95,6 +92,7 @@ internal fun ThreadDetailScreen(
     /** Its first turn was started just before, so there is one to show although it has no ID yet. */
     isJustStarted: Boolean,
     repository: HeyComputerBackend,
+    cache: ThreadCache,
     dock: ComposerDock,
     enrollmentState: EnrollmentState,
     connectionState: WsConnectionState,
@@ -113,8 +111,9 @@ internal fun ThreadDetailScreen(
     var attachedHere by remember(conversationId) { mutableStateOf(false) }
     var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
-    var loaded by remember(conversationId) { mutableStateOf(LoadedTurns()) }
+    var loaded by remember(conversationId) { mutableStateOf(cache[effectiveConversationId]) }
     val turns = loaded.turns
+    LaunchedEffect(loaded) { cache[effectiveConversationId] = loaded }
     // So that a recreated activity finds the turn it was scrolled to.
     var loadedCount by rememberSaveable(conversationId) { mutableStateOf(0) }
     LaunchedEffect(turns.size) { if (turns.isNotEmpty()) loadedCount = turns.size }
@@ -428,7 +427,7 @@ internal fun ThreadDetailScreen(
                         .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height),
                     contentAlignment = Alignment.Center,
                 ) {
-                    LoadingIndicator()
+                    LateLoadingIndicator()
                 }
             }
 
@@ -539,7 +538,7 @@ private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
         if (hasFailed) {
             TextButton(onClick = onRetry) { Text("Load older messages") }
         } else {
-            LoadingIndicator()
+            LateLoadingIndicator()
         }
     }
 }
@@ -557,9 +556,7 @@ private fun TurnItem(
             UserPromptBubble(text = turn.request)
         }
 
-        if (turn.statusNotes.isNotEmpty()) {
-            CollapsibleStatusNotes(notes = turn.statusNotes)
-        }
+        TurnSteps(notes = turn.statusNotes)
 
         if (turn.answer.isNotBlank()) {
             AssistantMarkdown(
@@ -633,15 +630,7 @@ private fun ActiveTurnItem(
         }
 
         if (snapshot.isStreaming) {
-            val status = snapshot.progressStatus?.takeIf { it.isNotBlank() }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                ThinkingWave(step = status)
-                Text(
-                    text = status ?: "Thinking…",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
+            ThinkingWave(step = snapshot.progressStatus)
         } else if (!snapshot.isCompleted) {
             Text(
                 text = "Turn stopped",
@@ -650,9 +639,11 @@ private fun ActiveTurnItem(
             )
         }
 
-        if (snapshot.statusNotes.isNotEmpty()) {
-            CollapsibleStatusNotes(notes = snapshot.statusNotes)
-        }
+        TurnSteps(
+            notes = snapshot.statusNotes,
+            isRunning = snapshot.isStreaming,
+            current = snapshot.progressStatus,
+        )
 
         if (snapshot.streamedMarkdown.isNotBlank()) {
             AssistantMarkdown(
@@ -811,60 +802,6 @@ private fun UserPromptBubble(text: String) {
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CollapsibleStatusNotes(notes: List<StatusNote>) {
-    var expanded by remember { mutableStateOf(false) }
-
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Surface(
-            onClick = { expanded = !expanded },
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = "${notes.size} step${if (notes.size == 1) "" else "s"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Hide steps" else "Show steps",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-
-        AnimatedVisibility(visible = expanded) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                notes.forEach { note ->
-                    Text(
-                        text = buildString {
-                            append(note.text)
-                            if (!note.answer.isNullOrBlank()) {
-                                append(" → ")
-                                append(note.answer)
-                            }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
     }

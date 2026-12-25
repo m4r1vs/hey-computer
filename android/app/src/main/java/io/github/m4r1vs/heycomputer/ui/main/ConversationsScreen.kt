@@ -56,6 +56,7 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
@@ -196,7 +197,7 @@ fun ConversationsScreen(
                             modifier = Modifier.fillMaxSize().padding(bottom = dockHeight()),
                             contentAlignment = Alignment.Center,
                         ) {
-                            LoadingIndicator()
+                            LateLoadingIndicator()
                         }
                     }
 

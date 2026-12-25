@@ -1,6 +1,5 @@
 package io.github.m4r1vs.heycomputer.ui.overlay
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,10 +17,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -49,10 +44,9 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
-import io.github.m4r1vs.heycomputer.wire.StatusNote
-import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 
 @Composable
 internal fun StreamingCard(
@@ -81,24 +75,13 @@ internal fun StreamingCard(
 
         ThinkingWave(step = state.progressStatus)
 
-        if (!state.progressStatus.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            AssistChip(
-                onClick = {},
-                label = {
-                    Text(
-                        text = state.progressStatus,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-            )
-        }
-
-        if (state.statusNotes.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            CollapsibleStatusNotes(notes = state.statusNotes)
-        }
+        Spacer(modifier = Modifier.height(4.dp))
+        TurnSteps(
+            notes = state.statusNotes,
+            isRunning = true,
+            current = state.progressStatus,
+            maxListHeight = STEPS_HEIGHT,
+        )
 
         if (state.streamedMarkdown.isNotEmpty()) {
             Spacer(modifier = Modifier.height(10.dp))
@@ -156,79 +139,6 @@ internal fun MarkdownContainer(
                 .padding(14.dp),
             onLinkClick = onOpenLink,
         )
-    }
-}
-
-@Composable
-internal fun CollapsibleStatusNotes(
-    notes: List<StatusNote>,
-    modifier: Modifier = Modifier,
-) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = ShapeDefaults.Medium,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Info,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = if (notes.size == 1) "1 status note" else "${notes.size} status notes",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = if (expanded) "Collapse notes" else "Expand notes",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    notes.forEach { note ->
-                        val prefix = when (note.kind) {
-                            StatusNoteKind.STATUS -> "• "
-                            StatusNoteKind.NARRATION -> "› "
-                            StatusNoteKind.QUESTION -> "? "
-                        }
-                        Text(
-                            text = buildString {
-                                append(prefix)
-                                append(note.text)
-                                if (!note.answer.isNullOrBlank()) {
-                                    append(" → ")
-                                    append(note.answer)
-                                }
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -341,3 +251,6 @@ private fun PendingQuestionCard(
         }
     }
 }
+
+/** The answer needs the rest of the card. */
+internal val STEPS_HEIGHT = 200.dp

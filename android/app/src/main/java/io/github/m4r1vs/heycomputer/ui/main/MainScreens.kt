@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.MainRoute
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
@@ -63,6 +64,7 @@ internal fun MainScreens(
     setup: @Composable () -> Unit,
 ) {
     val dock = remember { ComposerDock() }
+    val cache = remember(enrollmentState.deviceId) { ThreadCache() }
     // Without an enrollment there is nothing below Setup.
     val hasBase = enrollmentState.isEnrolled || route != MainRoute.Setup
 
@@ -122,6 +124,7 @@ internal fun MainScreens(
                     initialTitle = card.title,
                     isJustStarted = card.startedAtMs != null,
                     repository = repository,
+                    cache = cache,
                     dock = dock,
                     enrollmentState = enrollmentState,
                     connectionState = connectionState,
@@ -142,6 +145,26 @@ internal class ComposerDock {
 
     /** With the keyboard or the navigation bar below it. */
     var height by mutableStateOf(0.dp)
+}
+
+/**
+ * The threads that were open last, so that one opens with its text and not with an indicator. What the
+ * server has is still fetched each time.
+ */
+internal class ThreadCache {
+    private val threads = object : LinkedHashMap<Long, LoadedTurns>(SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<Long, LoadedTurns>) = size > SIZE
+    }
+
+    operator fun get(conversationId: Long?): LoadedTurns = threads[conversationId] ?: LoadedTurns()
+
+    operator fun set(conversationId: Long?, turns: LoadedTurns) {
+        if (conversationId != null && turns.turns.isNotEmpty()) threads[conversationId] = turns
+    }
+
+    private companion object {
+        const val SIZE = 12
+    }
 }
 
 internal class ThreadInput(
