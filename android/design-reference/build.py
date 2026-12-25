@@ -135,6 +135,15 @@ class Tree:
 
     __call__ = first
 
+    def any(self, *labels):
+        """Also outside of what is on top: the input bar belongs to the list and the thread."""
+        return self.first(*labels, nodes=self.all)
+
+    def composer(self):
+        """The input bar around its button, whatever that does right now."""
+        labels = ("@Start dictation", "@Send", "@Cancel request", "@Stop dictation", "@Stop listening and send")
+        return self.any(*labels).button().up(2)
+
     def last(self, label):
         found = self.matching(label)
         if not found:

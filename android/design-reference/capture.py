@@ -32,20 +32,23 @@ WIDTH, HEIGHT, DENSITY = 1440, 3120, 3.5
 TALL_WIDTH = 900
 SAVED_WIDTH = 1080
 
-# Options: tap, type, to_top and settle as in ReferenceElements.kt; tall for a view that scrolls:
-# the height in dp that shows all of it.
+# Options: tap, type and settle as in ReferenceElements.kt; pull for a pull to refresh; tall for a view
+# that scrolls: the height in dp that shows all of it.
 MAIN = {
     "conversations": {},
-    "conversations-refreshing": {"tap": "Refresh conversations"},
+    "conversations-draft": {
+        "view": "conversations",
+        "type": "When does the next train to the office leave?\nAnd is there one after that,\nif I have to stay longer?",
+    },
+    "conversations-refreshing": {"pull": True, "settle": 1500},
     "conversations-loading": {},
     "conversations-empty": {},
     "conversations-error": {"settle": 1200},
-    "conversations-stale": {"tap": "Refresh conversations", "to_top": True, "settle": 1200},
+    "conversations-stale": {"pull": True, "settle": 1500},
     "conversations-revoked": {},
     "thread": {},
     "thread-steps": {"view": "thread", "tap": "Show steps"},
     "thread-new": {},
-    "thread-draft": {"view": "thread-new", "type": "When does the next train to the office leave?"},
     "thread-loading": {},
     "thread-error": {},
     "thread-older": {},
@@ -57,8 +60,8 @@ MAIN = {
     "thread-stopped": {},
     "thread-revoked": {},
     "thread-failed": {},
-    "thread-dictation": {"tap": "Start on-device dictation"},
-    "thread-mic-error": {"tap": "Start on-device dictation"},
+    "thread-dictation": {"tap": "Start dictation"},
+    "thread-mic-error": {"tap": "Start dictation"},
     "thread-markdown": {"tall": 1760, "settle": 1500},
     "setup": {"tall": 2950, "tap": "Test Connection|Renew Cert Now"},
     "setup-connecting": {},
@@ -71,7 +74,6 @@ MAIN = {
     "pairing-invalid": {},
 }
 OVERLAYS = {
-    "overlay-starting": {},
     "overlay-listening": {},
     "overlay-hearing": {},
     "overlay-typing": {"settle": 1200},
@@ -169,11 +171,10 @@ def capture(activity: str, name: str, options: dict, mode: str, pool: ThreadPool
             extras += f" --es {key} '{options[key]}'"
     if "settle" in options:
         extras += f" --ei settle {options['settle']}"
-    if "to_top" in options:
-        extras += " --ez to_top true"
+    pull = "sleep 1; input swipe 700 1000 700 2000 300; " if "pull" in options else ""
     state = shell(
         f"F=/data/data/{APP}/files/reference.json; rm -f $F; "
-        f"{start(options.get('view', name), activity, extras)}; "
+        f"{start(options.get('view', name), activity, extras)}; {pull}"
         "for i in $(seq 100); do [ -f $F ] && break; sleep 0.1; done; cat $F"
     )
     if not state.strip():
