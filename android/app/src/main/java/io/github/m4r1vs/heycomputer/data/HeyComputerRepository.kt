@@ -70,7 +70,12 @@ interface HeyComputerBackend {
 
     suspend fun fetchHistoryFeed(limit: Long = 50): Result<Reply.HistoryFeed>
 
-    suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>>
+    /** The newest [limit] completed turns, of those older than the turn [before] if it is given. */
+    suspend fun fetchConversation(
+        conversationId: Long,
+        before: Long? = null,
+        limit: Long = LoadedTurns.PAGE_SIZE,
+    ): Result<LoadedTurns>
 
     suspend fun fetchTurn(turnId: Long): Result<TurnRecord?>
 
@@ -223,6 +228,17 @@ class HeyComputerRepository(
                         else -> applyTurnReply(reply)
                     }
                 }
+                // The server may end an attached stream without a last reply.
+                _activeTurn.update { current ->
+                    if (current?.isStreaming == true) {
+                        current.copy(
+                            isStreaming = false,
+                            errorMessage = "The live view ended. Refresh to see the answer.",
+                        )
+                    } else {
+                        current
+                    }
+                }
             } catch (e: DeviceRevokedException) {
                 _activeTurn.update { current ->
                     current?.copy(
@@ -326,10 +342,16 @@ class HeyComputerRepository(
             }
         }
 
-    override suspend fun fetchConversation(conversationId: Long): Result<List<TurnRecord>> =
-        singleReplyRequest(Request.ConversationGet(id = conversationId)) { reply ->
+    override suspend fun fetchConversation(
+        conversationId: Long,
+        before: Long?,
+        limit: Long,
+    ): Result<LoadedTurns> =
+        singleReplyRequest(
+            Request.ConversationGet(id = conversationId, before = before, limit = limit),
+        ) { reply ->
             when (reply) {
-                is Reply.Conversation -> Result.success(reply.turns)
+                is Reply.Conversation -> Result.success(LoadedTurns(reply.turns, reply.hasMore))
                 is Reply.Error -> Result.failure(IOException(reply.message))
                 is Reply.Failed -> Result.failure(IOException(reply.message))
                 else -> Result.failure(IOException("Unexpected reply type: $reply"))
@@ -670,6 +692,12 @@ class HeyComputerRepository(
                     turnId = reply.id ?: current.turnId,
                     isStreaming = false,
                     failReason = FailReason.CANCELLED,
+                )
+
+                // A refused request: no other reply follows.
+                is Reply.Error -> current.copy(
+                    isStreaming = false,
+                    errorMessage = reply.message,
                 )
 
                 else -> current

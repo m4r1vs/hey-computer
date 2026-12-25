@@ -120,7 +120,7 @@ class HeyComputerRepositoryEnrollTest {
         assertEquals(setOf("old-key"), keys.aliases)
     }
 
-    private class FakeKeys : MtlsKeyProvider {
+    internal class FakeKeys : MtlsKeyProvider {
         val aliases = mutableSetOf("old-key")
         private var count = 0
 
@@ -138,7 +138,7 @@ class HeyComputerRepositoryEnrollTest {
         override fun hasKey(alias: String) = alias in aliases
     }
 
-    private class FakeStore(initial: EnrollmentState) : EnrollmentStore {
+    internal class FakeStore(initial: EnrollmentState) : EnrollmentStore {
         override val state = MutableStateFlow(initial)
 
         override suspend fun saveEnrollment(

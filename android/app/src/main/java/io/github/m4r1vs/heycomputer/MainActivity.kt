@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.service.voice.VoiceInteractionService
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,7 +16,6 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -26,6 +24,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,19 +40,46 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
-import io.github.m4r1vs.heycomputer.ui.main.ConversationsScreen
+import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
+import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
 import io.github.m4r1vs.heycomputer.ui.main.PairingViewModel
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
-import io.github.m4r1vs.heycomputer.ui.main.ThreadDetailScreen
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import kotlinx.coroutines.launch
 
 sealed interface MainRoute {
     data object Setup : MainRoute
     data object Conversations : MainRoute
-    data class ThreadDetail(val conversationId: Long?) : MainRoute
+
+    /** [startedAtMs] is that of a thread whose first turn was started for it, and tells two such apart. */
+    data class ThreadDetail(
+        val conversationId: Long?,
+        val title: String? = null,
+        val startedAtMs: Long? = null,
+    ) : MainRoute
+
+    companion object {
+        val Saver = listSaver<MainRoute?, Any?>(
+            save = { route ->
+                when (route) {
+                    null -> emptyList()
+                    Setup -> listOf("setup")
+                    Conversations -> listOf("conversations")
+                    is ThreadDetail -> listOf("thread", route.conversationId, route.title, route.startedAtMs)
+                }
+            },
+            restore = { saved ->
+                when (saved.firstOrNull()) {
+                    "setup" -> Setup
+                    "conversations" -> Conversations
+                    "thread" -> ThreadDetail(saved[1] as Long?, saved[2] as String?, saved.getOrNull(3) as Long?)
+                    else -> null
+                }
+            },
+        )
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -232,7 +259,7 @@ private fun HeyComputerRoot(
         isCheckingSpeech = false
     }
 
-    var route by remember { mutableStateOf<MainRoute?>(null) }
+    var route by rememberSaveable(stateSaver = MainRoute.Saver) { mutableStateOf(null) }
 
     LaunchedEffect(isLoaded, pendingConversationId, pendingOpenActiveTurn) {
         if (!isLoaded) return@LaunchedEffect
@@ -282,17 +309,9 @@ private fun HeyComputerRoot(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                LoadingIndicator()
+                LateLoadingIndicator()
             }
             return@Surface
-        }
-
-        val canBackFromSetup = enrollmentState.isEnrolled
-        BackHandler(
-            enabled = currentRoute is MainRoute.ThreadDetail ||
-                (currentRoute is MainRoute.Setup && canBackFromSetup),
-        ) {
-            route = MainRoute.Conversations
         }
 
         val refreshReadiness: () -> Unit = {
@@ -308,8 +327,20 @@ private fun HeyComputerRoot(
             }
         }
 
-        when (currentRoute) {
-            MainRoute.Setup -> SetupScreen(
+        val requestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        MainScreens(
+            route = currentRoute,
+            onRoute = { route = it },
+            repository = container.repository,
+            speechController = container.speechController,
+            enrollmentState = enrollmentState,
+            connectionState = connectionState,
+            isResumed = isResumed,
+            hasMicPermission = hasMicPermission,
+            onRequestMicPermission = requestMicPermission,
+            haptics = container.hapticController,
+        ) {
+            SetupScreen(
                 repository = container.repository,
                 speechController = container.speechController,
                 enrollmentState = enrollmentState,
@@ -319,47 +350,15 @@ private fun HeyComputerRoot(
                 permissionsStatus = permissionsStatus,
                 speechSupport = speechSupport,
                 isCheckingSpeech = isCheckingSpeech,
-                canNavigateBack = canBackFromSetup,
+                canNavigateBack = enrollmentState.isEnrolled,
                 onNavigateBack = { route = MainRoute.Conversations },
                 onOpenConversations = { route = MainRoute.Conversations },
-                onRequestMicPermission = {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
+                onRequestMicPermission = requestMicPermission,
                 onRequestNotificationPermission = {
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 },
                 onRefreshReadiness = refreshReadiness,
                 onPairingCode = pairing::open,
-                haptics = container.hapticController,
-            )
-
-            MainRoute.Conversations -> ConversationsScreen(
-                repository = container.repository,
-                enrollmentState = enrollmentState,
-                connectionState = connectionState,
-                onOpenConversation = { conversationId ->
-                    route = MainRoute.ThreadDetail(conversationId)
-                },
-                onNewConversation = {
-                    route = MainRoute.ThreadDetail(conversationId = null)
-                },
-                onOpenSetup = {
-                    route = MainRoute.Setup
-                },
-            )
-
-            is MainRoute.ThreadDetail -> ThreadDetailScreen(
-                conversationId = currentRoute.conversationId,
-                repository = container.repository,
-                speechController = container.speechController,
-                enrollmentState = enrollmentState,
-                connectionState = connectionState,
-                hasMicPermission = hasMicPermission,
-                onRequestMicPermission = {
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                },
-                onNavigateBack = { route = MainRoute.Conversations },
-                onOpenSetup = { route = MainRoute.Setup },
                 haptics = container.hapticController,
             )
         }

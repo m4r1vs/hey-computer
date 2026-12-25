@@ -2055,17 +2055,21 @@ async fn dispatch_request_inner(
         }
         Request::ConversationGet {
             id,
-            include_hidden,
+            include_later,
+            before,
             limit,
         } => {
             let sd = svc.state_dir.clone();
             let max_turns = limit.unwrap_or(0);
             let reply = match tokio::task::spawn_blocking(move || {
-                store::conversation_turns(&sd, id, include_hidden, max_turns)
+                store::conversation_page(&sd, id, include_later, before, max_turns)
             })
             .await
             {
-                Ok(Ok(turns)) => Reply::Conversation { turns },
+                Ok(Ok(page)) => Reply::Conversation {
+                    turns: page.turns,
+                    has_more: page.has_more,
+                },
                 Ok(Err(e)) => Reply::Error {
                     message: format!("{e:#}"),
                 },

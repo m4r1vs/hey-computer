@@ -145,7 +145,8 @@ class OpenApiContractTest {
             "ConversationGet minimal" to Request.ConversationGet(id = 7L),
             "ConversationGet maximal" to Request.ConversationGet(
                 id = 7L,
-                includeHidden = true,
+                includeLater = false,
+                before = 40L,
                 limit = 20L,
             ),
             "TurnGet" to Request.TurnGet(id = 99L),
@@ -537,10 +538,12 @@ class OpenApiContractTest {
             "conversation minimal" to buildJsonObject {
                 put("type", "conversation")
                 put("turns", buildJsonArray { add(sampleTurnMinimal) })
+                put("has_more", false)
             },
             "conversation maximal" to buildJsonObject {
                 put("type", "conversation")
                 put("turns", buildJsonArray { add(sampleTurnMaximal) })
+                put("has_more", true)
             },
             "turn null" to buildJsonObject {
                 put("type", "turn")

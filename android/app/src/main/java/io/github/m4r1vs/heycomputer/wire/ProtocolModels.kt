@@ -473,7 +473,8 @@ sealed interface Request {
 
     data class ConversationGet(
         val id: Long,
-        val includeHidden: Boolean = false,
+        val includeLater: Boolean = true,
+        val before: Long? = null,
         val limit: Long? = null,
     ) : Request
 
@@ -556,7 +557,8 @@ object RequestSerializer : KSerializer<Request> {
             is Request.ConversationGet -> buildJsonObject {
                 put("type", "conversation_get")
                 put("id", value.id)
-                if (value.includeHidden) put("include_hidden", true)
+                if (!value.includeLater) put("include_later", false)
+                value.before?.let { put("before", it) }
                 value.limit?.let { put("limit", it) }
             }
 
@@ -696,6 +698,8 @@ sealed interface Reply {
     @Serializable
     data class Conversation(
         val turns: List<TurnRecord>,
+        @SerialName("has_more")
+        val hasMore: Boolean = false,
     ) : Reply
 
     @Serializable

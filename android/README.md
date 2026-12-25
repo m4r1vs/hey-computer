@@ -67,6 +67,20 @@ The emulator covers UI, enrollment, `/v1/ws`, conversations and notifications. O
 can check on-device EN+DE speech recognition, Samsung Clock stopwatch automation, the One UI
 Now Bar for promoted Live Update notifications, and haptics.
 
+## Design reference
+
+A page with every view of the app, light and dark, on which each element has an ID to refer to. It
+is not in git. Take the pictures on an emulator of its own (`ANDROID_AVD_NAME`), as this changes its
+settings, with the debug app installed; name views to take only those:
+
+```sh
+ANDROID_SERIAL=emulator-5554 python3 android/design-reference/capture.py [view ...]
+python3 android/design-reference/build.py   # android/captures/design-reference/index.html
+```
+
+Click an element on the page to write feedback; "Copy feedback" copies all of it as Markdown. An
+element keeps its ID: give a new one the next free number in `labels.py`.
+
 ## Physical device (Samsung Galaxy S24 Ultra)
 
 The target is an S24 Ultra on Android 17 / One UI 9.

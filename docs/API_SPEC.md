@@ -141,6 +141,10 @@ observed` (hidden, restricted or `caller` turns). `history_feed.active_threads` 
 running, queued or `needs_attention` turns; finished results come from `turn_get` or
 `conversation_get`.
 
+**Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
+oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
+of the first turn received. Without `limit` it returns all.
+
 **Keep-alive.** None from the server; `/v1/ws` has no idle timeout. Turns can be silent for minutes,
 so no short read timeouts on streams. `/v1/ws` answers `ping {ts_ms}` with `pong`.
 

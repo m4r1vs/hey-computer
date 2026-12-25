@@ -5827,6 +5827,11 @@
       },
       "ReplyConversation": {
         "properties": {
+          "has_more": {
+            "default": false,
+            "description": "`limit` left out older turns.",
+            "type": "boolean"
+          },
           "turns": {
             "items": {
               "$ref": "#/components/schemas/TurnRecord"
@@ -5840,7 +5845,8 @@
         },
         "required": [
           "type",
-          "turns"
+          "turns",
+          "has_more"
         ],
         "type": "object"
       },
@@ -7956,18 +7962,28 @@
       },
       "RequestConversationGet": {
         "additionalProperties": false,
-        "description": "Fetch chronological turns for a conversation ID.",
+        "description": "Fetch the completed turns of the conversation that turn `id` belongs to, oldest first.",
         "properties": {
+          "before": {
+            "description": "Only turns older than this one: the first turn of the reply before, to go back through a\nlong conversation.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "id": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
-          "include_hidden": {
-            "default": false,
+          "include_later": {
+            "description": "`false` ends the conversation at turn `id`. Until 2026-12 this was called\n`include_hidden`, which clients in use still send.",
             "type": "boolean"
           },
           "limit": {
+            "description": "The newest this many of them; all without it.",
             "format": "int64",
             "minimum": 0,
             "type": [

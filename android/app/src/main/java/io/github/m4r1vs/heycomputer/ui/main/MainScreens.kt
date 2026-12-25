@@ -1,0 +1,280 @@
+package io.github.m4r1vs.heycomputer.ui.main
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import io.github.m4r1vs.heycomputer.MainRoute
+import io.github.m4r1vs.heycomputer.data.EnrollmentState
+import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.LoadedTurns
+import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.stt.SpeechController
+import io.github.m4r1vs.heycomputer.ui.composer.Composer
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
+import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.wire.InputSource
+import kotlinx.coroutines.delay
+
+/**
+ * The list with a thread or [setup] over it, and the one input bar that the list and the threads
+ * share: it stays where it is while a thread slides in or is swiped away.
+ */
+@Composable
+internal fun MainScreens(
+    route: MainRoute,
+    onRoute: (MainRoute) -> Unit,
+    repository: HeyComputerBackend,
+    speechController: SpeechController,
+    enrollmentState: EnrollmentState,
+    connectionState: WsConnectionState,
+    isResumed: Boolean,
+    hasMicPermission: Boolean,
+    onRequestMicPermission: () -> Unit,
+    haptics: HapticsPlayer,
+    setup: @Composable () -> Unit,
+) {
+    val dock = remember { ComposerDock() }
+    val cache = remember(enrollmentState.deviceId) { ThreadCache() }
+    // Without an enrollment there is nothing below Setup.
+    val hasBase = enrollmentState.isEnrolled || route != MainRoute.Setup
+
+    CardStack(
+        card = route.takeIf { it != MainRoute.Conversations },
+        canGoBack = route is MainRoute.ThreadDetail || enrollmentState.isEnrolled,
+        onBack = { onRoute(MainRoute.Conversations) },
+        base = {
+            if (hasBase) {
+                // The list of one server is not shown for the next one.
+                key(enrollmentState.deviceId) {
+                    ConversationsScreen(
+                        repository = repository,
+                        enrollmentState = enrollmentState,
+                        connectionState = connectionState,
+                        isVisible = isResumed && route == MainRoute.Conversations,
+                        dockHeight = remember(dock) { { dock.height } },
+                        onOpenConversation = { id, title -> onRoute(MainRoute.ThreadDetail(id, title)) },
+                        onOpenSetup = { onRoute(MainRoute.Setup) },
+                    )
+                }
+            }
+        },
+        usesDock = { it is MainRoute.ThreadDetail },
+        dock = {
+            if (hasBase) {
+                DockedComposer(
+                    dock = dock,
+                    route = route,
+                    speechController = speechController,
+                    enrollmentState = enrollmentState,
+                    hasMicPermission = hasMicPermission,
+                    onRequestMicPermission = onRequestMicPermission,
+                    onNewThread = { prompt, source ->
+                        haptics.play(HapticCue.MESSAGE_SENT)
+                        repository.startAsk(text = prompt, source = source, forceNew = true)
+                        onRoute(
+                            MainRoute.ThreadDetail(
+                                conversationId = null,
+                                title = threadTitle(prompt),
+                                startedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    },
+                )
+            }
+        },
+    ) { card ->
+        when (card) {
+            MainRoute.Conversations -> Unit
+
+            MainRoute.Setup -> setup()
+
+            is MainRoute.ThreadDetail -> key(card.conversationId, card.startedAtMs) {
+                ThreadDetailScreen(
+                    conversationId = card.conversationId,
+                    initialTitle = card.title,
+                    isJustStarted = card.startedAtMs != null,
+                    repository = repository,
+                    cache = cache,
+                    dock = dock,
+                    enrollmentState = enrollmentState,
+                    connectionState = connectionState,
+                    onNavigateBack = { onRoute(MainRoute.Conversations) },
+                    onOpenSetup = { onRoute(MainRoute.Setup) },
+                    haptics = haptics,
+                )
+            }
+        }
+    }
+}
+
+/** What the shared input bar and the screens behind it know of each other. */
+@Stable
+internal class ComposerDock {
+    /** What the bar does for the open thread. */
+    var thread by mutableStateOf<ThreadInput?>(null)
+
+    /** With the keyboard or the navigation bar below it. */
+    var height by mutableStateOf(0.dp)
+}
+
+/**
+ * The threads that were open last, so that one opens with its text and not with an indicator. What the
+ * server has is still fetched each time.
+ */
+internal class ThreadCache {
+    private val threads = object : LinkedHashMap<Long, LoadedTurns>(SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<Long, LoadedTurns>) = size > SIZE
+    }
+
+    operator fun get(conversationId: Long?): LoadedTurns = threads[conversationId] ?: LoadedTurns()
+
+    operator fun set(conversationId: Long?, turns: LoadedTurns) {
+        if (conversationId != null && turns.turns.isNotEmpty()) threads[conversationId] = turns
+    }
+
+    private companion object {
+        const val SIZE = 12
+    }
+}
+
+internal class ThreadInput(
+    val isReply: Boolean,
+    val cancel: ComposerCancel?,
+    val onSend: (text: String, source: InputSource) -> Unit,
+)
+
+/** Lets a list scroll behind the input bar, but end above it. Read while measuring, as it follows the keyboard. */
+internal class AboveDock(
+    private val sides: Dp,
+    private val top: Dp,
+    private val dockHeight: () -> Dp,
+) : PaddingValues {
+    override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp = sides
+    override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp = sides
+    override fun calculateTopPadding(): Dp = top
+    override fun calculateBottomPadding(): Dp = dockHeight() + 8.dp
+}
+
+/** [isSpoken] as soon as a part of it was dictated. */
+private data class Draft(val text: String = "", val isSpoken: Boolean = false) {
+    companion object {
+        val Saver = listSaver<Draft, Any>(
+            save = { listOf(it.text, it.isSpoken) },
+            restore = { Draft(it[0] as String, it[1] as Boolean) },
+        )
+    }
+}
+
+@Composable
+private fun DockedComposer(
+    dock: ComposerDock,
+    route: MainRoute,
+    speechController: SpeechController,
+    enrollmentState: EnrollmentState,
+    hasMicPermission: Boolean,
+    onRequestMicPermission: () -> Unit,
+    onNewThread: (text: String, source: InputSource) -> Unit,
+) {
+    val openThread = route as? MainRoute.ThreadDetail
+    var listDraft by rememberSaveable(stateSaver = Draft.Saver) { mutableStateOf(Draft()) }
+    var threadDraft by rememberSaveable(
+        openThread?.conversationId,
+        openThread?.startedAtMs,
+        stateSaver = Draft.Saver,
+    ) { mutableStateOf(Draft()) }
+    val draft = if (openThread != null) threadDraft else listDraft
+    val setDraft: (Draft) -> Unit = { if (openThread != null) threadDraft = it else listDraft = it }
+
+    val dictation = rememberDictation(speechController)
+    val focus = LocalFocusManager.current
+    LaunchedEffect(route) {
+        dictation.cancel()
+        focus.clearFocus()
+    }
+
+    LaunchedEffect(dictation.error) {
+        delay(ERROR_MS)
+        dictation.dismissError()
+    }
+
+    val density = LocalDensity.current
+    val background = MaterialTheme.colorScheme.background
+    Box(
+        Modifier
+            .onSizeChanged { dock.height = with(density) { it.height.toDp() } }
+            // What scrolls behind the bar fades out, so that nothing can be read below it.
+            .drawBehind {
+                drawRect(Brush.verticalGradient(listOf(Color.Transparent, background), endY = FADE.toPx()))
+            }
+            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        val thread = dock.thread.takeIf { openThread != null }
+        Composer(
+            text = draft.text,
+            onTextChange = { setDraft(Draft(it, draft.isSpoken && it.isNotBlank())) },
+            placeholder = if (thread?.isReply == true) "Reply in thread…" else "Ask Hey Computer…",
+            onSend = {
+                val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
+                val prompt = draft.text.trim()
+                val send = if (openThread != null) thread?.onSend else onNewThread
+                if (send != null) {
+                    setDraft(Draft())
+                    send(prompt, source)
+                }
+            },
+            onDictate = {
+                if (hasMicPermission) {
+                    dictation.start(enrollmentState.preferredLanguageTag) { heard ->
+                        val typed = if (openThread != null) threadDraft.text else listDraft.text
+                        val both = listOf(typed.trimEnd(), heard).filter(String::isNotBlank)
+                        setDraft(Draft(both.joinToString(" "), isSpoken = true))
+                    }
+                } else {
+                    onRequestMicPermission()
+                }
+            },
+            enabled = enrollmentState.isEnrolled,
+            listening = if (dictation.isListening) {
+                ComposerListening(dictation.transcript, { dictation.level }, onStop = dictation::stop)
+            } else {
+                null
+            },
+            cancel = thread?.cancel,
+            notice = dictation.error?.let { ComposerNotice(it, isError = true) },
+        )
+    }
+}
+
+private val FADE = 44.dp
+private const val ERROR_MS = 6_000L

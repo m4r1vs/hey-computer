@@ -12667,16 +12667,18 @@ async fn remote_daemon_rpcs_round_trip() {
         &h.socket,
         &Request::ConversationGet {
             id: turn_id,
-            include_hidden: false,
+            include_later: true,
+            before: None,
             limit: Some(10),
         },
     )
     .await
     .unwrap()
     {
-        Reply::Conversation { turns } => {
+        Reply::Conversation { turns, has_more } => {
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0].id, turn_id);
+            assert!(!has_more);
         }
         other => panic!("expected Conversation, got {other:?}"),
     }
