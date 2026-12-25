@@ -18,6 +18,10 @@ import android.view.WindowManager.LayoutParams
 import android.view.accessibility.AccessibilityEvent
 import android.widget.FrameLayout
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.graphics.toRect
 import androidx.lifecycle.Lifecycle
@@ -30,6 +34,7 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import io.github.m4r1vs.heycomputer.control.PhoneControlMonitor
 import io.github.m4r1vs.heycomputer.ui.overlay.ControlPill
+import io.github.m4r1vs.heycomputer.ui.overlay.PillPlace
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
@@ -59,7 +64,9 @@ internal class ControlOverlay(
     private var root: Root? = null
     private var owner: Owner? = null
 
-    /** The pill in its window. */
+    private var place by mutableStateOf(placeNow())
+
+    /** Where the pill can be touched, in its window. */
     private val pill = RectF()
     private var hiders = 0
     private var gestures = 0
@@ -75,8 +82,9 @@ internal class ControlOverlay(
 
     private fun show() {
         if (root != null) return
+        place = placeNow()
         val owner = Owner().also { owner = it }
-        val view = Root(service) { root?.let { windowManager.updateViewLayout(it, layoutParams()) } }
+        val view = Root(service) { place = placeNow() }
         view.setViewTreeLifecycleOwner(owner)
         view.setViewTreeSavedStateRegistryOwner(owner)
         view.addView(
@@ -86,6 +94,7 @@ internal class ControlOverlay(
                     HeyComputerTheme {
                         ControlPill(
                             control = control,
+                            place = place,
                             onStop = monitor::stop,
                             onPlaced = {
                                 pill.set(it.left, it.top, it.right, it.bottom)
@@ -111,7 +120,7 @@ internal class ControlOverlay(
         owner = null
     }
 
-    /** It is as wide as the display, so that nothing is cut off while the pill gets wider. */
+    /** At the very top, because the thread comes out of the camera, and as wide as the display. */
     private fun layoutParams(): LayoutParams {
         // Only from Android 14 on can touches beside the pill reach what is below.
         val touch = if (Build.VERSION.SDK_INT >= TOUCHABLE_SINCE) 0 else LayoutParams.FLAG_NOT_TOUCHABLE
@@ -127,13 +136,27 @@ internal class ControlOverlay(
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             fitInsetsTypes = 0
-            val insets = windowManager.currentWindowMetrics.windowInsets
-            val top = insets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
-            ).top
-            // The window's margin is higher than the gap that the pill needs.
-            y = top - (GAP_LESS_DP * service.resources.displayMetrics.density).toInt()
         }
+    }
+
+    private fun placeNow(): PillPlace {
+        val metrics = windowManager.currentWindowMetrics
+        val insets = metrics.windowInsets
+        val density = service.resources.displayMetrics.density
+        val bars = insets.getInsetsIgnoringVisibility(
+            WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
+        ).top
+        val cutout = RectF()
+        insets.displayCutout?.cutoutPath?.computeBounds(cutout, true)
+        // Some devices report the hole together with all that is between it and the edge.
+        val radius = minOf(cutout.width(), cutout.height()) / 2
+        val isHole = radius > 0 && cutout.width() < 1.8f * cutout.height() && cutout.bottom < 80 * density
+        return PillPlace(
+            width = metrics.bounds.width().toFloat(),
+            barsBottom = bars.toFloat(),
+            hole = if (isHole) Rect(Offset(cutout.centerX(), cutout.bottom - radius), radius) else null,
+            density = density,
+        )
     }
 
     private fun updateTouchable() {
@@ -249,7 +272,6 @@ internal class ControlOverlay(
 
         /** Hidden in [MotionEvent]: a gesture that an accessibility service made. */
         const val FLAG_IS_ACCESSIBILITY_EVENT = 0x800
-        const val GAP_LESS_DP = 8
         const val HIDE_TIMEOUT_MS = 250L
         const val LET_THROUGH_MS = 150L
     }

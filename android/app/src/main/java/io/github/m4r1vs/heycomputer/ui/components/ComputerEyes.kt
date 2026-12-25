@@ -29,28 +29,52 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
 import androidx.graphics.shapes.Morph
 import kotlin.random.Random
 import kotlinx.coroutines.delay
 
 /**
  * The eyes of the app's icon on one of Material's shapes, which slowly turns into the next one. They look
- * towards [look], whose length is 1 at most.
+ * towards [look], whose length is 1 at most, and are shut when [awake] is 0. The more it is [asleep], the
+ * more the shape stands out from whatever is below, because it has nothing else around it then.
  */
 @Composable
-internal fun ComputerEyes(look: Offset, size: Dp, modifier: Modifier = Modifier) {
+internal fun ComputerEyes(
+    look: Offset,
+    size: Dp,
+    modifier: Modifier = Modifier,
+    asleep: () -> Float = { 0f },
+    awake: () -> Float = { 1f },
+) {
+    val colors = MaterialTheme.colorScheme
     Box(modifier.size(size), Alignment.Center) {
-        // This color is light in both modes, so that the eyes can be black in both.
-        SlowShape(MaterialTheme.colorScheme.primaryFixedDim, Modifier.fillMaxSize())
-        Eyes(look, Modifier.size(width = size * EYES_WIDTH, height = size * EYES_WIDTH * (Glyph.height / Glyph.width)))
+        // The first color is light in both modes, so that the eyes can be black in both.
+        SlowShape(
+            color = { lerp(colors.primaryFixedDim, colors.primary, asleep()) },
+            rim = { colors.surface.copy(alpha = asleep()) },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Eyes(
+            look,
+            Modifier
+                .size(width = size * EYES_WIDTH, height = size * EYES_WIDTH * (Glyph.height / Glyph.width))
+                .graphicsLayer {
+                    scaleY = lerp(0.05f, 1f, awake())
+                    alpha = (awake() * 5f).coerceIn(0f, 1f)
+                },
+        )
     }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun SlowShape(color: Color, modifier: Modifier) {
+private fun SlowShape(color: () -> Color, rim: () -> Color, modifier: Modifier) {
     val millis by rememberBeatClock(SHAPE_MS) {}
     val morphs = remember {
         // All of them are round enough for the eyes to stay inside.
@@ -71,7 +95,10 @@ private fun SlowShape(color: Color, modifier: Modifier) {
         rotate(millis % TURN_MS * 360f / TURN_MS) {
             translate(center.x, center.y) {
                 scale(size.minDimension, pivot = Offset.Zero) {
-                    translate(-middle.x, -middle.y) { drawPath(path, color) }
+                    translate(-middle.x, -middle.y) {
+                        drawPath(path, rim(), style = Stroke(RIM.toPx() * 2 / size.minDimension))
+                        drawPath(path, color())
+                    }
                 }
             }
         }
@@ -129,6 +156,9 @@ private val Change = TargetBasedAnimation(
     initialValue = 0f,
     targetValue = 1f,
 )
+
+/** Before the weight is drawn smaller than it is here. */
+private val RIM = 2.2.dp
 
 /** Of the shape's width. */
 private const val EYES_WIDTH = 0.68f
