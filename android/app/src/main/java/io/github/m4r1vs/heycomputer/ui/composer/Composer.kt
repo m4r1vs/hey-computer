@@ -7,10 +7,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -40,9 +42,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 /** What is heard so far, and how loud it is from 0 to 1. */
 class ComposerListening(
@@ -62,8 +72,8 @@ class ComposerCancel(val isReady: Boolean, val onCancel: () -> Unit)
 class ComposerNotice(val text: String, val isError: Boolean)
 
 /**
- * The input bar of the whole app: a floating pill that grows with its text, and one button that turns
- * into what can be done next. Text to send comes first, so that a follow-up can be sent while a turn
+ * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
+ * Text that is too long to be beside the button gets the whole width above it. Text to send comes first, so that a follow-up can be sent while a turn
  * runs; Enter starts a new line.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -88,35 +98,63 @@ fun Composer(
         else -> ComposerAction.DICTATE
     }
 
+    val keyboard = LocalSoftwareKeyboardController.current
+    val edit by rememberUpdatedState {
+        if (listening != null) {
+            listening.onEdit()
+        } else if (enabled) {
+            focusRequester.requestFocus()
+            keyboard?.show()
+        }
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
         Notice(notice)
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                // The text takes up only a part of it.
+                .pointerInput(Unit) { detectTapGestures { edit() } },
             shape = RoundedCornerShape(PILL_HEIGHT / 2),
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
             shadowElevation = 6.dp,
         ) {
-            Row(
-                modifier = Modifier
-                    // It grows upwards: the button at its lower end does not move.
-                    .animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec(), Alignment.BottomStart)
-                    .padding((PILL_HEIGHT - BUTTON_SIZE) / 2),
-                verticalAlignment = Alignment.Bottom,
+            BoxWithConstraints(
+                // It grows upwards: the button at its lower end does not move.
+                Modifier.animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec(), Alignment.BottomStart),
             ) {
+                val shown = if (listening != null) heard(text, listening.transcript) else text
+                val besideButton = maxWidth - TEXT_INSET - BUTTON_INSET - BUTTON_SIZE - TEXT_GAP
+                val isWrapped = wrapsWithin(besideButton, shown)
+                val style = if (isWrapped) wrappedStyle() else lineStyle()
                 Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = BUTTON_SIZE)
-                        .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 14.dp),
+                        .fillMaxWidth()
+                        .heightIn(min = PILL_HEIGHT)
+                        .padding(
+                            if (isWrapped) {
+                                PaddingValues(
+                                    start = TEXT_INSET,
+                                    end = TEXT_INSET,
+                                    top = TEXT_INSET,
+                                    bottom = BUTTON_INSET * 2 + BUTTON_SIZE,
+                                )
+                            } else {
+                                PaddingValues(start = TEXT_INSET, end = BUTTON_INSET + BUTTON_SIZE + TEXT_GAP)
+                            },
+                        ),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (listening != null) {
-                        Transcript(typed = text, listening = listening)
+                        Transcript(shown, style, onEdit = listening.onEdit)
                     } else {
-                        Field(text, onTextChange, placeholder, enabled, focusRequester)
+                        Field(text, onTextChange, placeholder, style, enabled, focusRequester)
                     }
                 }
                 ComposerButton(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(BUTTON_INSET),
                     action = action,
                     enabled = when (action) {
                         ComposerAction.CANCEL -> cancel?.isReady == true
@@ -145,11 +183,32 @@ fun Composer(
     }
 }
 
+/** One line, as large as the bar has room for. */
+@Composable
+private fun lineStyle(): TextStyle =
+    MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 24.sp, letterSpacing = 0.sp)
+
+@Composable
+private fun wrappedStyle(): TextStyle =
+    MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 20.sp, letterSpacing = 0.sp)
+
+/** Asked for the one line only, whatever the bar looks like now: else it could go to and fro between both. */
+@Composable
+private fun wrapsWithin(width: Dp, text: String): Boolean {
+    val measurer = rememberTextMeasurer(cacheSize = 1)
+    val style = lineStyle()
+    val widthPx = with(LocalDensity.current) { width.roundToPx() }.coerceAtLeast(0)
+    return remember(measurer, style, widthPx, text) {
+        measurer.measure(text, style, maxLines = 2, constraints = Constraints(maxWidth = widthPx)).lineCount > 1
+    }
+}
+
 @Composable
 private fun Field(
     text: String,
     onTextChange: (String) -> Unit,
     placeholder: String,
+    style: TextStyle,
     enabled: Boolean,
     focusRequester: FocusRequester,
 ) {
@@ -180,7 +239,7 @@ private fun Field(
     BasicTextField(
         state = field,
         enabled = enabled,
-        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+        textStyle = style.copy(color = colors.onSurface),
         cursorBrush = SolidColor(colors.primary),
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = MAX_LINES),
@@ -191,7 +250,7 @@ private fun Field(
             if (field.text.isEmpty()) {
                 Text(
                     text = placeholder,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = style,
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -202,12 +261,14 @@ private fun Field(
     )
 }
 
+private fun heard(typed: String, transcript: String): String =
+    listOf(typed.trimEnd(), transcript).filter { it.isNotBlank() }.joinToString(" ")
+
 @Composable
-private fun Transcript(typed: String, listening: ComposerListening) {
-    val heard = listOf(typed.trimEnd(), listening.transcript).filter { it.isNotBlank() }.joinToString(" ")
+private fun Transcript(heard: String, style: TextStyle, onEdit: () -> Unit) {
     Text(
         text = heard.ifEmpty { "Listening…" },
-        style = MaterialTheme.typography.bodyLarge,
+        style = style,
         color = if (heard.isEmpty()) {
             MaterialTheme.colorScheme.onSurfaceVariant
         } else {
@@ -219,7 +280,7 @@ private fun Transcript(typed: String, listening: ComposerListening) {
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClickLabel = "Edit",
-                onClick = listening.onEdit,
+                onClick = onEdit,
             )
             .heightIn(max = 120.dp)
             // Its end stays in view.
@@ -256,6 +317,9 @@ private fun Notice(notice: ComposerNotice?) {
 }
 
 /** With one line of text. */
-internal val PILL_HEIGHT = 64.dp
-internal val BUTTON_SIZE = 52.dp
+internal val PILL_HEIGHT = 80.dp
+internal val BUTTON_SIZE = 48.dp
+private val BUTTON_INSET = (PILL_HEIGHT - BUTTON_SIZE) / 2
+private val TEXT_INSET = 24.dp
+private val TEXT_GAP = 12.dp
 private const val MAX_LINES = 6
