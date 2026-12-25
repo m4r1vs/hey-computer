@@ -142,7 +142,7 @@ fun AssistantOverlayRoot(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .drawBehind { drawRect(Color.Black, alpha = scrim * morph.opened.coerceIn(0f, 1f)) }
+            .drawBehind { drawRect(Color.Black, alpha = scrim * morph.out.coerceIn(0f, 1f)) }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,

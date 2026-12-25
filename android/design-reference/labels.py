@@ -6,10 +6,10 @@ code sets, and `where` finds the element in the positions the debug app reports,
 
 C, T, S, P = "ConversationsScreen", "ThreadDetailScreen", "SetupScreen", "Pairing"
 O, R = "AssistantOverlayRoot", "StreamingCard"
-I, B, W, E = "Composer", "ComposerButton", "ThinkingWave", "EdgeMorph"
+I, B, W, E, Q = "Composer", "ComposerButton", "ThinkingWave", "EdgeMorph", "TurnSteps"
 M = "AssistantMarkdown"
 
-# Gone, and not to be used again: C3 C20 C25 T6 T7 T8 T14 to T19 T22 T23 A4 to A14 A21 A22 A29 A30 A31.
+# Gone, and not to be used again: C3 C20 C25 T6 T7 T8 T14 to T19 T21 to T23 A4 to A14 A17 to A19 A21 A22 A29 A30 A31.
 ELEMENTS = {
     # Shared by several screens.
     "X1": ("Error banner", f"{S}:StatusBanner", "bodySmall on errorContainer, padding 12, medium corners",
@@ -60,7 +60,7 @@ ELEMENTS = {
     "C17": ("Thread title (history)", f"{C}:HistoryItemCard", "titleMedium, 2 lines at most", lambda t: t("When does the next*")),
     "C18": ("Last request", f"{C}:HistoryItemCard", "bodySmall, onSurfaceVariant, 2 lines at most", lambda t: t("And if I take*")),
     "C19": ("Answer preview", f"{C}:HistoryItemCard", "bodySmall, onSurface, 3 lines at most", lambda t: t("Leave by 08:55*")),
-    "C21": ("Loading shape", f"{C}:ConversationsScreen", "LoadingIndicator, 48 dp", lambda t: t.progress()),
+    "C21": ("Loading shape", f"{C}:ConversationsScreen", "LoadingIndicator, 48 dp, fades in after half a second", lambda t: t.progress()),
     "C22": ("Empty icon", f"{C}:ConversationsScreen", "48 dp, onSurfaceVariant", lambda t: t("No conversations yet").icon_above(48, 12)),
     "C23": ("Empty title", f"{C}:ConversationsScreen", "titleMedium", lambda t: t("No conversations yet")),
     "C24": ("Empty hint", f"{C}:ConversationsScreen", "bodyMedium", lambda t: t("Ask something below*")),
@@ -79,13 +79,12 @@ ELEMENTS = {
            lambda t: t.last("And if I take*").up()),
     "T9": ("Widget pill", f"{T}:MetaPill", "same, on secondaryContainer", lambda t: t("1 widget*").up()),
     "T10": ("Copy button", f"{T}:AnswerFooter", "18 dp icon in a 40 dp button, below the answer", lambda t: t.last("@Copy answer").up()),
-    "T11": ("Steps button", f"{T}:CollapsibleStatusNotes", "labelSmall in a pill, opens T12", lambda t: t("3 steps").up()),
-    "T12": ("Steps list", f"{T}:CollapsibleStatusNotes", "bodySmall, onSurfaceVariant, no bullets",
-            lambda t: t("Reading the calendar").to(t("The first meeting*")).to(t("Is the usual station*"))),
+    "T11": ("Steps pill", f"{Q}:TurnSteps", "labelMedium in a pill on surfaceContainerHighest: the current step in primary, later their number; grows into T12",
+            lambda t: t.first("Checking the weather", "Waiting for your answer", "Thinking…", "3 steps").up(2)),
+    "T12": ("Steps card", f"{Q}:TurnSteps", "T11 opened, 20 dp corners; bodySmall with dots, in the assistant 200 dp high at most",
+            lambda t: t("Reading the calendar").up(3)),
     "T13": ("Answer text", f"{M}:AssistantMarkdown", "Reforma 1969, full width, no card; its parts are M1 to M18", lambda t: t.span("Leave by*", "The bike garage*")),
     "T20": ("Progress wave", f"{W}:ThinkingWave", "a rolling, changing shape on a wave, 44 dp high; jumps at each new step", lambda t: t.progress()),
-    "T21": ("Current step", f"{T}:ActiveTurnItem", "labelMedium, primary",
-            lambda t: t.first("Checking the weather", "Thinking…", "Waiting for your answer")),
     "T24": ("Question box", f"{T}:PendingQuestionCard", "tertiaryContainer, large corners, padding 14", lambda t: t("Question").up()),
     "T25": ("Question label", f"{T}:PendingQuestionCard", "labelMedium, semibold", lambda t: t("Question")),
     "T26": ("Question text", f"{T}:PendingQuestionCard", "bodyMedium", lambda t: t("Question").next()),
@@ -93,7 +92,7 @@ ELEMENTS = {
     "T28": ("Answer field", f"{T}:PendingQuestionCard", "filled, grows to 4 lines", lambda t: t.edit()),
     "T29": ("Send answer button", f"{T}:PendingQuestionCard", "filled icon button", lambda t: t("@Send answer").up()),
     "T30": ("Empty hint", f"{T}:ThreadDetailScreen", "bodyMedium, onSurfaceVariant", lambda t: t("Ask a question below*")),
-    "T31": ("Loading shape", f"{T}:ThreadDetailScreen", "LoadingIndicator, 48 dp", lambda t: t.progress()),
+    "T31": ("Loading shape", f"{T}:ThreadDetailScreen", "LoadingIndicator, 48 dp, fades in after half a second", lambda t: t.progress()),
     "T32": ("Retry button", f"{T}:ThreadDetailScreen", "tonal button", lambda t: t("Retry").up()),
     "T33": ("Older turns: loading", f"{T}:OlderTurns", "LoadingIndicator, row of 48 dp", lambda t: t.progress()),
     "T34": ("Older turns: button", f"{T}:OlderTurns", "text button, after loading failed", lambda t: t("Load older messages").up()),
@@ -169,11 +168,6 @@ ELEMENTS = {
     "A3": ("Handle", f"{O}:AssistantOverlayRoot", "32 × 4 dp; a swipe up opens the keyboard", lambda t: t.handle()),
     "A15": ("Request", f"{R}:StreamingCard", "titleSmall, 2 lines at most", lambda t: t("And if I take*")),
     "A16": ("Progress wave", f"{W}:ThinkingWave", "as T20", lambda t: t.progress()),
-    "A17": ("Current step", f"{R}:StreamingCard", "AssistChip, though a tap does nothing", lambda t: t("Checking the weather").up()),
-    "A18": ("Notes row", f"{R}:CollapsibleStatusNotes", "labelMedium in a full-width box, opens A19; the thread has T11 for the same",
-            lambda t: t("3 status notes").up(2)),
-    "A19": ("Notes list", f"{R}:CollapsibleStatusNotes", "bodySmall with • › ?",
-            lambda t: t("• Reading*").to(t("› The first*")).to(t("? Is the usual*"))),
     "A20": ("Answer box", f"{R}:MarkdownContainer", "surfaceContainerLow, large corners, at most 62 % of the height, a tap opens the thread",
             lambda t: t("Leave by*").box()),
     "A23": ("Question box", f"{R}:PendingQuestionCard", "tertiaryContainer, large corners; the thread has T24 for the same",
@@ -195,9 +189,9 @@ ELEMENTS = {
     "A38": ("Download language", f"{O}:ModelDownloadingCard", "bodySmall", lambda t: t("Language:*")),
     "A39": ("Download progress", f"{O}:ModelDownloadingCard", "wave with a known progress, else a 32 dp shape", lambda t: t.progress()),
 
-    "A40": ("Drop at the side key", f"{E}:EdgeMorph", "primaryContainer, 84 dp deep, swells with the voice; a tap or a swipe down turns it into X4",
+    "A40": ("Drop at the side key", f"{E}:EdgeMorph", "black, 60 dp, runs out of the edge, tears off and floats 20 dp beside it; trembles with the voice; a tap or a swipe down turns it into X4",
             lambda t: t.any("@Listening. Tap to type.")),
-    "A41": ("Listening shape", f"{E}:EdgeMorph", "LoadingIndicator, 52 dp, grows with the voice", lambda t: t.progress()),
+    "A41": ("Listening shape", f"{E}:EdgeMorph", "LoadingIndicator, 44 dp, the lighter primary, grows with the voice", lambda t: t.progress()),
 
     # What an answer can hold.
     "M1": ("Heading 1", f"{M}:HeadingBlock", "the sizes are in MarkdownTheme.kt", lambda t: t("Heading 1")),
@@ -246,9 +240,9 @@ VIEWS = [
     ]),
     ("Thread", [
         ("thread", "Answered", "", "T1 T2 T3 T4 T5 T9 T10 T11 T13 X4 X9 X5"),
-        ("thread-steps", "Steps open", "", "T11 T12"),
-        ("thread-running", "Being answered", "", "T5 T20 T21 T11 T13 X7"),
-        ("thread-thinking", "Nothing received yet", "", "T20 T21 X7"),
+        ("thread-steps", "Steps open", "", "T12"),
+        ("thread-running", "Being answered", "", "T5 T20 T11 T13 X7"),
+        ("thread-thinking", "Nothing received yet", "", "T20 T11 X7"),
         ("thread-question", "Asks yes or no", "", "T24 T25 T26 T27"),
         ("thread-question-open", "Asks for a text", "", "T24 T28 T29"),
         ("thread-failed", "Failed, and one waiting", "", "X1 T36"),
@@ -271,11 +265,11 @@ VIEWS = [
         ("overlay-listening", "Listening", "", "A1 A40 A41"),
         ("overlay-hearing", "Hearing a follow-up", "", "X4 X9 X8"),
         ("overlay-typing", "Typing", "The keyboard is Google's; yours looks different.", "X10 X4 X9 X6"),
-        ("overlay-streaming", "Being answered", "", "A2 A3 A15 A16 A17 A18 A20 X9 X7"),
-        ("overlay-steps", "Notes open", "", "A18 A19"),
+        ("overlay-streaming", "Being answered", "", "A2 A3 A15 A16 T11 A20 X9 X7"),
+        ("overlay-steps", "Steps open", "", "T12"),
         ("overlay-question", "Asks yes or no", "", "A23 A24 A25 A26"),
         ("overlay-question-open", "Asks for a text", "", "A23 A24 A25 A27 A28"),
-        ("overlay-answer", "Answered", "", "A15 A18 A20 X4 X9 X5"),
+        ("overlay-answer", "Answered", "", "A15 T11 A20 X4 X9 X5"),
         ("overlay-done", "Done on the phone", "Closes itself after 1.5 s.", "A32 A33 A35"),
         ("overlay-done-failed", "Failed on the phone", "", "A32 A33 A34 A35"),
         ("overlay-error", "Error", "", "A32 A33 A34 A35 A36"),

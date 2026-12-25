@@ -78,7 +78,7 @@ OVERLAYS = {
     "overlay-hearing": {},
     "overlay-typing": {"settle": 1200},
     "overlay-streaming": {},
-    "overlay-steps": {"view": "overlay-streaming", "tap": "Expand notes"},
+    "overlay-steps": {"view": "overlay-streaming", "tap": "Show steps"},
     "overlay-question": {},
     "overlay-question-open": {},
     "overlay-answer": {},
