@@ -3,7 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.main
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,17 +15,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.QuestionAnswer
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,6 +35,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,18 +47,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -68,9 +71,10 @@ fun ConversationsScreen(
     repository: HeyComputerBackend,
     enrollmentState: EnrollmentState,
     connectionState: WsConnectionState,
+    /** On the screen of a resumed activity, not below a card. */
     isVisible: Boolean,
+    dockHeight: () -> Dp,
     onOpenConversation: (id: Long, title: String) -> Unit,
-    onNewConversation: () -> Unit,
     onOpenSetup: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -84,7 +88,10 @@ fun ConversationsScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isRevokedError by remember { mutableStateOf(false) }
 
-    fun refresh(showProgress: Boolean = true) {
+    val loading = remember { Mutex() }
+
+    /** One that nobody asked for is silent if it fails, unless there is nothing to show instead. */
+    suspend fun load(isAsked: Boolean) = loading.withLock {
         if (!enrollmentState.isEnrolled) {
             errorMessage = if (enrollmentState.revoked) {
                 "Device certificate was revoked."
@@ -93,38 +100,56 @@ fun ConversationsScreen(
             }
             isRevokedError = enrollmentState.revoked
             hasLoadedOnce = true
-            isRefreshing = false
-            return
+            return@withLock
         }
-        if (showProgress) isRefreshing = true
-        scope.launch {
-            repository.fetchHistoryFeed(limit = 50)
-                .onSuccess { feed ->
-                    val wasAtTop = !listState.canScrollBackward
-                    activeThreads = feed.activeThreads
-                    historyItems = feed.items
-                    errorMessage = null
-                    isRevokedError = false
-                    // The list keeps the item it shows at its top, which hides a new one above it.
-                    if (wasAtTop) listState.requestScrollToItem(0)
-                }
-                .onFailure { err ->
+        val wasAtTop = !listState.canScrollBackward
+        repository.fetchHistoryFeed(limit = 50)
+            .onSuccess { feed ->
+                activeThreads = feed.activeThreads
+                historyItems = feed.items
+                errorMessage = null
+                isRevokedError = false
+            }
+            .onFailure { err ->
+                val isRevokedNow = err is DeviceRevokedException || enrollmentState.revoked
+                if (isAsked || isRevokedNow || activeThreads.isEmpty() && historyItems.isEmpty()) {
                     errorMessage = err.message ?: "Failed to load conversations"
-                    isRevokedError = err is DeviceRevokedException || enrollmentState.revoked
+                    isRevokedError = isRevokedNow
                 }
-            hasLoadedOnce = true
+            }
+        hasLoadedOnce = true
+        // The list keeps the item it shows at its top, which hides a new one above it.
+        if (wasAtTop) listState.requestScrollToItem(0)
+    }
+
+    fun refresh() {
+        if (isRefreshing) return
+        isRefreshing = true
+        scope.launch {
+            // A quick answer would only make the indicator flicker.
+            val shownLongEnough = launch { delay(MIN_REFRESH_MS) }
+            load(isAsked = true)
+            shownLongEnough.join()
             isRefreshing = false
         }
     }
 
-    // It stays composed below an open thread, which may have changed the list.
-    LaunchedEffect(isVisible) {
-        if (isVisible || !hasLoadedOnce) refresh(showProgress = false)
-    }
-
-    LaunchedEffect(connectionState) {
-        if (connectionState is WsConnectionState.Connected && errorMessage != null && !isRefreshing) {
-            refresh()
+    // The server does not say when a list changes. This starts anew when the screen comes back, from
+    // another app as well, when the connection does, and when a turn of this phone starts or ends.
+    val isConnected = connectionState is WsConnectionState.Connected
+    val activeTurn by repository.activeTurn.collectAsStateWithLifecycle()
+    LaunchedEffect(
+        isVisible,
+        isConnected,
+        activeTurn?.turnId,
+        activeTurn?.isStreaming,
+        activeTurn?.pendingQuestion?.askedAtMs,
+    ) {
+        val isLive = isVisible && isConnected
+        if (!hasLoadedOnce && !isLive) load(isAsked = false)
+        while (isLive) {
+            load(isAsked = false)
+            delay(if (activeThreads.isEmpty()) IDLE_REFRESH_MS else ACTIVE_REFRESH_MS)
         }
     }
 
@@ -134,15 +159,9 @@ fun ConversationsScreen(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             LargeTopAppBar(
-                title = { Text("Conversations") },
+                title = { Text("Conversations", fontFamily = Reforma1969FontFamily) },
                 actions = {
                     ConnectionProblemBadge(connectionState = connectionState)
-                    IconButton(onClick = { refresh() }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Refresh conversations",
-                        )
-                    }
                     IconButton(onClick = onOpenSetup) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
@@ -153,17 +172,19 @@ fun ConversationsScreen(
                 scrollBehavior = scrollBehavior,
             )
         },
-        floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = onNewConversation,
-                icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-                text = { Text("New") },
-            )
-        },
     ) { innerPadding ->
+        val pull = rememberPullToRefreshState()
         PullToRefreshBox(
-            isRefreshing = isRefreshing && hasLoadedOnce,
+            isRefreshing = isRefreshing,
             onRefresh = { refresh() },
+            state = pull,
+            indicator = {
+                PullToRefreshDefaults.LoadingIndicator(
+                    state = pull,
+                    isRefreshing = isRefreshing,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                )
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = innerPadding.calculateTopPadding()),
@@ -172,7 +193,7 @@ fun ConversationsScreen(
                 when {
                     !hasLoadedOnce -> {
                         Box(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxSize().padding(bottom = dockHeight()),
                             contentAlignment = Alignment.Center,
                         ) {
                             LoadingIndicator()
@@ -183,6 +204,7 @@ fun ConversationsScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .padding(bottom = dockHeight())
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -213,6 +235,7 @@ fun ConversationsScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .padding(bottom = dockHeight())
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -231,13 +254,10 @@ fun ConversationsScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Text(
-                                    text = "Start a new thread or invoke the side-button assistant overlay.",
+                                    text = "Ask something below, or hold the side button.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                Button(onClick = onNewConversation) {
-                                    Text("New Conversation")
-                                }
                             }
                         }
                     }
@@ -246,12 +266,7 @@ fun ConversationsScreen(
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = 8.dp,
-                                bottom = 96.dp + innerPadding.calculateBottomPadding(),
-                            ),
+                            contentPadding = remember(dockHeight) { AboveDock(16.dp, 8.dp, dockHeight) },
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             if (errorMessage != null) {
@@ -531,3 +546,7 @@ private fun formatElapsed(secs: Long): String {
         "${rem}s"
     }
 }
+
+private const val MIN_REFRESH_MS = 700L
+private const val ACTIVE_REFRESH_MS = 4_000L
+private const val IDLE_REFRESH_MS = 30_000L

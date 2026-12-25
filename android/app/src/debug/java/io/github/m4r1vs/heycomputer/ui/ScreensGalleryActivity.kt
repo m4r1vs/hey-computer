@@ -8,11 +8,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.m4r1vs.heycomputer.MainRoute
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
@@ -20,9 +21,8 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
-import io.github.m4r1vs.heycomputer.ui.main.CardStack
-import io.github.m4r1vs.heycomputer.ui.main.ConversationsScreen
-import io.github.m4r1vs.heycomputer.ui.main.ThreadDetailScreen
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
@@ -59,40 +59,23 @@ class ScreensGalleryActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     val enrollment by GalleryBackend.enrollmentState.collectAsState()
                     val connection by GalleryBackend.connectionState.collectAsState()
+                    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
                     var route by rememberSaveable(stateSaver = MainRoute.Saver) {
-                        mutableStateOf(MainRoute.Conversations)
+                        mutableStateOf<MainRoute?>(MainRoute.Conversations)
                     }
-                    CardStack(
-                        card = route as? MainRoute.ThreadDetail,
-                        canGoBack = true,
-                        onBack = { route = MainRoute.Conversations },
-                        base = {
-                            ConversationsScreen(
-                                repository = GalleryBackend,
-                                enrollmentState = enrollment,
-                                connectionState = connection,
-                                isVisible = route == MainRoute.Conversations,
-                                onOpenConversation = { id, title -> route = MainRoute.ThreadDetail(id, title) },
-                                onNewConversation = { route = MainRoute.ThreadDetail(null) },
-                                onOpenSetup = {},
-                            )
-                        },
-                    ) { thread ->
-                        key(thread.conversationId) {
-                            ThreadDetailScreen(
-                                conversationId = thread.conversationId,
-                                initialTitle = thread.title,
-                                repository = GalleryBackend,
-                                speechController = speech,
-                                enrollmentState = enrollment,
-                                connectionState = connection,
-                                hasMicPermission = false,
-                                onRequestMicPermission = {},
-                                onNavigateBack = { route = MainRoute.Conversations },
-                                onOpenSetup = {},
-                            )
-                        }
-                    }
+                    MainScreens(
+                        route = route ?: MainRoute.Conversations,
+                        onRoute = { if (it != MainRoute.Setup) route = it },
+                        repository = GalleryBackend,
+                        speechController = speech,
+                        enrollmentState = enrollment,
+                        connectionState = connection,
+                        isResumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED),
+                        hasMicPermission = false,
+                        onRequestMicPermission = {},
+                        haptics = NoOpHapticsPlayer,
+                        setup = {},
+                    )
                 }
             }
         }

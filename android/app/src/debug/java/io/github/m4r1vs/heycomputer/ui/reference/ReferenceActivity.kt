@@ -14,14 +14,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import io.github.m4r1vs.heycomputer.MainRoute
+import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
-import io.github.m4r1vs.heycomputer.ui.main.CardStack
-import io.github.m4r1vs.heycomputer.ui.main.ConversationsScreen
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
-import io.github.m4r1vs.heycomputer.ui.main.ThreadDetailScreen
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import kotlinx.coroutines.MainScope
@@ -55,28 +55,31 @@ class ReferenceActivity : ComponentActivity() {
     }
 }
 
-/** The assistant's card over whatever is on the screen. The names are the keys of [OVERLAYS]. */
+/**
+ * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS]. Its input bar
+ * leads from one state to the next, without anything behind it.
+ */
 class OverlayReferenceActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
-        val state = requireNotNull(OVERLAYS[name]) { "No overlay \"$name\"" }
+        var state by mutableStateOf(requireNotNull(OVERLAYS[name]) { "No overlay \"$name\"" })
         setContent {
             HeyComputerTheme {
                 AssistantOverlayRoot(
                     state = state,
                     sessionEpoch = 1L,
                     onDismiss = ::finish,
-                    onTapToEdit = {},
+                    onTapToEdit = { state = OverlayUiState.Editing() },
                     onStopListening = {},
-                    onDraftChanged = {},
-                    onSubmitTyped = {},
-                    onStartFollowUpVoice = { _, _ -> },
-                    onSwitchToTyping = {},
-                    onStartVoiceFromEditing = {},
+                    onDraftChanged = { state = OverlayUiState.Editing(it) },
+                    onSubmitTyped = { state = OVERLAYS.getValue("overlay-streaming") },
+                    onStartFollowUpVoice = { _, _ -> state = OVERLAYS.getValue("overlay-hearing") },
+                    onSwitchToTyping = { state = OverlayUiState.Editing() },
+                    onStartVoiceFromEditing = { state = OverlayUiState.Listening() },
                     onAnswerQuestion = {},
-                    onCancelTurn = {},
+                    onCancelTurn = { state = OVERLAYS.getValue("overlay-answer") },
                     onRetry = {},
                     onDownloadModelRetry = {},
                     onOpenSetup = {},
@@ -99,57 +102,36 @@ private fun MainView(view: MainReference) {
     val connection by backend.connectionState.collectAsState()
     var route by remember { mutableStateOf(view.route) }
 
-    CardStack(
-        card = route.takeIf { it != MainRoute.Conversations },
-        canGoBack = true,
-        onBack = { route = MainRoute.Conversations },
-        base = {
-            ConversationsScreen(
-                repository = backend,
-                enrollmentState = enrollment,
-                connectionState = connection,
-                isVisible = route == MainRoute.Conversations,
-                onOpenConversation = { id, title -> route = MainRoute.ThreadDetail(id, title) },
-                onNewConversation = { route = MainRoute.ThreadDetail(null) },
-                onOpenSetup = { route = MainRoute.Setup },
-            )
-        },
-    ) { card ->
-        when (card) {
-            MainRoute.Conversations -> Unit
-
-            MainRoute.Setup -> SetupScreen(
-                repository = backend,
-                speechController = view.speech,
-                enrollmentState = enrollment,
-                connectionState = connection,
-                hasMicPermission = view.isReady,
-                isDefaultAssistant = view.isReady,
-                permissionsStatus = view.permissions,
-                speechSupport = view.speechSupport,
-                isCheckingSpeech = false,
-                canNavigateBack = enrollment.isEnrolled,
-                onNavigateBack = { route = MainRoute.Conversations },
-                onOpenConversations = { route = MainRoute.Conversations },
-                onRequestMicPermission = {},
-                onRequestNotificationPermission = {},
-                onRefreshReadiness = {},
-                onPairingCode = {},
-            )
-
-            is MainRoute.ThreadDetail -> ThreadDetailScreen(
-                conversationId = card.conversationId,
-                initialTitle = card.title,
-                repository = backend,
-                speechController = view.speech,
-                enrollmentState = enrollment,
-                connectionState = connection,
-                hasMicPermission = true,
-                onRequestMicPermission = {},
-                onNavigateBack = { route = MainRoute.Conversations },
-                onOpenSetup = { route = MainRoute.Setup },
-            )
-        }
+    MainScreens(
+        route = route,
+        onRoute = { route = it },
+        repository = backend,
+        speechController = view.speech,
+        enrollmentState = enrollment,
+        connectionState = connection,
+        isResumed = true,
+        hasMicPermission = true,
+        onRequestMicPermission = {},
+        haptics = NoOpHapticsPlayer,
+    ) {
+        SetupScreen(
+            repository = backend,
+            speechController = view.speech,
+            enrollmentState = enrollment,
+            connectionState = connection,
+            hasMicPermission = view.isReady,
+            isDefaultAssistant = view.isReady,
+            permissionsStatus = view.permissions,
+            speechSupport = view.speechSupport,
+            isCheckingSpeech = false,
+            canNavigateBack = enrollment.isEnrolled,
+            onNavigateBack = { route = MainRoute.Conversations },
+            onOpenConversations = { route = MainRoute.Conversations },
+            onRequestMicPermission = {},
+            onRequestNotificationPermission = {},
+            onRefreshReadiness = {},
+            onPairingCode = {},
+        )
     }
     PairingDialog(state = view.pairing, enrollmentState = enrollment, onConfirm = {}, onDismiss = {})
 }

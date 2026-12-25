@@ -1,9 +1,12 @@
 package io.github.m4r1vs.heycomputer.ui.overlay
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,28 +27,22 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -53,28 +50,38 @@ import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.ui.composer.Composer
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
+import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun AssistantOverlayRoot(
     state: OverlayUiState,
@@ -99,97 +106,76 @@ fun AssistantOverlayRoot(
     onSendLocalPromptToAssistant: () -> Unit = {},
     onCancelAutoDismiss: () -> Unit = {},
 ) {
-    val scrimColor by animateColorAsState(
-        targetValue = Color.Black.copy(alpha = 0.32f),
-        label = "assistantOverlayScrim",
-    )
-    val dismissInteractionSource = remember { MutableInteractionSource() }
-    val density = LocalDensity.current
-    val swipeUpThresholdPx = with(density) { 40.dp.toPx() }
-    var followUpFocusTrigger by remember(sessionEpoch) { mutableIntStateOf(0) }
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var focusRequests by remember(sessionEpoch) { mutableIntStateOf(0) }
+
+    // The first thing a session does is listen, at the edge. Once it did something else, or for a
+    // follow-up, it listens in the input bar.
+    var hasLeftEdge by remember(sessionEpoch) { mutableStateOf(false) }
+    val isAtEdge = state is OverlayUiState.Listening && state.replyToTurnId == null && !hasLeftEdge
+    SideEffect { if (!isAtEdge) hasLeftEdge = true }
+    val morph = remember(sessionEpoch) { EdgeMorphState() }
+    LaunchedEffect(morph) { morph.emerge() }
+    LaunchedEffect(morph, isAtEdge) { if (!isAtEdge) morph.leaveEdge() }
+
+    LaunchedEffect(state is OverlayUiState.Editing, focusRequests) {
+        if (state is OverlayUiState.Editing || focusRequests > 0) {
+            focusRequester.requestFocus()
+            keyboard?.show()
+        }
+    }
+
+    val scrim by animateFloatAsState(if (isAtEdge) 0.12f else 0.32f, label = "assistantScrim")
+    val typeInstead: () -> Unit = {
+        when (state) {
+            is OverlayUiState.Listening -> onTapToEdit()
+            OverlayUiState.PermissionNeeded,
+            is OverlayUiState.ModelDownloading,
+            is OverlayUiState.Error,
+            -> onSwitchToTyping()
+            is OverlayUiState.Completed -> focusRequests++
+            else -> Unit
+        }
+    }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(scrimColor)
+            .drawBehind { drawRect(Color.Black, alpha = scrim * morph.opened.coerceIn(0f, 1f)) }
             .clickable(
-                interactionSource = dismissInteractionSource,
+                interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onDismiss,
             ),
     ) {
         val maxContentHeight = maxHeight * 0.62f
 
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                .padding(horizontal = 12.dp, vertical = 12.dp)
-                // Consume taps inside the card so they do not bubble to the dismiss scrim.
-                .pointerInput(Unit) {
-                    detectTapGestures { }
-                }
-                // Swipe up on the overlay to open keyboard input.
-                .pointerInput(state::class, sessionEpoch) {
-                    var totalDragY = 0f
-                    var triggered = false
-                    detectVerticalDragGestures(
-                        onDragStart = {
-                            totalDragY = 0f
-                            triggered = false
-                        },
-                        onDragEnd = {
-                            totalDragY = 0f
-                            triggered = false
-                        },
-                        onDragCancel = {
-                            totalDragY = 0f
-                            triggered = false
-                        },
-                        onVerticalDrag = { _, dragAmount ->
-                            totalDragY += dragAmount
-                            if (!triggered && totalDragY <= -swipeUpThresholdPx) {
-                                triggered = true
-                                when (state) {
-                                    is OverlayUiState.Listening -> onTapToEdit()
-                                    OverlayUiState.PermissionNeeded,
-                                    is OverlayUiState.ModelDownloading,
-                                    is OverlayUiState.Error,
-                                    -> onSwitchToTyping()
-                                    is OverlayUiState.Completed -> followUpFocusTrigger++
-                                    else -> Unit
-                                }
-                            }
-                        },
-                    )
-                },
-            shape = ShapeDefaults.ExtraLarge,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
-            shadowElevation = 12.dp,
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 32.dp, height = 4.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
-                    )
-                }
+        // Below the content, which appears on it.
+        EdgeMorph(
+            state = morph,
+            level = { (state as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f },
+            isListening = isAtEdge,
+            onOpen = onTapToEdit,
+        )
 
+        if (!isAtEdge) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(
+                        WindowInsets.ime.union(WindowInsets.navigationBars).union(WindowInsets.statusBars),
+                    )
+                    .padding(12.dp)
+                    .onGloballyPositioned { morph.target = it.boundsInRoot() }
+                    .graphicsLayer { alpha = morph.contentAlpha },
+            ) {
                 key(sessionEpoch) {
-                    AnimatedContent(
-                        targetState = state,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                        contentKey = { it::class },
-                        label = "assistantOverlayContent",
+                    OverlayCard(
+                        state = state,
+                        onSwipeUp = typeInstead,
+                        modifier = Modifier.weight(1f, fill = false),
                     ) { current ->
                         when (current) {
                             OverlayUiState.NotEnrolled -> NotEnrolledCard(
@@ -207,25 +193,12 @@ fun AssistantOverlayRoot(
                                 onRetry = onDownloadModelRetry,
                             )
 
-                            is OverlayUiState.Listening -> ListeningCard(
-                                state = current,
-                                onTapToEdit = onTapToEdit,
-                                onStopListening = onStopListening,
-                                onSwitchToTyping = onSwitchToTyping,
-                            )
-
-                            is OverlayUiState.Editing -> EditingCard(
-                                state = current,
-                                onDraftChanged = onDraftChanged,
-                                onSubmit = onSubmitTyped,
-                                onStartVoice = onStartVoiceFromEditing,
-                            )
+                            is OverlayUiState.Listening, is OverlayUiState.Editing -> Unit
 
                             is OverlayUiState.Streaming -> StreamingCard(
                                 state = current,
                                 maxContentHeight = maxContentHeight,
                                 onAnswerQuestion = onAnswerQuestion,
-                                onCancelTurn = onCancelTurn,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                             )
@@ -233,9 +206,6 @@ fun AssistantOverlayRoot(
                             is OverlayUiState.Completed -> CompletedCard(
                                 state = current,
                                 maxContentHeight = maxContentHeight,
-                                followUpFocusTrigger = followUpFocusTrigger,
-                                onSubmitFollowUp = onSubmitTyped,
-                                onStartFollowUpVoice = onStartFollowUpVoice,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                             )
@@ -254,129 +224,160 @@ fun AssistantOverlayRoot(
                             )
                         }
                     }
+
+                    if (state.hasInput) {
+                        OverlayComposer(
+                            state = state,
+                            focusRequester = focusRequester,
+                            onTapToEdit = onTapToEdit,
+                            onStopListening = onStopListening,
+                            onDraftChanged = onDraftChanged,
+                            onSubmitTyped = onSubmitTyped,
+                            onStartFollowUpVoice = onStartFollowUpVoice,
+                            onStartVoiceFromEditing = onStartVoiceFromEditing,
+                            onCancelTurn = onCancelTurn,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun EditingCard(
-    state: OverlayUiState.Editing,
-    onDraftChanged: (String) -> Unit,
-    onSubmit: (String) -> Unit,
-    onStartVoice: () -> Unit,
-) {
-    val focusRequester = remember { FocusRequester() }
+/** Whether the input bar belongs to it. The other states offer to type in their cards. */
+private val OverlayUiState.hasInput: Boolean
+    get() = when (this) {
+        is OverlayUiState.Listening,
+        is OverlayUiState.Editing,
+        is OverlayUiState.Streaming,
+        is OverlayUiState.Completed,
+        -> true
 
-    LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        OverlayUiState.NotEnrolled,
+        OverlayUiState.PermissionNeeded,
+        is OverlayUiState.ModelDownloading,
+        is OverlayUiState.LocalActionConfirmed,
+        is OverlayUiState.Error,
+        -> false
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-    ) {
-        if (!state.infoBanner.isNullOrBlank()) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = ShapeDefaults.Medium,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = state.infoBanner,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
+/** The card above the input bar, which nothing but the input bar itself goes without. */
+@Composable
+private fun OverlayCard(
+    state: OverlayUiState,
+    onSwipeUp: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable (OverlayUiState) -> Unit,
+) {
+    val swipeUp by rememberUpdatedState(onSwipeUp)
+    val motion = MaterialTheme.motionScheme
+    AnimatedContent(
+        targetState = state,
+        modifier = modifier,
+        transitionSpec = {
+            // It rises from behind the input bar.
+            (fadeIn(motion.defaultEffectsSpec()) +
+                slideInVertically(motion.defaultSpatialSpec()) { it / 4 } +
+                scaleIn(motion.defaultSpatialSpec(), 0.92f, TransformOrigin(0.5f, 1f)))
+                .togetherWith(fadeOut(motion.fastEffectsSpec()))
+                .using(SizeTransform(clip = false))
+        },
+        contentAlignment = Alignment.BottomCenter,
+        contentKey = {
+            if (it is OverlayUiState.Listening || it is OverlayUiState.Editing) null else it::class
+        },
+        label = "assistantOverlayContent",
+    ) { current ->
+        if (current is OverlayUiState.Listening || current is OverlayUiState.Editing) {
+            Spacer(Modifier.fillMaxWidth())
+            return@AnimatedContent
         }
-
-        TextField(
-            value = state.draftText,
-            onValueChange = onDraftChanged,
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .focusRequester(focusRequester),
-            placeholder = {
-                Text(
-                    text = if (state.replyToTurnId != null) {
-                        "Ask a follow-up…"
-                    } else {
-                        "Ask Hey Computer…"
-                    },
-                )
-            },
-            maxLines = 4,
-            shape = ShapeDefaults.ExtraLarge,
-            colors = TextFieldDefaults.tonalColors().copy(
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent,
-                disabledIndicatorColor = Color.Transparent,
-            ),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(
-                onSend = {
-                    if (state.draftText.isNotBlank()) {
-                        onSubmit(state.draftText)
-                    }
+                .padding(bottom = if (current.hasInput) 8.dp else 0.dp)
+                // Consume taps inside the card so they do not bubble to the dismiss scrim.
+                .pointerInput(Unit) { detectTapGestures { } }
+                .pointerInput(Unit) {
+                    var dragged = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { dragged = 0f },
+                        onDragEnd = { if (dragged <= -40.dp.toPx()) swipeUp() },
+                    ) { _, amount -> dragged += amount }
                 },
-            ),
-        )
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+            shape = ShapeDefaults.ExtraLarge,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shadowElevation = 6.dp,
         ) {
-            FilledTonalIconButton(
-                onClick = onStartVoice,
-                shapes = IconButtonDefaults.shapes(),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Mic,
-                    contentDescription = "Use microphone",
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 8.dp)
+                        .size(width = 32.dp, height = 4.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
                 )
-            }
-
-            if (state.replyToTurnId != null) {
-                Text(
-                    text = "Follow-up",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-
-            FilledIconButton(
-                onClick = { onSubmit(state.draftText) },
-                enabled = state.draftText.isNotBlank(),
-                shapes = IconButtonDefaults.shapes(),
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Send,
-                    contentDescription = "Send",
-                )
+                content(current)
             }
         }
     }
+}
+
+/** The input bar of the app, for what the assistant does right now. */
+@Composable
+private fun OverlayComposer(
+    state: OverlayUiState,
+    focusRequester: FocusRequester,
+    onTapToEdit: () -> Unit,
+    onStopListening: () -> Unit,
+    onDraftChanged: (String) -> Unit,
+    onSubmitTyped: (String) -> Unit,
+    onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
+    onStartVoiceFromEditing: () -> Unit,
+    onCancelTurn: () -> Unit,
+) {
+    val completed = state as? OverlayUiState.Completed
+    val editing = state as? OverlayUiState.Editing
+    val listening = state as? OverlayUiState.Listening
+    val streaming = state as? OverlayUiState.Streaming
+    var followUp by rememberSaveable(completed?.turnId) { mutableStateOf("") }
+    val text = editing?.draftText ?: if (completed != null) followUp else ""
+    val isReply = completed != null || editing?.replyToTurnId != null
+
+    Composer(
+        text = text,
+        onTextChange = { if (completed != null) followUp = it else onDraftChanged(it) },
+        placeholder = when {
+            streaming?.isCancelling == true -> "Cancelling…"
+            streaming != null -> "Keeps running when closed"
+            isReply -> "Ask a follow-up…"
+            else -> "Ask Hey Computer…"
+        },
+        onSend = { onSubmitTyped(text) },
+        onDictate = {
+            if (completed != null) {
+                onStartFollowUpVoice(completed.turnId, completed.conversationId)
+            } else {
+                onStartVoiceFromEditing()
+            }
+        },
+        // Taps beside the text do not close the assistant.
+        modifier = Modifier.pointerInput(Unit) { detectTapGestures { } },
+        enabled = streaming == null,
+        listening = listening?.let {
+            ComposerListening(
+                transcript = it.partialText,
+                level = { speechLevel(it.rmsDb) },
+                onStop = onStopListening,
+                stopLabel = "Stop listening and send",
+                onEdit = onTapToEdit,
+            )
+        },
+        cancel = streaming?.let { ComposerCancel(it.turnId != null && !it.isCancelling, onCancelTurn) },
+        notice = editing?.infoBanner?.takeIf { it.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
+        focusRequester = focusRequester,
+    )
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

@@ -516,7 +516,6 @@ private val STREAMING = OverlayUiState.Streaming(
 )
 
 internal val OVERLAYS: Map<String, OverlayUiState> = mapOf(
-    "overlay-starting" to OverlayUiState.Listening(),
     "overlay-listening" to OverlayUiState.Listening(isReady = true, rmsDb = 2f),
     "overlay-hearing" to OverlayUiState.Listening(
         partialText = "When does the next train to the office",

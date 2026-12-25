@@ -22,8 +22,7 @@ import org.json.JSONObject
  * `files/reference.json`, whose appearance says that the view is ready.
  *
  * - `tap`: texts or content descriptions to tap in turn, separated by `|`.
- * - `type`: what to type into the last text field.
- * - `to_top`: whether to scroll the list to its top.
+ * - `type`: what to type into the last text field, with the keyboard open.
  * - `settle`: milliseconds to wait before and after all of that.
  */
 internal fun ComponentActivity.prepare() {
@@ -39,11 +38,8 @@ internal fun ComponentActivity.prepare() {
         }
         intent.getStringExtra("type")?.let { text ->
             val field = nodes().last { SemanticsActions.SetText in it.config }
+            field.config[SemanticsActions.OnClick].action?.invoke()
             field.config[SemanticsActions.SetText].action?.invoke(AnnotatedString(text))
-        }
-        if (intent.getBooleanExtra("to_top", false)) {
-            val list = nodes().first { SemanticsActions.ScrollToIndex in it.config }
-            list.config[SemanticsActions.ScrollToIndex].action?.invoke(0)
         }
         delay(settle)
         val partial = File(filesDir, "reference.json.part")

@@ -7,22 +7,14 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -31,25 +23,18 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -66,15 +51,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,12 +73,11 @@ import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
-import io.github.m4r1vs.heycomputer.stt.SpeechController
-import io.github.m4r1vs.heycomputer.stt.SpeechEvent
+import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
-import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.StatusNote
@@ -102,18 +88,17 @@ import kotlinx.coroutines.launch
 @OptIn(
     ExperimentalMaterial3Api::class,
     ExperimentalMaterial3ExpressiveApi::class,
-    ExperimentalLayoutApi::class,
 )
 @Composable
-fun ThreadDetailScreen(
+internal fun ThreadDetailScreen(
     conversationId: Long?,
     initialTitle: String?,
+    /** Its first turn was started just before, so there is one to show although it has no ID yet. */
+    isJustStarted: Boolean,
     repository: HeyComputerBackend,
-    speechController: SpeechController,
+    dock: ComposerDock,
     enrollmentState: EnrollmentState,
     connectionState: WsConnectionState,
-    hasMicPermission: Boolean,
-    onRequestMicPermission: () -> Unit,
     onNavigateBack: () -> Unit,
     onOpenSetup: () -> Unit,
     haptics: HapticsPlayer = NoOpHapticsPlayer,
@@ -124,7 +109,7 @@ fun ThreadDetailScreen(
     val activeTurn by repository.activeTurn.collectAsStateWithLifecycle()
 
     var effectiveConversationId by rememberSaveable(conversationId) { mutableStateOf(conversationId) }
-    var startedNewTurnHere by rememberSaveable(conversationId) { mutableStateOf(false) }
+    var startedNewTurnHere by rememberSaveable(conversationId) { mutableStateOf(isJustStarted) }
     var title by rememberSaveable(conversationId) { mutableStateOf(initialTitle) }
     var attachedHere by remember(conversationId) { mutableStateOf(false) }
     var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
@@ -139,12 +124,6 @@ fun ThreadDetailScreen(
     var isLoading by remember(conversationId) { mutableStateOf(effectiveConversationId != null) }
     var loadError by remember(conversationId) { mutableStateOf<String?>(null) }
 
-    var composerText by rememberSaveable { mutableStateOf("") }
-    var usedVoiceInput by rememberSaveable { mutableStateOf(false) }
-    var isListening by remember { mutableStateOf(false) }
-    var partialTranscript by remember { mutableStateOf("") }
-    var micError by remember { mutableStateOf<String?>(null) }
-
     var questionActionError by remember { mutableStateOf<String?>(null) }
     var isSubmittingQuestion by remember { mutableStateOf(false) }
     var isCancelling by remember { mutableStateOf(false) }
@@ -152,13 +131,6 @@ fun ThreadDetailScreen(
     var wasStreaming by remember(conversationId) { mutableStateOf(false) }
     var lastCelebratedTurnId by remember(conversationId) { mutableStateOf(-1L) }
     var lastQuestionKey by remember(conversationId) { mutableStateOf<Pair<Long?, Long>?>(null) }
-
-    // Cancel any quick-mic session if user leaves this screen.
-    DisposableEffect(Unit) {
-        onDispose {
-            speechController.cancelListening()
-        }
-    }
 
     // The assistant overlay shows a running active turn instead of listening, so a turn that was only
     // watched here must not stay the active one.
@@ -362,6 +334,52 @@ fun ThreadDetailScreen(
         }.collect { isDue -> if (isDue) loadOlder() }
     }
 
+    val cancellable = matchingActiveTurn?.takeIf { it.isStreaming }
+    val input = ThreadInput(
+        isReply = effectiveConversationId != null,
+        cancel = cancellable?.let { running ->
+            ComposerCancel(isReady = running.turnId != null && !isCancelling) {
+                val turnId = running.turnId ?: return@ComposerCancel
+                isCancelling = true
+                scope.launch {
+                    repository.cancelTurn(turnId)
+                    isCancelling = false
+                }
+            }
+        },
+        onSend = { prompt, source ->
+            // The first turn of a thread may still be running; its id is the conversation's.
+            val replyToId = turns.lastOrNull()?.id ?: effectiveConversationId
+            questionActionError = null
+            startedNewTurnHere = true
+            if (title == null) title = threadTitle(prompt)
+            lastCelebratedTurnId = -1L
+            wasStreaming = true
+            haptics.play(HapticCue.MESSAGE_SENT)
+            repository.startAsk(
+                text = prompt,
+                source = source,
+                replyToTurnId = replyToId,
+                forceNew = effectiveConversationId == null,
+            )
+        },
+    )
+    SideEffect { dock.thread = input }
+    DisposableEffect(dock) { onDispose { dock.thread = null } }
+
+    // The text moves with the input bar, when the keyboard opens or a request gets longer.
+    val density = LocalDensity.current
+    LaunchedEffect(dock) {
+        var last = dock.height
+        snapshotFlow { dock.height }.collect {
+            // Not before the list was measured with the new height and has room to scroll.
+            withFrameNanos {}
+            val height = dock.height
+            if (last > 0.dp) listState.dispatchRawDelta(with(density) { (height - last).toPx() })
+            last = height
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -394,108 +412,13 @@ fun ThreadDetailScreen(
                 },
             )
         },
-        bottomBar = {
-            ThreadComposer(
-                text = composerText,
-                onTextChange = {
-                    composerText = it
-                    if (it.isBlank()) usedVoiceInput = false
-                },
-                isListening = isListening,
-                partialTranscript = partialTranscript,
-                micError = micError,
-                enabled = enrollmentState.isEnrolled,
-                onToggleMic = {
-                    if (isListening) {
-                        speechController.stopListening()
-                        isListening = false
-                    } else if (!hasMicPermission) {
-                        onRequestMicPermission()
-                    } else {
-                        micError = null
-                        partialTranscript = ""
-                        isListening = true
-                        scope.launch {
-                            val support = speechController.checkSupport(
-                                enrollmentState.preferredLanguageTag.ifBlank { null },
-                            )
-                            if (!isListening) return@launch
-                            val primaryTag = support.resolvedLanguageTag
-                                ?: support.configuredLanguages.firstOrNull()
-                                ?: "en-US"
-                            val switchLanguages = support.readyLanguages.ifEmpty { listOf(primaryTag) }
-                            speechController.startListening(primaryTag, switchLanguages) { event ->
-                                when (event) {
-                                    SpeechEvent.Ready -> Unit
-                                    is SpeechEvent.LanguageDetected -> Unit
-                                    is SpeechEvent.PartialResult -> {
-                                        partialTranscript = event.text
-                                    }
-                                    is SpeechEvent.FinalResult -> {
-                                        isListening = false
-                                        partialTranscript = ""
-                                        composerText = if (composerText.isBlank()) {
-                                            event.text
-                                        } else {
-                                            "${composerText.trimEnd()} ${event.text}"
-                                        }
-                                        usedVoiceInput = true
-                                    }
-                                    SpeechEvent.NoMatch -> {
-                                        isListening = false
-                                        partialTranscript = ""
-                                        micError = "No speech detected."
-                                    }
-                                    is SpeechEvent.Unavailable -> {
-                                        isListening = false
-                                        partialTranscript = ""
-                                        micError = event.reason
-                                    }
-                                    is SpeechEvent.Error -> {
-                                        isListening = false
-                                        partialTranscript = ""
-                                        micError = event.message
-                                    }
-                                    else -> Unit
-                                }
-                            }
-                        }
-                    }
-                },
-                onSend = {
-                    val prompt = composerText.trim()
-                    if (prompt.isEmpty()) return@ThreadComposer
-                    // The first turn of a thread may still be running; its id is the conversation's.
-                    val replyToId = turns.lastOrNull()?.id ?: effectiveConversationId
-                    val source = if (usedVoiceInput) InputSource.VOICE else InputSource.TYPED
-                    val forceNew = effectiveConversationId == null
-                    composerText = ""
-                    usedVoiceInput = false
-                    partialTranscript = ""
-                    micError = null
-                    questionActionError = null
-                    startedNewTurnHere = true
-                    if (title == null) title = threadTitle(prompt)
-                    lastCelebratedTurnId = -1L
-                    wasStreaming = true
-                    haptics.play(HapticCue.MESSAGE_SENT)
-                    repository.startAsk(
-                        text = prompt,
-                        source = source,
-                        replyToTurnId = replyToId,
-                        forceNew = forceNew,
-                    )
-                },
-                isReply = effectiveConversationId != null,
-            )
-        },
     ) { innerPadding ->
         when {
             isLoading && turns.isEmpty() -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
+                        .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height),
                     contentAlignment = Alignment.Center,
                 ) {
                     LoadingIndicator()
@@ -506,7 +429,7 @@ fun ThreadDetailScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
+                        .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height)
                         .padding(24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -535,7 +458,7 @@ fun ThreadDetailScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
+                        .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height)
                         .padding(24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -552,9 +475,9 @@ fun ThreadDetailScreen(
                     state = listState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                        .padding(top = innerPadding.calculateTopPadding()),
+                    contentPadding = remember(dock) { AboveDock(16.dp, 12.dp) { dock.height } },
+                    verticalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
                     if (loaded.hasMore) {
                         item(key = "older") {
@@ -577,17 +500,9 @@ fun ThreadDetailScreen(
                             ActiveTurnItem(
                                 snapshot = matchingActiveTurn,
                                 hidePromptBubble = turns.any { it.id == matchingActiveTurn.turnId },
-                                isCancelling = isCancelling,
                                 isSubmittingQuestion = isSubmittingQuestion,
                                 questionActionError = questionActionError,
                                 onCopy = { copyTextToClipboard(context, it) },
-                                onCancelTurn = { turnId ->
-                                    isCancelling = true
-                                    scope.launch {
-                                        repository.cancelTurn(turnId)
-                                        isCancelling = false
-                                    }
-                                },
                                 onAnswerQuestion = { convId, answer ->
                                     isSubmittingQuestion = true
                                     questionActionError = null
@@ -622,7 +537,6 @@ private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TurnItem(
     turn: TurnRecord,
@@ -630,216 +544,143 @@ private fun TurnItem(
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (turn.request.isNotBlank()) {
             UserPromptBubble(text = turn.request)
         }
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = ShapeDefaults.Large,
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ),
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = "Assistant",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        if (turn.profile.isNotBlank()) {
-                            MetaPill(text = turn.profile)
-                        }
-                        if (!turn.projectSlug.isNullOrBlank()) {
-                            MetaPill(text = turn.projectSlug)
-                        }
-                        if (turn.widgets.isNotEmpty()) {
-                            MetaPill(
-                                text = when (turn.widgets.size) {
-                                    1 -> "1 widget, not shown here"
-                                    else -> "${turn.widgets.size} widgets, not shown here"
-                                },
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            )
-                        }
-                    }
+        if (turn.statusNotes.isNotEmpty()) {
+            CollapsibleStatusNotes(notes = turn.statusNotes)
+        }
 
-                    if (turn.answer.isNotBlank()) {
-                        IconButton(onClick = { onCopy(turn.answer) }) {
-                            Icon(
-                                imageVector = Icons.Rounded.ContentCopy,
-                                contentDescription = "Copy answer",
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                }
+        if (turn.answer.isNotBlank()) {
+            AssistantMarkdown(
+                markdown = turn.answer,
+                streaming = false,
+                modifier = Modifier.fillMaxWidth(),
+                selectable = true,
+            )
+        } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
+            Text(
+                text = "${turn.status.label}…",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
-                if (turn.statusNotes.isNotEmpty()) {
-                    CollapsibleStatusNotes(notes = turn.statusNotes)
-                }
+        val errText = turn.errorMessage?.takeIf { it.isNotBlank() }
+            ?: turn.failReason?.takeIf { it.isNotBlank() }?.let { "Failed: $it" }
+        if (errText != null) {
+            StatusBanner(text = errText, isError = true)
+        }
 
-                if (turn.answer.isNotBlank()) {
-                    AssistantMarkdown(
-                        markdown = turn.answer,
-                        streaming = false,
-                        modifier = Modifier.fillMaxWidth(),
-                        selectable = true,
-                    )
-                } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
-                    Text(
-                        text = "${turn.status.label}…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                val errText = turn.errorMessage?.takeIf { it.isNotBlank() }
-                    ?: turn.failReason?.takeIf { it.isNotBlank() }?.let { "Failed: $it" }
-                if (errText != null) {
-                    StatusBanner(text = errText, isError = true)
-                }
-            }
+        if (turn.answer.isNotBlank() || turn.widgets.isNotEmpty()) {
+            AnswerFooter(answer = turn.answer, widgets = turn.widgets.size, onCopy = onCopy)
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (answer.isNotBlank()) {
+            // The icon, not its larger button, stands at the edge of the text.
+            IconButton(onClick = { onCopy(answer) }, modifier = Modifier.offset(x = (-11).dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = "Copy answer",
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (widgets > 0) {
+            MetaPill(
+                text = if (widgets == 1) "1 widget, not shown here" else "$widgets widgets, not shown here",
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            )
+        }
+    }
+}
+
 @Composable
 private fun ActiveTurnItem(
     snapshot: ActiveTurnSnapshot,
     hidePromptBubble: Boolean,
-    isCancelling: Boolean,
     isSubmittingQuestion: Boolean,
     questionActionError: String?,
     onCopy: (String) -> Unit,
-    onCancelTurn: (Long) -> Unit,
     onAnswerQuestion: (Long, String) -> Unit,
     onOpenSetup: () -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!hidePromptBubble && snapshot.promptText.isNotBlank()) {
             UserPromptBubble(text = snapshot.promptText)
         }
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = ShapeDefaults.Large,
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-            ),
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (snapshot.isStreaming) {
-                    LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = snapshot.progressStatus?.takeIf { it.isNotBlank() } ?: "Thinking…",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        val turnId = snapshot.turnId
-                        if (turnId != null) {
-                            TextButton(
-                                onClick = { onCancelTurn(turnId) },
-                                enabled = !isCancelling,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Cancel,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.padding(horizontal = 2.dp))
-                                Text(if (isCancelling) "Cancelling…" else "Cancel")
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = if (snapshot.isCompleted) "Assistant" else "Turn stopped",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        if (snapshot.streamedMarkdown.isNotBlank()) {
-                            IconButton(onClick = { onCopy(snapshot.streamedMarkdown) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "Copy answer",
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                    }
-                }
+        if (snapshot.isStreaming) {
+            val status = snapshot.progressStatus?.takeIf { it.isNotBlank() }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                ThinkingWave(step = status)
+                Text(
+                    text = status ?: "Thinking…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        } else if (!snapshot.isCompleted) {
+            Text(
+                text = "Turn stopped",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
 
-                if (snapshot.statusNotes.isNotEmpty()) {
-                    CollapsibleStatusNotes(notes = snapshot.statusNotes)
-                }
+        if (snapshot.statusNotes.isNotEmpty()) {
+            CollapsibleStatusNotes(notes = snapshot.statusNotes)
+        }
 
-                if (snapshot.streamedMarkdown.isNotBlank()) {
-                    AssistantMarkdown(
-                        markdown = snapshot.streamedMarkdown,
-                        streaming = snapshot.isStreaming,
-                        modifier = Modifier.fillMaxWidth(),
-                        selectable = true,
-                    )
-                }
+        if (snapshot.streamedMarkdown.isNotBlank()) {
+            AssistantMarkdown(
+                markdown = snapshot.streamedMarkdown,
+                streaming = snapshot.isStreaming,
+                modifier = Modifier.fillMaxWidth(),
+                selectable = true,
+            )
+        }
 
-                val pending = snapshot.pendingQuestion
-                val convId = snapshot.conversationId
-                if (pending != null && convId != null) {
-                    PendingQuestionCard(
-                        question = pending,
-                        isSubmitting = isSubmittingQuestion,
-                        errorMessage = questionActionError,
-                        onAnswer = { answer -> onAnswerQuestion(convId, answer) },
-                    )
-                }
+        val pending = snapshot.pendingQuestion
+        val convId = snapshot.conversationId
+        if (pending != null && convId != null) {
+            PendingQuestionCard(
+                question = pending,
+                isSubmitting = isSubmittingQuestion,
+                errorMessage = questionActionError,
+                onAnswer = { answer -> onAnswerQuestion(convId, answer) },
+            )
+        }
 
-                if (snapshot.errorMessage != null || snapshot.isRevoked) {
-                    StatusBanner(
-                        text = snapshot.errorMessage ?: "Device certificate was revoked.",
-                        isError = true,
-                    )
-                    if (snapshot.isRevoked) {
-                        FilledTonalButton(onClick = onOpenSetup) {
-                            Text("Open Setup")
-                        }
-                    }
+        if (snapshot.errorMessage != null || snapshot.isRevoked) {
+            StatusBanner(
+                text = snapshot.errorMessage ?: "Device certificate was revoked.",
+                isError = true,
+            )
+            if (snapshot.isRevoked) {
+                FilledTonalButton(onClick = onOpenSetup) {
+                    Text("Open Setup")
                 }
             }
+        }
+
+        if (!snapshot.isStreaming && snapshot.streamedMarkdown.isNotBlank()) {
+            AnswerFooter(answer = snapshot.streamedMarkdown, widgets = 0, onCopy = onCopy)
         }
     }
 }
@@ -1037,114 +878,6 @@ private fun MetaPill(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
         )
-    }
-}
-
-@Composable
-private fun ThreadComposer(
-    text: String,
-    onTextChange: (String) -> Unit,
-    isListening: Boolean,
-    partialTranscript: String,
-    micError: String?,
-    enabled: Boolean,
-    isReply: Boolean,
-    onToggleMic: () -> Unit,
-    onSend: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 2.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (isListening || partialTranscript.isNotBlank()) {
-                Surface(
-                    shape = ShapeDefaults.Medium,
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = partialTranscript.ifBlank { "Listening (on-device)…" },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    )
-                }
-            }
-            if (micError != null) {
-                Text(
-                    text = micError,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                FilledIconButton(
-                    onClick = onToggleMic,
-                    enabled = enabled,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = if (isListening) {
-                            MaterialTheme.colorScheme.errorContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHighest
-                        },
-                        contentColor = if (isListening) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                    ),
-                ) {
-                    Icon(
-                        imageVector = if (isListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                        contentDescription = if (isListening) "Stop dictation" else "Start on-device dictation",
-                    )
-                }
-
-                TextField(
-                    value = text,
-                    onValueChange = onTextChange,
-                    enabled = enabled,
-                    placeholder = {
-                        Text(if (isReply) "Reply in thread…" else "Ask Hey Computer…")
-                    },
-                    shape = ShapeDefaults.ExtraLarge,
-                    colors = TextFieldDefaults.colors(
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        disabledIndicatorColor = Color.Transparent,
-                    ),
-                    maxLines = 5,
-                    modifier = Modifier.weight(1f),
-                )
-
-                FilledIconButton(
-                    onClick = onSend,
-                    enabled = enabled && text.isNotBlank(),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "Send",
-                    )
-                }
-            }
-        }
     }
 }
 
