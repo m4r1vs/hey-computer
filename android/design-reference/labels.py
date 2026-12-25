@@ -19,7 +19,7 @@ ELEMENTS = {
            lambda t: t("Client certificate renewed.").up()),
     "X3": ("Connection badge", f"{S}:WsStatusBadge", "8 dp dot + labelSmall in a pill; on the other screens only while offline",
            lambda t: t.badge()),
-    "X4": ("Input bar", f"{I}:Composer", "surfaceContainerHighest, 56 dp high, 28 dp corners, grows to 6 lines, shadow",
+    "X4": ("Input bar", f"{I}:Composer", "surfaceContainerHighest, 64 dp high, 32 dp corners, grows to 6 lines, shadow",
            lambda t: t.composer()),
     "X5": ("Input button: microphone", f"{B}:ComposerButton", "circle on primaryContainer, while the bar is empty",
            lambda t: t.any("@Start dictation").button()),

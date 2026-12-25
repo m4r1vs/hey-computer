@@ -100,14 +100,14 @@ fun Composer(
                 modifier = Modifier
                     // It grows upwards: the button at its lower end does not move.
                     .animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec(), Alignment.BottomStart)
-                    .padding(4.dp),
+                    .padding((PILL_HEIGHT - BUTTON_SIZE) / 2),
                 verticalAlignment = Alignment.Bottom,
             ) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = PILL_HEIGHT - 8.dp)
-                        .padding(start = 18.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                        .heightIn(min = BUTTON_SIZE)
+                        .padding(start = 18.dp, end = 8.dp, top = 14.dp, bottom = 14.dp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     if (listening != null) {
@@ -255,5 +255,7 @@ private fun Notice(notice: ComposerNotice?) {
     }
 }
 
-internal val PILL_HEIGHT = 56.dp
+/** With one line of text. */
+internal val PILL_HEIGHT = 64.dp
+internal val BUTTON_SIZE = 52.dp
 private const val MAX_LINES = 6

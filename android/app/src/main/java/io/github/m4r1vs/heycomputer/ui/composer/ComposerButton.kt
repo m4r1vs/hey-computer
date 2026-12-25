@@ -127,7 +127,7 @@ internal fun ComposerButton(
 
     Box(
         modifier = modifier
-            .size(48.dp)
+            .size(BUTTON_SIZE)
             .drawBehind {
                 val size = press * (1f + 0.12f * loudness)
                 rotate((turn?.value ?: 0f) + (progress.value - 1f) * 90f) {
