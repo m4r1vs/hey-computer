@@ -129,7 +129,7 @@ During proposal, **never**:
 - add, edit, or remove `hey-computer schedule` jobs, or
 - send or reply to any message on any channel.
 
-*(If a Morning Brief job already syncs a separate factual `## Morning Brief` overview section, keep only that factual overview untouched by plan items.)*
+*(If a Morning Brief job already syncs a separate factual `# Morning Brief` overview section, keep only that factual overview untouched by plan items.)*
 
 ---
 
@@ -152,7 +152,7 @@ Execute these six steps only after the user clicks **Confirm & Activate Plan** o
    - Support both flat frontmatter-first daily notes (where top-level `- [ ]` checkboxes sit directly below YAML frontmatter `--- ... ---`) and section-grouped daily notes (where `- [ ]` tasks are organized under `##` category headings); follow whichever layout today's daily note or user instructions already use instead of imposing a fixed heading structure.
    - If `dailyNote.syncTodos` is true, merge deduplicated `- [ ]` tasks (including tab-indented `\t- [ ]` sub-TODOs and selected reply follow-up items) into the top task list or the appropriate existing `##` TODO section without duplicating items already present. Always indent nested Markdown checkboxes / sub-TODOs with tabs (`\t`), never two spaces.
    - If `dailyNote.writeDayPlan` is true, idempotently write or replace the `## Day Plan` section (summarizing the *Roter Faden*, focus blocks, and selected priorities).
-   - Strictly preserve YAML frontmatter, existing carried-over `- [ ]` tasks, existing `##` TODO headings, and any `## Morning Brief` section.
+   - Strictly preserve YAML frontmatter, existing carried-over `- [ ]` tasks, existing `##` TODO headings, and any `# Morning Brief` section.
 3. **Create approved external dated/timed tasks (`destination == "gtasks"`):**
    - Create each selected task with `destination == "gtasks"` (setting due date/time when specified).
 4. **Atomically write the private plan state snapshot (`0600`):**
