@@ -17,6 +17,7 @@ import io.github.m4r1vs.heycomputer.control.DeviceControlExecutor
 import io.github.m4r1vs.heycomputer.control.HeyComputerNotificationListenerService
 import io.github.m4r1vs.heycomputer.control.LocalAction
 import io.github.m4r1vs.heycomputer.control.LocalPhraseRouter
+import io.github.m4r1vs.heycomputer.control.PhoneControlMonitor
 import io.github.m4r1vs.heycomputer.control.PhoneRpcDispatcher
 import io.github.m4r1vs.heycomputer.control.StopwatchController
 import io.github.m4r1vs.heycomputer.crypto.AndroidKeystoreMtlsManager
@@ -179,6 +180,13 @@ class AppContainer(context: Context) {
         deviceControlExecutor = deviceControlExecutor,
     )
 
+    val phoneControlMonitor = PhoneControlMonitor(
+        scope = applicationScope,
+        follow = repository::followConversation,
+        cancelTurn = repository::cancelTurn,
+        centerOfNode = { HarnessAccessibilityService.instance?.centerOfNode(it) },
+    )
+
     val phoneRpcDispatcher = PhoneRpcDispatcher(
         scope = applicationScope,
         wsClient = wsClient,
@@ -188,6 +196,7 @@ class AppContainer(context: Context) {
         isKeyguardLocked = { deviceControlExecutor.permissionsStatus().isKeyguardLocked },
         hasNotificationPermission = { turnNotificationManager.hasNotificationPermission() },
         actionHandler = phoneActionHandler,
+        monitor = phoneControlMonitor,
     ).also { dispatcher ->
         phoneRpcDispatcherRef = dispatcher
         HarnessAccessibilityService.onConnectionChanged = {

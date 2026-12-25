@@ -444,6 +444,7 @@ class PhoneRpcDispatcher internal constructor(
     private val sendPresence: (NodePresence) -> Boolean,
     private val sendRpcResponse: (String, NodeRpcResult) -> Boolean,
     private val actionHandler: PhoneActionHandler,
+    private val monitor: PhoneControlMonitor,
     private val hasNotificationPermission: () -> Boolean = { false },
 ) {
     constructor(
@@ -454,6 +455,7 @@ class PhoneRpcDispatcher internal constructor(
         isNotificationListenerConnected: StateFlow<Boolean>,
         isKeyguardLocked: () -> Boolean,
         actionHandler: PhoneActionHandler,
+        monitor: PhoneControlMonitor,
         hasNotificationPermission: () -> Boolean = { false },
     ) : this(
         scope = scope,
@@ -465,6 +467,7 @@ class PhoneRpcDispatcher internal constructor(
         sendPresence = wsClient::sendNodePresence,
         sendRpcResponse = wsClient::sendNodeRpcResponse,
         actionHandler = actionHandler,
+        monitor = monitor,
         hasNotificationPermission = hasNotificationPermission,
     )
 
@@ -533,6 +536,8 @@ class PhoneRpcDispatcher internal constructor(
                 is NodeRpc.PhoneClock -> {
                     if (!isAuthorizedHumanTurn(rpc.auth)) {
                         unauthorizedLaneError()
+                    } else if (monitor.isStopped(rpc.auth.turnId)) {
+                        stoppedError()
                     } else if (
                         rpc.action is PhoneClockAction.Stopwatch &&
                         !isAccessibilityConnected.value
@@ -542,21 +547,25 @@ class PhoneRpcDispatcher internal constructor(
                             message = "Accessibility Service must be enabled for stopwatch control",
                         )
                     } else {
-                        actionHandler.handleClock(rpc.action)
+                        monitor.during(rpc.auth, rpc.action) { actionHandler.handleClock(rpc.action) }
                     }
                 }
 
                 is NodeRpc.PhoneDevice -> {
                     if (!isAuthorizedHumanTurn(rpc.auth)) {
                         unauthorizedLaneError()
+                    } else if (monitor.isStopped(rpc.auth.turnId)) {
+                        stoppedError()
                     } else {
-                        actionHandler.handleDevice(rpc.action)
+                        monitor.during(rpc.auth, rpc.action) { actionHandler.handleDevice(rpc.action) }
                     }
                 }
 
                 is NodeRpc.PhoneNotifications -> {
                     if (!isAuthorizedHumanTurn(rpc.auth)) {
                         unauthorizedLaneError()
+                    } else if (monitor.isStopped(rpc.auth.turnId)) {
+                        stoppedError()
                     } else if (!isNotificationListenerConnected.value) {
                         NodeRpcResult.Error(
                             code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
@@ -570,13 +579,18 @@ class PhoneRpcDispatcher internal constructor(
                 is NodeRpc.PhoneUi -> {
                     if (!isAuthorizedHumanTurn(rpc.auth)) {
                         unauthorizedLaneError()
+                    } else if (monitor.isStopped(rpc.auth.turnId)) {
+                        stoppedError()
                     } else if (!isAccessibilityConnected.value) {
                         NodeRpcResult.Error(
                             code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
                             message = "Accessibility Service must be enabled for UI control",
                         )
                     } else {
-                        actionHandler.handleUi(rpc.action)
+                        monitor.during(rpc.auth, rpc.action) {
+                            // It may have been stopped between the look and the tap.
+                            if (monitor.isStopped(rpc.auth.turnId)) stoppedError() else actionHandler.handleUi(rpc.action)
+                        }
                     }
                 }
 
@@ -601,6 +615,11 @@ class PhoneRpcDispatcher internal constructor(
 
     private fun isAuthorizedHumanTurn(auth: NodeExecAuth): Boolean =
         auth.actor == Actor.HUMAN && auth.lane == Lane.THREAD && auth.turnId > 0L
+
+    private fun stoppedError(): NodeRpcResult.Error = NodeRpcResult.Error(
+        code = NodeErrorCode.FAILED,
+        message = "The owner took the phone back and stopped this turn. Do not try again.",
+    )
 
     private fun unauthorizedLaneError(): NodeRpcResult.Error = NodeRpcResult.Error(
         code = NodeErrorCode.UNAUTHORIZED_LANE,

@@ -21,7 +21,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
@@ -63,6 +65,7 @@ class PhoneRpcDispatcherTest {
                 sendPresence = { sentPresence += it; true },
                 sendRpcResponse = { id, res -> sentResponses += id to res; true },
                 actionHandler = handler,
+                monitor = monitor(scope),
             )
             advanceUntilIdle()
             val enabledCaps = sentPresence.last().capabilities
@@ -123,6 +126,7 @@ class PhoneRpcDispatcherTest {
                 sendPresence = { true },
                 sendRpcResponse = { id, res -> sentResponses += id to res; true },
                 actionHandler = handler,
+                monitor = monitor(scope),
             )
 
             val badAuths = listOf(
@@ -173,6 +177,7 @@ class PhoneRpcDispatcherTest {
                 sendPresence = { true },
                 sendRpcResponse = { id, res -> sentResponses += id to res; true },
                 actionHandler = handler,
+                monitor = monitor(scope),
             )
 
             val presence = dispatcher.buildPresence()
@@ -270,6 +275,7 @@ class PhoneRpcDispatcherTest {
                 sendPresence = { sentPresence += it; true },
                 sendRpcResponse = { _, _ -> true },
                 actionHandler = RecordingPhoneActionHandler(),
+                monitor = monitor(scope),
                 hasNotificationPermission = { notifyPerm },
             )
             advanceUntilIdle()
@@ -297,6 +303,62 @@ class PhoneRpcDispatcherTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun stoppedTurnDoesNothingMoreWhileOthersDo() = runTest {
+        val sentResponses = mutableListOf<Pair<String, NodeRpcResult>>()
+        val handler = RecordingPhoneActionHandler()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val monitor = monitor(scope)
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = MutableStateFlow(
+                    WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+                ),
+                enrollmentState = MutableStateFlow(EnrollmentState(remoteControlEnabled = true)),
+                isAccessibilityConnected = MutableStateFlow(true),
+                isNotificationListenerConnected = MutableStateFlow(true),
+                isKeyguardLocked = { false },
+                sendPresence = { true },
+                sendRpcResponse = { id, res -> sentResponses += id to res; true },
+                actionHandler = handler,
+                monitor = monitor,
+            )
+            dispatcher.handleRpc("tap", NodeRpc.PhoneUi(PhoneUiAction.Tap(1, 2), humanAuth))
+            // The eyes look at the place already, and the finger is not there yet.
+            advanceTimeBy(PhoneControlMonitor.LOOK_AHEAD_MS / 2)
+            monitor.stop()
+            advanceTimeBy(PhoneControlMonitor.LOOK_AHEAD_MS)
+            for ((id, rpc) in listOf(
+                "ui" to NodeRpc.PhoneUi(PhoneUiAction.CaptureTree(), humanAuth),
+                "device" to NodeRpc.PhoneDevice(PhoneDeviceAction.GetState, humanAuth),
+                "clock" to NodeRpc.PhoneClock(PhoneClockAction.ShowAlarms, humanAuth),
+                "notifications" to NodeRpc.PhoneNotifications(PhoneNotificationAction.DismissAll, humanAuth),
+            )) {
+                dispatcher.handleRpc(id, rpc)
+            }
+            advanceTimeBy(1)
+            assertTrue(handler.calls.isEmpty())
+            assertEquals(listOf("tap", "ui", "device", "clock", "notifications"), sentResponses.map { it.first })
+            assertTrue(sentResponses.all { (it.second as NodeRpcResult.Error).code == NodeErrorCode.FAILED })
+
+            dispatcher.handleRpc(
+                "next",
+                NodeRpc.PhoneDevice(PhoneDeviceAction.GetState, humanAuth.copy(turnId = 11L)),
+            )
+            advanceTimeBy(1)
+            assertEquals(1, handler.calls.size)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun monitor(scope: CoroutineScope) = PhoneControlMonitor(
+        scope = scope,
+        follow = { emptyFlow() },
+        cancelTurn = { Result.success(Unit) },
+    )
 
     private class RecordingPhoneActionHandler : PhoneActionHandler {
         val calls = mutableListOf<String>()

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.SystemClock
@@ -16,6 +17,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.github.m4r1vs.heycomputer.HeyComputerApp
+import io.github.m4r1vs.heycomputer.control.ScreenPoint
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -95,6 +97,7 @@ class HarnessAccessibilityService : AccessibilityService() {
 
     private val activeNodes = ConcurrentHashMap<Int, AccessibilityNodeInfo>()
     private val treeLock = Any()
+    private var controlOverlay: ControlOverlay? = null
     private val eventFlow = MutableSharedFlow<Unit>(
         extraBufferCapacity = 16,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -105,7 +108,9 @@ class HarnessAccessibilityService : AccessibilityService() {
         instance = this
         _isConnected.value = true
         // Touching container warms the WebSocket connection when the service binds.
-        (applicationContext as? HeyComputerApp)?.container
+        val container = (applicationContext as? HeyComputerApp)?.container
+        controlOverlay?.stop()
+        controlOverlay = container?.let { ControlOverlay(this, it.phoneControlMonitor).apply { start() } }
         onConnectionChanged?.invoke()
     }
 
@@ -130,6 +135,8 @@ class HarnessAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     private fun disconnect() {
+        controlOverlay?.stop()
+        controlOverlay = null
         val wasConnected = instance === this || _isConnected.value
         if (instance === this) {
             instance = null
@@ -230,6 +237,13 @@ class HarnessAccessibilityService : AccessibilityService() {
             nodes = results,
             truncated = truncated,
         )
+    }
+
+    /** The middle of a node of the last tree that was captured. */
+    fun centerOfNode(index: Int): ScreenPoint? {
+        val rect = Rect()
+        activeNodes[index]?.getBoundsInScreen(rect)
+        return if (rect.isEmpty) null else ScreenPoint(rect.exactCenterX(), rect.exactCenterY())
     }
 
     suspend fun clickNode(index: Int, longClick: Boolean = false): Boolean {
@@ -392,38 +406,8 @@ class HarnessAccessibilityService : AccessibilityService() {
         quality: Int = 75,
     ): Result<ScreenshotCapture> {
         val packageAtCapture = _currentPackageName.value
-        val captureResult = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
-            suspendCancellableCoroutine<Result<ScreenshotResult>> { continuation ->
-                try {
-                    takeScreenshot(
-                        Display.DEFAULT_DISPLAY,
-                        mainExecutor,
-                        object : TakeScreenshotCallback {
-                            override fun onSuccess(screenshot: ScreenshotResult) {
-                                if (continuation.isActive) {
-                                    continuation.resume(Result.success(screenshot))
-                                } else {
-                                    screenshot.hardwareBuffer.close()
-                                }
-                            }
-
-                            override fun onFailure(errorCode: Int) {
-                                if (continuation.isActive) {
-                                    continuation.resume(
-                                        Result.failure(
-                                            IllegalStateException("takeScreenshot failed with error code $errorCode"),
-                                        ),
-                                    )
-                                }
-                            }
-                        },
-                    )
-                } catch (e: RuntimeException) {
-                    if (continuation.isActive) {
-                        continuation.resume(Result.failure(e))
-                    }
-                }
-            }
+        val captureResult = withoutControlOverlay {
+            withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) { captureDisplay() }
         } ?: return Result.failure(IllegalStateException("takeScreenshot timed out"))
 
         val screenshot = captureResult.getOrElse { return Result.failure(it) }
@@ -476,6 +460,42 @@ class HarnessAccessibilityService : AccessibilityService() {
             }
         }
     }
+
+    private suspend fun captureDisplay(): Result<ScreenshotResult> =
+        suspendCancellableCoroutine<Result<ScreenshotResult>> { continuation ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            if (continuation.isActive) {
+                                continuation.resume(Result.success(screenshot))
+                            } else {
+                                screenshot.hardwareBuffer.close()
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (continuation.isActive) {
+                                continuation.resume(
+                                    Result.failure(
+                                        IllegalStateException("takeScreenshot failed with error code $errorCode"),
+                                    ),
+                                )
+                            }
+                        }
+                    },
+                )
+            } catch (e: RuntimeException) {
+                if (continuation.isActive) {
+                    continuation.resume(Result.failure(e))
+                }
+            }
+        }
+
+    private suspend fun <T> withoutControlOverlay(capture: suspend () -> T): T =
+        controlOverlay?.whileHidden(capture) ?: capture()
 
     suspend fun waitForUi(
         textContains: String?,
@@ -570,6 +590,20 @@ class HarnessAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchGestureAwait(
+        gesture: GestureDescription,
+        timeoutMs: Long,
+    ): Boolean {
+        val overlay = controlOverlay ?: return dispatchGestureNow(gesture, timeoutMs)
+        val area = RectF()
+        val stroke = RectF()
+        for (index in 0 until gesture.strokeCount) {
+            gesture.getStroke(index).path.computeBounds(stroke, true)
+            if (index == 0) area.set(stroke) else area.union(stroke)
+        }
+        return overlay.lettingThrough(area) { dispatchGestureNow(gesture, timeoutMs) }
+    }
+
+    private suspend fun dispatchGestureNow(
         gesture: GestureDescription,
         timeoutMs: Long,
     ): Boolean = withTimeoutOrNull(timeoutMs) {

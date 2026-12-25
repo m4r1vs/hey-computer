@@ -22,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -260,6 +261,10 @@ class HeyComputerRepository(
             }
         }
     }
+
+    /** The replies of the turn that runs in a conversation, until it ends. [activeTurn] is not involved. */
+    fun followConversation(conversationId: Long): Flow<Reply> =
+        wsClient.sendRequest(Request.Attach(conversationId = conversationId))
 
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
         try {

@@ -1,0 +1,239 @@
+package io.github.m4r1vs.heycomputer.control
+
+import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
+import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
+import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
+import io.github.m4r1vs.heycomputer.wire.PhoneGlobalAction
+import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
+import io.github.m4r1vs.heycomputer.wire.Reply
+import io.github.m4r1vs.heycomputer.wire.ScrollDirection
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.transformWhile
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/** What the assistant does with the phone, in the one word that is shown. It never tells of any content. */
+enum class PhoneDeed(val word: String) {
+    LOOKING("Looking"),
+    SCROLLING("Scrolling"),
+    TAPPING("Tapping"),
+    TYPING("Typing"),
+    OPENING("Opening"),
+    NAVIGATING("Navigating"),
+    THINKING("Thinking"),
+    WAITING("Waiting"),
+    STOPPED("Stopped"),
+}
+
+/** A place on the display, in pixels. */
+data class ScreenPoint(val x: Float, val y: Float)
+
+data class PhoneControl(
+    val turnId: Long,
+    val conversationId: Long,
+    val deed: PhoneDeed,
+    val target: ScreenPoint? = null,
+    val direction: ScrollDirection? = null,
+    /** Another one for each action, also for two that are alike. */
+    val step: Int = 0,
+)
+
+/**
+ * Knows whether the assistant controls the phone: from the first action of a turn that can be seen on the
+ * display until the turn ends, also while it thinks in between. The turn may have been started on another
+ * device, so its end comes from the conversation, which [follow] attaches to.
+ *
+ * A turn that was stopped here stays stopped, whether or not the server hears of it. Must be called on
+ * [scope]'s one thread.
+ */
+class PhoneControlMonitor(
+    private val scope: CoroutineScope,
+    private val follow: (conversationId: Long) -> Flow<Reply>,
+    private val cancelTurn: suspend (turnId: Long) -> Result<Unit>,
+    private val centerOfNode: (index: Int) -> ScreenPoint? = { null },
+) {
+    private val _control = MutableStateFlow<PhoneControl?>(null)
+    val control: StateFlow<PhoneControl?> = _control.asStateFlow()
+
+    private val stoppedTurns = ArrayDeque<Long>()
+    private var steps = 0
+    private var following: Job? = null
+    private var leaving: Job? = null
+
+    fun isStopped(turnId: Long): Boolean = turnId in stoppedTurns
+
+    suspend fun <T> during(auth: NodeExecAuth, action: PhoneUiAction, block: suspend () -> T): T =
+        during(auth, action.deed(), action.target(), action.direction(), block)
+
+    suspend fun <T> during(auth: NodeExecAuth, action: PhoneDeviceAction, block: suspend () -> T): T =
+        during(auth, action.deed(), null, null, block)
+
+    suspend fun <T> during(auth: NodeExecAuth, action: PhoneClockAction, block: suspend () -> T): T =
+        during(auth, action.deed(), null, null, block)
+
+    private suspend fun <T> during(
+        auth: NodeExecAuth,
+        deed: PhoneDeed?,
+        target: ScreenPoint?,
+        direction: ScrollDirection?,
+        block: suspend () -> T,
+    ): T {
+        if (deed == null) return block()
+        val step = ++steps
+        _control.value = PhoneControl(auth.turnId, auth.conversationId, deed, target, direction, step)
+        leaveWhenIdle(auth.turnId)
+        followTurn(auth)
+        // The eyes are there before the finger is.
+        if (deed == PhoneDeed.TAPPING) delay(LOOK_AHEAD_MS)
+        try {
+            return block()
+        } finally {
+            scope.launch {
+                delay(AFTERGLOW_MS)
+                _control.update { now ->
+                    if (now?.step == step && now.deed == deed) now.copy(deed = PhoneDeed.THINKING, target = null) else now
+                }
+            }
+        }
+    }
+
+    /** The owner takes the phone back: nothing more of this turn happens here, and the server cancels it. */
+    fun stop() {
+        val turnId = _control.value?.turnId ?: return
+        if (isStopped(turnId)) return
+        stoppedTurns.addLast(turnId)
+        if (stoppedTurns.size > STOPPED_TURNS) stoppedTurns.removeFirst()
+        following?.cancel()
+        leaving?.cancel()
+        _control.update { it?.copy(deed = PhoneDeed.STOPPED, target = null, step = ++steps) }
+        scope.launch { cancelTurn(turnId) }
+        scope.launch {
+            delay(FAREWELL_MS)
+            end(turnId)
+        }
+    }
+
+    private fun followTurn(auth: NodeExecAuth) {
+        val isFollowed = following?.isActive == true && followedTurn == auth.turnId
+        if (isFollowed) return
+        following?.cancel()
+        followedTurn = auth.turnId
+        following = scope.launch {
+            while (true) {
+                if (readTurn(auth)) {
+                    end(auth.turnId)
+                    return@launch
+                }
+                delay(RETRY_MS)
+            }
+        }
+    }
+
+    private var followedTurn = 0L
+
+    /** Returns whether the turn is over. If it is not, the connection was lost. */
+    private suspend fun readTurn(auth: NodeExecAuth): Boolean {
+        var isOver = false
+        try {
+            follow(auth.conversationId).transformWhile { reply ->
+                isOver = when (reply) {
+                    is Reply.ThreadSnapshot -> reply.turnId != auth.turnId
+                    is Reply.Answer, is Reply.Failed, is Reply.Cancelled -> true
+                    // The conversation has no turn that runs: it ended before this could attach.
+                    is Reply.Error -> true
+                    else -> false
+                }
+                emit(reply)
+                !isOver
+            }.collect { reply ->
+                when (reply) {
+                    is Reply.Question -> replaceDeed(auth.turnId, PhoneDeed.THINKING, PhoneDeed.WAITING)
+                    is Reply.QuestionCleared -> replaceDeed(auth.turnId, PhoneDeed.WAITING, PhoneDeed.THINKING)
+                    else -> Unit
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+        return isOver
+    }
+
+    private fun replaceDeed(turnId: Long, from: PhoneDeed, to: PhoneDeed) = _control.update { now ->
+        if (now?.turnId == turnId && now.deed == from) now.copy(deed = to) else now
+    }
+
+    /** For a turn whose end never comes, or that waits for something else for long. */
+    private fun leaveWhenIdle(turnId: Long) {
+        leaving?.cancel()
+        leaving = scope.launch {
+            delay(IDLE_MS)
+            following?.cancel()
+            end(turnId)
+        }
+    }
+
+    private fun end(turnId: Long) = _control.update { if (it?.turnId == turnId) null else it }
+
+    private fun PhoneUiAction.deed(): PhoneDeed? = when (this) {
+        is PhoneUiAction.CaptureTree, is PhoneUiAction.Screenshot, is PhoneUiAction.WaitForUi -> PhoneDeed.LOOKING
+        is PhoneUiAction.ClickNode, is PhoneUiAction.Tap -> PhoneDeed.TAPPING
+        is PhoneUiAction.SetText -> PhoneDeed.TYPING
+        is PhoneUiAction.ScrollNode, is PhoneUiAction.Swipe -> PhoneDeed.SCROLLING
+        is PhoneUiAction.GlobalAction ->
+            if (action == PhoneGlobalAction.MEDIA_PLAY_PAUSE) null else PhoneDeed.NAVIGATING
+    }
+
+    private fun PhoneUiAction.target(): ScreenPoint? = when (this) {
+        is PhoneUiAction.ClickNode -> centerOfNode(index)
+        is PhoneUiAction.SetText -> centerOfNode(index)
+        is PhoneUiAction.Tap -> ScreenPoint(x.toFloat(), y.toFloat())
+        else -> null
+    }
+
+    /** Where the content goes on: a finger that moves up scrolls down. */
+    private fun PhoneUiAction.direction(): ScrollDirection? = when (this) {
+        is PhoneUiAction.ScrollNode -> direction
+        is PhoneUiAction.Swipe -> {
+            val right = startX - endX
+            val down = startY - endY
+            when {
+                abs(right) > abs(down) -> if (right > 0) ScrollDirection.RIGHT else ScrollDirection.LEFT
+                else -> if (down >= 0) ScrollDirection.DOWN else ScrollDirection.UP
+            }
+        }
+
+        else -> null
+    }
+
+    /** Settings that change without anything opening on the display need no eyes. */
+    private fun PhoneDeviceAction.deed(): PhoneDeed? = when (this) {
+        is PhoneDeviceAction.LaunchApp, is PhoneDeviceAction.OpenIntent -> PhoneDeed.OPENING
+        else -> null
+    }
+
+    private fun PhoneClockAction.deed(): PhoneDeed? = when (this) {
+        PhoneClockAction.ShowAlarms, PhoneClockAction.ShowTimers -> PhoneDeed.OPENING
+        else -> null
+    }
+
+    companion object {
+        const val LOOK_AHEAD_MS = 250L
+
+        /** How long the word of an action stays when the action is over already. */
+        const val AFTERGLOW_MS = 700L
+        const val FAREWELL_MS = 1_100L
+        const val RETRY_MS = 3_000L
+        const val IDLE_MS = 90_000L
+        private const val STOPPED_TURNS = 32
+    }
+}
