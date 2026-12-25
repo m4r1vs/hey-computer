@@ -13,8 +13,9 @@ directory it is started in, which must not be this repository.
 
 ## Deploy
 
-A push to this repository builds and deploys nothing. Update the flake input in NixConfig and push
-that, the rest happens by itself. Nothing has to be built or copied to brainix by hand.
+NixConfig updates its flake inputs every night (01:23 or 02:23 in Berlin), and with them whatever is
+on `master` here goes live once it has built. To deploy right away, update the flake input in NixConfig
+and push that, the rest happens by itself. Nothing has to be built or copied to brainix by hand.
 
 ```sh
 # after `nix flake check`, a commit and a push here:
@@ -36,8 +37,10 @@ older server drops the whole presence of a node that sends it. A new field in `N
 needs the nodes first: an older node drops the notification. A release with both goes out in two
 steps.
 
-A push to NixConfig `main` deploys the server without asking. When the nodes have to go first, run
-`rebuild` on the workstations with the new lock before pushing it.
+A push to NixConfig `main` deploys the server without asking, and so does the nightly update. When
+the nodes have to go first, keep the change off `master` until the workstations run it: `rebuild`
+them with `nix flake update hey-computer --override-input hey-computer github:m4r1vs/hey-computer/<branch>`
+in NixConfig, without pushing that lock.
 
 ## The Android app
 
