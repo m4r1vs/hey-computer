@@ -138,6 +138,10 @@ does not wait.
 
 - After a deployment, expect it to take a while: Android holds back the jobs of an app that is not in
   use for up to about half an hour, and a job that meets a phone in use tries again later.
+- A deployment that changes only the app does not restart the server, so the phone may not reconnect
+  and finds the update at its daily check.
+- Play Protect shows a dialog for a build it has never seen, and the installation waits for the answer.
+  Seen on the S24 Ultra with both builds tried, although "Improve harmful app detection" was on.
 - Allow **Install unknown apps** for Hey Computer once; Setup has the shortcut. The first build with
   the updater has to be installed by hand.
 - `versionCode` never changes, so the phone also follows a server that goes back to an older build.
