@@ -432,7 +432,7 @@ fun SetupScreen(
                                 KeyValueRow(label = "API", value = enrollmentState.apiBaseUrl)
                                 KeyValueRow(
                                     label = "Cert Expires",
-                                    value = formatExpiry(enrollmentState.expiresAtMs),
+                                    value = formatDateTime(enrollmentState.expiresAtMs),
                                     valueColor = if (isExpiringSoon(enrollmentState.expiresAtMs)) {
                                         MaterialTheme.colorScheme.error
                                     } else {
@@ -1148,6 +1148,10 @@ private fun AppUpdatesCard(
     onUpdateNow: () -> Unit,
 ) {
     val context = LocalContext.current
+    // An installation ends this process, so the time cannot change while this is shown
+    val installedAt = remember(context) {
+        formatDateTime(context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime)
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeDefaults.ExtraLarge,
@@ -1223,7 +1227,7 @@ private fun AppUpdatesCard(
                     UpdateStatus.Installing -> "Installing — the app closes for it"
                     UpdateStatus.NeedsConfirmation -> "Update ready — Android wants you to confirm it"
                     is UpdateStatus.Failed -> status.message
-                },
+                } + "\nInstalled $installedAt",
                 state = when (status) {
                     UpdateStatus.UpToDate -> CheckState.OK
                     is UpdateStatus.Failed -> CheckState.WARN
@@ -1603,11 +1607,11 @@ private fun connectionStatusLabel(connectionState: WsConnectionState): String =
         WsConnectionState.Disconnected -> "Disconnected"
     }
 
-private fun formatExpiry(expiresAtMs: Long): String {
-    if (expiresAtMs <= 0L) return "Unknown"
+private fun formatDateTime(epochMs: Long): String {
+    if (epochMs <= 0L) return "Unknown"
     val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
         .withZone(ZoneId.systemDefault())
-    return formatter.format(Instant.ofEpochMilli(expiresAtMs))
+    return formatter.format(Instant.ofEpochMilli(epochMs))
 }
 
 private fun isExpiringSoon(expiresAtMs: Long): Boolean {
