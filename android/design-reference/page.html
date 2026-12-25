@@ -4,8 +4,8 @@
 <meta name="viewport" content="width=device-width">
 <title>Hey Computer for Android: views and elements</title>
 <style>
-  :root { --mark: #d6006c; --page: #f3f3f5; --text: #1c1c1f; --soft: #62626b; --line: #d9d9df; color-scheme: light; }
-  [data-mode="dark"] { --mark: #ff4fa3; --page: #1d1d21; --text: #f0f0f3; --soft: #a5a5ae; --line: #3b3b42; color-scheme: dark; }
+  :root { --mark: #d6006c; --page: #f3f3f5; --text: #1c1c1f; --soft: #62626b; --line: #d9d9df; --noted: #0b7a3b; color-scheme: light; }
+  [data-mode="dark"] { --mark: #ff4fa3; --page: #1d1d21; --text: #f0f0f3; --soft: #a5a5ae; --line: #3b3b42; --noted: #4fd68a; color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 0 32px 64px; background: var(--page); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
   header { position: sticky; top: 0; z-index: 5; display: flex; gap: 20px; align-items: center; margin: 0 -32px; padding: 10px 32px; background: var(--page); border-bottom: 1px solid var(--line); }
@@ -17,7 +17,7 @@
   .intro { max-width: 820px; margin-top: 16px; }
   .intro p { color: inherit; }
   .intro b { padding: 0 5px; border-radius: 3px; background: var(--mark); color: #fff; font-size: 11px; }
-  .intro p:nth-child(2) b:not(:first-child) { margin-left: 10px; }
+  .intro .kinds b:not(:first-child) { margin-left: 10px; }
   nav { display: grid; gap: 6px; margin-top: 20px; }
   nav strong { display: inline-block; width: 210px; }
   nav a { color: inherit; margin-right: 14px; }
@@ -29,28 +29,61 @@
   [data-mode="light"] img.dark, [data-mode="dark"] img.light { display: none; }
   .box { position: absolute; border: 1px solid var(--mark); border-radius: 3px; opacity: .55; }
   .screen b { position: absolute; height: 16px; }
-  .screen b, li > b { background: var(--mark); color: #fff; font: 700 11px/16px system-ui, sans-serif; text-align: center; border-radius: 3px; cursor: default; }
+  .screen b, li > b { background: var(--mark); color: #fff; font: 700 11px/16px system-ui, sans-serif; text-align: center; border-radius: 3px; }
   [data-mode="dark"] b { color: #1d1d21; }
-  .is-plain .screen b, .is-plain .box { visibility: hidden; }
-  .screen .is-on { visibility: visible; opacity: 1; z-index: 2; }
-  .box.is-on { border-width: 2px; background: color-mix(in srgb, var(--mark) 22%, transparent); }
+  .is-plain .screen b, .is-plain .box { opacity: 0; }
+  .screen .is-on, .screen .is-open { opacity: 1 !important; z-index: 2; }
+  .box.is-on, .box.is-open { border-width: 2px; background: color-mix(in srgb, var(--mark) 22%, transparent); }
   ol { list-style: none; margin: 0; padding: 0; width: 330px; }
   ol:empty { display: none; }
   li { display: flex; gap: 10px; padding: 5px 6px; border-radius: 6px; }
-  li.is-on { background: var(--line); }
+  li.is-on, li.is-open { background: var(--line); }
   li > b { flex: none; width: 36px; height: 16px; margin-top: 2px; }
   li span, li small { display: block; color: var(--soft); font-size: 12px; }
   li small { font-size: 11px; opacity: .8; }
+
+  /* Feedback */
+  .screen, li { cursor: pointer; }
+  button { padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #copy { border-color: var(--noted); background: var(--noted); color: var(--page); font-weight: 600; }
+  .about { padding: 1px 8px; font-size: 12px; font-weight: 400; }
+  .screen b.is-noted, li.is-noted > b { background: var(--noted); }
+  .box.is-noted { border-color: var(--noted); opacity: 1; }
+  .is-plain .box.is-noted { opacity: 0; }
+  .note { margin: 4px 0; padding: 4px 8px; border-left: 3px solid var(--noted); color: var(--text); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .note em { display: block; color: var(--soft); font-size: 11px; font-style: normal; }
+  section > .note { max-width: 490px; }
+  nav a sup { color: var(--noted); font-weight: 700; }
+  #editor { position: fixed; z-index: 10; width: 340px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--page); box-shadow: 0 8px 30px #0005; }
+  #editor label { display: block; margin-top: 8px; color: var(--soft); font-size: 12px; }
+  textarea { display: block; width: 100%; margin-top: 3px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--text); font: 14px/1.4 system-ui, sans-serif; resize: vertical; }
+  #editor footer { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: var(--soft); font-size: 12px; }
+  [hidden] { display: none !important; }
 </style>
 <header>
   <h1>Hey Computer for Android: views and elements</h1>
   <label><input type="checkbox" id="labels" checked> Labels</label>
   <label><input type="checkbox" id="dark"> Dark mode</label>
+  <button id="general">General note</button>
+  <button id="clear">Delete all notes</button>
+  <button id="copy">Copy feedback</button>
 </header>
+<div id="editor" role="dialog" aria-labelledby="editor-title" hidden>
+  <strong id="editor-title"></strong>
+  <label><span id="wide-label"></span><textarea id="wide" rows="4"></textarea></label>
+  <label id="here-row"><span id="here-label"></span><textarea id="here" rows="2"></textarea></label>
+  <footer><span id="saved">Saved as you type. Empty it to delete.</span><button id="close">Done</button></footer>
+</div>
+<dialog id="manual">
+  <p>The browser did not allow copying. Press ⌘C or Ctrl+C:</p>
+  <textarea rows="20" cols="80" readonly></textarea>
+</dialog>
 <div class="intro">
-  <p>To ask for a change, name the element, and the view if it matters: “<b>C14</b> smaller corners”, “<b>T22</b> only an icon in <code>thread-running</code>”.
-  An ID means the same element in every view. Point at a label or a row to see which belong together. Sizes are in dp, at the phone's font scale of 0.9. The file and line are where the function that draws it starts.</p>
-  <p><b>C</b> conversations <b>T</b> thread <b>M</b> answer text <b>A</b> assistant card <b>S</b> setup <b>D</b> dialogs <b>N</b> outside the app <b>X</b> shared by several screens</p>
+  <p>Click an element or its row to write what to change; click a free spot of a screen for a note on the whole view. What has a note turns green.
+  “Copy feedback” at the top puts all notes on the clipboard. They stay in this browser until you delete them.</p>
+  <p>An ID means the same element in every view, so a note counts everywhere unless you write it into the field for this view only. Sizes are in dp, at the phone's font scale of 0.9. The file and line are where the function that draws it starts.</p>
+  <p class="kinds"><b>C</b> conversations <b>T</b> thread <b>M</b> answer text <b>A</b> assistant card <b>S</b> setup <b>D</b> dialogs <b>N</b> outside the app <b>X</b> shared by several screens</p>
   <p>Taken on an emulator with the phone's screen size and colors, with made-up content. The QR scanner, the permission questions and the settings pages belong to Android and are not here. The three long views are a little less sharp.</p>
 </div>
 <nav>{{links}}</nav>
@@ -77,5 +110,215 @@
       });
     }
   }
+
+  // Feedback. The key of a note: "C14" counts everywhere, "C14@thread" in one view, "@thread" is about
+  // a view, "@" about the app.
+  const STORE = "hey-computer-design-notes";
+  const KINDS = {
+    C: "Conversations", T: "Thread", M: "Answer text", A: "Assistant card", S: "Setup", D: "Dialogs",
+    N: "Outside the app", X: "Shared by several screens",
+  };
+  const $ = (id) => document.getElementById(id);
+  const editor = $("editor");
+  const load = () => {
+    try {
+      return JSON.parse(localStorage.getItem(STORE)) ?? {};
+    } catch {
+      return {};
+    }
+  };
+  let notes = load();
+  let open = null;
+
+  const elements = new Map();
+  for (const row of document.querySelectorAll("li[data-id]")) {
+    const { id } = row.dataset;
+    if (!elements.has(id)) {
+      elements.set(id, {
+        name: row.querySelector("strong").textContent,
+        source: row.querySelector("small").textContent.split(" · ")[1],
+        views: [],
+      });
+    }
+    elements.get(id).views.push(row.closest("section").id);
+  }
+
+  function noteBlock(note, scope) {
+    const block = document.createElement("div");
+    block.className = "note";
+    if (scope) block.append(Object.assign(document.createElement("em"), { textContent: scope }));
+    block.append(note.text);
+    return block;
+  }
+
+  function show() {
+    document.querySelectorAll(".note, nav sup").forEach((old) => old.remove());
+    for (const section of document.querySelectorAll("section")) {
+      const view = section.id;
+      if (notes[`@${view}`]) section.querySelector(".view").before(noteBlock(notes[`@${view}`]));
+      for (const mark of section.querySelectorAll("[data-id]")) {
+        const wide = notes[mark.dataset.id];
+        const here = notes[`${mark.dataset.id}@${view}`];
+        mark.classList.toggle("is-noted", Boolean(wide || here));
+        if (mark.matches("li")) {
+          if (wide) mark.lastElementChild.append(noteBlock(wide));
+          if (here) mark.lastElementChild.append(noteBlock(here, "Only in this view"));
+        }
+      }
+      const count = Object.values(notes).filter((note) => note.view === view).length;
+      if (count) {
+        const sup = Object.assign(document.createElement("sup"), { textContent: count });
+        document.querySelector(`nav a[href="#${view}"]`).append(sup);
+      }
+    }
+    const count = Object.keys(notes).length;
+    $("copy").textContent = count ? `Copy feedback (${count})` : "Copy feedback";
+    $("copy").disabled = $("clear").disabled = !count;
+    $("general").textContent = notes["@"] ? "General note ✓" : "General note";
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(STORE, JSON.stringify(notes));
+    } catch {
+      $("saved").textContent = "The browser does not store this: copy before you close the page.";
+    }
+    show();
+  }
+
+  function write(key, text) {
+    // The mode tells which of the two pictures the note is about.
+    if (text.trim()) notes[key] = { text, view: open.view, mode: root.dataset.mode };
+    else delete notes[key];
+    save();
+  }
+
+  function edit(id, view, x, y) {
+    close();
+    const element = elements.get(id);
+    const only = !element || element.views.length === 1;
+    open = { wide: id || `@${view}`, here: `${id}@${view}`, view };
+    $("editor-title").textContent = element ? `${id} ${element.name}` : view ? `View ${view}` : "The whole app";
+    $("wide-label").textContent = only ? "What to change" : `Everywhere (in ${element.views.length} views here)`;
+    $("here-label").textContent = `Only in ${view}`;
+    $("here-row").hidden = only;
+    $("wide").value = notes[open.wide]?.text ?? "";
+    $("here").value = notes[open.here]?.text ?? "";
+    if (id) document.getElementById(view).querySelectorAll(`[data-id="${id}"]`).forEach((mark) => mark.classList.add("is-open"));
+    editor.hidden = false;
+    editor.style.left = `${Math.max(8, Math.min(x, innerWidth - editor.offsetWidth - 8))}px`;
+    editor.style.top = `${Math.max(56, Math.min(y, innerHeight - editor.offsetHeight - 8))}px`;
+    (!only && notes[open.here] && !notes[open.wide] ? $("here") : $("wide")).focus({ preventScroll: true });
+  }
+
+  function close() {
+    open = null;
+    editor.hidden = true;
+    document.querySelectorAll(".is-open").forEach((mark) => mark.classList.remove("is-open"));
+  }
+
+  $("wide").oninput = () => write(open.wide, $("wide").value);
+  $("here").oninput = () => write(open.here, $("here").value);
+  $("close").onclick = close;
+  $("general").onclick = ({ clientX }) => edit("", "", clientX - 170, 56);
+  addEventListener("keydown", (event) => {
+    if (event.key === "Escape") close();
+    const row = event.target.closest?.("li[data-id]");
+    if (row && event.key === "Enter") {
+      const { left, bottom } = row.getBoundingClientRect();
+      event.preventDefault();
+      edit(row.dataset.id, row.closest("section").id, left, bottom + 4);
+    }
+  });
+  document.addEventListener("click", ({ target, clientX, clientY }) => {
+    if (target.closest("#editor, header")) return;
+    const section = target.closest("section");
+    const mark = target.closest("[data-id]");
+    if (!section || !(mark || target.closest(".screen, .about"))) return close();
+    if (mark?.matches("li") && String(getSelection())) return;
+    // Beside the element, so that it stays visible.
+    const { left, right } = (mark ?? target).getBoundingClientRect();
+    const fits = right + 12 + 340 < innerWidth;
+    edit(mark?.dataset.id ?? "", section.id, mark?.matches("li") ? left - 352 : fits ? right + 12 : left - 352, clientY - 20);
+  });
+  // Another tab with this page.
+  addEventListener("storage", () => {
+    notes = load();
+    show();
+  });
+
+  function markdown() {
+    const quote = (text) => text.trim().split("\n").map((line) => `> ${line}`.trimEnd()).join("\n");
+    const seen = (note) => `written in \`${note.view}\`, ${note.mode} mode`;
+    const count = Object.keys(notes).length;
+    const parts = [
+      "# Design feedback: Hey Computer for Android",
+      `${count} ${count === 1 ? "note" : "notes"}. The IDs are those of \`android/design-reference/labels.py\`.`,
+    ];
+    if (notes["@"]) parts.push("## The whole app", quote(notes["@"].text));
+    const left = new Set(Object.keys(notes).filter((key) => !key.startsWith("@")));
+    for (const [kind, title] of Object.entries(KINDS)) {
+      const ids = [...elements.keys()]
+        .filter((id) => id[0] === kind && [...left].some((key) => key.split("@")[0] === id))
+        .sort((a, b) => a.slice(1) - b.slice(1));
+      if (ids.length) parts.push(`## ${title}`);
+      for (const id of ids) {
+        const { name, source } = elements.get(id);
+        parts.push(`### ${id} ${name}`, `Source: \`${source}\``);
+        for (const key of [...left].filter((key) => key.split("@")[0] === id).sort()) {
+          const view = key.split("@")[1];
+          parts.push(`**${view ? `Only in \`${view}\`` : "Everywhere"}** (${seen(notes[key])}):`, quote(notes[key].text));
+          left.delete(key);
+        }
+      }
+    }
+    const views = [...document.querySelectorAll("section")].filter(({ id }) => notes[`@${id}`]);
+    if (views.length) parts.push("## Whole views");
+    for (const { id } of views) {
+      parts.push(`### \`${id}\``, `(${notes[`@${id}`].mode} mode)`, quote(notes[`@${id}`].text));
+    }
+    // Written on an earlier version of this page.
+    const gone = [...left, ...Object.keys(notes).filter((key) => key.length > 1 && key[0] === "@" && !document.getElementById(key.slice(1)))];
+    if (gone.length) parts.push("## No longer on the page");
+    for (const key of gone) parts.push(`### ${key}`, quote(notes[key].text));
+    return `${parts.join("\n\n")}\n`;
+  }
+
+  let reset;
+  function say(button, text) {
+    button.textContent = text;
+    clearTimeout(reset);
+    reset = setTimeout(() => {
+      $("clear").textContent = "Delete all notes";
+      delete $("clear").dataset.sure;
+      show();
+    }, 2500);
+  }
+
+  $("copy").onclick = async () => {
+    const text = markdown();
+    try {
+      await navigator.clipboard.writeText(text);
+      say($("copy"), "Copied ✓");
+    } catch {
+      const manual = $("manual");
+      manual.querySelector("textarea").value = text;
+      manual.showModal();
+      manual.querySelector("textarea").select();
+    }
+  };
+  $("clear").onclick = () => {
+    if (!$("clear").dataset.sure) {
+      say($("clear"), "Sure? Click again");
+      $("clear").dataset.sure = "yes";
+      return;
+    }
+    notes = {};
+    close();
+    save();
+    say($("clear"), "Deleted");
+    delete $("clear").dataset.sure;
+  };
+  show();
 </script>
 </html>

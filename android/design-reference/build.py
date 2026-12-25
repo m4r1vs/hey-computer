@@ -275,7 +275,7 @@ def figure(view, title, note, wanted):
         for name, (x, y, w, _) in badges.items()
     )
     rows = "".join(
-        f'<li data-id="{name}"><b>{name}</b><div><strong>{html.escape(ELEMENTS[name][0])}</strong>'
+        f'<li data-id="{name}" tabindex="0"><b>{name}</b><div><strong>{html.escape(ELEMENTS[name][0])}</strong>'
         f"<span>{html.escape(ELEMENTS[name][2])}</span>"
         f"<small>{rect[2]:.0f} × {rect[3]:.0f} dp · {source_line(ELEMENTS[name][1])}</small></div></li>"
         for name, rect in boxes.items()
@@ -284,8 +284,8 @@ def figure(view, title, note, wanted):
         f'<img class="{mode}" loading="lazy" alt="" src="shots/{view}.{mode}.webp">' for mode in ("light", "dark")
     )
     return (
-        f'<section id="{view}"><h3>{html.escape(title)} <code>{view}</code></h3>'
-        f"<p>{html.escape(note)}</p>"
+        f'<section id="{view}"><h3>{html.escape(title)} <code>{view}</code>'
+        f' <button class="about">Note on this view</button></h3><p>{html.escape(note)}</p>'
         f'<div class="view"><div class="screen" style="height:{height:.0f}px">{images}{marks}</div>'
         f"<ol>{rows}</ol></div></section>"
     )

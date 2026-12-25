@@ -78,7 +78,8 @@ ANDROID_SERIAL=emulator-5554 python3 android/design-reference/capture.py [view .
 python3 android/design-reference/build.py   # android/captures/design-reference/index.html
 ```
 
-An element keeps its ID: give a new one the next free number in `labels.py`.
+Click an element on the page to write feedback; "Copy feedback" copies all of it as Markdown. An
+element keeps its ID: give a new one the next free number in `labels.py`.
 
 ## Physical device (Samsung Galaxy S24 Ultra)
 
