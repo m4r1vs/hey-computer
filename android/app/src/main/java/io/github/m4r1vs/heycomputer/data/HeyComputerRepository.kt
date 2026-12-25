@@ -96,8 +96,6 @@ interface HeyComputerBackend {
 
     suspend fun setHapticsEnabled(enabled: Boolean)
 
-    suspend fun setHapticStyle(styleId: String)
-
     suspend fun setAutoUpdateEnabled(enabled: Boolean)
 }
 
@@ -612,10 +610,6 @@ class HeyComputerRepository(
 
     override suspend fun setHapticsEnabled(enabled: Boolean) {
         store.setHapticsEnabled(enabled)
-    }
-
-    override suspend fun setHapticStyle(styleId: String) {
-        store.setHapticStyle(styleId)
     }
 
     override suspend fun setAutoUpdateEnabled(enabled: Boolean) {

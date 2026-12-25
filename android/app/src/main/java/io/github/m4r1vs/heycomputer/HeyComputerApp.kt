@@ -28,7 +28,6 @@ import io.github.m4r1vs.heycomputer.net.MtlsHttpClientProvider
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
-import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
 import io.github.m4r1vs.heycomputer.update.AndroidUpdatePlatform
 import io.github.m4r1vs.heycomputer.update.AppUpdater
 import io.github.m4r1vs.heycomputer.update.UpdateJobService
@@ -204,7 +203,6 @@ class AppContainer(context: Context) {
     val hapticController = AndroidHapticController(
         context = appContext,
         isEnabled = { enrollmentStore.state.value.hapticsEnabled },
-        currentStyle = { HapticStyle.fromId(enrollmentStore.state.value.hapticStyle) },
     )
 
     val overlayController = AssistantOverlayController(

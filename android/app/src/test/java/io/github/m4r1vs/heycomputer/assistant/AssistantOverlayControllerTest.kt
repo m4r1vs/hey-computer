@@ -10,7 +10,6 @@ import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
-import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -685,14 +684,9 @@ class AssistantOverlayControllerTest {
 
     private class RecordingHapticsPlayer : HapticsPlayer {
         val played = mutableListOf<HapticCue>()
-        val previews = mutableListOf<Pair<HapticCue, HapticStyle>>()
 
         override fun play(cue: HapticCue) {
             played += cue
-        }
-
-        override fun preview(cue: HapticCue, style: HapticStyle) {
-            previews += cue to style
         }
     }
 
@@ -845,10 +839,6 @@ class AssistantOverlayControllerTest {
 
         override suspend fun setHapticsEnabled(enabled: Boolean) {
             enrollmentFlow.value = enrollmentFlow.value.copy(hapticsEnabled = enabled)
-        }
-
-        override suspend fun setHapticStyle(styleId: String) {
-            enrollmentFlow.value = enrollmentFlow.value.copy(hapticStyle = styleId)
         }
 
         override suspend fun setAutoUpdateEnabled(enabled: Boolean) {

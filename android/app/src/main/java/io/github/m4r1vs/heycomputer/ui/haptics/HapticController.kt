@@ -7,18 +7,15 @@ import android.os.VibratorManager
 
 interface HapticsPlayer {
     fun play(cue: HapticCue)
-    fun preview(cue: HapticCue, style: HapticStyle)
 }
 
 object NoOpHapticsPlayer : HapticsPlayer {
     override fun play(cue: HapticCue) = Unit
-    override fun preview(cue: HapticCue, style: HapticStyle) = Unit
 }
 
 class AndroidHapticController(
     context: Context,
     private val isEnabled: () -> Boolean,
-    private val currentStyle: () -> HapticStyle,
 ) : HapticsPlayer {
     private val vibrator = context.applicationContext
         .getSystemService(VibratorManager::class.java)
@@ -26,17 +23,9 @@ class AndroidHapticController(
 
     override fun play(cue: HapticCue) {
         if (!isEnabled()) return
-        playRecipe(cue, currentStyle())
-    }
-
-    override fun preview(cue: HapticCue, style: HapticStyle) {
-        playRecipe(cue, style)
-    }
-
-    private fun playRecipe(cue: HapticCue, style: HapticStyle) {
         val vib = vibrator ?: return
         if (!vib.hasVibrator()) return
-        val recipe = HapticPatternCatalog.recipeFor(cue, style)
+        val recipe = HapticPatternCatalog.recipeFor(cue)
         val effect = try {
             val primitiveIds = recipe.steps.map { it.primitive.toAndroidId() }.toIntArray()
             if (vib.areAllPrimitivesSupported(*primitiveIds)) {
@@ -90,8 +79,5 @@ class AndroidHapticController(
         HapticPrimitive.CLICK -> VibrationEffect.Composition.PRIMITIVE_CLICK
         HapticPrimitive.TICK -> VibrationEffect.Composition.PRIMITIVE_TICK
         HapticPrimitive.LOW_TICK -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK
-        HapticPrimitive.QUICK_RISE -> VibrationEffect.Composition.PRIMITIVE_QUICK_RISE
-        HapticPrimitive.QUICK_FALL -> VibrationEffect.Composition.PRIMITIVE_QUICK_FALL
-        HapticPrimitive.SPIN -> VibrationEffect.Composition.PRIMITIVE_SPIN
     }
 }

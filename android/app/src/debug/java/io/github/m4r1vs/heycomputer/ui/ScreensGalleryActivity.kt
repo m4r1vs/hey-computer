@@ -241,7 +241,6 @@ internal object GalleryBackend : HeyComputerBackend {
     override suspend fun setPreferredLanguageTag(tag: String) = Unit
     override suspend fun setRemoteControlEnabled(enabled: Boolean) = Unit
     override suspend fun setHapticsEnabled(enabled: Boolean) = Unit
-    override suspend fun setHapticStyle(styleId: String) = Unit
     override suspend fun setAutoUpdateEnabled(enabled: Boolean) = Unit
 
     private const val NETWORK_MS = 300L

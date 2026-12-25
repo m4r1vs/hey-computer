@@ -8,7 +8,6 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
 import io.github.m4r1vs.heycomputer.wire.EnrollResponse
 import java.io.IOException
 import java.net.URI
@@ -37,7 +36,6 @@ data class EnrollmentState(
     val preferredLanguageTag: String = "",
     val remoteControlEnabled: Boolean = true,
     val hapticsEnabled: Boolean = true,
-    val hapticStyle: String = HapticStyle.CRISP.id,
     val autoUpdateEnabled: Boolean = true,
 ) {
     val isEnrolled: Boolean
@@ -146,8 +144,6 @@ interface EnrollmentStore {
     suspend fun setRemoteControlEnabled(enabled: Boolean)
 
     suspend fun setHapticsEnabled(enabled: Boolean)
-
-    suspend fun setHapticStyle(styleId: String)
 
     suspend fun setAutoUpdateEnabled(enabled: Boolean)
 
@@ -284,14 +280,6 @@ class DataStoreEnrollmentSettingsStore(
         _state.update { it.copy(hapticsEnabled = enabled) }
     }
 
-    override suspend fun setHapticStyle(styleId: String) {
-        val normalized = HapticStyle.fromId(styleId).id
-        dataStore.edit { prefs ->
-            prefs[KEY_HAPTIC_STYLE] = normalized
-        }
-        _state.update { it.copy(hapticStyle = normalized) }
-    }
-
     override suspend fun setAutoUpdateEnabled(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_AUTO_UPDATE_ENABLED] = enabled
@@ -303,13 +291,11 @@ class DataStoreEnrollmentSettingsStore(
         var savedLang = ""
         var savedRemoteControl = true
         var savedHapticsEnabled = true
-        var savedHapticStyle = HapticStyle.CRISP.id
         var savedAutoUpdate = true
         dataStore.edit { prefs ->
             savedLang = prefs[KEY_PREFERRED_LANGUAGE_TAG].orEmpty()
             savedRemoteControl = prefs[KEY_REMOTE_CONTROL_ENABLED] ?: true
             savedHapticsEnabled = prefs[KEY_HAPTICS_ENABLED] ?: true
-            savedHapticStyle = prefs[KEY_HAPTIC_STYLE] ?: HapticStyle.CRISP.id
             savedAutoUpdate = prefs[KEY_AUTO_UPDATE_ENABLED] ?: true
             prefs.clear()
             if (savedLang.isNotEmpty()) {
@@ -317,14 +303,12 @@ class DataStoreEnrollmentSettingsStore(
             }
             prefs[KEY_REMOTE_CONTROL_ENABLED] = savedRemoteControl
             prefs[KEY_HAPTICS_ENABLED] = savedHapticsEnabled
-            prefs[KEY_HAPTIC_STYLE] = savedHapticStyle
             prefs[KEY_AUTO_UPDATE_ENABLED] = savedAutoUpdate
         }
         _state.value = EnrollmentState(
             preferredLanguageTag = savedLang,
             remoteControlEnabled = savedRemoteControl,
             hapticsEnabled = savedHapticsEnabled,
-            hapticStyle = savedHapticStyle,
             autoUpdateEnabled = savedAutoUpdate,
         )
     }
@@ -343,7 +327,6 @@ class DataStoreEnrollmentSettingsStore(
         preferredLanguageTag = this[KEY_PREFERRED_LANGUAGE_TAG].orEmpty(),
         remoteControlEnabled = this[KEY_REMOTE_CONTROL_ENABLED] ?: true,
         hapticsEnabled = this[KEY_HAPTICS_ENABLED] ?: true,
-        hapticStyle = this[KEY_HAPTIC_STYLE] ?: HapticStyle.CRISP.id,
         autoUpdateEnabled = this[KEY_AUTO_UPDATE_ENABLED] ?: true,
     )
 
@@ -361,7 +344,6 @@ class DataStoreEnrollmentSettingsStore(
         val KEY_PREFERRED_LANGUAGE_TAG = stringPreferencesKey("preferred_language_tag")
         val KEY_REMOTE_CONTROL_ENABLED = booleanPreferencesKey("remote_control_enabled")
         val KEY_HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
-        val KEY_HAPTIC_STYLE = stringPreferencesKey("haptic_style")
         val KEY_AUTO_UPDATE_ENABLED = booleanPreferencesKey("auto_update_enabled")
     }
 }

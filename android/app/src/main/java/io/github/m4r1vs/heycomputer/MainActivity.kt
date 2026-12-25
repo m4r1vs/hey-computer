@@ -365,7 +365,6 @@ private fun HeyComputerRoot(
                     // Outlives this screen: Android may ask the user on top of it.
                     container.applicationScope.launch { container.appUpdater?.run(UpdateTrigger.USER) }
                 },
-                haptics = container.hapticController,
             )
         }
     }

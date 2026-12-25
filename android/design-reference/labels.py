@@ -141,12 +141,8 @@ ELEMENTS = {
     "S35": ("Permissions title", f"{S}:SetupScreen", "titleLarge", lambda t: t("Phone Control & Permissions")),
     "S36": ("Switch row", f"{S}:SetupScreen", "titleSmall + bodySmall on surfaceContainerHigh", lambda t: t("Allow remote phone control").up()),
     "S37": ("Switch", f"{S}:SetupScreen", "Material switch", lambda t: t("Allow remote phone control").next(2)),
-    "S38": ("Haptics title", f"{S}:HapticsPrototypeCard", "titleLarge; still says “Prototype”", lambda t: t("Haptics Prototype")),
-    "S39": ("Haptics switch row", f"{S}:HapticsPrototypeCard", "as S36", lambda t: t("Haptic feedback").up()),
-    "S40": ("Group label", f"{S}:HapticsPrototypeCard", "labelLarge", lambda t: t("Style")),
-    "S41": ("Style chips", f"{S}:HapticsPrototypeCard", "FilterChip", lambda t: t("Crisp").up().to(t("Subtle").up())),
-    "S42": ("Style note", f"{S}:HapticsPrototypeCard", "bodySmall", lambda t: t("Bright micro-ticks*")),
-    "S43": ("Cue buttons", f"{S}:HapticsPrototypeCard", "tonal, seven of them", lambda t: t("Overlay Open").up().to(t("Error").up()).to(t("Message Received").up())),
+    "S38": ("Haptics title", f"{S}:HapticsCard", "titleLarge", lambda t: t("Haptics")),
+    "S39": ("Haptics switch row", f"{S}:HapticsCard", "as S36", lambda t: t("Haptic feedback").up()),
     "S44": ("Updates title", f"{S}:AppUpdatesCard", "titleLarge", lambda t: t("App Updates")),
     "S45": ("Updates switch row", f"{S}:AppUpdatesCard", "as S36", lambda t: t("Update automatically").up()),
     "S46": ("Update row", f"{S}:AppUpdatesCard", "as S21; its status line follows the update", lambda t: t("This App").up()),
@@ -285,7 +281,7 @@ VIEWS = [
     ("Setup", [
         ("setup", "Everything ready", "The whole length, after Test Connection failed and Renew Cert Now worked.",
          "S1 S2 X3 S3 S4 S13 S14 S15 X1 X2 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S34 "
-         "S35 S36 S37 S38 S39 S40 S41 S42 S43"),
+         "S35 S36 S37 S38 S39"),
         ("setup-new", "New phone", "The whole length, with the manual entry open and a speech model loading.",
          "S2 X3 S5 S6 S7 S8 S9 S10 S11 S12 S25 S27 S32 S33 S34"),
         ("setup-revoked", "Phone revoked", "", "X3 X1 S6 S7"),
