@@ -4,8 +4,8 @@
 input `hey-computer`. The central server is `brainix`, a NixOS VM on GCP with 2 vCPUs
 (`hosts/brainix/{default,hey-computer}.nix`); the workstations run host nodes
 (`home-manager/modules/hey-computer.nix`). NixConfig's CI builds brainix's system on every push to
-`main`, uploads it to a private Nix cache and then moves the branch `deploy-brainix`. `comin` on
-brainix follows that branch.
+`main`, uploads it to a private Nix cache and then writes its store path to the branch
+`deploy-brainix`. `comin` on brainix follows that branch and only downloads the path.
 
 `ssh brainix` goes through IAP and needs `gcloud` from NixConfig's dev shell. Always run it as
 `(cd ~/NixConfig && nix develop -c ssh brainix '…')`: the dev shell installs git hooks into the
@@ -13,7 +13,8 @@ directory it is started in, which must not be this repository.
 
 ## Deploy
 
-Push NixConfig, the rest happens by itself. Nothing has to be built or copied to brainix by hand.
+A push to this repository builds and deploys nothing. Update the flake input in NixConfig and push
+that, the rest happens by itself. Nothing has to be built or copied to brainix by hand.
 
 ```sh
 # after `nix flake check`, a commit and a push here:
@@ -26,8 +27,8 @@ nix develop -c ssh brainix 'comin status'     # optional: the activation
 
 brainix downloads the finished system and switches. If the build fails, `deploy-brainix` stays where
 it is and brainix keeps running what it has. Never let brainix compile: do not move `deploy-brainix`
-by hand. `nixos-modules/server/docs/BRAINIX.md` in NixConfig says what to do when GitHub or the cache
-is down.
+by hand. `nixos-modules/server/docs/BRAINIX.md` in NixConfig says what to do when GitHub Actions
+or the cache is down.
 
 The server and the nodes refuse fields they do not know, so the order matters when a release
 changes what they send each other. A new field in `NodeCapabilities` needs the server first: an
