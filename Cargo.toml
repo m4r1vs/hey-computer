@@ -82,6 +82,14 @@ x509-parser = { version = "0.17", features = ["verify"] }
 [dev-dependencies]
 webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
 
+# Enough for the file and line of our frames in a backtrace. A debugger needs `debug = "full"` to show
+# variables.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = true
 # By default rustc optimizes once more across the parts it compiles a crate in ("thin local LTO"),
