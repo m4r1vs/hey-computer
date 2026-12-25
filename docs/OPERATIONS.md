@@ -44,7 +44,12 @@ A push to NixConfig `main` deploys the server without asking. When the nodes hav
 `services.hey-computer.android` publishes the app at `https://<dashboard host>/pair`, the address
 in the dashboard's QR code. The unsigned APK is built by NixConfig's CI and is part of brainix's
 system, so the deploy above brings it along. On brainix `hey-computer-apk-sign.service` signs it at
-boot and whenever the APK changes, and publishes it as `/var/lib/hey-computer-apk/hey-computer.apk`.
+boot and whenever the APK changes, and publishes it as `/var/lib/hey-computer-apk/hey-computer.apk`
+with its SHA-256 next to it.
+
+Enrolled phones compare that hash with their own APK and install the published one by themselves
+(`android/README.md`, "Updates"). So a push to NixConfig `main` also changes the app on the phones, and
+so does going back to an older system. Signing the same APK again gives the same hash and no update.
 
 When signing fails, the alert fires, the switch (and comin) reports a failed unit, and the last
 published APK stays online. If there never was one, the download is a 404. The journal has the

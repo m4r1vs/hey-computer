@@ -302,8 +302,9 @@
     proxy_set_header X-SSL-Client-Cert "";
   '';
 
-  # The Android app: `/pair` and what it links to. nginx serves these files by
-  # itself, so none of it can reach the daemon or its cookies.
+  # The Android app: `/pair`, what it links to and what installed apps update
+  # themselves from. nginx serves these files by itself, so none of it can reach
+  # the daemon or its cookies.
   apkUser = "hc-apk-signer";
   apkDir = "/var/lib/hey-computer-apk";
 
@@ -374,8 +375,14 @@
         ;;
     esac
 
-    chmod 0644 "$work/hey-computer.apk"
+    # What the installed app compares itself with. After the APK: a phone that
+    # reads the old hash in between sees no update yet, or refuses the download
+    # and tries again.
+    sha256sum < "$work/hey-computer.apk" | cut -d ' ' -f 1 > "$work/hey-computer.apk.sha256"
+
+    chmod 0644 "$work/hey-computer.apk" "$work/hey-computer.apk.sha256"
     mv -T "$work/hey-computer.apk" "$STATE_DIRECTORY/hey-computer.apk"
+    mv -T "$work/hey-computer.apk.sha256" "$STATE_DIRECTORY/hey-computer.apk.sha256"
     echo "published, certificate SHA-256 $digest"
   '';
 
@@ -809,12 +816,12 @@ in {
     };
 
     android = {
-      enable = mkEnableOption "the Android app on the dashboard domain: signing it on this host, its download page `/pair` and the App Link that opens the dashboard's QR code in the app";
+      enable = mkEnableOption "the Android app on the dashboard domain: signing it on this host, its download page `/pair`, the updates that installed apps fetch by themselves, and the App Link that opens the dashboard's QR code in the app";
 
       apk = mkOption {
         type = types.path;
         example = literalExpression ''"''${hey-computer-android}/hey-computer-release-unsigned.apk"'';
-        description = "The unsigned APK, a file in the Nix store. It is signed again whenever this path changes.";
+        description = "The unsigned APK, a file in the Nix store. It is signed again whenever this path changes, and enrolled phones then install it.";
       };
 
       certFingerprints = mkOption {
@@ -1476,6 +1483,14 @@ in {
                 limit_req_status 429;
                 ${staticHeaders}
                 add_header Content-Disposition 'attachment; filename="hey-computer.apk"';
+              '';
+            };
+            "= /pair/hey-computer.apk.sha256" = mkIf cfg.android.enable {
+              alias = "${apkDir}/hey-computer.apk.sha256";
+              extraConfig = ''
+                types { }
+                default_type text/plain;
+                ${staticHeaders}
               '';
             };
             "= /.well-known/assetlinks.json" = mkIf cfg.android.enable {
