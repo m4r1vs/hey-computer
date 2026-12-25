@@ -47,6 +47,7 @@ import io.github.m4r1vs.heycomputer.ui.main.PairingState
 import io.github.m4r1vs.heycomputer.ui.main.PairingViewModel
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
+import io.github.m4r1vs.heycomputer.update.UpdateTrigger
 import kotlinx.coroutines.launch
 
 sealed interface MainRoute {
@@ -359,6 +360,11 @@ private fun HeyComputerRoot(
                 },
                 onRefreshReadiness = refreshReadiness,
                 onPairingCode = pairing::open,
+                updateStatus = container.appUpdater?.status?.collectAsStateWithLifecycle()?.value,
+                onUpdateNow = {
+                    // Outlives this screen: Android may ask the user on top of it.
+                    container.applicationScope.launch { container.appUpdater?.run(UpdateTrigger.USER) }
+                },
                 haptics = container.hapticController,
             )
         }

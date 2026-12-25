@@ -850,5 +850,9 @@ class AssistantOverlayControllerTest {
         override suspend fun setHapticStyle(styleId: String) {
             enrollmentFlow.value = enrollmentFlow.value.copy(hapticStyle = styleId)
         }
+
+        override suspend fun setAutoUpdateEnabled(enabled: Boolean) {
+            enrollmentFlow.value = enrollmentFlow.value.copy(autoUpdateEnabled = enabled)
+        }
     }
 }

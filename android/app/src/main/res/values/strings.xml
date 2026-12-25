@@ -8,4 +8,8 @@
     <string name="notification_channel_live_desc">Shows live progress when an assistant request runs in the background.</string>
     <string name="notification_channel_completed_name">Completed replies &amp; schedules</string>
     <string name="notification_channel_completed_desc">Alerts when backgrounded requests finish or scheduled briefs arrive.</string>
+    <string name="notification_channel_updates_name">App updates</string>
+    <string name="notification_channel_updates_desc">Asks when Android does not let the app update itself without you.</string>
+    <string name="notification_update_title">Update ready</string>
+    <string name="notification_update_text">Android wants you to confirm it. Tap to install.</string>
 </resources>

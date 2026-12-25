@@ -54,6 +54,7 @@ internal class MainReference(
         isKeyguardLocked = false,
         notificationsGranted = isReady,
         promotedNotificationsAllowed = isReady,
+        packageInstallsAllowed = isReady,
     )
     val speechSupport = SpeechSupportStatus(
         available = true,

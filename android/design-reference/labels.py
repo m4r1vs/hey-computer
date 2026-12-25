@@ -147,6 +147,9 @@ ELEMENTS = {
     "S41": ("Style chips", f"{S}:HapticsPrototypeCard", "FilterChip", lambda t: t("Crisp").up().to(t("Subtle").up())),
     "S42": ("Style note", f"{S}:HapticsPrototypeCard", "bodySmall", lambda t: t("Bright micro-ticks*")),
     "S43": ("Cue buttons", f"{S}:HapticsPrototypeCard", "tonal, seven of them", lambda t: t("Overlay Open").up().to(t("Error").up()).to(t("Message Received").up())),
+    "S44": ("Updates title", f"{S}:AppUpdatesCard", "titleLarge", lambda t: t("App Updates")),
+    "S45": ("Updates switch row", f"{S}:AppUpdatesCard", "as S36", lambda t: t("Update automatically").up()),
+    "S46": ("Update row", f"{S}:AppUpdatesCard", "as S21; its status line follows the update", lambda t: t("This App").up()),
 
     # Dialogs over Setup.
     "D1": ("Dialog", f"{P}:PairingDialog", "AlertDialog default", lambda t: t.root()),
