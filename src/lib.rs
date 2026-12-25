@@ -3,7 +3,7 @@
 //! central server that workstation host nodes and enrolled devices reach over
 //! mTLS.
 //!
-//! `daemon` owns the socket and dispatches every request with its caller's
+//! `cli` is the program itself, `daemon` owns the socket and dispatches every request with its caller's
 //! trust level, `conductor` the agents and the threads, `acp` the wire protocol
 //! to the agent, `environment` the agent's private directory, `mcp` its MCP
 //! configuration and the internal stdio MCP servers, `context` opt-in ambient
@@ -31,6 +31,7 @@ pub mod acp;
 pub mod attachments;
 pub mod bridge;
 pub mod browser;
+pub mod cli;
 pub mod coding;
 pub mod conductor;
 pub mod config;
