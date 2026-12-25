@@ -3,8 +3,9 @@
 `~/NixConfig` (`github:m4r1vs/NixConfig`, branch `main`) consumes this repository as the flake
 input `hey-computer`. The central server is `brainix`, a NixOS VM on GCP with 2 vCPUs
 (`hosts/brainix/{default,hey-computer}.nix`); the workstations run host nodes
-(`home-manager/modules/hey-computer.nix`). `comin` on brainix polls NixConfig `main` and activates
-what it finds.
+(`home-manager/modules/hey-computer.nix`). NixConfig's CI builds brainix's system on every push to
+`main`, uploads it to a private Nix cache and then moves the branch `deploy-brainix`. `comin` on
+brainix follows that branch.
 
 `ssh brainix` goes through IAP and needs `gcloud` from NixConfig's dev shell. Always run it as
 `(cd ~/NixConfig && nix develop -c ssh brainix '…')`: the dev shell installs git hooks into the
@@ -12,19 +13,21 @@ directory it is started in, which must not be this repository.
 
 ## Deploy
 
-Never let brainix compile. Build its system on an `x86_64-linux` workstation and copy it over
-before pushing NixConfig, so that comin finds every store path and switches in seconds.
+Push NixConfig, the rest happens by itself. Nothing has to be built or copied to brainix by hand.
 
 ```sh
 # after `nix flake check`, a commit and a push here:
 cd ~/NixConfig
 nix flake update hey-computer
-nix build .#nixosConfigurations.brainix.config.system.build.toplevel --out-link /tmp/brainix-toplevel
-nix develop -c nix copy --no-check-sigs --to ssh-ng://brainix /tmp/brainix-toplevel
-rm -f /tmp/brainix-toplevel
 git add flake.lock && git commit -m "flake(hey-computer): bump" && git push origin main
-nix develop -c ssh brainix 'sudo comin fetch && comin status'   # optional: activate now
+gh run watch                                  # optional: the build
+nix develop -c ssh brainix 'comin status'     # optional: the activation
 ```
+
+brainix downloads the finished system and switches. If the build fails, `deploy-brainix` stays where
+it is and brainix keeps running what it has. Never let brainix compile: do not move `deploy-brainix`
+by hand. `nixos-modules/server/docs/BRAINIX.md` in NixConfig says what to do when GitHub or the cache
+is down.
 
 The server and the nodes refuse fields they do not know, so the order matters when a release
 changes what they send each other. A new field in `NodeCapabilities` needs the server first: an
@@ -32,10 +35,13 @@ older server drops the whole presence of a node that sends it. A new field in `N
 needs the nodes first: an older node drops the notification. A release with both goes out in two
 steps.
 
+A push to NixConfig `main` deploys the server without asking. When the nodes have to go first, run
+`rebuild` on the workstations with the new lock before pushing it.
+
 ## The Android app
 
 `services.hey-computer.android` publishes the app at `https://<dashboard host>/pair`, the address
-in the dashboard's QR code. The unsigned APK is built on the workstation and is part of brainix's
+in the dashboard's QR code. The unsigned APK is built by NixConfig's CI and is part of brainix's
 system, so the deploy above brings it along. On brainix `hey-computer-apk-sign.service` signs it at
 boot and whenever the APK changes, and publishes it as `/var/lib/hey-computer-apk/hey-computer.apk`.
 
