@@ -96,6 +96,12 @@
           ));
       };
 
+    cargoArtifacts = pkgs:
+      import ./nix/cargo-artifacts.nix {
+        inherit (pkgs) lib stdenv zstd;
+        root = ./.;
+      };
+
     dashboardSrc = pkgs:
       pkgs.lib.fileset.toSource {
         root = ./dashboard;
@@ -140,7 +146,15 @@
         };
       };
 
-    mkPackage = pkgs: let
+    # With the dependencies compiled in a derivation of their own
+    withCargoArtifacts = pkgs: package: let
+      artifacts = cargoArtifacts pkgs;
+    in
+      artifacts.use (artifacts.build package) package;
+
+    mkPackage = pkgs: withCargoArtifacts pkgs (mkPlainPackage pkgs);
+
+    mkPlainPackage = pkgs: let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
     in
       pkgs.rustPlatform.buildRustPackage (
@@ -234,7 +248,9 @@
         }
       );
 
-    mkServerPackage = pkgs:
+    mkServerPackage = pkgs: withCargoArtifacts pkgs (mkPlainServerPackage pkgs);
+
+    mkPlainServerPackage = pkgs:
       pkgs.rustPlatform.buildRustPackage {
         pname = "hey-computer-server";
         version = "0.1.0";
@@ -564,47 +580,63 @@
     checks = forAllSystems (system: let
       pkgs = pkgsFor system;
       inherit (pkgs.stdenv.hostPlatform) isLinux;
+      artifacts = cargoArtifacts pkgs;
+
+      tests = (mkPlainPackage pkgs).overrideAttrs (old:
+        {
+          pname = "${old.pname}-tests";
+          src = srcFor pkgs true;
+          outputs = ["out"];
+          cargoCheckType = "debug";
+          # `cargo test` builds the binaries it needs. With `cargo build` before it, whose features
+          # are not the same, the crate was compiled once more.
+          buildPhase = ''
+            runHook preBuild
+            runHook postBuild
+          '';
+          doCheck = true;
+          nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
+          nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
+          cargoTestFlags = ["--workspace"];
+          installPhase = "touch $out";
+          dontFixup = true;
+          env =
+            (old.env or {})
+            // {
+              # Nothing reads what these would write, and a backtrace needs no more than lines
+              CARGO_INCREMENTAL = "0";
+              CARGO_PROFILE_DEV_DEBUG = "line-tables-only";
+            };
+        }
+        // pkgs.lib.optionalAttrs (!isLinux) {
+          cargoCheckNoDefaultFeatures = true;
+          cargoTestFlags = ["--workspace" "--features" "hc-markdown/math" "--lib" "--bin" "hey-computer"];
+        });
+
+      # Called as `cargoCheckHook` calls `cargo test`, so that both share build scripts and macros
+      clippyPhase = ''
+        runHook preBuild
+        ${pkgs.rust.envVars.setEnv} cargo clippy --offline \
+          --target ${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec} --workspace ${
+          if isLinux
+          then "--all-targets --all-features"
+          else "--no-default-features --features hc-markdown/math --lib --bin hey-computer"
+        } -- -D warnings
+        runHook postBuild
+      '';
+
+      checkArtifacts = artifacts.build (tests.overrideAttrs {buildPhase = clippyPhase;});
     in
       {
         # Runs unit and integration tests (the mock agent included) in debug mode
         # so check binaries don't pay release optimization costs; the release
         # package itself is exercised by `checks.module`.
-        build = (mkPackage pkgs).overrideAttrs (old:
-          {
-            pname = "${old.pname}-tests";
-            src = srcFor pkgs true;
-            outputs = ["out"];
-            cargoBuildType = "debug";
-            cargoCheckType = "debug";
-            doCheck = true;
-            nativeCheckInputs = (old.nativeCheckInputs or []) ++ [pkgs.git pkgs.sqlcipher];
-            cargoTestFlags = ["--workspace"];
-            installPhase = "touch $out";
-            dontFixup = true;
-          }
-          // pkgs.lib.optionalAttrs (!isLinux) {
-            cargoCheckNoDefaultFeatures = true;
-            cargoTestFlags = ["--workspace" "--features" "hc-markdown/math" "--lib" "--bin" "hey-computer"];
-          });
+        build = artifacts.use checkArtifacts tests;
 
-        clippy = (mkPackage pkgs).overrideAttrs (old: {
-          pname = "${old.pname}-clippy";
-          src = srcFor pkgs true;
-          outputs = ["out"];
-          nativeBuildInputs = old.nativeBuildInputs ++ [pkgs.clippy];
-          buildPhase =
-            if isLinux
-            then ''
-              runHook preBuild
-              cargo clippy --workspace --all-targets --all-features -- -D warnings
-            ''
-            else ''
-              runHook preBuild
-              cargo clippy --workspace --no-default-features --features hc-markdown/math --lib --bin hey-computer -- -D warnings
-            '';
+        clippy = artifacts.use checkArtifacts (tests.overrideAttrs {
+          pname = "hey-computer-clippy";
+          buildPhase = clippyPhase;
           doCheck = false;
-          installPhase = "touch $out";
-          dontFixup = true;
         });
 
         fmt = let
