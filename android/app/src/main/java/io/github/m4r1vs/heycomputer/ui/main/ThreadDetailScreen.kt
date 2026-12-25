@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ShapeDefaults
@@ -365,20 +367,20 @@ internal fun ThreadDetailScreen(
     SideEffect { dock.thread = input }
     DisposableEffect(dock) { onDispose { dock.thread = null } }
 
-    // The text moves with the input bar, when the keyboard opens or a request gets longer: the last item
-    // on the screen stays as far above the bar as it was. The list only has the room to scroll after it
+    // The text moves with the input bar, when the keyboard opens or a request gets longer, and makes room
+    // for the banner: the last item on the screen stays as far above the bar as it was. The list only has the room to scroll after it
     // was laid out with the new padding, and at its end it corrects itself.
     LaunchedEffect(listState) {
-        var padding = -1
+        var barTop = -1
         var held = -1
         var above = 0
         snapshotFlow { listState.layoutInfo }.collect { layout ->
-            if (padding >= 0 && layout.afterContentPadding != padding) {
+            if (barTop >= 0 && layout.barTop != barTop) {
                 val item = layout.visibleItemsInfo.firstOrNull { it.index == held }
                 if (item != null) listState.dispatchRawDelta((item.offset - layout.barTop - above).toFloat())
             }
             val now = listState.layoutInfo
-            padding = now.afterContentPadding
+            barTop = now.barTop
             now.visibleItemsInfo.lastOrNull { it.offset < now.barTop }?.let {
                 held = it.index
                 above = it.offset - now.barTop
@@ -388,35 +390,45 @@ internal fun ThreadDetailScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = title ?: if (effectiveConversationId == null) "New conversation" else "Conversation",
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
+            Column {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = title ?: if (effectiveConversationId == null) "New conversation" else "Conversation",
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                },
-                actions = {
-                    ConnectionProblemBadge(connectionState = connectionState)
-                    if (effectiveConversationId != null) {
-                        IconButton(onClick = { loadConversation(effectiveConversationId!!) }) {
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onNavigateBack) {
                             Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Refresh thread",
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back",
                             )
                         }
-                    }
-                },
-            )
+                    },
+                    actions = {
+                        ConnectionProblemBadge(connectionState = connectionState)
+                        if (effectiveConversationId != null) {
+                            IconButton(onClick = { loadConversation(effectiveConversationId!!) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh thread",
+                                )
+                            }
+                        }
+                    },
+                )
+                // The text on the screen may then be what the thread was before.
+                AnimatedVisibility(visible = loadError != null && turns.isNotEmpty()) {
+                    StatusBanner(
+                        text = "Not up to date: ${loadError.orEmpty()}",
+                        isError = true,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+            }
         },
     ) { innerPadding ->
         when {
@@ -538,7 +550,7 @@ private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
         if (hasFailed) {
             TextButton(onClick = onRetry) { Text("Load older messages") }
         } else {
-            LateLoadingIndicator()
+            LoadingIndicator()
         }
     }
 }
