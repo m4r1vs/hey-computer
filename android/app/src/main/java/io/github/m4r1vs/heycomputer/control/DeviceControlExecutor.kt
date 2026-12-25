@@ -47,6 +47,7 @@ data class PhonePermissionsStatus(
     val isKeyguardLocked: Boolean,
     val notificationsGranted: Boolean = false,
     val promotedNotificationsAllowed: Boolean = false,
+    val packageInstallsAllowed: Boolean = false,
 )
 
 class DeviceControlExecutor(
@@ -128,6 +129,7 @@ class DeviceControlExecutor(
             isKeyguardLocked = keyguardManager?.isKeyguardLocked == true,
             notificationsGranted = notificationsGranted,
             promotedNotificationsAllowed = promotedNotificationsAllowed,
+            packageInstallsAllowed = appContext.packageManager.canRequestPackageInstalls(),
         )
     }
 

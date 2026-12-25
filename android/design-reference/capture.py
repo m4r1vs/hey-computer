@@ -63,7 +63,7 @@ MAIN = {
     "thread-dictation": {"tap": "Start dictation"},
     "thread-mic-error": {"tap": "Start dictation"},
     "thread-markdown": {"tall": 1760, "settle": 1500},
-    "setup": {"tall": 2950, "tap": "Test Connection|Renew Cert Now"},
+    "setup": {"tall": 3400, "tap": "Test Connection|Renew Cert Now"},
     "setup-connecting": {},
     "setup-new": {"tall": 3260, "tap": "Enter manually|Download Missing Models"},
     "setup-revoked": {},

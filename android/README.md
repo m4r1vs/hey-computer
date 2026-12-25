@@ -128,6 +128,24 @@ stays until the new one works.
   adb shell pm verify-app-links --re-verify io.github.m4r1vs.heycomputer  # ask again
   ```
 
+## Updates
+
+A release build keeps itself at the build its server publishes (`update/AppUpdater.kt`). It compares
+the SHA-256 of its own APK with `https://<dashboard host>/pair/hey-computer.apk.sha256`, once a day and
+a few minutes after each connection to the server, and only on an unmetered network. It installs while
+the screen is off and no request runs, because Android stops the app for it. **Update Now** in Setup
+does not wait.
+
+- After a deployment, expect it to take a while: Android holds back the jobs of an app that is not in
+  use for up to about half an hour, and a job that meets a phone in use tries again later.
+- Allow **Install unknown apps** for Hey Computer once; Setup has the shortcut. The first build with
+  the updater has to be installed by hand.
+- `versionCode` never changes, so the phone also follows a server that goes back to an older build.
+- A debug build never updates itself. A release build installed with adb does: it is replaced by the
+  server's at the next check. Turn **Update automatically** off to keep it.
+- If Android wants a confirmation after all, a notification asks for it. Setup shows the last result
+  and `adb logcat -s AppUpdate` the status code (`PackageInstaller.STATUS_*`).
+
 ## Installing without adb
 
 adb is the more reliable way: neither of these applies to it.

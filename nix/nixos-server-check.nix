@@ -526,7 +526,7 @@
           "X-Content-Type-Options nosniff always;"
           "Cache-Control no-cache always;"
         ]
-    ) ["= /pair" "= /pair/hey-computer.apk" "= /.well-known/assetlinks.json"]
+    ) ["= /pair" "= /pair/hey-computer.apk" "= /pair/hey-computer.apk.sha256" "= /.well-known/assetlinks.json"]
     && lib.hasInfix "limit_req zone=hc_apk" dashVhost.locations."= /pair/hey-computer.apk".extraConfig
     && lib.hasInfix "zone=hc_apk:1m" full.services.nginx.appendHttpConfig
   )
@@ -623,7 +623,15 @@ in
         test "$(wc -l < log)" = 1
         test "$(stat -c %a "$apk")" = 644
         apksigner verify "$apk"
-        test "$(ls -A "$STATE_DIRECTORY")" = hey-computer.apk
+        test "$(ls -A "$STATE_DIRECTORY")" = "$(printf 'hey-computer.apk\nhey-computer.apk.sha256')"
+        test "$(stat -c %a "$apk.sha256")" = 644
+        test "$(cat "$apk.sha256")" = "$(sha256sum "$apk" | cut -d ' ' -f 1)"
+
+        # Phones compare hashes: signing the same APK again, as at every boot,
+        # must not look like an update.
+        cp "$apk.sha256" first.sha256
+        bash sign > /dev/null
+        cmp first.sha256 "$apk.sha256"
 
         # Another key and a wrong passphrase both leave the published file. By
         # inode, because signing the same APK again gives the same bytes.
@@ -634,7 +642,8 @@ in
         refuse bash sign 2> log
         grep -q 'password was incorrect' log
         test "$(stat -c %i "$apk")" = "$published"
-        test "$(ls -A "$STATE_DIRECTORY")" = hey-computer.apk
+        cmp first.sha256 "$apk.sha256"
+        test "$(ls -A "$STATE_DIRECTORY")" = "$(printf 'hey-computer.apk\nhey-computer.apk.sha256')"
       ''}
 
       touch $out

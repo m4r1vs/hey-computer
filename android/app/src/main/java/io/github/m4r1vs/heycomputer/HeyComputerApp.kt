@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer
 import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -28,7 +29,12 @@ import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
+import io.github.m4r1vs.heycomputer.update.AndroidUpdatePlatform
+import io.github.m4r1vs.heycomputer.update.AppUpdater
+import io.github.m4r1vs.heycomputer.update.UpdateJobService
+import io.github.m4r1vs.heycomputer.update.UpdateServer
 import io.github.m4r1vs.heycomputer.wire.PushEvent
+import java.io.File
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +77,10 @@ class AppContainer(context: Context) {
     @Volatile
     private var turnNotificationManagerRef: TurnNotificationManager? = null
 
+    // A debug build is somebody's work in progress, which the server's build must not replace.
+    private val canUpdateItself =
+        appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0
+
     val wsClient = HeyComputerWsClient(
         scope = applicationScope,
         onRevoked = {
@@ -82,6 +92,7 @@ class AppContainer(context: Context) {
             applicationScope.launch {
                 repositoryRef?.renewCertificateIfNeeded(force = false)
             }
+            if (canUpdateItself) UpdateJobService.scheduleAfterConnect(appContext)
         },
         onNodeRpcRequest = { rpcId, rpc ->
             phoneRpcDispatcherRef?.handleRpc(rpcId, rpc)
@@ -121,7 +132,20 @@ class AppContainer(context: Context) {
         activeTurn = repository.activeTurn,
     ).also { turnNotificationManagerRef = it }
 
+    /** `null` in a debug build. */
+    val appUpdater: AppUpdater? = if (canUpdateItself) {
+        AppUpdater(
+            enrollment = enrollmentStore.state,
+            server = UpdateServer(httpClientProvider.plainClient),
+            platform = AndroidUpdatePlatform(appContext, repository.activeTurn),
+            downloads = File(appContext.cacheDir, "update"),
+        )
+    } else {
+        null
+    }
+
     init {
+        if (canUpdateItself) UpdateJobService.scheduleDaily(appContext)
         try {
             val connectivityManager = appContext.getSystemService(ConnectivityManager::class.java)
             connectivityManager?.registerDefaultNetworkCallback(

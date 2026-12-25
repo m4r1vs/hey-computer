@@ -107,6 +107,7 @@ import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticStyle
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -136,6 +137,8 @@ fun SetupScreen(
     onRequestNotificationPermission: () -> Unit,
     onRefreshReadiness: () -> Unit,
     onPairingCode: (String) -> Unit,
+    updateStatus: UpdateStatus?,
+    onUpdateNow: () -> Unit,
     haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val context = LocalContext.current
@@ -1060,7 +1063,22 @@ fun SetupScreen(
                 }
             }
 
-            // Card 4: Haptics Prototype
+            // Card 4: App Updates. A debug build has none.
+            if (updateStatus != null && enrollmentState.isEnrolled) {
+                AppUpdatesCard(
+                    isAutomatic = enrollmentState.autoUpdateEnabled,
+                    status = updateStatus,
+                    installsAllowed = permissionsStatus.packageInstallsAllowed,
+                    onSetAutomatic = { enabled ->
+                        scope.launch {
+                            repository.setAutoUpdateEnabled(enabled)
+                        }
+                    },
+                    onUpdateNow = onUpdateNow,
+                )
+            }
+
+            // Card 5: Haptics Prototype
             HapticsPrototypeCard(
                 enrollmentState = enrollmentState,
                 haptics = haptics,
@@ -1120,6 +1138,111 @@ private fun customApiUrl(state: EnrollmentState): String =
     state.apiBaseUrl.takeIf { it != UrlNormalizer.suggestApiUrl(state.dashboardBaseUrl) }.orEmpty()
 
 private enum class CheckState { OK, WARN, PENDING }
+
+@Composable
+private fun AppUpdatesCard(
+    isAutomatic: Boolean,
+    status: UpdateStatus,
+    installsAllowed: Boolean,
+    onSetAutomatic: (Boolean) -> Unit,
+    onUpdateNow: () -> Unit,
+) {
+    val context = LocalContext.current
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeDefaults.ExtraLarge,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "App Updates",
+                style = MaterialTheme.typography.titleLarge,
+            )
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeDefaults.Large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Update automatically",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Installs what your server publishes, on Wi-Fi and while the screen is off",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = isAutomatic,
+                        onCheckedChange = onSetAutomatic,
+                    )
+                }
+            }
+
+            ReadinessItem(
+                icon = Icons.Rounded.Security,
+                title = "Install Unknown Apps",
+                status = if (installsAllowed) "Allowed" else "Needed for this app to update itself",
+                state = if (installsAllowed) CheckState.OK else CheckState.PENDING,
+                action = {
+                    FilledTonalButton(
+                        onClick = { openAppSettings(context, Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES) },
+                    ) {
+                        Text("Open Settings")
+                    }
+                },
+            )
+
+            ReadinessItem(
+                icon = Icons.Rounded.Download,
+                title = "This App",
+                status = when (status) {
+                    UpdateStatus.Unknown -> "Not checked yet"
+                    UpdateStatus.Checking -> "Checking…"
+                    UpdateStatus.UpToDate -> "Up to date"
+                    UpdateStatus.NotOffered -> "The server publishes no app"
+                    UpdateStatus.NotAllowed -> "Update available — allow installs first"
+                    is UpdateStatus.Downloading -> "Downloading: ${status.percent}%"
+                    UpdateStatus.Waiting -> "Update ready — installs while the screen is off"
+                    UpdateStatus.Installing -> "Installing — the app closes for it"
+                    UpdateStatus.NeedsConfirmation -> "Update ready — Android wants you to confirm it"
+                    is UpdateStatus.Failed -> status.message
+                },
+                state = when (status) {
+                    UpdateStatus.UpToDate -> CheckState.OK
+                    is UpdateStatus.Failed -> CheckState.WARN
+                    else -> CheckState.PENDING
+                },
+                action = {
+                    FilledTonalButton(
+                        onClick = onUpdateNow,
+                        enabled = status !is UpdateStatus.Downloading &&
+                            status != UpdateStatus.Checking &&
+                            status != UpdateStatus.Installing,
+                    ) {
+                        Text("Update Now")
+                    }
+                },
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

@@ -22,6 +22,7 @@ import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
+import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import kotlinx.coroutines.MainScope
@@ -131,6 +132,8 @@ private fun MainView(view: MainReference) {
             onRequestNotificationPermission = {},
             onRefreshReadiness = {},
             onPairingCode = {},
+            updateStatus = UpdateStatus.UpToDate,
+            onUpdateNow = {},
         )
     }
     PairingDialog(state = view.pairing, enrollmentState = enrollment, onConfirm = {}, onDismiss = {})
