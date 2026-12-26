@@ -198,6 +198,61 @@ class HeyComputerRepositoryThreadTest {
     }
 
     @Test
+    fun fetchHistoryFeedWithQuerySendsQueryAndDoesNotOverwriteCache() = runBlocking {
+        val unfiltered1 = historyItem(id = 11L, conversationId = 1L, title = "Unfiltered 1")
+        val unfiltered2 = historyItem(id = 21L, conversationId = 2L, title = "Unfiltered 2")
+        val trainMatch = historyItem(id = 31L, conversationId = 3L, title = "Next train to the office")
+        val initialFeed = Reply.HistoryFeed(
+            nowMs = 100L,
+            items = listOf(unfiltered1, unfiltered2),
+            activeThreads = emptyList(),
+        )
+
+        reply = initialFeed
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+
+        assertTrue(withTimeout(10_000) { repository.fetchHistoryFeed(limit = 50L) }.isSuccess)
+        assertEquals(
+            """{"type":"history_feed","limit":50}""",
+            requests.poll(5, TimeUnit.SECONDS).toString(),
+        )
+        assertEquals(initialFeed, repository.cachedHistoryFeed.value)
+
+        val searchFeed = Reply.HistoryFeed(
+            nowMs = 200L,
+            items = listOf(trainMatch),
+            activeThreads = emptyList(),
+        )
+        reply = searchFeed
+        val searchResult = withTimeout(10_000) {
+            repository.fetchHistoryFeed(limit = 50L, query = "  train  ")
+        }.getOrThrow()
+
+        assertEquals(searchFeed, searchResult)
+        assertEquals(
+            """{"type":"history_feed","limit":50,"query":"train"}""",
+            requests.poll(5, TimeUnit.SECONDS).toString(),
+        )
+        assertEquals(initialFeed, repository.cachedHistoryFeed.value)
+
+        val refreshedFeed = Reply.HistoryFeed(
+            nowMs = 300L,
+            items = listOf(unfiltered1, unfiltered2, trainMatch),
+            activeThreads = emptyList(),
+        )
+        reply = refreshedFeed
+        assertTrue(
+            withTimeout(10_000) { repository.fetchHistoryFeed(limit = 50L, query = "   ") }.isSuccess,
+        )
+        assertEquals(
+            """{"type":"history_feed","limit":50}""",
+            requests.poll(5, TimeUnit.SECONDS).toString(),
+        )
+        assertEquals(refreshedFeed, repository.cachedHistoryFeed.value)
+    }
+
+    @Test
     fun fetchConversationCachesTurnsKeepsRicherEntryAndClearsOnUnenroll() = runBlocking {
         val turn1 = turnRecord(id = 70L, conversationId = 7L, answer = "First answer")
         val turn2 = turnRecord(id = 71L, conversationId = 7L, answer = "Second answer")

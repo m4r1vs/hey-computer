@@ -16,6 +16,8 @@ import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.GalleryBackend
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
+import io.github.m4r1vs.heycomputer.ui.main.filterActiveThreads
+import io.github.m4r1vs.heycomputer.ui.main.filterHistoryItems
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.DeviceRole
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -108,11 +110,16 @@ internal class ReferenceBackend(
             null
         }
 
-    override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
+    override suspend fun fetchHistoryFeed(limit: Long, query: String?): Result<Reply.HistoryFeed> {
         val isFirst = feedsFetched++ == 0
         if (feed == Loading.NEVER || feed == Loading.NEVER_AGAIN && !isFirst) awaitCancellation()
         if (feed == Loading.FAILS || feed == Loading.FAILS_AGAIN && !isFirst) return failure()
-        return Result.success(Reply.HistoryFeed(nowMs = 0L, items = history, activeThreads = active))
+        val normalizedQuery = query?.trim()?.takeIf { it.isNotEmpty() }
+        val filteredItems = if (normalizedQuery != null) filterHistoryItems(history, normalizedQuery) else history
+        val filteredActive = if (normalizedQuery != null) filterActiveThreads(active, normalizedQuery) else active
+        return Result.success(
+            Reply.HistoryFeed(nowMs = 0L, items = filteredItems, activeThreads = filteredActive),
+        )
     }
 
     override suspend fun fetchConversation(conversationId: Long, before: Long?, limit: Long): Result<LoadedTurns> {
@@ -734,10 +741,16 @@ internal class OrbDemoBackend(
         return LoadedTurns(turns, hasMore = false)
     }
 
-    override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
-        val feed = cachedHistoryFeed.value
+    override suspend fun fetchHistoryFeed(limit: Long, query: String?): Result<Reply.HistoryFeed> {
+        val base = cachedHistoryFeed.value
             ?: Reply.HistoryFeed(nowMs = 0L, items = HISTORY, activeThreads = ACTIVE)
-        return Result.success(feed)
+        val normalizedQuery = query?.trim()?.takeIf { it.isNotEmpty() } ?: return Result.success(base)
+        return Result.success(
+            base.copy(
+                items = filterHistoryItems(base.items, normalizedQuery),
+                activeThreads = filterActiveThreads(base.activeThreads, normalizedQuery),
+            ),
+        )
     }
 
     override suspend fun fetchConversation(

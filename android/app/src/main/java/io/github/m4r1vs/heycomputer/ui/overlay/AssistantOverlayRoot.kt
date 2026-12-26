@@ -119,10 +119,11 @@ fun AssistantOverlayRoot(
     isPickerLoading: Boolean = false,
     onPickerEngaged: () -> Unit = {},
     onPickerHover: (Long?) -> Unit = {},
-    onPickerHoverAllConversations: () -> Unit = {},
+    onPickerHoverSearchConversations: () -> Unit = {},
     onPickerCancelled: () -> Unit = {},
     onSelectPickedConversation: (PickerConversation) -> Unit = {},
     onOpenConversationsSeamless: () -> Unit = {},
+    onOpenSearchConversationsSeamless: () -> Unit = {},
     haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -191,10 +192,11 @@ fun AssistantOverlayRoot(
             onSwipeDownThreshold = { haptics.play(HapticCue.SWIPE_COMMIT) },
             onPickerEngaged = onPickerEngaged,
             onPickerHover = onPickerHover,
-            onPickerHoverAllConversations = onPickerHoverAllConversations,
+            onPickerHoverSearchConversations = onPickerHoverSearchConversations,
             onPickerCancelled = onPickerCancelled,
             onSelectPickedConversation = onSelectPickedConversation,
             onOpenConversationsSeamless = onOpenConversationsSeamless,
+            onOpenSearchConversationsSeamless = onOpenSearchConversationsSeamless,
         )
 
         ConversationPicker(

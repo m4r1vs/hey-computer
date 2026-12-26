@@ -235,28 +235,59 @@ class OrbGestureMathTest {
     }
 
     @Test
-    fun swipeLeftAndHoldScrubUpSelectsAllConversationsWithHysteresis() {
+    fun swipeLeftAndHoldScrubUpClampsToFirstConversation() {
         val tracker = OrbGestureTracker()
         tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
         tracker.onMove(startX - 50f, startY, timeMs = 120L, itemCount = 4)
 
-        // Just shy of -36dp remains Item(0).
-        assertEquals(PickerTarget.Item(0), tracker.onMove(startX - 50f, startY - 35f, timeMs = 220L, itemCount = 4).first.pickerTarget)
+        // Scrubbing upward past the anchor clamps cleanly to Item(0).
+        assertEquals(PickerTarget.Item(0), tracker.onMove(startX - 50f, startY - 40f, timeMs = 220L, itemCount = 4).first.pickerTarget)
+        assertEquals(PickerTarget.Item(0), tracker.onMove(startX - 50f, startY - 120f, timeMs = 300L, itemCount = 4).first.pickerTarget)
 
-        // Crossing -36dp enters AllConversations.
+        val result = tracker.onUp(startX - 50f, startY - 120f, timeMs = 340L, itemCount = 4)
+        assertEquals(OrbGestureResult.PickerSelectConversation(0), result)
+    }
+
+    @Test
+    fun swipeLeftAndHoldScrubDownPastLastItemSelectsSearchConversationsWithHysteresis() {
+        val tracker = OrbGestureTracker()
+        tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+        tracker.onMove(startX - 50f, startY, timeMs = 120L, itemCount = 4)
+
+        // Advance to Item(3) first (past 132 + 7 = 139dp).
         assertEquals(
-            PickerTarget.AllConversations,
-            tracker.onMove(startX - 50f, startY - 36f, timeMs = 260L, itemCount = 4).first.pickerTarget,
+            PickerTarget.Item(3),
+            tracker.onMove(startX - 50f, startY + 145f, timeMs = 220L, itemCount = 4).first.pickerTarget,
         )
 
-        // Slight downward jitter to -30dp (still <= -(36 - 7)) stays AllConversations.
+        // Nominal Item(3)->SearchConversations boundary is 4*44 = 176dp; deadband holds until 183dp.
         assertEquals(
-            PickerTarget.AllConversations,
-            tracker.onMove(startX - 50f, startY - 30f, timeMs = 300L, itemCount = 4).first.pickerTarget,
+            PickerTarget.Item(3),
+            tracker.onMove(startX - 50f, startY + 182f, timeMs = 260L, itemCount = 4).first.pickerTarget,
+        )
+        assertEquals(
+            PickerTarget.SearchConversations,
+            tracker.onMove(startX - 50f, startY + 183f, timeMs = 300L, itemCount = 4).first.pickerTarget,
         )
 
-        val result = tracker.onUp(startX - 50f, startY - 30f, timeMs = 340L, itemCount = 4)
-        assertEquals(OrbGestureResult.PickerSelectAllConversations, result)
+        // Upward jitter to 170dp (still >= 176 - 7 = 169dp) holds SearchConversations.
+        assertEquals(
+            PickerTarget.SearchConversations,
+            tracker.onMove(startX - 50f, startY + 170f, timeMs = 340L, itemCount = 4).first.pickerTarget,
+        )
+
+        // Scrubbing further upward past 169dp returns to Item(3), then scrubbing down re-enters Search.
+        assertEquals(
+            PickerTarget.Item(3),
+            tracker.onMove(startX - 50f, startY + 168f, timeMs = 380L, itemCount = 4).first.pickerTarget,
+        )
+        assertEquals(
+            PickerTarget.SearchConversations,
+            tracker.onMove(startX - 50f, startY + 190f, timeMs = 420L, itemCount = 4).first.pickerTarget,
+        )
+
+        val result = tracker.onUp(startX - 50f, startY + 190f, timeMs = 460L, itemCount = 4)
+        assertEquals(OrbGestureResult.PickerSelectSearchConversations, result)
     }
 
     @Test
@@ -285,78 +316,102 @@ class OrbGestureMathTest {
     }
 
     @Test
-    fun swipeLeftSlideBackToRightEdgeEntersCancelZoneAndCancelsOnRelease() {
+    fun swipeLeftSlideBackToRightEdgeEntersCancelZoneWithHysteresisAndCancelsOnRelease() {
         val tracker = OrbGestureTracker()
         tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+        // Engage the picker past the 40dp leftward commit threshold first.
+        tracker.onMove(startX - 50f, startY, timeMs = 80L, itemCount = 4)
 
-        // Pull far enough left (distFromRightEdge = 110dp > 48 + 56 = 104dp) so cancelProgress == 0.
-        val (openSnap, _) = tracker.onMove(250f, startY, timeMs = 120L, itemCount = 4)
+        // Normal scrub lane: distFromRightEdge = 60dp (> 20 + 26 = 46dp) has zero cancel retraction.
+        val (openSnap, _) = tracker.onMove(300f, startY, timeMs = 120L, itemCount = 4)
         assertTrue(openSnap.pickerEngaged)
         assertFalse(openSnap.inCancelZone)
         assertEquals(0f, openSnap.cancelProgress, 0.01f)
 
-        tracker.onMove(250f, startY + 55f, timeMs = 200L, itemCount = 4)
+        tracker.onMove(300f, startY + 55f, timeMs = 200L, itemCount = 4)
 
-        // Halfway through ramp: distFromRightEdge = 48 + 28 = 76dp -> x = 284f.
-        val (midRampSnap, _) = tracker.onMove(284f, startY + 55f, timeMs = 280L, itemCount = 4)
+        // Halfway through ramp: distFromRightEdge = 20 + 13 = 33dp -> x = 327f.
+        val (midRampSnap, _) = tracker.onMove(327f, startY + 55f, timeMs = 280L, itemCount = 4)
         assertFalse(midRampSnap.inCancelZone)
         assertEquals(0.5f, midRampSnap.cancelProgress, 0.01f)
         assertEquals(PickerTarget.Item(1), midRampSnap.pickerTarget)
 
-        // Inside cancel edge zone: distFromRightEdge = 40dp <= 48dp -> x = 320f.
-        val (cancelSnap, _) = tracker.onMove(320f, startY + 55f, timeMs = 340L, itemCount = 4)
+        // Inside tight cancel edge zone: distFromRightEdge = 15dp <= 20dp -> x = 345f.
+        val (cancelSnap, _) = tracker.onMove(345f, startY + 55f, timeMs = 340L, itemCount = 4)
         assertTrue(cancelSnap.inCancelZone)
         assertEquals(1f, cancelSnap.cancelProgress, 0.01f)
         assertEquals(PickerTarget.None, cancelSnap.pickerTarget)
 
-        val result = tracker.onUp(320f, startY + 55f, timeMs = 360L, itemCount = 4)
+        // Hysteresis holds cancel zone until pulled left past 20 + 12 = 32dp.
+        val (stillCancelled, _) = tracker.onMove(332f, startY + 55f, timeMs = 360L, itemCount = 4)
+        assertTrue(stillCancelled.inCancelZone)
+        assertEquals(1f, stillCancelled.cancelProgress, 0.01f)
+        assertEquals(PickerTarget.None, stillCancelled.pickerTarget)
+
+        val (edgeOfExit, _) = tracker.onMove(328f, startY + 55f, timeMs = 380L, itemCount = 4)
+        assertTrue(edgeOfExit.inCancelZone)
+
+        val result = tracker.onUp(328f, startY + 55f, timeMs = 400L, itemCount = 4)
         assertEquals(OrbGestureResult.PickerCancelled, result)
 
-        // Sliding back out of the cancel zone before release recovers item selection.
+        // Sliding back past the 32dp exit hysteresis threshold before release recovers item selection.
         tracker.onDown(startX, startY, timeMs = 1000L, screenWidthPx = screenWidth, density = density)
-        tracker.onMove(250f, startY, timeMs = 1100L, itemCount = 4)
-        assertTrue(tracker.onMove(320f, startY + 55f, timeMs = 1200L, itemCount = 4).first.inCancelZone)
-        val (recovered, _) = tracker.onMove(250f, startY + 55f, timeMs = 1320L, itemCount = 4)
+        tracker.onMove(startX - 50f, startY, timeMs = 1080L, itemCount = 4)
+        tracker.onMove(300f, startY, timeMs = 1100L, itemCount = 4)
+        assertTrue(tracker.onMove(345f, startY + 55f, timeMs = 1200L, itemCount = 4).first.inCancelZone)
+        assertTrue(tracker.onMove(330f, startY + 55f, timeMs = 1260L, itemCount = 4).first.inCancelZone)
+
+        val (justExited, _) = tracker.onMove(327f, startY + 55f, timeMs = 1300L, itemCount = 4)
+        assertFalse(justExited.inCancelZone)
+        assertEquals(0.5f, justExited.cancelProgress, 0.01f)
+        assertEquals(PickerTarget.Item(1), justExited.pickerTarget)
+
+        val (recovered, _) = tracker.onMove(300f, startY + 55f, timeMs = 1320L, itemCount = 4)
         assertFalse(recovered.inCancelZone)
+        assertEquals(0f, recovered.cancelProgress, 0.01f)
         assertEquals(PickerTarget.Item(1), recovered.pickerTarget)
         assertEquals(
             OrbGestureResult.PickerSelectConversation(1),
-            tracker.onUp(250f, startY + 55f, timeMs = 1350L, itemCount = 4),
+            tracker.onUp(300f, startY + 55f, timeMs = 1350L, itemCount = 4),
         )
     }
 
     @Test
-    fun swipeLeftWithZeroItemsSupportsQuickFlickHoldCancelAndAllConversations() {
+    fun swipeLeftWithZeroItemsSupportsQuickFlickSearchSelectionAndCancel() {
         val tracker = OrbGestureTracker()
 
-        // Quick flick with zero items still opens conversations.
+        // Quick flick with zero items still opens default conversations view.
         tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
         val (flickSnap, _) = tracker.onMove(startX - 45f, startY, timeMs = 80L, itemCount = 0)
         assertTrue(flickSnap.pickerEngaged)
-        assertEquals(PickerTarget.None, flickSnap.pickerTarget)
+        assertEquals(PickerTarget.SearchConversations, flickSnap.pickerTarget)
         assertEquals(
             OrbGestureResult.QuickFlickOpenConversations,
             tracker.onUp(startX - 45f, startY, timeMs = 80L, itemCount = 0),
         )
 
-        // Hold with zero items keeps PickerTarget.None and cancels on release.
+        // Hold with zero items focuses SearchConversations and selects it on release.
         tracker.onDown(startX, startY, timeMs = 1000L, screenWidthPx = screenWidth, density = density)
         val (holdSnap, _) = tracker.onMove(startX - 50f, startY, timeMs = 1120L, itemCount = 0)
-        assertEquals(PickerTarget.None, holdSnap.pickerTarget)
-        assertEquals(PickerTarget.None, tracker.onMove(startX - 50f, startY + 60f, timeMs = 1320L, itemCount = 0).first.pickerTarget)
+        assertEquals(PickerTarget.SearchConversations, holdSnap.pickerTarget)
         assertEquals(
-            OrbGestureResult.PickerCancelled,
+            PickerTarget.SearchConversations,
+            tracker.onMove(startX - 50f, startY + 60f, timeMs = 1320L, itemCount = 0).first.pickerTarget,
+        )
+        assertEquals(
+            OrbGestureResult.PickerSelectSearchConversations,
             tracker.onUp(startX - 50f, startY + 60f, timeMs = 1340L, itemCount = 0),
         )
 
-        // Hold with zero items and scrub up still selects AllConversations.
+        // Pushing into the right cancel edge with zero items still cancels cleanly.
         tracker.onDown(startX, startY, timeMs = 2000L, screenWidthPx = screenWidth, density = density)
         tracker.onMove(startX - 50f, startY, timeMs = 2120L, itemCount = 0)
-        val (upSnap, _) = tracker.onMove(startX - 50f, startY - 40f, timeMs = 2320L, itemCount = 0)
-        assertEquals(PickerTarget.AllConversations, upSnap.pickerTarget)
+        val (cancelSnap, _) = tracker.onMove(345f, startY, timeMs = 2320L, itemCount = 0)
+        assertTrue(cancelSnap.inCancelZone)
+        assertEquals(PickerTarget.None, cancelSnap.pickerTarget)
         assertEquals(
-            OrbGestureResult.PickerSelectAllConversations,
-            tracker.onUp(startX - 50f, startY - 40f, timeMs = 2340L, itemCount = 0),
+            OrbGestureResult.PickerCancelled,
+            tracker.onUp(345f, startY, timeMs = 2340L, itemCount = 0),
         )
     }
 
@@ -501,42 +556,71 @@ class OrbGestureMathTest {
     fun resolvePickerTargetAppliesHysteresisInBothDirections() {
         val step = 44f
         val hyst = 7f
-        val allUp = 36f
 
         // Moving down from Item(1) across 2*step = 88 requires >= 95.
         assertEquals(
             PickerTarget.Item(1),
-            resolvePickerTarget(94f, 4, false, PickerTarget.Item(1), step, hyst, allUp),
+            resolvePickerTarget(94f, 4, false, PickerTarget.Item(1), step, hyst),
         )
         assertEquals(
             PickerTarget.Item(2),
-            resolvePickerTarget(95f, 4, false, PickerTarget.Item(1), step, hyst, allUp),
+            resolvePickerTarget(95f, 4, false, PickerTarget.Item(1), step, hyst),
         )
 
         // Moving back up from Item(2) across 2*step = 88 requires < 81.
         assertEquals(
             PickerTarget.Item(2),
-            resolvePickerTarget(81f, 4, false, PickerTarget.Item(2), step, hyst, allUp),
+            resolvePickerTarget(81f, 4, false, PickerTarget.Item(2), step, hyst),
         )
         assertEquals(
             PickerTarget.Item(1),
-            resolvePickerTarget(80.9f, 4, false, PickerTarget.Item(2), step, hyst, allUp),
+            resolvePickerTarget(80.9f, 4, false, PickerTarget.Item(2), step, hyst),
         )
 
-        // Exiting AllConversations requires moving back above -(36 - 7) = -29.
+        // Crossing into bottom SearchConversations slot (4*step = 176) requires >= 183.
         assertEquals(
-            PickerTarget.AllConversations,
-            resolvePickerTarget(-29f, 4, false, PickerTarget.AllConversations, step, hyst, allUp),
+            PickerTarget.Item(3),
+            resolvePickerTarget(182.9f, 4, false, PickerTarget.Item(3), step, hyst),
+        )
+        assertEquals(
+            PickerTarget.SearchConversations,
+            resolvePickerTarget(183f, 4, false, PickerTarget.Item(3), step, hyst),
+        )
+
+        // Exiting SearchConversations back up to Item(3) requires < 169.
+        assertEquals(
+            PickerTarget.SearchConversations,
+            resolvePickerTarget(169f, 4, false, PickerTarget.SearchConversations, step, hyst),
+        )
+        assertEquals(
+            PickerTarget.Item(3),
+            resolvePickerTarget(168.9f, 4, false, PickerTarget.SearchConversations, step, hyst),
+        )
+
+        // Upward scrub clamps cleanly to Item(0).
+        assertEquals(
+            PickerTarget.Item(0),
+            resolvePickerTarget(-80f, 4, false, PickerTarget.Item(0), step, hyst),
         )
         assertEquals(
             PickerTarget.Item(0),
-            resolvePickerTarget(-28.9f, 4, false, PickerTarget.AllConversations, step, hyst, allUp),
+            resolvePickerTarget(-80f, 4, false, PickerTarget.None, step, hyst),
+        )
+
+        // Zero items always selects SearchConversations unless in cancel zone.
+        assertEquals(
+            PickerTarget.SearchConversations,
+            resolvePickerTarget(0f, 0, false, PickerTarget.None, step, hyst),
+        )
+        assertEquals(
+            PickerTarget.None,
+            resolvePickerTarget(0f, 0, true, PickerTarget.SearchConversations, step, hyst),
         )
 
         // Cancel zone always overrides any scrub offset.
         assertEquals(
             PickerTarget.None,
-            resolvePickerTarget(-60f, 4, true, PickerTarget.AllConversations, step, hyst, allUp),
+            resolvePickerTarget(200f, 4, true, PickerTarget.SearchConversations, step, hyst),
         )
     }
 }

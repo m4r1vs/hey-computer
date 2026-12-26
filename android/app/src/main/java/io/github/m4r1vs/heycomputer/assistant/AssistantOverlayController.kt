@@ -352,9 +352,9 @@ class AssistantOverlayController(
         }
     }
 
-    fun onPickerHoverAllConversations() {
-        if (lastHoveredConversationId == ALL_CONVERSATIONS_HOVER_ID) return
-        lastHoveredConversationId = ALL_CONVERSATIONS_HOVER_ID
+    fun onPickerHoverSearchConversations() {
+        if (lastHoveredConversationId == SEARCH_CONVERSATIONS_HOVER_ID) return
+        lastHoveredConversationId = SEARCH_CONVERSATIONS_HOVER_ID
         hoverPrefetchJob?.cancel()
         hoverPrefetchJob = null
         haptics.play(HapticCue.PICKER_TICK)
@@ -1274,7 +1274,7 @@ class AssistantOverlayController(
         const val OVERLAY_OPEN_HAPTIC_DELAY_MS = 35L
         const val PICKER_FEED_LIMIT = 20L
         const val HOVER_PREFETCH_DELAY_MS = 120L
-        const val ALL_CONVERSATIONS_HOVER_ID = -1L
+        const val SEARCH_CONVERSATIONS_HOVER_ID = -1L
         const val QUEUED_PLACEHOLDER_ANSWER = "Queued — waiting for a slot…"
     }
 }

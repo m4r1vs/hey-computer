@@ -837,9 +837,9 @@ class AssistantOverlayControllerTest {
             assertEquals(3, haptics.played.size)
             assertEquals(listOf(Triple(30L, null, 1L)), backend.fetchConversationCalls)
 
-            // Hovering "All conversations" plays a tick once without prefetching.
-            controller.onPickerHoverAllConversations()
-            controller.onPickerHoverAllConversations()
+            // Hovering "Search conversations" plays a tick once without prefetching.
+            controller.onPickerHoverSearchConversations()
+            controller.onPickerHoverSearchConversations()
             advanceTimeBy(200L)
             assertEquals(4, haptics.played.size)
             assertEquals(listOf(Triple(30L, null, 1L)), backend.fetchConversationCalls)
@@ -1304,9 +1304,13 @@ class AssistantOverlayControllerTest {
             activeTurnFlow.value = null
         }
 
-        override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
+        override suspend fun fetchHistoryFeed(limit: Long, query: String?): Result<Reply.HistoryFeed> {
             historyFeedLimits += limit
-            return historyFeedResult.onSuccess { cachedHistoryFeedFlow.value = it }
+            return historyFeedResult.onSuccess {
+                if (query.isNullOrBlank()) {
+                    cachedHistoryFeedFlow.value = it
+                }
+            }
         }
 
         override suspend fun fetchConversation(

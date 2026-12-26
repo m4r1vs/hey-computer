@@ -14,7 +14,7 @@ enum class OrbGestureDirection { UNDECIDED, DOWN, LEFT, OTHER }
 /** Active selection while the leftward conversation picker is engaged. */
 sealed interface PickerTarget {
     data object None : PickerTarget
-    data object AllConversations : PickerTarget
+    data object SearchConversations : PickerTarget
     data class Item(val index: Int) : PickerTarget
 }
 
@@ -22,8 +22,8 @@ sealed interface PickerTarget {
  * Spatial (dp) and temporal (ms) thresholds for directional gestures on the right-edge orb.
  *
  * Defaults are tuned around the orb's resting depth (~50dp from the right edge) so pulling
- * downward commits directly 1:1 while pulling leftward blooms the conversation picker with
- * generous cancel and scrub hysteresis.
+ * downward commits directly 1:1 while pulling leftward blooms the conversation picker with a
+ * tight right-bezel cancel zone and steady vertical scrub hysteresis.
  */
 data class OrbGestureConfig(
     val touchSlopDp: Float = 14f,
@@ -41,9 +41,9 @@ data class OrbGestureConfig(
     val leftQuickFlickMaxVerticalDp: Float = 28f,
     val scrubStepDp: Float = 44f,
     val scrubHysteresisDp: Float = 7f,
-    val allConversationsUpThresholdDp: Float = 36f,
-    val cancelEdgeZoneDp: Float = 48f,
-    val cancelRampWidthDp: Float = 56f,
+    val cancelEdgeZoneDp: Float = 20f,
+    val cancelExitHysteresisDp: Float = 12f,
+    val cancelRampWidthDp: Float = 26f,
 )
 
 data class OrbGestureSnapshot(
@@ -76,7 +76,7 @@ sealed interface OrbGestureResult {
     ) : OrbGestureResult
     data object QuickFlickOpenConversations : OrbGestureResult
     data class PickerSelectConversation(val index: Int) : OrbGestureResult
-    data object PickerSelectAllConversations : OrbGestureResult
+    data object PickerSelectSearchConversations : OrbGestureResult
     data object PickerCancelled : OrbGestureResult
 }
 
@@ -116,8 +116,9 @@ fun teardropScale(downProgress: Float): Vec2 {
 
 /**
  * Maps vertical picker scrub travel [scrubY] to a [PickerTarget], applying ±[scrubHysteresisPx]
- * deadbands around item boundaries and the upward `AllConversations` threshold so finger jitter
- * never flickers between adjacent entries.
+ * deadbands around every slot boundary (`0 until itemCount` for conversations and `itemCount` for
+ * the bottom [PickerTarget.SearchConversations] slot) so finger jitter never flickers between
+ * adjacent entries.
  */
 fun resolvePickerTarget(
     scrubY: Float,
@@ -126,37 +127,32 @@ fun resolvePickerTarget(
     previousTarget: PickerTarget,
     scrubStepPx: Float,
     scrubHysteresisPx: Float,
-    allConversationsUpThresholdPx: Float,
 ): PickerTarget {
     if (inCancelZone || !scrubY.isFinite()) return PickerTarget.None
+    if (itemCount <= 0) return PickerTarget.SearchConversations
 
     val step = scrubStepPx.coerceAtLeast(1f)
     val hyst = scrubHysteresisPx.coerceIn(0f, step * MAX_HYSTERESIS_FRACTION)
-    val allThreshold = allConversationsUpThresholdPx.coerceAtLeast(1f)
-    val allHyst = hyst.coerceAtMost(allThreshold * MAX_HYSTERESIS_FRACTION)
+    val maxSlot = itemCount
 
-    val allCutoff = if (previousTarget == PickerTarget.AllConversations) {
-        -(allThreshold - allHyst)
-    } else {
-        -allThreshold
+    val prevSlot = when (previousTarget) {
+        is PickerTarget.Item -> previousTarget.index.coerceIn(0, itemCount - 1)
+        PickerTarget.SearchConversations -> itemCount
+        PickerTarget.None -> null
     }
-    if (scrubY <= allCutoff) return PickerTarget.AllConversations
 
-    if (itemCount <= 0) return PickerTarget.None
-
-    val index = if (previousTarget is PickerTarget.Item) {
-        val prev = previousTarget.index.coerceIn(0, itemCount - 1)
-        val downCandidate = floor((scrubY - hyst) / step).toInt().coerceIn(0, itemCount - 1)
-        val upCandidate = floor((scrubY + hyst) / step).toInt().coerceIn(0, itemCount - 1)
+    val slot = if (prevSlot != null) {
+        val downCandidate = floor((scrubY - hyst) / step).toInt().coerceIn(0, maxSlot)
+        val upCandidate = floor((scrubY + hyst) / step).toInt().coerceIn(0, maxSlot)
         when {
-            downCandidate > prev -> downCandidate
-            upCandidate < prev -> upCandidate
-            else -> prev
+            downCandidate > prevSlot -> downCandidate
+            upCandidate < prevSlot -> upCandidate
+            else -> prevSlot
         }
     } else {
-        floor(scrubY / step).toInt().coerceIn(0, itemCount - 1)
+        floor(scrubY / step).toInt().coerceIn(0, maxSlot)
     }
-    return PickerTarget.Item(index)
+    return if (slot == itemCount) PickerTarget.SearchConversations else PickerTarget.Item(slot)
 }
 
 /**
@@ -390,7 +386,7 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
                 pickerEngaged = true
                 pickerAnchorY = y
                 maxVerticalTravelPx = 0f
-                pickerTarget = if (itemCount > 0) PickerTarget.Item(0) else PickerTarget.None
+                pickerTarget = if (itemCount > 0) PickerTarget.Item(0) else PickerTarget.SearchConversations
             }
         }
 
@@ -401,13 +397,20 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
             maxVerticalTravelPx = maxOf(maxVerticalTravelPx, abs(scrubY))
 
             val cancelEdgeZonePx = dpToPx(config.cancelEdgeZoneDp)
+            val cancelExitHysteresisPx = dpToPx(config.cancelExitHysteresisDp).coerceAtLeast(0f)
             val cancelRampWidthPx = dpToPx(config.cancelRampWidthDp)
             val distFromRightEdge = (screenWidthPx - x).coerceAtLeast(0f)
-            inCancelZone = distFromRightEdge <= cancelEdgeZonePx
-            cancelProgress = if (cancelRampWidthPx > 0f) {
-                (1f - (distFromRightEdge - cancelEdgeZonePx) / cancelRampWidthPx).coerceIn(0f, 1f)
-            } else if (inCancelZone) {
+            // Keep cancel latched across a hysteresis band once entered so thumb tremor near the
+            // bezel cannot flicker between cancelling and selecting an item.
+            inCancelZone = if (inCancelZone) {
+                distFromRightEdge <= cancelEdgeZonePx + cancelExitHysteresisPx
+            } else {
+                distFromRightEdge <= cancelEdgeZonePx
+            }
+            cancelProgress = if (inCancelZone) {
                 1f
+            } else if (cancelRampWidthPx > 0f) {
+                (1f - (distFromRightEdge - cancelEdgeZonePx) / cancelRampWidthPx).coerceIn(0f, 1f)
             } else {
                 0f
             }
@@ -419,7 +422,6 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
                 previousTarget = pickerTarget,
                 scrubStepPx = dpToPx(config.scrubStepDp),
                 scrubHysteresisPx = dpToPx(config.scrubHysteresisDp),
-                allConversationsUpThresholdPx = dpToPx(config.allConversationsUpThresholdDp),
             )
         }
 
@@ -464,7 +466,7 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
                     OrbGestureResult.PickerCancelled
                 } else {
                     when (val target = pickerTarget) {
-                        PickerTarget.AllConversations -> OrbGestureResult.PickerSelectAllConversations
+                        PickerTarget.SearchConversations -> OrbGestureResult.PickerSelectSearchConversations
                         is PickerTarget.Item -> {
                             if (itemCount > 0) {
                                 OrbGestureResult.PickerSelectConversation(

@@ -23,6 +23,8 @@ import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.OnDeviceSpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
+import io.github.m4r1vs.heycomputer.ui.main.filterActiveThreads
+import io.github.m4r1vs.heycomputer.ui.main.filterHistoryItems
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
@@ -128,45 +130,60 @@ internal object GalleryBackend : HeyComputerBackend {
         "**$request**: here is a short answer.\n\n- one thing\n- another thing\n\n" +
             "And a sentence that is long enough to run over the edge of the screen and into a second line."
 
-    override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
+    override suspend fun fetchHistoryFeed(limit: Long, query: String?): Result<Reply.HistoryFeed> {
         delay(NETWORK_MS)
-        val feed = Reply.HistoryFeed(
-            nowMs = 0L,
-            items = threads.filterKeys { it != RUNNING_THREAD }.map { (id, turns) ->
-                HistoryItem(
-                    id = turns.last().id,
-                    conversationId = id,
-                    turnCount = turns.size.toLong(),
-                    lane = Lane.THREAD,
-                    status = TurnStatus.COMPLETED,
-                    origin = TurnOrigin.TYPED,
-                    createdAtMs = 0L,
-                    createdLocal = "2026-01-01 12:00",
-                    createdDate = "2026-01-01",
-                    relativeTime = "2 hours ago",
-                    title = turns.first().request,
-                    requestPreview = turns.last().request,
-                    answerPreview = "Here is a short answer.",
-                    widgetCount = 0L,
-                    hasAnswer = true,
-                )
-            },
-            activeThreads = listOf(
-                HistoryActiveThread(
-                    id = RUNNING_THREAD + 1,
-                    conversationId = RUNNING_THREAD,
-                    lane = Lane.THREAD,
-                    status = TurnStatus.RUNNING,
-                    createdAtMs = 0L,
-                    elapsedSecs = 75L,
-                    title = "What is on today?",
-                    request = "And tomorrow?",
-                    origin = TurnOrigin.TYPED,
-                    latestStatus = "Checking the calendar",
-                ),
+        val normalizedQuery = query?.trim()?.takeIf { it.isNotEmpty() }
+        val allItems = threads.filterKeys { it != RUNNING_THREAD }.map { (id, turns) ->
+            HistoryItem(
+                id = turns.last().id,
+                conversationId = id,
+                turnCount = turns.size.toLong(),
+                lane = Lane.THREAD,
+                status = TurnStatus.COMPLETED,
+                origin = TurnOrigin.TYPED,
+                createdAtMs = 0L,
+                createdLocal = "2026-01-01 12:00",
+                createdDate = "2026-01-01",
+                relativeTime = "2 hours ago",
+                title = turns.first().request,
+                requestPreview = turns.last().request,
+                answerPreview = "Here is a short answer.",
+                widgetCount = 0L,
+                hasAnswer = true,
+            )
+        }
+        val allActive = listOf(
+            HistoryActiveThread(
+                id = RUNNING_THREAD + 1,
+                conversationId = RUNNING_THREAD,
+                lane = Lane.THREAD,
+                status = TurnStatus.RUNNING,
+                createdAtMs = 0L,
+                elapsedSecs = 75L,
+                title = "What is on today?",
+                request = "And tomorrow?",
+                origin = TurnOrigin.TYPED,
+                latestStatus = "Checking the calendar",
             ),
         )
-        cachedHistoryFeed.value = feed
+        val items = if (normalizedQuery != null) {
+            filterHistoryItems(allItems, normalizedQuery)
+        } else {
+            allItems
+        }
+        val activeThreads = if (normalizedQuery != null) {
+            filterActiveThreads(allActive, normalizedQuery)
+        } else {
+            allActive
+        }
+        val feed = Reply.HistoryFeed(
+            nowMs = 0L,
+            items = items.take(limit.toInt().coerceAtLeast(0)),
+            activeThreads = activeThreads,
+        )
+        if (normalizedQuery == null) {
+            cachedHistoryFeed.value = feed
+        }
         return Result.success(feed)
     }
 

@@ -52,9 +52,15 @@ class ReferenceActivity : ComponentActivity() {
             return
         }
         val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
+        val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
             HeyComputerTheme {
-                Surface(Modifier.fillMaxSize()) { MainView(view) }
+                Surface(Modifier.fillMaxSize()) {
+                    MainView(
+                        view = view,
+                        initialSearchToken = if (focusSearch) 1 else 0,
+                    )
+                }
             }
         }
         prepare()
@@ -168,12 +174,16 @@ class OverlayReferenceActivity : ComponentActivity() {
                     isPickerLoading = isPickerLoading,
                     onPickerEngaged = { controller.onPickerEngaged() },
                     onPickerHover = { id -> controller.onPickerHover(id) },
-                    onPickerHoverAllConversations = { controller.onPickerHoverAllConversations() },
+                    onPickerHoverSearchConversations = { controller.onPickerHoverSearchConversations() },
                     onPickerCancelled = { controller.onPickerCancelled() },
                     onSelectPickedConversation = { item -> controller.onSelectPickedConversation(item) },
                     onOpenConversationsSeamless = {
                         controller.onQuickOpenConversations()
                         openReferenceView("conversations", seamless = true)
+                    },
+                    onOpenSearchConversationsSeamless = {
+                        controller.onQuickOpenConversations()
+                        openReferenceView("conversations", seamless = true, focusSearch = true)
                     },
                     haptics = haptics,
                 )
@@ -181,8 +191,18 @@ class OverlayReferenceActivity : ComponentActivity() {
         }
     }
 
-    private fun openReferenceView(view: String, seamless: Boolean = false) {
-        val intent = Intent(this, ReferenceActivity::class.java).putExtra("view", view)
+    private fun openReferenceView(
+        view: String,
+        seamless: Boolean = false,
+        focusSearch: Boolean = false,
+    ) {
+        val intent = Intent(this, ReferenceActivity::class.java)
+            .putExtra("view", view)
+            .apply {
+                if (focusSearch) {
+                    putExtra("focusSearch", true)
+                }
+            }
         if (seamless) {
             val options = ActivityOptions.makeCustomAnimation(this, android.R.anim.fade_in, 0).toBundle()
             startActivity(intent, options)
@@ -208,7 +228,10 @@ class OverlayReferenceActivity : ComponentActivity() {
 internal val notifiedTurn = MutableStateFlow<ActiveTurnSnapshot?>(null)
 
 @Composable
-private fun MainView(view: MainReference) {
+private fun MainView(
+    view: MainReference,
+    initialSearchToken: Int = 0,
+) {
     val backend = view.backend
     val enrollment by backend.enrollmentState.collectAsState()
     val connection by backend.connectionState.collectAsState()
@@ -225,6 +248,7 @@ private fun MainView(view: MainReference) {
         hasMicPermission = true,
         onRequestMicPermission = {},
         haptics = NoOpHapticsPlayer,
+        searchRequestToken = initialSearchToken,
     ) {
         SetupScreen(
             repository = backend,

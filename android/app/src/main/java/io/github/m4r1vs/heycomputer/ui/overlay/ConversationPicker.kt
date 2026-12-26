@@ -9,11 +9,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,12 +26,11 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,6 +40,7 @@ import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -51,14 +48,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -72,7 +65,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
-import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -80,7 +72,8 @@ import kotlin.math.roundToInt
 /**
  * Floating conversation picker that blooms leftward from the side-key orb while the user scrubs
  * vertically along the right thumb lane. Driven purely by [EdgeMorphState] so a single continuous
- * thumb gesture selects a thread, jumps to all conversations, or slides back to the edge to cancel.
+ * thumb gesture selects a thread, jumps to conversation search at the bottom, or slides back to
+ * the right bezel to cancel.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -104,7 +97,6 @@ internal fun ConversationPicker(
     if (!state.pickerEngaged && !isMorphingToCard && bloom <= 0.005f) return
 
     val colors = MaterialTheme.colorScheme
-    val motion = MaterialTheme.motionScheme
     val density = LocalDensity.current
     val scrollState = rememberScrollState()
     val rowOffsets = remember { mutableStateMapOf<Int, Float>() }
@@ -114,23 +106,7 @@ internal fun ConversationPicker(
     val focusedConversation = (focusedTarget as? PickerTarget.Item)?.let { conversations.getOrNull(it.index) }
     val focusedNeedsAttention = focusedConversation != null &&
         (focusedConversation.hasPendingQuestion || focusedConversation.status == TurnStatus.NEEDS_ATTENTION)
-
-    // Choose a bright accent on the dark capsule body, matching EdgeMorph's high-contrast cue.
-    val primaryGlow = if (colors.primary.luminance() > 0.35f) colors.primary else colors.inversePrimary
-    val beadAccent by animateColorAsState(
-        targetValue = when {
-            state.inCancelZone || focusedTarget == PickerTarget.None -> colors.onSurfaceVariant
-            focusedNeedsAttention -> colors.tertiary
-            else -> primaryGlow
-        },
-        animationSpec = motion.fastEffectsSpec(),
-        label = "pickerBeadAccent",
-    )
-    val focusIntensity by animateFloatAsState(
-        targetValue = if (focusedTarget != PickerTarget.None && !state.inCancelZone) 1f else 0f,
-        animationSpec = motion.fastEffectsSpec(),
-        label = "pickerBeadFocus",
-    )
+    val hasFocus = focusedTarget != PickerTarget.None && !state.inCancelZone
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val orbCenterY = with(density) { orbCenterDp(maxWidth, maxHeight).toPx() }
@@ -157,9 +133,13 @@ internal fun ConversationPicker(
         }
 
         val rawBeadY = when (focusedTarget) {
-            PickerTarget.AllConversations -> rowOffsets[ALL_ROW_KEY]?.let {
+            PickerTarget.SearchConversations -> rowOffsets[SEARCH_ROW_KEY]?.let {
                 clampedTopPx + cardTopPadPx + it - scrollState.value
-            } ?: (clampedTopPx + with(density) { 28.dp.toPx() })
+            } ?: if (pickerHeightPx > 0) {
+                clampedTopPx + pickerHeightPx - with(density) { 28.dp.toPx() }
+            } else {
+                orbCenterY + conversations.size * with(density) { 48.dp.toPx() }
+            }
 
             is PickerTarget.Item -> rowOffsets[focusedTarget.index]?.let {
                 clampedTopPx + cardTopPadPx + it - scrollState.value
@@ -167,72 +147,26 @@ internal fun ConversationPicker(
 
             PickerTarget.None -> orbCenterY
         }
-        val cancel = state.cancelProgress.coerceIn(0f, 1f)
-        val beadY by animateFloatAsState(
-            targetValue = lerp(rawBeadY, orbCenterY, cancel),
-            animationSpec = spring(dampingRatio = 0.70f, stiffness = 460f),
-            label = "pickerThumbBeadY",
-        )
 
-        val morphT = state.flowed.coerceIn(0f, 1f)
-        val morphRect = state.currentPickerMorphRect
-
-        // Floating liquid thumb-bead in the unobstructed right lane; morphs from the resting orb
-        // into a sleek vertical capsule, tucks into the card edge during selection morph, or swells
-        // back toward the edge as cancelProgress rises.
-        Canvas(Modifier.fillMaxSize()) {
-            val beadTuckFade = if (isMorphingToCard) 1f - morphT.within(0f, 0.28f) else 1f
-            val clampedBloom = if (isMorphingToCard) 1f else bloom.coerceIn(0f, 1f)
-            val capsuleT = if (isMorphingToCard) 1f else (clampedBloom * (1f - cancel)).coerceIn(0f, 1f)
-            val beadAlpha = clampedBloom * (1f - cancel * 0.72f) * beadTuckFade
-            if (beadAlpha <= 0.005f) return@Canvas
-
-            val orbDiameter = (ORB_RADIUS * 2).toPx()
-            val shrink = if (isMorphingToCard) lerp(1f, 0.65f, morphT.within(0f, 0.28f)) else 1f
-            val width = lerp(orbDiameter, BEAD_WIDTH.toPx(), capsuleT) * shrink
-            val height = lerp(orbDiameter, BEAD_HEIGHT.toPx(), capsuleT) * shrink
-            val restLaneX = lerp(size.width - ORB_REST.toPx(), size.width - BEAD_LANE_CENTER_END.toPx(), capsuleT)
-            val centerX = if (isMorphingToCard && morphRect != null) {
-                lerp(restLaneX, (morphRect.right - width / 2f).coerceAtMost(size.width - 12.dp.toPx()), morphT.within(0f, 0.28f))
-            } else {
-                restLaneX
-            }
-            val centerY = if (isMorphingToCard) beadY else lerp(orbCenterY, beadY, clampedBloom)
-            val radius = minOf(width, height) / 2f
-
-            val glowPad = 5.dp.toPx() * capsuleT
-            val glowAlpha = 0.30f * focusIntensity * capsuleT * beadAlpha
-            if (glowAlpha > 0.005f) {
-                drawRoundRect(
-                    color = beadAccent,
-                    topLeft = Offset(centerX - width / 2f - glowPad, centerY - height / 2f - glowPad),
-                    size = Size(width + glowPad * 2f, height + glowPad * 2f),
-                    cornerRadius = CornerRadius(radius + glowPad, radius + glowPad),
-                    alpha = glowAlpha,
-                )
-            }
-
-            drawRoundRect(
-                color = Color.Black,
-                topLeft = Offset(centerX - width / 2f, centerY - height / 2f),
-                size = Size(width, height),
-                cornerRadius = CornerRadius(radius, radius),
-                alpha = beadAlpha,
-            )
-
-            val coreAlpha = (0.50f + 0.50f * focusIntensity) * capsuleT * beadAlpha
-            if (coreAlpha > 0.005f) {
-                val coreW = 4.dp.toPx()
-                val coreH = 18.dp.toPx()
-                drawRoundRect(
-                    color = beadAccent,
-                    topLeft = Offset(centerX - coreW / 2f, centerY - coreH / 2f),
-                    size = Size(coreW, coreH),
-                    cornerRadius = CornerRadius(coreW / 2f, coreW / 2f),
-                    alpha = coreAlpha,
-                )
+        // Freeze the tracked row anchor once picker closes or morphs to the card so EdgeMorph's
+        // capsule never jumps during retraction or tuck-in.
+        SideEffect {
+            if (state.pickerEngaged && !isMorphingToCard) {
+                if (state.pickerBeadTargetY != rawBeadY) {
+                    state.pickerBeadTargetY = rawBeadY
+                }
+                if (state.pickerBeadNeedsAttention != focusedNeedsAttention) {
+                    state.pickerBeadNeedsAttention = focusedNeedsAttention
+                }
+                if (state.pickerBeadHasFocus != hasFocus) {
+                    state.pickerBeadHasFocus = hasFocus
+                }
             }
         }
+
+        val cancel = state.cancelProgress.coerceIn(0f, 1f)
+        val morphT = state.flowed.coerceIn(0f, 1f)
+        val morphRect = state.currentPickerMorphRect
 
         if (isMorphingToCard && morphRect != null) {
             // Single shared card shell morphing smoothly from the floating picker bounds straight
@@ -263,19 +197,6 @@ internal fun ConversationPicker(
                             .fillMaxWidth()
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                     ) {
-                        AllConversationsRow(
-                            isFocused = false,
-                            modifier = Modifier.graphicsLayer { alpha = unfocusedAlpha },
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                                .graphicsLayer { alpha = unfocusedAlpha },
-                            thickness = Dp.Hairline,
-                            color = colors.outlineVariant.copy(alpha = 0.30f),
-                        )
-
                         conversations.forEachIndexed { index, item ->
                             val isSelected = index == state.selectedPickerIndex
                             PickerConversationRow(
@@ -287,6 +208,19 @@ internal fun ConversationPicker(
                                 },
                             )
                         }
+
+                        HorizontalDivider(
+                            modifier = Modifier
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .graphicsLayer { alpha = unfocusedAlpha },
+                            thickness = Dp.Hairline,
+                            color = colors.outlineVariant.copy(alpha = 0.30f),
+                        )
+
+                        SearchConversationsRow(
+                            isFocused = false,
+                            modifier = Modifier.graphicsLayer { alpha = unfocusedAlpha },
+                        )
                     }
                 }
             }
@@ -326,23 +260,6 @@ internal fun ConversationPicker(
                             .verticalScroll(scrollState)
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                     ) {
-                        AllConversationsRow(
-                            isFocused = !state.inCancelZone && focusedTarget == PickerTarget.AllConversations,
-                            modifier = Modifier.onGloballyPositioned { coords ->
-                                val center = coords.positionInParent().y + coords.size.height / 2f
-                                val prev = rowOffsets[ALL_ROW_KEY]
-                                if (prev == null || abs(prev - center) > 0.5f) {
-                                    rowOffsets[ALL_ROW_KEY] = center
-                                }
-                            },
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            thickness = Dp.Hairline,
-                            color = colors.outlineVariant.copy(alpha = 0.30f),
-                        )
-
                         when {
                             conversations.isEmpty() && isLoading -> PickerLoadingRow()
                             conversations.isEmpty() -> PickerEmptyRow()
@@ -363,45 +280,24 @@ internal fun ConversationPicker(
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
 
-        // Unmistakable cancel cue when the thumb slides back to the right edge.
-        AnimatedVisibility(
-            visible = state.pickerEngaged && state.inCancelZone,
-            enter = fadeIn(motion.fastEffectsSpec()) +
-                scaleIn(motion.fastSpatialSpec(), initialScale = 0.90f),
-            exit = fadeOut(motion.fastEffectsSpec()) +
-                scaleOut(motion.fastSpatialSpec(), targetScale = 0.90f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(bottom = 88.dp),
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = colors.surfaceContainerHighest,
-                shadowElevation = 6.dp,
-                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.35f)),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = null,
-                        tint = colors.primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "Release to return",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.onSurface,
-                    )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            thickness = Dp.Hairline,
+                            color = colors.outlineVariant.copy(alpha = 0.30f),
+                        )
+
+                        SearchConversationsRow(
+                            isFocused = !state.inCancelZone && focusedTarget == PickerTarget.SearchConversations,
+                            modifier = Modifier.onGloballyPositioned { coords ->
+                                val center = coords.positionInParent().y + coords.size.height / 2f
+                                val prev = rowOffsets[SEARCH_ROW_KEY]
+                                if (prev == null || abs(prev - center) > 0.5f) {
+                                    rowOffsets[SEARCH_ROW_KEY] = center
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -410,7 +306,7 @@ internal fun ConversationPicker(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AllConversationsRow(
+private fun SearchConversationsRow(
     isFocused: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -419,17 +315,22 @@ private fun AllConversationsRow(
     val containerColor by animateColorAsState(
         targetValue = if (isFocused) colors.primaryContainer else Color.Transparent,
         animationSpec = motion.fastEffectsSpec(),
-        label = "allConversationsBg",
+        label = "searchConversationsBg",
     )
     val contentColor by animateColorAsState(
         targetValue = if (isFocused) colors.onPrimaryContainer else colors.onSurface,
         animationSpec = motion.fastEffectsSpec(),
-        label = "allConversationsFg",
+        label = "searchConversationsFg",
+    )
+    val iconColor by animateColorAsState(
+        targetValue = if (isFocused) colors.onPrimaryContainer else colors.onSurfaceVariant,
+        animationSpec = motion.fastEffectsSpec(),
+        label = "searchConversationsIcon",
     )
     val scale by animateFloatAsState(
         targetValue = if (isFocused) FOCUSED_ROW_SCALE else 1f,
         animationSpec = motion.fastSpatialSpec(),
-        label = "allConversationsScale",
+        label = "searchConversationsScale",
     )
 
     Surface(
@@ -447,12 +348,18 @@ private fun AllConversationsRow(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size(16.dp),
+            )
             Text(
-                text = "All conversations",
+                text = "Search conversations",
                 style = MaterialTheme.typography.titleSmall.copy(
-                    fontFamily = Reforma1969FontFamily,
-                    fontWeight = if (isFocused) FontWeight.Bold else FontWeight.SemiBold,
+                    fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
                 ),
                 color = contentColor,
                 maxLines = 1,
@@ -534,13 +441,18 @@ private fun PickerConversationRow(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(dotColor, CircleShape),
-                )
+                    modifier = Modifier.size(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(dotColor, CircleShape),
+                    )
+                }
                 Text(
                     text = item.title,
                     style = MaterialTheme.typography.titleSmall.copy(
@@ -590,7 +502,7 @@ private fun PickerConversationRow(
                     color = metaColor,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 18.dp, top = 4.dp),
+                    modifier = Modifier.padding(start = 24.dp, top = 4.dp),
                 )
             }
         }
@@ -618,31 +530,19 @@ private fun PickerLoadingRow() {
 
 @Composable
 private fun PickerEmptyRow() {
-    Column(
+    Text(
+        text = "No conversations yet",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            text = "No conversations yet",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Text(
-            text = "Scrub up or flick left to open app",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
+    )
 }
 
-private const val ALL_ROW_KEY = -1
+private const val SEARCH_ROW_KEY = -1
 private const val FOCUSED_ROW_SCALE = 1.015f
 
-/** Aligns the first conversation row beside the orb while keeping "All conversations" just above. */
-private val HEADER_ALIGN_OFFSET = 56.dp
+/** Aligns the first conversation row beside the orb's resting center. */
+private val HEADER_ALIGN_OFFSET = 28.dp
 private val VERTICAL_MARGIN = 12.dp
-private val BEAD_WIDTH = 18.dp
-private val BEAD_HEIGHT = 44.dp
-private val BEAD_LANE_CENTER_END = 36.dp

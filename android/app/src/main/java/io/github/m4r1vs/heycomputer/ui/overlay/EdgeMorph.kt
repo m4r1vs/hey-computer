@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.ui.overlay
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -111,6 +113,11 @@ internal class EdgeMorphState {
     var cancelProgress by mutableFloatStateOf(0f)
     var scrubOffsetY by mutableFloatStateOf(0f)
 
+    /** Focused picker row center in root pixels, tracked by EdgeMorph's single morphing capsule. */
+    var pickerBeadTargetY by mutableFloatStateOf(0f)
+    var pickerBeadNeedsAttention by mutableStateOf(false)
+    var pickerBeadHasFocus by mutableStateOf(false)
+
     /** Set when selecting a conversation from the picker so the picker morphs into the card. */
     var leftViaPicker by mutableStateOf(false)
     var pickerMorphFinished by mutableStateOf(false)
@@ -124,7 +131,7 @@ internal class EdgeMorphState {
     var launchVelocityY by mutableFloatStateOf(0f)
     var launchDownProgress by mutableFloatStateOf(0f)
 
-    // Full-screen wash when quick-flicking left or selecting "All conversations".
+    // Full-screen wash when quick-flicking left or selecting "Search conversations".
     var isFlickExpanding by mutableStateOf(false)
     var flickOriginRect by mutableStateOf<Rect?>(null)
     private val flickExpanding = Animatable(0f)
@@ -379,9 +386,10 @@ internal class EdgeMorphState {
         val startY = dragOffsetY
         val startDown = downProgress
         val startLeft = leftProgress
-        val startCancel = cancelProgress
         val startScrub = scrubOffsetY
         val spec = spring<Float>(dampingRatio = 0.72f, stiffness = 460f)
+        // Leave cancelProgress latched until pickerMorph finishes closing so releasing from the
+        // cancel edge never spikes capsuleT back upward or brightens the fading picker sheet.
         springBackJob = scope.launch {
             coroutineScope {
                 if (startX != 0f) {
@@ -396,14 +404,13 @@ internal class EdgeMorphState {
                 if (startLeft != 0f) {
                     launch { animate(startLeft, 0f, animationSpec = spec) { v, _ -> leftProgress = v } }
                 }
-                if (startCancel != 0f) {
-                    launch { animate(startCancel, 0f, animationSpec = spec) { v, _ -> cancelProgress = v } }
-                }
                 if (startScrub != 0f) {
                     launch { animate(startScrub, 0f, animationSpec = spec) { v, _ -> scrubOffsetY = v } }
                 }
             }
-            pickerTarget = PickerTarget.None
+            if (!pickerEngaged && !isPickerMorphing) {
+                pickerTarget = PickerTarget.None
+            }
         }
     }
 
@@ -421,10 +428,12 @@ internal class EdgeMorphState {
 }
 
 /**
- * A tap on the drop or a swipe down calls [onOpen] while it listens; a swipe left opens the floating
- * conversation picker or quick-flicks straight to all conversations. [onBeat] is called each time that
- * the shape in it starts to change into the next one.
+ * A tap on the drop or a swipe down calls [onOpen] while it listens; a swipe left morphs the orb
+ * directly into the floating conversation picker's vertical track capsule, or quick-flicks straight
+ * to conversations. [onBeat] is called each time that the shape in it starts to change into the next
+ * one.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun EdgeMorph(
     state: EdgeMorphState,
@@ -436,15 +445,17 @@ internal fun EdgeMorph(
     onSwipeDownThreshold: () -> Unit = {},
     onPickerEngaged: () -> Unit = {},
     onPickerHover: (Long?) -> Unit = {},
-    onPickerHoverAllConversations: () -> Unit = {},
+    onPickerHoverSearchConversations: () -> Unit = {},
     onPickerCancelled: () -> Unit = {},
     onSelectPickedConversation: (PickerConversation) -> Unit = {},
     onOpenConversationsSeamless: () -> Unit = {},
+    onOpenSearchConversationsSeamless: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
+    val motion = MaterialTheme.motionScheme
     val pill = colors.surfaceContainerHighest
     // The one of the two that is light, in both modes: it is on black.
-    val shape = if (colors.primary.luminance() > 0.35f) colors.primary else colors.inversePrimary
+    val primaryGlow = if (colors.primary.luminance() > 0.35f) colors.primary else colors.inversePrimary
     val scope = rememberCoroutineScope()
 
     val currentIsListening by rememberUpdatedState(isListening)
@@ -453,10 +464,11 @@ internal fun EdgeMorph(
     val currentOnSwipeDownThreshold by rememberUpdatedState(onSwipeDownThreshold)
     val currentOnPickerEngaged by rememberUpdatedState(onPickerEngaged)
     val currentOnPickerHover by rememberUpdatedState(onPickerHover)
-    val currentOnPickerHoverAll by rememberUpdatedState(onPickerHoverAllConversations)
+    val currentOnPickerHoverSearch by rememberUpdatedState(onPickerHoverSearchConversations)
     val currentOnPickerCancelled by rememberUpdatedState(onPickerCancelled)
     val currentOnSelectPicked by rememberUpdatedState(onSelectPickedConversation)
     val currentOnOpenConversationsSeamless by rememberUpdatedState(onOpenConversationsSeamless)
+    val currentOnOpenSearchConversationsSeamless by rememberUpdatedState(onOpenSearchConversationsSeamless)
 
     LaunchedEffect(state) {
         launch {
@@ -476,11 +488,48 @@ internal fun EdgeMorph(
         spring(dampingRatio = 0.6f, stiffness = 420f),
         label = "assistantLoudness",
     )
-    val pickerBloom by animateFloatAsState(
-        targetValue = if (state.pickerEngaged) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
-        label = "edgeOrbPickerBloom",
+    val pickerMorph by animateFloatAsState(
+        targetValue = if (state.pickerEngaged || state.isPickerMorphing) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 400f),
+        label = "edgeOrbPickerMorph",
     )
+    val cancelMorph by animateFloatAsState(
+        targetValue = state.cancelProgress,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "edgeOrbCancelMorph",
+    )
+    val capsuleT = if (state.isPickerMorphing) {
+        1f
+    } else {
+        (pickerMorph * (1f - cancelMorph)).coerceIn(0f, 1f)
+    }
+
+    val beadAccent by animateColorAsState(
+        targetValue = when {
+            state.inCancelZone || !state.pickerBeadHasFocus -> colors.onSurfaceVariant
+            state.pickerBeadNeedsAttention -> colors.tertiary
+            else -> primaryGlow
+        },
+        animationSpec = motion.fastEffectsSpec(),
+        label = "edgeBeadAccent",
+    )
+    val focusIntensity by animateFloatAsState(
+        targetValue = if (state.pickerBeadHasFocus && !state.inCancelZone) 1f else 0f,
+        animationSpec = motion.fastEffectsSpec(),
+        label = "edgeBeadFocus",
+    )
+
+    val pickerSettled = !state.pickerEngaged && !state.isPickerMorphing && pickerMorph <= 0.001f
+    LaunchedEffect(state, pickerSettled) {
+        if (pickerSettled) {
+            if (state.cancelProgress != 0f) state.cancelProgress = 0f
+            if (state.pickerBeadTargetY != 0f) state.pickerBeadTargetY = 0f
+            if (state.pickerBeadHasFocus) state.pickerBeadHasFocus = false
+            if (state.pickerBeadNeedsAttention) state.pickerBeadNeedsAttention = false
+            if (state.pickerTarget != PickerTarget.None) state.pickerTarget = PickerTarget.None
+        }
+    }
+
     val floating = rememberInfiniteTransition(label = "assistantFloating")
     val phase by floating.animateFloat(
         initialValue = 0f,
@@ -499,17 +548,25 @@ internal fun EdgeMorph(
         val currentScreenWidthPx by rememberUpdatedState(screenWidthPx)
         var hitBoxOrigin by remember { mutableStateOf(Offset.Zero) }
 
+        val beadYTarget = if (state.pickerBeadTargetY > 0f) {
+            lerp(state.pickerBeadTargetY, centerPx, cancelMorph)
+        } else {
+            centerPx
+        }
+        val beadY by animateFloatAsState(
+            targetValue = beadYTarget,
+            animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+            label = "edgeBeadY",
+        )
+
         LaunchedEffect(state, centerPx) {
             state.orbRestCenterY = centerPx
         }
 
         Canvas(Modifier.fillMaxSize()) {
-            if (state.leftViaPicker) return@Canvas
+            if (state.leftViaPicker && (!state.isPickerMorphing || state.flowed >= 0.30f)) return@Canvas
             val flightAlpha = 1f - state.flowed.within(0.76f, 0.94f)
-            // Hand off smoothly to the picker's liquid thumb-bead, and re-emerge as thumb cancels back.
-            val orbPresence = (1f - pickerBloom * (1f - state.cancelProgress)).coerceIn(0f, 1f)
-            val alpha = flightAlpha * orbPresence
-            if (alpha <= 0.001f) return@Canvas
+            if (flightAlpha <= 0.001f) return@Canvas
 
             val effOffsetX = if (state.hasLaunched) state.launchOffsetX else state.dragOffsetX
             val effOffsetY = if (state.hasLaunched) state.launchOffsetY else state.dragOffsetY
@@ -518,14 +575,15 @@ internal fun EdgeMorph(
             } else {
                 state.downProgress
             }
-            val effLeftProgress = if (state.hasLaunched || state.pickerEngaged) 0f else state.leftProgress
-            val bob = sin(phase) * BOB.toPx() * state.torn * (1f - state.flowed.within(0f, 0.15f))
+            val effLeftProgress = if (state.hasLaunched) 0f else state.leftProgress * (1f - capsuleT)
+            val bob = sin(phase) * BOB.toPx() * state.torn *
+                (1f - state.flowed.within(0f, 0.15f)) * (1f - capsuleT)
 
             val drop = Drop(
                 edge = size.width,
                 center = center.toPx() + effOffsetY + bob,
                 offsetX = effOffsetX,
-                radius = RADIUS.toPx() * lerp(0.84f, 1f, orbPresence),
+                radius = RADIUS.toPx(),
                 rest = REST.toPx(),
                 out = state.out,
                 torn = state.torn,
@@ -537,31 +595,103 @@ internal fun EdgeMorph(
             )
             state.orbBounds = drop.ball
 
-            path.rewind()
-            val to = state.trackedTarget
-            if (to == null || state.flowed == 0f) {
-                drop.trace(path)
-            } else {
-                val blob = blobOnTheWay(drop.ball, to, state.flowed)
-                // Round at launch, then relax to the composer pill radius as the blob lands.
-                val round = minOf(blob.height, blob.width) / 2
-                val corner = lerp(
-                    round,
-                    minOf(round, (PILL_HEIGHT / 2).toPx()),
-                    state.flowed.within(0.24f, 0.78f),
+            if (!state.hasLaunched && capsuleT > 0.001f) {
+                val tuckT = if (state.isPickerMorphing) state.flowed.within(0f, 0.28f) else 0f
+                val shrink = lerp(1f, 0.65f, tuckT)
+                val tuckFade = 1f - tuckT
+                val capsuleAlpha = flightAlpha * tuckFade
+                if (capsuleAlpha <= 0.001f) return@Canvas
+
+                val w = BEAD_WIDTH.toPx() * shrink
+                val h = BEAD_HEIGHT.toPx() * shrink
+                val restLaneX = size.width - BEAD_LANE_CENTER_END.toPx()
+                val morphRect = state.currentPickerMorphRect
+                val capsuleCenterX = if (state.isPickerMorphing && morphRect != null) {
+                    lerp(
+                        restLaneX,
+                        (morphRect.right - w / 2f).coerceAtMost(size.width - 12.dp.toPx()),
+                        tuckT,
+                    )
+                } else {
+                    restLaneX
+                }
+                val capsuleRect = Rect(
+                    left = capsuleCenterX - w / 2f,
+                    top = beadY - h / 2f,
+                    right = capsuleCenterX + w / 2f,
+                    bottom = beadY + h / 2f,
                 )
-                val outline = RoundedOutline(blob, corner)
-                // What is left at the edge, and the ripples of the ball, go on until they are gone.
+
+                // Interpolate directly from the orb outline to the capsule outline so morphedRect
+                // matches the path's exact bounds and center at every frame (no double-lerp lag).
+                val t = smoothStep(capsuleT)
+                val morphedRect = lerp(drop.ball, capsuleRect, t)
+                val capsuleCorner = (minOf(capsuleRect.width, capsuleRect.height) / 2f).coerceAtLeast(0.5f)
+                val capsuleOutline = RoundedOutline(capsuleRect, capsuleCorner)
+
+                path.rewind()
                 drop.traceRemains(path)
-                val settled = state.flowed.within(0f, 0.14f)
-                path.trace { lerp(drop.ballAt(2 * PI.toFloat() * it), outline.at(it), settled) }
+                path.trace { lerp(drop.ballAt(2 * PI.toFloat() * it), capsuleOutline.at(it), t) }
+
+                val glowWeight = capsuleT.within(0.45f, 1f) * focusIntensity * capsuleAlpha
+                if (glowWeight > 0.005f) {
+                    val glowPad = 5.dp.toPx() * capsuleT
+                    val morphedCorner = minOf(morphedRect.width, morphedRect.height) / 2f
+                    drawRoundRect(
+                        color = beadAccent,
+                        topLeft = Offset(morphedRect.left - glowPad, morphedRect.top - glowPad),
+                        size = Size(morphedRect.width + glowPad * 2f, morphedRect.height + glowPad * 2f),
+                        cornerRadius = CornerRadius(morphedCorner + glowPad, morphedCorner + glowPad),
+                        alpha = 0.30f * glowWeight,
+                    )
+                }
+
+                drawPath(path, Color.Black, alpha = capsuleAlpha)
+
+                val coreT = capsuleT.within(0.40f, 0.88f)
+                val coreAlpha = (0.50f + 0.50f * focusIntensity) * coreT * capsuleAlpha
+                if (coreAlpha > 0.005f) {
+                    val coreW = 4.dp.toPx() * shrink
+                    val coreH = 18.dp.toPx() * shrink * lerp(0.3f, 1f, coreT)
+                    drawRoundRect(
+                        color = beadAccent,
+                        topLeft = Offset(morphedRect.center.x - coreW / 2f, morphedRect.center.y - coreH / 2f),
+                        size = Size(coreW, coreH),
+                        cornerRadius = CornerRadius(coreW / 2f, coreW / 2f),
+                        alpha = coreAlpha,
+                    )
+                }
+            } else {
+                path.rewind()
+                val to = state.trackedTarget
+                if (to == null || state.flowed == 0f) {
+                    drop.trace(path)
+                } else {
+                    val blob = blobOnTheWay(drop.ball, to, state.flowed)
+                    // Round at launch, then relax to the composer pill radius as the blob lands.
+                    val round = minOf(blob.height, blob.width) / 2
+                    val corner = lerp(
+                        round,
+                        minOf(round, (PILL_HEIGHT / 2).toPx()),
+                        state.flowed.within(0.24f, 0.78f),
+                    )
+                    val outline = RoundedOutline(blob, corner)
+                    // What is left at the edge, and the ripples of the ball, go on until they are gone.
+                    drop.traceRemains(path)
+                    val settled = state.flowed.within(0f, 0.14f)
+                    path.trace { lerp(drop.ballAt(2 * PI.toFloat() * it), outline.at(it), settled) }
+                }
+                drawPath(
+                    path,
+                    lerp(Color.Black, pill, state.flowed.within(0.10f, 0.58f)),
+                    alpha = flightAlpha,
+                )
             }
-            drawPath(path, lerp(Color.Black, pill, state.flowed.within(0.10f, 0.58f)), alpha = alpha)
         }
 
         if (state.flowed < 0.25f && !state.leftViaPicker) {
-            val shapeFade = (1f - state.flowed.within(0f, 0.24f)) *
-                (1f - pickerBloom.within(0f, 0.45f) * (1f - state.cancelProgress))
+            val capsuleFade = 1f - capsuleT.within(0f, 0.42f)
+            val shapeFade = (1f - state.flowed.within(0f, 0.24f)) * capsuleFade
             if (shapeFade > 0.005f) {
                 Box(
                     modifier = Modifier
@@ -571,20 +701,37 @@ internal fun EdgeMorph(
                         .graphicsLayer {
                             val effOffsetX = if (state.hasLaunched) state.launchOffsetX else state.dragOffsetX
                             val effOffsetY = if (state.hasLaunched) state.launchOffsetY else state.dragOffsetY
-                            val bob = sin(phase) * BOB.toPx() * state.torn * (1f - state.flowed.within(0f, 0.15f))
-                            translationY = effOffsetY + bob
-                            translationX = size.width / 2 - depthOf(state.out, RADIUS.toPx(), REST.toPx()) + effOffsetX
+                            val bob = sin(phase) * BOB.toPx() * state.torn *
+                                (1f - state.flowed.within(0f, 0.15f)) * (1f - capsuleT)
+                            val dropDepth = depthOf(
+                                if (state.torn == 0f && !state.isFastTearing) {
+                                    state.out.coerceAtMost(TEARS_AT)
+                                } else {
+                                    state.out
+                                },
+                                RADIUS.toPx(),
+                                REST.toPx(),
+                            )
+                            val t = smoothStep(capsuleT)
+                            val dropCenterX = screenWidthPx - dropDepth + effOffsetX
+                            val dropCenterY = centerPx + effOffsetY + bob
+                            val capsuleCenterX = screenWidthPx - BEAD_LANE_CENTER_END.toPx()
+                            val targetCenterX = lerp(dropCenterX, capsuleCenterX, t)
+                            val targetCenterY = lerp(dropCenterY, beadY, t)
+                            translationX = targetCenterX - (screenWidthPx - size.width / 2f)
+                            translationY = targetCenterY - centerPx
                             val launchScale = lerp(1f, 0.72f, state.flowed.within(0f, 0.24f))
+                            val capsuleScale = lerp(0.35f, 1f, capsuleFade)
                             val stretch = teardropScale(
                                 if (state.hasLaunched) state.launchDownProgress else state.downProgress,
                             )
-                            scaleX = launchScale * lerp(1f, stretch.x, 0.5f)
-                            scaleY = launchScale * lerp(1f, stretch.y, 0.5f)
+                            scaleX = launchScale * capsuleScale * lerp(1f, stretch.x, 0.5f)
+                            scaleY = launchScale * capsuleScale * lerp(1f, stretch.y, 0.5f)
                             alpha = state.out.within(0.45f, 0.9f) * shapeFade
                         },
                 ) {
                     ListeningShape(
-                        color = shape,
+                        color = primaryGlow,
                         onBeat = { if (isListening && !state.pickerEngaged) onBeat() },
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -695,7 +842,7 @@ internal fun EdgeMorph(
                                                 )
                                             }
 
-                                            PickerTarget.AllConversations -> currentOnPickerHoverAll()
+                                            PickerTarget.SearchConversations -> currentOnPickerHoverSearch()
                                             PickerTarget.None -> currentOnPickerHover(null)
                                         }
                                     }
@@ -760,9 +907,7 @@ internal fun EdgeMorph(
                                     currentOnOpen()
                                 }
 
-                                OrbGestureResult.QuickFlickOpenConversations,
-                                OrbGestureResult.PickerSelectAllConversations,
-                                -> {
+                                OrbGestureResult.QuickFlickOpenConversations -> {
                                     val origin = if (prevPickerEngaged) {
                                         state.pickerBounds ?: state.orbBounds
                                     } else {
@@ -772,6 +917,16 @@ internal fun EdgeMorph(
                                     scope.launch {
                                         state.startFlickExpand(origin) {
                                             currentOnOpenConversationsSeamless()
+                                        }
+                                    }
+                                }
+
+                                OrbGestureResult.PickerSelectSearchConversations -> {
+                                    val origin = state.pickerBounds ?: state.orbBounds
+                                    state.endTouchForFlick()
+                                    scope.launch {
+                                        state.startFlickExpand(origin) {
+                                            currentOnOpenSearchConversationsSeamless()
                                         }
                                     }
                                 }
@@ -805,7 +960,7 @@ internal fun EdgeMorph(
 
 /**
  * Fast expanding background-colored wash that unfolds from the picker or orb to full screen when
- * quick-flicking left or selecting "All conversations", masking the activity handoff cleanly.
+ * quick-flicking left or selecting "Search conversations", masking the activity handoff cleanly.
  */
 @Composable
 internal fun FlickExpandWash(state: EdgeMorphState, modifier: Modifier = Modifier) {
@@ -993,10 +1148,11 @@ private class Drop(
 }
 
 /** The outline of a rounded rectangle, from the middle of its right side upwards. */
-private class RoundedOutline(private val rect: Rect, private val corner: Float) {
-    private val arc = corner * PI.toFloat() / 2
-    private val flat = rect.width - 2 * corner
-    private val upright = rect.height - 2 * corner
+private class RoundedOutline(private val rect: Rect, corner: Float) {
+    private val corner = corner.coerceAtLeast(1e-3f)
+    private val arc = this.corner * PI.toFloat() / 2
+    private val flat = (rect.width - 2 * this.corner).coerceAtLeast(0f)
+    private val upright = (rect.height - 2 * this.corner).coerceAtLeast(0f)
     private val length = 2 * flat + 2 * upright + 4 * arc
 
     fun at(way: Float): Offset {
@@ -1047,6 +1203,9 @@ private val RADIUS = ORB_RADIUS
 private val REST = ORB_REST
 private val BOB = 2.5.dp
 private val TOUCH = 96.dp
+private val BEAD_WIDTH = 18.dp
+private val BEAD_HEIGHT = 44.dp
+private val BEAD_LANE_CENTER_END = 36.dp
 
 /** How far out the drop is when it tears off. */
 private const val TEARS_AT = 0.94f

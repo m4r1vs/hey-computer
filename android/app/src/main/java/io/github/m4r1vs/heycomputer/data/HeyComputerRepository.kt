@@ -73,7 +73,10 @@ interface HeyComputerBackend {
 
     fun clearActiveTurn()
 
-    suspend fun fetchHistoryFeed(limit: Long = 50): Result<Reply.HistoryFeed>
+    suspend fun fetchHistoryFeed(
+        limit: Long = 50,
+        query: String? = null,
+    ): Result<Reply.HistoryFeed>
 
     /** The newest [limit] completed turns, of those older than the turn [before] if it is given. */
     suspend fun fetchConversation(
@@ -387,11 +390,18 @@ class HeyComputerRepository(
         _activeTurn.value = null
     }
 
-    override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> =
-        singleReplyRequest(Request.HistoryFeed(limit = limit)) { reply ->
+    override suspend fun fetchHistoryFeed(
+        limit: Long,
+        query: String?,
+    ): Result<Reply.HistoryFeed> {
+        val normalizedQuery = query?.trim()?.takeIf { it.isNotEmpty() }
+        return singleReplyRequest(Request.HistoryFeed(limit = limit, query = normalizedQuery)) { reply ->
             when (reply) {
                 is Reply.HistoryFeed -> {
-                    updateCachedHistoryFeed(reply, limit)
+                    // Filtered searches must never overwrite the unfiltered conversation cache.
+                    if (normalizedQuery == null) {
+                        updateCachedHistoryFeed(reply, limit)
+                    }
                     Result.success(reply)
                 }
 
@@ -400,6 +410,7 @@ class HeyComputerRepository(
                 else -> Result.failure(IOException("Unexpected reply type: $reply"))
             }
         }
+    }
 
     override suspend fun fetchConversation(
         conversationId: Long,

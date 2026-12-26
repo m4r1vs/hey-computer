@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,6 +90,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_REQUEST_MIC = "io.github.m4r1vs.heycomputer.extra.REQUEST_MIC"
         const val EXTRA_OPEN_ACTIVE_TURN = TurnNotificationManager.EXTRA_OPEN_ACTIVE_TURN
         const val EXTRA_OPEN_CONVERSATIONS = "io.github.m4r1vs.heycomputer.extra.OPEN_CONVERSATIONS"
+        const val EXTRA_FOCUS_SEARCH = "io.github.m4r1vs.heycomputer.extra.FOCUS_SEARCH"
     }
 
     private val pairing by viewModels<PairingViewModel> {
@@ -104,6 +106,7 @@ class MainActivity : ComponentActivity() {
     private var pendingRequestMic by mutableStateOf(false)
     private var pendingOpenActiveTurn by mutableStateOf(false)
     private var pendingOpenConversations by mutableStateOf(false)
+    private var pendingFocusSearch by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,6 +131,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeOpenActiveTurn = { pendingOpenActiveTurn = false },
                     pendingOpenConversations = pendingOpenConversations,
                     onConsumeOpenConversations = { pendingOpenConversations = false },
+                    pendingFocusSearch = pendingFocusSearch,
+                    onConsumeFocusSearch = { pendingFocusSearch = false },
                 )
             }
         }
@@ -169,6 +174,10 @@ class MainActivity : ComponentActivity() {
             pendingOpenConversations = true
             intent.removeExtra(EXTRA_OPEN_CONVERSATIONS)
         }
+        if (intent.getBooleanExtra(EXTRA_FOCUS_SEARCH, false)) {
+            pendingFocusSearch = true
+            intent.removeExtra(EXTRA_FOCUS_SEARCH)
+        }
     }
 }
 
@@ -185,6 +194,8 @@ private fun HeyComputerRoot(
     onConsumeOpenActiveTurn: () -> Unit,
     pendingOpenConversations: Boolean,
     onConsumeOpenConversations: () -> Unit,
+    pendingFocusSearch: Boolean,
+    onConsumeFocusSearch: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -271,8 +282,15 @@ private fun HeyComputerRoot(
     }
 
     var route by rememberSaveable(stateSaver = MainRoute.Saver) { mutableStateOf(null) }
+    var searchRequestToken by rememberSaveable { mutableIntStateOf(0) }
 
-    LaunchedEffect(isLoaded, pendingConversationId, pendingOpenActiveTurn, pendingOpenConversations) {
+    LaunchedEffect(
+        isLoaded,
+        pendingConversationId,
+        pendingOpenActiveTurn,
+        pendingOpenConversations,
+        pendingFocusSearch,
+    ) {
         if (!isLoaded) return@LaunchedEffect
         if (pendingOpenActiveTurn) {
             val targetConversationId = if (pendingConversationId >= 0L) {
@@ -285,13 +303,21 @@ private fun HeyComputerRoot(
             if (pendingConversationId >= 0L) {
                 onConsumeConversationId()
             }
-        } else if (pendingOpenConversations) {
-            route = if (enrollmentState.isEnrolled) {
-                MainRoute.Conversations
+        } else if (pendingFocusSearch || pendingOpenConversations) {
+            if (enrollmentState.isEnrolled) {
+                route = MainRoute.Conversations
+                if (pendingFocusSearch) {
+                    searchRequestToken++
+                }
             } else {
-                MainRoute.Setup
+                route = MainRoute.Setup
             }
-            onConsumeOpenConversations()
+            if (pendingOpenConversations) {
+                onConsumeOpenConversations()
+            }
+            if (pendingFocusSearch) {
+                onConsumeFocusSearch()
+            }
         } else if (pendingConversationId >= 0L) {
             route = MainRoute.ThreadDetail(pendingConversationId)
             onConsumeConversationId()
@@ -357,6 +383,7 @@ private fun HeyComputerRoot(
             hasMicPermission = hasMicPermission,
             onRequestMicPermission = requestMicPermission,
             haptics = container.hapticController,
+            searchRequestToken = searchRequestToken,
         ) {
             SetupScreen(
                 repository = container.repository,

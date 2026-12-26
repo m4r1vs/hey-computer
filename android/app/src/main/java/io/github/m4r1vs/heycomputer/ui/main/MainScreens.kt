@@ -62,12 +62,21 @@ internal fun MainScreens(
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
     haptics: HapticsPlayer,
+    searchRequestToken: Int = 0,
     setup: @Composable () -> Unit,
 ) {
     val dock = remember { ComposerDock() }
     val cache = remember(enrollmentState.deviceId) { ThreadCache() }
     // Without an enrollment there is nothing below Setup.
     val hasBase = enrollmentState.isEnrolled || route != MainRoute.Setup
+    var isSearchingConversations by remember {
+        mutableStateOf(searchRequestToken > 0 && enrollmentState.isEnrolled && route == MainRoute.Conversations)
+    }
+    LaunchedEffect(route) {
+        if (route != MainRoute.Conversations) {
+            isSearchingConversations = false
+        }
+    }
 
     CardStack(
         card = route.takeIf { it != MainRoute.Conversations },
@@ -85,13 +94,15 @@ internal fun MainScreens(
                         dockHeight = remember(dock) { { dock.height } },
                         onOpenConversation = { id, title -> onRoute(MainRoute.ThreadDetail(id, title)) },
                         onOpenSetup = { onRoute(MainRoute.Setup) },
+                        searchRequestToken = searchRequestToken,
+                        onSearchActiveChanged = { isSearchingConversations = it },
                     )
                 }
             }
         },
         usesDock = { it is MainRoute.ThreadDetail },
         dock = {
-            if (hasBase) {
+            if (hasBase && !(route == MainRoute.Conversations && isSearchingConversations)) {
                 DockedComposer(
                     dock = dock,
                     route = route,

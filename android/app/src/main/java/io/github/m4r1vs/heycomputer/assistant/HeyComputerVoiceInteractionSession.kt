@@ -48,6 +48,7 @@ object AssistantIntents {
     const val EXTRA_REQUEST_MIC = "io.github.m4r1vs.heycomputer.extra.REQUEST_MIC"
     const val EXTRA_SHOW_COMPLETED_TURN = "io.github.m4r1vs.heycomputer.extra.SHOW_COMPLETED_TURN"
     const val EXTRA_OPEN_CONVERSATIONS = "io.github.m4r1vs.heycomputer.extra.OPEN_CONVERSATIONS"
+    const val EXTRA_FOCUS_SEARCH = "io.github.m4r1vs.heycomputer.extra.FOCUS_SEARCH"
 }
 
 class HeyComputerVoiceInteractionSession(context: Context) :
@@ -163,7 +164,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         isPickerLoading = isPickerLoading,
                         onPickerEngaged = { overlayController.onPickerEngaged() },
                         onPickerHover = { conversationId -> overlayController.onPickerHover(conversationId) },
-                        onPickerHoverAllConversations = { overlayController.onPickerHoverAllConversations() },
+                        onPickerHoverSearchConversations = { overlayController.onPickerHoverSearchConversations() },
                         onPickerCancelled = { overlayController.onPickerCancelled() },
                         onSelectPickedConversation = { item ->
                             overlayController.onSelectPickedConversation(item)
@@ -171,6 +172,14 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         onOpenConversationsSeamless = {
                             overlayController.onQuickOpenConversations()
                             openMainActivity(openConversations = true, seamlessTransition = true)
+                        },
+                        onOpenSearchConversationsSeamless = {
+                            overlayController.onQuickOpenConversations()
+                            openMainActivity(
+                                openConversations = true,
+                                focusSearch = true,
+                                seamlessTransition = true,
+                            )
                         },
                         haptics = (context.applicationContext as HeyComputerApp).container.hapticController,
                     )
@@ -268,6 +277,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         conversationId: Long? = null,
         requestMic: Boolean = false,
         openConversations: Boolean = false,
+        focusSearch: Boolean = false,
         seamlessTransition: Boolean = false,
     ) {
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -280,6 +290,9 @@ class HeyComputerVoiceInteractionSession(context: Context) :
             }
             if (openConversations) {
                 putExtra(AssistantIntents.EXTRA_OPEN_CONVERSATIONS, true)
+            }
+            if (focusSearch) {
+                putExtra(AssistantIntents.EXTRA_FOCUS_SEARCH, true)
             }
         }
         if (seamlessTransition) {
