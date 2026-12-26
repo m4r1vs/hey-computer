@@ -123,6 +123,14 @@ final class PromptPresentation {
     private(set) var closing = 0
 }
 
+extension NSEvent {
+    /// Selects everything, as ⌘A does.
+    var isControlA: Bool {
+        modifierFlags.intersection([.command, .control, .option, .shift]) == .control
+            && charactersIgnoringModifiers?.lowercased() == "a"
+    }
+}
+
 private final class PromptPanel: NSPanel {
     private let onClose: () -> Void
 
@@ -148,6 +156,12 @@ private final class PromptPanel: NSPanel {
         let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
         if event.type == .keyDown, event.keyCode == 53, !isComposing {
             onClose()
+            return
+        }
+        // Whoever has Ctrl act as Command has that done by the app in front, which this never is. The
+        // text system would move the cursor to the start of the line.
+        if event.type == .keyDown, event.isControlA, !isComposing {
+            firstResponder?.tryToPerform(#selector(NSText.selectAll(_:)), with: nil)
             return
         }
         super.sendEvent(event)

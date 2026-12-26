@@ -235,6 +235,12 @@ public enum ViewerShortcutRegistry {
                     description: "Interrupt and steer the active stream immediately"
                 ),
                 ViewerShortcutItem(
+                    id: "edit-select-all",
+                    keys: ["⌘A", "Ctrl+a"],
+                    description: "Select all text in the input",
+                    platforms: "macOS"
+                ),
+                ViewerShortcutItem(
                     id: "edit-delete-word",
                     keys: ["Ctrl+w"],
                     description: "Delete word backward inside text inputs"

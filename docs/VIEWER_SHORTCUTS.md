@@ -82,6 +82,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | `Enter` | `Enter` | Send prompt (or queue a follow-up while a turn is streaming) |
 | `Shift+Enter` | `Shift+Enter` | Insert a newline in the composer |
 | `⌥Enter` | `Alt+Enter` | Interrupt and steer the active stream immediately |
+| `⌘A` or `Ctrl+a` | `Ctrl+a` | Select all text in the input |
 | `Ctrl+w` | `Ctrl+w` | Delete word backward inside text inputs |
 | `⌘V` | `Ctrl+v` | Paste text, local files, or clipboard screenshots into the composer |
 | `⌘S` or `Ctrl+s` | `Ctrl+s` | Save durable Memory or Project Memory |

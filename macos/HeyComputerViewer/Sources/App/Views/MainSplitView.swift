@@ -534,6 +534,12 @@ public struct MainSplitView: View {
                 hideWindow()
                 return nil
 
+            case "a":
+                if textFocused {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                    return nil
+                }
+
             case "w":
                 if !textFocused {
                     hideWindow()
