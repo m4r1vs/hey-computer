@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Search
@@ -140,7 +141,7 @@ internal fun ConversationPicker(
         val marginPx = with(density) { VERTICAL_MARGIN.toPx() }
         val containerHeightPx = with(density) { maxHeight.toPx() }
         val headerOffsetPx = with(density) { HEADER_ALIGN_OFFSET.toPx() }
-        val cardTopPadPx = with(density) { 8.dp.toPx() }
+        val cardTopPadPx = with(density) { CARD_PADDING.toPx() }
 
         val availableHeightDp = with(density) {
             (containerHeightPx - topInsetPx - bottomInsetPx - marginPx * 2f)
@@ -219,7 +220,7 @@ internal fun ConversationPicker(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(CARD_PADDING),
                     ) {
                         conversations.forEachIndexed { index, item ->
                             val isSelected = index == state.selectedPickerIndex
@@ -283,7 +284,7 @@ internal fun ConversationPicker(
                         modifier = Modifier
                             .fillMaxWidth()
                             .verticalScroll(scrollState)
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(CARD_PADDING),
                     ) {
                         when {
                             conversations.isEmpty() && isLoading -> PickerLoadingRow()
@@ -352,20 +353,10 @@ private fun SearchConversationsRow(
         animationSpec = motion.fastEffectsSpec(),
         label = "searchConversationsIcon",
     )
-    val scale by animateFloatAsState(
-        targetValue = if (isFocused) FOCUSED_ROW_SCALE else 1f,
-        animationSpec = motion.fastSpatialSpec(),
-        label = "searchConversationsScale",
-    )
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            },
-        shape = ShapeDefaults.Large,
+        modifier = modifier.fillMaxWidth(),
+        shape = PICKER_ROW_SHAPE,
         color = containerColor,
     ) {
         Row(
@@ -433,11 +424,6 @@ private fun PickerConversationRow(
         animationSpec = motion.fastEffectsSpec(),
         label = "pickerRowMeta",
     )
-    val scale by animateFloatAsState(
-        targetValue = if (isFocused) FOCUSED_ROW_SCALE else 1f,
-        animationSpec = motion.fastSpatialSpec(),
-        label = "pickerRowScale",
-    )
 
     val dotColor = when {
         isFocused && needsAttention -> colors.onTertiaryContainer
@@ -449,19 +435,14 @@ private fun PickerConversationRow(
     }
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            },
-        shape = ShapeDefaults.Large,
+        modifier = modifier.fillMaxWidth(),
+        shape = PICKER_ROW_SHAPE,
         color = containerColor,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -566,9 +547,13 @@ private fun PickerEmptyRow() {
 }
 
 private const val SEARCH_ROW_KEY = -1
-private const val FOCUSED_ROW_SCALE = 1.015f
 private const val PICKER_OPEN_DELAY_MS = 45L
 private const val PICKER_CLOSE_MS = 105
+
+/** Concentric inner corner radius matching `ShapeDefaults.ExtraLarge` (28 dp) minus [CARD_PADDING]. */
+private val CARD_OUTER_RADIUS = 28.dp
+private val CARD_PADDING = 8.dp
+private val PICKER_ROW_SHAPE = RoundedCornerShape(CARD_OUTER_RADIUS - CARD_PADDING)
 
 /** Aligns the first conversation row beside the orb's resting center. */
 private val HEADER_ALIGN_OFFSET = 28.dp
