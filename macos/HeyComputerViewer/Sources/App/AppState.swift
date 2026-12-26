@@ -117,6 +117,7 @@ public struct SnippetConfirmState: Identifiable, Equatable, Sendable {
     }
 }
 
+/// A message of the app in its own windows, for when macOS may not show it.
 public struct ToastItem: Identifiable, Equatable, Sendable {
     public enum Kind: String, Equatable, Sendable {
         case info
@@ -128,13 +129,14 @@ public struct ToastItem: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var kind: Kind
     public var message: String
-    public var createdAt: Date
+    /// The file that it is about.
+    public var path: String?
 
-    public init(id: UUID = UUID(), kind: Kind = .info, message: String, createdAt: Date = Date()) {
+    public init(id: UUID = UUID(), kind: Kind = .info, message: String, path: String? = nil) {
         self.id = id
         self.kind = kind
         self.message = message
-        self.createdAt = createdAt
+        self.path = path
     }
 }
 
@@ -989,7 +991,8 @@ public final class AppState {
             for target in targets {
                 _ = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(target)])
             }
-            showToast("Cancellation requested", kind: .info)
+            // The turn on screen says so itself.
+            if conversationId != nil { showToast("Cancellation requested", kind: .info) }
         } catch {
             showToast("Cancel failed: \(error.localizedDescription)", kind: .error)
         }
@@ -2198,12 +2201,17 @@ public final class AppState {
             }
 
         case "stream_error":
+            // Steering cancels a turn that another one has already replaced.
+            if let sid = ev.streamId, let current = activeStreamId, sid != current {
+                dispatchCanvasEvent("stream_error", payload: payloadDict)
+                return
+            }
             isStreaming = false
             activeStreamId = nil
             queuedPrompts = []
             dispatchCanvasEvent("stream_error", payload: payloadDict)
             if let message = payloadDict["message"]?.stringValue, !message.isEmpty {
-                showToast(message, kind: .error)
+                showToast(message, kind: message.hasPrefix("Request cancelled") ? .info : .error)
             }
             Task { await self.refreshStatus() }
 
@@ -2229,21 +2237,25 @@ public final class AppState {
 
     // MARK: - Toasts & Helpers
 
-    public func showToast(
-        _ message: String,
-        kind: ToastItem.Kind = .info,
-        duration: Duration = .seconds(3.5)
-    ) {
+    /// Tell the user something, in a notification of macOS if it lets the app show any.
+    public func showToast(_ message: String, kind: ToastItem.Kind = .info, path: String? = nil) {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let toast = ToastItem(kind: kind, message: trimmed)
+        Task {
+            let isLasting = kind == .error || kind == .warning || path != nil
+            if await notifications.tell(trimmed, lasting: isLasting, revealing: path) { return }
+            showInWindow(ToastItem(kind: kind, message: trimmed, path: path))
+        }
+    }
+
+    private func showInWindow(_ toast: ToastItem) {
         toasts.append(toast)
         if toasts.count > 4 {
             toasts.removeFirst(toasts.count - 4)
         }
         let toastId = toast.id
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: duration)
+            try? await Task.sleep(for: .seconds(toast.path == nil ? 3.5 : 6))
             self?.dismissToast(toastId)
         }
     }

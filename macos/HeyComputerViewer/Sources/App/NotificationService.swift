@@ -83,7 +83,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                 textInputButtonTitle: "Send",
                 textInputPlaceholder: "Reply…"
             )
-        case "open", "details", "edit":
+        case "open", "details", "edit", "reveal":
             return UNNotificationAction(
                 identifier: button.id, title: button.label, options: [.foreground])
         case "yes", "no", "copy", "dismiss":
@@ -93,14 +93,59 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         }
     }
 
-    /// Show a notification. Returns why it could not, so that the server can use
-    /// another device.
-    public func present(_ req: PresentNotificationRequest) async -> String? {
+    /// Why no notification can be shown.
+    private func obstacle() async -> String? {
         guard isBundledApp else { return "not running as an app" }
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         guard status == .authorized || status == .provisional else {
             return "notifications are not allowed for Hey Computer"
         }
+        return nil
+    }
+
+    /// Show what the app itself has to say. It has no sound, because it follows something that the
+    /// user just did. What is not `lasting` leaves Notification Center once the banner is gone.
+    /// Returns whether it could be shown.
+    public func tell(_ message: String, lasting: Bool, revealing path: String? = nil) async -> Bool {
+        guard await obstacle() == nil else { return false }
+
+        let content = UNMutableNotificationContent()
+        // "What failed: why"
+        if let colon = message.range(of: ": "), message.distance(from: message.startIndex, to: colon.lowerBound) <= 60 {
+            content.title = String(message[..<colon.lowerBound])
+            content.body = String(message[colon.upperBound...])
+        } else {
+            content.title = "Hey Computer"
+            content.body = message
+        }
+        content.interruptionLevel = .active
+        content.threadIdentifier = "hey-computer"
+        if let path {
+            content.userInfo = ["path": path]
+            content.categoryIdentifier = await category(
+                for: [NotificationButton(id: "reveal", label: "Reveal in Finder")])
+        }
+
+        let center = UNUserNotificationCenter.current()
+        let identifier = "app-\(UUID().uuidString)"
+        do {
+            try await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+        } catch {
+            return false
+        }
+        if !lasting {
+            Task {
+                try? await Task.sleep(for: .seconds(8))
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            }
+        }
+        return true
+    }
+
+    /// Show a notification. Returns why it could not, so that the server can use
+    /// another device.
+    public func present(_ req: PresentNotificationRequest) async -> String? {
+        if let obstacle = await obstacle() { return obstacle }
 
         let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
@@ -232,8 +277,13 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
         let turnId = Self.extractUInt64(content.userInfo["turn_id"])
         let convId = Self.extractUInt64(content.userInfo["conversation_id"])
         let replyText = (response as? UNTextInputNotificationResponse)?.userText
+        let path = content.userInfo["path"] as? String
 
         await MainActor.run {
+            if let path, actionId == "reveal" || actionId == UNNotificationDefaultActionIdentifier {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                return
+            }
             switch actionId {
             case "yes":
                 self.onReply?(convId, turnId, "Yes", isQuestion)

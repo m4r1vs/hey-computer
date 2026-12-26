@@ -2,15 +2,6 @@ import AppKit
 import SwiftUI
 import ViewerShared
 
-// MARK: - Rich Action Toast (Supports "Reveal in Finder" for Exports)
-
-private struct ActionToast: Identifiable, Equatable {
-    let id = UUID()
-    let kind: ToastItem.Kind
-    let message: String
-    let revealFilePath: String?
-}
-
 // MARK: - Local Keyboard Shortcut Monitor
 
 @MainActor
@@ -44,7 +35,6 @@ public struct MainSplitView: View {
     @State private var recallFocusTrigger: Int = 0
     @State private var selectedCodingSessionId: String?
     @State private var composerHeight: CGFloat = 112
-    @State private var actionToasts: [ActionToast] = []
     @State private var isExportingPDF: Bool = false
     @State private var lastGKeyTime: Date?
     @State private var waveMotion: WaveMotion?
@@ -303,11 +293,10 @@ public struct MainSplitView: View {
 
                 Spacer()
             }
-            .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty || !actionToasts.isEmpty || isExportingPDF)
+            .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty || isExportingPDF)
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.findVisible)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.toasts.count)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: actionToasts.count)
     }
 
     // MARK: - Top Titlebar Progressive Blur
@@ -369,52 +358,6 @@ public struct MainSplitView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            ForEach(actionToasts) { toast in
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Image(systemName: toastIcon(toast.kind))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(toastColor(toast.kind))
-
-                        Text(toast.message)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .lineLimit(2)
-
-                        if let path = toast.revealFilePath, !path.isEmpty {
-                            Button("Reveal in Finder") {
-                                let url = URL(fileURLWithPath: path)
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            }
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(accentColor)
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(accentColor.opacity(isDark ? 0.18 : 0.12))
-                            .clipShape(Capsule())
-                        }
-
-                        Button {
-                            dismissActionToast(toast.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
-                    .overlay(
-                        Capsule()
-                            .stroke(FlexokiPalette.subtleBorder(isDark: isDark), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(isDark ? 0.28 : 0.08), radius: 12, y: 4)
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
             ForEach(appState.toasts) { toast in
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -425,6 +368,19 @@ public struct MainSplitView: View {
                         Text(toast.message)
                             .font(.system(size: 12.5, weight: .medium))
                             .lineLimit(2)
+
+                        if let path = toast.path {
+                            Button("Reveal in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(accentColor)
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(accentColor.opacity(isDark ? 0.18 : 0.12))
+                            .clipShape(Capsule())
+                        }
 
                         Button {
                             appState.dismissToast(toast.id)
@@ -1032,46 +988,11 @@ public struct MainSplitView: View {
                 let pdfBytes = try await exporter.renderHTMLToPDF(html: html, appState: appState)
                 let targetURL = URL(fileURLWithPath: targetPath)
                 try pdfBytes.write(to: targetURL, options: .atomic)
-
-                showActionToast(
-                    "Exported \(filename)",
-                    kind: .success,
-                    revealFilePath: targetPath,
-                    duration: .seconds(6)
-                )
-            } else {
-                showActionToast(
-                    "Exported \(filename)",
-                    kind: .success,
-                    revealFilePath: targetPath,
-                    duration: .seconds(5)
-                )
             }
+            appState.showToast("Exported \(filename)", kind: .success, path: targetPath)
         } catch {
             appState.showToast("Export failed: \(error.localizedDescription)", kind: .error)
         }
-    }
-
-    private func showActionToast(
-        _ message: String,
-        kind: ToastItem.Kind,
-        revealFilePath: String? = nil,
-        duration: Duration = .seconds(5)
-    ) {
-        let toast = ActionToast(kind: kind, message: message, revealFilePath: revealFilePath)
-        actionToasts.append(toast)
-        if actionToasts.count > 3 {
-            actionToasts.removeFirst(actionToasts.count - 3)
-        }
-        let toastId = toast.id
-        Task { @MainActor in
-            try? await Task.sleep(for: duration)
-            dismissActionToast(toastId)
-        }
-    }
-
-    private func dismissActionToast(_ id: UUID) {
-        actionToasts.removeAll { $0.id == id }
     }
 
     private func toastIcon(_ kind: ToastItem.Kind) -> String {
