@@ -4,7 +4,7 @@ import SwiftUI
 import ViewerShared
 
 /// The assistant's presence: a wave that lies behind the composer all the time. While an answer is being
-/// made it runs fast and splits the light into all colors; otherwise it drifts in the two of the wallpaper.
+/// made it runs fast and splits the light into colors; otherwise it drifts and is clear.
 ///
 /// There are two pieces of glass. The wave is a lens of its own (`WaveLens`) and bends whatever is behind
 /// the window; the composer's glass, which is the system's, blurs and bends that once more. Glass also
@@ -12,7 +12,6 @@ import ViewerShared
 /// is behind it, and `BentLight` to the lamps of the room, which can be seen on an empty page too.
 struct GlassWave: NSViewRepresentable {
     let motion: WaveMotion
-    let palette: WallpaperPalette
     let isWorking: Bool
     /// The crest jumps whenever this changes.
     let stepCount: Int
@@ -25,7 +24,6 @@ struct GlassWave: NSViewRepresentable {
 
     func updateNSView(_ view: GlassWaveView, context: Context) {
         view.isDark = context.environment.colorScheme == .dark
-        view.palette = palette
         view.isStill = context.environment.accessibilityReduceMotion
         view.isWorking = isWorking
         view.stepCount = stepCount
@@ -40,7 +38,6 @@ struct GlassWave: NSViewRepresentable {
 /// again, which for something that never stops costs more than the wave itself.
 final class GlassWaveView: NSView {
     var isDark = false { didSet { if isDark != oldValue { draw() } } }
-    var palette: WallpaperPalette? { didSet { if palette != oldValue { draw() } } }
     var isStill = false { didSet { if isStill != oldValue { schedule() } } }
     var isWorking = false {
         didSet {
@@ -142,7 +139,7 @@ final class GlassWaveView: NSView {
     private func draw() {
         guard bounds.width > 1, bounds.height > 1 else { return }
         let ribbon = shape(at: .now)
-        let image = BentLight(ribbon: ribbon, palette: palette, isDark: isDark).image()
+        let image = BentLight(ribbon: ribbon, isDark: isDark).image()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         light.frame = bounds
@@ -375,8 +372,8 @@ private final class WaveLens {
             map.frame = CGRect(origin: .zero, size: bounds.size)
             map.contents = image
         }
-        // At rest the two colors of the wallpaper are enough.
-        layers[1].opacity = Float(0.3 + 0.7 * ribbon.energy)
+        // Clear glass at rest.
+        layers[1].opacity = Float(ribbon.energy)
     }
 }
 
@@ -386,21 +383,6 @@ private final class WaveLens {
 private struct BentLight {
     let ribbon: GlassRibbon
     let isDark: Bool
-    private let upper, lower: SIMD3<Double>
-
-    init(ribbon: GlassRibbon, palette: WallpaperPalette?, isDark: Bool) {
-        self.ribbon = ribbon
-        self.isDark = isDark
-        upper = Self.tint(palette?.primaryRgb, isDark: isDark)
-        lower = Self.tint(palette?.secondaryRgb, isDark: isDark)
-    }
-
-    /// Colors of a wallpaper are made for text and can be nearly black. Light has the same hue, but shines.
-    private static func tint(_ triplet: String?, isDark: Bool) -> SIMD3<Double> {
-        guard let (red, green, blue) = triplet.flatMap(WallpaperPalette.parseRgbTriplet) else { return .one }
-        let color = SIMD3(Double(red), Double(green), Double(blue)) / 255
-        return color * max(1, (isDark ? 0.95 : 0.85) / max(color.max(), 0.05))
-    }
 
     func image() -> CGImage? {
         ribbon.image(colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) { x in
@@ -429,24 +411,14 @@ private struct BentLight {
         let angle = 0.75 * across + 1.15 * cube * across * across + 0.9 * place.side + 0.8 * place.slope + fold
         let split = (isDark ? 0.10 : 0.17) + 0.07 * ribbon.energy + 0.13 * abs(across) + 0.05 * abs(place.slope)
         var light = SIMD3(lamps(angle - split), lamps(angle), lamps(angle + split)) * place.strength
+        // Clear at rest, and there is less of it. Light stands out more in the dark.
+        let rest = isDark ? 0.3 : 0.5
         let gray = SIMD3(repeating: light.sum() / 3)
-        light = (gray + (light - gray) * (0.55 + 0.75 * ribbon.energy))
+        light = (gray + (light - gray) * 1.3 * ribbon.energy) * (rest + (1 - rest) * ribbon.energy)
         light.clamp(lowerBound: .zero, upperBound: .one)
         // Along its skin one does not see through glass.
         let skin = pow(abs(across), 11) * (across > 0 ? 0.72 : 0.5) * place.strength * (0.5 + 0.5 * ribbon.energy)
-        let rainbow = isDark ? added(light) : taken(light, skin: skin)
-        let duotone = duotone(at: place, across: across, fold: fold)
-        return pixel((duotone + (rainbow - duotone) * ribbon.energy) * coverage)
-    }
-
-    /// The colors of the wallpaper, one along each edge. Between them it stays clear, because there one sees
-    /// what the lens bends.
-    private func duotone(at place: Place, across: Double, fold: Double) -> SIMD4<Double> {
-        let mix = smoothstep(-0.75, 0.75, across + 0.5 * fold + 0.25 * place.side)
-        let color = upper + (lower - upper) * mix
-        let edge = pow(abs(across), 1.5)
-        let opacity = ribbon.shore(place.x) * (0.55 + 0.45 * ribbon.near(place.x)) * (0.3 + 0.55 * edge)
-        return SIMD4(color * opacity, opacity)
+        return pixel((isDark ? added(light) : taken(light, skin: skin)) * coverage)
     }
 
     /// How bright the room is in one direction. On paper, which is white, only what is darker shows, and
