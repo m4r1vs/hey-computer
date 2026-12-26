@@ -2406,9 +2406,9 @@ impl Handle {
                 project_slug: normalized,
                 reply: tx,
             })
-            .map_err(|_| anyhow!("the assistant conductor stopped"))?;
+            .map_err(|_| anyhow!("Computer stopped."))?;
         rx.await
-            .map_err(|_| anyhow!("the assistant conductor dropped the reply"))?
+            .map_err(|_| anyhow!("Computer dropped the reply."))?
     }
 
     /// Attach a passive streaming observer (e.g. `hey-computer-viewer`) to an
@@ -2424,9 +2424,9 @@ impl Handle {
                     conversation_id,
                     reply: tx,
                 })
-                .map_err(|_| "the assistant conductor stopped".to_string())?;
+                .map_err(|_| "Computer stopped.".to_string())?;
             rx.await
-                .map_err(|_| "the assistant conductor dropped the attach reply".to_string())?
+                .map_err(|_| "Computer dropped the attach reply.".to_string())?
         };
         match try_route(&self.messages).await {
             Ok(res) => Ok(res),
@@ -2456,9 +2456,9 @@ impl Handle {
                 sink: None,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the question reply".to_string())?
+            .map_err(|_| "Computer dropped the question reply.".to_string())?
     }
 
     pub async fn thread_notify(
@@ -2479,9 +2479,9 @@ impl Handle {
                 cancel_rx,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_list(
@@ -2496,9 +2496,9 @@ impl Handle {
                 caller_turn_id,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_read(
@@ -2513,9 +2513,9 @@ impl Handle {
                 caller_turn_id,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_attach(
@@ -2530,9 +2530,9 @@ impl Handle {
                 caller_turn_id,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_send_message(
@@ -2551,9 +2551,9 @@ impl Handle {
                 caller_turn_id,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_check_inbox(
@@ -2566,9 +2566,9 @@ impl Handle {
                 caller_turn_id,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_cancel(
@@ -2585,9 +2585,9 @@ impl Handle {
                 caller_turn_id,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     pub async fn thread_wait_coding(
@@ -2606,9 +2606,9 @@ impl Handle {
                 cancel_rx,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     /// Wait up to `grace` for a task that `host_ask` started for the running
@@ -2636,9 +2636,9 @@ impl Handle {
                 cancel_rx,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     /// Delegate a multi-step phone-control task to a dedicated fast sub-agent
@@ -2656,9 +2656,9 @@ impl Handle {
                 cancel_rx,
                 reply: tx,
             })
-            .map_err(|_| "the assistant conductor stopped".to_string())?;
+            .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
-            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+            .map_err(|_| "Computer dropped the reply.".to_string())?
     }
 
     /// Run Stage 1 ultra-fast binary notification triage (`true`/`false`) in
@@ -2696,7 +2696,7 @@ impl Handle {
         {
             let _ = reply.send(Err((
                 FailReason::AgentDown,
-                "The assistant conductor stopped.".to_string(),
+                "Computer stopped.".to_string(),
             )));
         }
         rx
@@ -2942,7 +2942,7 @@ impl Handle {
                 {
                     return Ok(entry.turn_id);
                 }
-                return Err("the daemon is shutting down".to_string());
+                return Err("The daemon is shutting down.".to_string());
             }
         }
 
@@ -3281,14 +3281,14 @@ impl Handle {
                 store.finish_failed(
                     id,
                     FailReason::AgentDown,
-                    "the daemon is shutting down".to_string(),
+                    "The daemon is shutting down.".to_string(),
                     store::unix_timestamp_ms(),
                 );
             }
             deliver(
                 None,
                 ask,
-                Outcome::failed(FailReason::AgentDown, "the daemon is shutting down"),
+                Outcome::failed(FailReason::AgentDown, "The daemon is shutting down."),
                 None,
                 Vec::new(),
                 self.config.threads.fast_return_secs,
@@ -5437,38 +5437,38 @@ impl Conductor {
                     )));
                 }
                 Message::TagConversationProject { reply, .. } => {
-                    let _ = reply.send(Err(anyhow!("the daemon is shutting down")));
+                    let _ = reply.send(Err(anyhow!("The daemon is shutting down.")));
                 }
                 Message::Attach { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::AnswerNeedsAttention { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::ThreadNotify { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::ThreadList { reply, .. } | Message::ThreadRead { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::ThreadAttach { reply, .. } | Message::SendThreadNote { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::ThreadCheckInbox { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::ThreadCancel { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::ThreadWaitCoding { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::HostAskWait { wait, reply, .. } => {
                     self.cancel_host_task(&wait.task_id);
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::RunPhoneTask { reply, .. } => {
-                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                    let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
                 Message::FinishPhoneTask { .. }
                 | Message::FinishTriage { .. }
@@ -6132,12 +6132,12 @@ impl Conductor {
             let (reason, message) = if auth_failed {
                 (
                     FailReason::AgentError,
-                    "The assistant requires sign-in and is restarting.",
+                    "Computer requires sign-in and is restarting.",
                 )
             } else {
                 (
                     FailReason::AgentDown,
-                    "The assistant is draining and restarting.",
+                    "Computer is draining and restarting.",
                 )
             };
             self.fail_restricted_queue(reason, message);
@@ -6235,12 +6235,12 @@ impl Conductor {
                 let (reason, message) = if live.auth_failed {
                     (
                         FailReason::AgentError,
-                        "The assistant requires sign-in and is restarting.",
+                        "Computer requires sign-in and is restarting.",
                     )
                 } else {
                     (
                         FailReason::AgentDown,
-                        "The assistant is draining and restarting.",
+                        "Computer is draining and restarting.",
                     )
                 };
                 self.fail_restricted_queue(reason, message);
@@ -6355,7 +6355,7 @@ impl Conductor {
                         ask,
                         Outcome::failed(
                             FailReason::AgentDown,
-                            format!("Cannot start the assistant: {e:#}"),
+                            format!("Cannot start Computer: {e:#}"),
                         ),
                         display_profile,
                         false,
@@ -6450,7 +6450,7 @@ impl Conductor {
             let shown = self.display_profile_name(resolved.name.as_deref());
             self.finish_request(
                 ask,
-                Outcome::failed(FailReason::AgentDown, "the assistant exited"),
+                Outcome::failed(FailReason::AgentDown, "Computer exited."),
                 shown,
                 false,
                 Vec::new(),
@@ -7885,8 +7885,8 @@ impl Conductor {
             } = &end.outcome
                 && !detail.is_empty()
             {
-                end.outcome =
-                    Outcome::failed(FailReason::AgentDown, format!("{message} ({detail})"));
+                let base = message.trim_end_matches('.');
+                end.outcome = Outcome::failed(FailReason::AgentDown, format!("{base} ({detail})."));
             }
         }
 
@@ -10714,7 +10714,7 @@ impl Conductor {
         };
 
         if self.live.is_none() {
-            let _ = reply.send(Err("the assistant agent is not running".to_string()));
+            let _ = reply.send(Err("Computer is not running.".to_string()));
             return;
         }
 
@@ -10794,7 +10794,7 @@ impl Conductor {
             };
 
         let Some(live) = &self.live else {
-            let _ = reply.send(Err("the assistant agent exited".to_string()));
+            let _ = reply.send(Err("Computer exited.".to_string()));
             return;
         };
         let client = live.conn.client();
@@ -11502,7 +11502,7 @@ impl Conductor {
             self.schedule_restart_if_warm();
             let _ = reply.send(Err((
                 FailReason::AgentDown,
-                format!("Cannot start the assistant: {e:#}"),
+                format!("Cannot start Computer: {e:#}"),
             )));
             return;
         }
@@ -11545,10 +11545,7 @@ impl Conductor {
         };
 
         let Some(live) = &self.live else {
-            let _ = reply.send(Err((
-                FailReason::AgentDown,
-                "The assistant exited.".to_string(),
-            )));
+            let _ = reply.send(Err((FailReason::AgentDown, "Computer exited.".to_string())));
             return;
         };
         let client = live.conn.client();
@@ -12173,7 +12170,7 @@ impl Conductor {
         let Some(live) = &self.live else {
             return Err(Outcome::failed(
                 FailReason::AgentDown,
-                "the assistant is not running",
+                "Computer is not running.",
             ));
         };
         let mut updates: Vec<(&str, String)> = Vec::new();
@@ -12203,7 +12200,7 @@ impl Conductor {
             let Some(live) = &self.live else {
                 return Err(Outcome::failed(
                     FailReason::AgentDown,
-                    "the assistant is not running",
+                    "Computer is not running.",
                 ));
             };
             let res = live
@@ -12291,7 +12288,7 @@ impl Conductor {
         let (Some(live), Some(paths)) = (&self.live, &self.paths) else {
             return Err(Outcome::failed(
                 FailReason::AgentDown,
-                "the assistant is not running",
+                "Computer is not running.",
             ));
         };
         // MCP servers are written to `<agent_dir>/config/mcp_config.json` in
@@ -12346,7 +12343,7 @@ impl Conductor {
         let Some(session) = result.get("sessionId").and_then(Value::as_str) else {
             return Err(Outcome::failed(
                 FailReason::AgentError,
-                "the assistant opened a session without an id",
+                "Computer opened a session without an id.",
             ));
         };
         let session = session.to_string();
@@ -12433,7 +12430,7 @@ impl Conductor {
             );
             return Err(Outcome::failed(
                 FailReason::AgentError,
-                "the assistant has no active model available yet",
+                "Computer has no active model available yet.",
             ));
         }
         tracing::info!("session ready in {:.2} s", started.elapsed().as_secs_f64());
@@ -12468,7 +12465,7 @@ impl Conductor {
                 };
                 Outcome::failed(
                     FailReason::AgentDown,
-                    format!("The assistant exited ({detail})"),
+                    format!("Computer exited ({detail})."),
                 )
             }
             CallError::Timeout(after) => {
@@ -12482,7 +12479,7 @@ impl Conductor {
                 Outcome::failed(
                     FailReason::AgentDown,
                     format!(
-                        "The assistant did not answer {method} within {} s",
+                        "Computer did not answer {method} within {} s.",
                         after.as_secs()
                     ),
                 )
@@ -12792,7 +12789,7 @@ fn is_auth_required(error: &acp::RpcError) -> bool {
 fn agent_error_message(error: &acp::RpcError) -> String {
     if is_auth_required(error) {
         format!(
-            "The assistant is not signed in ({error}). Sign in once with an interactive `agy` \
+            "Computer is not signed in ({error}). Sign in once with an interactive `agy` \
              session, or run `agy acp --login`, then ask again."
         )
     } else {
@@ -14397,7 +14394,7 @@ async fn run_phone_subagent_prompt(
                 profile: display_profile.to_string(),
                 reused_session,
                 status: PhoneTaskStatus::Failed,
-                text: "The assistant exited while running the phone sub-agent.".to_string(),
+                text: "Computer exited while running the phone sub-agent.".to_string(),
                 duration_ms,
                 steps,
             },
@@ -14784,10 +14781,7 @@ async fn turn(
             Step::Responded(result) => break Ok(result),
             Step::Event(None) => {
                 return TurnEnd {
-                    outcome: Outcome::failed(
-                        FailReason::AgentDown,
-                        "The assistant exited in the middle of the request",
-                    ),
+                    outcome: Outcome::failed(FailReason::AgentDown, "Computer exited mid-request."),
                     tool_icons: icon_tracker.into_icons(),
                     status_notes: collect_notes(&out),
                     speech_started: out.speech_started,
@@ -15309,7 +15303,7 @@ async fn turn(
                     (
                         FailReason::Timeout,
                         format!(
-                            "The assistant ran for more than {} s and was stopped.",
+                            "Computer ran for more than {} s and was stopped.",
                             limit.as_secs_f64().round()
                         ),
                         true,
@@ -15327,7 +15321,7 @@ async fn turn(
                     (
                         FailReason::Denied,
                         format!(
-                            "The assistant attempted a denied tool (`{summary}`) {context} and was stopped."
+                            "Computer attempted a denied tool (`{summary}`) {context} and was stopped."
                         ),
                         true,
                     )
@@ -15426,10 +15420,7 @@ async fn turn(
             let tool_icons = icon_tracker.into_icons();
             let status_notes = collect_notes(&out);
             return TurnEnd {
-                outcome: Outcome::failed(
-                    FailReason::AgentDown,
-                    "The assistant exited in the middle of the request",
-                ),
+                outcome: Outcome::failed(FailReason::AgentDown, "Computer exited mid-request."),
                 tool_icons,
                 status_notes,
                 speech_started: out.speech_started,
@@ -15561,16 +15552,13 @@ async fn turn(
             Outcome::failed(
                 FailReason::Denied,
                 format!(
-                    "The assistant wanted to run `{}`, which {verb} on the deny list and cannot be run.",
+                    "Computer wanted to run `{}`, which {verb} on the deny list and cannot be run.",
                     denied.join("`, `")
                 ),
             )
         }
-        "refusal" => Outcome::failed(FailReason::AgentError, "The model refused to answer."),
-        _ => Outcome::failed(
-            FailReason::Empty,
-            "The assistant finished without an answer.",
-        ),
+        "refusal" => Outcome::failed(FailReason::AgentError, "Computer refused to answer."),
+        _ => Outcome::failed(FailReason::Empty, "Computer finished without an answer."),
     };
     TurnEnd {
         outcome,
@@ -15676,7 +15664,7 @@ pub async fn ask_once(
             Sink::Client(tx),
         )
         .map_err(|e| anyhow!(e))?;
-    let reply = rx.await.context("the conductor stopped")?;
+    let reply = rx.await.context("Computer stopped.")?;
     handle.shutdown();
     let _ = task.await;
     Ok(match reply {
@@ -21627,7 +21615,7 @@ done
 
         conductor.finish_request(
             ask,
-            Outcome::failed(FailReason::AgentDown, "Cannot start the assistant"),
+            Outcome::failed(FailReason::AgentDown, "Cannot start Computer"),
             None,
             false,
             Vec::new(),
@@ -21646,7 +21634,7 @@ done
 
         conductor.finish_request(
             ask,
-            Outcome::failed(FailReason::AgentDown, "Cannot start the assistant"),
+            Outcome::failed(FailReason::AgentDown, "Cannot start Computer"),
             None,
             false,
             Vec::new(),
@@ -22230,7 +22218,7 @@ done
             let ask = conductor.thread_queue.pop_front().unwrap();
             conductor.finish_request(
                 ask,
-                Outcome::failed(FailReason::AgentDown, "Cannot start the assistant"),
+                Outcome::failed(FailReason::AgentDown, "Cannot start Computer"),
                 None,
                 false,
                 Vec::new(),

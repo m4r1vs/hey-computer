@@ -33,7 +33,7 @@ impl From<CliPlatform> for Platform {
 #[derive(Debug, Parser)]
 #[command(
     name = "hey-computer-bridge",
-    about = "Strictly read-only WhatsApp and Signal bridge for hey-computer"
+    about = "Strictly read-only WhatsApp and Signal bridge for Hey Computer"
 )]
 struct Cli {
     /// Path to bridge.toml (default: ~/.config/hey-computer/bridge.toml).
@@ -154,7 +154,7 @@ enum PairPlatform {
     /// Link a read-only Signal secondary device via terminal QR code.
     Signal {
         /// Device label shown in Signal -> Linked Devices.
-        #[arg(long, default_value = "hey-computer")]
+        #[arg(long, default_value = "Hey Computer")]
         name: String,
     },
 }

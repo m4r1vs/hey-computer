@@ -91,10 +91,7 @@ fn a_daemon_that_is_not_running_is_a_notification_but_an_empty_request_is_not() 
     let (code, stderr, notified) = ask("down", &["what", "time", "is", "it"], b"");
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("not running"), "{stderr}");
-    assert!(
-        notified.contains("The assistant is not running"),
-        "{notified}"
-    );
+    assert!(notified.contains("Computer is not running"), "{notified}");
 
     // With --print the caller reads stderr; a missing daemon is still shown.
     let (code, _, notified) = ask("down-print", &["--print", "hello"], b"");
@@ -1648,10 +1645,7 @@ async fn ask_interrupt_speak_stop_and_positional_cancel_cli() {
         b"",
     );
     assert_eq!(code_notif, Some(1), "{stderr_notif}");
-    assert!(
-        notified.contains("The assistant is not running"),
-        "{notified}"
-    );
+    assert!(notified.contains("Computer is not running"), "{notified}");
 
     // 2. `hey-computer speak stop` works offline without flipping persisted `speak_enabled`.
     let dir = scratch("speak-stop-cancel");

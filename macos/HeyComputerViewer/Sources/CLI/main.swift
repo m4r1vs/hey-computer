@@ -21,21 +21,21 @@ private enum SocketExchangeError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .socketPathTooLong(let path):
-            return "Control socket path exceeds sockaddr_un limit: \(path)"
+            return "Hey Computer control socket path exceeds sockaddr_un limit: \(path)"
         case .socketCreateFailed(let code):
             return "Failed to create Unix socket (errno \(code))"
         case .connectFailed(let code):
-            return "Failed to connect to viewer control socket (errno \(code))"
+            return "Failed to connect to Hey Computer control socket (errno \(code))"
         case .writeFailed(let code):
-            return "Failed to write viewer control request (errno \(code))"
+            return "Failed to write Hey Computer control request (errno \(code))"
         case .readFailed(let code):
-            return "Failed to read viewer control reply (errno \(code))"
+            return "Failed to read Hey Computer control reply (errno \(code))"
         case .replyTooLong:
-            return "Viewer control reply exceeded \(ControlProtocol.maxReplyLineBytes) bytes"
+            return "Hey Computer control reply exceeded \(ControlProtocol.maxReplyLineBytes) bytes"
         case .unexpectedEOF:
-            return "Viewer control socket closed without reply"
+            return "Hey Computer control socket closed without reply"
         case .decodeFailed(let msg):
-            return "Failed to decode viewer control reply: \(msg)"
+            return "Failed to decode Hey Computer control reply: \(msg)"
         }
     }
 }
@@ -296,7 +296,7 @@ private func runCLI() -> Int32 {
         if reply.ok {
             return 0
         }
-        writeStderr("hey-computer-viewer: \(reply.error ?? "Viewer rejected request")")
+        writeStderr("hey-computer-viewer: \(reply.error ?? "Hey Computer rejected request")")
         return 1
     }
 
@@ -343,7 +343,7 @@ private func runCLI() -> Int32 {
         if reply.ok {
             return 0
         }
-        writeStderr("hey-computer-viewer: \(reply.error ?? "Viewer rejected open request")")
+        writeStderr("hey-computer-viewer: \(reply.error ?? "Hey Computer rejected open request")")
         return 1
     case .failure(let err):
         writeStderr("hey-computer-viewer: \(err.localizedDescription)")

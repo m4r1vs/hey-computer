@@ -1,12 +1,12 @@
 /* ==========================================================================
-   What a turn looks like around its answer, for the desktop viewers: the
-   prompt, the wave and the steps of a running turn, a question, and an end
+   What a turn looks like around its answer in the Hey Computer desktop shell:
+   the prompt, the wave and the steps of a running turn, a question, and an end
    without an answer.
 
-   The words and the motion of the wave come from turn.json, which the Android
-   app reads as well. The page carries it as <script type="application/json"
-   id="hc-turn-look">, because its policy lets it fetch nothing. The styles are
-   in turn.css. Nothing here knows the viewer that uses it.
+   The words come from copy.json (<script type="application/json" id="hc-copy">)
+   and the wave motion comes from turn.json (<script type="application/json"
+   id="hc-turn-look">), both shared across the desktop and Android apps because
+   the page's CSP lets it fetch nothing. The styles are in turn.css.
 
    Exports: window.HCTurn = { words, createPrompt, createProgress,
                               createQuestion, unlockQuestions, createCancelled,
@@ -16,8 +16,11 @@
 (function () {
   "use strict";
 
-  const look = JSON.parse(document.getElementById("hc-turn-look").textContent);
-  const words = look.words;
+  const copyEl = document.getElementById("hc-copy");
+  const copy = copyEl && copyEl.textContent ? JSON.parse(copyEl.textContent) : {};
+  const lookEl = document.getElementById("hc-turn-look");
+  const look = lookEl && lookEl.textContent ? JSON.parse(lookEl.textContent) : {};
+  const words = copy.turn || {};
   const waveLook = look.wave;
   const SVG_NS = "http://www.w3.org/2000/svg";
   const SAMPLE_PX = 3;
@@ -180,7 +183,7 @@
     function tick(now) {
       frame = null;
       if (!canvas.isConnected) {
-        // The viewer went on to another thread.
+        // The app moved on to another conversation.
         remove();
         return;
       }

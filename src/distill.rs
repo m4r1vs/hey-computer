@@ -832,7 +832,7 @@ fn build_distill_prompt_inner(
             changes are needed. Name a `READ-ONLY` entry that the turns show to be outdated there too, with \
             the text you suggest, because only the user can change it. And **NEVER edit `memory.md`, \
             `SKILL.md`, or any other file on disk** (do not run shell commands or file-write tools)—all \
-            proposed diffs are reviewed and applied manually by the user in the viewer.\n",
+            proposed diffs are reviewed and applied manually by the user in Hey Computer.\n",
         memory.target_max_chars,
         memory.max_chars,
         memory.combined_used_chars,

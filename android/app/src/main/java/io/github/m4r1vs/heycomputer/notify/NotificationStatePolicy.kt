@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.notify
 
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.NotificationAction
 
@@ -9,10 +10,10 @@ const val COMPLETED_CHANNEL_ID = "hey_computer_completed_turns"
 
 private const val NOTIFICATION_ID_BASE = 2000
 private const val NOTIFICATION_ID_SPAN = 1_000_000
-private const val DEFAULT_TITLE = "Hey Computer"
-private const val DEFAULT_LIVE_TEXT = "Thinking…"
-private const val QUESTION_TITLE = "Needs your reply"
-private const val QUESTION_CHIP_TEXT = "Reply?"
+private val DEFAULT_TITLE get() = SharedCopy.shared.brand.app
+private val DEFAULT_LIVE_TEXT get() = SharedCopy.shared.turn.thinking
+private val QUESTION_TITLE get() = SharedCopy.shared.turn.needsInput
+private val QUESTION_CHIP_TEXT get() = SharedCopy.shared.turn.needsInputShort
 private const val MAX_LIVE_TEXT_CHARS = 100
 private const val MAX_COPY_CHARS = 50_000
 private const val MAX_ELAPSED_HOURS = 999L
@@ -91,20 +92,8 @@ fun buildLiveContent(
     )
 }
 
-/** The words of `FailReason::headline` in `src/protocol.rs`. */
-fun failReasonTitle(reason: FailReason?): String = when (reason) {
-    FailReason.CANCELLED -> "Request cancelled"
-    FailReason.TIMEOUT -> "Request timed out"
-    FailReason.LIMIT_REACHED -> "Limit reached"
-    FailReason.AGENT_DOWN -> "The assistant is not running"
-    FailReason.KEYRING_LOCKED -> "Keyring is locked"
-    FailReason.AGENT_ERROR -> "The assistant refused the request"
-    FailReason.DENIED -> "Command refused"
-    FailReason.EMPTY -> "No answer"
-    FailReason.UNCONFIGURED -> "Automation is not set up"
-    FailReason.NETWORK_ERROR -> "Network error"
-    null -> "Request failed"
-}
+/** The words of `FailReason::headline` in `src/protocol.rs`, shared via `assets/copy.json`. */
+fun failReasonTitle(reason: FailReason?): String = SharedCopy.shared.fail.title(reason)
 
 /** The buttons under an answer, as the server sends them with one. */
 val ANSWER_ACTIONS = listOf(

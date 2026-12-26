@@ -76,6 +76,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
@@ -351,7 +352,6 @@ private fun OverlayComposer(
     val streaming = state as? OverlayUiState.Streaming
     var followUp by rememberSaveable(completed?.turnId) { mutableStateOf("") }
     val text = editing?.draftText ?: if (completed != null) followUp else ""
-    val isReply = completed != null || editing?.replyToTurnId != null
 
     Composer(
         text = text,
@@ -359,8 +359,7 @@ private fun OverlayComposer(
         placeholder = when {
             streaming?.isCancelling == true -> "Cancelling…"
             streaming != null -> "Keeps running when closed"
-            isReply -> "Ask a follow-up…"
-            else -> "Ask Hey Computer…"
+            else -> SharedCopy.shared.ask.placeholder
         },
         onSend = { onSubmitTyped(text) },
         onDictate = {
@@ -417,7 +416,7 @@ private fun NotEnrolledCard(
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Enroll this device with your Hey Computer server to use the voice assistant overlay.",
+            text = "Enroll this device with your Hey Computer server to use the voice overlay.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -614,7 +613,7 @@ private fun LocalActionConfirmedCard(
                 onClick = onSendToAssistant,
                 shapes = ButtonDefaults.shapes(),
             ) {
-                Text(text = "Send to assistant")
+                Text(text = "Send to Computer")
             }
         }
     }

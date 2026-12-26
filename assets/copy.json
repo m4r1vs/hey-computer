@@ -1,0 +1,92 @@
+{
+  "brand": {
+    "app": "Hey Computer",
+    "ai": "Computer",
+    "windowTitleWith": "Hey Computer — {title}"
+  },
+  "ask": {
+    "action": "Ask Computer",
+    "placeholder": "Ask Computer…",
+    "queuePlaceholder": "Queue follow-up…",
+    "emptySubtitle": "Ask a question below to start a new conversation."
+  },
+  "sections": {
+    "conversations": "Conversations",
+    "activeConversations": "Active Conversations",
+    "projects": "Projects",
+    "schedules": "Schedules",
+    "memory": "Memory",
+    "coding": "Coding",
+    "codingSessions": "Coding Sessions"
+  },
+  "schedules": {
+    "pause": "Pause",
+    "paused": "Paused",
+    "resume": "Resume",
+    "resumed": "Resumed",
+    "delete": "Delete",
+    "deleted": "Deleted",
+    "managedPauseHint": "Managed in config — pause instead of deleting"
+  },
+  "thinking": {
+    "deep": "Pondering hard…",
+    "carbon": "Diving deep into this rabbit hole…"
+  },
+  "turn": {
+    "thinking": "Thinking…",
+    "streaming": "Streaming…",
+    "queued": "Queued…",
+    "resuming": "Resuming…",
+    "retrying": "Retrying with deep profile…",
+    "waitingForInput": "Waiting for your input",
+    "waitingForCoding": "Waiting for coding session…",
+    "oneStep": "1 step",
+    "steps": "{n} steps",
+    "showSteps": "Show steps",
+    "hideSteps": "Hide steps",
+    "needsInput": "Needs your input",
+    "needsInputShort": "Input?",
+    "question": "Question",
+    "yes": "Yes",
+    "no": "No",
+    "answerHint": "Type your answer…",
+    "otherAnswerHint": "Or type another answer…",
+    "sendAnswer": "Send answer",
+    "copyAnswer": "Copy answer",
+    "cancelled": "Cancelled",
+    "failed": "Could not answer",
+    "failedDetail": "Computer could not complete this request.",
+    "refused": "Refused commands",
+    "noOutput": "(no output)"
+  },
+  "fail": {
+    "cancelled": "Request cancelled",
+    "timeout": "Request timed out",
+    "limitReached": "Limit reached",
+    "agentDown": "Computer is not running",
+    "keyringLocked": "Keyring is locked",
+    "agentError": "Computer refused the request",
+    "denied": "Command refused",
+    "empty": "No answer",
+    "unconfigured": "Automation is not set up",
+    "networkError": "Network error",
+    "unknown": "Request failed"
+  },
+  "status": {
+    "connected": "Connected",
+    "connecting": "Connecting…",
+    "offline": "Offline",
+    "revoked": "Revoked",
+    "error": "Error"
+  },
+  "empty": {
+    "conversations": "No conversations yet",
+    "projects": "No projects found",
+    "schedules": "No schedules configured",
+    "codingSessions": "No coding sessions"
+  },
+  "coding": {
+    "takeover": "Takeover from Computer",
+    "handback": "Handback to Computer"
+  }
+}

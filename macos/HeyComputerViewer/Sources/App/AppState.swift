@@ -17,11 +17,11 @@ public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .threads: return "Threads"
-        case .projects: return "Projects"
-        case .schedules: return "Schedules"
-        case .memory: return "Memory"
-        case .coding: return "Coding"
+        case .threads: return SharedCopy.fallback.sections.conversations
+        case .projects: return SharedCopy.fallback.sections.projects
+        case .schedules: return SharedCopy.fallback.sections.schedules
+        case .memory: return SharedCopy.fallback.sections.memory
+        case .coding: return SharedCopy.fallback.sections.coding
         }
     }
 
@@ -194,6 +194,7 @@ public final class AppState {
     public let bridge: BridgeClient
     public let themeManager: ThemeManager
     public let notifications: NotificationService
+    public var copy: SharedCopy = .fallback
 
     /// Whether it belongs to the floating prompt instead of the window.
     public let isPrompt: Bool
@@ -232,7 +233,7 @@ public final class AppState {
     public var memoryDirty: Bool = false
     public var codingSessions: [CodingSessionItem] = []
     public var status: BridgeStatus = BridgeStatus()
-    public var windowTitle: String = "Ask Computer"
+    public var windowTitle: String = SharedCopy.fallback.brand.app
     public var isLoading: Bool = false
     public var isBooted: Bool = false
     public var isWindowVisible: Bool = false
@@ -260,10 +261,7 @@ public final class AppState {
 
     // Composer state
     public var composerText: String = ""
-    public var profileThinkingLabels: [String: String] = [
-        "carbon": "Diving deep into this rabbit hole...",
-        "deep": "Pondering Hard…",
-    ]
+    public var profileThinkingLabels: [String: String] = SharedCopy.fallback.defaultThinkingLabels
     public var selectedProjectSlug: String?
     public var attachments: [ComposerAttachment] = []
     public var composerFocusTrigger: Int = 0
@@ -302,6 +300,11 @@ public final class AppState {
         self.themeManager = themeManager
         self.notifications = notifications
         self.ipcToken = Self.generateRandomHexToken(byteCount: 32)
+        let loadedCopy = CanvasAssetResolver.sharedCopyData(bootAssetsDir: nil)
+            .flatMap { try? SharedCopy(data: $0) } ?? .fallback
+        self.copy = loadedCopy
+        self.windowTitle = loadedCopy.brand.app
+        self.profileThinkingLabels = loadedCopy.defaultThinkingLabels
 
         self.themeManager.onThemeChanged = { [weak self] themePayload, palettePayload in
             guard let self else { return }
@@ -373,7 +376,7 @@ public final class AppState {
                 self.isBooted = true
             } catch {
                 self.isBooted = false
-                self.showToast("Bridge startup failed: \(error.localizedDescription)", kind: .error)
+                self.showToast("Could not connect to Hey Computer: \(error.localizedDescription)", kind: .error)
             }
             await self.refreshStatus()
             await self.loadHistory(query: self.recallQuery)
@@ -384,8 +387,15 @@ public final class AppState {
     }
 
     private func applyBootPayload(_ payload: BootPayload) {
+        if let copyData = CanvasAssetResolver.sharedCopyData(bootAssetsDir: payload.assetsDir),
+           let loaded = try? SharedCopy(data: copyData)
+        {
+            copy = loaded
+        }
         if !payload.profileThinkingLabels.isEmpty {
             profileThinkingLabels = payload.profileThinkingLabels
+        } else {
+            profileThinkingLabels = copy.defaultThinkingLabels
         }
         if let history = payload.history {
             historyFeed = history
@@ -633,7 +643,7 @@ public final class AppState {
             )
             historyFeed = feed
         } catch {
-            showToast("Failed to load history: \(error.localizedDescription)", kind: .error)
+            showToast("Failed to load conversations: \(error.localizedDescription)", kind: .error)
         }
     }
 
@@ -706,7 +716,7 @@ public final class AppState {
                 "html": .string(html),
             ])
         } catch {
-            showToast("Failed to open markdown file: \(error.localizedDescription)", kind: .error)
+            showToast("Failed to open Markdown file: \(error.localizedDescription)", kind: .error)
         }
     }
 
@@ -725,10 +735,10 @@ public final class AppState {
         if let projectSlug {
             selectedProjectSlug = projectSlug
         }
-        updateWindowTitle("Ask Computer")
+        updateWindowTitle("")
         dispatchCanvasEvent("clear_canvas", payload: [
-            "title": .string("Ask Computer"),
-            "subtitle": .string("Ask a question below to start a new thread."),
+            "title": .string(copy.brand.app),
+            "subtitle": .string(copy.ask.emptySubtitle),
         ])
         if focusComposer {
             triggerComposerFocus()
@@ -967,7 +977,7 @@ public final class AppState {
     private func reportLost(_ message: String) {
         Task {
             _ = await notifications.present(
-                PresentNotificationRequest(title: "Your request did not get through", body: message)
+                PresentNotificationRequest(title: "Request didn't reach Computer", body: message)
             )
         }
     }
@@ -1053,7 +1063,7 @@ public final class AppState {
             if denied {
                 let reason = res?["denyReason"]?.stringValue
                     ?? res?["deny_reason"]?.stringValue
-                    ?? "Execution denied by permissions.deny"
+                    ?? "Execution blocked by safety policy"
                 var evPayload: [String: AnyCodable] = [
                     "ok": .bool(false),
                     "denied": .bool(true),
@@ -1306,9 +1316,9 @@ public final class AppState {
                 thread.projectSlug = slug
                 activeThread = thread
             }
-            showToast(slug.map { "Tagged thread with project \($0)" } ?? "Cleared project tag", kind: .success)
+            showToast(slug.map { "Tagged conversation with project \($0)" } ?? "Cleared project tag", kind: .success)
         } catch {
-            showToast("Failed to update thread project: \(error.localizedDescription)", kind: .error)
+            showToast("Failed to update conversation project: \(error.localizedDescription)", kind: .error)
         }
     }
 
@@ -1371,7 +1381,15 @@ public final class AppState {
                 "target": .string(target),
                 "action": .string(action),
             ])
-            let msg = res?["message"]?.stringValue ?? "Schedule \(action) triggered for \(target)"
+            let fallbackMsg: String
+            switch action.lowercased() {
+            case "pause": fallbackMsg = "Schedule \(target) \(copy.schedules.paused.lowercased())"
+            case "resume": fallbackMsg = "Schedule \(target) \(copy.schedules.resumed.lowercased())"
+            case "delete": fallbackMsg = "Schedule \(target) \(copy.schedules.deleted.lowercased())"
+            case "run": fallbackMsg = "Schedule \(target) started"
+            default: fallbackMsg = "Schedule \(target) updated"
+            }
+            let msg = res?["message"]?.stringValue ?? fallbackMsg
             showToast(msg, kind: .success)
             await loadSchedules()
             if selectedSchedule?.summary.name == target || selectedSchedule.map({ String($0.summary.id) }) == target {
@@ -1450,7 +1468,7 @@ public final class AppState {
         }
         do {
             _ = try await bridge.send(command: "coding_action", fields: fields)
-            showToast("Handed coding session \(sessionId) back to agent", kind: .success)
+            showToast("Handed coding session \(sessionId) back to \(copy.brand.ai)", kind: .success)
             await loadCodingSessions()
         } catch {
             showToast("Handback failed: \(error.localizedDescription)", kind: .error)
@@ -1844,7 +1862,7 @@ public final class AppState {
             ?? activeConversationId
 
         guard let targetId else {
-            showToast("No active thread ID", kind: .info)
+            showToast("No active conversation ID", kind: .info)
             return
         }
 
@@ -2002,7 +2020,7 @@ public final class AppState {
                 !$0.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }) {
                 let title = thread.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (turn.markdown, title.isEmpty ? "Ask Computer" : title)
+                return (turn.markdown, title.isEmpty ? copy.brand.app : title)
             }
         }
         if let doc = standaloneMarkdown {
@@ -2270,10 +2288,7 @@ public final class AppState {
     }
 
     private func updateWindowTitle(_ subtitle: String) {
-        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = (trimmed.isEmpty || trimmed == "Ask Computer")
-            ? "Ask Computer"
-            : "Ask Computer — \(trimmed)"
+        let title = copy.windowTitle(subtitle)
         windowTitle = title
         onWindowCommand?(.setTitle(title))
     }

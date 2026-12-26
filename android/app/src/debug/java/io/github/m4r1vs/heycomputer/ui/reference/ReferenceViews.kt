@@ -311,7 +311,7 @@ private val HISTORY = listOf(
         "2 hours ago",
         "Turn the living room lights off at eleven",
         "",
-        error = "The assistant did not answer within 10 minutes.",
+        error = "Computer did not answer within 10 minutes.",
     ),
     historyItem(
         303L,
@@ -436,14 +436,14 @@ internal fun mainViews(): Map<String, MainReference> {
         "thread-thinking" to live(ActiveTurnSnapshot(turnId = THREAD + 1, conversationId = THREAD, promptText = PROMPT)),
         "thread-question" to live(
             RUNNING.copy(
-                progressStatus = "Waiting for your answer",
+                progressStatus = "Waiting for your input",
                 streamedMarkdown = "",
                 pendingQuestion = question(QuestionKind.YES_NO),
             ),
         ),
         "thread-question-open" to live(
             RUNNING.copy(
-                progressStatus = "Waiting for your answer",
+                progressStatus = "Waiting for your input",
                 streamedMarkdown = "",
                 pendingQuestion = question(QuestionKind.OPEN),
             ),
@@ -461,7 +461,7 @@ internal fun mainViews(): Map<String, MainReference> {
                         PROMPT,
                         "",
                         TurnStatus.FAILED,
-                        error = "The assistant did not answer within 10 minutes.",
+                        error = "Computer did not answer within 10 minutes.",
                     ) +
                     turn(THREAD + 2, "Try again, please", "", TurnStatus.QUEUED),
             ),
@@ -590,7 +590,7 @@ internal val NOTIFICATIONS: Map<String, (TurnNotificationManager) -> Unit> = map
         notifiedTurn.value = RUNNING.copy(
             isStreaming = false,
             failReason = FailReason.TIMEOUT,
-            errorMessage = "The assistant did not answer within 10 minutes.",
+            errorMessage = "Computer did not answer within 10 minutes.",
         )
     },
     "notification-question" to { manager ->

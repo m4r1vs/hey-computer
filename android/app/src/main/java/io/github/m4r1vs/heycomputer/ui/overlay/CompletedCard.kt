@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 
 @Composable
@@ -45,7 +46,7 @@ internal fun CompletedCard(
         Spacer(modifier = Modifier.height(8.dp))
 
         MarkdownContainer(
-            markdown = state.answerMarkdown.ifEmpty { "(Empty response)" },
+            markdown = state.answerMarkdown.ifEmpty { SharedCopy.shared.fail.empty },
             streaming = false,
             maxHeight = maxContentHeight,
             onOpenLink = onOpenLink,

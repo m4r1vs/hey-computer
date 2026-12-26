@@ -1135,9 +1135,9 @@ async fn run_agent_job(
         }
         Ok(Reply::Failed {
             reason, message, ..
-        }) => AgentJobResult::Failed(format!("{reason:?}: {message}")),
+        }) => AgentJobResult::Failed(format!("{}: {message}", reason.headline())),
         Ok(other) => AgentJobResult::Failed(format!("unexpected reply: {other:?}")),
-        Err(_) => AgentJobResult::Failed("the conductor stopped".to_string()),
+        Err(_) => AgentJobResult::Failed("Computer stopped.".to_string()),
     }
 }
 

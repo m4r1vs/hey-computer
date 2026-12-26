@@ -302,22 +302,22 @@ async fn probe_agy(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
     let (state, summary, action_kind) = match st.agent {
         AgentState::Ready => (
             IntegrationState::Ok,
-            "Agent warm and ready".to_string(),
+            "Computer warm and ready".to_string(),
             IntegrationActionKind::AgyLogin,
         ),
         AgentState::Starting => (
             IntegrationState::Warn,
-            "Agent starting".to_string(),
+            "Computer starting".to_string(),
             IntegrationActionKind::AgyLogin,
         ),
         AgentState::Locked => (
             IntegrationState::AuthRequired,
-            "Keyring locked; authentication required".to_string(),
+            "Keyring locked; sign-in required".to_string(),
             IntegrationActionKind::AgyLogin,
         ),
         AgentState::Down => (
             IntegrationState::Offline,
-            "Agent stopped or authentication required".to_string(),
+            "Computer stopped or sign-in required".to_string(),
             IntegrationActionKind::AgyLogin,
         ),
     };

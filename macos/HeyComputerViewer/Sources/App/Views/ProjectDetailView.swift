@@ -9,7 +9,7 @@ public struct ProjectDetailView: View {
         case hub = "Hub"
         case subpages = "Subpages"
         case memory = "Memory"
-        case threads = "Threads"
+        case threads = "Conversations"
         case coding = "Coding"
 
         var id: String { rawValue }
@@ -61,16 +61,16 @@ public struct ProjectDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Projects")
+                    Text(appState.copy.sections.projects)
                         .font(.system(size: 26, weight: .bold))
-                    Text("Select a project from the sidebar to inspect its hub, subpages, durable memory, threads, and live coding sessions.")
+                    Text("Select a project from the sidebar to inspect its hub, subpages, memory, conversations, and live coding sessions.")
                         .font(.system(size: 13.5))
                         .foregroundStyle(.secondary)
                 }
 
                 if appState.projects.isEmpty {
                     ContentUnavailableView(
-                        "No Projects Loaded",
+                        "No Projects Found",
                         systemImage: "folder",
                         description: Text("Projects discovered from your Obsidian vault appear here.")
                     )
@@ -95,7 +95,7 @@ public struct ProjectDetailView: View {
                                         .foregroundStyle(.secondary)
 
                                     HStack(spacing: 12) {
-                                        Label("\(project.threadCount) threads", systemImage: "bubble.left")
+                                        Label(project.threadCount == 1 ? "1 conversation" : "\(project.threadCount) conversations", systemImage: "bubble.left")
                                         if project.activeCodingCount > 0 {
                                             Label("\(project.activeCodingCount) coding", systemImage: "terminal")
                                                 .foregroundStyle(FlexokiPalette.semanticCyan(isDark: isDark))
@@ -207,7 +207,7 @@ public struct ProjectDetailView: View {
                     Button {
                         appState.startNewThread(projectSlug: detail.summary.slug, focusComposer: true)
                     } label: {
-                        Label("New Thread", systemImage: "square.and.pencil")
+                        Label("New Conversation", systemImage: "square.and.pencil")
                             .font(.system(size: 12, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -221,7 +221,7 @@ public struct ProjectDetailView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Reload project")
+                    .help("Refresh project")
                 }
             }
 
@@ -229,7 +229,7 @@ public struct ProjectDetailView: View {
                 Text("Hub").tag(ProjectSubTab.hub)
                 Text("Subpages (\(detail.subpages.count))").tag(ProjectSubTab.subpages)
                 Text("Memory").tag(ProjectSubTab.memory)
-                Text("Threads (\(detail.threads.count))").tag(ProjectSubTab.threads)
+                Text("Conversations (\(detail.threads.count))").tag(ProjectSubTab.threads)
                 Text("Coding (\(detail.codingSessions.count))").tag(ProjectSubTab.coding)
             }
             .pickerStyle(.segmented)
@@ -384,9 +384,9 @@ public struct ProjectDetailView: View {
         Group {
             if detail.threads.isEmpty {
                 ContentUnavailableView(
-                    "No Threads Tagged",
+                    "No Conversations Tagged",
                     systemImage: "bubble.left.and.text.bubble.right",
-                    description: Text("Start a new thread in \(detail.summary.slug) or tag an existing thread from the toolbar.")
+                    description: Text("Start a new conversation in \(detail.summary.slug) to see it here.")
                 )
             } else {
                 ScrollView {

@@ -8,6 +8,7 @@ import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
 import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
@@ -816,7 +817,7 @@ class AssistantOverlayController(
                     draftText = snapshot.promptText,
                     conversationId = snapshot.conversationId,
                     replyToTurnId = pendingReplyToTurnId,
-                    infoBanner = "Cancelled",
+                    infoBanner = SharedCopy.shared.turn.cancelled,
                 )
             }
 
@@ -824,7 +825,7 @@ class AssistantOverlayController(
                 (!snapshot.isStreaming && !snapshot.isCompleted && snapshot.errorMessage != null) -> {
                 cancelSpeechAndDownload()
                 _uiState.value = OverlayUiState.Error(
-                    title = failReasonTitle(snapshot.failReason),
+                    title = SharedCopy.shared.fail.title(snapshot.failReason),
                     detail = snapshot.errorMessage ?: "Request failed.",
                     isRevoked = false,
                     retryPrompt = snapshot.promptText.ifBlank { null },
@@ -960,20 +961,6 @@ class AssistantOverlayController(
 
     private fun defaultLanguageTag(): String =
         defaultSpeechLanguages().first()
-
-    private fun failReasonTitle(reason: FailReason?): String = when (reason) {
-        FailReason.TIMEOUT -> "Timed out"
-        FailReason.LIMIT_REACHED -> "Limit reached"
-        FailReason.AGENT_DOWN -> "Assistant offline"
-        FailReason.KEYRING_LOCKED -> "Keyring locked"
-        FailReason.AGENT_ERROR -> "Assistant error"
-        FailReason.DENIED -> "Request denied"
-        FailReason.EMPTY -> "Empty response"
-        FailReason.UNCONFIGURED -> "Server unconfigured"
-        FailReason.NETWORK_ERROR -> "Network error"
-        FailReason.CANCELLED -> "Cancelled"
-        null -> "Request failed"
-    }
 
     private companion object {
         const val NO_MATCH_BANNER = "Didn't catch that — tap mic or type"

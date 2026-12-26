@@ -93,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.control.PhonePermissionsStatus
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.theme.successColor
 import kotlinx.coroutines.delay
 import io.github.m4r1vs.heycomputer.data.UrlNormalizer
@@ -298,7 +299,7 @@ fun SetupScreen(
 
                         if (showManualEntry) {
                             Text(
-                                text = "Mint a single-use mobile token on your server with:\nhey-computer server enroll-token --name \"S24 Ultra\" --role mobile",
+                                text = "Mint a single-use mobile token on your server with:\nhey-computer server enroll-token --name \"My Phone\" --role mobile",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -474,17 +475,15 @@ fun SetupScreen(
                                         val status = if (whoami.isSuccess) repository.fetchStatus() else null
                                         isTestingConnection = false
                                         whoami.onSuccess { device ->
+                                            val role = device.role.name.lowercase(Locale.ROOT)
                                             val statusSummary = status?.getOrNull()?.let { s ->
-                                                " | agent=${s.agent.name.lowercase(Locale.ROOT)}, " +
-                                                    "active=${s.activeThreads.size}, " +
-                                                    "queued=${s.queuedThreads}, " +
-                                                    "attention=${s.needsAttentionCount}, " +
-                                                    "handled=${s.handled}"
+                                                " · ${SharedCopy.shared.brand.ai} ${s.agent.name.lowercase(Locale.ROOT)}, " +
+                                                    "${s.activeThreads.size} active, " +
+                                                    "${s.queuedThreads} queued"
                                             } ?: status?.exceptionOrNull()?.let { err ->
-                                                " | status error: ${err.message}"
+                                                " · status unavailable: ${err.message}"
                                             }.orEmpty()
-                                            testResult = "/v1/whoami ok: ${device.name} " +
-                                                "(${device.role.name.lowercase(Locale.ROOT)}, online=${device.online})$statusSummary"
+                                            testResult = "Connected as ${device.name} ($role)$statusSummary"
                                             testIsError = false
                                         }.onFailure { err ->
                                             testResult = err.message ?: "Connection check failed"
@@ -550,7 +549,7 @@ fun SetupScreen(
                 }
             }
 
-            // Card 2: Galaxy S24 Ultra Readiness Checklist
+            // Card 2: Device Readiness Checklist
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = ShapeDefaults.ExtraLarge,
@@ -568,7 +567,7 @@ fun SetupScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Galaxy S24 Ultra Readiness",
+                            text = "Device Readiness",
                             style = MaterialTheme.typography.titleLarge,
                         )
                         IconButton(onClick = onRefreshReadiness) {
@@ -579,15 +578,15 @@ fun SetupScreen(
                         }
                     }
 
-                    // 1. Enrolled & mTLS Connected
+                    // 1. Server Connection
                     val mTlsReady = enrollmentState.isEnrolled && connectionState is WsConnectionState.Connected
                     val mTlsWarning = enrollmentState.isEnrolled && !mTlsReady
                     ReadinessItem(
                         icon = Icons.Rounded.Security,
-                        title = "Enrolled & mTLS Connected",
+                        title = "Server Connection",
                         status = when {
-                            mTlsReady -> "Connected"
-                            enrollmentState.revoked -> "Revoked"
+                            mTlsReady -> SharedCopy.shared.status.connected
+                            enrollmentState.revoked -> SharedCopy.shared.status.revoked
                             mTlsWarning -> connectionStatusLabel(connectionState)
                             else -> "Not enrolled"
                         },
@@ -602,7 +601,7 @@ fun SetupScreen(
                     ReadinessItem(
                         icon = Icons.Rounded.Mic,
                         title = "Microphone Permission",
-                        status = if (hasMicPermission) "Granted (RECORD_AUDIO)" else "Needed for voice input",
+                        status = if (hasMicPermission) "Granted" else "Needed for voice input",
                         state = if (hasMicPermission) CheckState.OK else CheckState.PENDING,
                         action = if (!hasMicPermission) {
                             {
@@ -636,14 +635,14 @@ fun SetupScreen(
                         },
                     )
 
-                    // 4. Live Updates / Now Bar
+                    // 4. Live Updates
                     ReadinessItem(
                         icon = Icons.Rounded.NotificationsActive,
-                        title = "Live Updates / Now Bar",
+                        title = "Live Updates",
                         status = if (permissionsStatus.promotedNotificationsAllowed) {
                             "Allowed"
                         } else {
-                            "Enable for Dynamic Island / Now Bar live progress"
+                            "Enable for live progress on the lock screen and status bar"
                         },
                         state = if (permissionsStatus.promotedNotificationsAllowed) CheckState.OK else CheckState.PENDING,
                         action = {
@@ -659,7 +658,7 @@ fun SetupScreen(
                         title = "Default Digital Assistant",
                         status = if (isDefaultAssistant) "Hey Computer is active" else "Not set as default",
                         state = if (isDefaultAssistant) CheckState.OK else CheckState.PENDING,
-                        detail = "Samsung Galaxy: Settings → Advanced features → Side button → Long press → Digital assistant",
+                        detail = "Set Hey Computer as your default digital assistant to launch it from the side button or corner swipe.",
                         action = {
                             FilledTonalButton(onClick = { openVoiceInputSettings(context) }) {
                                 Text("Open Settings")
@@ -786,7 +785,7 @@ fun SetupScreen(
                                 }
 
                                 Text(
-                                    text = "Regional units (Celsius/metric) stay preserved; Android speech tags strip -u-* extensions automatically.",
+                                    text = "Regional units (Celsius/metric) stay preserved.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -959,7 +958,7 @@ fun SetupScreen(
                         icon = Icons.Rounded.Alarm,
                         title = "Clock & Alarms",
                         status = if (permissionsStatus.clockReady) {
-                            "Ready (SET_ALARM)"
+                            "Ready"
                         } else {
                             "No clock app resolved"
                         },
@@ -1091,7 +1090,7 @@ fun SetupScreen(
             onDismissRequest = { showUnenrollDialog = false },
             title = { Text("Unenroll this device?") },
             text = {
-                Text("This deletes the client certificate and key from AndroidKeyStore and disconnects from the server. You will need a new enrollment token to reconnect.")
+                Text("This removes this device's credentials and disconnects from the server. You will need a new enrollment token to reconnect.")
             },
             confirmButton = {
                 Button(
@@ -1449,29 +1448,30 @@ internal fun WsStatusBadge(
     connectionState: WsConnectionState,
     modifier: Modifier = Modifier,
 ) {
+    val status = SharedCopy.shared.status
     val (label, dotColor, containerColor) = when (connectionState) {
         is WsConnectionState.Connected -> Triple(
-            "Connected",
+            status.connected,
             successColor,
             MaterialTheme.colorScheme.secondaryContainer,
         )
         WsConnectionState.Connecting -> Triple(
-            "Connecting",
+            status.connecting,
             MaterialTheme.colorScheme.tertiary,
             MaterialTheme.colorScheme.tertiaryContainer,
         )
         WsConnectionState.Revoked -> Triple(
-            "Revoked",
+            status.revoked,
             MaterialTheme.colorScheme.error,
             MaterialTheme.colorScheme.errorContainer,
         )
         is WsConnectionState.Error -> Triple(
-            "Error",
+            status.error,
             MaterialTheme.colorScheme.error,
             MaterialTheme.colorScheme.errorContainer,
         )
         WsConnectionState.Disconnected -> Triple(
-            "Offline",
+            status.offline,
             MaterialTheme.colorScheme.onSurfaceVariant,
             MaterialTheme.colorScheme.surfaceContainerHighest,
         )
@@ -1521,14 +1521,16 @@ internal fun ConnectionProblemBadge(connectionState: WsConnectionState) {
 
 private const val CONNECTION_GRACE_MS = 1_500L
 
-private fun connectionStatusLabel(connectionState: WsConnectionState): String =
-    when (connectionState) {
-        is WsConnectionState.Connected -> "Connected"
-        WsConnectionState.Connecting -> "Connecting…"
-        WsConnectionState.Revoked -> "Revoked"
-        is WsConnectionState.Error -> "Error: ${connectionState.message}"
-        WsConnectionState.Disconnected -> "Disconnected"
+private fun connectionStatusLabel(connectionState: WsConnectionState): String {
+    val status = SharedCopy.shared.status
+    return when (connectionState) {
+        is WsConnectionState.Connected -> status.connected
+        WsConnectionState.Connecting -> status.connecting
+        WsConnectionState.Revoked -> status.revoked
+        is WsConnectionState.Error -> "${status.error}: ${connectionState.message}"
+        WsConnectionState.Disconnected -> status.offline
     }
+}
 
 private fun formatDateTime(epochMs: Long): String {
     if (epochMs <= 0L) return "Unknown"

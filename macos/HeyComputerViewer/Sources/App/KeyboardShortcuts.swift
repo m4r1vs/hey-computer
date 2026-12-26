@@ -43,7 +43,7 @@ public enum ViewerShortcutRegistry {
         "Close active modal overlay or sheet (Shortcuts, Export, Snippet Confirmation)",
         "Close the sidebar",
         "Close the floating Find bar",
-        "Hide the viewer window",
+        "Hide the Hey Computer window",
     ]
 
     public static let sections: [ViewerShortcutSection] = [
@@ -106,7 +106,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "search-recall",
                     keys: ["⌘K"],
-                    description: "Open sidebar and focus FTS5 Recall search",
+                    description: "Open sidebar and focus conversation search",
                     platforms: "macOS"
                 ),
             ]
@@ -123,7 +123,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "action-new-thread",
                     keys: ["⌘N"],
-                    description: "Start a new conversation thread",
+                    description: "Start a new conversation",
                     platforms: "macOS"
                 ),
                 ViewerShortcutItem(
@@ -139,7 +139,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "action-copy-id",
                     keys: ["#"],
-                    description: "Copy active thread / turn ID (#<id>)"
+                    description: "Copy active conversation / turn ID (#<id>)"
                 ),
                 ViewerShortcutItem(
                     id: "action-save-vault",
@@ -149,7 +149,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "action-export",
                     keys: ["Ctrl+e", "⌘E"],
-                    description: "Export answer or thread (.md / .txt / .html / .pdf)"
+                    description: "Export answer or conversation (.md / .txt / .html / .pdf)"
                 ),
                 ViewerShortcutItem(
                     id: "action-toggle-turn-info",
@@ -169,7 +169,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "action-hide-window",
                     keys: ["q", "Ctrl+q", "Ctrl+w"],
-                    description: "Hide viewer window (Normal mode; Ctrl+w deletes word in inputs)"
+                    description: "Hide Hey Computer window (Normal mode; Ctrl+w deletes word in inputs)"
                 ),
             ]
         ),
@@ -180,7 +180,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "sidebar-history",
                     keys: ["h"],
-                    description: "Toggle History & Recall sidebar"
+                    description: "Toggle Conversations sidebar"
                 ),
                 ViewerShortcutItem(
                     id: "sidebar-projects",
@@ -195,12 +195,12 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "sidebar-memory",
                     keys: ["m", "M"],
-                    description: "Open durable Memory editor"
+                    description: "Open Memory editor"
                 ),
                 ViewerShortcutItem(
                     id: "sidebar-tabs-cmd",
                     keys: ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5"],
-                    description: "Switch sidebar tab: Threads / Projects / Schedules / Memory / Coding",
+                    description: "Switch sidebar tab: Conversations / Projects / Schedules / Memory / Coding",
                     platforms: "macOS"
                 ),
                 ViewerShortcutItem(
@@ -254,7 +254,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "edit-save-memory",
                     keys: ["⌘S", "Ctrl+s"],
-                    description: "Save durable Memory or Project Memory"
+                    description: "Save Memory or Project Memory"
                 ),
             ]
         ),

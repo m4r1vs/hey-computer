@@ -365,7 +365,7 @@ pub async fn run(
                     platform: Platform::Signal,
                     state: PlatformState::AuthRequired,
                     detail: Some(
-                        "Signal device not linked yet — run `hey-computer-bridge pair signal --name hey-computer`."
+                        "Signal device not linked yet — run `hey-computer-bridge pair signal`."
                             .to_string(),
                     ),
                 })
@@ -498,7 +498,7 @@ pub async fn run(
                             platform: Platform::Signal,
                             state: PlatformState::AuthRequired,
                             detail: Some(
-                                "Signal account is not linked; run `hey-computer-bridge pair signal --name hey-computer`."
+                                "Signal account is not linked; run `hey-computer-bridge pair signal`."
                                     .to_string(),
                             ),
                         })

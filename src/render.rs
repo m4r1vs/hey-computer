@@ -161,8 +161,10 @@ impl ExportDocument {
 }
 
 fn resolve_export_title(thread_title: &str, turns: &[ExportTurn], scope: ExportScope) -> String {
+    let app_name = crate::copy::shared().brand.app.as_str();
     let trimmed_thread = thread_title.trim();
     let generic_thread = trimmed_thread.is_empty()
+        || trimmed_thread.eq_ignore_ascii_case(app_name)
         || trimmed_thread.eq_ignore_ascii_case("ask computer")
         || trimmed_thread.eq_ignore_ascii_case("answer");
 
@@ -196,7 +198,7 @@ fn resolve_export_title(thread_title: &str, turns: &[ExportTurn], scope: ExportS
         }
     }
 
-    "Ask Computer".to_string()
+    app_name.to_string()
 }
 
 fn extract_first_markdown_heading(md: &str) -> Option<String> {
@@ -216,7 +218,7 @@ fn compact_single_line(s: &str, max_chars: usize) -> String {
 }
 
 fn format_doc_metadata_parts(doc: &ExportDocument) -> Vec<String> {
-    let mut parts = vec!["Ask Computer".to_string()];
+    let mut parts = vec![crate::copy::shared().brand.app.clone()];
     if !doc.created_at.trim().is_empty() {
         parts.push(doc.created_at.trim().to_string());
     }
@@ -239,7 +241,7 @@ fn format_doc_metadata_parts(doc: &ExportDocument) -> Vec<String> {
 pub fn render_export_markdown(doc: &ExportDocument) -> String {
     let mut out = String::new();
     let title = if doc.title.trim().is_empty() {
-        "Ask Computer"
+        crate::copy::shared().brand.app.as_str()
     } else {
         doc.title.trim()
     };
@@ -319,7 +321,7 @@ fn strip_html_tags_to_text(html: &str) -> String {
 pub fn render_export_plain_text(doc: &ExportDocument) -> String {
     let mut out = String::new();
     let title = if doc.title.trim().is_empty() {
-        "Ask Computer"
+        crate::copy::shared().brand.app.as_str()
     } else {
         doc.title.trim()
     };
@@ -568,7 +570,7 @@ pub fn strip_hc_uris(input: &str) -> String {
 /// and light-mode `@media print` rules.
 pub fn render_export_html(doc: &ExportDocument, extra_css: Option<&str>) -> String {
     let title = if doc.title.trim().is_empty() {
-        "Ask Computer"
+        crate::copy::shared().brand.app.as_str()
     } else {
         doc.title.trim()
     };

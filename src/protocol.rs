@@ -3175,17 +3175,18 @@ pub enum FailReason {
 impl FailReason {
     /// A headline for a notification.
     pub fn headline(self) -> &'static str {
+        let fail = &crate::copy::shared().fail;
         match self {
-            Self::Cancelled => "Request cancelled",
-            Self::Timeout => "Request timed out",
-            Self::LimitReached => "Limit reached",
-            Self::AgentDown => "The assistant is not running",
-            Self::KeyringLocked => "Keyring is locked",
-            Self::AgentError => "The assistant refused the request",
-            Self::Denied => "Command refused",
-            Self::Empty => "No answer",
-            Self::Unconfigured => "Automation is not set up",
-            Self::NetworkError => "Network error",
+            Self::Cancelled => fail.cancelled.as_str(),
+            Self::Timeout => fail.timeout.as_str(),
+            Self::LimitReached => fail.limit_reached.as_str(),
+            Self::AgentDown => fail.agent_down.as_str(),
+            Self::KeyringLocked => fail.keyring_locked.as_str(),
+            Self::AgentError => fail.agent_error.as_str(),
+            Self::Denied => fail.denied.as_str(),
+            Self::Empty => fail.empty.as_str(),
+            Self::Unconfigured => fail.unconfigured.as_str(),
+            Self::NetworkError => fail.network_error.as_str(),
         }
     }
 }
@@ -3272,7 +3273,7 @@ impl std::fmt::Display for AgentState {
 
 impl std::fmt::Display for Status {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "agent {}", self.agent)?;
+        write!(f, "{} {}", crate::copy::shared().brand.ai, self.agent)?;
         if self.active_threads.is_empty() {
             f.write_str(", idle")?;
         } else {
@@ -3280,7 +3281,7 @@ impl std::fmt::Display for Status {
             if self.needs_attention_count > 0 {
                 write!(
                     f,
-                    ", {active_count} active ({} needs reply)",
+                    ", {active_count} active ({} needs input)",
                     self.needs_attention_count
                 )?;
             } else {
@@ -4030,7 +4031,7 @@ mod tests {
             running_schedules: vec![],
             mcp_oauth_warnings: vec![],
         };
-        assert_eq!(idle_status.to_string(), "agent ready, idle, 3 handled");
+        assert_eq!(idle_status.to_string(), "Computer ready, idle, 3 handled");
 
         let busy_status = Status {
             agent: AgentState::Ready,
@@ -4072,7 +4073,7 @@ mod tests {
         };
         assert_eq!(
             busy_status.to_string(),
-            "agent ready, 2 active (1 needs reply), 1 queued, speak on, 14 handled"
+            "Computer ready, 2 active (1 needs input), 1 queued, speak on, 14 handled"
         );
     }
 

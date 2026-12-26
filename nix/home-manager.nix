@@ -55,7 +55,7 @@
 
   # For a node's own agent: what makes sense on a workstation. The others need
   # the central server's data (recall, schedule, day-plan, projects, coding,
-  # messenger). Not gated by `skills.enable`, which is about the assistant.
+  # messenger). Not gated by `skills.enable`, which is for Computer.
   nodeAgentSkillDirs =
     map (name: "${cfg.package}/share/hey-computer/skills/${name}") (
       lib.optional isLinux "hyprland-desktop"
@@ -1170,16 +1170,16 @@
     || nodeAgentConfigured;
 in {
   options.programs.hey-computer = {
-    enable = mkEnableOption "hey-computer, a voice assistant daemon that keeps one ACP agent warm";
+    enable = mkEnableOption "Hey Computer, a daemon for Computer that keeps one ACP agent warm";
 
     mode = mkOption {
       type = types.enum ["daemon" "node"];
       default = "daemon";
       description = ''
-        Service runtime mode: `"daemon"` runs the full local assistant daemon
+        Service runtime mode: `"daemon"` runs the full local Hey Computer daemon
         (default, backward-compatible); `"node"` runs the thin cross-platform
         workstation Host Node (`hey-computer node`) connecting outbound via
-        mandatory-mTLS WSS to a centralized server (`systemd` on Linux,
+        mandatory-mTLS WSS to a central server (`systemd` on Linux,
         `launchd` on macOS).
       '';
     };
@@ -1611,8 +1611,8 @@ in {
       default = true;
       description = ''
         Link the bundled `recall` skill (when {option}`skills.enable` is set)
-        so the agent can search past turns via `hey-computer recall` and open
-        past conversations or schedules in the viewer via `hey-computer view --detach`.
+        so Computer can search past turns via `hey-computer recall` and open
+        past conversations or schedules in Hey Computer via `hey-computer view --detach`.
       '';
     };
 
@@ -2018,10 +2018,10 @@ in {
         default = null;
         defaultText = literalExpression "null";
         description = ''
-          Optional external viewer package installed into `home.packages` (for
-          example `hey-computer-viewer-darwin` on macOS). Null uses the built-in
-          GTK4 + WebKitGTK 6.0 `hey-computer-viewer` shipped in {option}`package`
-          on Linux.
+          Optional external desktop app package installed into `home.packages`
+          (for example `hey-computer-viewer-darwin` on macOS). Null uses the
+          built-in GTK4 + WebKitGTK 6.0 `hey-computer-viewer` shipped in
+          {option}`package` on Linux.
         '';
       };
 
@@ -2057,7 +2057,7 @@ in {
           HTML-disarmed Markdown file and `{id}` is the SQLite turn ID). Started
           in a systemd user scope of its own on Linux so the window outlives
           daemon restarts. Empty shows the file's path in a notification
-          instead. With the built-in Linux viewer, the Wayland app id is
+          instead. With the built-in Linux app, the Wayland app id is
           `hey_computer.answer`.
         '';
       };
@@ -2093,8 +2093,8 @@ in {
           Optional command vector used by `hey-computer-viewer` to send
           external article links to a reMarkable tablet (`settings.present.remarkable_command`).
           Supports `{url}`, `{dir}`, and `{title}` placeholders (appends the
-          validated `http(s)://` URL when `{url}` is omitted). When empty, the
-          viewer auto-detects `remarkable-ctl` on `PATH` and invokes
+          validated `http(s)://` URL when `{url}` is omitted). When empty,
+          Hey Computer auto-detects `remarkable-ctl` on `PATH` and invokes
           `remarkable-ctl send-url --dir <remarkableDir> --json -- <url>`.
         '';
       };
@@ -3001,7 +3001,7 @@ in {
 
     systemd.user.services.hey-computer = mkIf (isLinux && cfg.mode == "daemon" && cfg.service.enable) {
       Unit = {
-        Description = "hey-computer voice assistant";
+        Description = "Hey Computer daemon";
         After = ["graphical-session.target"];
         PartOf = ["graphical-session.target"];
         X-Restart-Triggers = ["${configFile}"];
@@ -3048,7 +3048,7 @@ in {
 
     systemd.user.services.hey-computer-node = mkIf (isLinux && cfg.mode == "node" && cfg.service.enable) {
       Unit = {
-        Description = "hey-computer workstation host node";
+        Description = "Hey Computer workstation host node";
         After = ["graphical-session.target" "network-online.target"];
         PartOf = ["graphical-session.target"];
         X-Restart-Triggers = ["${configFile}"];
@@ -3086,7 +3086,7 @@ in {
 
     systemd.user.services.hey-computer-tts = mkIf (isLinux && useSupertonicSpeak && cfg.speak.supertonic.service.enable) {
       Unit = {
-        Description = "hey-computer warm idle-reaping Supertonic 3 TTS server";
+        Description = "Hey Computer TTS server";
         After = ["graphical-session.target"];
         PartOf = ["graphical-session.target"];
       };
@@ -3122,7 +3122,7 @@ in {
 
     systemd.user.services.hey-computer-messenger-bridge = mkIf (isLinux && cfg.mode == "daemon" && cfg.messengerBridge.enable && cfg.messengerBridge.service.enable) {
       Unit = {
-        Description = "hey-computer strictly read-only messenger bridge (WhatsApp & Signal)";
+        Description = "Hey Computer read-only messenger bridge (WhatsApp & Signal)";
         After = ["graphical-session.target" "network-online.target"];
         PartOf = ["graphical-session.target"];
         X-Restart-Triggers = ["${bridgeConfigFile}"];

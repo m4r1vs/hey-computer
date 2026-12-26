@@ -364,6 +364,11 @@ enum CanvasAssetResolver {
         resolveAsset(relativePath: "turn.json", bootAssetsDir: bootAssetsDir).flatMap { try? Data(contentsOf: $0) }
     }
 
+    /// Canonical shared copy from `assets/copy.json`.
+    static func sharedCopyData(bootAssetsDir: String?) -> Data? {
+        resolveAsset(relativePath: "copy.json", bootAssetsDir: bootAssetsDir).flatMap { try? Data(contentsOf: $0) }
+    }
+
     /// Escape JSON for safe embedding inside `<script type="application/json">`.
     static func escapeJSONForHTMLScript(_ json: String) -> String {
         var out = json
@@ -442,8 +447,9 @@ enum CanvasAssetResolver {
             bootJSON = "{}"
         }
 
-        // The page may fetch nothing, so it carries what `turn.js` draws from.
+        // The page may fetch nothing, so it carries what `turn.js` and `canvas.js` draw from.
         let turnLook = turnLook(bootAssetsDir: flags.assetsDir).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        let copyJSON = sharedCopyData(bootAssetsDir: flags.assetsDir).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
 
         let csp = [
             "default-src 'none'",
@@ -487,6 +493,7 @@ enum CanvasAssetResolver {
         <body class="\(bodyClassAttr)">
           <script type="application/json" id="hc-boot-data">\(bootJSON)</script>
           <script type="application/json" id="hc-turn-look">\(escapeJSONForHTMLScript(turnLook))</script>
+          <script type="application/json" id="hc-copy">\(escapeJSONForHTMLScript(copyJSON))</script>
           <main class="reading-shell" id="hc-reading-shell">
             <div class="reading-column" id="hc-reading-column"></div>
           </main>

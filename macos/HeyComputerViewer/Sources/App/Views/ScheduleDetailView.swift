@@ -42,7 +42,7 @@ public struct ScheduleDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Scheduled Actions")
+                    Text(appState.copy.sections.schedules)
                         .font(.system(size: 26, weight: .bold))
                     Text("Select a schedule from the sidebar to inspect its cadence, prompt or script, recent runs, and latest output.")
                         .font(.system(size: 13.5))
@@ -130,7 +130,7 @@ public struct ScheduleDetailView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the scheduled job from SQLite. Past turn history is preserved.")
+            Text("Past conversation history is preserved.")
         }
     }
 
@@ -144,7 +144,7 @@ public struct ScheduleDetailView: View {
                             .font(.system(size: 20, weight: .bold))
                         scheduleBadge(s)
                         if s.managed {
-                            metaPill("config.toml", color: FlexokiPalette.semanticBlue(isDark: isDark), monospaced: true)
+                            metaPill("Config", color: FlexokiPalette.semanticBlue(isDark: isDark))
                         }
                         if !s.mode.isEmpty {
                             metaPill(s.mode, color: FlexokiPalette.semanticPurple(isDark: isDark), monospaced: true)
@@ -176,7 +176,7 @@ public struct ScheduleDetailView: View {
                         let action = s.enabled ? "pause" : "resume"
                         Task { await appState.runScheduleAction(target: s.name, action: action) }
                     } label: {
-                        Label(s.enabled ? "Pause" : "Resume", systemImage: s.enabled ? "pause.fill" : "play.circle")
+                        Label(s.enabled ? appState.copy.schedules.pause : appState.copy.schedules.resume, systemImage: s.enabled ? "pause.fill" : "play.circle")
                             .font(.system(size: 12, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -191,7 +191,7 @@ public struct ScheduleDetailView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(s.managed)
-                    .help(s.managed ? "Managed in config.toml — pause instead of deleting" : "Delete schedule")
+                    .help(s.managed ? appState.copy.schedules.managedPauseHint : "Delete schedule")
 
                     Button {
                         Task { await appState.openSchedule(s.name) }
@@ -201,7 +201,7 @@ public struct ScheduleDetailView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("Reload schedule")
+                    .help("Refresh schedule")
                 }
             }
 
@@ -393,7 +393,7 @@ public struct ScheduleDetailView: View {
                                         }
                                         if run.widgetCount > 0 {
                                             Text("·")
-                                            Text("\(run.widgetCount) widgets")
+                                            Text(run.widgetCount == 1 ? "1 widget" : "\(run.widgetCount) widgets")
                                         }
                                     }
                                     .font(.system(size: 11.5))

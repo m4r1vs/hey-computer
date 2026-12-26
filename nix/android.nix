@@ -86,6 +86,7 @@
 
   eulerFont = root + "/assets/fonts/Euler-Math.otf";
   turnLook = root + "/assets/turn.json";
+  sharedCopy = root + "/assets/copy.json";
 
   # `<abi>/libhc_markdown.so`, the layout of Gradle's `jniLibs`. A plain derivation, because
   # `buildRustPackage` builds for its stdenv's platform only and `pkgsCross` would compile rustc.
@@ -223,9 +224,10 @@
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
       # In git links to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json
+      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json app/src/main/resources/copy.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
       cp --no-preserve=mode ${turnLook} app/src/main/resources/turn.json
+      cp --no-preserve=mode ${sharedCopy} app/src/main/resources/copy.json
     '';
 
     installPhase = ''
@@ -237,7 +239,7 @@
     dontFixup = true;
 
     meta = with lib; {
-      description = "Android companion app and voice assistant overlay for hey-computer";
+      description = "Android app and voice overlay for Hey Computer";
       homepage = "https://github.com/m4r1vs/hey-computer";
       license = licenses.mit;
       platforms = ["x86_64-linux" "aarch64-darwin"];

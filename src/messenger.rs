@@ -436,13 +436,17 @@ async fn handle_event(
             }
             tracing::info!("messenger bridge {platform} state: {state}");
             if state == PlatformState::AuthRequired && handle.allow_auth_alert(platform) {
+                let pretty_platform = match platform {
+                    Platform::Whatsapp => "WhatsApp",
+                    Platform::Signal => "Signal",
+                };
                 let body = detail.unwrap_or_else(|| {
                     format!(
-                        "{platform} session unlinked; run `hey-computer-bridge pair {platform}` to re-link."
+                        "{pretty_platform} session unlinked; run `hey-computer-bridge pair {platform}` to re-link."
                     )
                 });
                 presenter.present(Presentation::Error {
-                    summary: format!("Messenger bridge: {platform} needs re-linking"),
+                    summary: format!("Messenger bridge: {pretty_platform} needs re-linking"),
                     body,
                     replaces_id: None,
                 });
@@ -534,9 +538,13 @@ async fn handle_event(
                     tracing::info!("queued verified {platform} self-chat turn #{id}");
                 }
                 Err(msg) => {
+                    let pretty_platform = match platform {
+                        Platform::Whatsapp => "WhatsApp",
+                        Platform::Signal => "Signal",
+                    };
                     tracing::warn!("rejected {platform} self-chat turn: {msg}");
                     presenter.present(Presentation::Error {
-                        summary: format!("{platform} self-chat failed"),
+                        summary: format!("{pretty_platform} self-chat failed"),
                         body: msg,
                         replaces_id: None,
                     });

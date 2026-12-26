@@ -43,7 +43,7 @@ public struct ExportSheetView: View {
             id: "html",
             format: "html",
             title: "HTML (.html)",
-            subtitle: "Self-contained Flexoki styled web page",
+            subtitle: "Self-contained styled web page",
             icon: "chevron.left.forwardslash.chevron.right",
             keyHint: "3",
             altHint: "h"
@@ -52,7 +52,7 @@ public struct ExportSheetView: View {
             id: "pdf",
             format: "pdf",
             title: "PDF (.pdf)",
-            subtitle: "Publication-grade Flexoki Warm Paper PDF",
+            subtitle: "Publication-grade print PDF",
             icon: "doc.richtext",
             keyHint: "4",
             altHint: "p"
@@ -88,7 +88,7 @@ public struct ExportSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Export")
                         .font(.system(size: 15.5, weight: .semibold))
-                    Text(documentTitle.isEmpty ? "Current Thread" : documentTitle)
+                    Text(documentTitle.isEmpty ? "Current Conversation" : documentTitle)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -111,7 +111,7 @@ public struct ExportSheetView: View {
             }
 
             if !hasExportableContent {
-                Text("Nothing to export yet — open a thread or Markdown document first.")
+                Text("Nothing to export yet — open a conversation or Markdown document first.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .padding(12)

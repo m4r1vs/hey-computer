@@ -94,7 +94,7 @@ public struct SnippetConfirmSheet: View {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.raised.fill")
                         .font(.system(size: 12.5))
-                    Text(deniedReason ?? "Execution is denied by permissions.deny rules.")
+                    Text(deniedReason ?? "Execution is blocked by safety policy.")
                         .font(.system(size: 12.5, weight: .medium))
                 }
                 .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark))

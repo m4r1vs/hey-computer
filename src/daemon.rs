@@ -2364,7 +2364,7 @@ async fn dispatch_request_inner(
                 Ok(Ok(Some(removed))) => {
                     svc.scheduler.reload();
                     Reply::Ok {
-                        message: format!("removed schedule `{}`", removed.name),
+                        message: format!("deleted schedule `{}`", removed.name),
                     }
                 }
                 Ok(Ok(None)) => Reply::Error {
@@ -4908,7 +4908,7 @@ async fn handle_draft_resume(
                             tracing::debug!("draft edit viewer launch skipped/failed: {e:#}");
                         }
                     });
-                    "opened draft in viewer".to_string()
+                    "opened draft in Hey Computer".to_string()
                 }
                 DraftAction::Dismiss => "dismissed draft".to_string(),
             };
@@ -5107,7 +5107,7 @@ done
                 .unwrap()
             {
                 Reply::Progress { status, .. } => {
-                    if status.contains("Render widget: U3 Borgweg") {
+                    if status.contains("Rendering widget: U3 Borgweg…") {
                         seen_progress = true;
                     }
                 }

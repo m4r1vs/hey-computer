@@ -1,4 +1,4 @@
-//! Production GTK4 + WebKitGTK 6.0 Editorial Answer Viewer (`hey-computer-viewer`).
+//! Production GTK4 + WebKitGTK 6.0 desktop app (`hey-computer-viewer`).
 //!
 //! Serves the viewer shell and assets over a custom `hc://app/…` URI scheme,
 //! injects the `window.heyComputer` / `window.sendPrompt` bridge and uncaught
@@ -6,7 +6,7 @@
 //! precedence and VIM navigation, provides hybrid `webkit6::FindController`
 //! smartcase in-page search, streams on-demand TTS (`ReadAloud` + offline local
 //! fallback), syncs `$HOME/.theme/mode`, GTK `prefer-dark-theme`, and
-//! `$HOME/.theme/palette.json` via GIO `FileMonitor`, renders Scheduled Actions
+//! `$HOME/.theme/palette.json` via GIO `FileMonitor`, renders Schedules
 //! overview/inspector views, streams live follow-up turns over
 //! `hey-computer.sock`, and executes host actions.
 
@@ -206,7 +206,7 @@ impl ForceTheme {
 #[command(
     name = "hey-computer-viewer",
     version,
-    about = "Editorial GTK4 + WebKitGTK 6.0 answer viewer for hey-computer"
+    about = "Hey Computer desktop app (GTK4 + WebKitGTK 6.0)"
 )]
 pub struct Cli {
     /// Optional Markdown file to render directly (`answer-<ms>-<id>.md`), or a
@@ -229,7 +229,7 @@ pub struct Cli {
     #[arg(long, value_name = "ID")]
     pub turn_id: Option<u64>,
 
-    /// Open the Scheduled Actions overview.
+    /// Open the Schedules overview.
     #[arg(long)]
     pub schedules: bool,
 
@@ -252,11 +252,11 @@ pub struct Cli {
     )]
     pub project: Option<String>,
 
-    /// Open the History & FTS5 Recall drawer on startup.
+    /// Open the Conversations sidebar drawer on startup.
     #[arg(long)]
     pub history: bool,
 
-    /// Open the History & FTS5 Recall drawer pre-filtered with this query.
+    /// Open the Conversations sidebar drawer pre-filtered with this query.
     #[arg(long, value_name = "QUERY")]
     pub recall: Option<String>,
 
@@ -264,15 +264,15 @@ pub struct Cli {
     #[arg(long)]
     pub drop_cap: bool,
 
-    /// Reopen the last viewed thread/schedule at its saved scroll position.
+    /// Reopen the last viewed conversation/schedule at its saved scroll position.
     #[arg(long)]
     pub resume: bool,
 
-    /// Open the Memory Editor tab inside the viewer drawer.
+    /// Open the Memory tab inside the sidebar drawer.
     #[arg(long)]
     pub memory: bool,
 
-    /// Auto-focus the bottom "Ask Computer" follow-up composer on load.
+    /// Auto-focus the bottom "Ask Computer" composer on load.
     #[arg(long)]
     pub focus_composer: bool,
 
@@ -1119,16 +1119,17 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let initial_dark = resolve_is_dark(state.cli.force_theme, state.initial_system_dark);
     apply_webview_bg(&webview, state.cli.force_theme, initial_dark, glass);
 
+    let copy = hey_computer::copy::shared();
     let window_title = if let Some(ref slug) = *state.active_project_slug.borrow() {
         format_window_title(slug)
     } else if state.last_view_state.borrow().view_mode == "projects_overview" {
-        format_window_title("Projects")
+        format_window_title(&copy.sections.projects)
     } else if let Some(ref target) = *state.active_schedule_target.borrow() {
         format_window_title(target)
     } else if state.last_view_state.borrow().view_mode == "schedules_overview"
         || state.cli.schedules
     {
-        format_window_title("Scheduled Actions")
+        format_window_title(&copy.sections.schedules)
     } else {
         let t = state.active_thread.borrow();
         format_window_title(&t.title)
@@ -2691,8 +2692,14 @@ fn handle_ipc_message(
                             )?;
                             Ok((message, false))
                         }
-                        "pause" | "resume" => {
-                            let enable = action_clone == "resume";
+                        "pause" | "resume" | "disable" | "enable" => {
+                            let enable = matches!(action_clone.as_str(), "resume" | "enable");
+                            let sched_copy = &hey_computer::copy::shared().schedules;
+                            let verb = if enable {
+                                sched_copy.resumed.as_str()
+                            } else {
+                                sched_copy.paused.as_str()
+                            };
                             if let Some(ref t) = transport {
                                 match stream::send_rpc_blocking(
                                     t,
@@ -2703,11 +2710,7 @@ fn handle_ipc_message(
                                 ) {
                                     Ok(Reply::Schedule { schedule: job }) => {
                                         return Ok((
-                                            format!(
-                                                "{} schedule `{}`",
-                                                if enable { "Resumed" } else { "Paused" },
-                                                job.name
-                                            ),
+                                            format!("{verb} schedule `{}`", job.name),
                                             false,
                                         ));
                                     }
@@ -2749,16 +2752,10 @@ fn handle_ipc_message(
                                 next_run_at,
                             )?;
                             send_schedule_reload_best_effort(socket.as_deref());
-                            Ok((
-                                format!(
-                                    "{} schedule `{}`",
-                                    if enable { "Resumed" } else { "Paused" },
-                                    job.name
-                                ),
-                                false,
-                            ))
+                            Ok((format!("{verb} schedule `{}`", job.name), false))
                         }
-                        "remove" => {
+                        "delete" | "remove" => {
+                            let sched_copy = &hey_computer::copy::shared().schedules;
                             if let Some(ref t) = transport {
                                 match stream::send_rpc_blocking(
                                     t,
@@ -2769,7 +2766,7 @@ fn handle_ipc_message(
                                     Ok(Reply::Ok { message }) => return Ok((message, true)),
                                     Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
                                     Ok(other) => {
-                                        anyhow::bail!("unexpected schedule remove reply: {other:?}")
+                                        anyhow::bail!("unexpected schedule delete reply: {other:?}")
                                     }
                                     Err(err) => {
                                         if is_remote_mode
@@ -2790,11 +2787,14 @@ fn handle_ipc_message(
                                 anyhow::bail!("Schedule `{target_clone}` not found");
                             };
                             if job.managed {
-                                anyhow::bail!("Managed in config.toml — pause instead of removing");
+                                anyhow::bail!("{}", sched_copy.managed_pause_hint);
                             }
                             let _ = store::delete_schedule(dir, &target_clone)?;
                             send_schedule_reload_best_effort(socket.as_deref());
-                            Ok((format!("Removed schedule `{}`", job.name), true))
+                            Ok((
+                                format!("{} schedule `{}`", sched_copy.deleted, job.name),
+                                true,
+                            ))
                         }
                         other => anyhow::bail!("Unknown schedule action `{other}`"),
                     }
@@ -2815,7 +2815,9 @@ fn handle_ipc_message(
                         let inspecting = state_clone.active_schedule_target.borrow().clone();
                         if removed && inspecting.as_deref() == Some(target.as_str()) {
                             *state_clone.active_schedule_target.borrow_mut() = None;
-                            win.set_title(Some(&format_window_title("Scheduled Actions")));
+                            win.set_title(Some(&format_window_title(
+                                &hey_computer::copy::shared().sections.schedules,
+                            )));
                         } else if !removed && inspecting.as_deref() == Some(target.as_str()) {
                             dispatch_open_schedule(&state_clone, &wv, &win, target);
                         }
@@ -2850,8 +2852,9 @@ fn handle_ipc_message(
             // 1. Refuse snippets referencing commands blocked by `permissions.deny`.
             if let Some(denied) = check_snippet_denied(&state.config.permissions.deny, &code, &lang)
             {
+                let app = &hey_computer::copy::shared().brand.app;
                 let stderr = format!(
-                    "[hey-computer-viewer] Refused to execute snippet: `{denied}` is blocked by permissions.deny."
+                    "[{app}] Refused to execute snippet: `{denied}` is blocked by safety policy."
                 );
                 dispatch_to_js(
                     webview,
@@ -2868,6 +2871,7 @@ fn handle_ipc_message(
                         "exitCode": 126,
                         "durationMs": 0,
                         "timedOut": false,
+                        "denied": true,
                     }),
                 );
                 dispatch_to_js(
@@ -2883,6 +2887,7 @@ fn handle_ipc_message(
 
             // 2. Never execute snippets without an interactive visible window.
             if state.cli.snapshot.is_some() || !window.is_visible() {
+                let app = &hey_computer::copy::shared().brand.app;
                 dispatch_to_js(
                     webview,
                     &json!({
@@ -2894,7 +2899,7 @@ fn handle_ipc_message(
                         "blockId": block_id,
                         "lang": lang,
                         "stdout": "",
-                        "stderr": "[hey-computer-viewer] Snippet execution requires interactive confirmation.",
+                        "stderr": format!("[{app}] Snippet execution requires interactive confirmation."),
                         "exitCode": 130,
                         "durationMs": 0,
                         "timedOut": false,
@@ -2934,7 +2939,10 @@ fn handle_ipc_message(
                             "blockId": block_for_done,
                             "lang": lang_for_done,
                             "stdout": "",
-                            "stderr": "[hey-computer-viewer] Snippet execution cancelled by user.",
+                            "stderr": format!(
+                            "[{}] Snippet execution cancelled by user.",
+                            hey_computer::copy::shared().brand.app
+                        ),
                             "exitCode": 130,
                             "durationMs": 0,
                             "timedOut": false,
@@ -3444,7 +3452,7 @@ fn handle_ipc_message(
                 .as_deref()
                 .or(msg.path.as_deref())
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Ask Computer")
+                .unwrap_or(hey_computer::copy::shared().brand.app.as_str())
                 .to_string();
             let section = msg.section.clone();
             let vault = state.vault.clone();
@@ -3644,7 +3652,7 @@ fn handle_ipc_message(
                             &wv,
                             &json!({
                                 "type": "toast",
-                                "message": format!("Turn #{turn_id} was not found in history.db"),
+                                "message": format!("Turn #{turn_id} was not found"),
                                 "kind": "warn"
                             }),
                         );
@@ -5429,7 +5437,7 @@ fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                     }
                     Ok(Err(err)) => {
                         let msg_text = if !has_vault {
-                            "Preview only (configure instructions.vault to update Journal tasks)"
+                            "Preview only (configure a vault path to update Journal tasks)"
                                 .to_string()
                         } else {
                             format!("Journal task update failed: {err:#}")
@@ -8266,18 +8274,18 @@ mod tests {
         let labels = build_profile_thinking_labels(&cfg);
         assert_eq!(
             labels.get("carbon").map(String::as_str),
-            Some("Diving deep into this rabbit hole...")
+            Some("Diving deep into this rabbit hole…")
         );
         assert_eq!(labels.get("deep").map(String::as_str), Some("Custom Deep…"));
 
         let default_labels = build_profile_thinking_labels(&Config::default());
         assert_eq!(
             default_labels.get("carbon").map(String::as_str),
-            Some("Diving deep into this rabbit hole...")
+            Some("Diving deep into this rabbit hole…")
         );
         assert_eq!(
             default_labels.get("deep").map(String::as_str),
-            Some("Pondering Hard…")
+            Some("Pondering hard…")
         );
 
         let snap = hey_computer::memory::MemorySnapshot {
@@ -9258,6 +9266,14 @@ mod tests {
             "boot JSON must live in non-executable application/json script block"
         );
         assert!(
+            html.contains("<title>Hey Computer</title>"),
+            "shell HTML title must use canonical Hey Computer brand"
+        );
+        assert!(
+            html.contains(r#"<script type="application/json" id="hc-copy">"#),
+            "shared copy JSON must be embedded alongside boot JSON"
+        );
+        assert!(
             !html.contains("window.__HC_BOOT__ ="),
             "must not emit executable inline boot script"
         );
@@ -9858,7 +9874,7 @@ date: 2026-12-07
                 profile: Some("deep".to_string()),
                 project_slug: None,
                 title: "Turn 20".to_string(),
-                latest_status: Some("Needs your reply".to_string()),
+                latest_status: Some("Needs your input".to_string()),
                 pending_question: Some(PendingQuestion {
                     question: "Ship it?".to_string(),
                     kind: QuestionKind::YesNo,
@@ -10158,7 +10174,7 @@ date: 2026-12-07
         assert_eq!(unk[0]["type"], "toast");
         assert_eq!(
             unk[0]["message"],
-            "Viewer action failed (mystery_action): malformed IPC payload"
+            "Action failed (mystery_action): malformed IPC payload"
         );
 
         // None / empty / control-char-only msg_type omits parentheses cleanly.
@@ -10170,10 +10186,7 @@ date: 2026-12-07
                 error: "err".to_string(),
             });
             assert_eq!(evs.len(), 1);
-            assert_eq!(
-                evs[0]["message"],
-                "Viewer action failed: malformed IPC payload"
-            );
+            assert_eq!(evs[0]["message"], "Action failed: malformed IPC payload");
         }
 
         // Control chars stripped and multi-byte UTF-8 truncated safely without panic.
@@ -10187,7 +10200,7 @@ date: 2026-12-07
         let msg = utf8_evs[0]["message"].as_str().unwrap();
         assert!(!msg.contains('\n'));
         assert!(!msg.contains('\x07'));
-        assert!(msg.starts_with("Viewer action failed (héllo"));
+        assert!(msg.starts_with("Action failed (héllo"));
     }
 
     #[test]

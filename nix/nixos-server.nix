@@ -392,7 +392,7 @@
   dashboardUpstream = "http://${cfg.server.dashboardListen}";
 in {
   options.services.hey-computer = {
-    enable = mkEnableOption "centralized hey-computer HTTPS/WSS server daemon";
+    enable = mkEnableOption "Hey Computer central HTTPS/WSS server daemon";
 
     package = mkOption {
       type = types.package;
@@ -1084,7 +1084,7 @@ in {
 
     systemd.slices = mkIf cfg.sandboxRunner.enable {
       ${cfg.sandboxRunner.sliceName} = {
-        description = "hey-computer coding sandbox slice (SEC-7)";
+        description = "Hey Computer coding sandbox slice (SEC-7)";
         sliceConfig = {
           MemoryHigh = cfg.sandboxRunner.memoryHigh;
           MemoryMax = cfg.sandboxRunner.memoryMax;
@@ -1096,7 +1096,7 @@ in {
 
     systemd.services = {
       hey-computer-init-pki = mkIf cfg.nginx.enable {
-        description = "Initialize hey-computer private CA and export public CA cert for Nginx";
+        description = "Initialize Hey Computer private CA and export public CA cert for Nginx";
         before = ["nginx.service" "hey-computer.service"];
         requiredBy = ["nginx.service"];
         wantedBy = ["multi-user.target"];
@@ -1116,7 +1116,7 @@ in {
       };
 
       hey-computer-keyring = mkIf cfg.headlessKeyring.enable {
-        description = "hey-computer boot-unlocked headless GNOME Keyring (OAuth lane)";
+        description = "Hey Computer boot-unlocked headless GNOME Keyring (OAuth lane)";
         after =
           ["dbus.service" "systemd-logind.service"]
           ++ lib.optional (userUid != null) "user@${toString userUid}.service";
@@ -1146,7 +1146,7 @@ in {
       };
 
       hey-computer = {
-        description = "hey-computer centralized assistant server";
+        description = "Hey Computer central server";
         after =
           ["network-online.target"]
           ++ lib.optional cfg.nginx.enable "hey-computer-init-pki.service"
@@ -1205,7 +1205,7 @@ in {
       };
 
       hey-computer-messenger-bridge = mkIf cfg.messengerBridge.enable {
-        description = "hey-computer strictly read-only messenger bridge (WhatsApp & Signal — SEC-9)";
+        description = "Hey Computer read-only messenger bridge (WhatsApp & Signal — SEC-9)";
         after = ["network-online.target"];
         wants = ["network-online.target"];
         wantedBy = ["multi-user.target"];
@@ -1240,7 +1240,7 @@ in {
       };
 
       hey-computer-obsidian-sync = mkIf cfg.obsidianSync.enable {
-        description = "hey-computer headless Obsidian vault sync";
+        description = "Hey Computer headless Obsidian vault sync";
         after = ["network-online.target"];
         wants = ["network-online.target"];
         wantedBy = ["multi-user.target"];
@@ -1270,7 +1270,7 @@ in {
       };
 
       hc-sandbox-runner = mkIf cfg.sandboxRunner.enable {
-        description = "hey-computer unprivileged coding-sandbox runner (SEC-7)";
+        description = "Hey Computer unprivileged coding-sandbox runner (SEC-7)";
         after = ["network-online.target"];
         wantedBy = ["multi-user.target"];
         onFailure = cfg.onFailureUnits;
@@ -1309,7 +1309,7 @@ in {
       # to root, systemd hands copies to this unit's own user, and only that
       # user can write to the directory nginx serves from.
       hey-computer-apk-sign = mkIf cfg.android.enable {
-        description = "Sign and publish the hey-computer Android app";
+        description = "Sign and publish the Hey Computer Android app";
         wantedBy = ["multi-user.target"];
         onFailure = cfg.onFailureUnits;
         path = [pkgs.apksigner];

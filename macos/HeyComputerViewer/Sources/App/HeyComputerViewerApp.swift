@@ -305,7 +305,7 @@ final class ControlSocketServer: @unchecked Sendable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static let defaultWindowTitle = "Hey Computer"
+    private static let defaultWindowTitle = SharedCopy.fallback.brand.app
     private static let defaultContentSize = NSSize(width: 1120, height: 820)
     private static let frameAutosaveName = "HeyComputerViewerMainWindow"
 
@@ -343,7 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let server = ControlSocketServer { [weak self] request in
             guard let self else {
-                return .failure("Viewer application is shutting down")
+                return .failure("Hey Computer is shutting down")
             }
             return await self.handleControlRequest(request)
         }
@@ -621,9 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defer: false
         )
         let currentTitle = appState.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        window.title = (currentTitle.isEmpty || currentTitle == "Ask Computer")
-            ? Self.defaultWindowTitle
-            : currentTitle
+        window.title = currentTitle.isEmpty ? Self.defaultWindowTitle : currentTitle
         window.minSize = NSSize(width: 760, height: 520)
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unified

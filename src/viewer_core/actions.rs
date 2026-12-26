@@ -209,7 +209,8 @@ pub fn execute_snippet_with_timeout(code: &str, lang: &str, timeout: Duration) -
             stderr.push('\n');
         }
         stderr.push_str(&format!(
-            "[hey-computer-viewer] Timed out after {:.1}s.",
+            "[{}] Timed out after {:.1}s.",
+            crate::copy::shared().brand.app,
             timeout.as_secs_f64()
         ));
     }
@@ -619,12 +620,16 @@ pub fn save_to_vault(
     let preview_entry = if is_prepend {
         format!("{}\n", normalize_task_line(markdown))
     } else {
-        format!("\n## Ask Computer · {title}\n\n{}\n", markdown.trim())
+        format!(
+            "\n## {} · {title}\n\n{}\n",
+            crate::copy::shared().brand.app,
+            markdown.trim()
+        )
     };
 
     let Some(vault_root) = vault_dir.filter(|p| !p.as_os_str().is_empty()) else {
         let preview_path = format!("<vault>/{rel_note}");
-        let msg = format!("Safe preview (configure instructions.vault to write): {rel_note}");
+        let msg = format!("Safe preview (configure a vault path to write): {rel_note}");
         return Ok(VaultSaveOutcome {
             saved: false,
             preview_only: true,
@@ -687,7 +692,7 @@ pub fn toggle_vault_journal_task(
     desired_done: Option<bool>,
 ) -> Result<(PathBuf, bool)> {
     let Some(vault_root) = vault_dir.filter(|p| !p.as_os_str().is_empty()) else {
-        bail!("instructions.vault is not configured");
+        bail!("Vault path is not configured");
     };
     let date = store::local_today_ymd();
     let target = vault_root.join("Journal").join(format!("{date}.md"));
@@ -765,7 +770,7 @@ pub fn save_skill_files(
     let skill_name = sanitize_skill_slug(raw_name, ensure_widget_prefix);
     let Some(root) = skills_dir.filter(|p| !p.as_os_str().is_empty()) else {
         let preview_path = format!("$XDG_CONFIG_HOME/hey-computer/skills/{skill_name}/SKILL.md");
-        let msg = format!("Safe preview (no skills directory configured): {preview_path}");
+        let msg = format!("Safe preview (configure a skills directory to write): {preview_path}");
         return Ok(SkillSaveOutcome {
             saved: false,
             preview_only: true,
@@ -2150,7 +2155,7 @@ fn percent_encode_query_value(input: &str) -> String {
 /// URI targeting that note.
 pub fn build_obsidian_open_uri(vault: &Path, rel_path: &str) -> Result<String> {
     if vault.as_os_str().is_empty() {
-        bail!("instructions.vault is not configured");
+        bail!("Vault path is not configured");
     }
     let vault_name = vault
         .file_name()
@@ -2213,7 +2218,7 @@ pub fn build_obsidian_open_uri(vault: &Path, rel_path: &str) -> Result<String> {
 /// `/usr/bin/open` (macOS) or `xdg-open` (Linux).
 pub fn open_obsidian_note(vault: Option<&Path>, rel_path: &str) -> Result<String> {
     let Some(vault_dir) = vault.filter(|p| !p.as_os_str().is_empty()) else {
-        bail!("instructions.vault is not configured");
+        bail!("Vault path is not configured");
     };
     let uri = build_obsidian_open_uri(vault_dir, rel_path)?;
     #[cfg(target_os = "macos")]

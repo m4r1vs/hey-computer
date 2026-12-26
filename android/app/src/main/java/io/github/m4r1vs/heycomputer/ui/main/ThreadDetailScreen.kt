@@ -72,8 +72,8 @@ import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
-import io.github.m4r1vs.heycomputer.ui.components.TurnLook
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
@@ -338,7 +338,6 @@ internal fun ThreadDetailScreen(
 
     val cancellable = matchingActiveTurn?.takeIf { it.isStreaming }
     val input = ThreadInput(
-        isReply = effectiveConversationId != null,
         cancel = cancellable?.let { running ->
             ComposerCancel(isReady = running.turnId != null && !isCancelling) {
                 val turnId = running.turnId ?: return@ComposerCancel
@@ -416,7 +415,7 @@ internal fun ThreadDetailScreen(
                             IconButton(onClick = { loadConversation(effectiveConversationId!!) }) {
                                 Icon(
                                     imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = "Refresh thread",
+                                    contentDescription = "Refresh conversation",
                                 )
                             }
                         }
@@ -483,7 +482,7 @@ internal fun ThreadDetailScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "Ask a question below to start a new thread.",
+                        text = SharedCopy.shared.ask.emptySubtitle,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -611,7 +610,7 @@ private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit)
             IconButton(onClick = { onCopy(answer) }, modifier = Modifier.offset(x = (-11).dp)) {
                 Icon(
                     imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = TurnLook.shared.words.copyAnswer,
+                    contentDescription = SharedCopy.shared.turn.copyAnswer,
                     modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -713,7 +712,7 @@ private fun PendingQuestionCard(
     errorMessage: String?,
     onAnswer: (String) -> Unit,
 ) {
-    val words = TurnLook.shared.words
+    val words = SharedCopy.shared.turn
     var openAnswer by remember(question.askedAtMs) { mutableStateOf("") }
 
     Surface(

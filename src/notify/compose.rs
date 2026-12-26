@@ -61,12 +61,13 @@ impl<'a> Target<'a> {
 }
 
 fn actions(ids: &[Action]) -> Vec<NotificationAction> {
+    let turn_copy = &crate::copy::shared().turn;
     ids.iter()
         .map(|&id| NotificationAction {
             id,
             label: match id {
-                Action::Yes => "Yes",
-                Action::No => "No",
+                Action::Yes => turn_copy.yes.as_str(),
+                Action::No => turn_copy.no.as_str(),
                 Action::Details => "Details",
                 Action::Reply => "Reply",
                 Action::Copy => "Copy",
@@ -130,7 +131,7 @@ pub fn compose(event: &Presentation, target: Target<'_>) -> Option<Notification>
         } => Some(
             NodePresentation {
                 title: tagged(
-                    "Needs your reply",
+                    crate::copy::shared().turn.needs_input.as_str(),
                     context_tag(project_slug.as_deref(), None),
                 ),
                 body: question.clone(),
@@ -296,8 +297,9 @@ pub fn compose(event: &Presentation, target: Target<'_>) -> Option<Notification>
                 ids.push(Action::Edit);
             }
             ids.push(Action::Dismiss);
+            let channel_label = crate::notify_filter::pretty_notification_app_label(channel, "");
             let mut notification = Notification::from(NodePresentation {
-                title: format!("Draft ({channel}): {sender}"),
+                title: format!("Draft ({channel_label}): {sender}"),
                 body: body.join("\n"),
                 text: draft.to_string(),
                 actions: actions(&ids),
@@ -541,7 +543,7 @@ fn normalize_completion_text(raw_text: &str) -> String {
 ///   cutting it at `COMPLETION_TITLE_TARGET_CHARS` would omit fewer than
 ///   `COMPLETION_TITLE_MIN_OMITTED_WORDS` words or at most
 ///   `COMPLETION_TITLE_WIGGLE_CHARS` characters.
-/// - Otherwise trims trailing `,`, `;`, `:`, `.` from the prefix and appends `"..."`.
+/// - Otherwise trims trailing `,`, `;`, `:`, `.` from the prefix and appends `"…"`.
 fn answer_title(raw_text: &str) -> String {
     let normalized = normalize_completion_text(raw_text);
     let total_chars = normalized.chars().count();
@@ -573,7 +575,7 @@ fn answer_title(raw_text: &str) -> String {
         let first_word = words.first().copied().unwrap_or("");
         prefix = first_word
             .chars()
-            .take(COMPLETION_TITLE_TARGET_CHARS.saturating_sub(3))
+            .take(COMPLETION_TITLE_TARGET_CHARS.saturating_sub(1))
             .collect();
         let omitted_chars = total_chars.saturating_sub(prefix.chars().count());
         if omitted_chars <= COMPLETION_TITLE_WIGGLE_CHARS {
@@ -591,7 +593,7 @@ fn answer_title(raw_text: &str) -> String {
 
     let trimmed_prefix =
         prefix.trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | '.') || c.is_whitespace());
-    format!("{trimmed_prefix}...")
+    format!("{trimmed_prefix}…")
 }
 
 #[cfg(test)]
@@ -697,7 +699,7 @@ mod tests {
     fn questions_have_the_same_words_and_buttons_everywhere() {
         for platform in ALL_TARGETS {
             let yes_no = show(&question(QuestionKind::YesNo), platform);
-            assert_eq!(yes_no.title, "Needs your reply · home");
+            assert_eq!(yes_no.title, "Needs your input · home");
             assert_eq!(yes_no.body, "Restart it?");
             assert_eq!(labels(&yes_no), ["Yes", "No", "Details"]);
             assert_eq!(yes_no.persistence, Persistence::Persistent);
@@ -786,7 +788,7 @@ mod tests {
     fn a_draft_never_offers_to_send() {
         for platform in ALL_TARGETS {
             let item = show(&draft("See you Friday.", Some(2)), platform);
-            assert_eq!(item.title, "Draft (signal): Carol");
+            assert_eq!(item.title, "Draft (Signal): Carol");
             assert_eq!(item.body, "✦ Asks about Friday\nSee you Friday.");
             assert_eq!(item.full_text(), "See you Friday.");
             assert_eq!(labels(&item), ["Copy", "Edit", "Dismiss"]);
@@ -908,15 +910,15 @@ After verifying the manifest hashes against the archive store, the cleanup job p
         assert!(long_answer.chars().count() > 250);
         assert!(long_answer.split_whitespace().count() >= 40);
         let summary = answer_title(long_answer);
-        assert!(summary.ends_with("..."), "got summary: {summary:?}");
+        assert!(summary.ends_with('…'), "got summary: {summary:?}");
         assert!(
-            !summary.ends_with("....")
-                && !summary.ends_with(",...")
-                && !summary.ends_with(";...")
-                && !summary.ends_with(":..."),
+            !summary.ends_with(".…")
+                && !summary.ends_with(",…")
+                && !summary.ends_with(";…")
+                && !summary.ends_with(":…"),
             "trailing punctuation must be trimmed before ellipsis: {summary:?}"
         );
-        let stem = summary.strip_suffix("...").unwrap();
+        let stem = summary.strip_suffix('…').unwrap();
         assert!(stem.chars().count() <= COMPLETION_TITLE_TARGET_CHARS);
         assert!(
             long_answer.starts_with(stem),
@@ -931,14 +933,14 @@ After verifying the manifest hashes against the archive store, the cleanup job p
         );
         let punct_summary = answer_title(&punct_at_cut);
         assert!(
-            punct_summary.ends_with("trailing..."),
+            punct_summary.ends_with("trailing…"),
             "got {punct_summary:?}"
         );
 
         // 7. Single giant multi-byte UTF-8 first word (> 160 chars) truncates on char boundary.
         let giant_utf8 = format!("{}…", "ä".repeat(175));
         let utf8_summary = answer_title(&giant_utf8);
-        assert!(utf8_summary.ends_with("..."));
+        assert!(utf8_summary.ends_with('…'));
         assert_eq!(utf8_summary.chars().count(), COMPLETION_TITLE_TARGET_CHARS);
     }
 }

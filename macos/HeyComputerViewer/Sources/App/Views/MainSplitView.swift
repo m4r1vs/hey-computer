@@ -81,7 +81,7 @@ public struct MainSplitView: View {
         if let sched = appState.selectedSchedule {
             return sched.summary.title.isEmpty ? sched.summary.name : sched.summary.title
         }
-        return "Ask Computer"
+        return appState.copy.brand.app
     }
 
     private var nativeWindowTitle: String {
@@ -96,19 +96,15 @@ public struct MainSplitView: View {
                 subtitle = ""
             }
         case .projects:
-            subtitle = appState.selectedProject?.summary.title ?? "Projects"
+            subtitle = appState.selectedProject?.summary.title ?? appState.copy.sections.projects
         case .schedules:
-            subtitle = appState.selectedSchedule?.summary.title ?? "Schedules"
+            subtitle = appState.selectedSchedule?.summary.title ?? appState.copy.sections.schedules
         case .memory:
-            subtitle = "Durable Memory"
+            subtitle = appState.copy.sections.memory
         case .coding:
-            subtitle = "Coding Sessions"
+            subtitle = appState.copy.sections.codingSessions
         }
-        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed == "Ask Computer" {
-            return "Ask Computer"
-        }
-        return "Ask Computer — \(trimmed)"
+        return appState.copy.windowTitle(subtitle)
     }
 
     public var body: some View {
@@ -976,7 +972,7 @@ public struct MainSplitView: View {
         do {
             let reply = try await appState.bridge.send(command: "export_answer", fields: fields)
             guard let targetPath = reply?["path"]?.stringValue, !targetPath.isEmpty else {
-                appState.showToast("Export failed: bridge did not return a file path", kind: .error)
+                appState.showToast("Export failed: no file path returned", kind: .error)
                 return
             }
             let filename = reply?["filename"]?.stringValue

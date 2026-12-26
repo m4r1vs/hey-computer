@@ -63,7 +63,7 @@ fun TurnSteps(
     if (notes.isEmpty() && !isRunning) return
     var wantsExpanded by rememberSaveable { mutableStateOf(false) }
     val isExpanded = wantsExpanded && notes.isNotEmpty()
-    val words = TurnLook.shared.words
+    val words = SharedCopy.shared.turn
     val label = when {
         isRunning -> current?.takeIf(String::isNotBlank) ?: words.thinking
         else -> words.steps(notes.size)

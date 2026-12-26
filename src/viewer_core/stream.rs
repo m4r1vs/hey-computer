@@ -40,7 +40,12 @@ pub fn viewer_runtime() -> Result<&'static tokio::runtime::Runtime> {
             .thread_name("hc-viewer-rt")
             .enable_all()
             .build()
-            .map_err(|e| format!("cannot start viewer IPC runtime: {e}"))
+            .map_err(|e| {
+                format!(
+                    "cannot start {} IPC runtime: {e}",
+                    crate::copy::shared().brand.app
+                )
+            })
     }) {
         Ok(rt) => Ok(rt),
         Err(msg) => bail!("{msg}"),

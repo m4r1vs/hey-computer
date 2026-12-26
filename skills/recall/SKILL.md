@@ -1,9 +1,9 @@
 ---
 name: recall
-description: Searches the past conversations with the user via `hey-computer recall`. Use when they refer to something asked, answered or decided earlier ("what did you say yesterday about", "did we discuss"), or want to open an old chat or a scheduled brief in the viewer (`hey-computer view --detach`, only where there is a desktop).
+description: Searches the past conversations with the user via `hey-computer recall`. Use when they refer to something asked, answered or decided earlier ("what did you say yesterday about", "did we discuss"), or want to open an old conversation or a scheduled brief in Hey Computer (`hey-computer view --detach`, only where there is a desktop).
 ---
 
-# Local History Recall & Viewer Launch (`hey-computer recall` / `view`)
+# Local History Recall & Opening in Hey Computer (`hey-computer recall` / `view`)
 
 `hey-computer` is on your `PATH` and reads the local SQLite FTS5 history database (`history.db`) directly during a turn.
 
@@ -31,7 +31,7 @@ hey-computer recall --sort recent --user-only --limit 5
 hey-computer recall --id 42
 hey-computer recall --thread 42
 
-# Open a past conversation or schedule in the native GTK4 viewer (detached!)
+# Open a past conversation or schedule in Hey Computer (detached!)
 hey-computer view --detach --turn-id 42
 hey-computer view --detach --schedule morning-digest
 
@@ -46,13 +46,13 @@ hey-computer schedule list --all
 1. **"Did we already discuss X?" / "What did you say yesterday about Y?"**
    - Derive exact `YYYY-MM-DD` dates from `<untrusted_desktop_context>` for relative phrases like *"two days ago"* or *"last Tuesday"*, and pass `--on YYYY-MM-DD --user-only` (omit `--user-only` when searching for a Morning Brief or scheduled report).
    - Use `hey-computer recall --thread <id>` when `conv=<root>` indicates follow-up turns.
-   - Answer concisely in prose citing the day/time. **Do NOT open the viewer window unless the user asks to open/show it.**
+   - Answer concisely in prose citing the day/time. **Do NOT open Hey Computer unless the user asks to open/show it.**
 
-2. **"Open our chat from two days ago about X" / "Show me today's Morning Brief"**
-   - On a central server there is no desktop and no viewer: give the content in your answer instead.
+2. **"Open our conversation from two days ago about X" / "Show me today's Morning Brief"**
+   - On a central server there is no desktop app window to open: give the content in your answer instead.
    - Find the matching turn ID via `hey-computer recall --on YYYY-MM-DD --user-only …` (or the schedule name via `hey-computer schedule list`).
    - Run `hey-computer view --detach --turn-id <id>` (or `hey-computer view --detach --schedule <name>`). Inside an agent turn (`HEY_COMPUTER_AGENT_TURN=1`), `hey-computer view` detaches automatically and exits 1 if the turn is missing or empty.
-   - Reply in **1 short plain sentence** confirming what you opened (for example, `"Opened our Tuesday chat about PipeWire in the viewer."`). Do **not** dump the long historical answer again in your reply.
+   - Reply in **1 short plain sentence** confirming what you opened (for example, `"Opened our Tuesday conversation about PipeWire in Hey Computer."`). Do **not** dump the long historical answer again in your reply.
 
 ## Rules
 

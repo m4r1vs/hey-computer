@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Ask Computer — macOS SwiftUI Liquid Glass Editorial & Widget Canvas
+   Hey Computer — macOS SwiftUI Liquid Glass Editorial & Widget Canvas
    Minimal WKWebView controller for prose rendering, streaming turns,
    interactive code blocks, reMarkable chips, and HCWidgets mounting.
    Strict CSP safe: no eval, no inline handlers, no network calls.
@@ -7,6 +7,34 @@
 
 (function () {
   "use strict";
+
+  const COPY = (function readSharedCopy() {
+    const node = document.getElementById("hc-copy");
+    if (node && node.textContent) {
+      try {
+        const parsed = JSON.parse(node.textContent);
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      } catch (err) {
+        console.error("[hc-canvas] failed to parse hc-copy", err);
+      }
+    }
+    return {
+      brand: { app: "Hey Computer", ai: "Computer", windowTitleWith: "Hey Computer — {title}" },
+      ask: {
+        action: "Ask Computer",
+        placeholder: "Ask Computer…",
+        queuePlaceholder: "Queue follow-up…",
+        emptySubtitle: "Ask a question below to start a new conversation."
+      },
+      thinking: {
+        deep: "Pondering hard…",
+        carbon: "Diving deep into this rabbit hole…"
+      },
+      turn: (window.HCTurn && window.HCTurn.words) || {}
+    };
+  })();
 
   const VALID_THEMES = ["auto", "light", "dark"];
   const SCROLL_THROTTLE_MS = 250;
@@ -396,8 +424,8 @@
     activatedDayPlanDates: initialBoot.activatedDayPlanDates.slice(),
     profileThinkingLabels: Object.assign(
       {
-        carbon: "Diving deep into this rabbit hole...",
-        deep: "Pondering Hard…"
+        carbon: COPY.thinking.carbon,
+        deep: COPY.thinking.deep
       },
       initialBoot.profileThinkingLabels || initialBoot.profile_thinking_labels || {}
     ),
@@ -599,7 +627,7 @@
   function normalizeThread(rawThread) {
     const th = rawThread && typeof rawThread === "object" ? rawThread : {};
     const id = String(th.id || "thread");
-    const title = String(th.title || "Ask Computer");
+    const title = String(th.title || COPY.brand.app);
     const rawTurns = Array.isArray(th.turns) ? th.turns : [];
     let threadProjectSlug = th.projectSlug || th.project_slug || null;
     if (!threadProjectSlug) {
@@ -666,20 +694,20 @@
     if (lower && typeof labels[lower] === "string" && labels[lower].trim()) {
       return labels[lower];
     }
-    if (lower === "carbon") return "Diving deep into this rabbit hole...";
-    if (lower === "deep") return "Pondering Hard…";
-    return HCTurn.words.thinking;
+    if (lower === "carbon") return COPY.thinking.carbon;
+    if (lower === "deep") return COPY.thinking.deep;
+    return COPY.turn.thinking;
   }
 
   function streamStatusLabelForTurn(turn, progressText) {
     const st = String((turn && turn.status) || "running").toLowerCase();
-    if (st === "needs_attention") return HCTurn.words.waitingForAnswer;
-    if (st === "queued") return HCTurn.words.queued;
+    if (st === "needs_attention") return COPY.turn.waitingForInput;
+    if (st === "queued") return COPY.turn.queued;
     const cleanProgress = String(progressText || "").trim();
-    if (cleanProgress && cleanProgress !== HCTurn.words.thinking) return cleanProgress;
-    if (st === "waiting_coding") return HCTurn.words.waitingForCoding;
+    if (cleanProgress && cleanProgress !== COPY.turn.thinking) return cleanProgress;
+    if (st === "waiting_coding") return COPY.turn.waitingForCoding;
     if (turn && (String(turn.markdown || "").trim() || hasRenderedProseHtml(turn.html))) {
-      return HCTurn.words.streaming;
+      return COPY.turn.streaming;
     }
     return thinkingLabelForProfile((turn && (turn.profile || turn.badge)) || "");
   }
@@ -1266,7 +1294,7 @@
             ? "Execution denied."
             : timedOut
             ? "Command timed out."
-            : "(no output)"
+            : COPY.turn.noOutput
         )
       );
     }
@@ -1580,10 +1608,8 @@
   function renderEmptyState(opts) {
     if (!readingColumn) return;
     const options = opts || {};
-    const title = String(options.title || "Ask Computer");
-    const subtitle = String(
-      options.subtitle || "Ask a question below to begin a new thread."
-    );
+    const title = String(options.title || COPY.brand.app);
+    const subtitle = String(options.subtitle || COPY.ask.emptySubtitle);
 
     const section = el("section", "hc-canvas-empty");
     section.appendChild(el("div", "hc-canvas-empty-mark"));
@@ -1670,8 +1696,8 @@
 
     if (!thread.turns || thread.turns.length === 0) {
       renderEmptyState({
-        title: thread.title && thread.title !== "Ask Computer" ? thread.title : "Ask Computer",
-        subtitle: "Ask a question below to begin this thread."
+        title: thread.title && thread.title !== COPY.brand.app ? thread.title : COPY.brand.app,
+        subtitle: COPY.ask.emptySubtitle
       });
       return;
     }
@@ -1801,7 +1827,7 @@
       const convId = parsePositiveId(ev && (ev.conversationId || ev.conversation_id));
       state.thread = {
         id: convId ? ("thread-" + convId) : ("stream-" + Date.now()),
-        title: String((ev && ev.prompt) || "Ask Computer").slice(0, 68),
+        title: String((ev && ev.prompt) || COPY.brand.app).slice(0, 68),
         badge: String((ev && ev.profile) || ""),
         createdAt: "Just now",
         projectSlug: (ev && (ev.projectSlug || ev.project_slug)) || null,
@@ -2139,7 +2165,7 @@
     activeStreamRef.turn.status = "needs_attention";
     renderTurnQuestion(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
 
-    activeStreamRef.refs.progress.setLabel(HCTurn.words.waitingForAnswer);
+    activeStreamRef.refs.progress.setLabel(COPY.turn.waitingForInput);
     if (activeStreamRef.refs.questionWrap) {
       activeStreamRef.refs.questionWrap.scrollIntoView({
         behavior: "smooth",

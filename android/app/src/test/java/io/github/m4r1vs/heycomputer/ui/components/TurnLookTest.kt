@@ -1,14 +1,17 @@
 package io.github.m4r1vs.heycomputer.ui.components
 
-import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TurnLookTest {
-    /** Also fails if the app no longer finds the shared file, or a value in it. */
+    /** Also fails if the app no longer finds `/turn.json`, or a wave parameter in it is missing. */
     @Test
-    fun namesTheNumberOfSteps() {
-        val words = TurnLook.shared.words
-        assertEquals("1 step", words.steps(1))
-        assertEquals("3 steps", words.steps(3))
+    fun loadsWaveMotionParameters() {
+        val wave = TurnLook.shared.wave
+        assertTrue(wave.height > 0f)
+        assertTrue(wave.radius > 0f)
+        assertTrue(wave.crossingMs > 0f)
+        assertTrue(wave.shapeMs > 0L)
+        assertTrue(wave.jump.stiffness > 0f)
     }
 }

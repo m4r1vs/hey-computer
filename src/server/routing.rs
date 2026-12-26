@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(asked.titles(2).await, ["answer 1", "answer 2"]);
         assert_eq!(
             active.titles(4).await,
-            ["answer 3", "answer 4", "Needs your reply", "Brief"]
+            ["answer 3", "answer 4", "Needs your input", "Brief"]
         );
         assert!(asked.speaks() && !active.speaks());
         assert!(
@@ -1230,7 +1230,7 @@ mod tests {
             rx_m.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
                 if matches!(*event, PushEvent::Present { conversation_id: Some(21), turn_id: Some(201), ref item, .. }
-                    if item.title == "Needs your reply" && item.actions.len() == 3 && item.body == "Confirm booking?" && item.kind == NodePresentationKind::Question)
+                    if item.title == "Needs your input" && item.actions.len() == 3 && item.body == "Confirm booking?" && item.kind == NodePresentationKind::Question)
         ));
         assert!(local.take().is_empty());
 
@@ -1257,7 +1257,7 @@ mod tests {
             rx_m.try_recv().unwrap(),
             WsServerFrame::PushEvent { event }
                 if matches!(*event, PushEvent::Present { conversation_id: Some(22), turn_id: Some(202), ref item, .. }
-                    if item.title == "The assistant refused the request" && item.body == "timed out")
+                    if item.title == "Computer refused the request" && item.body == "timed out")
         ));
         assert!(local.take().is_empty());
 

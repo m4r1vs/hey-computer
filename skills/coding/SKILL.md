@@ -1,6 +1,6 @@
 ---
 name: coding
-description: Starts, steers, monitors, hands over (live tmux takeover), reclaims (handback), lists, jumps into, and stops parallel coding-CLI sessions (`agy` and `claude`) via `hey-computer coding`. Use when the user asks to delegate coding work, review an MR/PR or failed pipeline, inspect running or recent coding sessions, jump into a live or historical session, or hand control back and forth between the assistant and interactive Ghostty/tmux.
+description: Starts, steers, monitors, hands over (live tmux takeover), reclaims (handback), lists, jumps into, and stops parallel coding-CLI sessions (`agy` and `claude`) via `hey-computer coding`. Use when the user asks to delegate coding work, review an MR/PR or failed pipeline, inspect running or recent coding sessions, jump into a live or historical session, or hand control back and forth between Computer and interactive Ghostty/tmux.
 ---
 
 # Coding-CLI Orchestration & Session Jump-In (`hey-computer coding`)
@@ -58,7 +58,7 @@ hey-computer coding status <session-id>
 # Read the full final Markdown report saved for a completed coding session (works offline)
 hey-computer coding output <session-id> [--tail 80] [--path] [--json]
 
-# Wait for coding sessions from inside an assistant turn:
+# Wait for coding sessions from inside Computer's turn:
 # ALWAYS use the `threads` MCP tool `wait_coding_sessions` (never poll in a loop
 # or background `hey-computer coding wait` via `run_command`):
 #   call_mcp_tool(ServerName="threads", ToolName="wait_coding_sessions",
@@ -71,7 +71,7 @@ hey-computer coding output <session-id> [--tail 80] [--path] [--json]
 #   the sessions and automatically wakes this conversation with `<coding_sessions_completed>`
 #   once all finish (zero polling, works for arbitrarily long coding sessions).
 #
-# CLI fallback (for interactive terminals or scripts outside an assistant turn):
+# CLI fallback (for interactive terminals or scripts outside Computer's turn):
 hey-computer coding wait <id1> [id2 ...] [--poll-secs 2.0] [--json]
 
 # Answer a pending AskUserQuestion prompt on a coding session in `needs_attention`
@@ -106,7 +106,7 @@ hey-computer coding start --target local:workstation-a --cwd ~/Projects/hey-comp
 hey-computer coding list --target sandbox --json
 
 # Interactive terminal into a server sandbox session (from `--help` alone): needs an enrolled device
-# and `[client].api_url`; it puts the terminal in raw mode, so run it from an interactive terminal, not from inside an assistant turn. There is no browser terminal.
+# and `[client].api_url`; it puts the terminal in raw mode, so run it from an interactive terminal, not from inside Computer's turn. There is no browser terminal.
 hey-computer coding attach <session-id>
 ```
 

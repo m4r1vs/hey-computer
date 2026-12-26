@@ -3,7 +3,7 @@ name = "hey-computer"
 version = "0.1.0"
 edition = "2024"
 default-run = "hey-computer"
-description = "A voice assistant that keeps one ACP agent warm, as a local daemon or a central mTLS server with host nodes"
+description = "Hey Computer: local daemon, CLI, and central mTLS server with host nodes"
 license = "MIT"
 repository = "https://github.com/m4r1vs/hey-computer"
 

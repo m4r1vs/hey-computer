@@ -256,6 +256,42 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun failedTurnUsesSharedCopyFailReasonTitles() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSubmitTyped("do thing")
+            advanceUntilIdle()
+
+            val cases = listOf(
+                FailReason.AGENT_DOWN to "Computer is not running",
+                FailReason.AGENT_ERROR to "Computer refused the request",
+                FailReason.EMPTY to "No answer",
+                FailReason.TIMEOUT to "Request timed out",
+                FailReason.DENIED to "Command refused",
+                null to "Request failed",
+            )
+            for ((index, pair) in cases.withIndex()) {
+                val (reason, expectedTitle) = pair
+                backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                    turnId = 200L + index,
+                    conversationId = 30L,
+                    promptText = "do thing",
+                    isStreaming = false,
+                    failReason = reason,
+                    errorMessage = "detail",
+                )
+                advanceUntilIdle()
+
+                val error = controller.uiState.value as OverlayUiState.Error
+                assertEquals("Unexpected title for $reason", expectedTitle, error.title)
+            }
+        }
+    }
+
+    @Test
     fun revokedErrorTransitionsToRevokedState() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         val speech = FakeSpeechController()

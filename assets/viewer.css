@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Ask Computer — Editorial Answer Viewer Stylesheet
+   Hey Computer — Editorial Desktop Stylesheet
    Visual identity: Flexoki Warm Paper & Ink + Reforma 1969 + JetBrains Mono
    ========================================================================== */
 
@@ -4101,7 +4101,7 @@ math * {
 }
 
 /* ==========================================================================
-   Scheduled Actions Overview & Schedule Inspector Views (`--schedules`, `S`)
+   Schedules Overview & Schedule Inspector Views (`--schedules`)
    ========================================================================== */
 
 .schedules-view,

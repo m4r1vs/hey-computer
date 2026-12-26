@@ -57,7 +57,7 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
-import io.github.m4r1vs.heycomputer.ui.components.TurnLook
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
@@ -161,7 +161,7 @@ fun ConversationsScreen(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             LargeTopAppBar(
-                title = { Text("Conversations", fontFamily = Reforma1969FontFamily) },
+                title = { Text(SharedCopy.shared.sections.conversations, fontFamily = Reforma1969FontFamily) },
                 actions = {
                     ConnectionProblemBadge(connectionState = connectionState)
                     IconButton(onClick = onOpenSetup) {
@@ -252,7 +252,7 @@ fun ConversationsScreen(
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Text(
-                                    text = "No conversations yet",
+                                    text = SharedCopy.shared.empty.conversations,
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Text(
@@ -287,7 +287,7 @@ fun ConversationsScreen(
                             if (activeThreads.isNotEmpty()) {
                                 item(key = "header_active") {
                                     SectionHeader(
-                                        title = "Active Threads",
+                                        title = SharedCopy.shared.sections.activeConversations,
                                         count = activeThreads.size,
                                     )
                                 }
@@ -534,7 +534,7 @@ private fun HistoryItemCard(
 
 internal val TurnStatus.label: String
     get() = when (this) {
-        TurnStatus.NEEDS_ATTENTION -> TurnLook.shared.words.needsAnswer
+        TurnStatus.NEEDS_ATTENTION -> SharedCopy.shared.turn.needsInput
         else -> name.lowercase().replaceFirstChar(Char::uppercase)
     }
 

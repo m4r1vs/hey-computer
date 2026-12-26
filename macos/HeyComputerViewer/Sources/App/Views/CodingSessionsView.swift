@@ -53,7 +53,7 @@ public struct CodingSessionsView: View {
                     systemImage: "terminal",
                     description: Text(
                         appState.codingSessions.isEmpty
-                            ? "Active and recent Claude / Antigravity coding sessions managed by the daemon appear here."
+                            ? "Active and recent Claude Code and Antigravity coding sessions appear here."
                             : "Try clearing the filter query."
                     )
                 )
@@ -109,7 +109,7 @@ public struct CodingSessionsView: View {
     private var headerBar: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Coding Sessions")
+                Text(appState.copy.sections.codingSessions)
                     .font(.system(size: 20, weight: .bold))
                 Text("\(runningCount) live · \(appState.codingSessions.count) total")
                     .font(.system(size: 12))
@@ -191,7 +191,7 @@ struct CodingSessionCard: View {
 
     private var statusDisplay: String {
         switch normalizedStatus {
-        case "needs_attention": return "Needs Attention"
+        case "needs_attention": return "Needs Input"
         default: return session.status.capitalized
         }
     }
@@ -298,7 +298,7 @@ struct CodingSessionCard: View {
                 Button {
                     onAttach()
                 } label: {
-                    Label("Attach in Ghostty", systemImage: "terminal.fill")
+                    Label("Attach in Terminal", systemImage: "terminal.fill")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
@@ -317,7 +317,7 @@ struct CodingSessionCard: View {
                 .disabled(isStopped)
                 .popover(isPresented: $showHandbackPopover, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Hand Session Back to Agent")
+                        Text("Hand Session Back to Computer")
                             .font(.system(size: 13, weight: .semibold))
                         TextField("Optional follow-up instruction…", text: $handbackPrompt)
                             .textFieldStyle(.roundedBorder)

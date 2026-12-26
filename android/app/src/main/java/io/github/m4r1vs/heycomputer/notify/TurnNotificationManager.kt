@@ -17,6 +17,7 @@ import io.github.m4r1vs.heycomputer.MainActivity
 import io.github.m4r1vs.heycomputer.R
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.markdown.plainTextOrSource
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.NodePresentation
 import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
@@ -360,7 +361,7 @@ class TurnNotificationManager(
 
         val conversationId = snapshot.conversationId
         if (snapshot.pendingQuestion?.kind == QuestionKind.YES_NO && conversationId != null) {
-            for (answer in listOf("Yes", "No")) {
+            for (answer in listOf(SharedCopy.shared.turn.yes, SharedCopy.shared.turn.no)) {
                 val intent = buildAnswerPendingIntent(LIVE_NOTIFICATION_ID, conversationId, answer)
                 builder.addAction(0, answer, intent)
             }
@@ -438,7 +439,7 @@ class TurnNotificationManager(
         val preview = compactNotificationText(body, MAX_COMPLETED_PREVIEW_CHARS, body)
         val builder = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_hey_computer)
-            .setContentTitle(compactNotificationText(title, MAX_COMPLETED_TITLE_CHARS, "Hey Computer"))
+            .setContentTitle(compactNotificationText(title, MAX_COMPLETED_TITLE_CHARS, SharedCopy.shared.brand.app))
             .setContentText(preview)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
@@ -452,7 +453,7 @@ class TurnNotificationManager(
         for (action in offeredActions(actions, conversationId, turnId, isQuestion, text)) {
             when (action.id) {
                 "yes", "no" -> if (conversationId != null) {
-                    val answer = if (action.id == "yes") "Yes" else "No"
+                    val answer = if (action.id == "yes") SharedCopy.shared.turn.yes else SharedCopy.shared.turn.no
                     val intent = buildAnswerPendingIntent(notificationId, conversationId, answer)
                     builder.addAction(0, action.label, intent)
                 }

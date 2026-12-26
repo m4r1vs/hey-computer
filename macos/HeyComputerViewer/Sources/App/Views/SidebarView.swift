@@ -213,7 +213,7 @@ public struct SidebarView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("Recall threads… (⌘K)", text: $appState.recallQuery)
+                TextField("Search conversations… (⌘K)", text: $appState.recallQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .focused($isRecallSearchFocused)
@@ -233,7 +233,7 @@ public struct SidebarView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("Clear recall filter")
+                    .help("Clear search")
                 }
             }
             .padding(.horizontal, 10)
@@ -277,7 +277,7 @@ public struct SidebarView: View {
                             Image(systemName: appState.recallQuery.isEmpty ? "bubble.left.and.text.bubble.right" : "magnifyingglass")
                                 .font(.system(size: 22))
                                 .foregroundStyle(.tertiary)
-                            Text(appState.recallQuery.isEmpty ? "No threads yet" : "No matches for \"\(appState.recallQuery)\"")
+                            Text(appState.recallQuery.isEmpty ? appState.copy.empty.conversations : "No matches for \"\(appState.recallQuery)\"")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -334,7 +334,7 @@ public struct SidebarView: View {
                     ZStack(alignment: .trailing) {
                         Group {
                             if isNeedsAttention {
-                                Text("Reply")
+                                Text(appState.copy.turn.needsInputShort)
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
@@ -357,7 +357,7 @@ public struct SidebarView: View {
                                 .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark).opacity(0.88))
                         }
                         .buttonStyle(.plain)
-                        .help("Stop running thread")
+                        .help("Stop running conversation")
                         .opacity(isHovered ? 1 : 0)
                         .allowsHitTesting(isHovered)
                     }
@@ -413,11 +413,11 @@ public struct SidebarView: View {
         }
         // For everyone who does not hover.
         .contextMenu {
-            Button("Stop running thread", systemImage: "stop.circle") {
+            Button("Stop running conversation", systemImage: "stop.circle") {
                 Task { await appState.cancelActiveStream(conversationId: active.conversationId) }
             }
         }
-        .accessibilityAction(named: "Stop running thread") {
+        .accessibilityAction(named: "Stop running conversation") {
             Task { await appState.cancelActiveStream(conversationId: active.conversationId) }
         }
     }
@@ -466,7 +466,7 @@ public struct SidebarView: View {
                 }
 
                 if entry.turnCount > 1 {
-                    Text("\(entry.turnCount) turns")
+                    Text(entry.turnCount == 1 ? "1 turn" : "\(entry.turnCount) turns")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.tertiary)
                 }
@@ -500,7 +500,7 @@ public struct SidebarView: View {
             List {
                 Section {
                     if appState.projects.isEmpty {
-                        emptySidebarRow(icon: "folder", text: "No projects found")
+                        emptySidebarRow(icon: "folder", text: appState.copy.empty.projects)
                     } else {
                         ForEach(Array(appState.projects.enumerated()), id: \.element.id) { idx, project in
                             let isSelected = appState.selectedProject?.summary.slug == project.summary.slug
@@ -565,7 +565,7 @@ public struct SidebarView: View {
                     }
                 } header: {
                     HStack {
-                        Text("Projects")
+                        Text(appState.copy.sections.projects)
                         Spacer()
                         Button {
                             Task { await appState.loadProjects() }
@@ -574,7 +574,7 @@ public struct SidebarView: View {
                                 .font(.system(size: 11))
                         }
                         .buttonStyle(.plain)
-                        .help("Reload projects")
+                        .help("Refresh projects")
                     }
                 }
             }
@@ -596,7 +596,7 @@ public struct SidebarView: View {
             List {
                 Section {
                     if appState.schedules.isEmpty {
-                        emptySidebarRow(icon: "clock.arrow.circlepath", text: "No schedules configured")
+                        emptySidebarRow(icon: "clock.arrow.circlepath", text: appState.copy.empty.schedules)
                     } else {
                         ForEach(Array(appState.schedules.enumerated()), id: \.element.id) { idx, sched in
                             let isSelected = appState.selectedSchedule?.summary.name == sched.name
@@ -617,7 +617,7 @@ public struct SidebarView: View {
                                     if sched.running {
                                         pillTag("Running", color: FlexokiPalette.semanticGreen(isDark: isDark))
                                     } else if !sched.enabled {
-                                        pillTag("Paused", color: .secondary)
+                                        pillTag(appState.copy.schedules.paused, color: .secondary)
                                     }
                                 }
 
@@ -658,7 +658,7 @@ public struct SidebarView: View {
                     }
                 } header: {
                     HStack {
-                        Text("Schedules")
+                        Text(appState.copy.sections.schedules)
                         Spacer()
                         Button {
                             Task { await appState.loadSchedules() }
@@ -667,7 +667,7 @@ public struct SidebarView: View {
                                 .font(.system(size: 11))
                         }
                         .buttonStyle(.plain)
-                        .help("Reload schedules")
+                        .help("Refresh schedules")
                     }
                 }
             }
@@ -689,7 +689,7 @@ public struct SidebarView: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("Memory Budget", systemImage: "brain")
+                        Label(appState.copy.sections.memory, systemImage: "brain")
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
                         Button {
@@ -699,7 +699,7 @@ public struct SidebarView: View {
                                 .font(.system(size: 11.5))
                         }
                         .buttonStyle(.plain)
-                        .help("Reload memory from disk")
+                        .help("Refresh memory")
                     }
 
                     if let snap = appState.memorySnapshot {
@@ -756,7 +756,7 @@ public struct SidebarView: View {
                             }
                         }
                     } else {
-                        Text("Loading memory snapshot…")
+                        Text("Loading memory…")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
@@ -804,7 +804,7 @@ public struct SidebarView: View {
             List {
                 Section {
                     if appState.codingSessions.isEmpty {
-                        emptySidebarRow(icon: "terminal", text: "No coding sessions")
+                        emptySidebarRow(icon: "terminal", text: appState.copy.empty.codingSessions)
                     } else {
                         ForEach(Array(appState.codingSessions.enumerated()), id: \.element.id) { idx, session in
                             let isSelected = selectedCodingSessionId == session.id
@@ -851,7 +851,7 @@ public struct SidebarView: View {
                     }
                 } header: {
                     HStack {
-                        Text("Coding Sessions")
+                        Text(appState.copy.sections.codingSessions)
                         Spacer()
                         Button {
                             Task { await appState.loadCodingSessions() }
@@ -883,7 +883,7 @@ public struct SidebarView: View {
                 .fill(appState.status.daemonConnected ? FlexokiPalette.semanticGreen(isDark: isDark) : FlexokiPalette.semanticOrange(isDark: isDark))
                 .frame(width: 7, height: 7)
 
-            Text(appState.status.daemonConnected ? "Daemon Connected" : "Bridge Offline")
+            Text(appState.status.daemonConnected ? appState.copy.status.connected : appState.copy.status.offline)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
 
@@ -904,7 +904,7 @@ public struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Refresh daemon status")
+            .help("Refresh connection status")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)

@@ -1,4 +1,4 @@
-//! hey-computer: a voice assistant that keeps one ACP agent warm.
+//! Hey Computer: local daemon, CLI, and central mTLS server with host nodes.
 //!
 //! One binary, several roles: `daemon` owns the agent and the socket (and, with
 //! `[server].enabled`, serves the device API and the dashboard), `node` is the
@@ -66,7 +66,7 @@ enum Command {
     Daemon,
     /// Run the workstation host node daemon (outbound mTLS WSS + local compat socket).
     Node,
-    /// Hand the assistant a request: the arguments, or stdin when there are none.
+    /// Hand Computer a request: the arguments, or stdin when there are none.
     Ask {
         /// Wait for the answer and print it, instead of having the daemon show it.
         #[arg(long)]
@@ -257,7 +257,7 @@ enum Command {
         /// Detach after queueing distillation and print its turn ID.
         #[arg(short = 'd', long, conflicts_with_all = ["print", "json"])]
         detach: bool,
-        /// Wait and print the prose summary and plain-text diff instead of opening the viewer.
+        /// Wait and print the prose summary and plain-text diff instead of opening Hey Computer.
         #[arg(long, conflicts_with = "json")]
         print: bool,
         /// Wait and print the full `Reply::Answer` (`text` + `widgets`) as JSON.
@@ -296,7 +296,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Open the native answer viewer (`hey-computer-viewer`).
+    /// Open Hey Computer (`hey-computer-viewer`).
     View {
         /// Optional Markdown file to render, or numeric turn ID (`42` / `#42`)
         /// when no file with that name exists.
@@ -308,31 +308,31 @@ enum Command {
         /// Open the Schedule Inspector for one scheduled job (numeric ID or name).
         #[arg(long, value_name = "TARGET", conflicts_with_all = ["schedules", "turn_id", "history", "recall", "project", "projects"])]
         schedule: Option<String>,
-        /// Open the Scheduled Actions overview in the viewer.
+        /// Open the Schedules overview in Hey Computer.
         #[arg(long, conflicts_with_all = ["schedule", "turn_id", "history", "recall", "project", "projects"])]
         schedules: bool,
-        /// Open the Project Workspace for one project slug in the viewer.
+        /// Open the Project Workspace for one project slug in Hey Computer.
         #[arg(long, value_name = "SLUG", conflicts_with_all = ["projects", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
         project: Option<String>,
-        /// Open the Projects overview in the viewer.
+        /// Open the Projects overview in Hey Computer.
         #[arg(long, conflicts_with_all = ["project", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
         projects: bool,
-        /// Open the viewer with the History drawer expanded.
+        /// Open Hey Computer with the Conversations drawer expanded.
         #[arg(long, conflicts_with_all = ["schedule", "schedules", "recall", "project", "projects"])]
         history: bool,
-        /// Open the viewer with the History drawer pre-filtered by this recall query.
+        /// Open Hey Computer with the Conversations drawer pre-filtered by this recall query.
         #[arg(long, value_name = "QUERY", conflicts_with_all = ["schedule", "schedules", "history", "project", "projects"])]
         recall: Option<String>,
-        /// Reopen the last viewed thread/schedule at its saved scroll position.
+        /// Reopen the last viewed conversation or schedule at its saved scroll position.
         #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "project", "projects"])]
         resume: bool,
-        /// Open the Memory Editor tab inside the viewer drawer.
+        /// Open the Memory Editor tab in Hey Computer.
         #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "resume", "project", "projects"])]
         memory: bool,
         /// Focus the bottom follow-up composer on startup.
         #[arg(long)]
         focus_composer: bool,
-        /// Spawn the viewer detached and return immediately (auto-enabled inside
+        /// Spawn Hey Computer detached and return immediately (auto-enabled inside
         /// agent turns when `HEY_COMPUTER_AGENT_TURN=1`).
         #[arg(short = 'd', long, conflicts_with = "foreground")]
         detach: bool,
@@ -346,12 +346,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Retrieve the last answer: print it, copy it to the clipboard, or open it in the viewer.
+    /// Retrieve the last answer: print it, copy it to the clipboard, or open it in Hey Computer.
     Last {
         /// Copy the last answer to the clipboard instead of printing it.
         #[arg(long, conflicts_with = "open")]
         copy: bool,
-        /// Open the last answer in the Markdown viewer instead of printing it.
+        /// Open the last answer in Hey Computer instead of printing it.
         #[arg(long, conflicts_with = "copy")]
         open: bool,
         /// Which lane to read from (`thread` by default).
@@ -361,7 +361,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["copy", "open"])]
         json: bool,
     },
-    /// Show a notification on this machine, for scripts around the assistant.
+    /// Show a notification on this machine, for scripts around Hey Computer.
     /// Does not ask the daemon.
     Notify {
         title: String,
@@ -370,7 +370,7 @@ enum Command {
         /// How much it should stand out.
         #[arg(long, value_enum, default_value_t = UrgencyArg::Normal)]
         urgency: UrgencyArg,
-        /// Icon theme name or path instead of the assistant's icon (Linux only).
+        /// Icon theme name or path instead of Hey Computer's icon (Linux only).
         #[arg(long, value_name = "ICON")]
         icon: Option<String>,
     },
@@ -424,7 +424,7 @@ enum Command {
     /// Internal stdio MCP server exposing connected host node tools.
     #[command(hide = true, name = "mcp-hosts")]
     McpHosts,
-    /// Internal stdio NDJSON bridge for the native macOS viewer.
+    /// Internal stdio NDJSON bridge for the native macOS app.
     #[command(hide = true, name = "viewer-bridge")]
     ViewerBridge,
     /// Check one part of the program on its own.
@@ -816,7 +816,7 @@ enum CodingCommand {
         /// Optional model override.
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
-        /// Optional spawning assistant turn ID (from `[Turn metadata: ...]`) for cancel cascade.
+        /// Optional spawning turn ID (from `[Turn metadata: ...]`) for cancel cascade.
         #[arg(long, value_name = "ID")]
         turn_id: Option<u64>,
         /// Emit structured JSON.
@@ -1001,7 +1001,7 @@ enum ScheduleCommand {
         /// `weekdays 09:56`, `fri 16:00`, or 5-field cron `MIN HOUR DOM MON DOW`).
         #[arg(short = 's', long = "schedule", value_name = "SPEC")]
         schedule: String,
-        /// Prompt sent to the assistant (or reminder text when `--no-agent` is set).
+        /// Prompt sent to Computer (or reminder text when `--no-agent` is set).
         #[arg(long, default_value = "")]
         prompt: String,
         /// Named profile from `[profiles.<name>]` for agent runs.
@@ -1077,16 +1077,16 @@ enum ScheduleCommand {
     Pause { target: String },
     /// Resume a paused scheduled job.
     Resume { target: String },
-    /// Permanently remove a scheduled job.
+    /// Permanently delete a scheduled job.
     Remove { target: String },
     /// Trigger an immediate test run via the running daemon.
     Run { target: String },
-    /// Open one schedule inspector or the all-schedules overview in `hey-computer-viewer`.
+    /// Open one schedule inspector or the all-schedules overview in Hey Computer.
     #[command(visible_alias = "view")]
     Open {
         /// Optional numeric ID or schedule name (omit to open the overview).
         target: Option<String>,
-        /// Spawn the viewer detached and return immediately.
+        /// Spawn Hey Computer detached and return immediately.
         #[arg(short = 'd', long)]
         detach: bool,
     },
@@ -1151,7 +1151,7 @@ enum DraftCommand {
     },
     /// Claim a draft and copy its text to the clipboard (falls back offline when daemon is stopped).
     Copy { target: String },
-    /// Claim a draft, copy its text, and open it in the viewer composer (falls back offline).
+    /// Claim a draft, copy its text, and open it in the Hey Computer composer (falls back offline).
     Edit { target: String },
     /// Dismiss a pending draft checkpoint (falls back offline when daemon is stopped).
     Dismiss { target: String },
@@ -1214,7 +1214,7 @@ enum TasksCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Open a task's answer in the Markdown viewer.
+    /// Open a task's answer in Hey Computer.
     Open { id: u64 },
     /// Copy a task's answer to the clipboard.
     Copy { id: u64 },
@@ -1255,7 +1255,7 @@ enum DebugCommand {
     BrowserContext,
     /// Prepare the agent's directory and print where everything is.
     Prepare,
-    /// Say whether an answer would go to a notification or the viewer.
+    /// Say whether an answer would go to a notification or Hey Computer.
     Classify { text: Vec<String> },
     /// Ask the agent directly, without a daemon, and print the answer.
     Prompt {
@@ -1910,7 +1910,7 @@ fn format_status_text(status: &protocol::Status) -> String {
     }
     for thread in &status.active_threads {
         let state = match thread.status {
-            protocol::ThreadRunState::NeedsAttention => "needs reply",
+            protocol::ThreadRunState::NeedsAttention => "needs input",
             protocol::ThreadRunState::Running => "running",
             protocol::ThreadRunState::WaitingCoding => "waiting (coding)",
             protocol::ThreadRunState::Queued => "queued",
@@ -2301,7 +2301,7 @@ async fn view_cmd(
             !config.present.viewer.is_empty() || distill::find_viewer_binary().is_some();
         if !native_viewer_available {
             anyhow::bail!(
-                "no native viewer found (install hey-computer-viewer or set [present].viewer)"
+                "Hey Computer app not found (install hey-computer-viewer or set [present].viewer)"
             );
         }
     }
@@ -2383,23 +2383,23 @@ async fn view_cmd(
     present::open_viewer_detached(&config.present, &viewer_args, fallback_ref).await?;
 
     if let Some(id) = resolved_turn_id {
-        println!("opened turn #{id} in viewer");
+        println!("opened conversation #{id} in Hey Computer");
     } else if let Some(sched) = schedule {
-        println!("opened schedule `{sched}` in viewer");
+        println!("opened schedule `{sched}` in Hey Computer");
     } else if schedules {
-        println!("opened schedules overview in viewer");
+        println!("opened schedules in Hey Computer");
     } else if let Some(slug) = project {
-        println!("opened project `{slug}` in viewer");
+        println!("opened project `{slug}` in Hey Computer");
     } else if projects {
-        println!("opened projects overview in viewer");
+        println!("opened projects in Hey Computer");
     } else if resume {
-        println!("resumed last view in viewer");
+        println!("resumed Hey Computer");
     } else if memory {
-        println!("opened memory editor in viewer");
+        println!("opened memory in Hey Computer");
     } else if let Some(path) = file.as_deref() {
-        println!("opened {} in viewer", path.display());
+        println!("opened {} in Hey Computer", path.display());
     } else {
-        println!("opened viewer");
+        println!("opened Hey Computer");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2433,7 +2433,7 @@ async fn last(
         if copy || open {
             let notice = compose::notice(
                 "No previous answer",
-                "Ask the assistant something first.",
+                "Ask Computer something first.",
                 NodeUrgency::Normal,
             );
             let _ = notify::show_once(&config.present, &notice).await;
@@ -2573,10 +2573,10 @@ async fn history_cmd(
         return Ok(ExitCode::SUCCESS);
     }
     if !feed.active_threads.is_empty() {
-        println!("Active threads:");
+        println!("Active conversations:");
         for thread in &feed.active_threads {
             let status_label = match thread.status {
-                store::TurnStatus::NeedsAttention => "needs reply",
+                store::TurnStatus::NeedsAttention => "needs input",
                 store::TurnStatus::Running => "running",
                 store::TurnStatus::Queued => "queued",
                 other => other.as_str(),
@@ -2604,7 +2604,7 @@ async fn history_cmd(
     }
     if feed.items.is_empty() {
         if feed.active_threads.is_empty() {
-            println!("no history recorded");
+            println!("{}", crate::copy::shared().empty.conversations);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -2880,7 +2880,7 @@ async fn draft_cmd(
                 return Ok(ExitCode::SUCCESS);
             }
             if rows.is_empty() {
-                println!("no drafts");
+                println!("No drafts");
                 return Ok(ExitCode::SUCCESS);
             }
             for row in rows {
@@ -3104,7 +3104,7 @@ async fn draft_resume_cli(
                             }
                             present::open_draft_editor(&config.present, cp.turn_id, &cp.draft_text)
                                 .await?;
-                            println!("opened draft #{} in viewer", cp.id);
+                            println!("opened draft #{} in Hey Computer", cp.id);
                         }
                         DraftAction::Dismiss => {
                             println!("dismissed draft #{}", cp.id);
@@ -3357,7 +3357,7 @@ async fn tasks(
                 return Ok(ExitCode::SUCCESS);
             }
             if rows.is_empty() {
-                println!("no tasks recorded");
+                println!("No tasks recorded");
                 return Ok(ExitCode::SUCCESS);
             }
             for row in rows {
@@ -4082,7 +4082,7 @@ async fn schedule_cmd(
                 return Ok(ExitCode::SUCCESS);
             }
             if jobs.is_empty() {
-                println!("no scheduled jobs");
+                println!("{}", crate::copy::shared().empty.schedules);
                 return Ok(ExitCode::SUCCESS);
             }
             for job in jobs {
@@ -4451,7 +4451,7 @@ async fn schedule_cmd(
                 return Ok(ExitCode::FAILURE);
             };
             notify_scheduler_reload(socket).await;
-            println!("removed schedule #{} ({})", removed.id, removed.name);
+            println!("deleted schedule #{} ({})", removed.id, removed.name);
             Ok(ExitCode::SUCCESS)
         }
         ScheduleCommand::Run { target } => {
@@ -4610,12 +4610,16 @@ async fn ask(
             // notifications.
             if caller.is_none() && (!wait || e.downcast_ref::<NotRunning>().is_some()) {
                 let (summary, body) = if e.downcast_ref::<NotRunning>().is_some() {
+                    #[cfg(target_os = "macos")]
+                    let start_hint = "Start it with: launchctl kickstart -k gui/$(id -u)/org.nix-community.home.hey-computer-node";
+                    #[cfg(not(target_os = "macos"))]
+                    let start_hint = "Start it with: systemctl --user start hey-computer";
                     (
-                        "The assistant is not running",
-                        "Start it with: systemctl --user start hey-computer".to_string(),
+                        crate::copy::shared().fail.agent_down.as_str(),
+                        start_hint.to_string(),
                     )
                 } else {
-                    ("The assistant did not take the request", format!("{e:#}"))
+                    ("Computer did not take the request", format!("{e:#}"))
                 };
                 let error = compose::error(summary, &body);
                 let _ = notify::show_once(&config.present, &error).await;
@@ -4728,7 +4732,7 @@ async fn projects_cmd(
                 if json {
                     println!("{}", serde_json::to_string(&list)?);
                 } else if list.is_empty() {
-                    println!("no projects found");
+                    println!("{}", crate::copy::shared().empty.projects);
                 } else {
                     for p in list {
                         let pin = if p.pinned { " *" } else { "" };
@@ -4762,7 +4766,7 @@ async fn projects_cmd(
                 return Ok(ExitCode::SUCCESS);
             }
             if items.is_empty() {
-                println!("no projects found");
+                println!("{}", crate::copy::shared().empty.projects);
                 return Ok(ExitCode::SUCCESS);
             }
             for item in items {
@@ -5225,7 +5229,7 @@ fn print_coding_payload(payload: &serde_json::Value, as_json: bool) -> Result<()
         .or_else(|| payload.get("sessions").and_then(|v| v.as_array()))
     {
         if arr.is_empty() {
-            println!("no orchestrated coding sessions");
+            println!("No orchestrated coding sessions");
             return Ok(());
         }
         for item in arr {
@@ -5390,7 +5394,7 @@ async fn coding_cmd(
                 eprintln!("warning: {w}");
             }
             if sessions.is_empty() {
-                println!("no coding sessions found");
+                println!("{}", crate::copy::shared().empty.coding_sessions);
                 return Ok(ExitCode::SUCCESS);
             }
             for s in sessions {
@@ -6314,7 +6318,7 @@ async fn server_cmd(transport: &transport::Transport, cmd: ServerCmd) -> Result<
                 if json {
                     println!("{}", serde_json::to_string(&devices)?);
                 } else if devices.is_empty() {
-                    println!("No enrolled devices.");
+                    println!("No enrolled devices");
                 } else {
                     for d in devices {
                         let status = if d.revoked_at.is_some() {
@@ -6351,7 +6355,7 @@ async fn server_cmd(transport: &transport::Transport, cmd: ServerCmd) -> Result<
                     if json {
                         println!("{}", serde_json::to_string(&events)?);
                     } else if events.is_empty() {
-                        println!("No audit events.");
+                        println!("No audit events");
                     } else {
                         for e in events {
                             println!(

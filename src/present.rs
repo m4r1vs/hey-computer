@@ -1131,7 +1131,7 @@ impl Worker {
                 tracing::warn!("the viewer did not start");
                 tracing::debug!("the viewer: {e:#}");
                 let detail = format!("{e:#}\n{}", file.display());
-                self.notify(failure("Cannot open the viewer", &detail))
+                self.notify(failure("Cannot open Hey Computer", &detail))
                     .await;
             }
         }
@@ -1680,11 +1680,11 @@ async fn open_viewer_detached_with(
     } else {
         #[cfg(target_os = "macos")]
         anyhow::bail!(
-            "no viewer is configured (set present.viewer) and no graphical display is available"
+            "Hey Computer is not configured (set present.viewer) and no graphical display is available"
         );
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!(
-            "no viewer is configured (set present.viewer) and no graphical display (WAYLAND_DISPLAY/DISPLAY) is available"
+            "Hey Computer is not configured (set present.viewer) and no graphical display (WAYLAND_DISPLAY/DISPLAY) is available"
         );
     };
 
@@ -1786,9 +1786,9 @@ async fn open_answer_with_grace(
     grace: Duration,
 ) -> anyhow::Result<()> {
     if config.viewer.is_empty() {
-        let detail = "No viewer is configured (set present.viewer).";
-        show(config, &compose::error("Cannot open the viewer", detail)).await;
-        anyhow::bail!("no viewer is configured; set present.viewer in config.toml");
+        let detail = "Hey Computer is not configured (set present.viewer).";
+        show(config, &compose::error("Cannot open Hey Computer", detail)).await;
+        anyhow::bail!("Hey Computer is not configured; set present.viewer in config.toml");
     }
 
     let document = format_document(text, denied);
@@ -1973,7 +1973,7 @@ async fn report_viewer_failure(
     tracing::warn!("the viewer did not start");
     tracing::debug!("the viewer: {detail}");
     let body = format!("{detail}\n{}", file.display());
-    let error = compose::error("Cannot open the viewer", &body);
+    let error = compose::error("Cannot open Hey Computer", &body);
     let _ = linux::show_once(config, &error, replaces).await;
 }
 
@@ -4414,7 +4414,7 @@ mod tests {
         assert!(lines[0].contains("Hey Computer"), "{calls}");
         assert!(lines[1].contains("Answer opened"), "{calls}");
         assert!(lines[1].contains("--replace-id=7"), "{calls}");
-        assert!(lines[2].contains("Cannot open the viewer"), "{calls}");
+        assert!(lines[2].contains("Cannot open Hey Computer"), "{calls}");
         assert!(lines[2].contains("--replace-id=7"), "{calls}");
         assert!(lines[2].contains("no display here"), "{calls}");
         assert!(lines[3].ends_with(".md"), "{calls}");
@@ -4429,7 +4429,7 @@ mod tests {
         .await;
         assert!(!calls_no_slot.contains("Answer opened"), "{calls_no_slot}");
         assert!(
-            calls_no_slot.contains("Cannot open the viewer"),
+            calls_no_slot.contains("Cannot open Hey Computer"),
             "{calls_no_slot}"
         );
         assert!(calls_no_slot.contains("no display here"), "{calls_no_slot}");
@@ -4473,7 +4473,7 @@ mod tests {
         let lines: Vec<&str> = recorded.lines().collect();
         assert_eq!(lines.len(), 3, "{recorded}");
         assert!(lines[0].contains("Hey Computer"), "{recorded}");
-        assert!(lines[1].contains("Cannot open the viewer"), "{recorded}");
+        assert!(lines[1].contains("Cannot open Hey Computer"), "{recorded}");
         assert!(lines[1].contains("--replace-id=7"), "{recorded}");
         assert!(lines[2].ends_with(".md"), "{recorded}");
         assert!(!recorded.contains("Answer opened"), "{recorded}");
@@ -4548,11 +4548,11 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!recorded.contains("Cannot open the viewer"), "{recorded}");
+        assert!(!recorded.contains("Cannot open Hey Computer"), "{recorded}");
 
         let calls = show_long_answer("quick", &["/bin/sh", "-c", "exit 0", "sh"], true).await;
         assert!(calls.contains("Answer opened"), "{calls}");
-        assert!(!calls.contains("Cannot open the viewer"), "{calls}");
+        assert!(!calls.contains("Cannot open Hey Computer"), "{calls}");
     }
 
     #[tokio::test]
@@ -4599,7 +4599,7 @@ mod tests {
         let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(recorded.contains("Answer opened"), "{recorded}");
-        assert!(!recorded.contains("Cannot open the viewer"), "{recorded}");
+        assert!(!recorded.contains("Cannot open Hey Computer"), "{recorded}");
     }
 
     #[test]
@@ -5307,7 +5307,7 @@ mod tests {
             .is_err()
         );
         let notified = std::fs::read_to_string(&calls).unwrap();
-        assert!(notified.contains("Cannot open the viewer"), "{notified}");
+        assert!(notified.contains("Cannot open Hey Computer"), "{notified}");
 
         // Empty viewer fails cleanly.
         let empty_config = recording_config(&calls, &[]);
@@ -7569,13 +7569,13 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         );
         assert_eq!(
             std::fs::read_to_string(&reply_env_out).unwrap(),
-            "--conv=12|12|Details for #12...|unset"
+            "--conv=12|12|Details for #12…|unset"
         );
 
         let recorded = std::fs::read_to_string(&calls).unwrap();
         let q_line = recorded
             .lines()
-            .find(|l| l.contains("Needs your reply · proj-x"))
+            .find(|l| l.contains("Needs your input · proj-x"))
             .expect("question notification missing");
         assert!(q_line.contains("--urgency=normal"), "{q_line}");
         assert!(q_line.contains("--replace-id=101"), "{q_line}");

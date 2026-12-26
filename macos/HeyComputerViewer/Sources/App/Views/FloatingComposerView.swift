@@ -387,9 +387,9 @@ public struct FloatingComposerView: View {
 
     private var placeholderText: String {
         if appState.isStreaming {
-            return "Queue follow-up..."
+            return appState.copy.ask.queuePlaceholder
         }
-        return "Ask Computer..."
+        return appState.copy.ask.placeholder
     }
 
     public var body: some View {

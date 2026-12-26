@@ -1,6 +1,6 @@
 //! Startup conversation resolution, `answer-<ms>-<id>.md` filename parsing,
 //! Morning Brief drop-cap detection, FTS5 recall history mapping, and
-//! Scheduled Actions overview/inspector loading.
+//! Schedules overview/inspector loading.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -328,14 +328,15 @@ pub fn extract_markdown_title(md: &str) -> Option<String> {
 }
 
 pub fn headline(text: &str, max_chars: usize) -> String {
+    let fallback = crate::copy::shared().brand.app.as_str();
     let first = text
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("Ask Computer");
+        .unwrap_or(fallback);
     let clean = first.trim_start_matches('#').trim();
     if clean.is_empty() {
-        return "Ask Computer".to_string();
+        return fallback.to_string();
     }
     match clean.char_indices().nth(max_chars) {
         Some((idx, _)) => format!("{}…", clean[..idx].trim_end()),
@@ -658,7 +659,7 @@ fn build_thread_from_turns(
                         if !first.answer.trim().is_empty() {
                             headline(&first.answer, 68)
                         } else {
-                            "Ask Computer".to_string()
+                            crate::copy::shared().brand.app.clone()
                         }
                     })
             } else {
@@ -939,7 +940,7 @@ fn build_thread_from_file(md_path: &Path, drop_cap_flag: bool) -> Result<ViewerT
 pub fn empty_thread(drop_cap_flag: bool) -> ViewerThread {
     ViewerThread {
         id: "empty".to_string(),
-        title: "Ask Computer".to_string(),
+        title: crate::copy::shared().brand.app.clone(),
         badge: "default".to_string(),
         created_at: store::local_today_ymd(),
         project_slug: None,
@@ -995,7 +996,7 @@ fn thread_from_last_answer(
 /// 1. `--turn-id <ID>` (`ID > 0`) -> RPC / DB conversation thread (fallback to `[FILE]` or empty).
 /// 2. `[FILE]` -> if numeric (`"42"` / `"#42"`) and `!path.exists()`, treat as turn ID;
 ///    if `answer-<ms>-<id>.md`, try RPC / DB turn `<id>` first; else render Markdown file.
-/// 3. Latest completed (or active) turn's thread via RPC / `history.db`, or clean empty `"Ask Computer"` view.
+/// 3. Latest completed (or active) turn's thread via RPC / `history.db`, or clean empty `"Hey Computer"` view.
 ///
 /// When `transport` is remote (`Transport::Remote` or `Transport::NodeProxySocket`),
 /// strictly uses RPC and never reads a local `history.db`.
@@ -1370,7 +1371,7 @@ fn recall_hit_to_entry(
                 if !hit.answer.trim().is_empty() {
                     headline(&hit.answer, 68)
                 } else {
-                    "Ask Computer".to_string()
+                    crate::copy::shared().brand.app.clone()
                 }
             } else {
                 headline(&clean_display_prompt(&hit.request), 68)
@@ -1809,18 +1810,22 @@ pub fn preview_project_subpage(
 }
 
 /* --------------------------------------------------------------------------
-Scheduled Actions Loading (Overview + Inspector)
+Schedules Loading (Overview + Inspector)
 -------------------------------------------------------------------------- */
 
 fn schedule_mode(job: &ScheduleRecord) -> &'static str {
     if job.script.contains("distill") || job.name.contains("distill") {
         "distill"
     } else if job.no_agent {
-        "no-agent"
+        if job.script.trim().is_empty() {
+            "reminder"
+        } else {
+            "script only"
+        }
     } else if !job.script.trim().is_empty() {
-        "collector + agent"
+        "script + Computer"
     } else {
-        "agent"
+        "Computer"
     }
 }
 
@@ -2179,14 +2184,17 @@ mod tests {
         let script_distill = sample_schedule("cleanup", "hey-computer distill --since 3d", true);
         assert_eq!(schedule_mode(&script_distill), "distill");
 
-        let plain_no_agent = sample_schedule("reminder", "echo hi", true);
-        assert_eq!(schedule_mode(&plain_no_agent), "no-agent");
+        let plain_no_agent = sample_schedule("cleanup-script", "echo hi", true);
+        assert_eq!(schedule_mode(&plain_no_agent), "script only");
+
+        let reminder_only = sample_schedule("reminder", "", true);
+        assert_eq!(schedule_mode(&reminder_only), "reminder");
 
         let collector_agent = sample_schedule("morning-digest", "collect_morning_digest", false);
-        assert_eq!(schedule_mode(&collector_agent), "collector + agent");
+        assert_eq!(schedule_mode(&collector_agent), "script + Computer");
 
         let agent_only = sample_schedule("pre-daily", "", false);
-        assert_eq!(schedule_mode(&agent_only), "agent");
+        assert_eq!(schedule_mode(&agent_only), "Computer");
     }
 
     #[test]

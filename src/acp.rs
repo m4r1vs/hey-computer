@@ -1068,8 +1068,8 @@ fn mcp_ui_progress_label(tool_name: &str, args: Option<&Value>) -> String {
             })
     });
     match title {
-        Some(t) => format!("Render widget: {t}"),
-        None => "Render widget…".to_string(),
+        Some(t) => format!("Rendering widget: {t}…"),
+        None => "Rendering widget…".to_string(),
     }
 }
 
@@ -1960,7 +1960,7 @@ mod tests {
         assert_eq!(mcp_server_name(&res_call).as_deref(), Some("gitlab"));
 
         // Both lazy `call_mcp_tool` and eager `mcp_mcp-ui_*` extract cleanly and
-        // format `Render widget: <title>` progress labels.
+        // format `Rendering widget: <title>…` progress labels.
         let lazy_ui = json!({
             "sessionUpdate": "tool_call",
             "toolCallId": "tc_ui_1",
@@ -1985,7 +1985,7 @@ mod tests {
         );
         assert_eq!(
             tool_progress(&lazy_ui).as_deref(),
-            Some("Render widget: U3 Borgweg")
+            Some("Rendering widget: U3 Borgweg…")
         );
 
         let eager_ui = json!({
@@ -2006,7 +2006,7 @@ mod tests {
         assert_eq!(extracted_eager.tool_name, "propose_widget_template");
         assert_eq!(
             tool_progress(&eager_ui).as_deref(),
-            Some("Render widget: Skill Template · widget-ci-status")
+            Some("Rendering widget: Skill Template · widget-ci-status…")
         );
     }
 

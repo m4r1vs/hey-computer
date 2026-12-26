@@ -586,9 +586,9 @@ pub fn invalid_ipc_payload_events(ctx: &InvalidPayloadContext) -> Vec<Value> {
         .take(48)
         .collect();
     let user_msg = if clean_type.is_empty() {
-        "Viewer action failed: malformed IPC payload".to_string()
+        "Action failed: malformed IPC payload".to_string()
     } else {
-        format!("Viewer action failed ({clean_type}): malformed IPC payload")
+        format!("Action failed ({clean_type}): malformed IPC payload")
     };
 
     match ctx.msg_type.as_deref() {
@@ -701,12 +701,7 @@ pub fn parse_optional_u64(val: Option<&Value>) -> Option<u64> {
 }
 
 pub fn format_window_title(subtitle: &str) -> String {
-    let trimmed = subtitle.trim();
-    if trimmed.is_empty() || trimmed == "Ask Computer" {
-        "Ask Computer".to_string()
-    } else {
-        format!("Ask Computer — {trimmed}")
-    }
+    crate::copy::shared().window_title(subtitle)
 }
 
 /* --------------------------------------------------------------------------
@@ -1444,8 +1439,10 @@ pub fn build_shell_html_with_nonce(
     let csp = format!(
         "default-src 'none'; script-src 'self' hc://app 'nonce-{widget_nonce}'; style-src 'self' hc://app 'unsafe-inline'; img-src 'self' hc://app hc://local data: https: http:; font-src 'self' hc://app data:; frame-src about: data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
     );
+    let app_title = &crate::copy::shared().brand.app;
+    let copy_json = escape_json_for_inline_script(crate::copy::RAW_JSON);
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{glass_attr}{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n  <title>Ask Computer</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script type=\"application/json\" id=\"hc-boot-data\">{boot_json}</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme_attr}\" data-system-dark=\"{sys_dark_attr}\" data-resolved-theme=\"{resolved_theme}\"{glass_attr}{dark_class}{style_attr}>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n  <title>{app_title}</title>\n  <link rel=\"stylesheet\" href=\"hc://app/viewer.css\">\n</head>\n<body>\n  <div id=\"app\"></div>\n  <script type=\"application/json\" id=\"hc-boot-data\">{boot_json}</script>\n  <script type=\"application/json\" id=\"hc-copy\">{copy_json}</script>\n  <script src=\"hc://app/widgets.js\"></script>\n  <script src=\"hc://app/viewer.js\"></script>\n</body>\n</html>\n"
     )
 }
 
@@ -1695,12 +1692,13 @@ pub fn build_profile_thinking_labels(config: &Config) -> BTreeMap<String, String
             labels.insert(name.clone(), label.to_string());
         }
     }
+    let thinking = &crate::copy::shared().thinking;
     labels
         .entry("carbon".to_string())
-        .or_insert_with(|| "Diving deep into this rabbit hole...".to_string());
+        .or_insert_with(|| thinking.carbon.clone());
     labels
         .entry("deep".to_string())
-        .or_insert_with(|| "Pondering Hard…".to_string());
+        .or_insert_with(|| thinking.deep.clone());
     labels
 }
 
@@ -1813,6 +1811,10 @@ mod tests {
                 assert_eq!(evs.len(), 1);
                 assert_eq!(evs[0]["type"], "remarkable_result");
                 assert_eq!(evs[0]["ok"], false);
+                assert_eq!(
+                    evs[0]["message"],
+                    "Action failed (send_to_remarkable): malformed IPC payload"
+                );
             }
             other => panic!("expected InvalidPayload, got {other:?}"),
         }
@@ -1887,8 +1889,20 @@ mod tests {
             labels.get("research").map(String::as_str),
             Some("Analyzing...")
         );
-        assert!(labels.contains_key("deep"));
-        assert!(labels.contains_key("carbon"));
+        assert_eq!(
+            labels.get("deep").map(String::as_str),
+            Some("Pondering hard…")
+        );
+        assert_eq!(
+            labels.get("carbon").map(String::as_str),
+            Some("Diving deep into this rabbit hole…")
+        );
+        assert_eq!(format_window_title(""), "Hey Computer");
+        assert_eq!(format_window_title("Hey Computer"), "Hey Computer");
+        assert_eq!(
+            format_window_title("Morning Brief"),
+            "Hey Computer — Morning Brief"
+        );
 
         let draft = format_day_plan_draft_reply_prompt(&json!({
             "sender": "Robin",
@@ -1921,6 +1935,8 @@ mod tests {
             build_shell_html_with_nonce("{}", "auto", "dark", true, None, true, "0123456789abcdef");
         assert!(html.contains("script-src 'self' hc://app 'nonce-0123456789abcdef'"));
         assert!(html.contains("data-resolved-theme=\"dark\" data-glass"));
+        assert!(html.contains("<title>Hey Computer</title>"));
+        assert!(html.contains(r#"<script type="application/json" id="hc-copy">"#));
 
         let mut feed = loader::ViewerHistoryFeed {
             active_threads: vec![

@@ -3212,7 +3212,7 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         frame4,
         WsServerFrame::PushEvent { event }
             if matches!(*event, PushEvent::Present { conversation_id: Some(21), turn_id: Some(201), ref item, .. }
-                if item.title == "Needs your reply" && item.body == "Deploy?")
+                if item.title == "Needs your input" && item.body == "Deploy?")
     ));
 
     presenter.present(Presentation::DismissThreadQuestion {
@@ -3294,7 +3294,7 @@ async fn mobile_phone_notify_schedule_and_reconnect_replay() {
         replayed1,
         WsServerFrame::PushEvent { event }
             if matches!(*event, PushEvent::Present { conversation_id: Some(31), turn_id: Some(301), ref item, .. }
-                if item.title == "The assistant refused the request" && item.body == "Offline boom")
+                if item.title == "Computer refused the request" && item.body == "Offline boom")
     ));
 
     let replayed2 = match tokio::time::timeout(Duration::from_secs(5), ws2.next())

@@ -30,7 +30,7 @@ use crate::config::Present as PresentConfig;
 use crate::protocol::NodePresentation;
 
 /// The name every notification is sent under. `notify_filter` recognises it, so
-/// that the assistant does not react to its own notifications.
+/// that Computer does not react to its own notifications.
 pub const APP_NAME: &str = "Hey Computer";
 /// The icon theme entry installed by the package `icons`.
 pub const ICON_NAME: &str = "hey-computer";
@@ -70,4 +70,14 @@ pub async fn show_once(config: &PresentConfig, notification: &Notification) -> R
     linux::show_once(config, notification, None)
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_name_matches_shared_copy() {
+        assert_eq!(APP_NAME, crate::copy::shared().brand.app);
+    }
 }

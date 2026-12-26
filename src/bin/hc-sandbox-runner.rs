@@ -19,7 +19,7 @@ use hey_computer::config::{CodingConfig, Config, SandboxConfig};
 #[derive(Debug, Parser)]
 #[command(
     name = "hc-sandbox-runner",
-    about = "Unprivileged coding-sandbox runner for hey-computer server mode"
+    about = "Unprivileged coding-sandbox runner for Hey Computer server mode"
 )]
 struct Cli {
     /// Control Unix socket path (mode 0660, symlinks refused).

@@ -49,7 +49,7 @@ public struct MemoryEditorView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "lock.fill")
                                 .font(.system(size: 12))
-                            Text("Read-only mode: no writable memory file is configured in config.toml.")
+                            Text("Read-only mode: no writable memory file is configured.")
                                 .font(.system(size: 12.5))
                         }
                         .foregroundStyle(FlexokiPalette.semanticOrange(isDark: isDark))
@@ -120,7 +120,7 @@ public struct MemoryEditorView: View {
             } else {
                 VStack(spacing: 12) {
                     ProgressView()
-                    Text("Loading durable memory…")
+                    Text("Loading memory…")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                 }
@@ -139,7 +139,7 @@ public struct MemoryEditorView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("Durable Memory")
+                    Text(appState.copy.sections.memory)
                         .font(.system(size: 20, weight: .bold))
                     if appState.memoryDirty {
                         Text("Unsaved")
@@ -165,7 +165,7 @@ public struct MemoryEditorView: View {
             Button {
                 Task { await appState.loadMemory() }
             } label: {
-                Label("Reload", systemImage: "arrow.clockwise")
+                Label("Refresh", systemImage: "arrow.clockwise")
                     .font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(.bordered)

@@ -53,7 +53,7 @@ impl Context {
                 let prefix = notification
                     .item
                     .conversation_id
-                    .map(|id| format!("Details for #{id}..."));
+                    .map(|id| format!("Details for #{id}…"));
                 self.reply(notification, prefix).await;
             }
             Action::Open => self.open(notification, false).await,

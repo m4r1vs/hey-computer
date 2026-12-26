@@ -1,5 +1,5 @@
 {
-  description = "hey-computer: a voice assistant daemon that keeps one ACP agent warm";
+  description = "Hey Computer: a daemon that keeps Computer warm, locally or as a central mTLS server with host nodes";
 
   inputs = {
     # A consuming flake should make this follow its own nixpkgs; the package
@@ -238,7 +238,7 @@
             '';
 
           meta = with pkgs.lib; {
-            description = "A voice assistant that keeps one ACP agent warm, as a local daemon or a central mTLS server with host nodes";
+            description = "Hey Computer: local daemon, CLI, and central mTLS server with host nodes";
             homepage = "https://github.com/m4r1vs/hey-computer";
             license = licenses.mit;
             platforms = platforms.linux ++ platforms.darwin;
@@ -310,7 +310,7 @@
         '';
 
         meta = with pkgs.lib; {
-          description = "Headless server daemon and sandbox runner for hey-computer (without desktop viewer dependencies)";
+          description = "Headless server daemon and sandbox runner for Hey Computer (without desktop UI dependencies)";
           homepage = "https://github.com/m4r1vs/hey-computer";
           license = licenses.mit;
           platforms = platforms.linux;
@@ -480,7 +480,7 @@
 
           cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
-          for asset in viewer.css turn.css macos-canvas.css widgets.js turn.js turn.json canvas.js; do
+          for asset in viewer.css turn.css macos-canvas.css widgets.js turn.js turn.json copy.json canvas.js; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
           cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"
@@ -496,7 +496,7 @@
         '';
 
         meta = with pkgs.lib; {
-          description = "Native macOS SwiftUI + Liquid Glass viewer for hey-computer";
+          description = "Native macOS SwiftUI + Liquid Glass app for Hey Computer";
           homepage = "https://github.com/m4r1vs/hey-computer";
           license = licenses.mit;
           platforms = platforms.darwin;

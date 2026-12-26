@@ -4,29 +4,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /**
- * What the turns of every app of the assistant share, their words and the motion of the wave:
- * `assets/turn.json`, which the desktop viewers read as well (`assets/turn.js`). Lengths are in dp.
+ * Shared motion parameters for the thinking wave: `assets/turn.json`, which the desktop apps read
+ * as well (`assets/turn.js`). Lengths are in dp.
  */
 @Serializable
-internal data class TurnLook(val words: Words, val wave: Wave) {
-    @Serializable
-    data class Words(
-        val thinking: String,
-        val oneStep: String,
-        val steps: String,
-        val showSteps: String,
-        val hideSteps: String,
-        val needsAnswer: String,
-        val question: String,
-        val yes: String,
-        val no: String,
-        val answerHint: String,
-        val sendAnswer: String,
-        val copyAnswer: String,
-    ) {
-        fun steps(count: Int): String = if (count == 1) oneStep else steps.replace("{n}", count.toString())
-    }
-
+internal data class TurnLook(val wave: Wave) {
     /** See [ThinkingWave]. */
     @Serializable
     data class Wave(

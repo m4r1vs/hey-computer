@@ -10,13 +10,13 @@ public enum ControlSocketError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unsafeRuntimeDirectory(let path):
-            return "Refusing unsafe viewer control directory: \(path)"
+            return "Refusing unsafe Hey Computer control directory: \(path)"
         case .unsafeSocketPath(let path):
-            return "Refusing unsafe viewer control socket: \(path)"
+            return "Refusing unsafe Hey Computer control socket: \(path)"
         case .createDirectoryFailed(let path, let code):
-            return "Failed to create viewer control directory \(path) (errno \(code))"
+            return "Failed to create Hey Computer control directory \(path) (errno \(code))"
         case .invalidControlFrame(let message):
-            return "Invalid viewer control frame: \(message)"
+            return "Invalid Hey Computer control frame: \(message)"
         }
     }
 }
@@ -603,24 +603,24 @@ public enum ViewerCLIArgs {
     public static let helpText = """
     Usage: hey-computer-viewer [OPTIONS] [FILE | TURN_ID]
 
-    Native macOS Liquid Glass viewer companion for hey-computer.
+    Native macOS Liquid Glass app for Hey Computer.
 
     Options:
-      --turn-id <ID>        Open the conversation thread for turn ID
+      --turn-id <ID>        Open the conversation for turn ID
       --schedule <NAME>     Open Schedule Inspector for a schedule ID or name
-      --schedules           Open the Scheduled Actions overview
+      --schedules           Open the Schedules overview
       --project <SLUG>      Open the Project Detail view for a project slug
       --projects            Open the Projects overview
-      --history             Open the History & Recall sidebar
-      --recall <QUERY>      Open History pre-filtered with FTS5 recall query
-      --resume              Reopen the last viewed thread/schedule at saved scroll
-      --memory              Open the durable Memory Editor
-      --new                 Start a fresh conversation thread
+      --history             Open the Conversations sidebar
+      --recall <QUERY>      Open Conversations pre-filtered with a search query
+      --resume              Reopen the last viewed conversation or schedule at saved scroll
+      --memory              Open the Memory editor
+      --new                 Start a new conversation
       --focus-composer      Focus the bottom prompt composer on open
       --toggle              Toggle window visibility (scratchpad mode)
       --drop-cap            Enable editorial drop caps
       --ask                 Show the floating prompt, always empty
-      --background          Ensure the resident viewer app is running without showing a window
+      --background          Ensure Hey Computer is running in the background without showing a window
       --config <PATH>       Path to config.toml
       --socket <PATH>       Daemon Unix socket path
       --state-dir <DIR>     State directory containing history.db

@@ -489,7 +489,7 @@ pub fn render_callback_interstitial(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Completing Authorization</title>
+<title>Hey Computer — Completing Authorization</title>
 <style nonce="{nonce}">
 body {{ font-family: system-ui, sans-serif; background: #100f0f; color: #cecdc3; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1.5rem; }}
 main {{ max-width: 28rem; width: 100%; background: #1c1b1a; border: 1px solid #343331; border-radius: 10px; padding: 1.5rem; }}
@@ -1949,7 +1949,7 @@ async fn start_linear_mcp_dcr_oauth(
 
     // 3. RFC 7591 Dynamic Client Registration (public PKCE client).
     let dcr_body = serde_json::json!({
-        "client_name": "Hey Computer",
+        "client_name": crate::copy::shared().brand.app.as_str(),
         "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],

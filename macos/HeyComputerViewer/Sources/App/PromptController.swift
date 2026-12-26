@@ -138,7 +138,7 @@ private final class PromptPanel: NSPanel {
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        title = "Ask Computer"
+        title = SharedCopy.fallback.ask.action
     }
 
     override var canBecomeKey: Bool { true }

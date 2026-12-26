@@ -17,19 +17,19 @@ public enum BridgeError: Error, LocalizedError, Sendable {
         case .binaryNotFound:
             return "Could not locate `hey-computer` binary (set HEY_COMPUTER_BIN or add it to PATH)."
         case .processNotRunning:
-            return "The `hey-computer viewer-bridge` process is not running."
+            return "Hey Computer background helper is not running."
         case .processExited(let status):
-            return "The `hey-computer viewer-bridge` process exited unexpectedly (status \(status))."
+            return "Hey Computer background helper exited unexpectedly (status \(status))."
         case .writeFailed(let detail):
-            return "Failed to send command to viewer-bridge: \(detail)"
+            return "Failed to send command to Hey Computer helper: \(detail)"
         case .remoteError(let message):
             return message
         case .decodingFailed(let detail):
-            return "Failed to decode viewer-bridge response: \(detail)"
+            return "Failed to decode response from Hey Computer helper: \(detail)"
         case .timedOut(let command):
-            return "viewer-bridge command `\(command)` timed out."
+            return "Hey Computer helper command `\(command)` timed out."
         case .shutdown:
-            return "viewer-bridge client is shutting down."
+            return "Hey Computer helper is shutting down."
         }
     }
 }
@@ -224,7 +224,7 @@ public actor BridgeClient {
             consecutiveFailures = 0
             return reply.data
         } else {
-            throw BridgeError.remoteError(reply.error ?? "viewer-bridge command `\(type)` failed")
+            throw BridgeError.remoteError(reply.error ?? "Hey Computer helper command `\(type)` failed")
         }
     }
 

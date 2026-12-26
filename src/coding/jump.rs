@@ -1003,7 +1003,7 @@ fn notify_cwd_fallback(original: &str, resolved: &Path) {
         resolved.display()
     );
     let _ = Command::new("notify-send")
-        .args(["-u", "low", "Hey Computer", &body])
+        .args(["-u", "low", crate::notify::APP_NAME, &body])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

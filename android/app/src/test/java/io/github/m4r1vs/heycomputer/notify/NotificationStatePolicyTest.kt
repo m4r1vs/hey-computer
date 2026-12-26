@@ -115,8 +115,8 @@ class NotificationStatePolicyTest {
             elapsedMs = 83_000L,
         )
         assertTrue(question.isQuestion)
-        assertEquals("Needs your reply", question.title)
-        assertEquals("Reply?", question.shortCriticalText)
+        assertEquals("Needs your input", question.title)
+        assertEquals("Input?", question.shortCriticalText)
         assertEquals(90, question.progressPercent)
         assertEquals("Proceed with restart?", question.text)
     }

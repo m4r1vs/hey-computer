@@ -1067,7 +1067,7 @@ async fn open_macos_viewer_with(
     let Some(cmd) = resolve_macos_native_viewer_cmd(configured_viewer, detected_viewer_bin) else {
         return Err((
             NodeErrorCode::UnsupportedCapability,
-            "no native viewer found (install hey-computer-viewer or set [present].viewer)"
+            "Hey Computer app not found (install hey-computer-viewer or set [present].viewer)"
                 .to_string(),
         ));
     };
@@ -2075,9 +2075,7 @@ Trailing verification sentinel phrase omega ninety nine confirmed.";
         let [.., title, body] = argv_lines[..] else {
             panic!("no title and body in {argv_lines:?}");
         };
-        assert!(
-            title.starts_with("ARG:Finished auditing every workspace") && title.ends_with("...")
-        );
+        assert!(title.starts_with("ARG:Finished auditing every workspace") && title.ends_with('…'));
         assert_eq!(body, "ARG:");
 
         // Clicking `default` still launches viewer with `--turn-id 404`.

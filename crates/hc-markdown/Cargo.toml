@@ -2,7 +2,7 @@
 name = "hc-markdown"
 version = "0.1.0"
 edition = "2024"
-description = "Reads the assistant's Markdown for hey-computer: HTML for the desktop viewers, a tree for Android"
+description = "Reads Computer's Markdown for Hey Computer: HTML for desktop, a tree for Android"
 license = "MIT"
 repository = "https://github.com/m4r1vs/hey-computer"
 publish = false

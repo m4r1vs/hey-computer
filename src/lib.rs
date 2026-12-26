@@ -1,17 +1,19 @@
-//! hey-computer: a voice assistant that keeps one ACP agent warm and runs
-//! requests as concurrent threads, either as a local per-user daemon or as a
-//! central server that workstation host nodes and enrolled devices reach over
-//! mTLS.
+//! Hey Computer: a daemon for Computer that keeps one ACP agent warm and runs
+//! requests as concurrent conversations, either as a local per-user daemon or
+//! as a central server that workstation host nodes and enrolled devices reach
+//! over mTLS.
 //!
-//! `cli` is the program itself, `daemon` owns the socket and dispatches every request with its caller's
-//! trust level, `conductor` the agents and the threads, `acp` the wire protocol
-//! to the agent, `environment` the agent's private directory, `mcp` its MCP
-//! configuration and the internal stdio MCP servers, `context` opt-in ambient
-//! time/desktop headers, `store` persistent SQLite state (`history.db`),
-//! `present` TTS and the viewer, `viewer_core` the
-//! toolkit-agnostic viewer logic shared by the GTK viewer and `viewer_bridge`
-//! (the macOS viewer's stdio sidecar), `render` answer exports (Markdown
-//! itself is read by the `hc-markdown` crate, which the Android app shares), `policy` the deny list and lane policies,
+//! `cli` is the program itself, `copy` loads the shared user-facing wording
+//! from `assets/copy.json`, `daemon` owns the socket and dispatches every
+//! request with its caller's trust level, `conductor` the agents and the
+//! threads, `acp` the wire protocol to the agent, `environment` the agent's
+//! private directory, `mcp` its MCP configuration and the internal stdio MCP
+//! servers, `context` opt-in ambient time/desktop headers, `store` persistent
+//! SQLite state (`history.db`), `present` TTS and opening Hey Computer,
+//! `viewer_core` the toolkit-agnostic app logic shared by the Linux GTK app
+//! and `viewer_bridge` (the macOS app's stdio sidecar), `render` answer
+//! exports (Markdown itself is read by the `hc-markdown` crate, which the
+//! Android app shares), `policy` the deny list and lane policies,
 //! `routing` per-turn profile routing, `protocol` and `ipc` the socket
 //! protocol, `transport` a client's choice between the local socket and the
 //! remote server, `liveness` how the two ends of a link notice that the other
@@ -37,6 +39,7 @@ pub mod coding;
 pub mod conductor;
 pub mod config;
 pub mod context;
+pub mod copy;
 pub mod daemon;
 pub mod debug;
 pub mod distill;

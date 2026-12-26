@@ -2473,7 +2473,7 @@ fn handle_run_code(
         return Ok(json!({
             "needsConfirm": false,
             "denied": true,
-            "denyReason": format!("`{denied_word}` is blocked by permissions.deny"),
+            "denyReason": format!("`{denied_word}` is blocked by safety policy"),
             "deniedCommand": denied_word,
             "heading": heading,
             "preview": preview,
@@ -2786,8 +2786,7 @@ async fn handle_widget_action(
                 }
                 Err(err) => {
                     let msg_text = if !has_vault {
-                        "Preview only (configure instructions.vault to update Journal tasks)"
-                            .to_string()
+                        "Preview only (configure a vault path to update Journal tasks)".to_string()
                     } else {
                         format!("Journal task update failed: {err:#}")
                     };
@@ -3581,10 +3580,11 @@ async fn handle_schedule_action(
             target: target.clone(),
         },
         other => bail!(
-            "unsupported schedule action `{other}` (expected `run`, `enable`, `disable`, or `delete`)"
+            "Unsupported schedule action `{other}` (expected `run`, `pause`, `resume`, or `delete`)"
         ),
     };
 
+    let sched_copy = &crate::copy::shared().schedules;
     if let Some(t) = state.effective_transport() {
         match t.request(&req).await {
             Ok(Reply::Ok { message }) => {
@@ -3592,8 +3592,8 @@ async fn handle_schedule_action(
             }
             Ok(Reply::Schedule { schedule }) => {
                 let verb = match norm_action.as_str() {
-                    "enable" | "resume" => "Enabled",
-                    "disable" | "pause" => "Disabled",
+                    "enable" | "resume" => sched_copy.resumed.as_str(),
+                    "disable" | "pause" => sched_copy.paused.as_str(),
                     _ => "Updated",
                 };
                 return Ok(json!({
@@ -3608,24 +3608,25 @@ async fn handle_schedule_action(
                 return Err(err);
             }
             Err(_) => {
-                // Local daemon offline -> fall back to local SQLite mutation for enable/disable/delete.
+                // Local daemon offline -> fall back to local SQLite mutation for pause/resume/delete.
             }
         }
     } else if norm_action == "run" {
-        bail!("no daemon transport configured");
+        bail!("No daemon transport configured");
     }
 
     let Some(dir) = state.cfg.state_dir.clone() else {
-        bail!("no state directory configured");
+        bail!("No state directory configured");
     };
     let transport = state.effective_transport();
     let msg = run_off_runtime(move || -> Result<String> {
+        let sched_copy = &crate::copy::shared().schedules;
         match norm_action.as_str() {
             "enable" | "resume" | "disable" | "pause" => {
                 let enable = matches!(norm_action.as_str(), "enable" | "resume");
                 let next_run_at = if enable {
                     let Some(existing) = store::get_schedule(&dir, &target)? else {
-                        bail!("schedule `{target}` not found");
+                        bail!("Schedule `{target}` not found");
                     };
                     let spec = ScheduleSpec::parse(&existing.schedule_spec)?;
                     Some(spec.first_run_after(store::unix_timestamp_ms())?)
@@ -3634,24 +3635,25 @@ async fn handle_schedule_action(
                 };
                 let job = store::set_schedule_enabled(&dir, &target, enable, next_run_at)?;
                 stream::send_schedule_reload_best_effort_with_transport(transport.as_ref());
-                Ok(format!(
-                    "{} schedule `{}`",
-                    if enable { "Enabled" } else { "Disabled" },
-                    job.name
-                ))
+                let verb = if enable {
+                    sched_copy.resumed.as_str()
+                } else {
+                    sched_copy.paused.as_str()
+                };
+                Ok(format!("{verb} schedule `{}`", job.name))
             }
             "delete" | "remove" => {
                 let Some(job) = store::get_schedule(&dir, &target)? else {
-                    bail!("schedule `{target}` not found");
+                    bail!("Schedule `{target}` not found");
                 };
                 if job.managed {
-                    bail!("managed in config.toml — disable instead of deleting");
+                    bail!("{}", sched_copy.managed_pause_hint);
                 }
                 let _ = store::delete_schedule(&dir, &target)?;
                 stream::send_schedule_reload_best_effort_with_transport(transport.as_ref());
-                Ok(format!("Deleted schedule `{}`", job.name))
+                Ok(format!("{} schedule `{}`", sched_copy.deleted, job.name))
             }
-            _ => bail!("schedule `{norm_action}` requires a running daemon"),
+            _ => bail!("Schedule action `{norm_action}` requires a running daemon"),
         }
     })
     .await??;
@@ -3967,7 +3969,7 @@ async fn build_export_document(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| thread_ref.map(|t| t.title.as_str()))
-            .unwrap_or("Ask Computer");
+            .unwrap_or(crate::copy::shared().brand.app.as_str());
         let created_at = thread_ref.map(|t| t.created_at.as_str()).unwrap_or("");
         let project_slug = thread_ref.and_then(|t| t.project_slug.clone());
         return Ok(ExportDocument::from_turns(
@@ -3992,7 +3994,7 @@ async fn build_export_document(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| loader::extract_markdown_title(raw_md))
-            .unwrap_or_else(|| "Ask Computer".to_string());
+            .unwrap_or_else(|| crate::copy::shared().brand.app.clone());
         let today = store::local_today_ymd();
         let turn = ExportTurn {
             prompt: String::new(),
@@ -4229,7 +4231,7 @@ async fn handle_save_to_vault(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Ask Computer")
+        .unwrap_or(crate::copy::shared().brand.app.as_str())
         .to_string();
     let eff_section = section.or_else(|| {
         if task_mode {
@@ -5709,6 +5711,7 @@ mod tests {
         let sa_dis = read_json_line(&mut out).await;
         assert_eq!(sa_dis["ok"], true);
         assert_eq!(sa_dis["data"]["ok"], true);
+        assert_eq!(sa_dis["data"]["message"], "Paused schedule `morning-check`");
 
         send_cmd(
             &mut client_in,
@@ -5718,6 +5721,7 @@ mod tests {
         .await;
         let sa_en = read_json_line(&mut out).await;
         assert_eq!(sa_en["ok"], true);
+        assert_eq!(sa_en["data"]["message"], "Resumed schedule `morning-check`");
 
         send_cmd(
             &mut client_in,
@@ -5727,6 +5731,10 @@ mod tests {
         .await;
         let sa_del = read_json_line(&mut out).await;
         assert_eq!(sa_del["ok"], true);
+        assert_eq!(
+            sa_del["data"]["message"],
+            "Deleted schedule `morning-check`"
+        );
 
         // 5. send_to_remarkable rejects invalid scheme synchronously, emits remarkable_result for valid URL
         send_cmd(

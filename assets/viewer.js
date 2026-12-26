@@ -1,13 +1,99 @@
 /* ==========================================================================
-   Ask Computer — Editorial Answer Viewer Controller
+   Hey Computer — Desktop App Controller
    Prose-first layout, 5-step Escape precedence, VIM motions & JumpList,
-   hybrid FindController `/` search, on-demand TTS (`s`), Scheduled Actions
-   overview & inspector (`S`), inert-hardened History & Schedules drawer,
+   hybrid FindController `/` search, on-demand TTS (`s`), Schedules
+   overview & inspector, inert-hardened Conversations & Schedules drawer,
    live wallpaper palette sync, Info (`I`) metadata toggle, and streaming.
    ========================================================================== */
 
 (function () {
   "use strict";
+
+  const COPY_FALLBACK = {
+    brand: { app: "Hey Computer", ai: "Computer", windowTitleWith: "Hey Computer — {title}" },
+    ask: {
+      action: "Ask Computer",
+      placeholder: "Ask Computer…",
+      queuePlaceholder: "Queue follow-up…",
+      emptySubtitle: "Ask a question below to start a new conversation."
+    },
+    sections: {
+      conversations: "Conversations",
+      activeConversations: "Active Conversations",
+      projects: "Projects",
+      schedules: "Schedules",
+      memory: "Memory",
+      coding: "Coding",
+      codingSessions: "Coding Sessions"
+    },
+    schedules: {
+      pause: "Pause",
+      paused: "Paused",
+      resume: "Resume",
+      resumed: "Resumed",
+      delete: "Delete",
+      deleted: "Deleted",
+      managedPauseHint: "Managed in config — pause instead of deleting"
+    },
+    thinking: {
+      deep: "Pondering hard…",
+      carbon: "Diving deep into this rabbit hole…"
+    },
+    turn: {
+      thinking: "Thinking…",
+      streaming: "Streaming…",
+      queued: "Queued…",
+      resuming: "Resuming…",
+      retrying: "Retrying with deep profile…",
+      waitingForInput: "Waiting for your input",
+      waitingForCoding: "Waiting for coding session…",
+      oneStep: "1 step",
+      steps: "{n} steps",
+      showSteps: "Show steps",
+      hideSteps: "Hide steps",
+      needsInput: "Needs your input",
+      needsInputShort: "Input?",
+      question: "Question",
+      yes: "Yes",
+      no: "No",
+      answerHint: "Type your answer…",
+      otherAnswerHint: "Or type another answer…",
+      sendAnswer: "Send answer",
+      copyAnswer: "Copy answer",
+      cancelled: "Cancelled",
+      failed: "Could not answer",
+      failedDetail: "Computer could not complete this request.",
+      refused: "Refused commands",
+      noOutput: "(no output)"
+    },
+    empty: {
+      conversations: "No conversations yet",
+      projects: "No projects found",
+      schedules: "No schedules configured",
+      codingSessions: "No coding sessions"
+    },
+    coding: {
+      takeover: "Takeover from Computer",
+      handback: "Handback to Computer"
+    }
+  };
+
+  const COPY = (function readSharedCopy() {
+    const node = document.getElementById("hc-copy");
+    if (node && node.textContent) {
+      try {
+        const parsed = JSON.parse(node.textContent);
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      } catch (err) {
+        console.error("[hc-app] failed to parse hc-copy", err);
+      }
+    }
+    return COPY_FALLBACK;
+  })();
+
+  const HOST_BRIDGE_UNAVAILABLE = "Host bridge is not available";
 
   const WIDGET_PROVENANCE_FALLBACK = {
     calendar_agenda: ["google-workspace: list_events"],
@@ -235,7 +321,7 @@
       exitCode: 1,
       durationMs: 0,
       stdout: "",
-      stderr: "Host bridge unavailable."
+      stderr: HOST_BRIDGE_UNAVAILABLE
     });
   }
 
@@ -267,7 +353,7 @@
       saved: false,
       previewOnly: true,
       path: "<vault>/" + state.todayJournalPath,
-      preview: "## Ask Computer · " + (title || "Note") + "\n\n" + markdown
+      preview: "## " + COPY.brand.app + " · " + (title || "Note") + "\n\n" + markdown
     });
   }
 
@@ -873,7 +959,7 @@
   function normalizeThread(rawThread, fallbackDropCap) {
     const th = rawThread && typeof rawThread === "object" ? rawThread : {};
     const id = th.id || "empty";
-    const title = th.title || "Ask Computer";
+    const title = th.title || COPY.brand.app;
     const rawTurns = Array.isArray(th.turns) ? th.turns : [];
     let threadProjectSlug = th.projectSlug || th.project_slug || null;
     if (!threadProjectSlug) {
@@ -1009,10 +1095,10 @@
       });
     }
     if (!profileThinkingLabels.carbon) {
-      profileThinkingLabels.carbon = "Diving deep into this rabbit hole...";
+      profileThinkingLabels.carbon = COPY.thinking.carbon;
     }
     if (!profileThinkingLabels.deep) {
-      profileThinkingLabels.deep = "Pondering Hard…";
+      profileThinkingLabels.deep = COPY.thinking.deep;
     }
 
     return {
@@ -1125,7 +1211,7 @@
   let dropCapEnabled = state.dropCap;
   let showTurnInfo = false;
 
-  const DEFAULT_COMPOSER_PLACEHOLDER = "i to focus";
+  const DEFAULT_COMPOSER_PLACEHOLDER = COPY.ask.placeholder;
 
   function isTurnActiveStatus(status) {
     const st = String(status || "").toLowerCase();
@@ -1168,9 +1254,9 @@
   function getComposerPlaceholder() {
     if (activeStreamRef) {
       if (hasActivePendingQuestion()) {
-        return "Reply to question…";
+        return COPY.turn.answerHint;
       }
-      return "Queue a follow-up…";
+      return COPY.ask.queuePlaceholder;
     }
     return DEFAULT_COMPOSER_PLACEHOLDER;
   }
@@ -1193,12 +1279,12 @@
       return labels[lower];
     }
     if (lower === "carbon") {
-      return "Diving deep into this rabbit hole...";
+      return COPY.thinking.carbon;
     }
     if (lower === "deep") {
-      return "Pondering Hard…";
+      return COPY.thinking.deep;
     }
-    return "Thinking…";
+    return COPY.turn.thinking;
   }
 
   function formatProfileLabel(profile) {
@@ -1434,7 +1520,7 @@
     }
 
     if (state.viewMode === "schedules_overview") {
-      if (state.schedules.length === 0) return "No scheduled actions configured.";
+      if (state.schedules.length === 0) return COPY.empty.schedules + ".";
       return state.schedules
         .map(function (s) {
           return (s.title || s.name) + ": " + (s.status || "active") + ", " + (s.humanSchedule || s.scheduleSpec || "");
@@ -1453,7 +1539,7 @@
 
     if (state.viewMode === "projects_overview") {
       const list = filterProjectsList(state.projects, state.projectsIncludeAll, "");
-      if (list.length === 0) return "No projects found.";
+      if (list.length === 0) return COPY.empty.projects + ".";
       return list
         .map(function (item) {
           const s = unwrapProjectSummary(item);
@@ -1531,7 +1617,7 @@
     setSpeakingState(true);
     if (!hostSpeakText(text)) {
       setSpeakingState(false);
-      showToast("TTS host bridge unavailable", "warn");
+      showToast(HOST_BRIDGE_UNAVAILABLE, "warn");
     }
   }
 
@@ -1785,7 +1871,7 @@
     if (state.viewMode === "schedules_overview") {
       renderSchedulesOverview(true);
       window.scrollTo({ top: entry.scrollY, behavior: "instant" });
-      hostSyncActiveThread(state.thread, state.latestTurnId, "Scheduled Actions");
+      hostSyncActiveThread(state.thread, state.latestTurnId, COPY.sections.schedules);
       return;
     }
 
@@ -1816,7 +1902,7 @@
     hostSyncActiveThread(
       state.thread,
       state.latestTurnId,
-      (state.thread && state.thread.title) || "Ask Computer"
+      (state.thread && state.thread.title) || COPY.brand.app
     );
   }
 
@@ -2230,7 +2316,7 @@
       });
       if (!sent) {
         remarkableRequestsById.delete(requestId);
-        const errMsg = "Viewer host bridge is not available";
+        const errMsg = HOST_BRIDGE_UNAVAILABLE;
         remarkableStateByUrl.set(url, { status: "error", message: errMsg });
         syncRemarkableButtonsForUrl(url, "error", errMsg);
         showToast(errMsg, "error");
@@ -2468,17 +2554,19 @@
     const stdout = ev.stdout !== undefined ? String(ev.stdout) : (ev.output || "");
     const stderr = ev.stderr !== undefined ? String(ev.stderr) : (ev.error || "");
 
+    const timedOut = Boolean(ev.timedOut || ev.timed_out);
+    const denied = Boolean(ev.denied);
     const cancelled = Boolean(ev.cancelled);
+    const ok = exitCode === 0 && !timedOut && !denied && !cancelled;
+    let badgeText = ok ? "✓ exit 0" : ("✗ exit " + exitCode);
+    if (denied) badgeText = "⊘ denied";
+    else if (timedOut) badgeText = "⊘ timed out";
+    else if (cancelled) badgeText = "⊘ cancelled";
+
     const head = el("div", "code-output-header");
     const status = el("div", "code-output-status");
     status.appendChild(
-      el(
-        "span",
-        "exit-badge " + (exitCode === 0 ? "is-ok" : "is-err"),
-        cancelled
-          ? "⊘ cancelled"
-          : (exitCode === 0 ? "✓ exit 0" : ("✗ exit " + exitCode))
-      )
+      el("span", "exit-badge " + (ok ? "is-ok" : "is-err"), badgeText)
     );
     if (durationMs !== null) {
       status.appendChild(el("span", "duration-label", durationMs + " ms"));
@@ -2513,7 +2601,7 @@
     out.appendChild(head);
 
     const bodyPre = el("pre", "code-output-body");
-    bodyPre.textContent = stdout || (stderr ? "" : "(no stdout)");
+    bodyPre.textContent = stdout || (stderr ? "" : COPY.turn.noOutput);
     if (stderr) {
       bodyPre.appendChild(el("span", "code-output-stderr", stderr));
     }
@@ -2610,8 +2698,9 @@
       );
       const titleText =
         status === "cancelled"
-          ? "Turn Cancelled"
-          : ("Turn Failed" + (turn.failReason ? " · " + turn.failReason : ""));
+          ? COPY.turn.cancelled
+          : (COPY.turn.failed +
+              (turn.failReason ? " · " + String(turn.failReason).replace(/_/g, " ") : ""));
       aside.appendChild(el("div", "callout-title", titleText));
       const inner = el("div", "callout-body");
       inner.appendChild(
@@ -2621,7 +2710,7 @@
           turn.errorMessage ||
             (status === "cancelled"
               ? "This turn was cancelled before completing."
-              : "The agent could not complete this request.")
+              : COPY.turn.failedDetail)
         )
       );
       aside.appendChild(inner);
@@ -2667,9 +2756,9 @@
           "div",
           "callout-title",
           status === "needs_attention"
-            ? "Needs Reply"
+            ? COPY.turn.needsInput
             : status === "waiting_coding"
-            ? "Waiting for Coding Session"
+            ? COPY.turn.waitingForCoding
             : status === "running"
             ? "Running"
             : "Queued"
@@ -2681,7 +2770,7 @@
           "p",
           "",
           status === "needs_attention"
-            ? "Waiting for your reply to continue."
+            ? COPY.turn.waitingForInput
             : status === "waiting_coding"
             ? "Waiting for the coding session to finish; this turn will resume automatically."
             : status === "running"
@@ -2695,33 +2784,10 @@
   }
 
   function formatActivitySummary(notes) {
-    let statusCount = 0;
-    let questionCount = 0;
-    notes.forEach(function (n) {
-      if (!n) return;
-      if (String(n.kind || "").toLowerCase() === "question") {
-        questionCount += 1;
-      } else {
-        statusCount += 1;
-      }
-    });
-    const parts = [];
-    if (statusCount > 0) {
-      if (questionCount > 0) {
-        parts.push(statusCount + (statusCount === 1 ? " update" : " updates"));
-      } else {
-        parts.push(statusCount + (statusCount === 1 ? " status update" : " status updates"));
-      }
-    }
-    if (questionCount > 0) {
-      parts.push(
-        questionCount + (questionCount === 1 ? " question answered" : " questions answered")
-      );
-    }
-    if (parts.length === 0) {
-      return "Activity · " + notes.length;
-    }
-    return "Activity · " + parts.join(", ");
+    const count = Array.isArray(notes) ? notes.length : 0;
+    return count === 1
+      ? COPY.turn.oneStep
+      : COPY.turn.steps.replace("{n}", String(count));
   }
 
   function formatActivityKindLabel(kind) {
@@ -2837,7 +2903,7 @@
           if (b) b.disabled = false;
         });
       }
-      showToast("Viewer host bridge is not available", "error");
+      showToast(HOST_BRIDGE_UNAVAILABLE, "error");
     }
   }
 
@@ -2854,11 +2920,11 @@
 
     const card = el("section", "turn-question-card");
     card.setAttribute("role", "region");
-    card.setAttribute("aria-label", "Runtime question");
+    card.setAttribute("aria-label", COPY.turn.question);
 
     const header = el("div", "turn-question-header");
     header.appendChild(el("span", "turn-question-dot"));
-    header.appendChild(el("span", "turn-question-title", "Needs your reply"));
+    header.appendChild(el("span", "turn-question-title", COPY.turn.needsInput));
     card.appendChild(header);
 
     card.appendChild(el("p", "turn-question-text", pq.question));
@@ -2868,27 +2934,23 @@
 
     if (String(pq.kind || "").toLowerCase() === "yes_no") {
       const actions = el("div", "turn-question-actions");
-      const yesBtn = el("button", "w-btn w-btn-primary turn-question-btn", "Yes");
+      const yesBtn = el("button", "w-btn w-btn-primary turn-question-btn", COPY.turn.yes);
       yesBtn.type = "button";
-      const noBtn = el("button", "w-btn turn-question-btn", "No");
+      const noBtn = el("button", "w-btn turn-question-btn", COPY.turn.no);
       noBtn.type = "button";
       const pair = [yesBtn, noBtn];
       yesBtn.addEventListener("click", function () {
-        submitQuestionAnswer(convId, "Yes", pair);
+        submitQuestionAnswer(convId, COPY.turn.yes, pair);
       });
       noBtn.addEventListener("click", function () {
-        submitQuestionAnswer(convId, "No", pair);
+        submitQuestionAnswer(convId, COPY.turn.no, pair);
       });
       actions.appendChild(yesBtn);
       actions.appendChild(noBtn);
       card.appendChild(actions);
-      card.appendChild(
-        el("div", "turn-question-hint", "Or type details in the composer below…")
-      );
+      card.appendChild(el("div", "turn-question-hint", COPY.turn.otherAnswerHint));
     } else {
-      card.appendChild(
-        el("div", "turn-question-hint", "Type your reply in the composer below…")
-      );
+      card.appendChild(el("div", "turn-question-hint", COPY.turn.answerHint));
     }
 
     wrapEl.appendChild(card);
@@ -3029,19 +3091,27 @@
 
   function streamStatusLabelForTurn(turn, progressText) {
     const st = String((turn && turn.status) || "running").toLowerCase();
-    if (st === "needs_attention") return "Needs your reply";
-    if (st === "queued") return "Queued…";
+    if (st === "needs_attention") return COPY.turn.needsInput;
+    if (st === "queued") return COPY.turn.queued;
     if (st === "waiting_coding") {
-      if (progressText && String(progressText).trim() && String(progressText).trim() !== "Thinking…") {
+      if (
+        progressText &&
+        String(progressText).trim() &&
+        String(progressText).trim() !== COPY.turn.thinking
+      ) {
         return String(progressText).trim();
       }
-      return "Waiting for coding session…";
+      return COPY.turn.waitingForCoding;
     }
-    if (progressText && String(progressText).trim() && String(progressText).trim() !== "Thinking…") {
+    if (
+      progressText &&
+      String(progressText).trim() &&
+      String(progressText).trim() !== COPY.turn.thinking
+    ) {
       return String(progressText).trim();
     }
     if (turn && turn.markdown && turn.markdown.trim()) {
-      return "Streaming…";
+      return COPY.turn.streaming;
     }
     return thinkingLabelForProfile((turn && (turn.profile || turn.badge)) || "");
   }
@@ -3053,8 +3123,6 @@
     const header = el("header", "turn-header");
     const metaRow = el("div", "turn-meta-row");
     const metaLeft = el("div", "turn-meta-left");
-    metaLeft.appendChild(el("span", "turn-brand", "Ask Computer"));
-    metaLeft.appendChild(el("span", "meta-sep", "·"));
     const tsSpan = el("span", "", turn.createdAt || "Now");
     metaLeft.appendChild(tsSpan);
 
@@ -3122,7 +3190,7 @@
 
       cancelBtn = el("button", "turn-cancel-btn", "Cancel");
       cancelBtn.type = "button";
-      cancelBtn.title = "Cancel this running thread";
+      cancelBtn.title = "Cancel this running turn";
       cancelBtn.addEventListener("click", function () {
         const convId =
           (turn && (turn.conversationId || turn.turnId)) || resolveActiveConversationId();
@@ -3132,7 +3200,7 @@
         if (!hostCancelThread(convId)) {
           cancelBtn.disabled = false;
           cancelBtn.textContent = "Cancel";
-          showToast("Viewer host bridge is not available", "error");
+          showToast(HOST_BRIDGE_UNAVAILABLE, "error");
         }
       });
       metaRight.appendChild(cancelBtn);
@@ -3218,7 +3286,7 @@
   function appendDeniedNotice(bodyEl, deniedList) {
     if (!Array.isArray(deniedList) || deniedList.length === 0) return;
     const aside = el("aside", "callout callout-warning");
-    aside.appendChild(el("div", "callout-title", "Refused Commands"));
+    aside.appendChild(el("div", "callout-title", COPY.turn.refused));
     const inner = el("div", "callout-body");
     inner.appendChild(el("p", "", deniedList.join(" · ")));
     aside.appendChild(inner);
@@ -3227,14 +3295,8 @@
 
   function renderEmptyState() {
     const empty = el("section", "empty-state");
-    empty.appendChild(el("h1", "empty-state-title", "Ask Computer"));
-    empty.appendChild(
-      el(
-        "p",
-        "empty-state-hint",
-        "Press i to ask a question, h to search past answers, or S to inspect scheduled actions."
-      )
-    );
+    empty.appendChild(el("h1", "empty-state-title", COPY.brand.app));
+    empty.appendChild(el("p", "empty-state-hint", COPY.ask.emptySubtitle));
     dom.readingColumn.appendChild(empty);
   }
 
@@ -3266,7 +3328,7 @@
     if (convId) {
       const clearBtn = el("button", "w-btn w-btn-ghost project-untag-btn", "Untag");
       clearBtn.type = "button";
-      clearBtn.title = "Remove project tag from this thread";
+      clearBtn.title = "Remove project tag from this conversation";
       clearBtn.addEventListener("click", function () {
         hostSetThreadProject(convId, null);
       });
@@ -3292,7 +3354,7 @@
 
     if (dom.topbarTitle) {
       dom.topbarTitle.textContent =
-        thread && thread.title && thread.title !== "Ask Computer"
+        thread && thread.title && thread.title !== COPY.brand.app
           ? thread.title
           : "";
     }
@@ -3357,7 +3419,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     Scheduled Actions Overview & Schedule Inspector Views (`S`, `--schedule`)
+     Schedules Overview & Schedule Inspector Views (`--schedule`)
      ------------------------------------------------------------------------ */
   function openSchedulesOverviewView() {
     pushJumpPoint();
@@ -3370,7 +3432,7 @@
     syncComposerPlaceholder();
     renderSchedulesOverview(false);
     hostLoadSchedules();
-    hostSyncActiveThread(state.thread, state.latestTurnId, "Scheduled Actions");
+    hostSyncActiveThread(state.thread, state.latestTurnId, COPY.sections.schedules);
   }
 
   function openScheduleInspectorView(target) {
@@ -3397,7 +3459,7 @@
       hostSyncActiveThread(
         state.thread,
         state.latestTurnId,
-        (state.thread && state.thread.title) || "Ask Computer"
+        (state.thread && state.thread.title) || COPY.brand.app
       );
     } else {
       openSchedulesOverviewView();
@@ -3430,7 +3492,7 @@
     const toggleBtn = el(
       "button",
       "w-btn",
-      summary.enabled ? "⏸ Pause" : "▶ Resume"
+      summary.enabled ? "⏸ " + COPY.schedules.pause : "▶ " + COPY.schedules.resume
     );
     toggleBtn.type = "button";
     toggleBtn.addEventListener("click", function () {
@@ -3439,10 +3501,10 @@
     actions.appendChild(toggleBtn);
 
     if (!summary.managed) {
-      const rmBtn = el("button", "w-btn w-btn-danger", "Remove");
+      const rmBtn = el("button", "w-btn w-btn-danger", COPY.schedules.delete);
       rmBtn.type = "button";
       rmBtn.addEventListener("click", function () {
-        hostScheduleAction("remove", target);
+        hostScheduleAction("delete", target);
       });
       actions.appendChild(rmBtn);
     }
@@ -3463,7 +3525,7 @@
     dom.readingColumn.innerHTML = "";
 
     if (dom.topbarTitle) {
-      dom.topbarTitle.textContent = "Scheduled Actions";
+      dom.topbarTitle.textContent = COPY.sections.schedules;
     }
     syncTopbarThreadId();
 
@@ -3474,7 +3536,7 @@
 
     const header = el("header", "schedules-header");
     const titleGroup = el("div", "schedules-title-group");
-    titleGroup.appendChild(el("h1", "schedules-heading", "Scheduled Actions"));
+    titleGroup.appendChild(el("h1", "schedules-heading", COPY.sections.schedules));
     const subParts = [list.length + " total", activeCount + " active"];
     if (runningCount > 0) subParts.push(runningCount + " running");
     titleGroup.appendChild(el("p", "schedules-subtitle", subParts.join(" · ")));
@@ -3506,7 +3568,7 @@
         el(
           "div",
           "w-muted",
-          "No scheduled actions found in history.db. Use `hey-computer schedule add` or `[scheduler.jobs]` in config.toml to add one."
+          COPY.empty.schedules + ". Add one with `hey-computer schedule add` or in your configuration."
         )
       );
       wrap.appendChild(empty);
@@ -3554,7 +3616,7 @@
           ? s.humanSchedule + " (" + s.scheduleSpec + ")"
           : (s.scheduleSpec || "—");
       addMeta("Schedule", specText);
-      addMeta("Mode", (s.mode || "agent") + (s.profile ? " · " + s.profile : ""));
+      addMeta("Mode", (s.mode || COPY.brand.ai) + (s.profile ? " · " + s.profile : ""));
       addMeta("Next Run", s.enabled ? (s.nextRunLocal || "—") : "paused");
       addMeta(
         "Last Run",
@@ -3617,7 +3679,7 @@
     const wrap = el("section", "schedule-inspector");
 
     const nav = el("div", "inspector-nav");
-    const allBtn = el("button", "w-btn", "← All Schedules");
+    const allBtn = el("button", "w-btn", "← All " + COPY.sections.schedules);
     allBtn.type = "button";
     allBtn.addEventListener("click", function () {
       openSchedulesOverviewView();
@@ -3634,7 +3696,7 @@
         hostSyncActiveThread(
           state.thread,
           state.latestTurnId,
-          (state.thread && state.thread.title) || "Ask Computer"
+          (state.thread && state.thread.title) || COPY.brand.app
         );
       });
       nav.appendChild(chatBtn);
@@ -3695,7 +3757,7 @@
         (detail.maxRuns ? " / max " + detail.maxRuns : "") +
         (s.consecutiveFailures > 0 ? " · " + s.consecutiveFailures + " failing" : "")
     );
-    addMeta("Mode / Profile", (s.mode || "agent") + (s.profile ? " · " + s.profile : ""));
+    addMeta("Mode / Profile", (s.mode || COPY.brand.ai) + (s.profile ? " · " + s.profile : ""));
     addMeta(
       "Delivery",
       "failure: " +
@@ -3733,9 +3795,7 @@
     );
 
     if (detail.recentRuns.length === 0) {
-      runsSection.appendChild(
-        el("div", "w-muted", "No linked turns recorded in history.db yet.")
-      );
+      runsSection.appendChild(el("div", "w-muted", "No runs recorded yet."));
     } else {
       const runsList = el("div", "inspector-runs-list");
       detail.recentRuns.forEach(function (run) {
@@ -3890,7 +3950,7 @@
       hostSyncActiveThread(
         state.thread,
         state.latestTurnId,
-        (state.thread && state.thread.title) || "Ask Computer"
+        (state.thread && state.thread.title) || COPY.brand.app
       );
     } else {
       openProjectsOverviewView();
@@ -4066,7 +4126,7 @@
       const threadCount = Number(item.threadCount || item.thread_count || 0);
       const codingCount = Number(item.activeCodingCount || item.active_coding_count || 0);
       const counts = [];
-      counts.push(threadCount + (threadCount === 1 ? " thread" : " threads"));
+      counts.push(threadCount + (threadCount === 1 ? " conversation" : " conversations"));
       if (codingCount > 0) {
         counts.push(codingCount + " active coding");
       }
@@ -4134,9 +4194,9 @@
     updateProjectMemoryMeterUi();
     if (!hostSaveProjectMemory(slug, dom.projectMemoryTextarea.value)) {
       state.projectMemorySaving = false;
-      state.projectMemoryError = "Viewer host bridge is not available.";
+      state.projectMemoryError = HOST_BRIDGE_UNAVAILABLE;
       updateProjectMemoryMeterUi();
-      showToast("Host bridge unavailable", "error");
+      showToast(HOST_BRIDGE_UNAVAILABLE, "error");
     }
   }
 
@@ -4187,7 +4247,7 @@
         hostSyncActiveThread(
           state.thread,
           state.latestTurnId,
-          (state.thread && state.thread.title) || "Ask Computer"
+          (state.thread && state.thread.title) || COPY.brand.app
         );
       });
       nav.appendChild(chatBtn);
@@ -4372,12 +4432,12 @@
       wrap.appendChild(pagesCard);
     }
 
-    /* 5. Scoped Memory Editor + Agent Config Strip */
+    /* 5. Project Memory Editor + Coding Config Strip */
     const memCard = el("div", "inspector-card project-section-card project-memory-card");
     const mem = detail.memory || {};
     const memHead = el("div", "memory-meta-row");
     const memTitleWrap = el("div", "schedule-title-row");
-    memTitleWrap.appendChild(el("h2", "project-section-title", "Scoped Memory"));
+    memTitleWrap.appendChild(el("h2", "project-section-title", "Project Memory"));
     if (mem.target_file) {
       memTitleWrap.appendChild(el("span", "memory-path", String(mem.target_file)));
     }
@@ -4500,6 +4560,7 @@
           if (ownerStr === "orchestrator") {
             const toBtn = el("button", "w-btn w-btn-primary", "Takeover");
             toBtn.type = "button";
+            toBtn.title = COPY.coding.takeover;
             toBtn.addEventListener("click", function () {
               toBtn.disabled = true;
               toBtn.textContent = "Handing off…";
@@ -4509,6 +4570,7 @@
           } else if (ownerStr === "user") {
             const hbBtn = el("button", "w-btn w-btn-primary", "Handback");
             hbBtn.type = "button";
+            hbBtn.title = COPY.coding.handback;
             hbBtn.addEventListener("click", function () {
               hbBtn.disabled = true;
               hbBtn.textContent = "Handing back…";
@@ -4539,12 +4601,16 @@
     }
     wrap.appendChild(codingCard);
 
-    /* 7. Project Threads Section */
+    /* 7. Project Conversations Section */
     const threads = Array.isArray(detail.threads) ? detail.threads : [];
     const threadsCard = el("div", "inspector-card project-section-card");
     const threadsHead = el("div", "project-section-head");
     threadsHead.appendChild(
-      el("h2", "project-section-title", "Project Threads (" + threads.length + ")")
+      el(
+        "h2",
+        "project-section-title",
+        "Project " + COPY.sections.conversations + " (" + threads.length + ")"
+      )
     );
     threadsCard.appendChild(threadsHead);
 
@@ -4553,7 +4619,9 @@
         el(
           "div",
           "w-muted",
-          "No threads scoped to this project yet. Use the composer below to Ask Computer in " +
+          "No conversations scoped to this project yet. Use the composer below to ask " +
+            COPY.brand.ai +
+            " in " +
             (s.slug || "this project") +
             "."
         )
@@ -4762,7 +4830,7 @@
       project: effectiveProject || undefined
     })) {
       handleQueuePromptError();
-      showToast("Viewer host bridge is not available.", "error");
+      showToast(HOST_BRIDGE_UNAVAILABLE, "error");
     }
   }
 
@@ -4805,7 +4873,7 @@
     })) {
       window.__hcDispatch({
         type: "stream_error",
-        message: "Viewer host bridge is not available."
+        message: HOST_BRIDGE_UNAVAILABLE
       });
     }
   }
@@ -4899,7 +4967,7 @@
 
     window.__hcDispatch({
       type: "stream_error",
-      message: "Viewer host bridge is not available."
+      message: HOST_BRIDGE_UNAVAILABLE
     });
   };
 
@@ -4934,7 +5002,7 @@
     if (!state.thread) {
       state.thread = {
         id: convId ? ("thread-" + convId) : ("stream-" + Date.now()),
-        title: String(ev.prompt || "Ask Computer").slice(0, 68),
+        title: String(ev.prompt || COPY.brand.app).slice(0, 68),
         badge: ev.profile || "default",
         createdAt: "Just now",
         projectSlug: ev.projectSlug || ev.project_slug || null,
@@ -5158,10 +5226,10 @@
     };
     activeStreamRef.turn.status = "needs_attention";
     syncActiveStreamIndicator(activeStreamRef);
-    syncActiveThreadDrawerStatus(activeStreamRef.turn, "Needs your reply");
+    syncActiveThreadDrawerStatus(activeStreamRef.turn, COPY.turn.needsInput);
     renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
     if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = "Needs your reply";
+      activeStreamRef.refs.streamStatusSpan.textContent = COPY.turn.needsInput;
     }
     syncComposerState();
     if (activeStreamRef.refs.questionWrap) {
@@ -5208,12 +5276,12 @@
     if (activeStreamRef.refs.streamStatusSpan) {
       activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
         activeStreamRef.turn,
-        "Resuming…"
+        COPY.turn.resuming
       );
     }
-    syncActiveThreadDrawerStatus(activeStreamRef.turn, "Resuming…");
+    syncActiveThreadDrawerStatus(activeStreamRef.turn, COPY.turn.resuming);
     if (!activeStreamRef.rawBuffer) {
-      updateActiveStreamBodyPlaceholder(activeStreamRef, "Resuming…");
+      updateActiveStreamBodyPlaceholder(activeStreamRef, COPY.turn.resuming);
     }
     syncComposerState();
   }
@@ -5476,7 +5544,7 @@
     }
     if (transitioned && !activeStreamRef.rawBuffer) {
       const placeholderLabel = resumedFromWaiting
-        ? (rawStatus && rawStatus !== "Thinking…" ? rawStatus : "Resuming…")
+        ? (rawStatus && rawStatus !== COPY.turn.thinking ? rawStatus : COPY.turn.resuming)
         : nextLabel;
       updateActiveStreamBodyPlaceholder(activeStreamRef, placeholderLabel);
     }
@@ -5508,12 +5576,12 @@
       activeStreamRef.turn.status = "running";
       syncActiveStreamIndicator(activeStreamRef);
       syncComposerState();
-      syncActiveThreadDrawerStatus(activeStreamRef.turn, "Streaming…");
+      syncActiveThreadDrawerStatus(activeStreamRef.turn, COPY.turn.streaming);
     }
 
     if (!hadText && activeStreamRef.rawBuffer) {
       if (activeStreamRef.refs.streamStatusSpan) {
-        activeStreamRef.refs.streamStatusSpan.textContent = "Streaming…";
+        activeStreamRef.refs.streamStatusSpan.textContent = COPY.turn.streaming;
       }
       activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
       renderTurnActivityLog(
@@ -5568,11 +5636,13 @@
     activeStreamRef.turn.markdown = "";
     activeStreamRef.turn.widgets = [];
     activeStreamRef.turn.html =
-      '<div class="markdown-content"><p><em>Retrying with deep profile…</em></p></div>';
+      '<div class="markdown-content"><p><em>' +
+      escapeHtml(COPY.turn.retrying) +
+      "</em></p></div>";
     replaceBodyHtml(activeStreamRef.refs.body, activeStreamRef.turn.html);
     activeStreamRef.refs.widgetsWrap.innerHTML = "";
     if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = "Escalating to deep…";
+      activeStreamRef.refs.streamStatusSpan.textContent = COPY.turn.retrying;
     }
   }
 
@@ -5686,7 +5756,7 @@
       state.thread.activeConversationId = null;
     }
     if (
-      (!state.thread.title || state.thread.title === "Ask Computer") &&
+      (!state.thread.title || state.thread.title === COPY.brand.app) &&
       activeStreamRef.turn.prompt &&
       !shouldHideTurnPrompt(activeStreamRef.turn)
     ) {
@@ -5731,7 +5801,7 @@
           "callout " + (isCancelled ? "callout-note" : "callout-caution")
         );
         callout.appendChild(
-          el("div", "callout-title", isCancelled ? "Cancelled" : "Request Failed")
+          el("div", "callout-title", isCancelled ? COPY.turn.cancelled : COPY.turn.failed)
         );
         const body = el("div", "callout-body");
         body.appendChild(el("p", "", errMsg));
@@ -5880,9 +5950,9 @@
     updateMemoryMeterUi();
     if (!hostSaveMemory(dom.memoryTextarea.value)) {
       state.memory.saving = false;
-      state.memory.error = "Host bridge is not available.";
+      state.memory.error = HOST_BRIDGE_UNAVAILABLE;
       renderMemoryPanel(false);
-      showToast("Host bridge unavailable", "error");
+      showToast(HOST_BRIDGE_UNAVAILABLE, "error");
     }
   }
 
@@ -5933,7 +6003,7 @@
       dom.drawerSectionTitle.textContent =
         state.drawerTab === "projects"
           ? (state.projectsIncludeAll ? "All Projects" : "Active & Planning Projects")
-          : (state.drawerTab === "schedules" ? "Scheduled Actions" : "");
+          : (state.drawerTab === "schedules" ? COPY.sections.schedules : "");
     }
     if (dom.drawerSearch) {
       dom.drawerSearch.placeholder =
@@ -5941,7 +6011,15 @@
           ? "Filter projects…"
           : (state.drawerTab === "schedules"
               ? "Filter schedules…"
-              : "Search history…");
+              : "Search conversations…");
+      dom.drawerSearch.setAttribute(
+        "aria-label",
+        state.drawerTab === "projects"
+          ? "Filter projects"
+          : (state.drawerTab === "schedules"
+              ? "Filter schedules"
+              : "Search conversations")
+      );
       syncDrawerSearchUi();
     }
     if (state.drawerTab === "memory") {
@@ -5950,7 +6028,7 @@
       renderMemoryPanel(false);
       if (!hostLoadMemory()) {
         state.memory.loading = false;
-        state.memory.error = "Viewer host bridge is not available.";
+        state.memory.error = HOST_BRIDGE_UNAVAILABLE;
         renderMemoryPanel(false);
       }
     } else if (state.drawerTab === "projects") {
@@ -6382,7 +6460,7 @@
         el(
           "div",
           "drawer-empty-state",
-          isSearching ? "No matching threads found." : "No conversations yet."
+          isSearching ? "No matching conversations found." : COPY.empty.conversations + "."
         )
       );
       return;
@@ -6414,7 +6492,7 @@
         const rawStatus = String(entry.status || "running").toLowerCase();
         const statusLabel =
           rawStatus === "needs_attention"
-            ? "needs reply"
+            ? "needs input"
             : rawStatus === "waiting_coding"
             ? "coding"
             : rawStatus === "queued"
@@ -6435,7 +6513,8 @@
         dot.setAttribute("aria-hidden", "true");
         titleEl.appendChild(dot);
         const titleSpan = el("span", "");
-        const titleText = entry.title || entry.request || ("Thread #" + (entryConvId || entryTurnId));
+        const titleText =
+          entry.title || entry.request || ("Conversation #" + (entryConvId || entryTurnId));
         appendHighlightedText(titleSpan, titleText, searchQuery);
         titleEl.appendChild(titleSpan);
         head.appendChild(titleEl);
@@ -6604,7 +6683,7 @@
 
     if (list.length === 0) {
       dom.drawerHistoryList.appendChild(
-        el("div", "drawer-empty-state", q ? "No matching schedules." : "No scheduled actions configured.")
+        el("div", "drawer-empty-state", q ? "No matching schedules." : COPY.empty.schedules + ".")
       );
     } else {
       const group = el("div", "drawer-date-group");
@@ -6656,7 +6735,7 @@
     const allRow = el("button", "drawer-item drawer-row-item drawer-overview-row");
     allRow.type = "button";
     const allHead = el("div", "drawer-history-head");
-    allHead.appendChild(el("span", "drawer-overview-label", "All Schedules Overview"));
+    allHead.appendChild(el("span", "drawer-overview-label", "All " + COPY.sections.schedules));
     allHead.appendChild(el("kbd", "drawer-row-kbd", "s"));
     allRow.appendChild(allHead);
     allRow.addEventListener("click", function () {
@@ -6734,7 +6813,7 @@
         const threadCount = Number(item.threadCount || item.thread_count || 0);
         const codingCount = Number(item.activeCodingCount || item.active_coding_count || 0);
         if (threadCount > 0) {
-          subParts.push(threadCount + (threadCount === 1 ? " thread" : " threads"));
+          subParts.push(threadCount + (threadCount === 1 ? " conversation" : " conversations"));
         }
         if (codingCount > 0) {
           subParts.push(codingCount + " coding");
@@ -6758,7 +6837,7 @@
     const allRow = el("button", "drawer-item drawer-row-item drawer-overview-row");
     allRow.type = "button";
     const allHead = el("div", "drawer-history-head");
-    allHead.appendChild(el("span", "drawer-overview-label", "All Projects Overview"));
+    allHead.appendChild(el("span", "drawer-overview-label", "All " + COPY.sections.projects));
     allHead.appendChild(el("kbd", "drawer-row-kbd", "p"));
     allRow.appendChild(allHead);
     allRow.addEventListener("click", function () {
@@ -7086,14 +7165,14 @@
       requestAnimationFrame(function () {
         if (!hostExportAnswer(built.payload)) {
           clearPdfPrintClasses();
-          showToast("Viewer host bridge is not available", "error");
+          showToast(HOST_BRIDGE_UNAVAILABLE, "error");
         }
       });
       return;
     }
 
     if (!hostExportAnswer(built.payload)) {
-      showToast("Viewer host bridge is not available", "error");
+      showToast(HOST_BRIDGE_UNAVAILABLE, "error");
     }
   }
 
@@ -7139,7 +7218,7 @@
       note: saved
         ? "Written to target vault daily note."
         : (ev.message ||
-            "Safe preview mode — set instructions.vault in config.toml to write directly to disk."),
+            "Safe preview mode — configure a vault path to write directly to disk."),
       preview: preview
     });
   }
@@ -7591,7 +7670,7 @@
 
       case "widget_error":
         window.dispatchEvent(new CustomEvent("hc:widget-error", { detail: ev }));
-        showToast("Widget JS error caught by viewer boundary", "error");
+        showToast("Widget script error caught", "error");
         break;
 
       default:
@@ -7627,8 +7706,17 @@
 
     const historyBtn = el("button", "nav-btn");
     historyBtn.type = "button";
-    historyBtn.title = "Sidebar: History, Projects, Schedules & Memory (h)";
-    historyBtn.appendChild(el("span", "", "☰ History"));
+    historyBtn.title =
+      "Sidebar: " +
+      COPY.sections.conversations +
+      ", " +
+      COPY.sections.projects +
+      ", " +
+      COPY.sections.schedules +
+      " & " +
+      COPY.sections.memory +
+      " (h)";
+    historyBtn.appendChild(el("span", "", "☰ " + COPY.sections.conversations));
     historyBtn.appendChild(el("span", "kbd-hint", "h"));
     historyBtn.addEventListener("click", function () {
       toggleHistoryDrawer();
@@ -7713,7 +7801,7 @@
       exportScope = "current";
       syncExportScopeUi();
     });
-    const expScopeThreadBtn = el("button", "export-scope-btn", "Full thread");
+    const expScopeThreadBtn = el("button", "export-scope-btn", "Full conversation");
     expScopeThreadBtn.type = "button";
     expScopeThreadBtn.setAttribute("aria-pressed", "false");
     expScopeThreadBtn.addEventListener("click", function () {
@@ -8125,7 +8213,16 @@
     const historyDrawer = el("aside", "history-drawer");
     historyDrawer.inert = true;
     historyDrawer.setAttribute("aria-hidden", "true");
-    historyDrawer.setAttribute("aria-label", "History, Projects, Schedules, and Memory");
+    historyDrawer.setAttribute(
+      "aria-label",
+      COPY.sections.conversations +
+        ", " +
+        COPY.sections.projects +
+        ", " +
+        COPY.sections.schedules +
+        ", and " +
+        COPY.sections.memory
+    );
 
     const drawerHeader = el("div", "drawer-header");
     const drawerClose = el("button", "drawer-close-btn");
@@ -8143,26 +8240,26 @@
     const tabHistory = el("button", "drawer-tab is-active");
     tabHistory.type = "button";
     tabHistory.setAttribute("role", "tab");
-    tabHistory.appendChild(el("span", "drawer-tab-label", "History"));
+    tabHistory.appendChild(el("span", "drawer-tab-label", COPY.sections.conversations));
     const tabHistoryCount = el("span", "drawer-tab-count", "");
     tabHistoryCount.hidden = true;
     tabHistory.appendChild(tabHistoryCount);
     tabHistory.addEventListener("click", function () {
       setDrawerTab("history");
     });
-    const tabProjects = el("button", "drawer-tab", "Projects");
+    const tabProjects = el("button", "drawer-tab", COPY.sections.projects);
     tabProjects.type = "button";
     tabProjects.setAttribute("role", "tab");
     tabProjects.addEventListener("click", function () {
       setDrawerTab("projects");
     });
-    const tabSchedules = el("button", "drawer-tab", "Schedules");
+    const tabSchedules = el("button", "drawer-tab", COPY.sections.schedules);
     tabSchedules.type = "button";
     tabSchedules.setAttribute("role", "tab");
     tabSchedules.addEventListener("click", function () {
       setDrawerTab("schedules");
     });
-    const tabMemory = el("button", "drawer-tab", "Memory");
+    const tabMemory = el("button", "drawer-tab", COPY.sections.memory);
     tabMemory.type = "button";
     tabMemory.setAttribute("role", "tab");
     tabMemory.addEventListener("click", function () {
@@ -8205,8 +8302,8 @@
 
     const searchInput = el("input", "drawer-search-input");
     searchInput.type = "search";
-    searchInput.placeholder = "Search history…";
-    searchInput.setAttribute("aria-label", "Search history");
+    searchInput.placeholder = "Search conversations…";
+    searchInput.setAttribute("aria-label", "Search conversations");
     let searchTimer = null;
     searchInput.addEventListener("input", function () {
       clearTimeout(searchTimer);
@@ -8438,7 +8535,7 @@
     const keysModal = el("section", "modal-sheet");
     keysModal.hidden = true;
     const kHead = el("div", "modal-header");
-    kHead.appendChild(el("h2", "modal-title", "Ask Computer — VIM & Viewer Shortcuts"));
+    kHead.appendChild(el("h2", "modal-title", COPY.brand.app + " — Keyboard Shortcuts"));
     const kClose = el("button", "w-btn", "Esc ×");
     kClose.type = "button";
     kClose.addEventListener("click", closeAllOverlays);
@@ -8457,14 +8554,14 @@
       ["i / c", "Focus follow-up composer"],
       ["Enter", "Send follow-up prompt"],
       ["Shift+Enter / Ctrl+Enter", "New line in prompt"],
-      ["Ctrl+Shift+Enter", "Steer active thread immediately"],
+      ["Ctrl+Shift+Enter", "Steer active conversation immediately"],
       ["Ctrl+W", "Delete previous word (in input)"],
       ["Ctrl+G", "Edit prompt in Neovim"],
       ["s", "Speak / stop TTS"],
       ["h", "Open sidebar (h / p / s / m switch tabs)"],
-      ["M", "Open Memory Editor tab"],
+      ["M", "Open Memory tab"],
       ["y / Y", "Copy selection / full MD"],
-      ["#", "Copy thread & turn ID"],
+      ["#", "Copy conversation & turn ID"],
       ["v", "Save to Vault daily note"],
       ["Ctrl+E", "Export answer (.md / .html / .txt / .pdf)"],
       ["I", "Toggle Turn Info & palette"],

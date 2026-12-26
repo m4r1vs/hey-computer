@@ -342,7 +342,7 @@ impl HostAgentManager {
         {
             let mut state = self.state();
             if state.closed {
-                return Err("the assistant is shutting down".to_string());
+                return Err("Computer is shutting down.".to_string());
             }
             let now = Instant::now();
             let (end, _) = watch::channel(None);

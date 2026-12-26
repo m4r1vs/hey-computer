@@ -55,7 +55,7 @@ Example: `hyprctl clients -j | jq -r '.[] | "\(.class)\t\(.workspace.name)\t\(.t
 
 ## When hyprctl cannot reach Hyprland
 
-The assistant may have been started before the current Hyprland session, so
+Computer may have been started before the current Hyprland session, so
 `HYPRLAND_INSTANCE_SIGNATURE` in its environment can be stale or missing:
 
 - stale: `Couldn't connect to …/hypr/<signature>/.socket.sock. (4)`, exit 4;
@@ -73,7 +73,7 @@ export HYPRLAND_INSTANCE_SIGNATURE="$(hyprctl instances -j | jq -r '.[0].instanc
 ## Starting applications
 
 Start desktop applications **through Hyprland**, never as a child of your own
-shell: a child belongs to the assistant's service and would be stopped with
+shell: a child belongs to Computer's service and would be stopped with
 it. `hl.dsp.exec_cmd` hands the command line to Hyprland, which starts it as
 its own child:
 

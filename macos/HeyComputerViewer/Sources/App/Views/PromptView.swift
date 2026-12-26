@@ -103,7 +103,7 @@ struct PromptView: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
         .keyboardShortcut("o")
-        .help("Open in the window (⌘O)")
+        .help("Open in Hey Computer (⌘O)")
         .disabled(turnId == nil)
     }
 

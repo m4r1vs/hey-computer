@@ -12,4 +12,8 @@
   Protect flags sideloaded APKs that declare it.
 - Live Update notifications lose promotion with `setColorized(true)`, custom `RemoteViews`,
   `setGroupSummary(true)` or an `IMPORTANCE_MIN` channel.
+- Shared UI strings come from `assets/copy.json` (symlinked at
+  `android/app/src/main/resources/copy.json`, loaded by `SharedCopy.kt`) and thinking-wave motion
+  from `assets/turn.json` (`android/app/src/main/resources/turn.json`). Edit the files in `assets/`
+  rather than duplicating shared copy.
 - Device and emulator setup: `android/README.md`.

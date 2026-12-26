@@ -35,6 +35,7 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
@@ -168,7 +169,6 @@ internal class ThreadCache {
 }
 
 internal class ThreadInput(
-    val isReply: Boolean,
     val cancel: ComposerCancel?,
     val onSend: (text: String, source: InputSource) -> Unit,
 )
@@ -243,7 +243,7 @@ private fun DockedComposer(
         Composer(
             text = draft.text,
             onTextChange = { setDraft(Draft(it, draft.isSpoken && it.isNotBlank())) },
-            placeholder = if (thread?.isReply == true) "Reply in thread…" else "Ask Hey Computer…",
+            placeholder = SharedCopy.shared.ask.placeholder,
             onSend = {
                 val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
                 val prompt = draft.text.trim()

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Ask Computer — Calm, Low-Clutter Structured MCP & show_widget Renderers (v2)
+   Hey Computer — Calm, Low-Clutter Structured MCP & show_widget Renderers (v2)
    Exports: window.HCWidgets = { renderWidget(widget) }
    ========================================================================== */
 

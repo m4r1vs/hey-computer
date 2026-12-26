@@ -11241,7 +11241,7 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
     assert!(
         new_lines
             .iter()
-            .any(|l| l.contains("append=# Personal desktop assistant")),
+            .any(|l| l.contains("append=# Computer (Hey Computer)")),
         "missing main lane systemPrompt.append in {new_lines:?}"
     );
     assert!(
@@ -11253,7 +11253,7 @@ async fn per_session_system_prompt_append_isolates_lanes_in_single_empty_session
     assert!(
         new_lines
             .iter()
-            .any(|l| l.contains("append=# Personal assistant, asked by a coding CLI")),
+            .any(|l| l.contains("append=# Computer — Asked by a coding CLI")),
         "missing caller lane systemPrompt.append in {new_lines:?}"
     );
     h.stop().await;
