@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.data
 
+import io.github.m4r1vs.heycomputer.control.FinishedTurnSummary
 import io.github.m4r1vs.heycomputer.crypto.MtlsKeyProvider
 import io.github.m4r1vs.heycomputer.net.ApiResult
 import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
@@ -265,6 +266,35 @@ class HeyComputerRepository(
     /** The replies of the turn that runs in a conversation, until it ends. [activeTurn] is not involved. */
     fun followConversation(conversationId: Long): Flow<Reply> =
         wsClient.sendRequest(Request.Attach(conversationId = conversationId))
+
+    /**
+     * Populates [activeTurn] with a completed or failed phone-controlled turn
+     * (e.g. one started from a desktop host) so the assistant overlay card can
+     * open directly onto its result.
+     */
+    fun showCompletedTurn(summary: FinishedTurnSummary) {
+        val current = _activeTurn.value
+        if (
+            current != null &&
+            current.turnId == summary.turnId &&
+            (current.isCompleted || current.errorMessage != null)
+        ) {
+            return
+        }
+        activeTurnJob?.cancel()
+        activeTurnJob = null
+        val isFailed = summary.errorMessage != null
+        _activeTurn.value = ActiveTurnSnapshot(
+            turnId = summary.turnId,
+            conversationId = summary.conversationId,
+            promptText = summary.promptText,
+            statusNotes = summary.statusNotes,
+            streamedMarkdown = summary.answerMarkdown,
+            isStreaming = false,
+            isCompleted = !isFailed,
+            errorMessage = summary.errorMessage,
+        )
+    }
 
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
         try {

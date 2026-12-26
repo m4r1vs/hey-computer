@@ -717,6 +717,7 @@ class PhoneRpcDispatcherTest {
         override suspend fun handleUiScrollCollect(
             action: PhoneUiAction.ScrollCollect,
             isStopped: () -> Boolean,
+            onSwipe: (start: ScreenPoint, end: ScreenPoint, durationMs: Int) -> Unit,
         ): NodeRpcResult {
             calls += "ui_scroll_collect:${action.maxSwipes ?: 20}"
             return NodeRpcResult.PhoneJson(buildJsonObject { put("scroll_collect", true) })

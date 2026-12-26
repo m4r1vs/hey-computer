@@ -45,6 +45,7 @@ import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 object AssistantIntents {
     const val EXTRA_CONVERSATION_ID = "io.github.m4r1vs.heycomputer.extra.CONVERSATION_ID"
     const val EXTRA_REQUEST_MIC = "io.github.m4r1vs.heycomputer.extra.REQUEST_MIC"
+    const val EXTRA_SHOW_COMPLETED_TURN = "io.github.m4r1vs.heycomputer.extra.SHOW_COMPLETED_TURN"
 }
 
 class HeyComputerVoiceInteractionSession(context: Context) :
@@ -170,7 +171,8 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         super.onPrepareShow(args, showFlags)
         applyWindowSoftInputMode()
         moveToState(Lifecycle.State.STARTED)
-        overlayController.prepareForShow()
+        val showCompleted = args?.getBoolean(AssistantIntents.EXTRA_SHOW_COMPLETED_TURN, false) == true
+        overlayController.prepareForShow(showCompletedTurn = showCompleted)
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
@@ -180,7 +182,8 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         container?.turnNotificationManager?.setOverlayVisible(true)
         applyWindowSoftInputMode()
         moveToState(Lifecycle.State.RESUMED)
-        overlayController.onSessionShown()
+        val showCompleted = args?.getBoolean(AssistantIntents.EXTRA_SHOW_COMPLETED_TURN, false) == true
+        overlayController.onSessionShown(showCompletedTurn = showCompleted)
     }
 
     private fun applyWindowSoftInputMode() {

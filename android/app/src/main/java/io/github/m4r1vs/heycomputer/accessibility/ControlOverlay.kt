@@ -24,8 +24,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.graphics.toRect
 import androidx.lifecycle.Lifecycle
@@ -125,7 +123,13 @@ internal class ControlOverlay(
         }
         val toolView = rootOf(owner) {
             val control by monitor.control.collectAsStateWithLifecycle()
-            ThreadTool(control, place, tool, onTouch = { haptics.play(HapticCue.TOOL_TOUCH) })
+            ThreadTool(
+                control = control,
+                place = place,
+                tool = tool,
+                mascotAt = { motion.mascotCenter(place) },
+                onTouch = { haptics.play(HapticCue.TOOL_TOUCH) },
+            )
         }
         root = view
         toolRoot = toolView
@@ -186,16 +190,10 @@ internal class ControlOverlay(
         val bars = insets.getInsetsIgnoringVisibility(
             WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
         ).top
-        val cutout = RectF()
-        insets.displayCutout?.cutoutPath?.computeBounds(cutout, true)
-        // Some devices report the hole together with all that is between it and the edge.
-        val radius = minOf(cutout.width(), cutout.height()) / 2
-        val isHole = radius > 0 && cutout.width() < 1.8f * cutout.height() && cutout.bottom < 80 * density
         return PillPlace(
             width = metrics.bounds.width().toFloat(),
             displayHeight = metrics.bounds.height().toFloat(),
             barsBottom = bars.toFloat(),
-            hole = if (isHole) Rect(Offset(cutout.centerX(), cutout.bottom - radius), radius) else null,
             corner = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius?.toFloat() ?: (28 * density),
             density = density,
         )

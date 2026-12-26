@@ -8,6 +8,7 @@ import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
+import io.github.m4r1vs.heycomputer.wire.StatusNote
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -30,12 +31,20 @@ enum class PhoneDeed(val word: String) {
     OPENING("Opening"),
     NAVIGATING("Navigating"),
     THINKING("Thinking"),
-    WAITING("Waiting"),
     STOPPED("Stopped"),
 }
 
 /** A place on the display, in pixels. */
 data class ScreenPoint(val x: Float, val y: Float)
+
+data class FinishedTurnSummary(
+    val turnId: Long,
+    val conversationId: Long,
+    val promptText: String,
+    val answerMarkdown: String,
+    val statusNotes: List<StatusNote> = emptyList(),
+    val errorMessage: String? = null,
+)
 
 data class PhoneControl(
     val turnId: Long,
@@ -48,6 +57,10 @@ data class PhoneControl(
     /** How long the finger stays down, if the action says it. */
     val fingerMs: Int? = null,
     val global: PhoneGlobalAction? = null,
+    /** Delay in ms before the gesture begins (used to synchronize [ThreadTool]). */
+    val lookAheadMs: Int = PhoneControlMonitor.LOOK_AHEAD_MS.toInt(),
+    /** True while the underlying action is still actively executing (not in afterglow). */
+    val isExecuting: Boolean = false,
     /** Another one for each action, also for two that are alike. */
     val step: Int = 0,
 )
@@ -65,6 +78,8 @@ class PhoneControlMonitor(
     private val follow: (conversationId: Long) -> Flow<Reply>,
     private val cancelTurn: suspend (turnId: Long) -> Result<Unit>,
     private val centerOfNode: (index: Int) -> ScreenPoint? = { null },
+    private val onQuestionAsked: (conversationId: Long, turnId: Long) -> Unit = { _, _ -> },
+    private val onControlFinished: (FinishedTurnSummary) -> Unit = {},
 ) {
     private val _control = MutableStateFlow<PhoneControl?>(null)
     val control: StateFlow<PhoneControl?> = _control.asStateFlow()
@@ -88,6 +103,34 @@ class PhoneControlMonitor(
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneClockAction, block: suspend () -> T): T =
         during(auth, action.deed()?.let { auth.does(it) }, LOOK_AHEAD_MS, block)
 
+    /**
+     * Updates the active [PhoneDeed.SCROLLING] overlay with the exact coordinates
+     * and duration of each individual swipe inside a multi-swipe action (such as
+     * `scroll_collect`) so the tool animation repeats in 1:1 lockstep with the screen.
+     */
+    fun pulseSwipe(auth: NodeExecAuth, start: ScreenPoint, end: ScreenPoint, durationMs: Int) {
+        if (isStopped(auth.turnId)) return
+        val step = ++steps
+        _control.value = PhoneControl(
+            turnId = auth.turnId,
+            conversationId = auth.conversationId,
+            deed = PhoneDeed.SCROLLING,
+            target = start,
+            end = end,
+            direction = swipeDirection(
+                start.x.toInt(),
+                start.y.toInt(),
+                end.x.toInt(),
+                end.y.toInt(),
+            ),
+            fingerMs = durationMs,
+            lookAheadMs = 0,
+            isExecuting = true,
+            step = step,
+        )
+        leaveWhenIdle(auth.turnId)
+    }
+
     private fun NodeExecAuth.does(deed: PhoneDeed) = PhoneControl(turnId, conversationId, deed)
 
     private suspend fun <T> during(
@@ -98,19 +141,37 @@ class PhoneControlMonitor(
     ): T {
         if (control == null) return block()
         val deed = control.deed
+        val effectiveLookAhead =
+            if (lookAheadMs > 0L && deed != PhoneDeed.LOOKING && deed != PhoneDeed.OPENING) lookAheadMs else 0L
         val step = ++steps
-        _control.value = control.copy(step = step)
+        _control.value = control.copy(
+            lookAheadMs = effectiveLookAhead.toInt(),
+            isExecuting = true,
+            step = step,
+        )
         leaveWhenIdle(auth.turnId)
         followTurn(auth)
         // The eyes and the tool are there before the finger is.
-        if (lookAheadMs > 0L && deed != PhoneDeed.LOOKING && deed != PhoneDeed.OPENING) delay(lookAheadMs)
+        if (effectiveLookAhead > 0L) delay(effectiveLookAhead)
         try {
             return block()
         } finally {
+            val endStep = _control.value?.step ?: step
+            _control.update { now ->
+                if (now != null && now.turnId == auth.turnId && now.deed == deed && now.isExecuting) {
+                    now.copy(isExecuting = false)
+                } else {
+                    now
+                }
+            }
             scope.launch {
                 delay(afterglowOf(deed))
                 _control.update { now ->
-                    if (now?.step == step && now.deed == deed) now.copy(deed = PhoneDeed.THINKING, target = null) else now
+                    if (now?.step == endStep && now.deed == deed && !now.isExecuting) {
+                        now.copy(deed = PhoneDeed.THINKING, target = null, end = null, fingerMs = null)
+                    } else {
+                        now
+                    }
                 }
             }
         }
@@ -153,6 +214,9 @@ class PhoneControlMonitor(
     /** Returns whether the turn is over. If it is not, the connection was lost. */
     private suspend fun readTurn(auth: NodeExecAuth): Boolean {
         var isOver = false
+        var promptText = ""
+        val statusNotes = mutableListOf<StatusNote>()
+        var finishedSummary: FinishedTurnSummary? = null
         try {
             follow(auth.conversationId).transformWhile { reply ->
                 isOver = when (reply) {
@@ -166,8 +230,50 @@ class PhoneControlMonitor(
                 !isOver
             }.collect { reply ->
                 when (reply) {
-                    is Reply.Question -> replaceDeed(auth.turnId, PhoneDeed.THINKING, PhoneDeed.WAITING)
-                    is Reply.QuestionCleared -> replaceDeed(auth.turnId, PhoneDeed.WAITING, PhoneDeed.THINKING)
+                    is Reply.ThreadSnapshot -> {
+                        if (reply.turnId == auth.turnId) {
+                            promptText = reply.request
+                            statusNotes.clear()
+                            statusNotes.addAll(reply.statusNotes)
+                            if (reply.pendingQuestion != null && !isStopped(auth.turnId)) {
+                                end(auth.turnId)
+                                onQuestionAsked(auth.conversationId, auth.turnId)
+                            }
+                        }
+                    }
+
+                    is Reply.StatusNoteReply -> statusNotes += reply.note
+
+                    is Reply.Question -> {
+                        if (!isStopped(auth.turnId)) {
+                            // Hide the control pill and open the assistant overlay card so the
+                            // owner can answer immediately.
+                            end(auth.turnId)
+                            onQuestionAsked(auth.conversationId, auth.turnId)
+                        }
+                    }
+
+                    is Reply.Answer -> {
+                        finishedSummary = FinishedTurnSummary(
+                            turnId = auth.turnId,
+                            conversationId = auth.conversationId,
+                            promptText = promptText,
+                            answerMarkdown = reply.text,
+                            statusNotes = statusNotes.toList(),
+                        )
+                    }
+
+                    is Reply.Failed -> {
+                        finishedSummary = FinishedTurnSummary(
+                            turnId = auth.turnId,
+                            conversationId = auth.conversationId,
+                            promptText = promptText,
+                            answerMarkdown = "",
+                            statusNotes = statusNotes.toList(),
+                            errorMessage = reply.message,
+                        )
+                    }
+
                     else -> Unit
                 }
             }
@@ -176,11 +282,12 @@ class PhoneControlMonitor(
         } catch (_: Exception) {
             return false
         }
+        val summary = finishedSummary
+        if (summary != null && !isStopped(auth.turnId)) {
+            end(auth.turnId)
+            onControlFinished(summary)
+        }
         return isOver
-    }
-
-    private fun replaceDeed(turnId: Long, from: PhoneDeed, to: PhoneDeed) = _control.update { now ->
-        if (now?.turnId == turnId && now.deed == from) now.copy(deed = to) else now
     }
 
     /** For a turn whose end never comes, or that waits for something else for long. */
@@ -321,7 +428,7 @@ class PhoneControlMonitor(
             PhoneDeed.LOOKING -> LOOK_AFTERGLOW_MS
             PhoneDeed.TYPING, PhoneDeed.OPENING -> 1_000L
             PhoneDeed.SCROLLING, PhoneDeed.TAPPING, PhoneDeed.NAVIGATING,
-            PhoneDeed.THINKING, PhoneDeed.WAITING, PhoneDeed.STOPPED,
+            PhoneDeed.THINKING, PhoneDeed.STOPPED,
             -> AFTERGLOW_MS
         }
         const val FAREWELL_MS = 1_100L

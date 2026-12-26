@@ -132,6 +132,7 @@ class AssistantOverlayController(
     private var pendingReplyToTurnId: Long? = null
     private var lastDownloadLanguageTag: String? = null
     private var isSessionVisible: Boolean = false
+    val isVisible: Boolean get() = isSessionVisible
     private var overlayOpenHapticJob: Job? = null
     private var lastReceivedHapticTurnId: Long = -1L
     private var lastQuestionHapticKey: Pair<Long?, Long>? = null
@@ -163,7 +164,7 @@ class AssistantOverlayController(
         }
     }
 
-    fun prepareForShow() {
+    fun prepareForShow(showCompletedTurn: Boolean = false) {
         cancelSpeechAndDownload()
         cancelAutoDismiss()
         overlayOpenHapticJob?.cancel()
@@ -185,7 +186,12 @@ class AssistantOverlayController(
         }
 
         val active = backend.activeTurn.value
-        if (active != null && (active.isStreaming || active.pendingQuestion != null)) {
+        val shouldShowActive = active != null && (
+            active.isStreaming ||
+                active.pendingQuestion != null ||
+                (showCompletedTurn && (active.isCompleted || active.errorMessage != null))
+            )
+        if (shouldShowActive && active != null) {
             suppressTerminalSnapshot = false
             pendingConversationId = active.conversationId
             applyActiveTurnSnapshot(active)
@@ -202,9 +208,9 @@ class AssistantOverlayController(
         _uiState.value = defaultListeningState(enrollment.preferredLanguageTag)
     }
 
-    fun onSessionShown() {
+    fun onSessionShown(showCompletedTurn: Boolean = false) {
         if (!preparedForCurrentShow) {
-            prepareForShow()
+            prepareForShow(showCompletedTurn = showCompletedTurn)
         }
         preparedForCurrentShow = false
         isSessionVisible = true
@@ -218,7 +224,15 @@ class AssistantOverlayController(
         if (!enrollment.isEnrolled) return
 
         val active = backend.activeTurn.value
-        if (active != null && (active.isStreaming || active.pendingQuestion != null)) return
+        if (
+            active != null && (
+                active.isStreaming ||
+                    active.pendingQuestion != null ||
+                    (showCompletedTurn && (active.isCompleted || active.errorMessage != null))
+                )
+        ) {
+            return
+        }
 
         if (!hasRecordAudioPermission()) return
 

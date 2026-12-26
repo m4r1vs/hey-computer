@@ -52,6 +52,27 @@ class AppContainer(context: Context) {
 
     private var activeOverlayContextRef: WeakReference<Context>? = null
 
+    @Volatile
+    private var voiceInteractionShowOverlay: ((Boolean) -> Boolean)? = null
+
+    @Synchronized
+    fun setVoiceInteractionShowOverlay(callback: (showCompletedTurn: Boolean) -> Boolean) {
+        voiceInteractionShowOverlay = callback
+    }
+
+    @Synchronized
+    fun clearVoiceInteractionShowOverlay(callback: (showCompletedTurn: Boolean) -> Boolean) {
+        if (voiceInteractionShowOverlay === callback) {
+            voiceInteractionShowOverlay = null
+        }
+    }
+
+    fun requestShowAssistantOverlay(showCompletedTurn: Boolean): Boolean {
+        if (overlayController.isVisible) return true
+        if (deviceControlExecutor.permissionsStatus().isKeyguardLocked) return false
+        return voiceInteractionShowOverlay?.invoke(showCompletedTurn) == true
+    }
+
     @Synchronized
     fun setActiveOverlayContext(ctx: Context?) {
         activeOverlayContextRef = ctx?.let { WeakReference(it) }
@@ -185,6 +206,16 @@ class AppContainer(context: Context) {
         follow = repository::followConversation,
         cancelTurn = repository::cancelTurn,
         centerOfNode = { HarnessAccessibilityService.instance?.centerOfNode(it) },
+        onQuestionAsked = { conversationId, _ ->
+            if (repository.activeTurn.value?.conversationId != conversationId) {
+                repository.attachToConversation(conversationId)
+            }
+            requestShowAssistantOverlay(showCompletedTurn = false)
+        },
+        onControlFinished = { summary ->
+            repository.showCompletedTurn(summary)
+            requestShowAssistantOverlay(showCompletedTurn = true)
+        },
     )
 
     val phoneRpcDispatcher = PhoneRpcDispatcher(
@@ -242,7 +273,6 @@ class AppContainer(context: Context) {
             phoneControlMonitor.control.collect { ctrl ->
                 if (
                     ctrl != null &&
-                    ctrl.deed != io.github.m4r1vs.heycomputer.control.PhoneDeed.WAITING &&
                     ctrl.deed != io.github.m4r1vs.heycomputer.control.PhoneDeed.STOPPED
                 ) {
                     overlayController.dismissForPhoneControl()

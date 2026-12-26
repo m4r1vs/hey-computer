@@ -414,6 +414,32 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun prepareForShowWithShowCompletedTurnDisplaysAnswerWithoutStartingMic() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 12L,
+                conversationId = 4L,
+                promptText = "Compare Instagram lists",
+                streamedMarkdown = "Found 171 accounts.",
+                isStreaming = false,
+                isCompleted = true,
+            )
+            advanceUntilIdle()
+            controller.onSessionHidden()
+
+            controller.prepareForShow(showCompletedTurn = true)
+            controller.onSessionShown(showCompletedTurn = true)
+            advanceUntilIdle()
+
+            val completed = controller.uiState.value as? OverlayUiState.Completed
+            assertEquals("Found 171 accounts.", completed?.answerMarkdown)
+            assertEquals(0, speech.startListeningCalls)
+        }
+    }
+
+    @Test
     fun onSessionHiddenPreservesActiveStreamingTurn() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         val speech = FakeSpeechController()

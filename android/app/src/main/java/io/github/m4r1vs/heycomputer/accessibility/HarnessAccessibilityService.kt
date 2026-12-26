@@ -937,6 +937,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         viewIds: List<String>? = null,
         returnTree: Boolean = false,
         isStopped: () -> Boolean = { false },
+        onSwipe: (start: ScreenPoint, end: ScreenPoint, durationMs: Int) -> Unit = { _, _, _ -> },
     ): ScrollCollectResult {
         val dir = direction.trim().lowercase(Locale.ROOT).takeIf {
             it in setOf("down", "up", "left", "right")
@@ -1014,6 +1015,7 @@ class HarnessAccessibilityService : AccessibilityService() {
                 }
                 else -> return false
             }
+            onSwipe(ScreenPoint(sx, sy), ScreenPoint(ex, ey), durationMs.toInt())
             return swipeControlled(sx, sy, ex, ey, durationMs = durationMs, holdMs = brakeHoldMs)
         }
 

@@ -53,6 +53,7 @@ interface PhoneActionHandler {
     suspend fun handleUiScrollCollect(
         action: PhoneUiAction.ScrollCollect,
         isStopped: () -> Boolean,
+        onSwipe: (start: ScreenPoint, end: ScreenPoint, durationMs: Int) -> Unit = { _, _, _ -> },
     ): NodeRpcResult = handleUi(action)
     suspend fun handleClipboardCopy(text: String): NodeRpcResult
     suspend fun handleOpenUrl(url: String): NodeRpcResult
@@ -389,6 +390,7 @@ class AndroidPhoneActionHandler(
     override suspend fun handleUiScrollCollect(
         action: PhoneUiAction.ScrollCollect,
         isStopped: () -> Boolean,
+        onSwipe: (start: ScreenPoint, end: ScreenPoint, durationMs: Int) -> Unit,
     ): NodeRpcResult {
         val service = HarnessAccessibilityService.instance
             ?: return NodeRpcResult.Error(
@@ -406,6 +408,7 @@ class AndroidPhoneActionHandler(
             viewIds = action.viewIds,
             returnTree = action.returnTree ?: false,
             isStopped = isStopped,
+            onSwipe = onSwipe,
         )
         if (res.stoppedReason == "stopped" || isStopped()) {
             return NodeRpcResult.Error(
@@ -923,6 +926,9 @@ class PhoneRpcDispatcher internal constructor(
                                 actionHandler.handleUiScrollCollect(
                                     action = rpc.action,
                                     isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                                    onSwipe = { start, end, durationMs ->
+                                        monitor.pulseSwipe(rpc.auth, start, end, durationMs)
+                                    },
                                 )
                             }
                             if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result

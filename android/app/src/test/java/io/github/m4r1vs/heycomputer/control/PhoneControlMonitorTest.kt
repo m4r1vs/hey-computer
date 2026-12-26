@@ -1,14 +1,19 @@
 package io.github.m4r1vs.heycomputer.control
 
+import androidx.compose.ui.geometry.Offset
+import io.github.m4r1vs.heycomputer.ui.overlay.PillPlace
 import io.github.m4r1vs.heycomputer.wire.Actor
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
+import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
 import io.github.m4r1vs.heycomputer.wire.PhoneGlobalAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
+import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
+import io.github.m4r1vs.heycomputer.wire.ThreadRunState
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
@@ -161,7 +166,14 @@ class PhoneControlMonitorTest {
 
     @Test
     fun stoppingHoldsWithoutTheServer() = runTest {
-        val monitor = monitor { Channel<Reply>().consumeAsFlow() }
+        val finished = mutableListOf<FinishedTurnSummary>()
+        val replies = Channel<Reply>(Channel.UNLIMITED)
+        val monitor = PhoneControlMonitor(
+            scope = backgroundScope,
+            follow = { replies.consumeAsFlow() },
+            cancelTurn = { cancelled += it; Result.failure(IOException("offline")) },
+            onControlFinished = { finished += it },
+        )
         monitor.during(auth, PhoneUiAction.CaptureTree()) {}
         monitor.stop()
         monitor.stop()
@@ -172,5 +184,90 @@ class PhoneControlMonitorTest {
         advanceTimeBy(PhoneControlMonitor.FAREWELL_MS + 1)
         assertNull(monitor.control.value)
         assertTrue(monitor.isStopped(7L))
+        assertTrue(finished.isEmpty())
+    }
+
+    @Test
+    fun questionAndNaturalCompletionTriggerAutoOpenCallbacks() = runTest {
+        val replies = Channel<Reply>(Channel.UNLIMITED)
+        val questions = mutableListOf<Pair<Long, Long>>()
+        val finished = mutableListOf<FinishedTurnSummary>()
+        val monitor = PhoneControlMonitor(
+            scope = backgroundScope,
+            follow = { replies.consumeAsFlow() },
+            cancelTurn = { Result.success(Unit) },
+            onQuestionAsked = { convId, turnId -> questions += convId to turnId },
+            onControlFinished = { finished += it },
+        )
+
+        monitor.during(auth, PhoneUiAction.CaptureTree()) {}
+        replies.send(
+            Reply.ThreadSnapshot(
+                conversationId = 3L,
+                turnId = 7L,
+                status = ThreadRunState.RUNNING,
+                request = "Compare followers",
+                textSoFar = "",
+            ),
+        )
+        runCurrent()
+
+        replies.send(
+            Reply.Question(
+                id = 7L,
+                conversationId = 3L,
+                question = PendingQuestion(
+                    question = "Continue?",
+                    kind = QuestionKind.YES_NO,
+                    askedAtMs = 1_000L,
+                ),
+            ),
+        )
+        runCurrent()
+        assertNull(monitor.control.value)
+        assertEquals(listOf(3L to 7L), questions)
+
+        // Agent resumes phone control after user answers, then completes naturally.
+        monitor.during(auth, PhoneUiAction.Tap(x = 500, y = 900)) {}
+        assertEquals(PhoneDeed.TAPPING, monitor.deed)
+        replies.send(Reply.Answer(id = 7L, text = "All done!"))
+        runCurrent()
+        assertNull(monitor.control.value)
+        assertEquals(1, finished.size)
+        assertEquals("Compare followers", finished.single().promptText)
+        assertEquals("All done!", finished.single().answerMarkdown)
+    }
+
+    @Test
+    fun pulseSwipeSynchronizesRepeatingScrollCoordsWithZeroLookAhead() = runTest {
+        val monitor = monitor { Channel<Reply>().consumeAsFlow() }
+        monitor.pulseSwipe(auth, ScreenPoint(540f, 1800f), ScreenPoint(540f, 700f), 240)
+        val ctrl = monitor.control.value
+        assertEquals(PhoneDeed.SCROLLING, ctrl?.deed)
+        assertEquals(ScrollDirection.DOWN, ctrl?.direction)
+        assertEquals(ScreenPoint(540f, 1800f), ctrl?.target)
+        assertEquals(ScreenPoint(540f, 700f), ctrl?.end)
+        assertEquals(240, ctrl?.fingerMs)
+        assertEquals(0, ctrl?.lookAheadMs)
+        assertEquals(true, ctrl?.isExecuting)
+    }
+
+    @Test
+    fun pillAsideOffsetClearsTopTargetsWithGuaranteedHeadroom() {
+        val place = PillPlace(
+            width = 1080f,
+            displayHeight = 2400f,
+            barsBottom = 132f,
+            corner = 72f,
+            density = 2.625f,
+        )
+        // Mid-screen target needs no dodge.
+        assertEquals(0f, place.asideOffsetFor(listOf(Offset(540f, 1140f))))
+
+        // Top search bar target under pill triggers downward dodge with >= TARGET_CLEARANCE.
+        val searchY = 245f
+        val offset = place.asideOffsetFor(listOf(Offset(540f, searchY)))
+        assertTrue(offset >= PillPlace.MIN_ASIDE * place.density - 0.1f)
+        assertTrue((place.pillTop + offset) - searchY >= PillPlace.TARGET_CLEARANCE * place.density - 0.1f)
     }
 }
