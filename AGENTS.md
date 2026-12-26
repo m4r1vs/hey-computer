@@ -4,8 +4,8 @@ A Rust daemon (edition 2024, tokio) that keeps one ACP agent warm (`agy acp`, th
 and runs requests on it as concurrent threads. One binary, several roles: the local `daemon`; the
 same daemon as central server (`[server].enabled`: an mTLS device API and a passkey dashboard,
 `src/server/`); `node` on each workstation (`src/node/`); every other subcommand is a client.
-Around it: the Android app (`android/`), the dashboard (`dashboard/`, Svelte), the macOS viewer
-(`macos/`), the Nix modules (`nix/`) and the skills that ship to the assistant's agent (`skills/`).
+Around it: the Android app (`android/`), the dashboard (`dashboard/`, Svelte), the macOS app
+(`macos/`), the Nix modules (`nix/`) and the skills that ship to Computer (`skills/`).
 
 `src/lib.rs` maps the modules, and each module's `//!` header states its role and its invariants.
 `README.md` is the overview for users.
@@ -50,9 +50,16 @@ nix flake check                           # the gate: every commit passes it
 - **The deny list and `NoNewPrivileges` are not boundaries.** Never describe them as one.
 - **A real agy run** spends the owner's quota and executes commands unasked: read
   `tests/AGENTS.md` before starting one.
-- **`skills/` holds prompts for the assistant's own agent**, not documentation for this
-  repository: no `AGENTS.md` there, and write into a skill only what was checked against a real
-  system.
+- **`skills/` holds prompts for Computer**, not documentation for this repository: no `AGENTS.md`
+  there, and write into a skill only what was checked against a real system.
+- **Branding & shared copy.** The app on every host is **Hey Computer**; the AI itself is
+  **Computer** (prompts say **Ask Computer…**, never `"Ask Hey Computer"` or `"Ask the Computer"`).
+  Never call the app `"Viewer"` or the AI `"the assistant"` in user-facing copy or prompts.
+  Canonical cross-host labels: **Conversations**, **Needs your input**, **Pause / Resume / Delete**.
+  `assets/copy.json` is the single source of truth for shared user-facing copy across Rust
+  (`src/copy.rs`), Linux (`assets/viewer.js`), macOS (`SharedCopy.swift`, `assets/turn.js`,
+  `assets/canvas.js`), and Android (`SharedCopy.kt`); wave physics live in `assets/turn.json`.
+  Update `assets/copy.json` first — never duplicate shared copy strings across hosts.
 
 ## Conventions
 
@@ -66,7 +73,8 @@ Claude Code loads a subdirectory's `AGENTS.md` only when its Read tool opens a f
 
 - `src/AGENTS.md`: the Rust crate. `src/server/AGENTS.md`: the server's listeners.
 - `tests/AGENTS.md`: the test harness, and the rules for real agy runs.
-- `assets/AGENTS.md`: the Markdown styles and their copy in the Obsidian theme.
+- `assets/AGENTS.md`: shared cross-host copy (`copy.json`), wave motion (`turn.json`), and the
+  Markdown styles in the Obsidian theme.
 - `dashboard/AGENTS.md`, `android/AGENTS.md`, `nix/AGENTS.md`.
 - `docs/OPERATIONS.md`: deploying to the server (`brainix`) and inspecting a thread there. Never
   let brainix compile; ssh to it only as that file says.

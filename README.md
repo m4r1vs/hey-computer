@@ -1,9 +1,10 @@
-# hey-computer
+# Hey Computer
 
-A small daemon that keeps one AI agent warm and answers one-shot requests on the desktop. Hand it
-a request ("what is on workspace 3", "write that into today's note", "explain the quadratic
-formula"), the agent works on it with its tools, and the answer appears as a desktop notification
-when it is short, or in a viewer window when it is long or rich.
+A small daemon for **Computer** that keeps one AI agent warm and answers one-shot requests on the
+desktop. Hand Computer a request ("what is on workspace 3", "write that into today's note",
+"explain the quadratic formula"), it works on it with its tools, and the answer appears as a
+desktop notification when it is short, or in the Hey Computer desktop window when it is long or
+rich.
 
 It was built as the back end of a voice command: the request is usually a speech transcript, in
 German or English, possibly misheard. Anything that can run a program or open a Unix socket can be
@@ -24,22 +25,22 @@ is where it runs and how clients reach it.
 | Mode | What runs | State lives |
 |---|---|---|
 | Local daemon | `hey-computer daemon` as a systemd user service; every other subcommand talks to it over `$XDG_RUNTIME_DIR/hey-computer.sock` | on that machine |
-| Central server + host nodes | the daemon with `[server].enabled` on an always-on machine, and `hey-computer node` on each workstation. A node connects outbound over mTLS and keeps the local socket, so `hey-computer ask` and the viewer work unchanged | on the server |
+| Central server + host nodes | the daemon with `[server].enabled` on an always-on machine, and `hey-computer node` on each workstation. A node connects outbound over mTLS and keeps the local socket, so `hey-computer ask` and the desktop app work unchanged | on the server |
 | Remote client | any subcommand with `--remote` or `[client].api_url`, straight to the server's mTLS API | on the server |
 | Android app | [`android/`](android/README.md): a voice overlay, on-device speech recognition, notifications and optional phone control, as an enrolled mTLS device | on the server |
 
 ## How it works
 
-- **Threads.** Every request runs as its own thread on the one warm agent process. Several run at
-  once (`[threads]`); a new request never cancels a running one.
-- **Answers.** A short plain answer updates the thread's notification, with Reply, Copy and Open
-  actions. A long or rich one (headings, tables, code, math, widgets) opens the viewer when it
-  arrives quickly, and otherwise shows a notification that does not steal focus. With
+- **Conversations.** Every request runs as its own conversation on the one warm agent process.
+  Several run at once (`[threads]`); a new request never cancels a running one.
+- **Answers.** A short plain answer updates the conversation's notification, with Reply, Copy and
+  Open actions. A long or rich one (headings, tables, code, math, widgets) opens the Hey Computer
+  window when it arrives quickly, and otherwise shows a notification that does not steal focus. With
   `[present.speak]`, answers to voice requests are also spoken.
 - **Follow-ups.** `ask --reply-to ID` continues a conversation, on its still-warm session or on a
-  fresh one seeded from history. Sent to a thread that is still running, it is queued for that
-  thread; with `--interrupt` it steers the thread at once. The agent can ask back in the middle of
-  a turn (`ask_user`): the thread waits for your answer without holding a slot.
+  fresh one seeded from history. Sent to a conversation that is still running, it is queued for that
+  conversation; with `--interrupt` it steers it at once. Computer can ask back in the middle of a
+  turn (`ask_user`): the conversation waits for your input without holding a slot.
 - **Automated work has its own agent.** Google's terms do not allow an interactive agy login for
   automated use. Scheduled jobs, notification and messenger triage, phone self-chat, `distill` and
   replies to any of them therefore run on a second agent signed in with a Gemini API key
@@ -67,7 +68,7 @@ hey-computer [--config FILE] [--socket PATH] [--remote] [-v|-vv] COMMAND
 | `ask [--print\|--json] [--reply-to ID [-I]] [--new] [-p PROFILE] [--voice] [-f FILE] [-i IMAGE] [TEXT…]` | hand over a request: the arguments, or stdin |
 | `cancel [ID]`, `status`, `speak on\|off\|toggle\|stop` | stop a thread (bare `cancel` stops speech only), show the state, switch spoken answers |
 | `history`, `last`, `tasks`, `recall` | read past and running threads; these work with the daemon stopped |
-| `view`, `schedule`, `draft`, `projects`, `memory`, `distill`, `coding`, `browser` | the viewer and the features named above |
+| `view`, `schedule`, `draft`, `projects`, `memory`, `distill`, `coding`, `browser` | the desktop app and the features named above |
 | `enroll`, `renew-cert`, `server …` | device certificates and server administration |
 
 - `ask` exits 0 as soon as the request is accepted and the daemon presents the answer. `--print`
@@ -157,21 +158,23 @@ Tokens can only be minted on the server's own socket or in the dashboard after a
 `hey-computer server devices`, `revoke ID` and `audit` list devices, revoke one and show the
 audit log, which holds metadata only. A node renews its certificate by itself.
 
-A **host node** executes what the server routes to its machine: notifications, the viewer, the
-clipboard, opening URLs, speech, desktop context, commands, reading and writing files, and coding
-sessions. Each is a switch under `[node.capabilities]`. With `[node.agent]` a node also keeps an
-agent of its own, on that user's login, which does whole tasks for the assistant on the server.
+A **host node** executes what the server routes to its machine: notifications, the desktop window,
+the clipboard, opening URLs, speech, desktop context, commands, reading and writing files, and
+coding sessions. Each is a switch under `[node.capabilities]`. With `[node.agent]` a node also keeps
+an agent of its own, on that user's login, which does whole tasks for Computer on the server.
 Quick and spoken answers go back to the machine that asked; long ones, questions and drafts go to
 the desktop you are active on. If no desktop can show a notification, it waits on the server, for up
 to a day, until one is unlocked.
 
-## The viewer
+## The desktop app
 
-`hey-computer-viewer` is a native GTK4 + WebKitGTK window (SwiftUI on macOS) for long and rich
-answers. It follows a running thread live, takes follow-ups, steering and answers to the agent's
-questions, browses history, schedules, projects and memory, and exports to Markdown, HTML, text
-or PDF. Closing it never cancels a thread. Raw HTML and remote images in an answer are disarmed
-before they are rendered. Keys: [`docs/VIEWER_SHORTCUTS.md`](docs/VIEWER_SHORTCUTS.md).
+Hey Computer ships a native desktop window (`hey-computer-viewer` on Linux with GTK4 + WebKitGTK,
+and `Hey Computer.app` on macOS with SwiftUI) for long and rich answers. It follows a running
+conversation live, takes follow-ups (**Ask Computer…**), steering and answers when Computer asks
+back, browses Conversations, Projects, Schedules, Memory and Coding Sessions, and exports to
+Markdown, HTML, text or PDF. Closing it never cancels a conversation. Raw HTML and remote images in
+an answer are disarmed before they are rendered. Keys:
+[`docs/VIEWER_SHORTCUTS.md`](docs/VIEWER_SHORTCUTS.md).
 
 A floating rule for Hyprland's Lua configuration:
 
@@ -216,11 +219,11 @@ lets it start an application for you also lets it start a command outside the se
   (`automation.base_url`) hides the key itself; your programs can still spend your quota through
   it.
 - **A real boundary** would be a separate user account or a filtered session bus. Both take away
-  what the assistant is for, so neither is done.
+  what Computer is for, so neither is done.
 
 In server mode a request arrives with one of three trust levels. The **local socket** has full
-access and is the only one that may mint tokens or revoke devices. An **mTLS device** can use the
-assistant in the role it was enrolled with; automated and restricted turns can never make a host
+access and is the only one that may mint tokens or revoke devices. An **mTLS device** can use
+Computer in the role it was enrolled with; automated and restricted turns can never make a host
 node run a command, read or write a file or do a task, which the server and the node both check. A
 **sandbox caller** holds a token for one coding session and may ask and read its own status. A
 browser session has no path to the agent. The coding sandbox is a prototype, and a host node runs
@@ -245,7 +248,7 @@ commands and opens files as the node's user.
 - When no desktop node is online and no phone reconnects in time, a finished answer is only in
   the history (`hey-computer history`, `tasks`). There is no browser push.
 - Terminals of sandbox coding sessions exist only as `hey-computer coding attach`, over mTLS.
-- On macOS, `view` and `tasks open` need the native viewer.
+- On macOS, `view` and `tasks open` need the native `Hey Computer.app`.
 
 ## Development
 

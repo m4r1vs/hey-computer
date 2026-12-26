@@ -1,7 +1,7 @@
 {
   "name": "Hey Computer",
-  "short_name": "HeyComputer",
-  "description": "Personal assistant dashboard, connections and device management.",
+  "short_name": "Hey Computer",
+  "description": "Hey Computer dashboard for connections and device management.",
   "start_url": "/#/connections",
   "scope": "/",
   "display": "standalone",

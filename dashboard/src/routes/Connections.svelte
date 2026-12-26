@@ -53,7 +53,7 @@
   const MAX_SPOTIFY_FILE_BYTES = 16 * 1024;
 
   const GROUP_DEFS: ReadonlyArray<{ id: string; label: string; ids: ReadonlyArray<IntegrationId> }> = [
-    { id: 'ai', label: 'AI Agents & Models', ids: ['agy', 'claude'] },
+    { id: 'ai', label: 'Models & Coding', ids: ['agy', 'claude'] },
     { id: 'services', label: 'Connected Services', ids: ['google_workspace', 'linear', 'spotify', 'mcp_slack'] },
     { id: 'bridges', label: 'Read-Only Messengers', ids: ['whatsapp', 'signal'] },
     { id: 'infra', label: 'Vault, Devices & Network', ids: ['obsidian', 'tablet', 'vpn_gitlab'] },
@@ -1058,7 +1058,7 @@
 
       <p class="xs muted" style="margin: 0">
         Sign in with the opened link on any browser. Google will display a one-time authorization
-        code — copy and paste it below to warm the daemon agent.
+        code — copy and paste it below to sign in Computer.
       </p>
 
       {#if agyError}

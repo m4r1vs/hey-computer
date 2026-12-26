@@ -89,7 +89,7 @@
 
       <div class="stepup-note xs muted">
         Step-up elevates your active session briefly for credential setup, device enrollment,
-        revocation, OAuth flows, QR pairing, and interactive coding PTY access.
+        revocation, OAuth flows, and QR pairing.
       </div>
 
       {#if error}

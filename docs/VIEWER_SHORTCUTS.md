@@ -1,6 +1,6 @@
-# Viewer Keyboard Shortcuts
+# Hey Computer Keyboard Shortcuts
 
-Canonical reference for keyboard shortcuts across both the **macOS Liquid Glass Viewer** (`Hey Computer.app`) and the **Linux GTK4 / WebKitGTK Viewer** (`hey-computer-viewer`).
+Canonical reference for keyboard shortcuts across both the **macOS app** (`Hey Computer.app`) and the **Linux desktop app** (`hey-computer-viewer`).
 
 > **Normal Mode vs. Input Mode:** Single-letter Vim shortcuts (`j`, `k`, `i`, `h`, `y`, `?`, `q`, …) are active only in **Normal Mode**—when no composer, search input, memory editor, or in-page editable widget has focus. Press `Esc` once to leave any text input and return to Normal Mode.
 
@@ -12,11 +12,11 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 1. **Blur active input** — unfocus the bottom composer, search/find field, memory editor, or any editable element inside a rendered widget.
 2. **Close active modal overlay or sheet** — dismiss Shortcuts (`?`), Export, or Code Snippet confirmation dialogs.
-3. **Close the sidebar / drawer** — collapse History, Projects, Schedules, Memory, or Coding navigation.
+3. **Close the sidebar / drawer** — collapse Conversations, Projects, Schedules, Memory, or Coding navigation.
 4. **Close the Find bar** — dismiss in-page search and clear active match highlights.
-5. **Dismiss the window** — hides the resident viewer window on macOS (for instant scratchpad reopen) or closes the window on Linux.
+5. **Dismiss the window** — hides the resident window on macOS (for instant reopen) or closes the window on Linux.
 
-> `Esc` **never** cancels an actively streaming assistant turn. Use the explicit **Cancel** control on the turn card or composer to stop a running request.
+> `Esc` **never** cancels an actively streaming turn. Use the explicit **Cancel** control on the turn card or composer to stop a running request.
 
 ---
 
@@ -38,7 +38,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | :--- | :--- | :--- |
 | `/` or `⌘F` or `Ctrl+f` | `/` or `Ctrl+f` | Open Find in page (or focus sidebar search when the sidebar is open) |
 | `n` / `N` | `n` / `N` | Jump to next / previous find match |
-| `⌘K` | `h` then `/` | Open sidebar and focus FTS5 Recall history search |
+| `⌘K` | `h` then `/` | Open sidebar and focus FTS5 Recall search across Conversations |
 
 ---
 
@@ -46,8 +46,8 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
-| `i`, `c`, or `⌘L` | `i` or `c` | Focus the bottom prompt composer |
-| `⌘N` | — | Start a new conversation thread |
+| `i`, `c`, or `⌘L` | `i` or `c` | Focus the "Ask Computer…" composer |
+| `⌘N` | — | Start a new conversation |
 | `y` or `⌘⇧C` | `y` | Copy current selection (or latest answer) as Markdown |
 | `Y` | `Y` | Copy current selection (or latest answer) as plain text |
 | `#` | `#` | Copy active thread / turn reference (`#<id>`) |
@@ -56,7 +56,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | `I` | `I` | Toggle per-turn metadata info strip |
 | `D` | `D` | Toggle editorial drop caps |
 | `?` | `?` | Toggle this Keyboard Shortcuts cheat-sheet |
-| `q`, `Ctrl+q`, `Ctrl+w`, `⌘W` | `q`, `Ctrl+q`, `Ctrl+w` | Hide viewer window (macOS) / close viewer window (Linux) |
+| `q`, `Ctrl+q`, `Ctrl+w`, `⌘W` | `q`, `Ctrl+q`, `Ctrl+w` | Hide window (macOS) / close window (Linux) |
 | — | `Ctrl+g` | Open prompt in external `$EDITOR` (composer focused, Linux) |
 
 ---
@@ -65,11 +65,11 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
-| `h` | `h` | Toggle History & Recall sidebar / drawer |
+| `h` | `h` | Toggle Conversations & Recall sidebar / drawer |
 | `p` | `p` | Open Projects view |
-| `s` | `s` | Open Scheduled Actions view |
+| `s` | `s` | Open Schedules view |
 | `m` or `M` | `m` or `M` | Open durable Memory editor |
-| `⌘1` – `⌘5` | — | Switch sidebar tab: Threads (`1`), Projects (`2`), Schedules (`3`), Memory (`4`), Coding (`5`) |
+| `⌘1` – `⌘5` | — | Switch sidebar tab: Conversations (`1`), Projects (`2`), Schedules (`3`), Memory (`4`), Coding (`5`) |
 | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | Move selection down / up in the open sidebar list |
 | `Enter` | `Enter` | Open the selected sidebar item |
 
@@ -91,7 +91,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 ## Platform Notes
 
-- **Appearance:** The macOS viewer automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette.
-- **Floating prompt:** On macOS, `hey-computer-viewer --ask` shows the composer over whatever is open, without making Hey Computer the active app. The answer rises out of it. Called again it starts a new thread. `Esc`, or anything else that takes the keyboard, closes it: a running thread goes on without it, and text that was not sent is there again the next time. `⌘O` opens the thread in the window. Ctrl works there like `⌘` for `A`, `C`, `O`, `V`, `X` and `Z`, whatever app is below. `Ctrl+W` deletes a word, `Ctrl+K` to the end of the line, and `Ctrl+D`, `E`, `H` and `Y` stay as macOS has them; the other letters do nothing.
-- **Window lifecycle:** On macOS, `⌘W`, `q`, `Ctrl+q`, `Ctrl+w`, and step 5 of `Esc` hide the window while keeping the viewer resident for instant scratchpad reopen (`hey-computer-viewer --toggle` or `⌘Q` to quit completely).
+- **Appearance:** Hey Computer on macOS automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette.
+- **Floating prompt:** On macOS, `hey-computer-viewer --ask` shows the composer over whatever is open, without making Hey Computer the active app. The answer rises out of it. Called again it starts a new conversation. `Esc`, or anything else that takes the keyboard, closes it: a running conversation goes on without it, and text that was not sent is there again the next time. `⌘O` opens the conversation in the window. Ctrl works there like `⌘` for `A`, `C`, `O`, `V`, `X` and `Z`, whatever app is below. `Ctrl+W` deletes a word, `Ctrl+K` to the end of the line, and `Ctrl+D`, `E`, `H` and `Y` stay as macOS has them; the other letters do nothing.
+- **Window lifecycle:** On macOS, `⌘W`, `q`, `Ctrl+q`, `Ctrl+w`, and step 5 of `Esc` hide the window while keeping Hey Computer resident for instant reopen (`hey-computer-viewer --toggle` or `⌘Q` to quit completely).
 - **Single source of truth:** The macOS `?` Shortcuts sheet renders directly from `macos/HeyComputerViewer/Sources/App/KeyboardShortcuts.swift`, which mirrors this document.
