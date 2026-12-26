@@ -17,7 +17,9 @@
 
 .hc-prompt,
 .hc-progress,
-.hc-question {
+.hc-question,
+.hc-cancelled,
+.hc-notice {
   font-family: var(--hc-turn-font);
 }
 
@@ -297,6 +299,68 @@
   stroke-linejoin: round;
 }
 
+/* An end without an answer. The note looks like the steps, which stand above it. */
+.hc-cancelled {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 5px 12px 5px 9px;
+  border-radius: 14px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  background-color: var(--hc-turn-surface);
+  box-shadow: var(--hc-turn-highlight);
+  color: rgba(var(--primary-text-color), 0.8);
+}
+
+.hc-cancelled-icon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.hc-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.85rem 1.1rem 0.95rem;
+  border-radius: 20px;
+  background-color: var(--hc-turn-surface);
+  box-shadow: var(--hc-turn-highlight);
+  color: rgb(var(--primary-text-color));
+}
+
+/* Flexoki's red 100 and 850. */
+.hc-notice-failed {
+  background-color: light-dark(#ffcabb, #551b18);
+}
+
+.hc-notice-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.hc-notice-text {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.42;
+  overflow-wrap: anywhere;
+}
+
+.hc-notice-refused .hc-notice-text {
+  font-family: ui-monospace, "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.8rem;
+}
+
 .hc-steps-button:focus-visible,
 .hc-question-option:focus-visible,
 .hc-question-send:focus-visible {
@@ -317,7 +381,9 @@
     display: none !important;
   }
 
-  .hc-prompt {
+  .hc-prompt,
+  .hc-cancelled,
+  .hc-notice {
     background: rgb(255, 252, 240) !important;
     box-shadow: none !important;
     break-inside: avoid;

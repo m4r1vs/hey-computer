@@ -1337,45 +1337,21 @@
     const status = String((turn && turn.status) || "completed").toLowerCase();
     const errorMsg = turn && turn.errorMessage ? String(turn.errorMessage).trim() : "";
 
-    if (errorMsg || (!isStreaming && (status === "failed" || status === "cancelled"))) {
-      const banner = el("aside", "turn-error-banner");
-      banner.setAttribute("role", "alert");
-
-      const title = el("div", "turn-banner-title");
-      const icon = el("span", "", status === "cancelled" ? "⊘" : "✗");
-      icon.setAttribute("aria-hidden", "true");
-      title.appendChild(icon);
-      const label =
-        status === "cancelled"
-          ? "Turn Cancelled"
-          : ("Turn Failed" + (turn && turn.failReason ? " · " + turn.failReason : ""));
-      title.appendChild(el("span", "", label));
-      banner.appendChild(title);
-
-      const message =
-        errorMsg ||
-        (status === "cancelled"
-          ? "This turn was cancelled before completing."
-          : "The agent could not complete this request.");
-      banner.appendChild(el("p", "turn-banner-message", message));
-      nodes.push(banner);
+    if (status === "cancelled" && !isStreaming) {
+      nodes.push(HCTurn.createCancelled(errorMsg));
+    } else if (errorMsg || (status === "failed" && !isStreaming)) {
+      // A live error begins with what kind it is. One from the history names it apart.
+      const parts = /^([^:\n]{1,60}):\s+([^]+)$/.exec(errorMsg);
+      const reason = turn.failReason ? " · " + String(turn.failReason).replace(/_/g, " ") : "";
+      nodes.push(
+        parts && !reason
+          ? HCTurn.createNotice("failed", parts[1], parts[2])
+          : HCTurn.createNotice("failed", HCTurn.words.failed + reason, errorMsg)
+      );
     }
 
     if (turn && Array.isArray(turn.denied) && turn.denied.length > 0) {
-      const deniedBanner = el("aside", "turn-denied-banner");
-      deniedBanner.setAttribute("role", "status");
-
-      const title = el("div", "turn-banner-title");
-      const icon = el("span", "", "⚠");
-      icon.setAttribute("aria-hidden", "true");
-      title.appendChild(icon);
-      title.appendChild(el("span", "", "Refused Commands"));
-      deniedBanner.appendChild(title);
-
-      deniedBanner.appendChild(
-        el("p", "turn-banner-message", turn.denied.join(" · "))
-      );
-      nodes.push(deniedBanner);
+      nodes.push(HCTurn.createNotice("refused", HCTurn.words.refused, turn.denied.join(" · ")));
     }
 
     bannersSlot.replaceChildren.apply(bannersSlot, nodes);
@@ -1413,22 +1389,12 @@
       const node = window.HCWidgets.renderWidget(widget);
       if (node) widgetsWrap.appendChild(node);
     } catch (err) {
-      const errBanner = el("aside", "turn-error-banner");
-      errBanner.setAttribute("role", "alert");
-      const title = el("div", "turn-banner-title");
-      const icon = el("span", "", "✗");
-      icon.setAttribute("aria-hidden", "true");
-      title.appendChild(icon);
-      title.appendChild(el("span", "", "Widget Render Error"));
-      errBanner.appendChild(title);
-      errBanner.appendChild(
-        el("p", "turn-banner-message", err && err.message ? err.message : String(err))
-      );
-      widgetsWrap.appendChild(errBanner);
+      const message = err && err.message ? String(err.message) : String(err);
+      widgetsWrap.appendChild(HCTurn.createNotice("failed", "Widget render error", message));
       hostPost({
         type: "widget_error",
         kind: "render_error",
-        message: err && err.message ? String(err.message) : String(err),
+        message: message,
         widgetKind: String(widget.kind || widget.type || "")
       });
     }

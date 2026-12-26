@@ -18,7 +18,10 @@
     "answerHint": "Type your answer…",
     "otherAnswerHint": "Or type another answer…",
     "sendAnswer": "Send answer",
-    "copyAnswer": "Copy answer"
+    "copyAnswer": "Copy answer",
+    "cancelled": "Cancelled",
+    "failed": "Could not answer",
+    "refused": "Refused commands"
   },
   "wave": {
     "height": 44,

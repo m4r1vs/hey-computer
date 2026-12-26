@@ -1,6 +1,7 @@
 /* ==========================================================================
    What a turn looks like around its answer, for the desktop viewers: the
-   prompt, the wave and the steps of a running turn, and a question.
+   prompt, the wave and the steps of a running turn, a question, and an end
+   without an answer.
 
    The words and the motion of the wave come from turn.json, which the Android
    app reads as well. The page carries it as <script type="application/json"
@@ -8,7 +9,8 @@
    in turn.css. Nothing here knows the viewer that uses it.
 
    Exports: window.HCTurn = { words, createPrompt, createProgress,
-                              createQuestion, unlockQuestions, leaveOutWave }
+                              createQuestion, unlockQuestions, createCancelled,
+                              createNotice, leaveOutWave }
    ========================================================================== */
 
 (function () {
@@ -404,12 +406,37 @@
     });
   }
 
+  /* ------------------------------------------------------------------------
+     An end without an answer. Cancelling is the user's own doing, so it is no
+     more than a note. `message` is what the daemon says about it.
+     ------------------------------------------------------------------------ */
+  function createCancelled(message) {
+    const node = el("div", "hc-cancelled");
+    node.setAttribute("role", "status");
+    node.appendChild(icon("hc-cancelled-icon", "M8 1.8a6.2 6.2 0 1 0 0 12.4A6.2 6.2 0 0 0 8 1.8M3.7 3.7l8.6 8.6"));
+    const reason = String(message || "").replace(/^request cancelled:\s*/i, "").trim();
+    // The daemon's usual sentence repeats the word.
+    const saysMore = reason && !/^(the|this) (request|turn) was cancelled\b/i.test(reason);
+    node.appendChild(el("span", "", saysMore ? words.cancelled + " · " + reason : words.cancelled));
+    return node;
+  }
+
+  function createNotice(kind, title, message) {
+    const card = el("aside", "hc-notice hc-notice-" + kind);
+    card.setAttribute("role", kind === "failed" ? "alert" : "status");
+    card.appendChild(el("div", "hc-notice-title", title));
+    if (message) card.appendChild(el("p", "hc-notice-text", message));
+    return card;
+  }
+
   window.HCTurn = {
     words: words,
     createPrompt: createPrompt,
     createProgress: createProgress,
     createQuestion: createQuestion,
     unlockQuestions: unlockQuestions,
+    createCancelled: createCancelled,
+    createNotice: createNotice,
     leaveOutWave: function () {
       hasWave = false;
     }

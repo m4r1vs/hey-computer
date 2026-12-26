@@ -231,81 +231,21 @@ body {
 }
 
 /* ==========================================================================
-   Turn Error & Refused Command Banners
+   Ends Without an Answer & Refused Commands
    ========================================================================== */
 
 .turn-banners-slot {
   display: flex;
   flex-direction: column;
   gap: 0.72rem;
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .turn-banners-slot[hidden],
 .turn-body:empty {
   display: none;
-}
-
-.turn-error-banner,
-.turn-denied-banner {
-  max-width: 720px;
-  width: 100%;
-  margin: 0 auto;
-  padding: 0.74rem 0.98rem;
-  border-radius: 10px;
-  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
-  display: flex;
-  flex-direction: column;
-  gap: 0.32rem;
-}
-
-.turn-error-banner {
-  background:
-    linear-gradient(0deg, rgba(var(--fx-red-rgb), 0.1), rgba(var(--fx-red-rgb), 0.1)),
-    var(--hc-surface-translucent-strong);
-  border: 1px solid rgba(var(--fx-red-rgb), 0.36);
-  border-left: 3px solid var(--fx-red);
-}
-
-.turn-denied-banner {
-  background:
-    linear-gradient(0deg, rgba(var(--fx-orange-rgb), 0.09), rgba(var(--fx-orange-rgb), 0.09)),
-    var(--hc-surface-translucent-strong);
-  border: 1px solid rgba(var(--fx-orange-rgb), 0.36);
-  border-left: 3px solid var(--fx-orange);
-}
-
-.turn-banner-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 0.75rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.turn-error-banner .turn-banner-title {
-  color: var(--fx-red);
-}
-
-.turn-denied-banner .turn-banner-title {
-  color: var(--fx-orange);
-}
-
-.turn-banner-message {
-  margin: 0;
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 1.06rem;
-  line-height: 1.56;
-  color: rgb(var(--primary-text-color));
-  overflow-wrap: anywhere;
-}
-
-.turn-denied-banner .turn-banner-message {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 0.8rem;
-  line-height: 1.5;
 }
 
 /* ==========================================================================
@@ -546,25 +486,13 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
   .callout,
   .markdown-content blockquote,
   .markdown-content .table-scroll,
-  .math-display,
-  .turn-error-banner,
-  .turn-denied-banner {
+  .math-display {
     background: rgb(255, 252, 240) !important;
     background-color: rgb(255, 252, 240) !important;
     border-color: #DAD8CE !important;
     box-shadow: none !important;
   }
 
-  .turn-error-banner {
-    border-left: 3px solid #AF3029 !important;
-  }
-
-  .turn-denied-banner {
-    border-left: 3px solid #BC5215 !important;
-  }
-
-  .turn-error-banner,
-  .turn-denied-banner,
   .hc-widget,
   .hc-doc-header {
     break-inside: avoid !important;
