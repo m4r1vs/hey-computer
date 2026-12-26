@@ -123,14 +123,6 @@ final class PromptPresentation {
     private(set) var closing = 0
 }
 
-extension NSEvent {
-    /// Selects everything, as ⌘A does.
-    var isControlA: Bool {
-        modifierFlags.intersection([.command, .control, .option, .shift]) == .control
-            && charactersIgnoringModifiers?.lowercased() == "a"
-    }
-}
-
 private final class PromptPanel: NSPanel {
     private let onClose: () -> Void
 
@@ -154,16 +146,76 @@ private final class PromptPanel: NSPanel {
     /// Escape closes it from wherever the focus is, unless it ends a composed character.
     override func sendEvent(_ event: NSEvent) {
         let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
-        if event.type == .keyDown, event.keyCode == 53, !isComposing {
+        guard event.type == .keyDown, !isComposing else {
+            super.sendEvent(event)
+            return
+        }
+        if event.keyCode == 53 {
             onClose()
-            return
+        } else if !handleControl(event) {
+            super.sendEvent(event)
         }
-        // Whoever has Ctrl act as Command has that done by the app in front, which this never is. The
-        // text system would move the cursor to the start of the line.
-        if event.type == .keyDown, event.isControlA, !isComposing {
-            firstResponder?.tryToPerform(#selector(NSText.selectAll(_:)), with: nil)
-            return
+    }
+
+    /// Ctrl does here what Command does.
+    ///
+    /// A hotkey daemon can do that for all apps, but it goes by the app in front, which this never is.
+    /// So the same key arrives as Ctrl or as Command, depending on what is open below, and both have to
+    /// mean the same. Of what the text system does with Ctrl, only the keys of `kept` remain.
+    private func handleControl(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if flags == .control || flags == .command {
+            switch key {
+            case "w": return perform(#selector(NSResponder.deleteWordBackward(_:)))
+            case "k": return perform(#selector(NSResponder.deleteToEndOfParagraph(_:)))
+            default: break
+            }
         }
-        super.sendEvent(event)
+        guard flags.contains(.control), flags.isDisjoint(with: [.command, .option]) else { return false }
+
+        // By word, as Option does: left, right, backspace and delete.
+        if flags == .control, [123, 124, 51, 117].contains(event.keyCode) {
+            guard let word = event.replacingControl(with: .option) else { return false }
+            super.sendEvent(word)
+            return true
+        }
+        guard key.count == 1, "a"..."z" ~= key, !Self.kept.contains(key) else { return false }
+        switch (key, flags) {
+        case ("a", .control): return perform(#selector(NSText.selectAll(_:)))
+        case ("c", .control): return perform(#selector(NSText.copy(_:)))
+        case ("v", .control): return perform(#selector(NSText.paste(_:)))
+        case ("x", .control): return perform(#selector(NSText.cut(_:)))
+        case ("z", .control): return perform(Selector(("undo:")))
+        case ("z", _): return perform(Selector(("redo:")))
+        case ("o", .control):
+            if let command = event.replacingControl(with: .command) { performKeyEquivalent(with: command) }
+            return true
+        default: return true
+        }
+    }
+
+    /// End of the line, delete forward and backward, and put back what Ctrl+K deleted.
+    private static let kept: Set<String> = ["d", "e", "h", "y"]
+
+    /// Not by the menu, which knows of an active app only.
+    private func perform(_ action: Selector) -> Bool {
+        // Else undoing a deletion takes back what was typed before it as well.
+        (firstResponder as? NSTextView)?.breakUndoCoalescing()
+        firstResponder?.tryToPerform(action, with: nil)
+        return true
+    }
+}
+
+private extension NSEvent {
+    func replacingControl(with modifier: NSEvent.ModifierFlags) -> NSEvent? {
+        let key = charactersIgnoringModifiers ?? ""
+        return NSEvent.keyEvent(
+            with: type, location: locationInWindow,
+            modifierFlags: modifierFlags.subtracting(.control).union(modifier),
+            timestamp: timestamp, windowNumber: windowNumber, context: nil,
+            characters: key, charactersIgnoringModifiers: key, isARepeat: isARepeat, keyCode: keyCode
+        )
     }
 }
