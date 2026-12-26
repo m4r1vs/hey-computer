@@ -2287,7 +2287,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     6c. album_of_the_day — Bandcamp Album of the Day + Instant Play/Spin
+     6c. album_of_the_day — Bandcamp Album of the Day + Instant Play
      ------------------------------------------------------------------------ */
   function aotdSafeHttpUrl(raw) {
     const s = raw ? String(raw).trim() : "";
@@ -2317,8 +2317,7 @@
     const footer = el("footer", "widget-footer aotd-footer");
     shell.card.appendChild(footer);
 
-    let currentData = Object.assign({}, data && typeof data === "object" ? data : {});
-    let isSpinning = false;
+    const currentData = Object.assign({}, data && typeof data === "object" ? data : {});
     let isPlaying = false;
     let playedRecently = false;
     let playResetTimer = null;
@@ -2336,7 +2335,6 @@
       const album = String(currentData.album || currentData.title || "Album of the Day");
       const genre = String(currentData.genre || "").trim();
       const location = String(currentData.location || "").trim();
-      const published = String(currentData.published || "").trim();
       const pitch = String(currentData.pitch || "").trim();
       const bandcampUrl = aotdSafeHttpUrl(currentData.bandcampUrl || currentData.bandcamp_url);
       const reviewUrl = aotdSafeHttpUrl(currentData.reviewUrl || currentData.review_url);
@@ -2352,9 +2350,6 @@
       if (genre) {
         shell.headerRight.appendChild(el("span", "w-pill", genre));
       }
-      shell.headerRight.appendChild(
-        el("span", "w-muted", published ? "Bandcamp Daily · " + published : "Bandcamp Daily")
-      );
 
       shell.body.textContent = "";
       const bodyGrid = el("div", "aotd-body");
@@ -2404,23 +2399,6 @@
       footer.appendChild(links);
 
       const actions = el("div", "aotd-actions");
-      const spinBtn = el(
-        "button",
-        "w-btn",
-        isSpinning ? "Spinning…" : "↻ Spin Another"
-      );
-      spinBtn.type = "button";
-      spinBtn.disabled = isSpinning || isPlaying;
-      spinBtn.addEventListener("click", function () {
-        if (isSpinning || isPlaying) return;
-        isSpinning = true;
-        playedRecently = false;
-        renderCardContent();
-        emitWidgetAction("album_of_the_day", "spin_another", {
-          widgetId: widgetId || null
-        });
-      });
-      actions.appendChild(spinBtn);
 
       if (canPlaySpotify) {
         const playLabel = isPlaying
@@ -2428,9 +2406,9 @@
           : (playedRecently ? "Playing ✓" : "▶ Play on Spotify");
         const playBtn = el("button", "w-btn w-btn-primary", playLabel);
         playBtn.type = "button";
-        playBtn.disabled = isSpinning || isPlaying;
+        playBtn.disabled = isPlaying;
         playBtn.addEventListener("click", function () {
-          if (isSpinning || isPlaying) return;
+          if (isPlaying) return;
           isPlaying = true;
           playedRecently = false;
           renderCardContent();
@@ -2475,13 +2453,6 @@
             if (shell.card.isConnected) renderCardContent();
           }, 2500);
         }
-      } else if (d.action === "spin_another") {
-        isSpinning = false;
-        if (d.ok !== false && d.album && typeof d.album === "object") {
-          currentData = Object.assign({}, d.album);
-          playedRecently = false;
-        }
-        renderCardContent();
       }
     });
 
