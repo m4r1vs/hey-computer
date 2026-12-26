@@ -28,7 +28,7 @@ During proposal (Morning Brief or on-demand *"plan my day"*):
    - When the user explicitly asks to plan the day, distill today into one clear 1–2 sentence thread uniting urgent items, highest-leverage priorities, carried-over daily-note `- [ ]` tasks, and fixed schedule constraints.
    - For Morning Briefs, keep the `day_plan` card lean: omit `roterFaden`, `dailyNote`, `preDailySync`, and `checkins` unless specifically requested, and include only qualifying `replyNudges`, a small curated set of personal/work `tasks`, and genuinely well-fitting `calendarBlocks`.
 3. **Propose calendar blocks selectively:**
-   - Only propose calendar blocks when a time-boxed slot is genuinely useful (e.g., protecting deep work between meetings or carving out an explicit appointment window). **Never create filler calendar blocks that double-duty tasks already listed in `tasks`.**
+   - Only propose calendar blocks when a time-boxed slot is genuinely useful (e.g., protecting deep work for a multi-step task between meetings or carving out an explicit appointment window). **Never create filler calendar blocks for trivial errands already listed in `tasks`** (a focus block tied to a multi-step `taskRef` is fine when protecting time genuinely helps).
    - Check conflicts across **all** relevant calendars before placing blocks and leave **~30% open buffer** (avoid wall-to-wall scheduling).
    - **Work blocks:** Set `calendar: "work"`, `transparency: "opaque"` (busy), and prefix titles with `"Focus: "` so teammates see protected focus time. Keep all work blocks strictly inside any `work_windows` reported by pre-collector output (scaling down naturally on short or split shifts).
    - **Personal blocks:** Set `calendar: "personal"`. On days off, omit blocks unless a real timed slot makes sense (and leave optional blocks `selected: false` by default).
@@ -140,8 +140,6 @@ During proposal, **never**:
 - create or edit Google Tasks / external tasks,
 - add, edit, or remove `hey-computer schedule` jobs, or
 - send or reply to any message on any channel.
-
-*(If a Morning Brief job already syncs a separate factual `# Morning Brief` overview section, keep only that factual overview untouched by plan items.)*
 
 ---
 
