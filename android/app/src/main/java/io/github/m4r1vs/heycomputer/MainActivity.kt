@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
+import io.github.m4r1vs.heycomputer.data.ConversationDeepLink
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
@@ -115,7 +116,7 @@ class MainActivity : ComponentActivity() {
         // A recreated activity and one opened from the recent apps get their first intent again.
         val isFirstDelivery = savedInstanceState == null &&
             intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
-        consumePairingLink(intent, open = isFirstDelivery)
+        consumeViewIntent(intent, open = isFirstDelivery)
 
         val container = (application as HeyComputerApp).container
         setContent {
@@ -142,15 +143,20 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeIntentExtras(intent)
-        consumePairingLink(intent, open = true)
+        consumeViewIntent(intent, open = true)
     }
 
-    /** The link carries a token: it leaves the intent in any case, and is never logged. */
-    private fun consumePairingLink(intent: Intent, open: Boolean) {
+    /** The link can carry a pairing token: it leaves the intent in any case, and is never logged. */
+    private fun consumeViewIntent(intent: Intent, open: Boolean) {
         if (intent.action != Intent.ACTION_VIEW) return
         val link = intent.dataString
         intent.data = null
-        if (open && link != null) pairing.open(link)
+        if (!open || link == null) return
+        when (val deepLink = ConversationDeepLink.parse(link)) {
+            is ConversationDeepLink.Conversation -> pendingConversationId = deepLink.conversationId
+            ConversationDeepLink.Conversations -> pendingOpenConversations = true
+            null -> pairing.open(link)
+        }
     }
 
     private fun consumeIntentExtras(intent: Intent?) {

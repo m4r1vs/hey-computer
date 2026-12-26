@@ -883,14 +883,17 @@ private fun ActiveThreadCard(
                         )
                     }
                 }
-            } else if (!thread.latestStatus.isNullOrBlank()) {
-                Text(
-                    text = thread.latestStatus,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            } else {
+                val latestStatus = thread.latestStatus
+                if (!latestStatus.isNullOrBlank()) {
+                    Text(
+                        text = latestStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -965,8 +968,9 @@ private fun HistoryItemCard(
                 )
             }
 
-            if (!item.errorPreview.isNullOrBlank()) {
-                StatusBanner(text = item.errorPreview, isError = true)
+            val errorPreview = item.errorPreview
+            if (!errorPreview.isNullOrBlank()) {
+                StatusBanner(text = errorPreview, isError = true)
             }
         }
     }

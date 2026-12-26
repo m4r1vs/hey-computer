@@ -155,6 +155,7 @@
         (lib.fileset.maybeMissing (root + "/android/.idea"))
         (lib.fileset.maybeMissing (root + "/android/.kotlin"))
         (lib.fileset.maybeMissing (root + "/android/build"))
+        (lib.fileset.maybeMissing (root + "/android/core/build"))
         (lib.fileset.maybeMissing (root + "/android/app/build"))
         (lib.fileset.maybeMissing (root + "/android/wear/build"))
         (lib.fileset.maybeMissing (root + "/android/local.properties"))
@@ -214,10 +215,10 @@
 
     inherit gradleInitScript gradleFlags;
     gradleBuildTask = ":app:assembleDebug";
-    gradleCheckTask = ":app:testDebugUnitTest";
+    gradleCheckTask = ":core:testDebugUnitTest :app:testDebugUnitTest";
     doCheck = true;
     # `deps.json` serves the release and Wear builds as well.
-    gradleUpdateTask = ":app:assembleDebug :app:assembleRelease :app:testDebugUnitTest :wear:assembleDebug :wear:assembleRelease :wear:testDebugUnitTest";
+    gradleUpdateTask = ":core:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:testDebugUnitTest :wear:assembleDebug :wear:assembleRelease :wear:testDebugUnitTest";
 
     env = gradleEnv;
 
@@ -229,10 +230,10 @@
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
       # In git links to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json app/src/main/resources/copy.json
+      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json core/src/main/resources/copy.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
       cp --no-preserve=mode ${turnLook} app/src/main/resources/turn.json
-      cp --no-preserve=mode ${sharedCopy} app/src/main/resources/copy.json
+      cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
     '';
 
     installPhase = ''
@@ -289,7 +290,7 @@
     inherit (apk) mitmCache;
     inherit gradleInitScript gradleFlags;
     gradleBuildTask = ":wear:assembleDebug";
-    gradleCheckTask = ":wear:testDebugUnitTest";
+    gradleCheckTask = ":core:testDebugUnitTest :wear:testDebugUnitTest";
     doCheck = true;
 
     env = gradleEnv;
@@ -299,6 +300,9 @@
       export HOME="$TMPDIR/home"
       export ANDROID_USER_HOME="$TMPDIR/android-home"
       mkdir -p "$HOME" "$ANDROID_USER_HOME"
+
+      rm core/src/main/resources/copy.json
+      cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
     '';
 
     installPhase = ''

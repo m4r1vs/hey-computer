@@ -1005,61 +1005,69 @@ class PhoneRpcDispatcher internal constructor(
                             code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
                             message = "Accessibility Service must be enabled for UI control",
                         )
-                    } else if (rpc.action is PhoneUiAction.Batch) {
-                        actionHandler.handleUiBatch(
-                            action = rpc.action,
-                            isStopped = { monitor.isStopped(rpc.auth.turnId) },
-                            runStep = { step, block ->
-                                monitor.duringBatchStep(rpc.auth, step) {
-                                    if (!monitor.isStopped(rpc.auth.turnId)) block()
+                    } else when (val uiAction = rpc.action) {
+                        is PhoneUiAction.Batch -> {
+                            actionHandler.handleUiBatch(
+                                action = uiAction,
+                                isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                                runStep = { step, block ->
+                                    monitor.duringBatchStep(rpc.auth, step) {
+                                        if (!monitor.isStopped(rpc.auth.turnId)) block()
+                                    }
+                                },
+                            )
+                        }
+
+                        is PhoneUiAction.ScrollCollect -> {
+                            monitor.during(rpc.auth, uiAction) {
+                                val result = if (monitor.isStopped(rpc.auth.turnId)) {
+                                    null
+                                } else {
+                                    actionHandler.handleUiScrollCollect(
+                                        action = uiAction,
+                                        isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                                        onSwipe = { start, end, durationMs ->
+                                            monitor.pulseSwipe(rpc.auth, start, end, durationMs)
+                                        },
+                                    )
                                 }
-                            },
-                        )
-                    } else if (rpc.action is PhoneUiAction.ScrollCollect) {
-                        monitor.during(rpc.auth, rpc.action) {
-                            val result = if (monitor.isStopped(rpc.auth.turnId)) {
-                                null
-                            } else {
-                                actionHandler.handleUiScrollCollect(
-                                    action = rpc.action,
-                                    isStopped = { monitor.isStopped(rpc.auth.turnId) },
-                                    onSwipe = { start, end, durationMs ->
-                                        monitor.pulseSwipe(rpc.auth, start, end, durationMs)
-                                    },
-                                )
+                                if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
                             }
-                            if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
                         }
-                    } else if (rpc.action is PhoneUiAction.GesturePath) {
-                        monitor.during(rpc.auth, rpc.action) {
-                            val result = if (monitor.isStopped(rpc.auth.turnId)) {
-                                null
-                            } else {
-                                actionHandler.handleUiGesturePath(
-                                    action = rpc.action,
-                                    isStopped = { monitor.isStopped(rpc.auth.turnId) },
-                                    onStroke = { primary, secondary, holdStartMs, durationMs, holdEndMs, isFirst ->
-                                        if (!isFirst) {
-                                            monitor.pulseGestureStroke(
-                                                auth = rpc.auth,
-                                                path = primary,
-                                                secondaryPath = secondary,
-                                                holdStartMs = holdStartMs,
-                                                durationMs = durationMs,
-                                                holdEndMs = holdEndMs,
-                                            )
-                                        }
-                                    },
-                                )
+
+                        is PhoneUiAction.GesturePath -> {
+                            monitor.during(rpc.auth, uiAction) {
+                                val result = if (monitor.isStopped(rpc.auth.turnId)) {
+                                    null
+                                } else {
+                                    actionHandler.handleUiGesturePath(
+                                        action = uiAction,
+                                        isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                                        onStroke = { primary, secondary, holdStartMs, durationMs, holdEndMs, isFirst ->
+                                            if (!isFirst) {
+                                                monitor.pulseGestureStroke(
+                                                    auth = rpc.auth,
+                                                    path = primary,
+                                                    secondaryPath = secondary,
+                                                    holdStartMs = holdStartMs,
+                                                    durationMs = durationMs,
+                                                    holdEndMs = holdEndMs,
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                                if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
                             }
-                            if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
                         }
-                    } else {
-                        monitor.during(rpc.auth, rpc.action) {
-                            // It may have been stopped between the look and the tap, or in the middle of a gesture.
-                            val result =
-                                if (monitor.isStopped(rpc.auth.turnId)) null else actionHandler.handleUi(rpc.action)
-                            if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
+
+                        else -> {
+                            monitor.during(rpc.auth, uiAction) {
+                                // It may have been stopped between the look and the tap, or in the middle of a gesture.
+                                val result =
+                                    if (monitor.isStopped(rpc.auth.turnId)) null else actionHandler.handleUi(uiAction)
+                                if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
+                            }
                         }
                     }
                 }
