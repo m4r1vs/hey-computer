@@ -12,6 +12,7 @@ import androidx.compose.material3.expressiveLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -42,6 +43,8 @@ fun HeyComputerTheme(
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit,
 ) {
+    // Re-read the system dynamic palette whenever Android pushes a configuration or theme overlay change.
+    LocalConfiguration.current
     val colorScheme =
         when {
             dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
