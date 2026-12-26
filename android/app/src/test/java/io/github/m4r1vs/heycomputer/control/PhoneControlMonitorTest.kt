@@ -3,6 +3,8 @@ package io.github.m4r1vs.heycomputer.control
 import androidx.compose.ui.geometry.Offset
 import io.github.m4r1vs.heycomputer.ui.overlay.PillPlace
 import io.github.m4r1vs.heycomputer.wire.Actor
+import io.github.m4r1vs.heycomputer.wire.GesturePoint
+import io.github.m4r1vs.heycomputer.wire.GestureStroke
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -269,5 +271,52 @@ class PhoneControlMonitorTest {
         val offset = place.asideOffsetFor(listOf(Offset(540f, searchY)))
         assertTrue(offset >= PillPlace.MIN_ASIDE * place.density - 0.1f)
         assertTrue((place.pillTop + offset) - searchY >= PillPlace.TARGET_CLEARANCE * place.density - 0.1f)
+    }
+
+    @Test
+    fun gesturePathAndPinchMapToDraggingAndZoomingDeeds() = runTest {
+        val monitor = monitor { Channel<Reply>().consumeAsFlow() }
+        val drag = PhoneUiAction.GesturePath(
+            strokes = listOf(
+                GestureStroke(
+                    points = listOf(GesturePoint(300, 1400), GesturePoint(300, 600)),
+                    holdStartMs = 600,
+                    durationMs = 400,
+                    holdEndMs = 200,
+                ),
+            ),
+        )
+        monitor.during(auth, drag) {
+            val ctrl = monitor.control.value
+            assertEquals(PhoneDeed.DRAGGING, ctrl?.deed)
+            assertEquals(600, ctrl?.holdStartMs)
+            assertEquals(400, ctrl?.fingerMs)
+            assertEquals(200, ctrl?.holdEndMs)
+            assertEquals(ScreenPoint(300f, 1400f), ctrl?.path?.first())
+            assertEquals(ScreenPoint(300f, 600f), ctrl?.path?.last())
+        }
+
+        monitor.pulseGestureStroke(
+            auth = auth,
+            path = listOf(ScreenPoint(100f, 200f), ScreenPoint(400f, 200f), ScreenPoint(400f, 500f)),
+            holdStartMs = 0,
+            durationMs = 350,
+            holdEndMs = 100,
+        )
+        val pulsed = monitor.control.value
+        assertEquals(PhoneDeed.DRAGGING, pulsed?.deed)
+        assertEquals(0, pulsed?.lookAheadMs)
+        assertEquals(3, pulsed?.path?.size)
+        assertEquals(100, pulsed?.holdEndMs)
+
+        monitor.during(
+            auth,
+            PhoneUiAction.Pinch(x = 540, y = 1200, startDistance = 200, endDistance = 600, durationMs = 350),
+        ) {
+            val ctrl = monitor.control.value
+            assertEquals(PhoneDeed.ZOOMING, ctrl?.deed)
+            assertTrue((ctrl?.path?.size ?: 0) >= 2)
+            assertTrue((ctrl?.secondaryPath?.size ?: 0) >= 2)
+        }
     }
 }

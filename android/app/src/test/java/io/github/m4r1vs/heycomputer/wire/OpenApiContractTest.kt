@@ -1140,10 +1140,10 @@ class OpenApiContractTest {
         val uiActions = listOf(
             "capture_tree" to PhoneUiAction.CaptureTree(maxNodes = 120, includeNonInteractive = true),
             "click_node" to PhoneUiAction.ClickNode(index = 3, longClick = true, returnTree = true, settleMs = 150),
-            "tap_node" to PhoneUiAction.TapNode(index = 5, longClick = false, returnTree = true, settleMs = 200),
+            "tap_node" to PhoneUiAction.TapNode(index = 5, longClick = false, count = 2, returnTree = true, settleMs = 200),
             "set_text" to PhoneUiAction.SetText(index = 4, text = "hello", submit = true, returnTree = true),
             "scroll_node" to PhoneUiAction.ScrollNode(index = 2, direction = ScrollDirection.DOWN, returnTree = true),
-            "tap" to PhoneUiAction.Tap(x = 100, y = 200, durationMs = 50, returnTree = true),
+            "tap" to PhoneUiAction.Tap(x = 100, y = 200, durationMs = 50, count = 2, returnTree = true),
             "swipe" to PhoneUiAction.Swipe(
                 startX = 100,
                 startY = 500,
@@ -1151,6 +1151,64 @@ class OpenApiContractTest {
                 endY = 100,
                 durationMs = 300,
                 returnTree = true,
+            ),
+            "gesture_path drag_and_drop" to PhoneUiAction.GesturePath(
+                strokes = listOf(
+                    GestureStroke(
+                        points = listOf(GesturePoint(300, 1400), GesturePoint(300, 600)),
+                        durationMs = 400,
+                        holdStartMs = 600,
+                        holdEndMs = 200,
+                        smooth = false,
+                    ),
+                ),
+                returnTree = true,
+                settleMs = 150,
+            ),
+            "gesture_path multi_stroke_smooth" to PhoneUiAction.GesturePath(
+                strokes = listOf(
+                    GestureStroke(
+                        points = listOf(
+                            GesturePoint(540, 1000),
+                            GesturePoint(620, 1080),
+                            GesturePoint(540, 1160),
+                            GesturePoint(460, 1080),
+                            GesturePoint(540, 1000),
+                        ),
+                        durationMs = 450,
+                        smooth = true,
+                    ),
+                    GestureStroke(
+                        points = listOf(GesturePoint(200, 900), GesturePoint(800, 900)),
+                        durationMs = 250,
+                    ),
+                ),
+                pauseMs = 50,
+                simultaneous = false,
+            ),
+            "gesture_path simultaneous" to PhoneUiAction.GesturePath(
+                strokes = listOf(
+                    GestureStroke(
+                        points = listOf(GesturePoint(200, 1200), GesturePoint(200, 800)),
+                        durationMs = 300,
+                    ),
+                    GestureStroke(
+                        points = listOf(GesturePoint(800, 1200), GesturePoint(800, 800)),
+                        durationMs = 300,
+                    ),
+                ),
+                simultaneous = true,
+            ),
+            "pinch" to PhoneUiAction.Pinch(
+                x = 540,
+                y = 1200,
+                startDistance = 200,
+                endDistance = 600,
+                angleDeg = 45,
+                rotationDeg = 15,
+                durationMs = 350,
+                returnTree = true,
+                settleMs = 100,
             ),
             "global_action" to PhoneUiAction.GlobalAction(action = PhoneGlobalAction.BACK, returnTree = true),
             "hide_keyboard" to PhoneUiAction.HideKeyboard(returnTree = true, settleMs = 100),
@@ -1171,7 +1229,25 @@ class OpenApiContractTest {
             ),
             "batch" to PhoneUiAction.Batch(
                 steps = listOf(
-                    PhoneUiStep.TapNode(index = 2),
+                    PhoneUiStep.TapNode(index = 2, count = 2),
+                    PhoneUiStep.Tap(x = 400, y = 800, count = 2),
+                    PhoneUiStep.GesturePath(
+                        strokes = listOf(
+                            GestureStroke(
+                                points = listOf(GesturePoint(100, 900), GesturePoint(500, 900)),
+                                holdStartMs = 500,
+                                durationMs = 300,
+                                holdEndMs = 150,
+                            ),
+                        ),
+                    ),
+                    PhoneUiStep.Pinch(
+                        x = 540,
+                        y = 1200,
+                        startDistance = 400,
+                        endDistance = 150,
+                        durationMs = 300,
+                    ),
                     PhoneUiStep.WaitMs(ms = 300),
                     PhoneUiStep.HideKeyboard,
                     PhoneUiStep.SetText(index = 4, text = "hello", submit = false),
@@ -1465,8 +1541,21 @@ private class OpenApiSchemaValidator(
             }
         }
 
-        // array items
+        // array items, prefixItems, and length bounds
         if (value is JsonArray) {
+            schema["minItems"]?.jsonPrimitive?.longOrNull?.let { min ->
+                if (value.size < min) errors += "$path: array size ${value.size} < minItems $min"
+            }
+            schema["maxItems"]?.jsonPrimitive?.longOrNull?.let { max ->
+                if (value.size > max) errors += "$path: array size ${value.size} > maxItems $max"
+            }
+            schema["prefixItems"]?.jsonArray?.let { prefixSchemas ->
+                prefixSchemas.forEachIndexed { idx, itemSchema ->
+                    if (idx < value.size) {
+                        validate(value[idx], itemSchema, "$path[$idx]", errors)
+                    }
+                }
+            }
             schema["items"]?.let { itemSchema ->
                 value.forEachIndexed { idx, item ->
                     validate(item, itemSchema, "$path[$idx]", errors)

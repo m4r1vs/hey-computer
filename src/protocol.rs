@@ -2271,6 +2271,32 @@ pub enum PhoneTaskStatus {
     Cancelled,
 }
 
+/// One continuous finger stroke along two or more display coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GestureStroke {
+    /// Ordered `[x, y]` display pixel waypoints (`2..=64`). When `smooth` is
+    /// true and `points.first() == points.last()` with at least 4 points,
+    /// tangents wrap continuously into a closed loop (e.g. a smooth circle or
+    /// oval from 5 cardinal waypoints).
+    pub points: Vec<[i32; 2]>,
+    /// Movement duration along `points` in milliseconds (`20..=5000`, default `300`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    /// Stationary hold at the first point before moving (`0..=3000`, default `0`).
+    /// Use e.g. `500..=700` for drag-and-drop pickup (icons, cards, reorder handles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_start_ms: Option<u32>,
+    /// Stationary dwell at the final point before lifting (`0..=2000`, default `0`).
+    /// Useful for drop-target hover/insertion and preventing kinetic fling overshoot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_end_ms: Option<u32>,
+    /// Interpolate `points` with a smooth centripetal Catmull-Rom cubic Bézier
+    /// spline instead of straight polyline segments (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth: Option<bool>,
+}
+
 /// Non-recursive UI step executed inside [`PhoneUiAction::Batch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -2290,6 +2316,9 @@ pub enum PhoneUiStep {
         index: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         long_click: Option<bool>,
+        /// Number of rapid taps (`1..=3`, default `1`; e.g. `2` for double-tap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u8>,
     },
     SetText {
         index: u32,
@@ -2307,12 +2336,47 @@ pub enum PhoneUiStep {
         y: i32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u32>,
+        /// Number of rapid taps (`1..=3`, default `1`; e.g. `2` for double-tap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u8>,
     },
     Swipe {
         start_x: i32,
         start_y: i32,
         end_x: i32,
         end_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+    },
+    /// Execute one or more continuous touch paths (drag-and-drop with start/end
+    /// holds, sliders, curved or closed-loop paths, multi-stroke sequences, or
+    /// simultaneous multi-finger gestures).
+    GesturePath {
+        strokes: Vec<GestureStroke>,
+        /// Delay between sequential strokes in milliseconds (`0..=2000`, default `60`).
+        /// Ignored when `simultaneous` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_ms: Option<u32>,
+        /// Dispatch all strokes simultaneously at `t = 0` as multi-finger touch
+        /// (`2..=5` strokes; per-stroke `hold_start_ms`/`hold_end_ms` must be 0/omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        simultaneous: Option<bool>,
+    },
+    /// Two-finger pinch/spread (and optional rotation) centered at `(x, y)`.
+    Pinch {
+        x: i32,
+        y: i32,
+        /// Starting distance between the two fingers in pixels (`20..=2000`).
+        start_distance: u32,
+        /// Ending distance between the two fingers in pixels (`20..=2000`).
+        end_distance: u32,
+        /// Starting finger-axis angle in degrees (`-360..=360`, default `45`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle_deg: Option<i32>,
+        /// Optional two-finger rotation delta in degrees (`-180..=180`, default `0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_deg: Option<i32>,
+        /// Gesture duration in milliseconds (`50..=5000`, default `350`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u32>,
     },
@@ -2370,6 +2434,9 @@ pub enum PhoneUiAction {
         index: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         long_click: Option<bool>,
+        /// Number of rapid taps (`1..=3`, default `1`; e.g. `2` for double-tap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         return_tree: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2399,6 +2466,9 @@ pub enum PhoneUiAction {
         y: i32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u32>,
+        /// Number of rapid taps (`1..=3`, default `1`; e.g. `2` for double-tap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         return_tree: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2409,6 +2479,46 @@ pub enum PhoneUiAction {
         start_y: i32,
         end_x: i32,
         end_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    /// Execute one or more continuous touch paths (drag-and-drop with start/end
+    /// holds, sliders, curved or closed-loop paths, multi-stroke sequences, or
+    /// simultaneous multi-finger gestures).
+    GesturePath {
+        strokes: Vec<GestureStroke>,
+        /// Delay between sequential strokes in milliseconds (`0..=2000`, default `60`).
+        /// Ignored when `simultaneous` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_ms: Option<u32>,
+        /// Dispatch all strokes simultaneously at `t = 0` as multi-finger touch
+        /// (`2..=5` strokes; per-stroke `hold_start_ms`/`hold_end_ms` must be 0/omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        simultaneous: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    /// Two-finger pinch/spread (and optional rotation) centered at `(x, y)`.
+    Pinch {
+        x: i32,
+        y: i32,
+        /// Starting distance between the two fingers in pixels (`20..=2000`).
+        start_distance: u32,
+        /// Ending distance between the two fingers in pixels (`20..=2000`).
+        end_distance: u32,
+        /// Starting finger-axis angle in degrees (`-360..=360`, default `45`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        angle_deg: Option<i32>,
+        /// Optional two-finger rotation delta in degrees (`-180..=180`, default `0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_deg: Option<i32>,
+        /// Gesture duration in milliseconds (`50..=5000`, default `350`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4986,6 +5096,7 @@ mod tests {
             PhoneUiAction::TapNode {
                 index: 5,
                 long_click: None,
+                count: Some(2),
                 return_tree: Some(true),
                 settle_ms: None,
             },
@@ -5006,6 +5117,7 @@ mod tests {
                 x: 100,
                 y: 200,
                 duration_ms: Some(50),
+                count: Some(2),
                 return_tree: None,
                 settle_ms: None,
             },
@@ -5016,6 +5128,45 @@ mod tests {
                 end_y: 100,
                 duration_ms: Some(300),
                 return_tree: None,
+                settle_ms: None,
+            },
+            PhoneUiAction::GesturePath {
+                strokes: vec![
+                    GestureStroke {
+                        points: vec![[300, 1400], [300, 600]],
+                        duration_ms: Some(400),
+                        hold_start_ms: Some(600),
+                        hold_end_ms: Some(200),
+                        smooth: Some(false),
+                    },
+                    GestureStroke {
+                        points: vec![
+                            [540, 1000],
+                            [620, 1080],
+                            [540, 1160],
+                            [460, 1080],
+                            [540, 1000],
+                        ],
+                        duration_ms: Some(450),
+                        hold_start_ms: None,
+                        hold_end_ms: None,
+                        smooth: Some(true),
+                    },
+                ],
+                pause_ms: Some(60),
+                simultaneous: Some(false),
+                return_tree: Some(true),
+                settle_ms: Some(150),
+            },
+            PhoneUiAction::Pinch {
+                x: 540,
+                y: 1200,
+                start_distance: 200,
+                end_distance: 600,
+                angle_deg: Some(45),
+                rotation_deg: Some(15),
+                duration_ms: Some(350),
+                return_tree: Some(false),
                 settle_ms: None,
             },
             PhoneUiAction::GlobalAction {
@@ -5046,12 +5197,34 @@ mod tests {
                         x: 500,
                         y: 1200,
                         duration_ms: None,
+                        count: Some(2),
                     },
                     PhoneUiStep::WaitMs { ms: 300 },
                     PhoneUiStep::HideKeyboard,
                     PhoneUiStep::TapNode {
                         index: 2,
                         long_click: None,
+                        count: None,
+                    },
+                    PhoneUiStep::GesturePath {
+                        strokes: vec![GestureStroke {
+                            points: vec![[200, 900], [600, 900], [600, 1200]],
+                            duration_ms: Some(350),
+                            hold_start_ms: Some(500),
+                            hold_end_ms: Some(150),
+                            smooth: Some(true),
+                        }],
+                        pause_ms: None,
+                        simultaneous: None,
+                    },
+                    PhoneUiStep::Pinch {
+                        x: 540,
+                        y: 1200,
+                        start_distance: 400,
+                        end_distance: 150,
+                        angle_deg: None,
+                        rotation_deg: None,
+                        duration_ms: Some(300),
                     },
                     PhoneUiStep::WaitForUi {
                         text_contains: None,

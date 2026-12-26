@@ -1,5 +1,8 @@
 package io.github.m4r1vs.heycomputer.control
 
+import io.github.m4r1vs.heycomputer.accessibility.GesturePathMath
+import io.github.m4r1vs.heycomputer.accessibility.PathPt
+import io.github.m4r1vs.heycomputer.wire.GestureStroke
 import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
 import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
 import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
@@ -26,6 +29,8 @@ import kotlinx.coroutines.launch
 enum class PhoneDeed(val word: String) {
     LOOKING("Looking"),
     SCROLLING("Scrolling"),
+    DRAGGING("Dragging"),
+    ZOOMING("Zooming"),
     TAPPING("Tapping"),
     TYPING("Typing"),
     OPENING("Opening"),
@@ -54,8 +59,18 @@ data class PhoneControl(
     val direction: ScrollDirection? = null,
     /** Where the finger goes to from [target]. */
     val end: ScreenPoint? = null,
-    /** How long the finger stays down, if the action says it. */
+    /** Sampled primary finger trajectory for multi-point / curved paths and pinch. */
+    val path: List<ScreenPoint>? = null,
+    /** Synchronized second finger trajectory for two-finger pinch/simultaneous gestures. */
+    val secondaryPath: List<ScreenPoint>? = null,
+    /** Stationary hold before movement starts (e.g. drag-and-drop pickup), in ms. */
+    val holdStartMs: Int? = null,
+    /** Stationary dwell at the path end before lifting, in ms. */
+    val holdEndMs: Int? = null,
+    /** How long the finger moves (or stays down on a tap), if the action says it. */
     val fingerMs: Int? = null,
+    /** Number of rapid taps (`1..=3`) for multi-tap ripples. */
+    val tapCount: Int? = null,
     val global: PhoneGlobalAction? = null,
     /** Delay in ms before the gesture begins (used to synchronize [ThreadTool]). */
     val lookAheadMs: Int = PhoneControlMonitor.LOOK_AHEAD_MS.toInt(),
@@ -131,6 +146,39 @@ class PhoneControlMonitor(
         leaveWhenIdle(auth.turnId)
     }
 
+    /**
+     * Updates the active [PhoneDeed.DRAGGING] overlay with the sampled trajectory and timings of
+     * each subsequent stroke inside a multi-stroke `gesture_path` call so [ThreadTool] tracks
+     * every stroke in 1:1 lockstep.
+     */
+    fun pulseGestureStroke(
+        auth: NodeExecAuth,
+        path: List<ScreenPoint>,
+        secondaryPath: List<ScreenPoint>? = null,
+        holdStartMs: Int = 0,
+        durationMs: Int = 300,
+        holdEndMs: Int = 0,
+    ) {
+        if (isStopped(auth.turnId) || path.isEmpty()) return
+        val step = ++steps
+        _control.value = PhoneControl(
+            turnId = auth.turnId,
+            conversationId = auth.conversationId,
+            deed = PhoneDeed.DRAGGING,
+            target = path.first(),
+            end = path.last(),
+            path = path,
+            secondaryPath = secondaryPath,
+            holdStartMs = holdStartMs.takeIf { it > 0 },
+            holdEndMs = holdEndMs.takeIf { it > 0 },
+            fingerMs = durationMs,
+            lookAheadMs = 0,
+            isExecuting = true,
+            step = step,
+        )
+        leaveWhenIdle(auth.turnId)
+    }
+
     private fun NodeExecAuth.does(deed: PhoneDeed) = PhoneControl(turnId, conversationId, deed)
 
     private suspend fun <T> during(
@@ -168,7 +216,17 @@ class PhoneControlMonitor(
                 delay(afterglowOf(deed))
                 _control.update { now ->
                     if (now?.step == endStep && now.deed == deed && !now.isExecuting) {
-                        now.copy(deed = PhoneDeed.THINKING, target = null, end = null, fingerMs = null)
+                        now.copy(
+                            deed = PhoneDeed.THINKING,
+                            target = null,
+                            end = null,
+                            path = null,
+                            secondaryPath = null,
+                            holdStartMs = null,
+                            holdEndMs = null,
+                            fingerMs = null,
+                            tapCount = null,
+                        )
                     } else {
                         now
                     }
@@ -307,6 +365,8 @@ class PhoneControlMonitor(
         is PhoneUiAction.ClickNode, is PhoneUiAction.TapNode, is PhoneUiAction.Tap -> PhoneDeed.TAPPING
         is PhoneUiAction.SetText -> PhoneDeed.TYPING
         is PhoneUiAction.ScrollNode, is PhoneUiAction.Swipe, is PhoneUiAction.ScrollCollect -> PhoneDeed.SCROLLING
+        is PhoneUiAction.GesturePath -> PhoneDeed.DRAGGING
+        is PhoneUiAction.Pinch -> PhoneDeed.ZOOMING
         is PhoneUiAction.HideKeyboard -> PhoneDeed.NAVIGATING
         is PhoneUiAction.WaitMs -> null
         is PhoneUiAction.Batch -> steps.firstNotNullOfOrNull { it.deed() }
@@ -319,6 +379,8 @@ class PhoneControlMonitor(
         is PhoneUiStep.ClickNode, is PhoneUiStep.TapNode, is PhoneUiStep.Tap -> PhoneDeed.TAPPING
         is PhoneUiStep.SetText -> PhoneDeed.TYPING
         is PhoneUiStep.ScrollNode, is PhoneUiStep.Swipe -> PhoneDeed.SCROLLING
+        is PhoneUiStep.GesturePath -> PhoneDeed.DRAGGING
+        is PhoneUiStep.Pinch -> PhoneDeed.ZOOMING
         PhoneUiStep.HideKeyboard -> PhoneDeed.NAVIGATING
         is PhoneUiStep.WaitMs -> null
         is PhoneUiStep.GlobalAction ->
@@ -330,11 +392,19 @@ class PhoneControlMonitor(
             copy(target = centerOfNode(action.index), fingerMs = if (action.longClick == true) LONG_CLICK_MS else null)
 
         is PhoneUiAction.TapNode ->
-            copy(target = centerOfNode(action.index), fingerMs = if (action.longClick == true) LONG_CLICK_MS else null)
+            copy(
+                target = centerOfNode(action.index),
+                fingerMs = if (action.longClick == true) LONG_CLICK_MS else null,
+                tapCount = action.count,
+            )
 
         is PhoneUiAction.SetText -> copy(target = centerOfNode(action.index))
         is PhoneUiAction.Tap ->
-            copy(target = ScreenPoint(action.x.toFloat(), action.y.toFloat()), fingerMs = action.durationMs)
+            copy(
+                target = ScreenPoint(action.x.toFloat(), action.y.toFloat()),
+                fingerMs = action.durationMs,
+                tapCount = action.count,
+            )
 
         is PhoneUiAction.ScrollNode ->
             copy(target = action.index?.let(centerOfNode), direction = action.direction)
@@ -352,6 +422,18 @@ class PhoneControlMonitor(
             fingerMs = action.durationMs,
         )
 
+        is PhoneUiAction.GesturePath -> withGesturePath(action.strokes, action.simultaneous == true)
+
+        is PhoneUiAction.Pinch -> withPinch(
+            cx = action.x.toFloat(),
+            cy = action.y.toFloat(),
+            startDistance = action.startDistance.toFloat(),
+            endDistance = action.endDistance.toFloat(),
+            angleDeg = action.angleDeg?.toFloat() ?: 45f,
+            rotationDeg = action.rotationDeg?.toFloat() ?: 0f,
+            durationMs = action.durationMs ?: 350,
+        )
+
         is PhoneUiAction.GlobalAction -> copy(global = action.action)
         is PhoneUiAction.HideKeyboard -> copy(global = PhoneGlobalAction.BACK)
         is PhoneUiAction.WaitMs,
@@ -367,11 +449,19 @@ class PhoneControlMonitor(
             copy(target = centerOfNode(step.index), fingerMs = if (step.longClick == true) LONG_CLICK_MS else null)
 
         is PhoneUiStep.TapNode ->
-            copy(target = centerOfNode(step.index), fingerMs = if (step.longClick == true) LONG_CLICK_MS else null)
+            copy(
+                target = centerOfNode(step.index),
+                fingerMs = if (step.longClick == true) LONG_CLICK_MS else null,
+                tapCount = step.count,
+            )
 
         is PhoneUiStep.SetText -> copy(target = centerOfNode(step.index))
         is PhoneUiStep.Tap ->
-            copy(target = ScreenPoint(step.x.toFloat(), step.y.toFloat()), fingerMs = step.durationMs)
+            copy(
+                target = ScreenPoint(step.x.toFloat(), step.y.toFloat()),
+                fingerMs = step.durationMs,
+                tapCount = step.count,
+            )
 
         is PhoneUiStep.ScrollNode ->
             copy(target = step.index?.let(centerOfNode), direction = step.direction)
@@ -383,12 +473,84 @@ class PhoneControlMonitor(
             fingerMs = step.durationMs,
         )
 
+        is PhoneUiStep.GesturePath -> withGesturePath(step.strokes, step.simultaneous == true)
+
+        is PhoneUiStep.Pinch -> withPinch(
+            cx = step.x.toFloat(),
+            cy = step.y.toFloat(),
+            startDistance = step.startDistance.toFloat(),
+            endDistance = step.endDistance.toFloat(),
+            angleDeg = step.angleDeg?.toFloat() ?: 45f,
+            rotationDeg = step.rotationDeg?.toFloat() ?: 0f,
+            durationMs = step.durationMs ?: 350,
+        )
+
         is PhoneUiStep.GlobalAction -> copy(global = step.action)
         PhoneUiStep.HideKeyboard -> copy(global = PhoneGlobalAction.BACK)
         is PhoneUiStep.WaitMs,
         is PhoneUiStep.CaptureTree,
         is PhoneUiStep.WaitForUi,
         -> this
+    }
+
+    private fun PhoneControl.withGesturePath(strokes: List<GestureStroke>, simultaneous: Boolean): PhoneControl {
+        val first = strokes.firstOrNull() ?: return this
+        val primaryPts = GesturePathMath.sampleStrokePolyline(
+            first.points.map { PathPt(it.x.toFloat(), it.y.toFloat()) },
+            smooth = first.smooth == true,
+        ).map { ScreenPoint(it.x, it.y) }
+        if (primaryPts.isEmpty()) return this
+        val secondaryPts = if (simultaneous && strokes.size >= 2) {
+            val second = strokes[1]
+            GesturePathMath.sampleStrokePolyline(
+                second.points.map { PathPt(it.x.toFloat(), it.y.toFloat()) },
+                smooth = second.smooth == true,
+            ).map { ScreenPoint(it.x, it.y) }.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val duration = if (simultaneous) {
+            strokes.maxOf { it.durationMs ?: 300 }
+        } else {
+            first.durationMs ?: 300
+        }
+        return copy(
+            target = primaryPts.first(),
+            end = primaryPts.last(),
+            path = primaryPts,
+            secondaryPath = secondaryPts,
+            holdStartMs = first.holdStartMs?.takeIf { it > 0 && !simultaneous },
+            holdEndMs = first.holdEndMs?.takeIf { it > 0 && !simultaneous },
+            fingerMs = duration,
+        )
+    }
+
+    private fun PhoneControl.withPinch(
+        cx: Float,
+        cy: Float,
+        startDistance: Float,
+        endDistance: Float,
+        angleDeg: Float,
+        rotationDeg: Float,
+        durationMs: Int,
+    ): PhoneControl {
+        val (fingerA, fingerB) = GesturePathMath.pinchPaths(
+            cx = cx,
+            cy = cy,
+            startDistance = startDistance,
+            endDistance = endDistance,
+            angleDeg = angleDeg,
+            rotationDeg = rotationDeg,
+        )
+        val pathA = fingerA.map { ScreenPoint(it.x, it.y) }
+        val pathB = fingerB.map { ScreenPoint(it.x, it.y) }
+        return copy(
+            target = ScreenPoint(cx, cy),
+            end = pathA.lastOrNull(),
+            path = pathA,
+            secondaryPath = pathB,
+            fingerMs = durationMs,
+        )
     }
 
     /** Where the content goes on: a finger that moves up scrolls down. */
@@ -427,8 +589,8 @@ class PhoneControlMonitor(
         private fun afterglowOf(deed: PhoneDeed) = when (deed) {
             PhoneDeed.LOOKING -> LOOK_AFTERGLOW_MS
             PhoneDeed.TYPING, PhoneDeed.OPENING -> 1_000L
-            PhoneDeed.SCROLLING, PhoneDeed.TAPPING, PhoneDeed.NAVIGATING,
-            PhoneDeed.THINKING, PhoneDeed.STOPPED,
+            PhoneDeed.SCROLLING, PhoneDeed.DRAGGING, PhoneDeed.ZOOMING, PhoneDeed.TAPPING,
+            PhoneDeed.NAVIGATING, PhoneDeed.THINKING, PhoneDeed.STOPPED,
             -> AFTERGLOW_MS
         }
         const val FAREWELL_MS = 1_100L

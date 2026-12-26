@@ -55,6 +55,18 @@ interface PhoneActionHandler {
         isStopped: () -> Boolean,
         onSwipe: (start: ScreenPoint, end: ScreenPoint, durationMs: Int) -> Unit = { _, _, _ -> },
     ): NodeRpcResult = handleUi(action)
+    suspend fun handleUiGesturePath(
+        action: PhoneUiAction.GesturePath,
+        isStopped: () -> Boolean,
+        onStroke: (
+            primary: List<ScreenPoint>,
+            secondary: List<ScreenPoint>?,
+            holdStartMs: Int,
+            durationMs: Int,
+            holdEndMs: Int,
+            isFirst: Boolean,
+        ) -> Unit = { _, _, _, _, _, _ -> },
+    ): NodeRpcResult = handleUi(action)
     suspend fun handleClipboardCopy(text: String): NodeRpcResult
     suspend fun handleOpenUrl(url: String): NodeRpcResult
 }
@@ -251,6 +263,7 @@ class AndroidPhoneActionHandler(
                 val res = service.tapNodeDetailed(
                     index = action.index,
                     longClick = action.longClick ?: false,
+                    count = action.count ?: 1,
                 )
                 opResultToRpc(service, res, action.returnTree, action.settleMs)
             }
@@ -285,6 +298,7 @@ class AndroidPhoneActionHandler(
                     x = action.x.toFloat(),
                     y = action.y.toFloat(),
                     durationMs = action.durationMs?.toLong() ?: 50L,
+                    count = action.count ?: 1,
                 )
                 val res = if (ok) {
                     io.github.m4r1vs.heycomputer.accessibility.UiOpResult(ok = true)
@@ -311,6 +325,29 @@ class AndroidPhoneActionHandler(
                     io.github.m4r1vs.heycomputer.accessibility.UiOpResult(
                         ok = false,
                         error = "Failed to swipe from (${action.startX}, ${action.startY}) to (${action.endX}, ${action.endY})",
+                    )
+                }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
+            }
+
+            is PhoneUiAction.GesturePath -> handleUiGesturePath(action, isStopped = { false })
+
+            is PhoneUiAction.Pinch -> {
+                val ok = service.pinch(
+                    cx = action.x.toFloat(),
+                    cy = action.y.toFloat(),
+                    startDistance = action.startDistance.toFloat(),
+                    endDistance = action.endDistance.toFloat(),
+                    angleDeg = action.angleDeg?.toFloat() ?: 45f,
+                    rotationDeg = action.rotationDeg?.toFloat() ?: 0f,
+                    durationMs = action.durationMs?.toLong() ?: 350L,
+                )
+                val res = if (ok) {
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(ok = true)
+                } else {
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(
+                        ok = false,
+                        error = "Failed to pinch at (${action.x}, ${action.y})",
                     )
                 }
                 opResultToRpc(service, res, action.returnTree, action.settleMs)
@@ -385,6 +422,39 @@ class AndroidPhoneActionHandler(
 
             is PhoneUiAction.ScrollCollect -> handleUiScrollCollect(action, isStopped = { false })
         }
+    }
+
+    override suspend fun handleUiGesturePath(
+        action: PhoneUiAction.GesturePath,
+        isStopped: () -> Boolean,
+        onStroke: (
+            primary: List<ScreenPoint>,
+            secondary: List<ScreenPoint>?,
+            holdStartMs: Int,
+            durationMs: Int,
+            holdEndMs: Int,
+            isFirst: Boolean,
+        ) -> Unit,
+    ): NodeRpcResult {
+        val service = HarnessAccessibilityService.instance
+            ?: return NodeRpcResult.Error(
+                code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
+                message = "Accessibility Service must be enabled for UI control",
+            )
+        val res = service.dispatchGesturePath(
+            strokes = action.strokes,
+            pauseMs = action.pauseMs?.toLong() ?: 60L,
+            simultaneous = action.simultaneous ?: false,
+            isStopped = isStopped,
+            onStroke = onStroke,
+        )
+        if (res.error == "stopped" || isStopped()) {
+            return NodeRpcResult.Error(
+                code = NodeErrorCode.FAILED,
+                message = "The owner took the phone back and stopped this turn. Do not try again.",
+            )
+        }
+        return opResultToRpc(service, res, action.returnTree, action.settleMs)
     }
 
     override suspend fun handleUiScrollCollect(
@@ -496,7 +566,7 @@ class AndroidPhoneActionHandler(
 
                     is PhoneUiStep.TapNode -> {
                         stepOp = "tap_node"
-                        val r = service.tapNodeDetailed(step.index, step.longClick ?: false)
+                        val r = service.tapNodeDetailed(step.index, step.longClick ?: false, step.count ?: 1)
                         stepOk = r.ok
                         stepErr = r.error
                     }
@@ -521,6 +591,7 @@ class AndroidPhoneActionHandler(
                             step.x.toFloat(),
                             step.y.toFloat(),
                             step.durationMs?.toLong() ?: 50L,
+                            step.count ?: 1,
                         )
                         if (!stepOk) stepErr = "Failed to tap (${step.x}, ${step.y})"
                     }
@@ -535,6 +606,32 @@ class AndroidPhoneActionHandler(
                             step.durationMs?.toLong() ?: 300L,
                         )
                         if (!stepOk) stepErr = "Failed to swipe"
+                    }
+
+                    is PhoneUiStep.GesturePath -> {
+                        stepOp = "gesture_path"
+                        val r = service.dispatchGesturePath(
+                            strokes = step.strokes,
+                            pauseMs = step.pauseMs?.toLong() ?: 60L,
+                            simultaneous = step.simultaneous ?: false,
+                            isStopped = isStopped,
+                        )
+                        stepOk = r.ok
+                        stepErr = r.error
+                    }
+
+                    is PhoneUiStep.Pinch -> {
+                        stepOp = "pinch"
+                        stepOk = service.pinch(
+                            cx = step.x.toFloat(),
+                            cy = step.y.toFloat(),
+                            startDistance = step.startDistance.toFloat(),
+                            endDistance = step.endDistance.toFloat(),
+                            angleDeg = step.angleDeg?.toFloat() ?: 45f,
+                            rotationDeg = step.rotationDeg?.toFloat() ?: 0f,
+                            durationMs = step.durationMs?.toLong() ?: 350L,
+                        )
+                        if (!stepOk) stepErr = "Failed to pinch at (${step.x}, ${step.y})"
                     }
 
                     is PhoneUiStep.GlobalAction -> {
@@ -928,6 +1025,30 @@ class PhoneRpcDispatcher internal constructor(
                                     isStopped = { monitor.isStopped(rpc.auth.turnId) },
                                     onSwipe = { start, end, durationMs ->
                                         monitor.pulseSwipe(rpc.auth, start, end, durationMs)
+                                    },
+                                )
+                            }
+                            if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
+                        }
+                    } else if (rpc.action is PhoneUiAction.GesturePath) {
+                        monitor.during(rpc.auth, rpc.action) {
+                            val result = if (monitor.isStopped(rpc.auth.turnId)) {
+                                null
+                            } else {
+                                actionHandler.handleUiGesturePath(
+                                    action = rpc.action,
+                                    isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                                    onStroke = { primary, secondary, holdStartMs, durationMs, holdEndMs, isFirst ->
+                                        if (!isFirst) {
+                                            monitor.pulseGestureStroke(
+                                                auth = rpc.auth,
+                                                path = primary,
+                                                secondaryPath = secondary,
+                                                holdStartMs = holdStartMs,
+                                                durationMs = durationMs,
+                                                holdEndMs = holdEndMs,
+                                            )
+                                        }
                                     },
                                 )
                             }

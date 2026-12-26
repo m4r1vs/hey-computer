@@ -103,14 +103,72 @@ private class Sprung(var value: Float = 0f) {
     fun isResting(tolerance: Float) = abs(goal - value) < tolerance && abs(speed) < 20 * tolerance
 }
 
-/** The way of a finger, which begins after [aheadSeconds]. */
-private class FingerWay(val from: Offset, val to: Offset, val seconds: Float, val isReal: Boolean) {
-    val isUpright get() = abs(to.y - from.y) >= abs(to.x - from.x)
+/** A continuous touch path (straight or sampled curve), optionally with start/end holds. */
+private class PathWay(
+    val points: List<Offset>,
+    val seconds: Float,
+    val isReal: Boolean,
+    val holdStartSeconds: Float = 0f,
+    val holdEndSeconds: Float = 0f,
+) {
+    val from: Offset get() = points.first()
+    val to: Offset get() = points.last()
+    val totalSeconds: Float get() = holdStartSeconds + seconds + holdEndSeconds
+    val isUpright: Boolean get() = abs(to.y - from.y) >= abs(to.x - from.x)
+    val isMultiSegment: Boolean get() = points.size > 2
+
+    private val cumLen: FloatArray = FloatArray(points.size).also { arr ->
+        var acc = 0f
+        for (i in 1 until points.size) {
+            acc += (points[i] - points[i - 1]).getDistance()
+            arr[i] = acc
+        }
+    }
+    private val totalLen: Float get() = cumLen.lastOrNull() ?: 0f
 
     fun at(elapsed: Float): Offset {
-        val part = (elapsed / seconds).coerceIn(0f, 1f)
-        // A real gesture moves evenly; a symbolic gesture eases smoothly.
-        return lerp(from, to, if (isReal) part else FastOutSlowInEasing.transform(part))
+        if (points.size <= 1 || totalLen < 0.5f) return from
+        val moveElapsed = elapsed - holdStartSeconds
+        if (moveElapsed <= 0f) return from
+        val rawPart = (moveElapsed / seconds).coerceIn(0f, 1f)
+        val part = if (isReal) rawPart else FastOutSlowInEasing.transform(rawPart)
+        return pointAtDistance(part * totalLen)
+    }
+
+    fun traceTraveled(out: Path, elapsed: Float): Boolean {
+        val moveElapsed = elapsed - holdStartSeconds
+        if (points.size <= 1 || moveElapsed <= 0f || totalLen < 0.5f) return false
+        val rawPart = (moveElapsed / seconds).coerceIn(0f, 1f)
+        val part = if (isReal) rawPart else FastOutSlowInEasing.transform(rawPart)
+        val targetDist = part * totalLen
+        if (targetDist < 0.5f) return false
+        out.rewind()
+        out.moveTo(points[0].x, points[0].y)
+        for (i in 1 until points.size) {
+            if (cumLen[i] <= targetDist) {
+                out.lineTo(points[i].x, points[i].y)
+            } else {
+                val segLen = (cumLen[i] - cumLen[i - 1]).coerceAtLeast(1e-4f)
+                val frac = ((targetDist - cumLen[i - 1]) / segLen).coerceIn(0f, 1f)
+                val tip = lerp(points[i - 1], points[i], frac)
+                out.lineTo(tip.x, tip.y)
+                break
+            }
+        }
+        return true
+    }
+
+    private fun pointAtDistance(dist: Float): Offset {
+        if (dist <= 0f) return from
+        if (dist >= totalLen) return to
+        for (i in 1 until points.size) {
+            if (cumLen[i] >= dist) {
+                val segLen = (cumLen[i] - cumLen[i - 1]).coerceAtLeast(1e-4f)
+                val frac = ((dist - cumLen[i - 1]) / segLen).coerceIn(0f, 1f)
+                return lerp(points[i - 1], points[i], frac)
+            }
+        }
+        return to
     }
 }
 
@@ -129,7 +187,8 @@ internal class ToolMotion {
     private var mascotAt: () -> Offset = { Offset.Zero }
     private val dp get() = place.density
     private var isOut = false
-    private var stroke: FingerWay? = null
+    private var stroke: PathWay? = null
+    private var secondaryStroke: PathWay? = null
 
     /** Seconds since the current step began. */
     private var age = 0f
@@ -138,6 +197,8 @@ internal class ToolMotion {
 
     private val x = Sprung()
     private val y = Sprung()
+    private val secX = Sprung()
+    private val secY = Sprung()
 
     /** The middle of the thread trails behind the tool, curving the thread naturally. */
     private val bellyX = Sprung()
@@ -162,6 +223,9 @@ internal class ToolMotion {
 
     private val outline = Path()
     private val thread = Path()
+    private val secondaryThread = Path()
+    private val trailPath = Path()
+    private val secondaryTrailPath = Path()
 
     private val aheadSeconds: Float
         get() = (control?.lookAheadMs ?: PhoneControlMonitor.LOOK_AHEAD_MS.toInt()).coerceAtLeast(0) / 1000f
@@ -195,8 +259,16 @@ internal class ToolMotion {
         when {
             next?.deed == PhoneDeed.STOPPED -> if (isWorking) cutLoose()
             hasTool -> {
+                val hadSecondary = secondaryStroke != null
                 stroke = strokeOf(next)
-                if (!isWorking) letOut()
+                secondaryStroke = secondaryStrokeOf(next)
+                if (!isWorking) {
+                    letOut()
+                } else if (!hadSecondary && secondaryStroke != null) {
+                    val start = anchor
+                    secX.jump(start.x)
+                    secY.jump(start.y)
+                }
             }
         }
     }
@@ -207,6 +279,8 @@ internal class ToolMotion {
         val start = anchor
         x.jump(start.x)
         y.jump(start.y)
+        secX.jump(start.x)
+        secY.jump(start.y)
         bellyX.jump(start.x)
         bellyY.jump(start.y)
         forms.forEach { it.jump(0f) }
@@ -226,19 +300,39 @@ internal class ToolMotion {
         loose.goal = 0f
     }
 
-    private fun strokeOf(control: PhoneControl): FingerWay? {
+    private fun strokeOf(control: PhoneControl): PathWay? {
         val wide = place.width
         val high = place.displayHeight
         fun symbolic(fromX: Float, fromY: Float, toX: Float, toY: Float) =
-            FingerWay(Offset(fromX * wide, fromY * high), Offset(toX * wide, toY * high), 0.32f, isReal = false)
+            PathWay(
+                listOf(Offset(fromX * wide, fromY * high), Offset(toX * wide, toY * high)),
+                seconds = 0.32f,
+                isReal = false,
+            )
         return when (control.deed) {
+            PhoneDeed.DRAGGING, PhoneDeed.ZOOMING -> {
+                val pts = control.path?.map { Offset(it.x, it.y) }
+                    ?.takeIf { it.size >= 2 }
+                    ?: return null
+                val seconds = (control.fingerMs ?: SWIPE_MS).coerceIn(20, 5_000) / 1000f
+                val holdStart = (control.holdStartMs ?: 0).coerceIn(0, 3_000) / 1000f
+                val holdEnd = (control.holdEndMs ?: 0).coerceIn(0, 2_000) / 1000f
+                PathWay(
+                    points = pts,
+                    seconds = seconds,
+                    isReal = true,
+                    holdStartSeconds = holdStart,
+                    holdEndSeconds = holdEnd,
+                )
+            }
+
             PhoneDeed.SCROLLING -> {
                 val end = control.end
                 val spot = spot
                 val far = 64 * dp
                 if (end != null) {
                     val seconds = (control.fingerMs ?: SWIPE_MS).coerceIn(1, 5_000) / 1000f
-                    FingerWay(spot, Offset(end.x, end.y), seconds, isReal = true)
+                    PathWay(listOf(spot, Offset(end.x, end.y)), seconds, isReal = true)
                 } else {
                     // The finger goes against the content.
                     val way = when (control.direction) {
@@ -247,7 +341,7 @@ internal class ToolMotion {
                         ScrollDirection.RIGHT -> Offset(-far, 0f)
                         ScrollDirection.DOWN, null -> Offset(0f, -far)
                     }
-                    FingerWay(spot - way, spot + way, 0.4f, isReal = false)
+                    PathWay(listOf(spot - way, spot + way), 0.4f, isReal = false)
                 }
             }
 
@@ -264,6 +358,13 @@ internal class ToolMotion {
 
             else -> null
         }
+    }
+
+    private fun secondaryStrokeOf(control: PhoneControl): PathWay? {
+        if (control.deed != PhoneDeed.DRAGGING && control.deed != PhoneDeed.ZOOMING) return null
+        val pts = control.secondaryPath?.map { Offset(it.x, it.y) }?.takeIf { it.size >= 2 } ?: return null
+        val seconds = (control.fingerMs ?: SWIPE_MS).coerceIn(20, 5_000) / 1000f
+        return PathWay(points = pts, seconds = seconds, isReal = true)
     }
 
     /** Returns whether the tool touched the display in this frame. */
@@ -289,6 +390,8 @@ internal class ToolMotion {
         if (isCalm) {
             x.jump()
             y.jump()
+            secX.jump()
+            secY.jump()
             bellyX.jump((origin.x + x.value) / 2f)
             bellyY.jump((origin.y + y.value) / 2f)
             forms.forEach { it.jump() }
@@ -305,6 +408,10 @@ internal class ToolMotion {
             repeat(steps) {
                 x.advance(part, pull)
                 y.advance(part, pull)
+                if (secondaryStroke != null) {
+                    secX.advance(part, pull)
+                    secY.advance(part, pull)
+                }
                 bellyX.goal = (origin.x + x.value) / 2f
                 bellyY.goal = (origin.y + y.value) / 2f
                 bellyX.advance(part, Slack)
@@ -312,13 +419,20 @@ internal class ToolMotion {
                 forms.forEach { it.advance(part, Change) }
             }
         }
-        at = Offset(x.value, y.value)
+        at = if (secondaryStroke != null && control?.deed !in WithoutTool) {
+            Offset((x.value + secX.value) / 2f, (y.value + secY.value) / 2f)
+        } else {
+            Offset(x.value, y.value)
+        }
+        val secResting = secondaryStroke == null || (secX.isResting(0.5f) && secY.isResting(0.5f))
         isMoving = isBusy ||
-            !(listOf(x, y, bellyX, bellyY).all { it.isResting(0.5f) } && forms.all { it.isResting(0.01f) })
+            !(listOf(x, y, bellyX, bellyY).all { it.isResting(0.5f) } && secResting && forms.all { it.isResting(0.01f) })
 
         val ahead = aheadSeconds
         val touches = !hasTouched && isBusy && when (control?.deed) {
-            PhoneDeed.TAPPING, PhoneDeed.SCROLLING, PhoneDeed.NAVIGATING -> age >= ahead
+            PhoneDeed.TAPPING, PhoneDeed.SCROLLING, PhoneDeed.DRAGGING, PhoneDeed.ZOOMING,
+            PhoneDeed.NAVIGATING,
+            -> age >= ahead
             PhoneDeed.OPENING -> age >= OPEN_SECONDS
             else -> false
         }
@@ -366,14 +480,28 @@ internal class ToolMotion {
             }
 
             goTo(if (isCalm) stroke.to else stroke.at(age - ahead))
+            secondaryStroke?.let { sec ->
+                val secPos = if (isCalm) sec.to else sec.at(age - ahead)
+                secX.goal = secPos.x
+                secY.goal = secPos.y
+            }
             val isDown = age > ahead
+            val isPathDeed = control.deed == PhoneDeed.DRAGGING || control.deed == PhoneDeed.ZOOMING
+            if (isPathDeed) {
+                // Keep a nimble circular contact dot on arbitrary curves, drag-and-drop, and pinch.
+                val moving = age > ahead + stroke.holdStartSeconds &&
+                    age < ahead + stroke.holdStartSeconds + stroke.seconds
+                val dot = if (isDown) 20f else 15f
+                form(dot, dot, round = 1f, trail = if (moving || age >= ahead + stroke.holdStartSeconds) 1f else 0f)
+                return age < ahead + stroke.totalSeconds + 0.14f
+            }
             val long = if (isDown) 44f else 22f
             form(
                 width = if (stroke.isUpright) 18f else long,
                 height = if (stroke.isUpright) long else 18f,
                 trail = if (isDown) 1f else 0f,
             )
-            return age < ahead + stroke.seconds + 0.1f
+            return age < ahead + stroke.totalSeconds + 0.1f
         }
         when (control.deed) {
             PhoneDeed.TYPING -> {
@@ -390,9 +518,11 @@ internal class ToolMotion {
 
             PhoneDeed.TAPPING -> {
                 goTo(spot)
-                val across = if (age > ahead - 0.03f && age < ahead + heldFor + 0.1f) 25f else 15f
+                val taps = (control.tapCount ?: 1).coerceIn(1, 3)
+                val tapSpan = if (taps > 1) (taps - 1) * MULTI_TAP_INTERVAL_SECONDS + 0.05f else heldFor
+                val across = if (age > ahead - 0.03f && age < ahead + tapSpan + 0.1f) 25f else 15f
                 form(across, across)
-                return age < ahead + heldFor + RIPPLE_SECONDS
+                return age < ahead + tapSpan + RIPPLE_SECONDS
             }
 
             // Opening an app or folding the screen on lock.
@@ -409,10 +539,15 @@ internal class ToolMotion {
     private fun reelIn(): Boolean {
         val origin = anchor
         goTo(origin)
+        secX.goal = origin.x
+        secY.goal = origin.y
         form(12f, 12f)
         val left = hypot(x.value - origin.x, y.value - origin.y)
         // Once inside the 29dp radius of the mascot behind ControlPill, hide cleanly.
-        if (isCalm || left < 18 * dp) isOut = false
+        if (isCalm || left < 18 * dp) {
+            isOut = false
+            secondaryStroke = null
+        }
         return true
     }
 
@@ -454,6 +589,17 @@ internal class ToolMotion {
         for ((tone, stroke) in inks(color, rim)) {
             drawPath(thread, tone, style = Stroke(stroke, cap = StrokeCap.Round))
         }
+        val sec = secondaryStroke
+        if (!isCut && sec != null && control?.deed !in WithoutTool) {
+            val secAt = Offset(secX.value, secY.value)
+            traceStraightThread(secondaryThread, anchor, secAt, there)
+            for ((tone, stroke) in inks(color, rim)) {
+                drawPath(secondaryThread, tone, style = Stroke(stroke, cap = StrokeCap.Round))
+            }
+            val r = (width.value * dp * there / 2f).coerceAtLeast(1f)
+            drawCircle(rim, r + RIM * dp, secAt)
+            drawCircle(color, r, secAt)
+        }
         rotate(if (isCut) cut * 240 else 0f, at) { drawTool(at, there, color, rim) }
     }
 
@@ -476,44 +622,132 @@ internal class ToolMotion {
         }
     }
 
-    /** Target-anchored signals: contact rings/ripples, scroll ribbon trail, and unfolding frame. */
+    /** Target-anchored signals: contact rings/ripples, scroll/path ribbon trails, and unfolding frame. */
     private fun DrawScope.drawSignals(color: Color, rim: Color) {
         val control = control ?: return
         val stroke = stroke
+        val ahead = aheadSeconds
         if (stroke != null && trail.value > 0.02f) {
             val fade = trail.value.coerceIn(0f, 1f)
-            for ((tone, width) in listOf(rim to 14f + 2 * RIM, color to 14f)) {
-                drawLine(tone, stroke.from, Offset(x.value, y.value), width * dp, StrokeCap.Round, alpha = fade * 0.28f)
+            val isPathDeed = control.deed == PhoneDeed.DRAGGING || control.deed == PhoneDeed.ZOOMING
+            val ribbonWidth = if (isPathDeed) 8f else 14f
+            val ribbonAlpha = if (isPathDeed) fade * 0.36f else fade * 0.28f
+            if (stroke.isMultiSegment) {
+                if (stroke.traceTraveled(trailPath, age - ahead)) {
+                    for ((tone, width) in listOf(rim to ribbonWidth + 2 * RIM, color to ribbonWidth)) {
+                        drawPath(
+                            trailPath,
+                            tone,
+                            alpha = ribbonAlpha,
+                            style = Stroke(width * dp, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                        )
+                    }
+                }
+            } else {
+                for ((tone, width) in listOf(rim to ribbonWidth + 2 * RIM, color to ribbonWidth)) {
+                    drawLine(
+                        tone,
+                        stroke.from,
+                        Offset(x.value, y.value),
+                        width * dp,
+                        StrokeCap.Round,
+                        alpha = ribbonAlpha,
+                    )
+                }
+            }
+            secondaryStroke?.let { sec ->
+                if (sec.isMultiSegment) {
+                    if (sec.traceTraveled(secondaryTrailPath, age - ahead)) {
+                        for ((tone, width) in listOf(rim to ribbonWidth + 2 * RIM, color to ribbonWidth)) {
+                            drawPath(
+                                secondaryTrailPath,
+                                tone,
+                                alpha = ribbonAlpha,
+                                style = Stroke(width * dp, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                            )
+                        }
+                    }
+                } else {
+                    for ((tone, width) in listOf(rim to ribbonWidth + 2 * RIM, color to ribbonWidth)) {
+                        drawLine(
+                            tone,
+                            sec.from,
+                            Offset(secX.value, secY.value),
+                            width * dp,
+                            StrokeCap.Round,
+                            alpha = ribbonAlpha,
+                        )
+                    }
+                }
             }
         }
-        val ahead = aheadSeconds
         when {
-            // Without a target it would point at an empty area.
-            control.deed == PhoneDeed.TAPPING && control.target != null -> {
-                val lands = ahead + heldFor
-                if (age < ahead && ahead > 0f) {
-                    // Closes in on the target, landing when the tap fires.
-                    val closed = if (isCalm) 0.3f else age / ahead
-                    ring(spot, lerp(44f, 13f, closed * closed), (age / 0.12f).coerceAtMost(1f), color, rim)
-                } else if (age < lands && heldFor > 0f) {
-                    // Sweeps a progress arc while the finger stays pressed down.
-                    val part = (age - ahead) / heldFor
-                    ring(spot, 26f, 0.3f, color, rim)
+            // Drag-and-drop start pickup progress arc and drop settle ring.
+            control.deed == PhoneDeed.DRAGGING && stroke != null && !isCalm -> {
+                val holdStart = stroke.holdStartSeconds
+                val holdEnd = stroke.holdEndSeconds
+                val moveEnd = ahead + holdStart + stroke.seconds
+                if (holdStart > 0f && age >= ahead && age < ahead + holdStart) {
+                    val part = ((age - ahead) / holdStart).coerceIn(0f, 1f)
+                    ring(stroke.from, 26f, 0.3f, color, rim)
                     val box = 26 * dp
                     drawArc(
                         color,
                         -90f,
-                        360 * part,
+                        360f * part,
                         false,
-                        spot - Offset(box, box),
+                        stroke.from - Offset(box, box),
                         Size(2 * box, 2 * box),
                         style = Stroke(4 * dp, cap = StrokeCap.Round),
                     )
-                } else if (!isCalm) {
-                    val gone = ((age - lands) / RIPPLE_SECONDS).coerceIn(0f, 1f)
-                    ring(spot, lerp(14f, 40f, easeOut(gone)), 1 - gone, color, rim)
-                    val later = ((age - lands - 0.09f) / RIPPLE_SECONDS).coerceIn(0f, 1f)
-                    if (later > 0f) ring(spot, lerp(10f, 28f, easeOut(later)), (1 - later) * 0.6f, color, rim)
+                } else if (holdEnd > 0f && age >= moveEnd && age < moveEnd + holdEnd) {
+                    val part = ((age - moveEnd) / holdEnd).coerceIn(0f, 1f)
+                    ring(stroke.to, lerp(28f, 14f, part), (1f - part * 0.5f), color, rim)
+                }
+            }
+
+            // Without a target it would point at an empty area.
+            control.deed == PhoneDeed.TAPPING && control.target != null -> {
+                val taps = (control.tapCount ?: 1).coerceIn(1, 3)
+                if (taps > 1 && !isCalm) {
+                    if (age < ahead && ahead > 0f) {
+                        val closed = age / ahead
+                        ring(spot, lerp(44f, 13f, closed * closed), (age / 0.12f).coerceAtMost(1f), color, rim)
+                    } else {
+                        for (i in 0 until taps) {
+                            val tStart = ahead + i * MULTI_TAP_INTERVAL_SECONDS
+                            val gone = ((age - tStart) / RIPPLE_SECONDS).coerceIn(0f, 1f)
+                            if (age >= tStart && gone < 1f) {
+                                ring(spot, lerp(14f, 38f, easeOut(gone)), 1f - gone, color, rim)
+                            }
+                        }
+                    }
+                } else {
+                    val lands = ahead + heldFor
+                    if (age < ahead && ahead > 0f) {
+                        // Closes in on the target, landing when the tap fires.
+                        val closed = if (isCalm) 0.3f else age / ahead
+                        ring(spot, lerp(44f, 13f, closed * closed), (age / 0.12f).coerceAtMost(1f), color, rim)
+                    } else if (age < lands && heldFor > 0f) {
+                        // Sweeps a progress arc while the finger stays pressed down.
+                        val part = (age - ahead) / heldFor
+                        ring(spot, 26f, 0.3f, color, rim)
+                        val box = 26 * dp
+                        drawArc(
+                            color,
+                            -90f,
+                            360 * part,
+                            false,
+                            spot - Offset(box, box),
+                            Size(2 * box, 2 * box),
+                            style = Stroke(4 * dp, cap = StrokeCap.Round),
+                        )
+                    } else if (!isCalm) {
+                        val gone = ((age - lands) / RIPPLE_SECONDS).coerceIn(0f, 1f)
+                        ring(spot, lerp(14f, 40f, easeOut(gone)), 1 - gone, color, rim)
+                        val later = ((age - lands - 0.09f) / RIPPLE_SECONDS).coerceIn(0f, 1f)
+                        if (later > 0f) ring(spot, lerp(10f, 28f, easeOut(later)), (1 - later) * 0.6f, color, rim)
+                    }
                 }
             }
 
@@ -573,6 +807,20 @@ internal class ToolMotion {
         thread.quadraticTo(turn.x, turn.y, tip.x, tip.y)
     }
 
+    private fun traceStraightThread(out: Path, from: Offset, at: Offset, there: Float) {
+        val back = from - at
+        val dist = back.getDistance()
+        val end = if (dist < 1f) {
+            at
+        } else {
+            val r = (width.value * dp * there / 2f).coerceAtLeast(0.5f)
+            at + back * (r / dist).coerceAtMost(1f)
+        }
+        out.rewind()
+        out.moveTo(from.x, from.y)
+        out.lineTo(end.x, end.y)
+    }
+
     private fun traceTool(at: Offset, there: Float) {
         val w = width.value.coerceAtLeast(0f) * dp * there
         val h = height.value.coerceAtLeast(0f) * dp * there
@@ -604,6 +852,7 @@ internal class ToolMotion {
 
         /** Default swipe duration when the action does not specify one. */
         const val SWIPE_MS = 300
+        const val MULTI_TAP_INTERVAL_SECONDS = 0.115f
         const val SCROLL_RETURN_SECONDS = 0.30f
         const val RIPPLE_SECONDS = 0.42f
         const val OPEN_SECONDS = 0.28f

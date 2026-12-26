@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.github.m4r1vs.heycomputer.HeyComputerApp
 import io.github.m4r1vs.heycomputer.control.ScreenPoint
+import io.github.m4r1vs.heycomputer.wire.GestureStroke
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -143,6 +144,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         private const val SCROLL_COLLECT_WIGGLE_DURATION_MS = 180L
         private const val SCROLL_COLLECT_STALL_WAIT_MS = 800L
         private const val SCROLL_COLLECT_WIGGLE_SETTLE_MS = 900L
+        private const val MULTI_TAP_GAP_MS = 75L
 
         /**
          * Conservative lossless pruning for dense Android lists (when
@@ -684,7 +686,7 @@ class HarnessAccessibilityService : AccessibilityService() {
      * [index]. Works reliably on WebView/Chromium elements where accessibility
      * `ACTION_CLICK` can return true without firing JS pointer/click handlers.
      */
-    suspend fun tapNodeDetailed(index: Int, longClick: Boolean = false): UiOpResult {
+    suspend fun tapNodeDetailed(index: Int, longClick: Boolean = false, count: Int = 1): UiOpResult {
         val (node, err) = lookupRefreshedNode(index)
         if (node == null) return UiOpResult(ok = false, error = err)
         val rect = Rect()
@@ -696,6 +698,7 @@ class HarnessAccessibilityService : AccessibilityService() {
             x = rect.exactCenterX(),
             y = rect.exactCenterY(),
             durationMs = if (longClick) 600L else 50L,
+            count = count,
         )
         return if (tapped) {
             UiOpResult(ok = true)
@@ -843,13 +846,212 @@ class HarnessAccessibilityService : AccessibilityService() {
         return swipe(startX, startY, endX, endY, durationMs = 300L)
     }
 
-    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long = 50L): Boolean {
+    suspend fun tapCoordinates(x: Float, y: Float, durationMs: Long = 50L, count: Int = 1): Boolean {
         if (!x.isFinite() || !y.isFinite() || x < 0f || y < 0f) return false
-        val safeDuration = durationMs.coerceIn(1L, 5_000L)
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchGestureAwait(gesture, safeDuration + 2_000L)
+        val safeCount = count.coerceIn(1, 3)
+        if (safeCount == 1) {
+            val safeDuration = durationMs.coerceIn(1L, 5_000L)
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            return dispatchGestureAwait(gesture, safeDuration + 2_000L)
+        }
+        // Dispatch multi-tap inside one atomic GestureDescription so consecutive presses stay
+        // reliably within Android's ~300 ms double-tap window.
+        val safePress = durationMs.coerceIn(1L, 150L)
+        val builder = GestureDescription.Builder()
+        for (i in 0 until safeCount) {
+            val start = i * (safePress + MULTI_TAP_GAP_MS)
+            val path = Path().apply { moveTo(x, y) }
+            builder.addStroke(GestureDescription.StrokeDescription(path, start, safePress))
+        }
+        val totalMs = safeCount * safePress + (safeCount - 1) * MULTI_TAP_GAP_MS
+        return dispatchGestureAwait(builder.build(), totalMs + 2_000L)
+    }
+
+    private fun buildAndroidPath(points: List<PathPt>, smooth: Boolean): Path {
+        val clean = GesturePathMath.dedupeAdjacent(points)
+        val path = Path()
+        if (clean.isEmpty()) return path
+        path.moveTo(clean[0].x, clean[0].y)
+        if (!smooth || clean.size <= 2) {
+            for (i in 1 until clean.size) {
+                path.lineTo(clean[i].x, clean[i].y)
+            }
+        } else {
+            for (seg in GesturePathMath.buildCatmullRomCubics(clean)) {
+                path.cubicTo(seg.c1.x, seg.c1.y, seg.c2.x, seg.c2.y, seg.end.x, seg.end.y)
+            }
+        }
+        return path
+    }
+
+    /**
+     * Dispatches one or more continuous multi-point paths (straight polylines or smooth
+     * Catmull-Rom cubic Bézier curves) with optional start/end stationary holds for drag-and-drop
+     * or simultaneous multi-finger execution.
+     */
+    suspend fun dispatchGesturePath(
+        strokes: List<GestureStroke>,
+        pauseMs: Long = 60L,
+        simultaneous: Boolean = false,
+        isStopped: () -> Boolean = { false },
+        onStroke: (
+            primary: List<ScreenPoint>,
+            secondary: List<ScreenPoint>?,
+            holdStartMs: Int,
+            durationMs: Int,
+            holdEndMs: Int,
+            isFirst: Boolean,
+        ) -> Unit = { _, _, _, _, _, _ -> },
+    ): UiOpResult {
+        if (strokes.isEmpty()) return UiOpResult(ok = false, error = "gesture_path requires at least 1 stroke")
+        if (simultaneous) {
+            if (strokes.size !in 2..5) {
+                return UiOpResult(ok = false, error = "simultaneous gesture_path requires 2..5 strokes")
+            }
+            val builder = GestureDescription.Builder()
+            val unionBounds = RectF()
+            var hasBounds = false
+            var maxDuration = 0L
+            val sampledList = ArrayList<List<ScreenPoint>>(strokes.size)
+            for ((idx, stroke) in strokes.withIndex()) {
+                val raw = stroke.points.map { PathPt(it.x.toFloat(), it.y.toFloat()) }
+                if (raw.size < 2 || raw.any { !it.x.isFinite() || !it.y.isFinite() || it.x < 0f || it.y < 0f }) {
+                    return UiOpResult(ok = false, error = "stroke $idx has invalid coordinates")
+                }
+                val smooth = stroke.smooth == true
+                val dur = (stroke.durationMs ?: 300).toLong().coerceIn(20L, 5_000L)
+                val path = buildAndroidPath(raw, smooth)
+                val bounds = RectF()
+                path.computeBounds(bounds, true)
+                if (!hasBounds) {
+                    unionBounds.set(bounds)
+                    hasBounds = true
+                } else {
+                    unionBounds.union(bounds)
+                }
+                builder.addStroke(GestureDescription.StrokeDescription(path, 0L, dur))
+                maxDuration = maxOf(maxDuration, dur)
+                sampledList += GesturePathMath.sampleStrokePolyline(raw, smooth).map { ScreenPoint(it.x, it.y) }
+            }
+            if (isStopped()) return UiOpResult(ok = false, error = "stopped")
+            onStroke(sampledList[0], sampledList.getOrNull(1), 0, maxDuration.toInt(), 0, true)
+            val gesture = builder.build()
+            val overlay = controlOverlay
+            val ok = if (overlay != null) {
+                overlay.lettingThrough(unionBounds) { dispatchGestureNow(gesture, maxDuration + 2_000L) }
+            } else {
+                dispatchGestureNow(gesture, maxDuration + 2_000L)
+            }
+            return if (ok) UiOpResult(ok = true) else UiOpResult(ok = false, error = "Failed to dispatch simultaneous gesture_path")
+        }
+
+        val safePause = pauseMs.coerceIn(0L, 2_000L)
+        for ((idx, stroke) in strokes.withIndex()) {
+            if (isStopped()) return UiOpResult(ok = false, error = "stopped")
+            val raw = stroke.points.map { PathPt(it.x.toFloat(), it.y.toFloat()) }
+            if (raw.size < 2 || raw.any { !it.x.isFinite() || !it.y.isFinite() || it.x < 0f || it.y < 0f }) {
+                return UiOpResult(ok = false, error = "stroke $idx has invalid coordinates")
+            }
+            val smooth = stroke.smooth == true
+            val holdStart = (stroke.holdStartMs ?: 0).toLong().coerceIn(0L, 3_000L)
+            val duration = (stroke.durationMs ?: 300).toLong().coerceIn(20L, 5_000L)
+            val holdEnd = (stroke.holdEndMs ?: 0).toLong().coerceIn(0L, 2_000L)
+            val clean = GesturePathMath.dedupeAdjacent(raw)
+            val sampled = GesturePathMath.sampleStrokePolyline(raw, smooth).map { ScreenPoint(it.x, it.y) }
+
+            onStroke(sampled, null, holdStart.toInt(), duration.toInt(), holdEnd.toInt(), idx == 0)
+
+            val ok = dispatchSinglePathStroke(clean, smooth, holdStart, duration, holdEnd)
+            if (!ok) {
+                return UiOpResult(ok = false, error = "Failed to dispatch gesture_path stroke $idx")
+            }
+            if (idx < strokes.lastIndex && safePause > 0L) {
+                delay(safePause)
+            }
+        }
+        return UiOpResult(ok = true)
+    }
+
+    private suspend fun dispatchSinglePathStroke(
+        clean: List<PathPt>,
+        smooth: Boolean,
+        holdStartMs: Long,
+        durationMs: Long,
+        holdEndMs: Long,
+    ): Boolean {
+        if (clean.isEmpty()) return false
+        if (clean.size == 1) {
+            return tapCoordinates(clean[0].x, clean[0].y, (holdStartMs + durationMs + holdEndMs).coerceIn(1L, 5_000L))
+        }
+        val movePath = buildAndroidPath(clean, smooth)
+        val bounds = RectF()
+        movePath.computeBounds(bounds, true)
+
+        // Android parameterizes StrokeDescription.path by arc length, so zero-length stationary
+        // holds require separate continued strokes (willContinue = true -> continueStroke).
+        val phases = ArrayList<Pair<GestureDescription, Long>>(3)
+        var activeStroke: GestureDescription.StrokeDescription? = null
+        if (holdStartMs > 0L) {
+            val startPath = Path().apply { moveTo(clean.first().x, clean.first().y) }
+            val startStroke = GestureDescription.StrokeDescription(startPath, 0L, holdStartMs, true)
+            phases += GestureDescription.Builder().addStroke(startStroke).build() to holdStartMs
+            activeStroke = startStroke
+        }
+        val moveStroke = if (activeStroke != null) {
+            activeStroke.continueStroke(movePath, 0L, durationMs, holdEndMs > 0L)
+        } else {
+            GestureDescription.StrokeDescription(movePath, 0L, durationMs, holdEndMs > 0L)
+        }
+        phases += GestureDescription.Builder().addStroke(moveStroke).build() to durationMs
+        if (holdEndMs > 0L) {
+            val endPath = Path().apply { moveTo(clean.last().x, clean.last().y) }
+            val endStroke = moveStroke.continueStroke(endPath, 0L, holdEndMs, false)
+            phases += GestureDescription.Builder().addStroke(endStroke).build() to holdEndMs
+        }
+
+        suspend fun runPhases(): Boolean {
+            for ((gesture, dur) in phases) {
+                if (!dispatchGestureNow(gesture, dur + 2_000L)) return false
+            }
+            return true
+        }
+        val overlay = controlOverlay ?: return runPhases()
+        return overlay.lettingThrough(bounds) { runPhases() }
+    }
+
+    /**
+     * Dispatches a synchronized two-finger pinch/spread (and optional twist rotation) centered at
+     * ([cx], [cy]).
+     */
+    suspend fun pinch(
+        cx: Float,
+        cy: Float,
+        startDistance: Float,
+        endDistance: Float,
+        angleDeg: Float = 45f,
+        rotationDeg: Float = 0f,
+        durationMs: Long = 350L,
+    ): Boolean {
+        if (!cx.isFinite() || !cy.isFinite() || cx < 0f || cy < 0f) return false
+        val safeDur = durationMs.coerceIn(50L, 5_000L)
+        val (fingerA, fingerB) = GesturePathMath.pinchPaths(
+            cx = cx,
+            cy = cy,
+            startDistance = startDistance.coerceIn(20f, 2_000f),
+            endDistance = endDistance.coerceIn(20f, 2_000f),
+            angleDeg = angleDeg,
+            rotationDeg = rotationDeg,
+        )
+        val smooth = rotationDeg != 0f
+        val pathA = buildAndroidPath(fingerA, smooth)
+        val pathB = buildAndroidPath(fingerB, smooth)
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(pathA, 0L, safeDur))
+            .addStroke(GestureDescription.StrokeDescription(pathB, 0L, safeDur))
+            .build()
+        return dispatchGestureAwait(gesture, safeDur + 2_000L)
     }
 
     suspend fun swipe(

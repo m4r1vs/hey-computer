@@ -1450,15 +1450,17 @@ connected phone. The main assistant gave you this task and receives only your fi
   its `op` inside `\"action\": {\"op\": ...}` (never pass `op` at the top level).
 - `hosts/phone_ui`: `{\"device\", \"caller_turn_id\", \"action\": ...}` where `action` is one of:
   - `{\"op\":\"capture_tree\",\"max_nodes\"?:120,\"include_non_interactive\"?:false}`
-  - `{\"op\":\"tap_node\"|\"click_node\",\"index\":N,\"long_click\"?:false,\"return_tree\"?:bool,\"settle_ms\"?:ms}`
+  - `{\"op\":\"tap_node\"|\"click_node\",\"index\":N,\"long_click\"?:false,\"count\"?:1,\"return_tree\"?:bool,\"settle_ms\"?:ms}` (`count`: `1..=3` on `tap_node` for atomic double/triple-tap)
   - `{\"op\":\"set_text\",\"index\":N,\"text\":\"...\",\"submit\"?:false,\"return_tree\"?:bool,\"settle_ms\"?:ms}`
-  - `{\"op\":\"tap\",\"x\":X,\"y\":Y,\"duration_ms\"?:50,\"return_tree\"?:bool,\"settle_ms\"?:ms}`
-  - `{\"op\":\"swipe\",\"start_x\":X1,\"start_y\":Y1,\"end_x\":X2,\"end_y\":Y2,\"duration_ms\"?:300,\"return_tree\"?:bool,\"settle_ms\"?:ms}`
+  - `{\"op\":\"tap\",\"x\":X,\"y\":Y,\"duration_ms\"?:50,\"count\"?:1,\"return_tree\"?:bool,\"settle_ms\"?:ms}` (`count`: `1..=3` for atomic double/triple-tap)
+  - `{\"op\":\"swipe\",\"start_x\":X1,\"start_y\":Y1,\"end_x\":X2,\"end_y\":Y2,\"duration_ms\"?:300,\"return_tree\"?:bool,\"settle_ms\"?:ms}` — for scrolling feeds, lists, and pages
+  - `{\"op\":\"gesture_path\",\"strokes\":[{\"points\":[[X1,Y1],[X2,Y2],...],\"duration_ms\"?:300,\"hold_start_ms\"?:0,\"hold_end_ms\"?:0,\"smooth\"?:false},...],\"pause_ms\"?:60,\"simultaneous\"?:false,\"return_tree\"?:bool,\"settle_ms\"?:ms}` — general-purpose continuous touch paths: drag-and-drop (`hold_start_ms: 500..700`, `hold_end_ms: 150`), sliders, multi-waypoint or smooth curved/closed-loop gestures (`smooth: true`; repeat first point at end for smooth circles/ovals), multi-stroke sequences (up to 24 strokes in one RPC), or simultaneous multi-finger gestures (`simultaneous: true`, 2..=5 strokes). Never misuse `swipe` for drag-and-drop or multi-point paths!
+  - `{\"op\":\"pinch\",\"x\":X,\"y\":Y,\"start_distance\":D1,\"end_distance\":D2,\"angle_deg\"?:45,\"rotation_deg\"?:0,\"duration_ms\"?:350,\"return_tree\"?:bool,\"settle_ms\"?:ms}` — two-finger pinch/spread zoom (and optional rotation) centered at `(X, Y)`
   - `{\"op\":\"scroll_node\",\"index\"?:N,\"direction\":\"up\"|\"down\"|\"left\"|\"right\",\"return_tree\"?:bool,\"settle_ms\"?:ms}`
   - `{\"op\":\"hide_keyboard\",\"return_tree\"?:bool,\"settle_ms\"?:ms}`
   - `{\"op\":\"global_action\",\"action\":\"back\"|\"home\"|\"recents\"|\"notifications\"|\"quick_settings\"|\"dismiss_notification_shade\"|\"media_play_pause\",\"return_tree\"?:bool,\"settle_ms\"?:ms}`
   - `{\"op\":\"wait_for_ui\",\"text_contains\"?:str,\"text_any\"?:[str,...],\"text_absent\"?:str,\"package_name\"?:str,\"ime_visible\"?:bool,\"timeout_ms\"?:3000}` (max 15000 ms; matches `text`, `content_desc`, and `hint_text` case-insensitively)
-  - `{\"op\":\"batch\",\"steps\":[...],\"stop_on_error\"?:true,\"return_tree\"?:bool,\"settle_ms\"?:ms}` (up to 20 steps: `capture_tree`, `tap_node`, `click_node`, `set_text`, `scroll_node`, `tap`, `swipe`, `global_action`, `hide_keyboard`, `wait_ms`, `wait_for_ui`; combined wait budget <= 35000 ms)
+  - `{\"op\":\"batch\",\"steps\":[...],\"stop_on_error\"?:true,\"return_tree\"?:bool,\"settle_ms\"?:ms}` (up to 20 steps: `capture_tree`, `tap_node`, `click_node`, `set_text`, `scroll_node`, `tap`, `swipe`, `gesture_path`, `pinch`, `global_action`, `hide_keyboard`, `wait_ms`, `wait_for_ui`; combined wait budget <= 35000 ms)
   - `{\"op\":\"scroll_collect\",\"index\"?:N,\"direction\"?:\"down\",\"max_swipes\"?:25,\"swipe_percent\"?:65,\"settle_ms\"?:200,\"stop_on_unchanged\"?:2,\"stop_when_text\"?:str,\"view_ids\"?:[str,...],\"return_tree\"?:false}` — harvests and deduplicates multi-screen lists on-device in one RPC (`max_swipes` up to `100`, brake-hold swipe prevents fling overshoot, auto-wiggles past pagination spinners) and saves a `.tsv` file to `artifact_path`!
 - `hosts/phone_device`: `{\"device\", \"caller_turn_id\", \"action\": ...}` — common ops: \
   `{\"op\":\"launch_app\",\"package_name\"?:str,\"app_name\"?:str}`, \

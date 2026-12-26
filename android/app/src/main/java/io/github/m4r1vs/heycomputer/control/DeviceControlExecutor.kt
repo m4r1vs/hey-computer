@@ -465,13 +465,7 @@ class DeviceControlExecutor(
             !appName.isNullOrBlank() -> {
                 val needle = appName.trim()
                 val allApps = queryLaunchableApps(null)
-                val exact = allApps.firstOrNull { (label, pkg) ->
-                    label.equals(needle, ignoreCase = true) || pkg.equals(needle, ignoreCase = true)
-                }
-                val partial = allApps.firstOrNull { (label, pkg) ->
-                    label.contains(needle, ignoreCase = true) || pkg.contains(needle, ignoreCase = true)
-                }
-                (exact ?: partial)?.second
+                AppMatcher.bestMatch(needle, allApps)?.second
                     ?: return Result.failure(NoSuchElementException("No launchable app found matching '$needle'"))
             }
             else -> return Result.failure(IllegalArgumentException("Provide packageName or appName"))
@@ -617,10 +611,7 @@ class DeviceControlExecutor(
             val pkg = info.activityInfo?.packageName ?: continue
             if (!seen.add(pkg)) continue
             val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(pkg)
-            if (needle == null ||
-                label.contains(needle, ignoreCase = true) ||
-                pkg.contains(needle, ignoreCase = true)
-            ) {
+            if (needle == null || AppMatcher.matches(needle, label, pkg)) {
                 results.add(label to pkg)
             }
         }

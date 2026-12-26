@@ -57,11 +57,11 @@ pub use crate::config::{INTERNAL_HOSTS_MCP_SERVER, INTERNAL_THREADS_MCP_SERVER};
 use crate::ipc;
 use crate::node::files;
 use crate::protocol::{
-    ACTOR_ENV, Actor, Base64Data, HostAskOutcome, MAX_HOST_ASK_WAIT_SECS, MAX_HOST_FILE_BYTES,
-    MAX_PHONE_TASK_WAIT_SECS, MAX_PHONE_UI_BATCH_STEPS, MAX_PROMPT_TEXT_BYTES, McpOAuthWarning,
-    McpOAuthWarningKind, NotifyKind, PhoneClockAction, PhoneDeviceAction, PhoneNotificationAction,
-    PhoneTaskStatus, PhoneUiAction, PhoneUiStep, QuestionKind, Reply, Request, WidgetSpec,
-    actor_env_value,
+    ACTOR_ENV, Actor, Base64Data, GestureStroke, HostAskOutcome, MAX_HOST_ASK_WAIT_SECS,
+    MAX_HOST_FILE_BYTES, MAX_PHONE_TASK_WAIT_SECS, MAX_PHONE_UI_BATCH_STEPS, MAX_PROMPT_TEXT_BYTES,
+    McpOAuthWarning, McpOAuthWarningKind, NotifyKind, PhoneClockAction, PhoneDeviceAction,
+    PhoneNotificationAction, PhoneTaskStatus, PhoneUiAction, PhoneUiStep, QuestionKind, Reply,
+    Request, WidgetSpec, actor_env_value,
 };
 
 /// Name of the internal stdio MCP server exposing `show_widget` and
@@ -1708,16 +1708,265 @@ const MAX_SCROLL_COLLECT_INLINE_ROWS: usize = 30;
 const MAX_SCROLL_COLLECT_INLINE_BYTES: usize = 3_000;
 const SCROLL_COLLECT_PREVIEW_EDGE: usize = 8;
 
+const MAX_GESTURE_PATH_STROKES: usize = 24;
+const MAX_SIMULTANEOUS_GESTURE_STROKES: usize = 5;
+const MIN_GESTURE_STROKE_POINTS: usize = 2;
+const MAX_GESTURE_STROKE_POINTS: usize = 64;
+const MAX_GESTURE_TOTAL_POINTS: usize = 512;
+const MIN_GESTURE_DURATION_MS: u32 = 20;
+const MAX_GESTURE_DURATION_MS: u32 = 5_000;
+const DEFAULT_GESTURE_DURATION_MS: u32 = 300;
+const MAX_GESTURE_HOLD_START_MS: u32 = 3_000;
+const MAX_GESTURE_HOLD_END_MS: u32 = 2_000;
+const MAX_GESTURE_PAUSE_MS: u32 = 2_000;
+const DEFAULT_GESTURE_PAUSE_MS: u32 = 60;
+const MAX_GESTURE_PATH_BUDGET_MS: u64 = 30_000;
+const MIN_PINCH_DISTANCE_PX: u32 = 20;
+const MAX_PINCH_DISTANCE_PX: u32 = 2_000;
+const MIN_PINCH_DURATION_MS: u32 = 50;
+const MAX_PINCH_DURATION_MS: u32 = 5_000;
+const DEFAULT_PINCH_DURATION_MS: u32 = 350;
+const MAX_TAP_COUNT: u8 = 3;
+const MAX_MULTI_TAP_DURATION_MS: u32 = 150;
+
+fn validate_tap_count(
+    count: Option<u8>,
+    long_click: Option<bool>,
+    duration_ms: Option<u32>,
+    prefix: &str,
+) -> std::result::Result<(), String> {
+    let Some(c) = count else {
+        return Ok(());
+    };
+    if !(1..=MAX_TAP_COUNT).contains(&c) {
+        return Err(format!(
+            "{prefix}`count` must be between 1 and {MAX_TAP_COUNT}"
+        ));
+    }
+    if c > 1 {
+        if long_click == Some(true) {
+            return Err(format!(
+                "{prefix}`count > 1` cannot be combined with `long_click: true`"
+            ));
+        }
+        if let Some(ms) = duration_ms
+            && ms > MAX_MULTI_TAP_DURATION_MS
+        {
+            return Err(format!(
+                "{prefix}`count > 1` requires `duration_ms` <= {MAX_MULTI_TAP_DURATION_MS}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_gesture_path(
+    strokes: &[GestureStroke],
+    pause_ms: Option<u32>,
+    simultaneous: Option<bool>,
+    settle_ms: Option<u32>,
+    prefix: &str,
+) -> std::result::Result<u64, String> {
+    let is_simultaneous = simultaneous == Some(true);
+    if is_simultaneous {
+        if !(2..=MAX_SIMULTANEOUS_GESTURE_STROKES).contains(&strokes.len()) {
+            return Err(format!(
+                "{prefix}`strokes` must contain between 2 and {MAX_SIMULTANEOUS_GESTURE_STROKES} entries when `simultaneous` is true"
+            ));
+        }
+    } else if strokes.is_empty() || strokes.len() > MAX_GESTURE_PATH_STROKES {
+        return Err(format!(
+            "{prefix}`strokes` must contain between 1 and {MAX_GESTURE_PATH_STROKES} entries"
+        ));
+    }
+
+    if let Some(p) = pause_ms
+        && p > MAX_GESTURE_PAUSE_MS
+    {
+        return Err(format!(
+            "{prefix}`pause_ms` must be between 0 and {MAX_GESTURE_PAUSE_MS}"
+        ));
+    }
+
+    let mut total_points = 0usize;
+    let mut seq_budget_ms = 0u64;
+    let mut max_stroke_ms = 0u64;
+
+    for (idx, stroke) in strokes.iter().enumerate() {
+        if stroke.points.len() < MIN_GESTURE_STROKE_POINTS
+            || stroke.points.len() > MAX_GESTURE_STROKE_POINTS
+        {
+            return Err(format!(
+                "{prefix}stroke {idx}: `points` must contain between {MIN_GESTURE_STROKE_POINTS} and {MAX_GESTURE_STROKE_POINTS} [x, y] pairs"
+            ));
+        }
+        total_points += stroke.points.len();
+        for (p_idx, [x, y]) in stroke.points.iter().enumerate() {
+            if *x < 0 || *y < 0 {
+                return Err(format!(
+                    "{prefix}stroke {idx} point {p_idx}: coordinates must be non-negative"
+                ));
+            }
+        }
+        let duration = stroke.duration_ms.unwrap_or(DEFAULT_GESTURE_DURATION_MS);
+        if !(MIN_GESTURE_DURATION_MS..=MAX_GESTURE_DURATION_MS).contains(&duration) {
+            return Err(format!(
+                "{prefix}stroke {idx}: `duration_ms` must be between {MIN_GESTURE_DURATION_MS} and {MAX_GESTURE_DURATION_MS}"
+            ));
+        }
+        let hold_start = stroke.hold_start_ms.unwrap_or(0);
+        if hold_start > MAX_GESTURE_HOLD_START_MS {
+            return Err(format!(
+                "{prefix}stroke {idx}: `hold_start_ms` must be between 0 and {MAX_GESTURE_HOLD_START_MS}"
+            ));
+        }
+        let hold_end = stroke.hold_end_ms.unwrap_or(0);
+        if hold_end > MAX_GESTURE_HOLD_END_MS {
+            return Err(format!(
+                "{prefix}stroke {idx}: `hold_end_ms` must be between 0 and {MAX_GESTURE_HOLD_END_MS}"
+            ));
+        }
+        if is_simultaneous && (hold_start > 0 || hold_end > 0) {
+            return Err(format!(
+                "{prefix}stroke {idx}: `hold_start_ms`/`hold_end_ms` cannot be used when `simultaneous` is true"
+            ));
+        }
+        let stroke_ms = u64::from(hold_start) + u64::from(duration) + u64::from(hold_end);
+        seq_budget_ms = seq_budget_ms.saturating_add(stroke_ms);
+        max_stroke_ms = max_stroke_ms.max(stroke_ms);
+    }
+
+    if total_points > MAX_GESTURE_TOTAL_POINTS {
+        return Err(format!(
+            "{prefix}total waypoints ({total_points}) exceeds maximum of {MAX_GESTURE_TOTAL_POINTS}"
+        ));
+    }
+
+    let pause = u64::from(pause_ms.unwrap_or(DEFAULT_GESTURE_PAUSE_MS));
+    let gesture_ms = if is_simultaneous {
+        max_stroke_ms
+    } else {
+        seq_budget_ms.saturating_add(pause.saturating_mul((strokes.len() - 1) as u64))
+    };
+    let total_budget_ms = gesture_ms.saturating_add(u64::from(settle_ms.unwrap_or(0)));
+    if total_budget_ms > MAX_GESTURE_PATH_BUDGET_MS {
+        return Err(format!(
+            "{prefix}combined gesture duration ({total_budget_ms} ms) exceeds maximum of {MAX_GESTURE_PATH_BUDGET_MS} ms"
+        ));
+    }
+    Ok(gesture_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_pinch(
+    x: i32,
+    y: i32,
+    start_distance: u32,
+    end_distance: u32,
+    angle_deg: Option<i32>,
+    rotation_deg: Option<i32>,
+    duration_ms: Option<u32>,
+    prefix: &str,
+) -> std::result::Result<u64, String> {
+    if x < 0 || y < 0 {
+        return Err(format!("{prefix}`x` and `y` must be non-negative"));
+    }
+    if !(MIN_PINCH_DISTANCE_PX..=MAX_PINCH_DISTANCE_PX).contains(&start_distance) {
+        return Err(format!(
+            "{prefix}`start_distance` must be between {MIN_PINCH_DISTANCE_PX} and {MAX_PINCH_DISTANCE_PX}"
+        ));
+    }
+    if !(MIN_PINCH_DISTANCE_PX..=MAX_PINCH_DISTANCE_PX).contains(&end_distance) {
+        return Err(format!(
+            "{prefix}`end_distance` must be between {MIN_PINCH_DISTANCE_PX} and {MAX_PINCH_DISTANCE_PX}"
+        ));
+    }
+    if let Some(a) = angle_deg
+        && !(-360..=360).contains(&a)
+    {
+        return Err(format!("{prefix}`angle_deg` must be between -360 and 360"));
+    }
+    let rot = rotation_deg.unwrap_or(0);
+    if !(-180..=180).contains(&rot) {
+        return Err(format!(
+            "{prefix}`rotation_deg` must be between -180 and 180"
+        ));
+    }
+    if start_distance == end_distance && rot == 0 {
+        return Err(format!(
+            "{prefix}`pinch` requires `start_distance != end_distance` or non-zero `rotation_deg`"
+        ));
+    }
+    let dur = duration_ms.unwrap_or(DEFAULT_PINCH_DURATION_MS);
+    if !(MIN_PINCH_DURATION_MS..=MAX_PINCH_DURATION_MS).contains(&dur) {
+        return Err(format!(
+            "{prefix}`duration_ms` must be between {MIN_PINCH_DURATION_MS} and {MAX_PINCH_DURATION_MS}"
+        ));
+    }
+    Ok(u64::from(dur))
+}
+
 fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String> {
     match action {
         PhoneUiAction::ClickNode { settle_ms, .. }
-        | PhoneUiAction::TapNode { settle_ms, .. }
         | PhoneUiAction::SetText { settle_ms, .. }
         | PhoneUiAction::ScrollNode { settle_ms, .. }
-        | PhoneUiAction::Tap { settle_ms, .. }
         | PhoneUiAction::Swipe { settle_ms, .. }
         | PhoneUiAction::GlobalAction { settle_ms, .. }
         | PhoneUiAction::HideKeyboard { settle_ms, .. } => validate_settle_ms(*settle_ms),
+        PhoneUiAction::TapNode {
+            long_click,
+            count,
+            settle_ms,
+            ..
+        } => {
+            validate_tap_count(*count, *long_click, None, "")?;
+            validate_settle_ms(*settle_ms)
+        }
+        PhoneUiAction::Tap {
+            duration_ms,
+            count,
+            settle_ms,
+            ..
+        } => {
+            validate_tap_count(*count, None, *duration_ms, "")?;
+            validate_settle_ms(*settle_ms)
+        }
+        PhoneUiAction::GesturePath {
+            strokes,
+            pause_ms,
+            simultaneous,
+            settle_ms,
+            ..
+        } => {
+            validate_settle_ms(*settle_ms)?;
+            validate_gesture_path(strokes, *pause_ms, *simultaneous, *settle_ms, "")?;
+            Ok(())
+        }
+        PhoneUiAction::Pinch {
+            x,
+            y,
+            start_distance,
+            end_distance,
+            angle_deg,
+            rotation_deg,
+            duration_ms,
+            settle_ms,
+            ..
+        } => {
+            validate_settle_ms(*settle_ms)?;
+            validate_pinch(
+                *x,
+                *y,
+                *start_distance,
+                *end_distance,
+                *angle_deg,
+                *rotation_deg,
+                *duration_ms,
+                "",
+            )?;
+            Ok(())
+        }
         PhoneUiAction::WaitMs { ms } => {
             if !(1..=5_000).contains(ms) {
                 return Err("`ms` must be between 1 and 5000".to_string());
@@ -1786,6 +2035,50 @@ fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String>
                             &prefix,
                         )?;
                         wait_budget_ms = wait_budget_ms.saturating_add(step_wait);
+                    }
+                    PhoneUiStep::TapNode {
+                        long_click, count, ..
+                    } => {
+                        let prefix = format!("step {idx}: ");
+                        validate_tap_count(*count, *long_click, None, &prefix)?;
+                    }
+                    PhoneUiStep::Tap {
+                        duration_ms, count, ..
+                    } => {
+                        let prefix = format!("step {idx}: ");
+                        validate_tap_count(*count, None, *duration_ms, &prefix)?;
+                    }
+                    PhoneUiStep::GesturePath {
+                        strokes,
+                        pause_ms,
+                        simultaneous,
+                    } => {
+                        let prefix = format!("step {idx}: ");
+                        let step_ms =
+                            validate_gesture_path(strokes, *pause_ms, *simultaneous, None, &prefix)?;
+                        wait_budget_ms = wait_budget_ms.saturating_add(step_ms);
+                    }
+                    PhoneUiStep::Pinch {
+                        x,
+                        y,
+                        start_distance,
+                        end_distance,
+                        angle_deg,
+                        rotation_deg,
+                        duration_ms,
+                    } => {
+                        let prefix = format!("step {idx}: ");
+                        let step_ms = validate_pinch(
+                            *x,
+                            *y,
+                            *start_distance,
+                            *end_distance,
+                            *angle_deg,
+                            *rotation_deg,
+                            *duration_ms,
+                            &prefix,
+                        )?;
+                        wait_budget_ms = wait_budget_ms.saturating_add(step_ms);
                     }
                     _ => {}
                 }
@@ -3108,7 +3401,7 @@ fn hosts_tool_schemas() -> Value {
         },
         {
             "name": "phone_ui",
-            "description": "Inspect the accessibility UI tree (returned in compact text with @cx,cy centers and ime=true/false) or execute single/batched UI actions (tap_node, click_node, set_text, scroll_node, tap, swipe, global_action, hide_keyboard, wait_ms, wait_for_ui, batch, scroll_collect) on a connected phone. Prefer `capture_tree` with default `include_non_interactive: false`, `tap_node` for WebView/browser buttons, `batch` with `wait_for_ui` (`text_any`, `text_absent`, `ime_visible`) instead of blind `wait_ms` sleeps, `scroll_collect` for reading/harvesting multi-screen lists (saves a `.tsv` artifact), and `swipe` over `scroll_node` in browsers or RecyclerViews. Never pass `op: \"screenshot\"` here — use `phone_screenshot` instead (interactive human threads only).",
+            "description": "Inspect the accessibility UI tree (returned in compact text with @cx,cy centers and ime=true/false) or execute single/batched UI actions (tap_node, click_node, set_text, scroll_node, tap, swipe, gesture_path, pinch, global_action, hide_keyboard, wait_ms, wait_for_ui, batch, scroll_collect) on a connected phone. Prefer `capture_tree` with default `include_non_interactive: false`, `tap_node` for WebView/browser buttons (with `count: 2` for double-tap), `gesture_path` for drag-and-drop (`hold_start_ms`/`hold_end_ms`), sliders, curved or multi-waypoint paths (`smooth: true`), multi-stroke sequences, or simultaneous multi-finger touch, `pinch` for two-finger zoom/rotate, `batch` with `wait_for_ui` (`text_any`, `text_absent`, `ime_visible`) instead of blind `wait_ms` sleeps, `scroll_collect` for reading/harvesting multi-screen lists (saves a `.tsv` artifact), and `swipe` over `scroll_node` in browsers or RecyclerViews. Never pass `op: \"screenshot\"` here — use `phone_screenshot` instead (interactive human threads only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6603,6 +6896,7 @@ mod tests {
                     x: 100,
                     y: 250,
                     duration_ms: Some(60),
+                    count: None,
                     return_tree: None,
                     settle_ms: None,
                 },
@@ -7740,6 +8034,130 @@ mod tests {
                 })
             )
             .is_ok()
+        );
+
+        // gesture_path validation: drag-and-drop with holds, smooth closed loop, simultaneous, bounds.
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({
+                    "action": {
+                        "op": "gesture_path",
+                        "strokes": [
+                            { "points": [[300, 1400], [300, 600]], "hold_start_ms": 600, "duration_ms": 400, "hold_end_ms": 200 },
+                            { "points": [[540, 1000], [620, 1080], [540, 1160], [460, 1080], [540, 1000]], "smooth": true, "duration_ms": 450 }
+                        ],
+                        "pause_ms": 50,
+                        "return_tree": true
+                    }
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "gesture_path", "strokes": [] } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "gesture_path", "strokes": [{ "points": [[100, 100]] }] } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "gesture_path", "strokes": [{ "points": [[-1, 100], [200, 200]] }] } })
+            )
+            .is_err()
+        );
+        // simultaneous requires 2..=5 strokes and no start/end holds.
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "gesture_path", "simultaneous": true, "strokes": [{ "points": [[10, 10], [20, 20]] }] } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({
+                    "action": {
+                        "op": "gesture_path",
+                        "simultaneous": true,
+                        "strokes": [
+                            { "points": [[100, 500], [100, 300]], "hold_start_ms": 200 },
+                            { "points": [[300, 500], [300, 300]] }
+                        ]
+                    }
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({
+                    "action": {
+                        "op": "gesture_path",
+                        "simultaneous": true,
+                        "strokes": [
+                            { "points": [[100, 500], [100, 300]], "duration_ms": 300 },
+                            { "points": [[300, 500], [300, 300]], "duration_ms": 300 }
+                        ]
+                    }
+                })
+            )
+            .is_ok()
+        );
+        // pinch validation.
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "pinch", "x": 540, "y": 1200, "start_distance": 200, "end_distance": 600 } })
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "pinch", "x": 540, "y": 1200, "start_distance": 200, "end_distance": 200 } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "pinch", "x": 540, "y": 1200, "start_distance": 200, "end_distance": 200, "rotation_deg": 45 } })
+            )
+            .is_ok()
+        );
+        // multi-tap count validation.
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "tap", "x": 540, "y": 1200, "count": 2 } })
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "tap_node", "index": 3, "count": 2, "long_click": true } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "tap", "x": 540, "y": 1200, "count": 4 } })
+            )
+            .is_err()
         );
     }
 

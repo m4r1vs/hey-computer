@@ -39,7 +39,10 @@ description: Controls the user's connected Android phone — alarms, timers, sto
    - Type + submit + wait for any outcome:
      `{"op":"batch","steps":[{"op":"set_text","index":16,"text":"answer","submit":false},{"op":"wait_ms","ms":100},{"op":"tap_node","index":17},{"op":"wait_for_ui","text_any":["Success","Error","Try again"],"timeout_ms":8000}]}`
    - Don't combine a trailing `wait_for_ui`/`capture_tree` step with `return_tree: true` (the step already returns the tree).
-4. **Single mutating ops:** Pass `return_tree: true` (and optional `settle_ms`) on `tap_node`, `tap`, `click_node`, `set_text`, `scroll_node`, `swipe`, `global_action`, or `hide_keyboard` to receive the updated screen tree without a second tool call.
+4. **Single mutating ops & general-purpose gestures:**
+   - Pass `return_tree: true` (and optional `settle_ms`) on `tap_node`, `tap`, `click_node`, `set_text`, `scroll_node`, `swipe`, `gesture_path`, `pinch`, `global_action`, or `hide_keyboard` to receive the updated screen tree without a second tool call.
+   - Use **`gesture_path`** (not `swipe`) for **drag-and-drop** (`hold_start_ms: 500..700` to pick up, `hold_end_ms: 150` to settle on the drop target), **sliders**, **curved or closed-loop paths** (`smooth: true`, repeating the first `[x, y]` at the end for smooth circles/ovals), **multi-stroke sequences** (up to 24 strokes in one RPC), or **simultaneous multi-finger touch** (`simultaneous: true`, 2..=5 fingers). Keep `swipe` / `scroll_collect` for scrolling feeds and lists.
+   - Use **`pinch`** (`x`, `y`, `start_distance`, `end_distance`, optional `rotation_deg`) for two-finger zoom/rotate on maps, photos, PDFs, or canvases, and **`count: 2`** on `tap` / `tap_node` for atomic double-tap.
 5. **WebView / browser & RecyclerView reliability:**
    - Prefer `tap_node(index)` (touch gesture at node center) over `click_node` on web pages (Brave/Chrome), where JS handlers can ignore accessibility `ACTION_CLICK`.
    - Prefer `swipe` (or `scroll_collect`) over `scroll_node` inside browsers (Brave/Chrome) and Android `RecyclerView`s — `ACTION_SCROLL` can overshoot multiple screens or hide the WebView accessibility tree.

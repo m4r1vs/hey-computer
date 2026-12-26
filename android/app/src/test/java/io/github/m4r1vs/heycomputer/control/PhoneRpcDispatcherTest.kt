@@ -4,6 +4,8 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.wire.Actor
 import io.github.m4r1vs.heycomputer.wire.DeviceRole
+import io.github.m4r1vs.heycomputer.wire.GesturePoint
+import io.github.m4r1vs.heycomputer.wire.GestureStroke
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.NodeCapabilities
 import io.github.m4r1vs.heycomputer.wire.NodeErrorCode
@@ -673,6 +675,63 @@ class PhoneRpcDispatcherTest {
         assertEquals(listOf(listOf("eve", "Eve Display", "Following")), flatRows)
     }
 
+    @Test
+    fun gesturePathEnforcesHumanTurnGateAndDispatchesHandler() = runTest {
+        val dispatcherScope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val handler = RecordingPhoneActionHandler()
+        val results = mutableListOf<Pair<String, NodeRpcResult>>()
+        val dispatcher = PhoneRpcDispatcher(
+            scope = dispatcherScope,
+            connectionState = MutableStateFlow<WsConnectionState>(
+                WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+            ),
+            enrollmentState = MutableStateFlow(
+                EnrollmentState(deviceId = "dev-1", remoteControlEnabled = true),
+            ),
+            isAccessibilityConnected = MutableStateFlow(true),
+            isNotificationListenerConnected = MutableStateFlow(false),
+            isKeyguardLocked = { false },
+            sendPresence = { true },
+            sendRpcResponse = { id, res -> results += id to res; true },
+            actionHandler = handler,
+            monitor = monitor(dispatcherScope),
+        )
+        val gesture = PhoneUiAction.GesturePath(
+            strokes = listOf(
+                GestureStroke(
+                    points = listOf(GesturePoint(200, 1000), GesturePoint(800, 1000)),
+                    holdStartMs = 500,
+                    durationMs = 300,
+                    holdEndMs = 150,
+                ),
+            ),
+        )
+        // Non-human lane must be rejected (SEC-4).
+        dispatcher.handleRpc(
+            "rpc-deny",
+            NodeRpc.PhoneUi(
+                action = gesture,
+                auth = NodeExecAuth(turnId = 10L, conversationId = 1L, actor = Actor.AUTOMATED, lane = Lane.AUTOMATED),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(NodeErrorCode.UNAUTHORIZED_LANE, (results.last().second as NodeRpcResult.Error).code)
+        assertTrue(handler.calls.isEmpty())
+
+        // Human thread turn executes handleUiGesturePath.
+        dispatcher.handleRpc(
+            "rpc-ok",
+            NodeRpc.PhoneUi(
+                action = gesture,
+                auth = NodeExecAuth(turnId = 11L, conversationId = 2L, actor = Actor.HUMAN, lane = Lane.THREAD),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(results.last().second is NodeRpcResult.PhoneJson)
+        assertEquals(listOf("ui_gesture_path:1"), handler.calls)
+        dispatcherScope.cancel()
+    }
+
     private fun monitor(scope: CoroutineScope) = PhoneControlMonitor(
         scope = scope,
         follow = { emptyFlow() },
@@ -721,6 +780,22 @@ class PhoneRpcDispatcherTest {
         ): NodeRpcResult {
             calls += "ui_scroll_collect:${action.maxSwipes ?: 20}"
             return NodeRpcResult.PhoneJson(buildJsonObject { put("scroll_collect", true) })
+        }
+
+        override suspend fun handleUiGesturePath(
+            action: PhoneUiAction.GesturePath,
+            isStopped: () -> Boolean,
+            onStroke: (
+                primary: List<ScreenPoint>,
+                secondary: List<ScreenPoint>?,
+                holdStartMs: Int,
+                durationMs: Int,
+                holdEndMs: Int,
+                isFirst: Boolean,
+            ) -> Unit,
+        ): NodeRpcResult {
+            calls += "ui_gesture_path:${action.strokes.size}"
+            return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
         }
 
         override suspend fun handleClipboardCopy(text: String): NodeRpcResult {

@@ -22,6 +22,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -1691,6 +1692,53 @@ enum class PhoneGlobalAction {
     MEDIA_PLAY_PAUSE,
 }
 
+@Serializable(with = GesturePointSerializer::class)
+data class GesturePoint(
+    val x: Int,
+    val y: Int,
+)
+
+object GesturePointSerializer : KSerializer<GesturePoint> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("GesturePoint")
+
+    override fun deserialize(decoder: Decoder): GesturePoint {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("GesturePointSerializer requires a JSON decoder")
+        val arr = jsonDecoder.decodeJsonElement().jsonArray
+        if (arr.size != 2) {
+            throw SerializationException("GesturePoint requires [x, y] with 2 elements, got ${arr.size}")
+        }
+        val x = arr[0].jsonPrimitive.content.toIntOrNull()
+            ?: throw SerializationException("GesturePoint x must be an integer")
+        val y = arr[1].jsonPrimitive.content.toIntOrNull()
+            ?: throw SerializationException("GesturePoint y must be an integer")
+        return GesturePoint(x = x, y = y)
+    }
+
+    override fun serialize(encoder: Encoder, value: GesturePoint) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("GesturePointSerializer requires a JSON encoder")
+        jsonEncoder.encodeJsonElement(
+            buildJsonArray {
+                add(JsonPrimitive(value.x))
+                add(JsonPrimitive(value.y))
+            },
+        )
+    }
+}
+
+@Serializable
+data class GestureStroke(
+    val points: List<GesturePoint>,
+    @SerialName("duration_ms")
+    val durationMs: Int? = null,
+    @SerialName("hold_start_ms")
+    val holdStartMs: Int? = null,
+    @SerialName("hold_end_ms")
+    val holdEndMs: Int? = null,
+    val smooth: Boolean? = null,
+)
+
 @Serializable(with = PhoneUiStepSerializer::class)
 sealed interface PhoneUiStep {
     @Serializable
@@ -1713,6 +1761,7 @@ sealed interface PhoneUiStep {
         val index: Int,
         @SerialName("long_click")
         val longClick: Boolean? = null,
+        val count: Int? = null,
     ) : PhoneUiStep
 
     @Serializable
@@ -1734,6 +1783,7 @@ sealed interface PhoneUiStep {
         val y: Int,
         @SerialName("duration_ms")
         val durationMs: Int? = null,
+        val count: Int? = null,
     ) : PhoneUiStep
 
     @Serializable
@@ -1746,6 +1796,30 @@ sealed interface PhoneUiStep {
         val endX: Int,
         @SerialName("end_y")
         val endY: Int,
+        @SerialName("duration_ms")
+        val durationMs: Int? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class GesturePath(
+        val strokes: List<GestureStroke>,
+        @SerialName("pause_ms")
+        val pauseMs: Int? = null,
+        val simultaneous: Boolean? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class Pinch(
+        val x: Int,
+        val y: Int,
+        @SerialName("start_distance")
+        val startDistance: Int,
+        @SerialName("end_distance")
+        val endDistance: Int,
+        @SerialName("angle_deg")
+        val angleDeg: Int? = null,
+        @SerialName("rotation_deg")
+        val rotationDeg: Int? = null,
         @SerialName("duration_ms")
         val durationMs: Int? = null,
     ) : PhoneUiStep
@@ -1794,6 +1868,8 @@ object PhoneUiStepSerializer : KSerializer<PhoneUiStep> {
             "scroll_node" -> InboundJson.decodeFromJsonElement(PhoneUiStep.ScrollNode.serializer(), obj)
             "tap" -> InboundJson.decodeFromJsonElement(PhoneUiStep.Tap.serializer(), obj)
             "swipe" -> InboundJson.decodeFromJsonElement(PhoneUiStep.Swipe.serializer(), obj)
+            "gesture_path" -> InboundJson.decodeFromJsonElement(PhoneUiStep.GesturePath.serializer(), obj)
+            "pinch" -> InboundJson.decodeFromJsonElement(PhoneUiStep.Pinch.serializer(), obj)
             "global_action" -> InboundJson.decodeFromJsonElement(PhoneUiStep.GlobalAction.serializer(), obj)
             "hide_keyboard" -> PhoneUiStep.HideKeyboard
             "wait_ms" -> InboundJson.decodeFromJsonElement(PhoneUiStep.WaitMs.serializer(), obj)
@@ -1817,6 +1893,7 @@ object PhoneUiStepSerializer : KSerializer<PhoneUiStep> {
             is PhoneUiStep.TapNode -> withTag("op", "tap_node", buildJsonObject {
                 put("index", value.index)
                 value.longClick?.let { put("long_click", it) }
+                value.count?.let { put("count", it) }
             })
             is PhoneUiStep.SetText -> withTag("op", "set_text", buildJsonObject {
                 put("index", value.index)
@@ -1831,12 +1908,34 @@ object PhoneUiStepSerializer : KSerializer<PhoneUiStep> {
                 put("x", value.x)
                 put("y", value.y)
                 value.durationMs?.let { put("duration_ms", it) }
+                value.count?.let { put("count", it) }
             })
             is PhoneUiStep.Swipe -> withTag("op", "swipe", buildJsonObject {
                 put("start_x", value.startX)
                 put("start_y", value.startY)
                 put("end_x", value.endX)
                 put("end_y", value.endY)
+                value.durationMs?.let { put("duration_ms", it) }
+            })
+            is PhoneUiStep.GesturePath -> withTag("op", "gesture_path", buildJsonObject {
+                put(
+                    "strokes",
+                    buildJsonArray {
+                        for (stroke in value.strokes) {
+                            add(OutboundJson.encodeToJsonElement(GestureStroke.serializer(), stroke))
+                        }
+                    },
+                )
+                value.pauseMs?.let { put("pause_ms", it) }
+                value.simultaneous?.let { put("simultaneous", it) }
+            })
+            is PhoneUiStep.Pinch -> withTag("op", "pinch", buildJsonObject {
+                put("x", value.x)
+                put("y", value.y)
+                put("start_distance", value.startDistance)
+                put("end_distance", value.endDistance)
+                value.angleDeg?.let { put("angle_deg", it) }
+                value.rotationDeg?.let { put("rotation_deg", it) }
                 value.durationMs?.let { put("duration_ms", it) }
             })
             is PhoneUiStep.GlobalAction -> withTag("op", "global_action", buildJsonObject {
@@ -1887,6 +1986,7 @@ sealed interface PhoneUiAction {
         val index: Int,
         @SerialName("long_click")
         val longClick: Boolean? = null,
+        val count: Int? = null,
         @SerialName("return_tree")
         val returnTree: Boolean? = null,
         @SerialName("settle_ms")
@@ -1920,6 +2020,7 @@ sealed interface PhoneUiAction {
         val y: Int,
         @SerialName("duration_ms")
         val durationMs: Int? = null,
+        val count: Int? = null,
         @SerialName("return_tree")
         val returnTree: Boolean? = null,
         @SerialName("settle_ms")
@@ -1936,6 +2037,38 @@ sealed interface PhoneUiAction {
         val endX: Int,
         @SerialName("end_y")
         val endY: Int,
+        @SerialName("duration_ms")
+        val durationMs: Int? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+    ) : PhoneUiAction
+
+    @Serializable
+    data class GesturePath(
+        val strokes: List<GestureStroke>,
+        @SerialName("pause_ms")
+        val pauseMs: Int? = null,
+        val simultaneous: Boolean? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+    ) : PhoneUiAction
+
+    @Serializable
+    data class Pinch(
+        val x: Int,
+        val y: Int,
+        @SerialName("start_distance")
+        val startDistance: Int,
+        @SerialName("end_distance")
+        val endDistance: Int,
+        @SerialName("angle_deg")
+        val angleDeg: Int? = null,
+        @SerialName("rotation_deg")
+        val rotationDeg: Int? = null,
         @SerialName("duration_ms")
         val durationMs: Int? = null,
         @SerialName("return_tree")
@@ -2036,6 +2169,8 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
             "scroll_node" -> InboundJson.decodeFromJsonElement(PhoneUiAction.ScrollNode.serializer(), obj)
             "tap" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Tap.serializer(), obj)
             "swipe" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Swipe.serializer(), obj)
+            "gesture_path" -> InboundJson.decodeFromJsonElement(PhoneUiAction.GesturePath.serializer(), obj)
+            "pinch" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Pinch.serializer(), obj)
             "global_action" -> InboundJson.decodeFromJsonElement(PhoneUiAction.GlobalAction.serializer(), obj)
             "hide_keyboard" -> InboundJson.decodeFromJsonElement(PhoneUiAction.HideKeyboard.serializer(), obj)
             "wait_ms" -> InboundJson.decodeFromJsonElement(PhoneUiAction.WaitMs.serializer(), obj)
@@ -2064,6 +2199,7 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
             is PhoneUiAction.TapNode -> withTag("op", "tap_node", buildJsonObject {
                 put("index", value.index)
                 value.longClick?.let { put("long_click", it) }
+                value.count?.let { put("count", it) }
                 value.returnTree?.let { put("return_tree", it) }
                 value.settleMs?.let { put("settle_ms", it) }
             })
@@ -2084,6 +2220,7 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
                 put("x", value.x)
                 put("y", value.y)
                 value.durationMs?.let { put("duration_ms", it) }
+                value.count?.let { put("count", it) }
                 value.returnTree?.let { put("return_tree", it) }
                 value.settleMs?.let { put("settle_ms", it) }
             })
@@ -2092,6 +2229,31 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
                 put("start_y", value.startY)
                 put("end_x", value.endX)
                 put("end_y", value.endY)
+                value.durationMs?.let { put("duration_ms", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
+            })
+            is PhoneUiAction.GesturePath -> withTag("op", "gesture_path", buildJsonObject {
+                put(
+                    "strokes",
+                    buildJsonArray {
+                        for (stroke in value.strokes) {
+                            add(OutboundJson.encodeToJsonElement(GestureStroke.serializer(), stroke))
+                        }
+                    },
+                )
+                value.pauseMs?.let { put("pause_ms", it) }
+                value.simultaneous?.let { put("simultaneous", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
+            })
+            is PhoneUiAction.Pinch -> withTag("op", "pinch", buildJsonObject {
+                put("x", value.x)
+                put("y", value.y)
+                put("start_distance", value.startDistance)
+                put("end_distance", value.endDistance)
+                value.angleDeg?.let { put("angle_deg", it) }
+                value.rotationDeg?.let { put("rotation_deg", it) }
                 value.durationMs?.let { put("duration_ms", it) }
                 value.returnTree?.let { put("return_tree", it) }
                 value.settleMs?.let { put("settle_ms", it) }

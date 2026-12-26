@@ -1678,12 +1678,14 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
             PhoneUiAction::TapNode {
                 index,
                 long_click,
+                count,
                 return_tree,
                 ..
             } => serde_json::json!({
                 "op": "tap_node",
                 "index": index,
                 "long_click": long_click,
+                "count": count,
                 "return_tree": return_tree,
             }),
             PhoneUiAction::SetText {
@@ -1712,11 +1714,13 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
             }),
             PhoneUiAction::Tap {
                 duration_ms,
+                count,
                 return_tree,
                 ..
             } => serde_json::json!({
                 "op": "tap",
                 "duration_ms": duration_ms,
+                "count": count,
                 "return_tree": return_tree,
             }),
             PhoneUiAction::Swipe {
@@ -1725,6 +1729,35 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
                 ..
             } => serde_json::json!({
                 "op": "swipe",
+                "duration_ms": duration_ms,
+                "return_tree": return_tree,
+            }),
+            PhoneUiAction::GesturePath {
+                strokes,
+                pause_ms,
+                simultaneous,
+                return_tree,
+                ..
+            } => serde_json::json!({
+                "op": "gesture_path",
+                "stroke_count": strokes.len(),
+                "point_count": strokes.iter().map(|s| s.points.len()).sum::<usize>(),
+                "pause_ms": pause_ms,
+                "simultaneous": simultaneous,
+                "return_tree": return_tree,
+            }),
+            PhoneUiAction::Pinch {
+                start_distance,
+                end_distance,
+                rotation_deg,
+                duration_ms,
+                return_tree,
+                ..
+            } => serde_json::json!({
+                "op": "pinch",
+                "start_distance": start_distance,
+                "end_distance": end_distance,
+                "rotation_deg": rotation_deg,
                 "duration_ms": duration_ms,
                 "return_tree": return_tree,
             }),

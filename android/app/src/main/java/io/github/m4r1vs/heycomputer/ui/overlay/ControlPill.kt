@@ -102,7 +102,15 @@ internal fun ControlPill(
     LaunchedEffect(current.step, place) {
         asideTarget = when (current.deed) {
             PhoneDeed.THINKING, PhoneDeed.LOOKING, PhoneDeed.STOPPED -> 0f
-            else -> place.asideOffsetFor(listOfNotNull(current.target, current.end).map { Offset(it.x, it.y) })
+            else -> {
+                val spots = buildList {
+                    current.target?.let { add(Offset(it.x, it.y)) }
+                    current.end?.let { add(Offset(it.x, it.y)) }
+                    current.path?.forEach { add(Offset(it.x, it.y)) }
+                    current.secondaryPath?.forEach { add(Offset(it.x, it.y)) }
+                }
+                place.asideOffsetFor(spots)
+            }
         }
     }
     LaunchedEffect(asideTarget) { motion.aside.animateTo(asideTarget, asideSpec) }
@@ -287,8 +295,8 @@ private fun lookOf(control: PhoneControl, eyes: Offset, toolAt: () -> Offset?): 
         PhoneDeed.THINKING -> Offset(0.6f, -0.8f)
         PhoneDeed.STOPPED -> Offset.Zero
         PhoneDeed.LOOKING -> LOOKING_SCAN_GAZES[scanIndex]
-        PhoneDeed.SCROLLING, PhoneDeed.TAPPING, PhoneDeed.TYPING, PhoneDeed.OPENING,
-        PhoneDeed.NAVIGATING,
+        PhoneDeed.SCROLLING, PhoneDeed.DRAGGING, PhoneDeed.ZOOMING, PhoneDeed.TAPPING,
+        PhoneDeed.TYPING, PhoneDeed.OPENING, PhoneDeed.NAVIGATING,
         -> Offset(0f, 0.9f)
     }
 }
