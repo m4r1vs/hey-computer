@@ -1,0 +1,319 @@
+/* ==========================================================================
+   What turn.js draws. The colors are the variables of viewer.css; a viewer
+   sets the --hc-turn-* ones for its own surfaces and font.
+   ========================================================================== */
+
+:root {
+  --hc-turn-font: inherit;
+  --hc-turn-surface: rgba(var(--tertiary-bg-color), 0.72);
+  --hc-turn-highlight: none;
+}
+
+.hc-prompt,
+.hc-progress,
+.hc-question {
+  font-family: var(--hc-turn-font);
+}
+
+/* Prompt */
+.hc-prompt {
+  align-self: flex-end;
+  max-width: min(78%, 34rem);
+  padding: 0.6rem 0.95rem;
+  border-radius: 18px;
+  background-color: var(--hc-turn-surface);
+  box-shadow: var(--hc-turn-highlight);
+}
+
+.hc-prompt-text {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.42;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgb(var(--primary-text-color));
+}
+
+/* Progress */
+.hc-progress {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.hc-progress[hidden],
+.hc-steps-list[hidden] {
+  display: none;
+}
+
+.hc-wave {
+  display: block;
+  width: 100%;
+  color: rgb(var(--primary-color));
+}
+
+.hc-steps {
+  max-width: 100%;
+  border-radius: 14px;
+  background-color: var(--hc-turn-surface);
+  box-shadow: var(--hc-turn-highlight);
+  overflow: hidden;
+  transition: border-radius 200ms ease;
+}
+
+.hc-steps.is-open {
+  width: 100%;
+  border-radius: 20px;
+}
+
+.hc-steps-button {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  width: 100%;
+  min-height: 28px;
+  padding: 5px 8px 5px 12px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: start;
+  color: rgb(var(--secondary-text-color));
+  cursor: pointer;
+}
+
+.hc-steps-button:disabled {
+  padding-inline-end: 12px;
+  cursor: default;
+}
+
+.hc-steps-button:not(:disabled):hover {
+  background-color: rgba(var(--primary-text-color), 0.05);
+}
+
+.hc-steps.is-running .hc-steps-button {
+  color: rgb(var(--primary-color));
+}
+
+.hc-steps-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hc-steps-chevron {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: rgb(var(--secondary-text-color));
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 200ms ease;
+}
+
+.hc-steps-button:disabled .hc-steps-chevron {
+  display: none;
+}
+
+.hc-steps.is-open .hc-steps-chevron {
+  transform: rotate(180deg);
+}
+
+.hc-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 12px 12px;
+  list-style: none;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: rgb(var(--secondary-text-color));
+}
+
+.hc-step {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.hc-step::before {
+  content: "";
+  flex: none;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background-color: rgb(var(--primary-color));
+  transform: translateY(-0.2em);
+}
+
+.hc-step-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hc-step-time {
+  flex: none;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  color: rgb(var(--muted-text-color));
+}
+
+/* Question */
+.hc-question {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 1rem 1.1rem 1.1rem;
+  border-radius: 20px;
+  /* Flexoki's orange 150 and 800. */
+  background-color: light-dark(#fcc192, #71320d);
+  box-shadow: var(--hc-turn-highlight), var(--shadow-soft);
+}
+
+.hc-question-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: rgb(var(--primary-text-color));
+}
+
+.hc-question-text {
+  margin: 0;
+  font-size: 0.98rem;
+  line-height: 1.42;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: rgb(var(--primary-text-color));
+}
+
+.hc-question-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.5rem;
+  margin-top: 0.15rem;
+}
+
+.hc-question-control {
+  appearance: none;
+  border: 0;
+  font: inherit;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.hc-question-control:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.hc-question-option {
+  min-height: 36px;
+  padding: 0.45rem 0.9rem;
+  border-radius: 18px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  background-color: rgb(var(--primary-color));
+  color: var(--on-primary-color);
+  cursor: pointer;
+}
+
+.hc-question-option:not(:disabled):hover {
+  background-color: rgba(var(--primary-color), 0.86);
+}
+
+.hc-question-form {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 36px;
+  padding-inline: 0.9rem 4px;
+  border-radius: 18px;
+  background-color: rgba(var(--bg-color), 0.62);
+}
+
+.hc-question-form:focus-within {
+  box-shadow: 0 0 0 2px rgb(var(--primary-color));
+}
+
+.hc-question-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.4rem 0;
+  background: none;
+  font-size: 0.88rem;
+  color: rgb(var(--primary-text-color));
+}
+
+.hc-question-input:focus {
+  outline: none;
+}
+
+.hc-question-input::placeholder {
+  color: rgba(var(--primary-text-color), 0.62);
+}
+
+.hc-question-send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  background-color: rgb(var(--primary-color));
+  cursor: pointer;
+}
+
+/* Until there is an answer to send. */
+.hc-question-input:placeholder-shown + .hc-question-send {
+  visibility: hidden;
+}
+
+.hc-question-send-icon {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--on-primary-color);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.hc-steps-button:focus-visible,
+.hc-question-option:focus-visible,
+.hc-question-send:focus-visible {
+  outline: 2px solid rgb(var(--primary-color));
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hc-steps,
+  .hc-steps-chevron {
+    transition: none;
+  }
+}
+
+@media print {
+  .hc-progress,
+  .hc-question {
+    display: none !important;
+  }
+
+  .hc-prompt {
+    background: rgb(255, 252, 240) !important;
+    box-shadow: none !important;
+    break-inside: avoid;
+  }
+}

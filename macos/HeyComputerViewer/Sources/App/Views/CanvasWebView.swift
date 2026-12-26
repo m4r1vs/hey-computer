@@ -359,6 +359,11 @@ enum CanvasAssetResolver {
         return nil
     }
 
+    /// What the turns of every app share.
+    static func turnLook(bootAssetsDir: String?) -> Data? {
+        resolveAsset(relativePath: "turn.json", bootAssetsDir: bootAssetsDir).flatMap { try? Data(contentsOf: $0) }
+    }
+
     /// Escape JSON for safe embedding inside `<script type="application/json">`.
     static func escapeJSONForHTMLScript(_ json: String) -> String {
         var out = json
@@ -437,6 +442,9 @@ enum CanvasAssetResolver {
             bootJSON = "{}"
         }
 
+        // The page may fetch nothing, so it carries what `turn.js` draws from.
+        let turnLook = turnLook(bootAssetsDir: flags.assetsDir).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+
         let csp = [
             "default-src 'none'",
             "script-src 'self' hc://app 'nonce-\(nonce)'",
@@ -473,14 +481,17 @@ enum CanvasAssetResolver {
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <meta http-equiv="Content-Security-Policy" content="\(escapeHTMLAttribute(csp))">
           <link rel="stylesheet" href="hc://app/viewer.css">
+          <link rel="stylesheet" href="hc://app/turn.css">
           <link rel="stylesheet" href="hc://app/macos-canvas.css">
         </head>
         <body class="\(bodyClassAttr)">
           <script type="application/json" id="hc-boot-data">\(bootJSON)</script>
+          <script type="application/json" id="hc-turn-look">\(escapeJSONForHTMLScript(turnLook))</script>
           <main class="reading-shell" id="hc-reading-shell">
             <div class="reading-column" id="hc-reading-column"></div>
           </main>
           <script src="hc://app/widgets.js" nonce="\(nonce)"></script>
+          <script src="hc://app/turn.js" nonce="\(nonce)"></script>
           <script src="hc://app/canvas.js" nonce="\(nonce)"></script>
         </body>
         </html>

@@ -257,14 +257,6 @@
     );
   }
 
-  function isTurnActivelyThinking(turn) {
-    if (!turn) return false;
-    const hasProse = Boolean(
-      String(turn.markdown || "").trim() || hasRenderedProseHtml(turn.html)
-    );
-    return isTurnActiveStatus(turn.status) && !hasProse;
-  }
-
   function hasRenderedProseHtml(html) {
     const trimmed = String(html || "").trim();
     if (!trimmed) return false;
@@ -326,13 +318,6 @@
       type: "answer_question",
       conversationId: conversationId,
       answer: String(answer || "")
-    });
-  }
-
-  function hostCancelThread(conversationId) {
-    return hostPost({
-      type: "cancel_thread",
-      conversationId: conversationId
     });
   }
 
@@ -700,21 +685,18 @@
     }
     if (lower === "carbon") return "Diving deep into this rabbit hole...";
     if (lower === "deep") return "Pondering Hard…";
-    return "Thinking…";
+    return HCTurn.words.thinking;
   }
 
   function streamStatusLabelForTurn(turn, progressText) {
     const st = String((turn && turn.status) || "running").toLowerCase();
-    if (st === "needs_attention") return "Needs your reply";
-    if (st === "queued") return "Queued…";
+    if (st === "needs_attention") return HCTurn.words.waitingForAnswer;
+    if (st === "queued") return HCTurn.words.queued;
     const cleanProgress = String(progressText || "").trim();
-    if (st === "waiting_coding") {
-      if (cleanProgress && cleanProgress !== "Thinking…") return cleanProgress;
-      return "Waiting for coding session…";
-    }
-    if (cleanProgress && cleanProgress !== "Thinking…") return cleanProgress;
+    if (cleanProgress && cleanProgress !== HCTurn.words.thinking) return cleanProgress;
+    if (st === "waiting_coding") return HCTurn.words.waitingForCoding;
     if (turn && (String(turn.markdown || "").trim() || hasRenderedProseHtml(turn.html))) {
-      return "Streaming…";
+      return HCTurn.words.streaming;
     }
     return thinkingLabelForProfile((turn && (turn.profile || turn.badge)) || "");
   }
@@ -722,15 +704,6 @@
   /* ------------------------------------------------------------------------
      Safe Body Rendering (Sanitized Rust HTML ONLY via innerHTML; plain text via DOM)
      ------------------------------------------------------------------------ */
-  function setBodyPlaceholder(bodyEl, label) {
-    if (!bodyEl) return;
-    const wrap = el("div", "markdown-content");
-    const p = el("p");
-    p.appendChild(el("em", "", label || "Thinking…"));
-    wrap.appendChild(p);
-    bodyEl.replaceChildren(wrap);
-  }
-
   function renderPlainMarkdownFallback(bodyEl, md) {
     const wrap = el("div", "markdown-content");
     const paragraphs = String(md || "").split(/\n{2,}/);
@@ -1324,193 +1297,24 @@
   /* ------------------------------------------------------------------------
      Turn Subcomponents: Activity Log, Question Card, Banners, Widgets, Info Strip
      ------------------------------------------------------------------------ */
-  function formatActivitySummary(notes) {
-    let statusCount = 0;
-    let questionCount = 0;
-    notes.forEach(function (n) {
-      if (!n) return;
-      if (String(n.kind || "").toLowerCase() === "question") {
-        questionCount += 1;
-      } else {
-        statusCount += 1;
-      }
-    });
-    const parts = [];
-    if (statusCount > 0) {
-      parts.push(
-        statusCount +
-          (questionCount > 0
-            ? (statusCount === 1 ? " update" : " updates")
-            : (statusCount === 1 ? " status update" : " status updates"))
-      );
-    }
-    if (questionCount > 0) {
-      parts.push(
-        questionCount + (questionCount === 1 ? " question answered" : " questions answered")
-      );
-    }
-    return parts.length > 0 ? "Activity · " + parts.join(", ") : ("Activity · " + notes.length);
-  }
-
-  function formatActivityTimestamp(note) {
-    const rawMs = Number((note && (note.at_ms || note.atMs)) || 0);
-    if (Number.isFinite(rawMs) && rawMs > 0) {
-      const d = new Date(rawMs);
-      if (!Number.isNaN(d.getTime())) {
-        return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
-      }
-    }
-    const k = String((note && note.kind) || "status").toLowerCase();
-    if (k === "narration") return "note";
-    if (k === "question") return "question";
-    return "status";
-  }
-
-  function renderTurnActivityLog(wrapEl, notes, opts) {
+  function renderTurnQuestion(wrapEl, turn) {
     if (!wrapEl) return;
-    const list = Array.isArray(notes) ? notes : [];
-    if (list.length === 0) {
-      wrapEl.replaceChildren();
-      wrapEl.hidden = true;
-      delete wrapEl.dataset.activityPhase;
-      delete wrapEl.dataset.userToggled;
-      return;
-    }
-
-    const options = opts || {};
-    const nextPhase = options.thinking ? "thinking" : "answered";
-    const prevPhase = wrapEl.dataset.activityPhase || "";
-    const existingDetails = wrapEl.querySelector("details.turn-activity-log");
-    const wasOpen = Boolean(existingDetails && existingDetails.open);
-
-    let shouldOpen;
-    if (prevPhase !== nextPhase) {
-      delete wrapEl.dataset.userToggled;
-      shouldOpen = nextPhase === "thinking";
-    } else if (wrapEl.dataset.userToggled === "1") {
-      shouldOpen = wasOpen;
-    } else {
-      shouldOpen = nextPhase === "thinking";
-    }
-    wrapEl.dataset.activityPhase = nextPhase;
-    wrapEl.hidden = false;
-
-    const details = el("details", "turn-activity-log");
-    if (shouldOpen) details.open = true;
-
-    const summary = el("summary", "turn-activity-summary", formatActivitySummary(list));
-    summary.addEventListener("click", function () {
-      wrapEl.dataset.userToggled = "1";
-    });
-    details.appendChild(summary);
-
-    const ul = el("ul", "turn-activity-list");
-    list.forEach(function (note) {
-      if (!note || !note.text) return;
-      const li = el("li", "turn-activity-item");
-      const badge = el("span", "turn-activity-badge", formatActivityTimestamp(note));
-      badge.dataset.kind = String(note.kind || "status").toLowerCase();
-      li.appendChild(badge);
-
-      const content = el("span", "turn-activity-content");
-      content.appendChild(el("span", "turn-activity-text", note.text));
-      if (note.answer !== null && note.answer !== undefined && String(note.answer).trim()) {
-        content.appendChild(
-          el("span", "turn-activity-answer", " → " + String(note.answer).trim())
-        );
-      }
-      li.appendChild(content);
-      ul.appendChild(li);
-    });
-    details.appendChild(ul);
-    wrapEl.replaceChildren(details);
-  }
-
-  function renderTurnQuestionBanner(wrapEl, turn) {
-    if (!wrapEl) return;
-    const pq = turn && turn.pendingQuestion;
-    if (!pq || !pq.question) {
+    const question = turn && turn.pendingQuestion;
+    if (!question || !question.question) {
       wrapEl.replaceChildren();
       wrapEl.hidden = true;
       refreshEditableFocus();
       return;
     }
     wrapEl.hidden = false;
-
-    const card = el("section", "turn-question-card");
-    card.setAttribute("role", "region");
-    card.setAttribute("aria-label", "Runtime question");
-
-    const header = el("div", "turn-question-header");
-    header.appendChild(el("span", "turn-question-dot"));
-    header.appendChild(el("span", "turn-question-title", "Needs your reply"));
-    card.appendChild(header);
-
-    card.appendChild(el("p", "turn-question-text", pq.question));
-
-    const convId =
-      (turn && (turn.conversationId || turn.turnId)) || resolveActiveConversationId();
-
-    const controls = [];
-    function lockAndSubmit(answerText) {
-      const clean = String(answerText || "").trim();
-      if (!clean || !convId) return;
-      controls.forEach(function (c) {
-        if (c) c.disabled = true;
-      });
-      refreshEditableFocus();
-      if (!hostAnswerQuestion(convId, clean)) {
-        controls.forEach(function (c) {
-          if (c) c.disabled = false;
-        });
-      }
-    }
-
-    // Quick option buttons (explicit options[] or yes_no kind)
-    const optionLabels =
-      Array.isArray(pq.options) && pq.options.length > 0
-        ? pq.options
-        : (String(pq.kind || "").toLowerCase() === "yes_no" ? ["Yes", "No"] : []);
-
-    if (optionLabels.length > 0) {
-      const actions = el("div", "turn-question-actions");
-      optionLabels.forEach(function (optLabel, idx) {
-        const cls =
-          idx === 0 && String(pq.kind || "").toLowerCase() === "yes_no"
-            ? "w-btn w-btn-primary turn-question-btn"
-            : "w-btn turn-question-btn";
-        const btn = el("button", cls, optLabel);
-        btn.type = "button";
-        btn.addEventListener("click", function () {
-          lockAndSubmit(optLabel);
-        });
-        controls.push(btn);
-        actions.appendChild(btn);
-      });
-      card.appendChild(actions);
-    }
-
-    // Inline text reply form
-    const form = el("form", "turn-question-form");
-    const input = el("input", "turn-question-input");
-    input.type = "text";
-    input.placeholder =
-      optionLabels.length > 0 ? "Or type a custom reply…" : "Type your reply…";
-    input.setAttribute("aria-label", "Reply to question");
-
-    const submitBtn = el("button", "w-btn w-btn-primary turn-question-submit", "Reply");
-    submitBtn.type = "submit";
-
-    controls.push(input, submitBtn);
-    form.addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      lockAndSubmit(input.value);
-    });
-    form.appendChild(input);
-    form.appendChild(submitBtn);
-    card.appendChild(form);
-
-    wrapEl.replaceChildren(card);
+    const convId = turn.conversationId || turn.turnId || resolveActiveConversationId();
+    wrapEl.replaceChildren(
+      HCTurn.createQuestion(question, function (answer) {
+        // The field that had the focus is locked now.
+        refreshEditableFocus();
+        return Boolean(convId) && hostAnswerQuestion(convId, answer);
+      })
+    );
   }
 
   function renderTurnQueuedInbox(wrapEl, messages) {
@@ -1659,7 +1463,7 @@
   /* ------------------------------------------------------------------------
      Turn Card Assembly
      ------------------------------------------------------------------------ */
-  function createTurnElement(turn, isStreaming) {
+  function createTurnElement(turn, isStreaming, stepsOpen) {
     const article = el("article", "turn-card");
     if (turn.turnId !== null && turn.turnId !== undefined) {
       article.dataset.turnId = String(turn.turnId);
@@ -1678,8 +1482,6 @@
     const metaRow = el("div", "turn-meta-row");
     const metaLeft = el("div", "turn-meta-left");
 
-    metaLeft.appendChild(el("span", "turn-brand", "Ask Computer"));
-
     const badgeSlot = el("span", "turn-badge-slot");
     function renderProfileBadge(targetTurn) {
       badgeSlot.replaceChildren();
@@ -1688,11 +1490,11 @@
       const badgeEl = el("span", "profile-badge", raw);
       badgeEl.dataset.badge = raw.toLowerCase();
       badgeSlot.appendChild(badgeEl);
+      badgeSlot.appendChild(el("span", "meta-sep", "·"));
     }
     renderProfileBadge(turn);
     metaLeft.appendChild(badgeSlot);
 
-    metaLeft.appendChild(el("span", "meta-sep", "·"));
     const tsSpan = el("span", "turn-created-at", turn.createdAt || "Now");
     metaLeft.appendChild(tsSpan);
 
@@ -1756,77 +1558,41 @@
     renderProjectBadge(turn.projectSlug || null);
     metaLeft.appendChild(projectBadgeSlot);
 
-    const metaRight = el("div", "turn-meta-right");
-    let streamIndicator = null;
-    let streamStatusSpan = null;
-    let cancelBtn = null;
-
-    if (isStreaming) {
-      streamIndicator = el("span", "streaming-indicator");
-      streamIndicator.dataset.status = String(turn.status || "running").toLowerCase();
-      streamIndicator.appendChild(el("span", "streaming-dot"));
-      streamStatusSpan = el("span", "", streamStatusLabelForTurn(turn, null));
-      streamIndicator.appendChild(streamStatusSpan);
-      metaRight.appendChild(streamIndicator);
-
-      cancelBtn = el("button", "turn-cancel-btn", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.title = "Cancel this running thread";
-      cancelBtn.addEventListener("click", function () {
-        const convId =
-          (turn && (turn.conversationId || turn.turnId)) || resolveActiveConversationId();
-        if (!convId) return;
-        cancelBtn.disabled = true;
-        cancelBtn.textContent = "Cancelling…";
-        if (!hostCancelThread(convId)) {
-          cancelBtn.disabled = false;
-          cancelBtn.textContent = "Cancel";
-        }
-      });
-      metaRight.appendChild(cancelBtn);
-    }
-
     metaRow.appendChild(metaLeft);
-    metaRow.appendChild(metaRight);
-    header.appendChild(metaRow);
 
-    let promptBox = null;
-    if (turn.prompt && !shouldHideTurnPrompt(turn)) {
-      const displayPrompt = cleanDisplayPrompt(turn.prompt);
-      if (displayPrompt) {
-        promptBox = el("div", "turn-prompt-box");
-        promptBox.appendChild(el("p", "turn-prompt-text", displayPrompt));
-        header.appendChild(promptBox);
-      } else {
-        header.classList.add("turn-header-no-prompt");
-      }
+    let prompt = null;
+    const displayPrompt =
+      turn.prompt && !shouldHideTurnPrompt(turn) ? cleanDisplayPrompt(turn.prompt) : "";
+    if (displayPrompt) {
+      prompt = HCTurn.createPrompt(displayPrompt);
+      header.appendChild(prompt.el);
     } else {
       header.classList.add("turn-header-no-prompt");
     }
+    header.appendChild(metaRow);
 
     article.appendChild(header);
 
-    // Collapsible Activity Log
-    const activityWrap = el("div", "turn-activity-slot");
-    renderTurnActivityLog(activityWrap, turn.statusNotes, {
-      thinking: isTurnActivelyThinking(turn)
+    const progress = HCTurn.createProgress({
+      running: isStreaming,
+      label: streamStatusLabelForTurn(turn, null),
+      notes: turn.statusNotes,
+      open: stepsOpen
     });
-    article.appendChild(activityWrap);
+    article.appendChild(progress.el);
 
-    // Pending Runtime Question Card
-    const questionWrap = el("div", "turn-question-slot");
-    renderTurnQuestionBanner(questionWrap, turn);
-    article.appendChild(questionWrap);
-
-    // Body (Flexoki HTML or Thinking Placeholder)
+    // Body: empty until there is an answer
     const body = el("div", "turn-body");
-    if (isStreaming && !hasRenderedProseHtml(turn.html) && !String(turn.markdown || "").trim()) {
-      setBodyPlaceholder(body, streamStatusLabelForTurn(turn, null));
-    } else {
+    if (hasRenderedProseHtml(turn.html) || String(turn.markdown || "").trim()) {
       setBodySanitizedHtml(body, turn.html, turn.markdown);
       hydrateTurnContent(body, turn.id, turn.turnId);
     }
     article.appendChild(body);
+
+    // Pending Runtime Question Card
+    const questionWrap = el("div", "turn-question-slot");
+    renderTurnQuestion(questionWrap, turn);
+    article.appendChild(questionWrap);
 
     // Error & Denied Banners
     const bannersSlot = el("div", "turn-banners-slot");
@@ -1851,8 +1617,8 @@
     return {
       article: article,
       header: header,
-      promptBox: promptBox,
-      activityWrap: activityWrap,
+      prompt: prompt,
+      progress: progress,
       questionWrap: questionWrap,
       body: body,
       bannersSlot: bannersSlot,
@@ -1863,10 +1629,7 @@
       renderProfileBadge: renderProfileBadge,
       renderReadingTime: renderReadingTime,
       renderTurnIdChip: renderTurnIdChip,
-      renderProjectBadge: renderProjectBadge,
-      streamIndicator: streamIndicator,
-      streamStatusSpan: streamStatusSpan,
-      cancelBtn: cancelBtn
+      renderProjectBadge: renderProjectBadge
     };
   }
 
@@ -2115,20 +1878,13 @@
   function hideActiveStreamPromptBox() {
     if (!activeStreamRef) return;
     activeStreamRef.turn.hidePrompt = true;
-    if (activeStreamRef.refs.promptBox) {
-      activeStreamRef.refs.promptBox.remove();
-      activeStreamRef.refs.promptBox = null;
+    if (activeStreamRef.refs.prompt) {
+      activeStreamRef.refs.prompt.el.remove();
+      activeStreamRef.refs.prompt = null;
     }
     if (activeStreamRef.refs.header) {
       activeStreamRef.refs.header.classList.add("turn-header-no-prompt");
     }
-  }
-
-  function syncActiveStreamIndicator(streamRef) {
-    if (!streamRef || !streamRef.refs || !streamRef.refs.streamIndicator) return;
-    streamRef.refs.streamIndicator.dataset.status = String(
-      (streamRef.turn && streamRef.turn.status) || "running"
-    ).toLowerCase();
   }
 
   function ensureThreadContainer(ev) {
@@ -2232,9 +1988,8 @@
 
       if (snapTurn.prompt) {
         t.prompt = snapTurn.prompt;
-        if (activeStreamRef.refs.promptBox) {
-          const textEl = activeStreamRef.refs.promptBox.querySelector(".turn-prompt-text");
-          if (textEl) textEl.textContent = cleanDisplayPrompt(snapTurn.prompt);
+        if (activeStreamRef.refs.prompt) {
+          activeStreamRef.refs.prompt.setText(cleanDisplayPrompt(snapTurn.prompt));
         }
       }
       if (evHidePrompt) hideActiveStreamPromptBox();
@@ -2267,34 +2022,26 @@
         setBodySanitizedHtml(activeStreamRef.refs.body, snapTurn.html, snapTurn.markdown);
         hydrateTurnContent(activeStreamRef.refs.body, t.id, t.turnId);
       } else {
-        setBodyPlaceholder(activeStreamRef.refs.body, statusLabel);
+        activeStreamRef.refs.body.replaceChildren();
       }
 
       t.widgets = snapTurn.widgets;
       renderWidgetsIntoWrap(activeStreamRef.refs.widgetsWrap, t.widgets);
-      renderTurnActivityLog(activeStreamRef.refs.activityWrap, t.statusNotes, {
-        thinking: isTurnActivelyThinking(t)
-      });
-      renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, t);
+      activeStreamRef.refs.progress.setNotes(t.statusNotes);
+      renderTurnQuestion(activeStreamRef.refs.questionWrap, t);
       renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, t.queuedMessages);
       renderTurnBanners(activeStreamRef.refs.bannersSlot, t, true);
       populateTurnInfoStrip(activeStreamRef.refs.infoStrip, t);
-      if (activeStreamRef.refs.streamStatusSpan) {
-        activeStreamRef.refs.streamStatusSpan.textContent = statusLabel;
-      }
-      syncActiveStreamIndicator(activeStreamRef);
+      activeStreamRef.refs.progress.setLabel(statusLabel);
     } else {
       if (activeStreamRef) {
         cancelStreamRenderRaf(activeStreamRef);
-        if (activeStreamRef.refs.streamIndicator) activeStreamRef.refs.streamIndicator.remove();
-        if (activeStreamRef.refs.cancelBtn) activeStreamRef.refs.cancelBtn.remove();
+        activeStreamRef.refs.progress.finish();
         activeStreamRef = null;
       }
       clearEmptyPlaceholder();
       const refs = createTurnElement(snapTurn, true);
-      if (refs.streamStatusSpan) {
-        refs.streamStatusSpan.textContent = statusLabel;
-      }
+      refs.progress.setLabel(statusLabel);
       readingColumn.appendChild(refs.article);
       activeStreamRef = {
         turn: snapTurn,
@@ -2366,19 +2113,13 @@
       if (activeStreamRef.refs.renderTurnIdChip) {
         activeStreamRef.refs.renderTurnIdChip(activeStreamRef.turn);
       }
-      if (activeStreamRef.refs.streamStatusSpan) {
-        activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
-          activeStreamRef.turn,
-          null
-        );
-      }
+      activeStreamRef.refs.progress.setLabel(streamStatusLabelForTurn(activeStreamRef.turn, null));
       return;
     }
 
     if (activeStreamRef) {
       cancelStreamRenderRaf(activeStreamRef);
-      if (activeStreamRef.refs.streamIndicator) activeStreamRef.refs.streamIndicator.remove();
-      if (activeStreamRef.refs.cancelBtn) activeStreamRef.refs.cancelBtn.remove();
+      activeStreamRef.refs.progress.finish();
       activeStreamRef = null;
     }
 
@@ -2445,42 +2186,18 @@
         : (labelPart || detailPart);
 
     const curStatus = String(activeStreamRef.turn.status || "").toLowerCase();
-    let transitioned = false;
-    let resumedFromWaiting = false;
-
     if (isWaitingCodingStatusText(combined)) {
-      if (curStatus !== "waiting_coding") {
-        activeStreamRef.turn.status = "waiting_coding";
-        transitioned = true;
-      }
+      activeStreamRef.turn.status = "waiting_coding";
     } else if (
       curStatus === "queued" ||
       curStatus === "needs_attention" ||
       curStatus === "waiting_coding"
     ) {
-      resumedFromWaiting = curStatus === "waiting_coding";
       activeStreamRef.turn.status = "running";
-      transitioned = true;
     }
-
-    const nextLabel = streamStatusLabelForTurn(activeStreamRef.turn, combined);
-    if (transitioned) {
-      syncActiveStreamIndicator(activeStreamRef);
-    }
-    if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = nextLabel;
-    }
-
-    const hasProse = Boolean(
-      activeStreamRef.rawBuffer || hasRenderedProseHtml(activeStreamRef.turn.html)
+    activeStreamRef.refs.progress.setLabel(
+      streamStatusLabelForTurn(activeStreamRef.turn, combined)
     );
-    if (!hasProse && combined) {
-      const placeholderText =
-        transitioned && resumedFromWaiting
-          ? (combined !== "Thinking…" ? combined : "Resuming…")
-          : nextLabel;
-      setBodyPlaceholder(activeStreamRef.refs.body, placeholderText);
-    }
   }
 
   function handleStreamStatusNote(ev) {
@@ -2505,33 +2222,14 @@
       activeStreamRef.turn.statusNotes.push(note);
     }
 
-    renderTurnActivityLog(
-      activeStreamRef.refs.activityWrap,
-      activeStreamRef.turn.statusNotes,
-      { thinking: isTurnActivelyThinking(activeStreamRef.turn) }
-    );
+    activeStreamRef.refs.progress.setNotes(activeStreamRef.turn.statusNotes);
 
-    if (
-      note.text &&
-      isWaitingCodingStatusText(note.text) &&
-      activeStreamRef.turn.status !== "waiting_coding"
-    ) {
+    if (isWaitingCodingStatusText(note.text)) {
       activeStreamRef.turn.status = "waiting_coding";
-      syncActiveStreamIndicator(activeStreamRef);
-      if (!activeStreamRef.rawBuffer && !hasRenderedProseHtml(activeStreamRef.turn.html)) {
-        setBodyPlaceholder(
-          activeStreamRef.refs.body,
-          streamStatusLabelForTurn(activeStreamRef.turn, note.text)
-        );
-      }
     }
-
-    if (activeStreamRef.refs.streamStatusSpan && note.text) {
-      activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
-        activeStreamRef.turn,
-        note.text
-      );
-    }
+    activeStreamRef.refs.progress.setLabel(
+      streamStatusLabelForTurn(activeStreamRef.turn, note.text)
+    );
   }
 
   function handleStreamQuestion(ev) {
@@ -2542,12 +2240,9 @@
 
     activeStreamRef.turn.pendingQuestion = q;
     activeStreamRef.turn.status = "needs_attention";
-    syncActiveStreamIndicator(activeStreamRef);
-    renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
+    renderTurnQuestion(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
 
-    if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = "Needs your reply";
-    }
+    activeStreamRef.refs.progress.setLabel(HCTurn.words.waitingForAnswer);
     if (activeStreamRef.refs.questionWrap) {
       activeStreamRef.refs.questionWrap.scrollIntoView({
         behavior: "smooth",
@@ -2564,7 +2259,6 @@
 
     activeStreamRef.turn.pendingQuestion = null;
     activeStreamRef.turn.status = "running";
-    syncActiveStreamIndicator(activeStreamRef);
 
     if (prevQ && prevQ.question) {
       if (!Array.isArray(activeStreamRef.turn.statusNotes)) {
@@ -2585,24 +2279,12 @@
           text: String(prevQ.question),
           answer: answerText || null
         });
-        renderTurnActivityLog(
-          activeStreamRef.refs.activityWrap,
-          activeStreamRef.turn.statusNotes,
-          { thinking: isTurnActivelyThinking(activeStreamRef.turn) }
-        );
+        activeStreamRef.refs.progress.setNotes(activeStreamRef.turn.statusNotes);
       }
     }
 
-    renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
-    if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = streamStatusLabelForTurn(
-        activeStreamRef.turn,
-        "Resuming…"
-      );
-    }
-    if (!activeStreamRef.rawBuffer && !hasRenderedProseHtml(activeStreamRef.turn.html)) {
-      setBodyPlaceholder(activeStreamRef.refs.body, "Resuming…");
-    }
+    renderTurnQuestion(activeStreamRef.refs.questionWrap, activeStreamRef.turn);
+    activeStreamRef.refs.progress.setLabel(HCTurn.words.resuming);
   }
 
   function handleStreamInboxQueued(ev) {
@@ -2658,20 +2340,13 @@
     const hasNow = Boolean(activeStreamRef.rawBuffer || hasRenderedProseHtml(html));
     if (hasNow && activeStreamRef.turn.status === "waiting_coding") {
       activeStreamRef.turn.status = "running";
-      syncActiveStreamIndicator(activeStreamRef);
     }
 
     if (!hadText && hasNow) {
-      if (activeStreamRef.refs.streamStatusSpan) {
-        activeStreamRef.refs.streamStatusSpan.textContent = "Streaming…";
-      }
+      activeStreamRef.refs.progress.setLabel(HCTurn.words.streaming);
       activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
       activeStreamRef.turn.html = html;
-      renderTurnActivityLog(
-        activeStreamRef.refs.activityWrap,
-        activeStreamRef.turn.statusNotes,
-        { thinking: false }
-      );
+      activeStreamRef.refs.progress.setNotes(activeStreamRef.turn.statusNotes);
     }
 
     activeStreamRef.turn.markdown = activeStreamRef.rawBuffer;
@@ -2724,11 +2399,9 @@
     activeStreamRef.turn.markdown = "";
     activeStreamRef.turn.html = "";
     activeStreamRef.turn.widgets = [];
-    setBodyPlaceholder(activeStreamRef.refs.body, "Retrying with deep profile…");
+    activeStreamRef.refs.body.replaceChildren();
     activeStreamRef.refs.widgetsWrap.replaceChildren();
-    if (activeStreamRef.refs.streamStatusSpan) {
-      activeStreamRef.refs.streamStatusSpan.textContent = "Escalating to deep…";
-    }
+    activeStreamRef.refs.progress.setLabel(HCTurn.words.retrying);
   }
 
   function handleStreamDone(ev) {
@@ -2796,9 +2469,14 @@
       dropCapHint: Boolean(state.thread && state.thread.dropCapHint)
     });
 
-    const finalRefs = createTurnElement(finalTurn, false);
+    const finalRefs = createTurnElement(
+      finalTurn,
+      false,
+      Boolean(existingStream) && existingStream.refs.progress.isOpen()
+    );
 
     if (existingStream && existingStream.refs && existingStream.refs.article && existingStream.refs.article.isConnected) {
+      existingStream.refs.progress.finish();
       existingStream.refs.article.replaceWith(finalRefs.article);
     } else {
       clearEmptyPlaceholder();
@@ -2848,19 +2526,14 @@
       cancelStreamRenderRaf(activeStreamRef);
       activeStreamRef.pendingHtml = null;
 
-      if (activeStreamRef.refs.streamIndicator) {
-        activeStreamRef.refs.streamIndicator.remove();
-      }
-      if (activeStreamRef.refs.cancelBtn) {
-        activeStreamRef.refs.cancelBtn.remove();
-      }
+      activeStreamRef.refs.progress.finish();
 
       activeStreamRef.turn.pendingQuestion = null;
       activeStreamRef.turn.queuedMessages = [];
       activeStreamRef.turn.status = isCancelled ? "cancelled" : "failed";
       activeStreamRef.turn.errorMessage = errMsg;
 
-      renderTurnQuestionBanner(activeStreamRef.refs.questionWrap, null);
+      renderTurnQuestion(activeStreamRef.refs.questionWrap, null);
       renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, []);
 
       const hasProse = Boolean(
@@ -2896,12 +2569,7 @@
     if (!activeStreamRef || !streamMatchesEvent(activeStreamRef, ev)) return;
     cancelStreamRenderRaf(activeStreamRef);
     activeStreamRef.pendingHtml = null;
-    if (activeStreamRef.refs.streamIndicator) {
-      activeStreamRef.refs.streamIndicator.remove();
-    }
-    if (activeStreamRef.refs.cancelBtn) {
-      activeStreamRef.refs.cancelBtn.remove();
-    }
+    activeStreamRef.refs.progress.finish();
     activeStreamRef = null;
     if (state.thread) {
       state.thread.activeConversationId = null;
@@ -3622,30 +3290,16 @@
         break;
 
       case "question_answer_error":
-        Array.prototype.forEach.call(
-          document.querySelectorAll(
-            ".turn-question-btn:disabled, .turn-question-input:disabled, .turn-question-submit:disabled"
-          ),
-          function (ctrl) {
-            ctrl.disabled = false;
-          }
-        );
-        break;
-
-      case "cancel_thread_error":
-        Array.prototype.forEach.call(
-          document.querySelectorAll(".turn-cancel-btn:disabled"),
-          function (btn) {
-            btn.disabled = false;
-            btn.textContent = "Cancel";
-          }
-        );
+        HCTurn.unlockQuestions();
         break;
 
       default:
         break;
     }
   }
+
+  // The app has its wave behind the composer (GlassWaveView.swift).
+  HCTurn.leaveOutWave();
 
   /* ------------------------------------------------------------------------
      Throttled Scroll Reporting (250ms leading + trailing)

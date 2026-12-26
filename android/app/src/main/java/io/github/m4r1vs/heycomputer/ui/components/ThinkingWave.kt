@@ -2,7 +2,6 @@ package io.github.m4r1vs.heycomputer.ui.components
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,7 +51,7 @@ fun ThinkingWave(
     haptics: HapticsPlayer,
     modifier: Modifier = Modifier,
 ) {
-    val millis by rememberBeatClock(SHAPE_MS, START_MS) {
+    val millis by rememberBeatClock(Look.shapeMs, Look.startMs) {
         if (isThinking) haptics.play(HapticCue.THINKING_BEAT)
     }
 
@@ -61,7 +60,7 @@ fun ThinkingWave(
         if (step == null) return@LaunchedEffect
         val isMoving = currentCoroutineContext()[MotionDurationScale]?.scaleFactor != 0f
         if (isThinking && isMoving) haptics.play(HapticCue.THINKING_STEP)
-        jump.animateTo(0f, spring(Spring.DampingRatioHighBouncy, Spring.StiffnessMediumLow), initialVelocity = 9f)
+        jump.animateTo(0f, spring(Look.jump.damping, Look.jump.stiffness), initialVelocity = Look.jump.velocity)
     }
 
     val morphs = remember { SHAPES.indices.map { Morph(SHAPES[it], SHAPES[(it + 1) % SHAPES.size]) } }
@@ -74,31 +73,31 @@ fun ThinkingWave(
     Canvas(
         modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(Look.height.dp)
             .progressSemantics(),
     ) {
         val time = millis
-        val radius = 13.dp.toPx()
+        val radius = Look.radius.dp.toPx()
         val way = size.width - 2 * radius
         // Slower at the ends, where it turns around.
-        val x = radius + way * (1f - cos(PI.toFloat() * time / CROSSING_MS)) / 2f
-        val surface = Surface(size.width, size.height * 0.62f, x, time, this)
+        val x = radius + way * (1f - cos(PI.toFloat() * time / Look.crossingMs)) / 2f
+        val surface = Surface(size.width, size.height * Look.middle, x, time, this)
 
-        val gap = radius + 5.dp.toPx()
-        val line = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val gap = radius + Look.gap.dp.toPx()
+        val line = Stroke(width = Look.line.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         val brush = Brush.horizontalGradient(
             listOf(calm, crest, calm),
-            startX = x - size.width * 0.45f,
-            endX = x + size.width * 0.45f,
+            startX = x - size.width * Look.fade,
+            endX = x + size.width * Look.fade,
         )
         wave.rewind()
         surface.trace(wave, line.width / 2, x - gap)
         surface.trace(wave, x + gap, size.width - line.width / 2)
         drawPath(wave, brush, style = line)
 
-        val lift = jump.value * 16.dp.toPx()
-        val beat = time / SHAPE_MS
-        val change = FastOutSlowInEasing.transform(((time % SHAPE_MS) / CHANGE_MS.toFloat()).coerceAtMost(1f))
+        val lift = jump.value * Look.jump.height.dp.toPx()
+        val beat = time / Look.shapeMs
+        val change = FastOutSlowInEasing.transform(((time % Look.shapeMs) / Look.changeMs.toFloat()).coerceAtMost(1f))
         morphs[(beat % morphs.size).toInt()].toPath(change, shape)
         translate(x - radius, surface.height(x) - radius - lift) {
             // As far as a wheel turns on that way.
@@ -117,17 +116,17 @@ private class Surface(
     private val time: Long,
     scope: DrawScope,
 ) {
-    private val amplitude = with(scope) { 6.dp.toPx() }
-    private val length = with(scope) { 34.dp.toPx() }
-    private val reach = with(scope) { 84.dp.toPx() }
+    private val amplitude = with(scope) { Look.amplitude.dp.toPx() }
+    private val length = with(scope) { Look.length.dp.toPx() }
+    private val reach = with(scope) { Look.reach.dp.toPx() }
     private val point = with(scope) { 3.dp.toPx() }
 
     fun height(x: Float): Float {
         val near = (x - center) / reach
         // It is calm at both ends, where the line stops.
         val shore = (minOf(x, width - x) / length).coerceIn(0f, 1f)
-        val swell = amplitude * shore * (0.18f + 0.82f * exp(-near * near))
-        return middle + swell * sin(2 * PI.toFloat() * (x / length - time / WAVE_MS))
+        val swell = amplitude * shore * (Look.calm + (1f - Look.calm) * exp(-near * near))
+        return middle + swell * sin(2 * PI.toFloat() * (x / length - time / Look.waveMs))
     }
 
     fun trace(path: Path, from: Float, to: Float) {
@@ -142,6 +141,8 @@ private class Surface(
     }
 }
 
+private val Look get() = TurnLook.shared.wave
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val SHAPES = listOf(
     MaterialShapes.Cookie9Sided,
@@ -152,10 +153,3 @@ private val SHAPES = listOf(
     MaterialShapes.Flower,
     MaterialShapes.Cookie4Sided,
 )
-
-/** Not at the edge, for the one still picture there is without animations. */
-private const val START_MS = 900L
-private const val CROSSING_MS = 2_600f
-private const val WAVE_MS = 900f
-private const val SHAPE_MS = 1_100L
-private const val CHANGE_MS = 520L

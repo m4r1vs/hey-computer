@@ -94,10 +94,40 @@ body {
    Harmonized Translucent Flexoki Card Surfaces
    ========================================================================== */
 
-.turn-prompt-box {
-  background-color: var(--hc-surface-translucent);
-  border-color: var(--hc-surface-border);
-  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
+/* Turns: what turn.css draws, on glass and in the system's font. */
+:root {
+  --hc-turn-font: -apple-system, system-ui, sans-serif;
+  --hc-turn-surface: rgba(var(--tertiary-bg-color), 0.78);
+  --hc-turn-highlight: var(--hc-surface-highlight);
+}
+
+.turn-meta-row {
+  font-family: var(--hc-turn-font);
+}
+
+/* Date and number of a turn wait below its prompt. A turn without one has nothing else to name it. */
+.turn-header:not(.turn-header-no-prompt) .turn-meta-row {
+  justify-content: flex-end;
+  padding-inline-end: 0.95rem;
+  margin-bottom: -0.7rem;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.turn-header:hover .turn-meta-row,
+.turn-header:focus-within .turn-meta-row {
+  opacity: 1;
+}
+
+/* The prompt on the other side divides the turns. */
+.turn-card + .turn-card {
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* Empty until there is an answer. */
+.turn-body:empty {
+  display: none;
 }
 
 .hc-widget {
@@ -171,73 +201,6 @@ body {
 .disarmed-image,
 .markdown-content a.disarmed-image {
   background-color: var(--hc-surface-translucent);
-}
-
-/* Collapsible Activity Log Surface */
-.turn-activity-log {
-  border: 1px solid var(--hc-surface-border);
-  border-radius: 10px;
-  background-color: var(--hc-surface-subtle);
-  box-shadow: var(--hc-surface-highlight);
-  padding: 0.42rem 0.78rem;
-}
-
-.turn-activity-log[open] {
-  padding-bottom: 0.62rem;
-}
-
-/* Runtime Question Card + Inline Reply Input */
-.turn-question-card {
-  background:
-    linear-gradient(0deg, rgba(var(--fx-orange-rgb), 0.08), rgba(var(--fx-orange-rgb), 0.08)),
-    var(--hc-surface-translucent-strong);
-  border: 1px solid rgba(var(--fx-orange-rgb), 0.42);
-  border-left: 3px solid var(--fx-orange);
-  border-radius: 10px;
-  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
-  padding: 0.85rem 1rem;
-  gap: 0.6rem;
-}
-
-.turn-question-form {
-  display: flex;
-  align-items: center;
-  gap: 0.48rem;
-  margin-top: 0.15rem;
-}
-
-.turn-question-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 0.44rem 0.68rem;
-  border-radius: 7px;
-  border: 1px solid var(--hc-surface-border-strong);
-  background-color: var(--hc-surface-translucent-strong);
-  color: rgb(var(--primary-text-color));
-  font-size: 0.84rem;
-  line-height: 1.4;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
-}
-
-.turn-question-input::placeholder {
-  color: rgb(var(--muted-text-color));
-}
-
-.turn-question-input:focus-visible {
-  outline: none;
-  border-color: rgb(var(--primary-color));
-  box-shadow: 0 0 0 2px rgba(var(--primary-color), 0.24);
-}
-
-.turn-question-input:disabled {
-  opacity: 0.62;
-  cursor: default;
-}
-
-.turn-question-submit {
-  flex: 0 0 auto;
-  padding: 0.44rem 0.82rem;
-  font-size: 0.78rem;
 }
 
 .turn-queued-inbox {
@@ -482,11 +445,9 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
 /* Accessible Focus Rings */
 .w-btn:focus-visible,
 .code-btn:focus-visible,
-.turn-cancel-btn:focus-visible,
 .turn-id-chip:focus-visible,
 .project-badge-chip:focus-visible,
-.schedule-chip:focus-visible,
-.turn-activity-summary:focus-visible {
+.schedule-chip:focus-visible {
   outline: 2px solid rgb(var(--primary-color));
   outline-offset: 2px;
 }
@@ -509,7 +470,6 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
   .turn-card,
   .hc-canvas-empty,
   .hc-doc-view,
-  .streaming-dot,
   .remarkable-send-btn[data-state="sending"] {
     animation: none !important;
   }
@@ -554,10 +514,7 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
   .hc-canvas-empty,
   .turn-question-slot,
   .turn-queued-slot,
-  .turn-activity-slot,
   .turn-info-strip,
-  .turn-cancel-btn,
-  .streaming-indicator,
   .code-toolbar,
   .code-btn,
   .remarkable-send-btn,
@@ -569,7 +526,6 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
     background: transparent !important;
   }
 
-  .turn-prompt-box,
   .hc-widget,
   .markdown-content .code-block,
   .callout,

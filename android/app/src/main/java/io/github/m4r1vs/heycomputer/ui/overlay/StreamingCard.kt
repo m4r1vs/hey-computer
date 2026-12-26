@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.components.TurnLook
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -155,6 +156,7 @@ private fun PendingQuestionCard(
     isSubmitting: Boolean,
     onAnswer: (String) -> Unit,
 ) {
+    val words = TurnLook.shared.words
     var answerText by rememberSaveable(question.askedAtMs, question.question) { mutableStateOf("") }
 
     Surface(
@@ -196,13 +198,13 @@ private fun PendingQuestionCard(
                     ) {
                         clickableItem(
                             onClick = { onAnswer("yes") },
-                            label = "Yes",
+                            label = words.yes,
                             weight = 1f,
                             enabled = !isSubmitting,
                         )
                         clickableItem(
                             onClick = { onAnswer("no") },
-                            label = "No",
+                            label = words.no,
                             weight = 1f,
                             enabled = !isSubmitting,
                         )
@@ -220,7 +222,7 @@ private fun PendingQuestionCard(
                             onValueChange = { answerText = it },
                             modifier = Modifier.weight(1f),
                             enabled = !isSubmitting,
-                            placeholder = { Text("Type your answer…") },
+                            placeholder = { Text(words.answerHint) },
                             singleLine = true,
                             shape = ShapeDefaults.ExtraLarge,
                             colors = TextFieldDefaults.tonalColors().copy(
@@ -248,7 +250,7 @@ private fun PendingQuestionCard(
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "Send answer",
+                                contentDescription = words.sendAnswer,
                             )
                         }
                     }

@@ -57,6 +57,7 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
+import io.github.m4r1vs.heycomputer.ui.components.TurnLook
 import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
@@ -533,7 +534,7 @@ private fun HistoryItemCard(
 
 internal val TurnStatus.label: String
     get() = when (this) {
-        TurnStatus.NEEDS_ATTENTION -> "Needs your answer"
+        TurnStatus.NEEDS_ATTENTION -> TurnLook.shared.words.needsAnswer
         else -> name.lowercase().replaceFirstChar(Char::uppercase)
     }
 

@@ -85,6 +85,7 @@
   };
 
   eulerFont = root + "/assets/fonts/Euler-Math.otf";
+  turnLook = root + "/assets/turn.json";
 
   # `<abi>/libhc_markdown.so`, the layout of Gradle's `jniLibs`. A plain derivation, because
   # `buildRustPackage` builds for its stdenv's platform only and `pkgsCross` would compile rustc.
@@ -221,9 +222,10 @@
       mkdir -p "$HOME" "$ANDROID_USER_HOME"
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
-      # In git a link to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf
+      # In git links to the repository's one copy, which is outside this source.
+      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
+      cp --no-preserve=mode ${turnLook} app/src/main/resources/turn.json
     '';
 
     installPhase = ''

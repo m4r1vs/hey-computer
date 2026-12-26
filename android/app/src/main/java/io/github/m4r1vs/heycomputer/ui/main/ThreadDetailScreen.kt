@@ -73,6 +73,7 @@ import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.components.TurnLook
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
@@ -610,7 +611,7 @@ private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit)
             IconButton(onClick = { onCopy(answer) }, modifier = Modifier.offset(x = (-11).dp)) {
                 Icon(
                     imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = "Copy answer",
+                    contentDescription = TurnLook.shared.words.copyAnswer,
                     modifier = Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -712,6 +713,7 @@ private fun PendingQuestionCard(
     errorMessage: String?,
     onAnswer: (String) -> Unit,
 ) {
+    val words = TurnLook.shared.words
     var openAnswer by remember(question.askedAtMs) { mutableStateOf("") }
 
     Surface(
@@ -724,7 +726,7 @@ private fun PendingQuestionCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = "Question",
+                text = words.question,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -749,13 +751,13 @@ private fun PendingQuestionCard(
                     ) {
                         clickableItem(
                             onClick = { onAnswer("yes") },
-                            label = "Yes",
+                            label = words.yes,
                             weight = 1f,
                             enabled = !isSubmitting,
                         )
                         clickableItem(
                             onClick = { onAnswer("no") },
-                            label = "No",
+                            label = words.no,
                             weight = 1f,
                             enabled = !isSubmitting,
                         )
@@ -771,7 +773,7 @@ private fun PendingQuestionCard(
                         TextField(
                             value = openAnswer,
                             onValueChange = { openAnswer = it },
-                            placeholder = { Text("Type your answer…") },
+                            placeholder = { Text(words.answerHint) },
                             shape = ShapeDefaults.ExtraLarge,
                             colors = TextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -795,7 +797,7 @@ private fun PendingQuestionCard(
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "Send answer",
+                                contentDescription = words.sendAnswer,
                             )
                         }
                     }

@@ -480,7 +480,7 @@
 
           cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
-          for asset in viewer.css macos-canvas.css widgets.js canvas.js; do
+          for asset in viewer.css turn.css macos-canvas.css widgets.js turn.js turn.json canvas.js; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
           cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"

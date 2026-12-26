@@ -906,10 +906,6 @@ public final class AppState {
             ])
             showToast("Cancellation requested", kind: .info)
         } catch {
-            dispatchCanvasEvent("cancel_thread_error", payload: [
-                "conversationId": .uint(convId),
-                "message": .string(error.localizedDescription),
-            ])
             showToast("Cancel failed: \(error.localizedDescription)", kind: .error)
         }
     }
@@ -1573,10 +1569,6 @@ public final class AppState {
             if let convId, !answer.isEmpty {
                 Task { await self.answerQuestion(conversationId: convId, answer: answer) }
             }
-
-        case "cancel_thread":
-            let convId = anyPayload["conversationId"]?.uint64Value ?? anyPayload["conversation_id"]?.uint64Value
-            Task { await self.cancelActiveStream(conversationId: convId) }
 
         case "open_project":
             if let slug = anyPayload["slug"]?.stringValue, !slug.isEmpty {

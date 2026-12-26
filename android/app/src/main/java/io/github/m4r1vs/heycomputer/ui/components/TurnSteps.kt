@@ -63,10 +63,10 @@ fun TurnSteps(
     if (notes.isEmpty() && !isRunning) return
     var wantsExpanded by rememberSaveable { mutableStateOf(false) }
     val isExpanded = wantsExpanded && notes.isNotEmpty()
+    val words = TurnLook.shared.words
     val label = when {
-        isRunning -> current?.takeIf(String::isNotBlank) ?: "Thinking…"
-        notes.size == 1 -> "1 step"
-        else -> "${notes.size} steps"
+        isRunning -> current?.takeIf(String::isNotBlank) ?: words.thinking
+        else -> words.steps(notes.size)
     }
 
     val motion = MaterialTheme.motionScheme
@@ -113,7 +113,7 @@ fun TurnSteps(
                 if (notes.isNotEmpty()) {
                     Icon(
                         imageVector = Icons.Rounded.ExpandMore,
-                        contentDescription = if (isExpanded) "Hide steps" else "Show steps",
+                        contentDescription = if (isExpanded) words.hideSteps else words.showSteps,
                         modifier = Modifier.size(16.dp).rotate(turn),
                         tint = colors.onSurfaceVariant,
                     )

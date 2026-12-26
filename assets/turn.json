@@ -1,0 +1,41 @@
+{
+  "words": {
+    "thinking": "Thinking…",
+    "streaming": "Streaming…",
+    "queued": "Queued…",
+    "resuming": "Resuming…",
+    "retrying": "Retrying with deep profile…",
+    "waitingForAnswer": "Waiting for your answer",
+    "waitingForCoding": "Waiting for coding session…",
+    "oneStep": "1 step",
+    "steps": "{n} steps",
+    "showSteps": "Show steps",
+    "hideSteps": "Hide steps",
+    "needsAnswer": "Needs your answer",
+    "question": "Question",
+    "yes": "Yes",
+    "no": "No",
+    "answerHint": "Type your answer…",
+    "otherAnswerHint": "Or type another answer…",
+    "sendAnswer": "Send answer",
+    "copyAnswer": "Copy answer"
+  },
+  "wave": {
+    "height": 44,
+    "middle": 0.62,
+    "radius": 13,
+    "gap": 5,
+    "line": 5,
+    "amplitude": 6,
+    "calm": 0.18,
+    "length": 34,
+    "reach": 84,
+    "fade": 0.45,
+    "startMs": 900,
+    "crossingMs": 2600,
+    "waveMs": 900,
+    "shapeMs": 1100,
+    "changeMs": 520,
+    "jump": { "height": 16, "velocity": 9, "damping": 0.2, "stiffness": 400 }
+  }
+}
