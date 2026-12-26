@@ -647,6 +647,9 @@ public final class AppState {
             // If this thread is currently active in the daemon, attach live stream automatically.
             if let activeCid = thread.activeConversationId, activeCid > 0 {
                 await attachToConversation(activeCid)
+            } else {
+                // Else the composer keeps acting on the thread that was open before.
+                await detachActiveStream()
             }
             await notifications.dismiss(DismissNotificationRequest(conversationId: thread.primaryConversationId, turnId: turnId))
         } catch {
@@ -1458,7 +1461,10 @@ public final class AppState {
     public func refreshStatus() async {
         do {
             let live = try await bridge.send(command: "status", as: BridgeStatus.self)
+            // A turn that no stream here follows ends unnoticed, and stays in the list of the running ones.
+            let isTurnOver = !Set(status.activeThreads.map(\.turnId)).isSubset(of: live.activeThreads.map(\.turnId))
             status = live
+            if isTurnOver { await loadHistory() }
         } catch {
             status.daemonConnected = false
         }

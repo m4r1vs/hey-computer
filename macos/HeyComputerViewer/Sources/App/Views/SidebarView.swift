@@ -12,6 +12,7 @@ public struct SidebarView: View {
 
     @State private var recallDebounceTask: Task<Void, Never>?
     @State private var pulseOpacity: Double = 1.0
+    @State private var hoveredActiveTurnId: UInt64?
 
     public init(
         appState: AppState,
@@ -312,6 +313,7 @@ public struct SidebarView: View {
     private func activeThreadRow(_ active: ViewerActiveThread, keyboardIndex: Int?) -> some View {
         let isNeedsAttention = active.status == "needs_attention" || active.pendingQuestion != nil
         let isSelected = appState.selectedTurnId == active.turnId
+        let isHovered = hoveredActiveTurnId == active.turnId
         let isKeyboardHighlighted = appState.sidebarVisible && keyboardIndex == appState.sidebarSelectionIndex
 
         HStack(alignment: .top, spacing: 8) {
@@ -329,18 +331,35 @@ public struct SidebarView: View {
 
                     Spacer(minLength: 4)
 
-                    if isNeedsAttention {
-                        Text("Reply")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(FlexokiPalette.semanticOrange(isDark: isDark))
-                            .clipShape(Capsule())
-                    } else if active.elapsedSecs > 0 {
-                        Text("\(active.elapsedSecs)s")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                    ZStack(alignment: .trailing) {
+                        Group {
+                            if isNeedsAttention {
+                                Text("Reply")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(FlexokiPalette.semanticOrange(isDark: isDark))
+                                    .clipShape(Capsule())
+                            } else if active.elapsedSecs > 0 {
+                                Text("\(active.elapsedSecs)s")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .opacity(isHovered ? 0 : 1)
+
+                        Button {
+                            Task { await appState.cancelActiveStream(conversationId: active.conversationId) }
+                        } label: {
+                            Image(systemName: "stop.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark).opacity(0.88))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Stop running thread")
+                        .opacity(isHovered ? 1 : 0)
+                        .allowsHitTesting(isHovered)
                     }
                 }
 
@@ -365,17 +384,6 @@ public struct SidebarView: View {
                     }
                 }
             }
-
-            Button {
-                Task { await appState.cancelActiveStream(conversationId: active.conversationId) }
-            } label: {
-                Image(systemName: "stop.circle.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark).opacity(0.88))
-            }
-            .buttonStyle(.plain)
-            .help("Stop running thread")
-            .padding(.top, 2)
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
@@ -390,11 +398,27 @@ public struct SidebarView: View {
                 .stroke(isKeyboardHighlighted ? accentColor.opacity(0.75) : Color.clear, lineWidth: 1.25)
         )
         .contentShape(Rectangle())
+        .onHover { inside in
+            if inside {
+                hoveredActiveTurnId = active.turnId
+            } else if hoveredActiveTurnId == active.turnId {
+                hoveredActiveTurnId = nil
+            }
+        }
         .onTapGesture {
             if let keyboardIndex {
                 appState.sidebarSelectionIndex = keyboardIndex
             }
             Task { await appState.selectTurn(active.turnId) }
+        }
+        // For everyone who does not hover.
+        .contextMenu {
+            Button("Stop running thread", systemImage: "stop.circle") {
+                Task { await appState.cancelActiveStream(conversationId: active.conversationId) }
+            }
+        }
+        .accessibilityAction(named: "Stop running thread") {
+            Task { await appState.cancelActiveStream(conversationId: active.conversationId) }
         }
     }
 
