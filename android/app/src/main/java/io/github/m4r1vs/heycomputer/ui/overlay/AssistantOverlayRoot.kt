@@ -148,7 +148,7 @@ fun AssistantOverlayRoot(
 
     val scrimTarget = when {
         morph.isFlickExpanding -> 0f
-        morph.pickerEngaged -> 0.36f * (1f - morph.cancelProgress * 0.55f)
+        morph.pickerEngaged && !morph.inCancelZone -> 0.36f
         isAtEdge -> 0.12f
         else -> 0.32f
     }
@@ -193,6 +193,9 @@ fun AssistantOverlayRoot(
             onPickerEngaged = onPickerEngaged,
             onPickerHover = onPickerHover,
             onPickerHoverSearchConversations = onPickerHoverSearchConversations,
+            onCancelLatchChanged = { inCancelZone ->
+                haptics.play(if (inCancelZone) HapticCue.SWIPE_COMMIT else HapticCue.PICKER_OPEN)
+            },
             onPickerCancelled = onPickerCancelled,
             onSelectPickedConversation = onSelectPickedConversation,
             onOpenConversationsSeamless = onOpenConversationsSeamless,

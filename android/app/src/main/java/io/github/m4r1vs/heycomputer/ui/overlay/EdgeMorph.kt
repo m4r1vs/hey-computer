@@ -69,6 +69,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -446,6 +447,7 @@ internal fun EdgeMorph(
     onPickerEngaged: () -> Unit = {},
     onPickerHover: (Long?) -> Unit = {},
     onPickerHoverSearchConversations: () -> Unit = {},
+    onCancelLatchChanged: (Boolean) -> Unit = {},
     onPickerCancelled: () -> Unit = {},
     onSelectPickedConversation: (PickerConversation) -> Unit = {},
     onOpenConversationsSeamless: () -> Unit = {},
@@ -465,6 +467,7 @@ internal fun EdgeMorph(
     val currentOnPickerEngaged by rememberUpdatedState(onPickerEngaged)
     val currentOnPickerHover by rememberUpdatedState(onPickerHover)
     val currentOnPickerHoverSearch by rememberUpdatedState(onPickerHoverSearchConversations)
+    val currentOnCancelLatchChanged by rememberUpdatedState(onCancelLatchChanged)
     val currentOnPickerCancelled by rememberUpdatedState(onPickerCancelled)
     val currentOnSelectPicked by rememberUpdatedState(onSelectPickedConversation)
     val currentOnOpenConversationsSeamless by rememberUpdatedState(onOpenConversationsSeamless)
@@ -488,21 +491,32 @@ internal fun EdgeMorph(
         spring(dampingRatio = 0.6f, stiffness = 420f),
         label = "assistantLoudness",
     )
-    val pickerMorph by animateFloatAsState(
-        targetValue = if (state.pickerEngaged || state.isPickerMorphing) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.74f, stiffness = 400f),
-        label = "edgeOrbPickerMorph",
-    )
-    val cancelMorph by animateFloatAsState(
-        targetValue = state.cancelProgress,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 500f),
-        label = "edgeOrbCancelMorph",
-    )
-    val capsuleT = if (state.isPickerMorphing) {
-        1f
-    } else {
-        (pickerMorph * (1f - cancelMorph)).coerceIn(0f, 1f)
+    val isSheetOpen = state.pickerEngaged && !state.inCancelZone
+    val capsuleAnim = remember { Animatable(0f) }
+    LaunchedEffect(isSheetOpen, state.isPickerMorphing) {
+        if (isSheetOpen || state.isPickerMorphing) {
+            capsuleAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.76f, stiffness = 480f),
+            )
+        } else {
+            // Let the picker sheet finish collapsing into the right edge before swelling the
+            // vertical capsule back into the listening orb so both never appear behind each other.
+            if (capsuleAnim.value > 0.001f) {
+                delay(CANCEL_ORB_REFORM_DELAY_MS)
+            }
+            capsuleAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 360f),
+            )
+        }
     }
+    val capsuleT = if (state.isPickerMorphing) 1f else capsuleAnim.value.coerceIn(0f, 1f)
+    val tug by animateFloatAsState(
+        targetValue = smoothStep(state.cancelProgress.coerceIn(0f, 1f)),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 620f),
+        label = "edgeOrbMagneticTug",
+    )
 
     val beadAccent by animateColorAsState(
         targetValue = when {
@@ -519,7 +533,7 @@ internal fun EdgeMorph(
         label = "edgeBeadFocus",
     )
 
-    val pickerSettled = !state.pickerEngaged && !state.isPickerMorphing && pickerMorph <= 0.001f
+    val pickerSettled = !state.pickerEngaged && !state.isPickerMorphing && capsuleT <= 0.001f
     LaunchedEffect(state, pickerSettled) {
         if (pickerSettled) {
             if (state.cancelProgress != 0f) state.cancelProgress = 0f
@@ -548,10 +562,10 @@ internal fun EdgeMorph(
         val currentScreenWidthPx by rememberUpdatedState(screenWidthPx)
         var hitBoxOrigin by remember { mutableStateOf(Offset.Zero) }
 
-        val beadYTarget = if (state.pickerBeadTargetY > 0f) {
-            lerp(state.pickerBeadTargetY, centerPx, cancelMorph)
+        val beadYTarget = if ((isSheetOpen || state.isPickerMorphing) && state.pickerBeadTargetY > 0f) {
+            state.pickerBeadTargetY
         } else {
-            centerPx
+            centerPx + if (state.hasLaunched) state.launchOffsetY else state.dragOffsetY
         }
         val beadY by animateFloatAsState(
             targetValue = beadYTarget,
@@ -602,9 +616,10 @@ internal fun EdgeMorph(
                 val capsuleAlpha = flightAlpha * tuckFade
                 if (capsuleAlpha <= 0.001f) return@Canvas
 
-                val w = BEAD_WIDTH.toPx() * shrink
-                val h = BEAD_HEIGHT.toPx() * shrink
-                val restLaneX = size.width - BEAD_LANE_CENTER_END.toPx()
+                val tugFactor = if (state.isPickerMorphing) 0f else tug
+                val w = BEAD_WIDTH.toPx() * shrink * lerp(1f, 1.10f, tugFactor)
+                val h = BEAD_HEIGHT.toPx() * shrink * lerp(1f, 0.90f, tugFactor)
+                val restLaneX = size.width - BEAD_LANE_CENTER_END.toPx() + 5.dp.toPx() * tugFactor
                 val morphRect = state.currentPickerMorphRect
                 val capsuleCenterX = if (state.isPickerMorphing && morphRect != null) {
                     lerp(
@@ -633,7 +648,10 @@ internal fun EdgeMorph(
                 drop.traceRemains(path)
                 path.trace { lerp(drop.ballAt(2 * PI.toFloat() * it), capsuleOutline.at(it), t) }
 
-                val glowWeight = capsuleT.within(0.45f, 1f) * focusIntensity * capsuleAlpha
+                val glowWeight = capsuleT.within(0.45f, 1f) *
+                    focusIntensity *
+                    (1f - 0.35f * tugFactor) *
+                    capsuleAlpha
                 if (glowWeight > 0.005f) {
                     val glowPad = 5.dp.toPx() * capsuleT
                     val morphedCorner = minOf(morphedRect.width, morphedRect.height) / 2f
@@ -690,7 +708,7 @@ internal fun EdgeMorph(
         }
 
         if (state.flowed < 0.25f && !state.leftViaPicker) {
-            val capsuleFade = 1f - capsuleT.within(0f, 0.42f)
+            val capsuleFade = 1f - capsuleT.within(0f, 0.28f)
             val shapeFade = (1f - state.flowed.within(0f, 0.24f)) * capsuleFade
             if (shapeFade > 0.005f) {
                 Box(
@@ -715,7 +733,8 @@ internal fun EdgeMorph(
                             val t = smoothStep(capsuleT)
                             val dropCenterX = screenWidthPx - dropDepth + effOffsetX
                             val dropCenterY = centerPx + effOffsetY + bob
-                            val capsuleCenterX = screenWidthPx - BEAD_LANE_CENTER_END.toPx()
+                            val tugFactor = if (state.isPickerMorphing) 0f else tug
+                            val capsuleCenterX = screenWidthPx - BEAD_LANE_CENTER_END.toPx() + 5.dp.toPx() * tugFactor
                             val targetCenterX = lerp(dropCenterX, capsuleCenterX, t)
                             val targetCenterY = lerp(dropCenterY, beadY, t)
                             translationX = targetCenterX - (screenWidthPx - size.width / 2f)
@@ -791,6 +810,7 @@ internal fun EdgeMorph(
 
                             var prevDownCommitted = false
                             var prevPickerEngaged = false
+                            var prevInCancelZone = false
                             var prevPickerTarget: PickerTarget = PickerTarget.None
                             var committedEarly = false
                             var cancelled = false
@@ -830,9 +850,17 @@ internal fun EdgeMorph(
 
                                     if (snapshot.pickerEngaged && !prevPickerEngaged) {
                                         prevPickerEngaged = true
+                                        prevInCancelZone = snapshot.inCancelZone
                                         // Seed target without emitting PICKER_TICK so PICKER_OPEN is not stomped.
                                         prevPickerTarget = snapshot.pickerTarget
                                         currentOnPickerEngaged()
+                                    } else if (snapshot.pickerEngaged && snapshot.inCancelZone != prevInCancelZone) {
+                                        prevInCancelZone = snapshot.inCancelZone
+                                        prevPickerTarget = snapshot.pickerTarget
+                                        if (snapshot.inCancelZone) {
+                                            currentOnPickerHover(null)
+                                        }
+                                        currentOnCancelLatchChanged(snapshot.inCancelZone)
                                     } else if (snapshot.pickerEngaged && snapshot.pickerTarget != prevPickerTarget) {
                                         prevPickerTarget = snapshot.pickerTarget
                                         when (val target = snapshot.pickerTarget) {
@@ -1021,7 +1049,7 @@ private fun blobOnTheWay(ball: Rect, to: Rect, flowed: Float): Rect {
     )
 }
 
-private fun smoothStep(t: Float): Float {
+internal fun smoothStep(t: Float): Float {
     val c = t.coerceIn(0f, 1f)
     return c * c * (3f - 2f * c)
 }
@@ -1216,6 +1244,7 @@ private const val TEAR_MS = 280
 private const val FAST_TEAR_MS = 110
 private const val FLOAT_MS = 3_200
 private const val FLICK_EXPAND_MS = 155
+private const val CANCEL_ORB_REFORM_DELAY_MS = 95L
 private const val MIN_FLIGHT_DISTANCE_PX = 180f
 private const val MAX_LAUNCH_VELOCITY = 3.2f
 private const val LEFT_PULL_STRETCH = 0.14f

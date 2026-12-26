@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.ui.overlay
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -40,6 +41,7 @@ import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,6 +70,7 @@ import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 /**
  * Floating conversation picker that blooms leftward from the side-key orb while the user scrubs
@@ -84,23 +87,45 @@ internal fun ConversationPicker(
     modifier: Modifier = Modifier,
 ) {
     val isMorphingToCard = state.isPickerMorphing
-    val bloom by animateFloatAsState(
-        targetValue = if (state.pickerEngaged) 1f else 0f,
-        animationSpec = when {
-            state.pickerEngaged -> spring(dampingRatio = 0.72f, stiffness = 420f)
-            state.leftViaPicker -> tween(durationMillis = 100, easing = FastOutSlowInEasing)
-            else -> spring(dampingRatio = 0.90f, stiffness = 580f)
-        },
-        label = "conversationPickerBloom",
+    val isSheetOpen = state.pickerEngaged && !state.inCancelZone
+    val bloomAnim = remember { Animatable(0f) }
+    LaunchedEffect(isSheetOpen, state.leftViaPicker) {
+        if (isSheetOpen) {
+            // Give EdgeMorph a brief head-start to squeeze the orb into the right-lane capsule
+            // before blooming the sheet out from it so both never overlap on open or reopen.
+            if (bloomAnim.value <= 0.005f) {
+                delay(PICKER_OPEN_DELAY_MS)
+            }
+            bloomAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 440f),
+            )
+        } else {
+            bloomAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(
+                    durationMillis = if (state.leftViaPicker) 100 else PICKER_CLOSE_MS,
+                    easing = FastOutSlowInEasing,
+                ),
+            )
+        }
+    }
+    val bloom = bloomAnim.value
+    val tug by animateFloatAsState(
+        targetValue = smoothStep(state.cancelProgress.coerceIn(0f, 1f)),
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 620f),
+        label = "conversationPickerMagneticTug",
     )
 
-    if (!state.pickerEngaged && !isMorphingToCard && bloom <= 0.005f) return
-
-    val colors = MaterialTheme.colorScheme
-    val density = LocalDensity.current
+    // Keep row measurements across magnetic-latch cancel/reopen so pulling back left has zero jump.
     val scrollState = rememberScrollState()
     val rowOffsets = remember { mutableStateMapOf<Int, Float>() }
     var pickerHeightPx by remember { mutableIntStateOf(0) }
+
+    if (!isSheetOpen && !isMorphingToCard && bloom <= 0.005f) return
+
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
 
     val focusedTarget = state.pickerTarget
     val focusedConversation = (focusedTarget as? PickerTarget.Item)?.let { conversations.getOrNull(it.index) }
@@ -151,7 +176,7 @@ internal fun ConversationPicker(
         // Freeze the tracked row anchor once picker closes or morphs to the card so EdgeMorph's
         // capsule never jumps during retraction or tuck-in.
         SideEffect {
-            if (state.pickerEngaged && !isMorphingToCard) {
+            if (isSheetOpen && !isMorphingToCard) {
                 if (state.pickerBeadTargetY != rawBeadY) {
                     state.pickerBeadTargetY = rawBeadY
                 }
@@ -164,7 +189,6 @@ internal fun ConversationPicker(
             }
         }
 
-        val cancel = state.cancelProgress.coerceIn(0f, 1f)
         val morphT = state.flowed.coerceIn(0f, 1f)
         val morphRect = state.currentPickerMorphRect
 
@@ -235,13 +259,14 @@ internal fun ConversationPicker(
                     .onGloballyPositioned { state.pickerBounds = it.boundsInRoot() }
                     .graphicsLayer {
                         val clampedBloom = bloom.coerceIn(0f, 1.06f)
-                        val scale = lerp(0.78f, 1f, clampedBloom) * lerp(1f, 0.88f, cancel)
+                        val collapseT = 1f - clampedBloom.coerceAtMost(1f)
+                        val openScale = lerp(1f, 0.985f, tug)
+                        val scale = lerp(0.72f, openScale, clampedBloom)
                         scaleX = scale
                         scaleY = scale
                         transformOrigin = TransformOrigin(1f, anchorFraction)
-                        translationX = (1f - clampedBloom.coerceAtMost(1f)) * 32.dp.toPx() +
-                            lerp(0f, 22.dp.toPx(), cancel)
-                        alpha = clampedBloom.coerceIn(0f, 1f) * lerp(1f, 0.35f, cancel)
+                        translationX = lerp(tug * 14.dp.toPx(), 42.dp.toPx(), collapseT)
+                        alpha = clampedBloom.coerceIn(0f, 1f)
                         compositingStrategy = CompositingStrategy.ModulateAlpha
                     },
             ) {
@@ -542,6 +567,8 @@ private fun PickerEmptyRow() {
 
 private const val SEARCH_ROW_KEY = -1
 private const val FOCUSED_ROW_SCALE = 1.015f
+private const val PICKER_OPEN_DELAY_MS = 45L
+private const val PICKER_CLOSE_MS = 105
 
 /** Aligns the first conversation row beside the orb's resting center. */
 private val HEADER_ALIGN_OFFSET = 28.dp
