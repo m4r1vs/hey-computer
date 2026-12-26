@@ -744,17 +744,22 @@ public final class AppState {
 
     // MARK: - Prompting, Streaming, Queuing, Questions & Cancellation
 
+    /// The last turn of the thread on screen, also when it failed or is still running. The loaded
+    /// thread does not know of what was asked since, and a reply to an older turn is a branch that
+    /// leaves out the later ones.
+    private var lastTurnId: UInt64? {
+        [activeThread?.latestTurnId, selectedTurnId, streamingTurnId].compactMap(\.self).max()
+    }
+
     public func sendPrompt(interrupt: Bool = false) async {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
         let attachmentPaths = attachments.map(\.path)
         let project = selectedProjectSlug
-        // A thread that is at its first answer is known by nothing but that turn.
-        let running = isStreaming ? streamingTurnId : nil
-        let replyTo = running ?? activeThread?.latestTurnId ?? selectedTurnId
+        let replyTo = lastTurnId
         // The daemon decides which conversation the first request of a prompt belongs to.
-        let isNew = !isPrompt && activeThread == nil && running == nil
+        let isNew = !isPrompt && replyTo == nil
 
         composerText = ""
         attachments = []
@@ -1183,8 +1188,8 @@ public final class AppState {
                 await sendPromptText(
                     followUpPrompt,
                     profile: profile,
-                    replyTo: activeThread?.latestTurnId ?? selectedTurnId,
-                    newConversation: activeThread == nil,
+                    replyTo: lastTurnId,
+                    newConversation: lastTurnId == nil,
                     hidePrompt: hide
                 )
             }
@@ -1664,8 +1669,7 @@ public final class AppState {
             let newConv = anyPayload["new"]?.boolValue ?? false
             let replyTo = anyPayload["replyTo"]?.uint64Value
                 ?? anyPayload["reply_to"]?.uint64Value
-                ?? activeThread?.latestTurnId
-                ?? selectedTurnId
+                ?? lastTurnId
             let project = anyPayload["project"]?.stringValue
                 ?? anyPayload["projectSlug"]?.stringValue
                 ?? anyPayload["project_slug"]?.stringValue
@@ -2136,6 +2140,7 @@ public final class AppState {
             }
             if let tid = payloadDict["turnId"]?.uint64Value ?? payloadDict["turn_id"]?.uint64Value ?? payloadDict["id"]?.uint64Value {
                 streamingTurnId = tid
+                selectedTurnId = tid
             }
             dispatchCanvasEvent("stream_start", payload: payloadDict)
             stopIfAsked()

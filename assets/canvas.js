@@ -1748,9 +1748,8 @@
       ev.turnId !== undefined ? ev.turnId : ev.turn_id
     );
     const refTurnId = streamRef.turn ? streamRef.turn.turnId : null;
-    if (evTurnId !== null && refTurnId !== null && evTurnId !== refTurnId) {
-      return false;
-    }
+    // The conversation can be a guess until the daemon names it. The turn is not.
+    if (evTurnId !== null && refTurnId !== null) return evTurnId === refTurnId;
 
     const evConvId = parsePositiveId(ev.conversationId || ev.conversation_id);
     const refConvId = streamRef.conversationId;
@@ -1773,7 +1772,7 @@
       streamRef.boundId = String(evTurnId);
       streamRef.refs.article.dataset.turnId = String(evTurnId);
     }
-    if (evConvId !== null && !streamRef.conversationId) {
+    if (evConvId !== null) {
       streamRef.conversationId = evConvId;
       streamRef.turn.conversationId = evConvId;
       if (state.thread) state.thread.activeConversationId = evConvId;
