@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import ViewerShared
 
-/// The prompt that floats over whatever is open: the composer of the window, and above it the answer.
+/// The prompt that floats over whatever is open: the composer of the window, and the answer.
 ///
 /// It takes the keyboard but never makes this app the active one, so that the app below stays the one
 /// that a request is about. Closing it leaves the thread running.
@@ -39,7 +39,7 @@ final class PromptController {
         guard let panel else { return }
         if !presentation.isOpen || appState.hasThread { appState.leaveThread() }
         if !presentation.isOpen {
-            if let screen = NSScreen.main { panel.setFrame(Self.frame(on: screen), display: false) }
+            if let frame = Self.frame() { panel.setFrame(frame, display: false) }
             presentation.isOpen = true
         }
         panel.makeKeyAndOrderFront(nil)
@@ -59,13 +59,19 @@ final class PromptController {
         }
     }
 
-    /// Centered at the bottom. It keeps its size, and what grows is inside.
-    private static func frame(on screen: NSScreen) -> NSRect {
-        let room = screen.visibleFrame
-        let width = min(room.width, 740 + 2 * PromptView.margin)
+    /// Where the picker of DarwinShims is (`SessionManager.updatePanelGeometry`), which opens with the
+    /// neighboring keys. Below that is room for the answer.
+    private static func frame() -> NSRect? {
+        let pointer = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        guard let room = (screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main)?.visibleFrame
+        else { return nil }
+        let picker = NSSize(width: 640, height: 420)
+        let top = room.minY + (room.height - picker.height) * 0.65 + picker.height
+        let margin = PromptView.margin
         return NSRect(
-            x: room.midX - width / 2, y: room.minY + room.height * 0.08,
-            width: width, height: room.height * 0.8
+            x: room.midX - picker.width / 2 - margin, y: room.minY,
+            width: picker.width + 2 * margin, height: top + margin - room.minY
         )
     }
 
@@ -78,7 +84,7 @@ final class PromptController {
         let host = NSHostingView(rootView: PromptView(appState: appState, router: router, presentation: presentation))
         host.sizingOptions = []
         panel.contentView = host
-        if let screen = NSScreen.main { panel.setFrame(Self.frame(on: screen), display: false) }
+        if let frame = Self.frame() { panel.setFrame(frame, display: false) }
         focusLoss = NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
         ) { [weak self] _ in

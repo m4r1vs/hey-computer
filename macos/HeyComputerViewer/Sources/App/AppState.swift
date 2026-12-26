@@ -255,8 +255,6 @@ public final class AppState {
 
     // Composer state
     public var composerText: String = ""
-    public var selectedProfile: String = "auto"
-    public var availableProfiles: [String] = ["fast", "deep"]
     public var profileThinkingLabels: [String: String] = [
         "carbon": "Diving deep into this rabbit hole...",
         "deep": "Pondering Hard…",
@@ -381,9 +379,6 @@ public final class AppState {
     }
 
     private func applyBootPayload(_ payload: BootPayload) {
-        if !payload.availableProfiles.isEmpty {
-            availableProfiles = payload.availableProfiles
-        }
         if !payload.profileThinkingLabels.isEmpty {
             profileThinkingLabels = payload.profileThinkingLabels
         }
@@ -748,7 +743,6 @@ public final class AppState {
         guard !trimmed.isEmpty else { return }
 
         let attachmentPaths = attachments.map(\.path)
-        let profile = selectedProfile
         let project = selectedProjectSlug
         let replyTo = activeThread?.latestTurnId ?? selectedTurnId
         // The daemon decides which conversation the first request of a prompt belongs to.
@@ -760,7 +754,6 @@ public final class AppState {
 
         await sendPromptText(
             trimmed,
-            profile: profile,
             projectSlug: project,
             replyTo: isNew ? nil : replyTo,
             interrupt: interrupt,
@@ -788,7 +781,7 @@ public final class AppState {
         isStreaming = true
         canvasMode = .thread
 
-        let effectiveProfile = (profile ?? selectedProfile).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveProfile = (profile ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedProfile: String? =
             (effectiveProfile.isEmpty || effectiveProfile.caseInsensitiveCompare("auto") == .orderedSame)
             ? nil

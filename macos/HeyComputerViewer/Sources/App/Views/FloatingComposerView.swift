@@ -178,7 +178,28 @@ private final class ComposerNSTextView: NSTextView {
         notifyHeight()
     }
 
+    /// One line is as large as the box has room for, more of them are smaller, as on Android.
+    static let lineFont = NSFont.systemFont(ofSize: 17)
+    private static let wrappedFont = NSFont.systemFont(ofSize: 15)
+
+    /// Asked for the large line only, whatever the size is now: else it could go to and fro between both.
+    private var wraps: Bool {
+        guard let textContainer, textContainer.size.width > 0 else { return false }
+        if string.contains(where: \.isNewline) || string.utf16.count > 500 { return true }
+        let width = (string as NSString).size(withAttributes: [.font: Self.lineFont]).width
+        return width > textContainer.size.width - 2 * textContainer.lineFragmentPadding
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let widthChanges = newSize.width != frame.width
+        super.setFrameSize(newSize)
+        if widthChanges { notifyHeight() }
+    }
+
     func notifyHeight() {
+        let fitting = wraps ? Self.wrappedFont : Self.lineFont
+        // Not while a character is being composed, which has a look of its own.
+        if font != fitting, !hasMarkedText() { font = fitting }
         guard let layoutManager = layoutManager, let textContainer = textContainer else { return }
         layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.usedRect(for: textContainer)
@@ -224,7 +245,7 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticDataDetectionEnabled = false
         textView.allowsUndo = true
-        textView.font = NSFont.systemFont(ofSize: 14, weight: .regular)
+        textView.font = ComposerNSTextView.lineFont
         textView.textColor = .labelColor
         textView.insertionPointColor = .labelColor
         textView.textContainerInset = NSSize(width: 0, height: 3)
@@ -343,21 +364,6 @@ public struct FloatingComposerView: View {
         !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var profileOptions: [String] {
-        var seen = Set<String>()
-        var list: [String] = []
-        let candidates = ["auto"] + appState.availableProfiles
-        for item in candidates {
-            let norm = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !norm.isEmpty else { continue }
-            let key = norm.lowercased()
-            if seen.insert(key).inserted {
-                list.append(norm)
-            }
-        }
-        return list
-    }
-
     private var activeProjectSlug: String? {
         if let slug = appState.selectedProjectSlug, !slug.isEmpty {
             return slug
@@ -420,7 +426,7 @@ public struct FloatingComposerView: View {
                 ZStack(alignment: .topLeading) {
                     if appState.composerText.isEmpty {
                         Text(placeholderText)
-                            .font(.system(size: 14))
+                            .font(Font(ComposerNSTextView.lineFont))
                             .foregroundStyle(.secondary.opacity(0.75))
                             .padding(.leading, 3)
                             .padding(.top, 4)
@@ -463,39 +469,6 @@ public struct FloatingComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Attach files or images")
-
-                    // Profile picker pill
-                    Menu {
-                        ForEach(profileOptions, id: \.self) { profile in
-                            Button {
-                                appState.selectedProfile = profile
-                            } label: {
-                                HStack {
-                                    Text(profileDisplayName(profile))
-                                    if appState.selectedProfile.caseInsensitiveCompare(profile) == .orderedSame {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: profileIcon(appState.selectedProfile))
-                                .font(.system(size: 11, weight: .medium))
-                            Text(profileDisplayName(appState.selectedProfile))
-                                .font(.system(size: 12, weight: .medium))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(Color.primary.opacity(isDark ? 0.08 : 0.05))
-                        .clipShape(Capsule())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .help("Model routing profile")
 
                     // Project context pill
                     if let slug = activeProjectSlug {
@@ -698,7 +671,6 @@ public struct FloatingComposerView: View {
         }
         guard !appState.attachments.isEmpty else { return }
         let attachmentPaths = appState.attachments.map(\.path)
-        let profile = appState.selectedProfile
         let project = appState.selectedProjectSlug
         let replyTo = appState.activeThread?.latestTurnId ?? appState.selectedTurnId
         let isNew = (appState.activeThread == nil)
@@ -708,7 +680,6 @@ public struct FloatingComposerView: View {
 
         await appState.sendPromptText(
             "",
-            profile: profile,
             projectSlug: project,
             replyTo: isNew ? nil : replyTo,
             interrupt: interrupt,
@@ -730,25 +701,6 @@ public struct FloatingComposerView: View {
             return "doc.text"
         }
         return "paperclip"
-    }
-
-    private func profileDisplayName(_ profile: String) -> String {
-        switch profile.lowercased() {
-        case "auto", "default": return "Auto"
-        case "fast": return "Fast"
-        case "deep": return "Deep"
-        case "carbon": return "Carbon"
-        default: return profile.capitalized
-        }
-    }
-
-    private func profileIcon(_ profile: String) -> String {
-        switch profile.lowercased() {
-        case "fast": return "bolt"
-        case "deep": return "brain.head.profile"
-        case "carbon": return "flame"
-        default: return "sparkles"
-        }
     }
 
     private func appendAttachments(_ items: [ComposerAttachment]) {

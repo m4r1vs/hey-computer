@@ -15,26 +15,20 @@ struct PromptView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var waveMotion: WaveMotion?
     @State private var isPointedAt = false
+    @State private var composerHeight: CGFloat = 80
 
     private var isDark: Bool { colorScheme == .dark }
     private var showsAnswer: Bool { presentation.isOpen && appState.hasThread }
 
     var body: some View {
         GeometryReader { space in
+            // At first the page knows only that there will be a few lines.
+            let limit = space.size.height - 2 * Self.margin - Self.gap - composerHeight
+            let page = min(max(appState.pageHeight, 110), limit)
             VStack(spacing: Self.gap) {
-                Spacer(minLength: 0)
-                answer
-                    // At first it knows only that there will be a few lines.
-                    .frame(height: min(max(appState.pageHeight, 110), space.size.height - 220))
-                    .scaleEffect(showsAnswer || reduceMotion ? 1 : 0.86, anchor: .bottom)
-                    .offset(y: showsAnswer || reduceMotion ? 0 : 70)
-                    .opacity(showsAnswer ? 1 : 0)
-                    .allowsHitTesting(showsAnswer)
-                    .accessibilityHidden(!showsAnswer)
-                    .animation(.spring(duration: 0.45, bounce: 0.18), value: showsAnswer)
-                    .animation(.smooth(duration: 0.3), value: appState.pageHeight)
-                notice
-                FloatingComposerView(appState: appState) { _ in }
+                // The upper edge stays where it is. The answer takes the place of the composer and
+                // pushes it down.
+                FloatingComposerView(appState: appState) { composerHeight = $0 }
                     .background {
                         if let waveMotion {
                             GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount)
@@ -42,11 +36,24 @@ struct PromptView: View {
                         }
                     }
                     .background(paper)
-                    .zIndex(1)
+                    // What changes inside moves along with it.
+                    .geometryGroup()
+                    .padding(.top, showsAnswer ? page + Self.gap : 0)
+                    .background(alignment: .top) {
+                        answer(height: showsAnswer ? page : composerHeight, limit: limit)
+                            // Ahead of the movement: there is no hole while the composer leaves.
+                            .animation(.easeOut(duration: 0.1)) { $0.opacity(showsAnswer ? 1 : 0) }
+                            .allowsHitTesting(showsAnswer)
+                            .accessibilityHidden(!showsAnswer)
+                    }
+                    .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12), value: showsAnswer)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: page)
+                notice
+                Spacer(minLength: 0)
             }
             .padding(Self.margin)
         }
-        .scaleEffect(presentation.isOpen || reduceMotion ? 1 : 0.95, anchor: .bottom)
+        .scaleEffect(presentation.isOpen || reduceMotion ? 1 : 0.95, anchor: .top)
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(.smooth(duration: PromptPresentation.fade), value: presentation.isOpen)
         .task {
@@ -59,9 +66,14 @@ struct PromptView: View {
     }
 
     /// Always there, because a page takes longer to load than an answer may take to begin.
-    private var answer: some View {
+    ///
+    /// The page has all the height there is, and the card uncovers it. A page that grew with the card
+    /// would scroll with each new line and back again.
+    private func answer(height: CGFloat, limit: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 24)
         return CanvasWebView(appState: appState, router: router, topInset: 18, bottomInset: 14)
+            .frame(height: limit)
+            .frame(height: height, alignment: .top)
             // A long thread scrolls below it.
             .overlay(alignment: .topLeading) { openInWindow.padding(12).opacity(isPointedAt ? 1 : 0) }
             .onHover { isPointedAt = $0 }
