@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "HeyComputerAndroid"
 include(":app")
+include(":wear")
