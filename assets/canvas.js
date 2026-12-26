@@ -98,20 +98,6 @@
     return trimmed.split(/\s+/).filter(Boolean).length;
   }
 
-  function formatReadingTime(wordCount) {
-    if (!wordCount || wordCount <= 0) return "";
-    return Math.max(1, Math.ceil(wordCount / 210)) + " min read";
-  }
-
-  function formatThreadRef(convId, turnId) {
-    if (convId !== null && turnId !== null && convId !== turnId) {
-      return "thread:#" + convId + " (turn #" + turnId + ")";
-    }
-    if (turnId !== null) return "#" + turnId;
-    if (convId !== null) return "thread:#" + convId;
-    return "";
-  }
-
   function hasXmlWrapper(text, tag) {
     const open = "<" + tag + ">";
     const close = "</" + tag + ">";
@@ -536,8 +522,6 @@
       typeof t.wordCount === "number"
         ? t.wordCount
         : (typeof t.word_count === "number" ? t.word_count : countWords(markdown));
-    const readingTime =
-      t.readingTime || t.reading_time || formatReadingTime(wordCount);
     const numericTurnId = parsePositiveId(
       t.turnId !== undefined ? t.turnId : (t.turn_id !== undefined ? t.turn_id : t.id)
     );
@@ -592,7 +576,6 @@
           ? t.durationMs
           : (typeof t.duration_ms === "number" ? t.duration_ms : null),
       wordCount: wordCount,
-      readingTime: String(readingTime || ""),
       createdAt: String(
         t.createdAt || t.created_at || t.timestamp || defs.createdAt || "Now"
       ),
@@ -1490,47 +1473,9 @@
       const badgeEl = el("span", "profile-badge", raw);
       badgeEl.dataset.badge = raw.toLowerCase();
       badgeSlot.appendChild(badgeEl);
-      badgeSlot.appendChild(el("span", "meta-sep", "·"));
     }
     renderProfileBadge(turn);
     metaLeft.appendChild(badgeSlot);
-
-    const tsSpan = el("span", "turn-created-at", turn.createdAt || "Now");
-    metaLeft.appendChild(tsSpan);
-
-    const readingTimeSlot = el("span", "turn-reading-time-slot");
-    function renderReadingTime(rt) {
-      readingTimeSlot.replaceChildren();
-      if (!rt) return;
-      readingTimeSlot.appendChild(el("span", "meta-sep", "·"));
-      readingTimeSlot.appendChild(el("span", "turn-reading-time", " " + rt));
-    }
-    renderReadingTime(turn.readingTime);
-    metaLeft.appendChild(readingTimeSlot);
-
-    const turnIdSlot = el("span", "turn-id-slot");
-    function renderTurnIdChip(targetTurn) {
-      turnIdSlot.replaceChildren();
-      const t = targetTurn || turn;
-      const tid = parsePositiveId(t && (t.turnId !== null ? t.turnId : t.id));
-      const cid = parsePositiveId(
-        (t && t.conversationId) ||
-          (state.thread && state.thread.activeConversationId) ||
-          tid
-      );
-      const ref = formatThreadRef(cid, tid);
-      if (!ref) return;
-      const label = tid !== null ? "#" + tid : "#" + cid;
-      const idChip = el("button", "turn-id-chip", label);
-      idChip.type = "button";
-      idChip.title = "Copy " + ref;
-      idChip.addEventListener("click", function () {
-        hostCopy(ref, "Copied " + ref);
-      });
-      turnIdSlot.appendChild(idChip);
-    }
-    renderTurnIdChip(turn);
-    metaLeft.appendChild(turnIdSlot);
 
     if (turn.scheduleName || (turn.scheduleId !== null && turn.scheduleId !== undefined)) {
       const schedTarget = String(turn.scheduleName || turn.scheduleId);
@@ -1625,10 +1570,7 @@
       widgetsWrap: widgetsWrap,
       queuedWrap: queuedWrap,
       infoStrip: infoStrip,
-      tsSpan: tsSpan,
       renderProfileBadge: renderProfileBadge,
-      renderReadingTime: renderReadingTime,
-      renderTurnIdChip: renderTurnIdChip,
       renderProjectBadge: renderProjectBadge
     };
   }
@@ -1864,9 +1806,6 @@
       streamRef.turn.id = String(evTurnId);
       streamRef.boundId = String(evTurnId);
       streamRef.refs.article.dataset.turnId = String(evTurnId);
-      if (streamRef.refs.renderTurnIdChip) {
-        streamRef.refs.renderTurnIdChip(streamRef.turn);
-      }
     }
     if (evConvId !== null && !streamRef.conversationId) {
       streamRef.conversationId = evConvId;
@@ -2014,9 +1953,6 @@
       t.html = snapTurn.html;
       activeStreamRef.rawBuffer = snapTurn.markdown;
       activeStreamRef.refs.article.dataset.turnId = String(incomingId);
-      if (activeStreamRef.refs.renderTurnIdChip) {
-        activeStreamRef.refs.renderTurnIdChip(t);
-      }
 
       if (hasRenderedProseHtml(snapTurn.html) || snapTurn.markdown.trim()) {
         setBodySanitizedHtml(activeStreamRef.refs.body, snapTurn.html, snapTurn.markdown);
@@ -2108,10 +2044,6 @@
       }
       if (ev.createdAt || ev.created_at) {
         activeStreamRef.turn.createdAt = String(ev.createdAt || ev.created_at);
-        activeStreamRef.refs.tsSpan.textContent = activeStreamRef.turn.createdAt;
-      }
-      if (activeStreamRef.refs.renderTurnIdChip) {
-        activeStreamRef.refs.renderTurnIdChip(activeStreamRef.turn);
       }
       activeStreamRef.refs.progress.setLabel(streamStatusLabelForTurn(activeStreamRef.turn, null));
       return;

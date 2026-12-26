@@ -355,6 +355,11 @@ public struct FloatingComposerView: View {
         FlexokiPalette.primaryAccent(for: appState.themeManager)
     }
 
+    /// The accent comes from the wallpaper and can be as dark as the glass at night.
+    private var accentTextColor: Color {
+        isDark ? accentColor.mix(with: .white, by: 0.5) : accentColor
+    }
+
     private var canSubmit: Bool {
         !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !appState.attachments.isEmpty
@@ -389,7 +394,7 @@ public struct FloatingComposerView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(accentTextColor)
                         Text(hint)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
@@ -499,7 +504,7 @@ public struct FloatingComposerView: View {
                                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(accentTextColor)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(accentColor.opacity(isDark ? 0.16 : 0.10))
@@ -631,7 +636,7 @@ public struct FloatingComposerView: View {
         HStack(spacing: 6) {
             Image(systemName: iconForAttachment(item))
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(accentColor)
+                .foregroundStyle(accentTextColor)
 
             Text(item.displayName)
                 .font(.system(size: 11.5, weight: .medium))

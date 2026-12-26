@@ -121,7 +121,12 @@ body {
   font-family: var(--hc-turn-font);
 }
 
-/* Date and number of a turn wait below its prompt. A turn without one has nothing else to name it. */
+/* Most turns have neither a schedule nor a project. */
+.turn-meta-row:not(:has(button, .profile-badge)) {
+  display: none;
+}
+
+/* Where a turn belongs waits below its prompt. A turn without one has nothing else to name it. */
 .turn-header:not(.turn-header-no-prompt) .turn-meta-row {
   justify-content: flex-end;
   padding-inline-end: 0.95rem;
@@ -307,11 +312,6 @@ body {
    Quiet Turn Colophon / Info Strip & Header Helpers
    ========================================================================== */
 
-.turn-reading-time {
-  color: rgb(var(--muted-text-color));
-  font-variant-numeric: tabular-nums;
-}
-
 .turn-info-strip {
   max-width: 720px;
   width: 100%;
@@ -461,7 +461,6 @@ body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-le
 /* Accessible Focus Rings */
 .w-btn:focus-visible,
 .code-btn:focus-visible,
-.turn-id-chip:focus-visible,
 .project-badge-chip:focus-visible,
 .schedule-chip:focus-visible {
   outline: 2px solid rgb(var(--primary-color));
