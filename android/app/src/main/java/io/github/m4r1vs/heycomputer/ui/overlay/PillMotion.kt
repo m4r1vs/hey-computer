@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.util.lerp
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -32,10 +34,22 @@ import kotlinx.coroutines.flow.collectLatest
  * Where the pill is on a display that is [width] wide and whose bars at the top end at [barsBottom], in
  * pixels. The thread comes out of the camera's [hole], or from behind the upper edge if there is none.
  */
-data class PillPlace(val width: Float, val barsBottom: Float, val hole: Rect?, val density: Float) {
+data class PillPlace(
+    val width: Float,
+    val displayHeight: Float,
+    val barsBottom: Float,
+    val hole: Rect?,
+    /** Of the display. */
+    val corner: Float,
+    val density: Float,
+) {
     private val dp get() = density
     val pillTop get() = barsBottom + 8 * dp
     val pillMiddle get() = pillTop + PILL_HEIGHT * dp / 2
+
+    /** Whether the pill would cover what happens at [spot]. */
+    fun isUnderPill(spot: Offset) = spot.y > pillTop - 24 * dp && spot.y < pillTop + (PILL_HEIGHT + 24) * dp &&
+        abs(spot.x - width / 2) < 130 * dp
 
     val anchor get() = hole?.center ?: Offset(width / 2, -8 * dp)
     val holeRadius get() = hole?.let { it.minDimension / 2 } ?: 0f
@@ -48,10 +62,13 @@ data class PillPlace(val width: Float, val barsBottom: Float, val hole: Rect?, v
         get() = Rect(home.x - 28 * dp, home.y - 24 * dp, home.x + 28 * dp, home.y + (24 + LET_OUT) * dp)
 
     /** Of the window, with room for the shadow and for the springs. */
-    val height get() = maxOf(pillTop + (PILL_HEIGHT + 24) * dp, homeTouch.bottom + 8 * dp)
+    val height get() = maxOf(pillTop + (PILL_HEIGHT + ASIDE + 24) * dp, homeTouch.bottom + 8 * dp)
 
     companion object {
         const val PILL_HEIGHT = 68f
+
+        /** How far down the pill goes to make room. */
+        const val ASIDE = 92f
 
         /** How far the weight sinks while it thinks for long. */
         const val LET_OUT = 26f
@@ -69,6 +86,18 @@ internal class PillMotion {
 
     /** The ring that goes out from the hole when the phone is given back. */
     val release = Animatable(0f)
+
+    /** At 1 it is below what it would cover. */
+    val aside = Animatable(0f)
+
+    /** The pill falls when its thread is cut. */
+    val drop = Animatable(0f)
+
+    /** Hops when it waits for its owner. */
+    val hop = Animatable(0f)
+
+    /** Of the pill without what moves it. */
+    var pillWidth by mutableIntStateOf(0)
     private var sway by mutableStateOf(Offset.Zero)
     private var slack by mutableStateOf(Offset.Zero)
 
@@ -92,17 +121,21 @@ internal class PillMotion {
         get() {
             val size = lerp(WEIGHT / EYES, 1f, grown)
             val here = presence.value.coerceAtLeast(0f)
-            return size * lerp(here.coerceAtMost(1f), 0.5f + 0.5f * here, 1f - hanging)
+            return size * lerp(here.coerceAtMost(1f), here, 1f - hanging)
         }
 
     /** The middle of the shape. [restX] is where it is in the pill. */
     fun middle(place: PillPlace, restX: Float): Offset {
         val dp = place.density
         val away = 1f - presence.value
-        val inPill = Offset(restX, place.pillMiddle - away * 40 * dp)
+        // Out of the hole, and into it again.
+        val inPill = lerp(Offset(restX, place.pillMiddle + (aside.value * PillPlace.ASIDE - hop.value * 9) * dp), Offset(place.anchor.x, place.anchor.y), away)
         val onThread = lerp(place.home + sway * dp, place.anchor, away)
         return lerp(onThread, inPill, grown)
     }
+
+    /** The pill is in the middle, with the shape at its left end. */
+    fun restX(place: PillPlace) = (place.width - pillWidth + place.density * PillPlace.PILL_HEIGHT) / 2
 
     /** Lets the weight swing as long as it hangs. */
     suspend fun swing(place: PillPlace, restX: () -> Float) {
@@ -184,6 +217,7 @@ internal class PillMotion {
         /** Gives in once before it is reeled in, as one draws at a thread to bring it back. */
         val ReelIn = CubicBezierEasing(0.5f, -0.5f, 0.75f, 0.6f)
         const val REEL_IN_MS = 460
+        const val DROP_MS = 380
         const val RELEASE_MS = 520
     }
 }

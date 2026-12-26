@@ -2,7 +2,10 @@ package io.github.m4r1vs.heycomputer.ui.overlay
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -29,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -54,7 +58,6 @@ import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.control.PhoneControl
 import io.github.m4r1vs.heycomputer.control.PhoneDeed
 import io.github.m4r1vs.heycomputer.ui.components.ComputerEyes
-import io.github.m4r1vs.heycomputer.wire.ScrollDirection
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -62,23 +65,27 @@ import kotlinx.coroutines.delay
  * Tells that the assistant controls the phone, and what it does. While it thinks, the pill draws itself
  * together into the shape behind its eyes, which then hangs on a thread from the camera. A tap offers to
  * stop. It leaves when [control] gets `null`, and calls [onGone] then. [onPlaced] gets where in the window
- * it can be touched.
+ * it can be touched. [onReturned] is the moment in which the phone is its owner's again.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun ControlPill(
+internal fun ControlPill(
     control: PhoneControl?,
     place: PillPlace,
+    motion: PillMotion,
+    toolAt: () -> Offset?,
     onStop: () -> Unit,
     onPlaced: (Rect) -> Unit,
+    onReturned: () -> Unit,
     onGone: () -> Unit,
 ) {
     val spatial = MaterialTheme.motionScheme.slowSpatialSpec<Float>()
-    val effects = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val aside = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     var shown by remember { mutableStateOf(control) }
     if (control != null) shown = control
     val gone by rememberUpdatedState(onGone)
     val placed by rememberUpdatedState(onPlaced)
+    val returned by rememberUpdatedState(onReturned)
     val current = shown
     if (current == null) {
         LaunchedEffect(Unit) { gone() }
@@ -104,55 +111,74 @@ fun ControlPill(
         isHanging = isThinking
     }
 
-    val motion = remember { PillMotion() }
     LaunchedEffect(isHanging) {
         if (isHanging) motion.open.animateTo(0f, PillMotion.DrawTogether) else motion.open.animateTo(1f, spatial)
     }
+    // It stays there while it thinks about it, and comes back when it hangs or when the next action is elsewhere.
+    var isAside by remember { mutableStateOf(false) }
+    LaunchedEffect(current.step, isHanging) {
+        when {
+            isHanging -> isAside = false
+            current.deed !in setOf(PhoneDeed.THINKING, PhoneDeed.WAITING, PhoneDeed.STOPPED) ->
+                isAside = listOfNotNull(current.target, current.end).any { place.isUnderPill(Offset(it.x, it.y)) }
+        }
+    }
+    LaunchedEffect(isAside) { motion.aside.animateTo(if (isAside) 1f else 0f, aside) }
     LaunchedEffect(control == null) {
         when {
             control != null -> {
                 motion.release.snapTo(0f)
+                motion.drop.snapTo(0f)
                 motion.presence.animateTo(1f, spatial)
             }
 
-            isHanging -> {
-                motion.presence.animateTo(0f, tween(PillMotion.REEL_IN_MS, easing = PillMotion.ReelIn))
-                motion.release.animateTo(1f, tween(PillMotion.RELEASE_MS, easing = LinearEasing))
-                gone()
-            }
-
             else -> {
-                motion.presence.animateTo(0f, effects)
+                if (current.deed == PhoneDeed.STOPPED) {
+                    motion.drop.animateTo(1f, tween(PillMotion.DROP_MS, easing = FallEasing))
+                    motion.presence.snapTo(0f)
+                } else {
+                    motion.presence.animateTo(0f, tween(PillMotion.REEL_IN_MS, easing = PillMotion.ReelIn))
+                }
+                returned()
+                motion.release.animateTo(1f, tween(PillMotion.RELEASE_MS, easing = LinearEasing))
                 gone()
             }
         }
     }
+    LaunchedEffect(current.deed == PhoneDeed.WAITING) {
+        while (current.deed == PhoneDeed.WAITING) {
+            motion.hop.animateTo(1f, tween(170, easing = LinearOutSlowInEasing))
+            motion.hop.animateTo(0f, spring(dampingRatio = 0.4f, stiffness = 500f))
+            delay(HOP_MS)
+        }
+        motion.hop.animateTo(0f)
+    }
 
     val density = LocalDensity.current
-    var pillWidth by remember { mutableIntStateOf(0) }
-    // The pill is in the middle, with the shape at its left end.
-    val restX = { (place.width - pillWidth + place.density * PillPlace.PILL_HEIGHT) / 2 }
-    LaunchedEffect(place) { motion.swing(place, restX) }
-    LaunchedEffect(place, isHanging, pillWidth) {
+    val pillWidth = motion.pillWidth
+    LaunchedEffect(place) { motion.swing(place) { motion.restX(place) } }
+    LaunchedEffect(place, isHanging, isAside, pillWidth) {
         val left = (place.width - pillWidth) / 2
-        val pill = Rect(left, place.pillTop, left + pillWidth, place.pillTop + place.density * PillPlace.PILL_HEIGHT)
+        val top = place.pillTop + if (isAside) place.density * PillPlace.ASIDE else 0f
+        val pill = Rect(left, top, left + pillWidth, top + place.density * PillPlace.PILL_HEIGHT)
         placed(if (isHanging) place.homeTouch else pill)
     }
 
     val thread = MaterialTheme.colorScheme.primary
     val rim = MaterialTheme.colorScheme.surface
     Box(Modifier.fillMaxWidth().height(with(density) { place.height.toDp() })) {
-        Canvas(Modifier.matchParentSize()) { with(motion) { drawThread(place, restX(), thread, rim) } }
+        Canvas(Modifier.matchParentSize()) { with(motion) { drawThread(place, motion.restX(place), thread, rim) } }
         Pill(
             control = current,
             isOffering = isOffering,
             motion = motion,
+            toolAt = toolAt,
             onOffer = { offers++ },
             onStop = onStop,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = with(density) { place.pillTop.toDp() })
-                .onSizeChanged { pillWidth = it.width }
+                .onSizeChanged { motion.pillWidth = it.width }
                 .graphicsLayer {
                     transformOrigin = aroundEyes(size.width)
                     scaleX = motion.scale
@@ -160,8 +186,10 @@ fun ControlPill(
                     val rest = Offset((place.width - size.width + size.height) / 2, place.pillMiddle)
                     val way = motion.middle(place, rest.x) - rest
                     translationX = way.x
-                    translationY = way.y
-                    alpha = (motion.presence.value * 4f).coerceIn(0f, 1f)
+                    val fallen = motion.drop.value
+                    translationY = way.y + fallen * 40.dp.toPx()
+                    rotationZ = fallen * 9f
+                    alpha = (motion.presence.value * 4f).coerceIn(0f, 1f) * (1f - fallen)
                     // Its shadow would be cut off in a layer of its own.
                     compositingStrategy = CompositingStrategy.ModulateAlpha
                 },
@@ -184,6 +212,7 @@ private fun Pill(
     control: PhoneControl,
     isOffering: Boolean,
     motion: PillMotion,
+    toolAt: () -> Offset?,
     onOffer: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier,
@@ -208,7 +237,7 @@ private fun Pill(
         Row(Modifier.fillMaxHeight().padding(start = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             var eyes by remember { mutableStateOf(Offset.Zero) }
             ComputerEyes(
-                look = lookOf(control, eyes),
+                look = lookOf(control, eyes, toolAt),
                 size = PillMotion.EYES.dp,
                 asleep = { motion.hanging },
                 awake = { motion.awake },
@@ -283,42 +312,32 @@ private fun Modifier.offering(onOffer: () -> Unit) = clickable(
     onClick = onOffer,
 )
 
-/** Where the [eyes] look for what the assistant does. */
+/** Where the [eyes] look: at the tool as long as there is one. */
 @Composable
-private fun lookOf(control: PhoneControl, eyes: Offset): Offset {
-    var glance by remember { mutableIntStateOf(0) }
-    LaunchedEffect(control.deed) {
-        glance = 0
-        while (control.deed == PhoneDeed.LOOKING) {
-            delay(GLANCE_MS)
-            glance = (glance + 1) % Glances.size
+private fun lookOf(control: PhoneControl, eyes: Offset, toolAt: () -> Offset?): Offset {
+    val far = with(LocalDensity.current) { FAR.toPx() }
+    val atTool by remember(eyes, far) {
+        derivedStateOf {
+            toolAt()?.let { tool ->
+                val way = tool - eyes
+                val look = way / way.getDistance().coerceAtLeast(far)
+                // Not for every pixel, because each new look composes the eyes again.
+                Offset((look.x * LOOKS).roundToInt() / LOOKS, (look.y * LOOKS).roundToInt() / LOOKS)
+            }
         }
     }
-    val target = control.target
-    if (target != null) {
-        val way = Offset(target.x, target.y) - eyes
-        val far = with(LocalDensity.current) { FAR.toPx() }
-        return way / way.getDistance().coerceAtLeast(far)
-    }
-    return when (control.deed) {
-        PhoneDeed.LOOKING -> Glances[glance]
-        PhoneDeed.SCROLLING -> when (control.direction) {
-            ScrollDirection.UP -> Offset(0f, -1f)
-            ScrollDirection.LEFT -> Offset(-1f, 0f)
-            ScrollDirection.RIGHT -> Offset(1f, 0f)
-            ScrollDirection.DOWN, null -> Offset(0f, 1f)
-        }
-
-        PhoneDeed.NAVIGATING -> Offset(-1f, 0f)
+    return atTool ?: when (control.deed) {
         PhoneDeed.THINKING -> Offset(0.6f, -0.8f)
-        PhoneDeed.TAPPING, PhoneDeed.TYPING, PhoneDeed.OPENING -> Offset(0f, 0.9f)
         PhoneDeed.WAITING, PhoneDeed.STOPPED -> Offset.Zero
+        PhoneDeed.LOOKING, PhoneDeed.SCROLLING, PhoneDeed.TAPPING, PhoneDeed.TYPING, PhoneDeed.OPENING,
+        PhoneDeed.NAVIGATING,
+        -> Offset(0f, 0.9f)
     }
 }
 
-/** Over the screen below, as somebody who reads it. */
-private val Glances = listOf(Offset(-0.7f, 0.5f), Offset(0.7f, 0.5f), Offset(-0.6f, 0.8f), Offset(0.6f, 0.8f))
-private const val GLANCE_MS = 700L
+private const val LOOKS = 12f
+private const val HOP_MS = 1_500L
+private val FallEasing = CubicBezierEasing(0.5f, -0.3f, 0.9f, 0.6f)
 
 /** From this distance on the eyes look to the side as far as they can. */
 private val FAR = 160.dp

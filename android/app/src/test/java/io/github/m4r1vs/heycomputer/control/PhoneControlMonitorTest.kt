@@ -46,7 +46,7 @@ class PhoneControlMonitorTest {
             assertEquals(PhoneDeed.LOOKING, monitor.deed)
         }
         assertEquals(PhoneDeed.LOOKING, monitor.deed)
-        advanceTimeBy(PhoneControlMonitor.AFTERGLOW_MS + 1)
+        advanceTimeBy(PhoneControlMonitor.LOOK_AFTERGLOW_MS + 1)
         assertEquals(PhoneDeed.THINKING, monitor.deed)
 
         monitor.during(auth, PhoneUiAction.ClickNode(index = 4)) {
@@ -92,6 +92,38 @@ class PhoneControlMonitorTest {
         assertEquals(ScrollDirection.DOWN, monitor.control.value?.direction)
         monitor.during(auth, PhoneUiAction.Swipe(startX = 100, startY = 800, endX = 900, endY = 820)) {}
         assertEquals(ScrollDirection.LEFT, monitor.control.value?.direction)
+    }
+
+    @Test
+    fun toolsLearnWhereTheFingerGoesAndForHowLong() = runTest {
+        val monitor = monitor { flow { throw IOException("offline") } }
+        monitor.during(auth, PhoneUiAction.Swipe(startX = 5, startY = 90, endX = 5, endY = 10, durationMs = 800)) {}
+        val swipe = monitor.control.value
+        assertEquals(ScreenPoint(5f, 90f), swipe?.target)
+        assertEquals(ScreenPoint(5f, 10f), swipe?.end)
+        assertEquals(800, swipe?.fingerMs)
+
+        monitor.during(auth, PhoneUiAction.ClickNode(index = 4, longClick = true)) {}
+        assertEquals(PhoneControlMonitor.LONG_CLICK_MS, monitor.control.value?.fingerMs)
+        assertNull(monitor.control.value?.end)
+
+        monitor.during(auth, PhoneUiAction.GlobalAction(PhoneGlobalAction.HOME)) {}
+        assertEquals(PhoneGlobalAction.HOME, monitor.control.value?.global)
+    }
+
+    @Test
+    fun onlyLooksAndOpeningsDoNotWaitForTheTool() = runTest {
+        val monitor = monitor { flow { throw IOException("offline") } }
+        suspend fun waited(action: PhoneUiAction): Long {
+            val before = testScheduler.currentTime
+            var at = 0L
+            monitor.during(auth, action) { at = testScheduler.currentTime }
+            return at - before
+        }
+        assertEquals(0L, waited(PhoneUiAction.Screenshot()))
+        assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.Tap(x = 1, y = 2)))
+        assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.SetText(index = 1, text = "x")))
+        assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.GlobalAction(PhoneGlobalAction.BACK)))
     }
 
     @Test

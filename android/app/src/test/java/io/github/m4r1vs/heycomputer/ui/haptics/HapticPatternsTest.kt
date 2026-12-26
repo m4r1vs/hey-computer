@@ -64,8 +64,15 @@ class HapticPatternsTest {
     }
 
     @Test
-    fun onlyBeatsAndStepsAreAmbient() {
+    fun onlyWhatGoesAlongWithAnAnimationIsAmbient() {
         val ambient = HapticCue.entries.filter { HapticPatternCatalog.recipeFor(it).isAmbient }
-        assertEquals(listOf(HapticCue.LISTENING_BEAT, HapticCue.THINKING_BEAT, HapticCue.THINKING_STEP), ambient)
+        val expected = listOf(
+            HapticCue.LISTENING_BEAT,
+            HapticCue.THINKING_BEAT,
+            HapticCue.THINKING_STEP,
+            HapticCue.TOOL_TOUCH,
+            HapticCue.PHONE_RETURNED,
+        )
+        assertEquals(expected, ambient)
     }
 }

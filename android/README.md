@@ -107,9 +107,11 @@ change with the network and whenever Wireless debugging is toggled. Do not commi
 5. Optional, for phone control (Setup has shortcuts to each): Accessibility service (UI actions,
    stopwatch, background alarm launches), Notification access, Do Not Disturb access, Modify
    system settings. **Allow remote phone control** in Setup is the kill switch for all of it.
-   While the assistant acts on the display, a pill at the top shows what it does. While it thinks,
-   the pill hangs on a thread from the camera as a small shape. Tap either for **Stop**,
-   which refuses all further actions of that request on the phone and cancels it on the server.
+   While the assistant acts on the display, a pill at the top says what it does, and a tool on a thread
+   from the camera shows where: a lens looks, a ring closes on a tap, a bead follows a swipe. While it
+   thinks, the pill hangs on the thread as a small shape. Tap either for **Stop**, which ends a gesture
+   that is under way, refuses all further actions of that request on the phone and cancels it on the
+   server.
 
 ## Pairing by QR code
 

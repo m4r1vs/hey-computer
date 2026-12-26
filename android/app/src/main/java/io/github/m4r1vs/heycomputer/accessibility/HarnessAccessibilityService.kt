@@ -110,7 +110,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         // Touching container warms the WebSocket connection when the service binds.
         val container = (applicationContext as? HeyComputerApp)?.container
         controlOverlay?.stop()
-        controlOverlay = container?.let { ControlOverlay(this, it.phoneControlMonitor).apply { start() } }
+        controlOverlay = container?.let { ControlOverlay(this, it.phoneControlMonitor, it.hapticController).apply { start() } }
         onConnectionChanged?.invoke()
     }
 

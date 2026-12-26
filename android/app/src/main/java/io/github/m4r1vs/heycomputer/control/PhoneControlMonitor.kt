@@ -42,6 +42,11 @@ data class PhoneControl(
     val deed: PhoneDeed,
     val target: ScreenPoint? = null,
     val direction: ScrollDirection? = null,
+    /** Where the finger goes to from [target]. */
+    val end: ScreenPoint? = null,
+    /** How long the finger stays down, if the action says it. */
+    val fingerMs: Int? = null,
+    val global: PhoneGlobalAction? = null,
     /** Another one for each action, also for two that are alike. */
     val step: Int = 0,
 )
@@ -71,33 +76,30 @@ class PhoneControlMonitor(
     fun isStopped(turnId: Long): Boolean = turnId in stoppedTurns
 
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneUiAction, block: suspend () -> T): T =
-        during(auth, action.deed(), action.target(), action.direction(), block)
+        during(auth, action.deed()?.let { auth.does(it).with(action) }, block)
 
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneDeviceAction, block: suspend () -> T): T =
-        during(auth, action.deed(), null, null, block)
+        during(auth, action.deed()?.let { auth.does(it) }, block)
 
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneClockAction, block: suspend () -> T): T =
-        during(auth, action.deed(), null, null, block)
+        during(auth, action.deed()?.let { auth.does(it) }, block)
 
-    private suspend fun <T> during(
-        auth: NodeExecAuth,
-        deed: PhoneDeed?,
-        target: ScreenPoint?,
-        direction: ScrollDirection?,
-        block: suspend () -> T,
-    ): T {
-        if (deed == null) return block()
+    private fun NodeExecAuth.does(deed: PhoneDeed) = PhoneControl(turnId, conversationId, deed)
+
+    private suspend fun <T> during(auth: NodeExecAuth, control: PhoneControl?, block: suspend () -> T): T {
+        if (control == null) return block()
+        val deed = control.deed
         val step = ++steps
-        _control.value = PhoneControl(auth.turnId, auth.conversationId, deed, target, direction, step)
+        _control.value = control.copy(step = step)
         leaveWhenIdle(auth.turnId)
         followTurn(auth)
-        // The eyes are there before the finger is.
-        if (deed == PhoneDeed.TAPPING) delay(LOOK_AHEAD_MS)
+        // The eyes and the tool are there before the finger is.
+        if (deed != PhoneDeed.LOOKING && deed != PhoneDeed.OPENING) delay(LOOK_AHEAD_MS)
         try {
             return block()
         } finally {
             scope.launch {
-                delay(AFTERGLOW_MS)
+                delay(afterglowOf(deed))
                 _control.update { now ->
                     if (now?.step == step && now.deed == deed) now.copy(deed = PhoneDeed.THINKING, target = null) else now
                 }
@@ -193,26 +195,36 @@ class PhoneControlMonitor(
             if (action == PhoneGlobalAction.MEDIA_PLAY_PAUSE) null else PhoneDeed.NAVIGATING
     }
 
-    private fun PhoneUiAction.target(): ScreenPoint? = when (this) {
-        is PhoneUiAction.ClickNode -> centerOfNode(index)
-        is PhoneUiAction.SetText -> centerOfNode(index)
-        is PhoneUiAction.Tap -> ScreenPoint(x.toFloat(), y.toFloat())
-        else -> null
+    private fun PhoneControl.with(action: PhoneUiAction): PhoneControl = when (action) {
+        is PhoneUiAction.ClickNode ->
+            copy(target = centerOfNode(action.index), fingerMs = if (action.longClick == true) LONG_CLICK_MS else null)
+
+        is PhoneUiAction.SetText -> copy(target = centerOfNode(action.index))
+        is PhoneUiAction.Tap ->
+            copy(target = ScreenPoint(action.x.toFloat(), action.y.toFloat()), fingerMs = action.durationMs)
+
+        is PhoneUiAction.ScrollNode ->
+            copy(target = action.index?.let(centerOfNode), direction = action.direction)
+
+        is PhoneUiAction.Swipe -> copy(
+            target = ScreenPoint(action.startX.toFloat(), action.startY.toFloat()),
+            end = ScreenPoint(action.endX.toFloat(), action.endY.toFloat()),
+            direction = action.direction(),
+            fingerMs = action.durationMs,
+        )
+
+        is PhoneUiAction.GlobalAction -> copy(global = action.action)
+        is PhoneUiAction.CaptureTree, is PhoneUiAction.Screenshot, is PhoneUiAction.WaitForUi -> this
     }
 
     /** Where the content goes on: a finger that moves up scrolls down. */
-    private fun PhoneUiAction.direction(): ScrollDirection? = when (this) {
-        is PhoneUiAction.ScrollNode -> direction
-        is PhoneUiAction.Swipe -> {
-            val right = startX - endX
-            val down = startY - endY
-            when {
-                abs(right) > abs(down) -> if (right > 0) ScrollDirection.RIGHT else ScrollDirection.LEFT
-                else -> if (down >= 0) ScrollDirection.DOWN else ScrollDirection.UP
-            }
+    private fun PhoneUiAction.Swipe.direction(): ScrollDirection {
+        val right = startX - endX
+        val down = startY - endY
+        return when {
+            abs(right) > abs(down) -> if (right > 0) ScrollDirection.RIGHT else ScrollDirection.LEFT
+            else -> if (down >= 0) ScrollDirection.DOWN else ScrollDirection.UP
         }
-
-        else -> null
     }
 
     /** Settings that change without anything opening on the display need no eyes. */
@@ -227,10 +239,22 @@ class PhoneControlMonitor(
     }
 
     companion object {
-        const val LOOK_AHEAD_MS = 250L
+        const val LOOK_AHEAD_MS = 380L
 
         /** How long the word of an action stays when the action is over already. */
         const val AFTERGLOW_MS = 700L
+
+        /** Until the lens has been over the whole display. A look itself is over at once. */
+        const val LOOK_AFTERGLOW_MS = 1_200L
+        const val LONG_CLICK_MS = 600
+
+        private fun afterglowOf(deed: PhoneDeed) = when (deed) {
+            PhoneDeed.LOOKING -> LOOK_AFTERGLOW_MS
+            PhoneDeed.TYPING, PhoneDeed.OPENING -> 1_000L
+            PhoneDeed.SCROLLING, PhoneDeed.TAPPING, PhoneDeed.NAVIGATING,
+            PhoneDeed.THINKING, PhoneDeed.WAITING, PhoneDeed.STOPPED,
+            -> AFTERGLOW_MS
+        }
         const val FAREWELL_MS = 1_100L
         const val RETRY_MS = 3_000L
         const val IDLE_MS = 90_000L

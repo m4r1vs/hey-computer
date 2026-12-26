@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -299,6 +300,42 @@ class PhoneRpcDispatcherTest {
             assertTrue(capsWhenBothOn.phoneNotify)
             assertTrue(capsWhenBothOn.phoneClock)
             assertTrue(capsWhenBothOn.phoneDevice)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun gestureThatWasStoppedInTheMiddleIsNoSuccess() = runTest {
+        val sentResponses = mutableListOf<NodeRpcResult>()
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val slow = object : PhoneActionHandler by RecordingPhoneActionHandler() {
+            override suspend fun handleUi(action: PhoneUiAction): NodeRpcResult {
+                delay(1_000)
+                return NodeRpcResult.Ok
+            }
+        }
+        try {
+            val monitor = monitor(scope)
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = MutableStateFlow(
+                    WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+                ),
+                enrollmentState = MutableStateFlow(EnrollmentState(remoteControlEnabled = true)),
+                isAccessibilityConnected = MutableStateFlow(true),
+                isNotificationListenerConnected = MutableStateFlow(true),
+                isKeyguardLocked = { false },
+                sendPresence = { true },
+                sendRpcResponse = { _, res -> sentResponses += res; true },
+                actionHandler = slow,
+                monitor = monitor,
+            )
+            dispatcher.handleRpc("swipe", NodeRpc.PhoneUi(PhoneUiAction.Swipe(1, 900, 1, 2, 1_000), humanAuth))
+            advanceTimeBy(PhoneControlMonitor.LOOK_AHEAD_MS + 500)
+            monitor.stop()
+            advanceTimeBy(1_000)
+            assertEquals(NodeErrorCode.FAILED, (sentResponses.single() as NodeRpcResult.Error).code)
         } finally {
             scope.cancel()
         }

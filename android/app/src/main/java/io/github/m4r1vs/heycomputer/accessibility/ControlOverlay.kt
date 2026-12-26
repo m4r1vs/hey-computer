@@ -1,15 +1,18 @@
 package io.github.m4r1vs.heycomputer.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Region
 import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.RoundedCorner
 import android.view.SurfaceControl
 import android.view.View
 import android.view.WindowInsets
@@ -17,6 +20,7 @@ import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
 import android.view.accessibility.AccessibilityEvent
 import android.widget.FrameLayout
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -33,15 +37,22 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import io.github.m4r1vs.heycomputer.control.PhoneControlMonitor
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.overlay.ControlPill
+import io.github.m4r1vs.heycomputer.ui.overlay.PillMotion
 import io.github.m4r1vs.heycomputer.ui.overlay.PillPlace
+import io.github.m4r1vs.heycomputer.ui.overlay.ThreadTool
+import io.github.m4r1vs.heycomputer.ui.overlay.ToolMotion
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -49,7 +60,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Shows [ControlPill] above everything while the assistant controls the phone. An accessibility service
+ * Shows [ControlPill] and [ThreadTool] above everything while the assistant controls the phone. An accessibility service
  * may do that without the permission to draw over other apps.
  *
  * The assistant must not notice it: its screenshots are taken in [whileHidden], its gestures go through it
@@ -58,10 +69,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class ControlOverlay(
     private val service: AccessibilityService,
     private val monitor: PhoneControlMonitor,
+    private val haptics: HapticsPlayer,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val windowManager = service.getSystemService(WindowManager::class.java)
     private var root: Root? = null
+
+    /** A window of its own, because the tool goes everywhere and must never be in the way of a finger. */
+    private var toolRoot: Root? = null
     private var owner: Owner? = null
 
     private var place by mutableStateOf(placeNow())
@@ -69,7 +84,10 @@ internal class ControlOverlay(
     /** Where the pill can be touched, in its window. */
     private val pill = RectF()
     private var hiders = 0
-    private var gestures = 0
+
+    /** Gestures that have to go through the pill, and all that are not over yet. */
+    private var passingGestures = 0
+    private var runningGestures = 0
 
     fun start() {
         scope.launch { monitor.control.collect { if (it != null) show() } }
@@ -84,40 +102,61 @@ internal class ControlOverlay(
         if (root != null) return
         place = placeNow()
         val owner = Owner().also { owner = it }
-        val view = Root(service) { place = placeNow() }
-        view.setViewTreeLifecycleOwner(owner)
-        view.setViewTreeSavedStateRegistryOwner(owner)
-        view.addView(
-            ComposeView(service).apply {
-                setContent {
-                    val control by monitor.control.collectAsStateWithLifecycle()
-                    HeyComputerTheme {
-                        ControlPill(
-                            control = control,
-                            place = place,
-                            onStop = monitor::stop,
-                            onPlaced = {
-                                pill.set(it.left, it.top, it.right, it.bottom)
-                                updateTouchable()
-                            },
-                            onGone = { if (monitor.control.value == null) remove() },
-                        )
-                    }
-                }
-            },
-        )
+        val motion = PillMotion()
+        val tool = ToolMotion()
+        val view = rootOf(owner) {
+            val control by monitor.control.collectAsStateWithLifecycle()
+            ControlPill(
+                control = control,
+                place = place,
+                motion = motion,
+                toolAt = { tool.at },
+                onStop = {
+                    monitor.stop()
+                    if (runningGestures > 0) liftFinger()
+                },
+                onPlaced = {
+                    pill.set(it.left, it.top, it.right, it.bottom)
+                    updateTouchable()
+                },
+                onReturned = { haptics.play(HapticCue.PHONE_RETURNED) },
+                onGone = { if (monitor.control.value == null) remove() },
+            )
+        }
+        val toolView = rootOf(owner) {
+            val control by monitor.control.collectAsStateWithLifecycle()
+            ThreadTool(control, place, tool, onTouch = { haptics.play(HapticCue.TOOL_TOUCH) })
+        }
         root = view
+        toolRoot = toolView
         pill.setEmpty()
-        view.visibilityOfContent(hiders == 0)
+        // The one that is added later is above.
+        windowManager.addView(toolView, toolLayoutParams())
         windowManager.addView(view, layoutParams())
         updateTouchable()
     }
 
+    private fun rootOf(owner: Owner, content: @Composable () -> Unit): Root {
+        val view = Root(service) { place = placeNow() }
+        view.setViewTreeLifecycleOwner(owner)
+        view.setViewTreeSavedStateRegistryOwner(owner)
+        view.addView(ComposeView(service).apply { setContent { HeyComputerTheme(content = content) } })
+        view.visibilityOfContent(hiders == 0)
+        return view
+    }
+
     private fun remove() {
-        root?.let(windowManager::removeViewImmediate)
+        listOfNotNull(root, toolRoot).forEach(windowManager::removeViewImmediate)
         owner?.destroy()
         root = null
+        toolRoot = null
         owner = null
+    }
+
+    private fun toolLayoutParams() = layoutParams().apply {
+        height = LayoutParams.MATCH_PARENT
+        flags = flags or LayoutParams.FLAG_NOT_TOUCHABLE
+        title = "Hey Computer tool"
     }
 
     /** At the very top, because the thread comes out of the camera, and as wide as the display. */
@@ -153,15 +192,17 @@ internal class ControlOverlay(
         val isHole = radius > 0 && cutout.width() < 1.8f * cutout.height() && cutout.bottom < 80 * density
         return PillPlace(
             width = metrics.bounds.width().toFloat(),
+            displayHeight = metrics.bounds.height().toFloat(),
             barsBottom = bars.toFloat(),
             hole = if (isHole) Rect(Offset(cutout.centerX(), cutout.bottom - radius), radius) else null,
+            corner = insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius?.toFloat() ?: (28 * density),
             density = density,
         )
     }
 
     private fun updateTouchable() {
         if (Build.VERSION.SDK_INT < TOUCHABLE_SINCE) return
-        val region = if (gestures > 0 || pill.isEmpty) Region() else Region(pill.toRect())
+        val region = if (passingGestures > 0 || pill.isEmpty) Region() else Region(pill.toRect())
         root?.rootSurfaceControl?.setTouchableRegion(region)
     }
 
@@ -169,47 +210,70 @@ internal class ControlOverlay(
     suspend fun <T> whileHidden(capture: suspend () -> T): T {
         withContext(Dispatchers.Main.immediate) {
             hiders++
-            root?.let {
-                it.visibilityOfContent(false)
-                it.awaitOnDisplay()
-            }
+            val roots = listOfNotNull(root, toolRoot)
+            roots.forEach { it.visibilityOfContent(false) }
+            coroutineScope { roots.forEach { launch { it.awaitOnDisplay() } } }
         }
         try {
             return capture()
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
-                if (--hiders == 0) root?.visibilityOfContent(true)
+                if (--hiders == 0) listOfNotNull(root, toolRoot).forEach { it.visibilityOfContent(true) }
             }
         }
     }
 
     /** Runs [gesture] so that it reaches what is below the pill, if it goes there: [area] is in pixels of the display. */
-    suspend fun <T> lettingThrough(area: RectF, gesture: suspend () -> T): T {
-        val isInTheWay = withContext(Dispatchers.Main.immediate) {
-            val view = root ?: return@withContext false
-            val at = IntArray(2).also(view::getLocationOnScreen)
-            val onDisplay = RectF(pill).apply { offset(at[0].toFloat(), at[1].toFloat()) }
-            // A tap has an area of 0, which RectF.intersects takes for none.
-            val touched = area.left <= onDisplay.right && area.right >= onDisplay.left &&
-                area.top <= onDisplay.bottom && area.bottom >= onDisplay.top
-            if (touched) {
-                gestures++
-                updateTouchable()
-                view.invalidate()
-            }
-            touched
+    suspend fun <T> lettingThrough(area: RectF, gesture: suspend () -> T): T = withContext(Dispatchers.Main.immediate) {
+        var isPassing = isInTheWay(area)
+        fun endPassing() {
+            if (!isPassing) return
+            isPassing = false
+            passingGestures--
+            updateTouchable()
         }
-        if (!isInTheWay) return gesture()
+
+        var ending: Job? = null
+        if (isPassing) passingGestures++
+        runningGestures++
         try {
-            // The input dispatcher hears of it some frames later, and nothing tells when.
-            delay(LET_THROUGH_MS)
-            return gesture()
-        } finally {
-            withContext(NonCancellable + Dispatchers.Main.immediate) {
-                gestures--
+            if (isPassing) {
                 updateTouchable()
+                root?.invalidate()
+                // The input dispatcher hears of it some frames later, and nothing tells when.
+                delay(LET_THROUGH_MS)
+                // Once the finger is down, it stays with the window it is on. The pill can be touched again
+                // then, so that a long gesture can be stopped.
+                ending = scope.launch {
+                    delay(LET_THROUGH_MS)
+                    endPassing()
+                }
             }
+            gesture()
+        } finally {
+            runningGestures--
+            ending?.cancel()
+            endPassing()
         }
+    }
+
+    private fun isInTheWay(area: RectF): Boolean {
+        val view = root ?: return false
+        val at = IntArray(2).also(view::getLocationOnScreen)
+        val onDisplay = RectF(pill).apply { offset(at[0].toFloat(), at[1].toFloat()) }
+        // A tap has an area of 0, which RectF.intersects takes for none.
+        return area.left <= onDisplay.right && area.right >= onDisplay.left &&
+            area.top <= onDisplay.bottom && area.bottom >= onDisplay.top
+    }
+
+    /** Android cancels a gesture when the next one begins. This one touches only the pill, where [Root] ignores it. */
+    private fun liftFinger() {
+        val path = Path().apply { moveTo(pill.centerX(), pill.centerY()) }
+        service.dispatchGesture(
+            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 1)).build(),
+            null,
+            null,
+        )
     }
 
     /** Waits until what was changed in this view before is what the display shows. */

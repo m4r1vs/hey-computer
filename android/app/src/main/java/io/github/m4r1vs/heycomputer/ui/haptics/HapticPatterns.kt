@@ -17,6 +17,12 @@ enum class HapticCue {
 
     /** The thinking animation jumps at a new step. */
     THINKING_STEP,
+
+    /** The assistant's tool touches the display. */
+    TOOL_TOUCH,
+
+    /** The assistant gives the phone back. */
+    PHONE_RETURNED,
 }
 
 enum class HapticPrimitive {
@@ -131,6 +137,11 @@ object HapticPatternCatalog {
         HapticCue.THINKING_BEAT -> ambient(HapticPrimitive.LOW_TICK, 0.24f, fallbackAmplitude = 48)
 
         HapticCue.THINKING_STEP -> ambient(HapticPrimitive.TICK, 0.30f, fallbackAmplitude = 75)
+
+        HapticCue.TOOL_TOUCH -> ambient(HapticPrimitive.TICK, 0.34f, fallbackAmplitude = 85)
+
+        // The answer comes at about the same time and has a cue of its own, which counts more.
+        HapticCue.PHONE_RETURNED -> ambient(HapticPrimitive.LOW_TICK, 0.40f, fallbackAmplitude = 90)
     }
 
     private fun ambient(primitive: HapticPrimitive, scale: Float, fallbackAmplitude: Int) = HapticRecipe(

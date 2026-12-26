@@ -588,8 +588,10 @@ class PhoneRpcDispatcher internal constructor(
                         )
                     } else {
                         monitor.during(rpc.auth, rpc.action) {
-                            // It may have been stopped between the look and the tap.
-                            if (monitor.isStopped(rpc.auth.turnId)) stoppedError() else actionHandler.handleUi(rpc.action)
+                            // It may have been stopped between the look and the tap, or in the middle of a gesture.
+                            val result =
+                                if (monitor.isStopped(rpc.auth.turnId)) null else actionHandler.handleUi(rpc.action)
+                            if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
                         }
                     }
                 }
