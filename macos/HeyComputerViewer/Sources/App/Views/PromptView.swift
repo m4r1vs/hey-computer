@@ -31,7 +31,10 @@ struct PromptView: View {
                 FloatingComposerView(appState: appState) { composerHeight = $0 }
                     .background {
                         if let waveMotion {
-                            GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount)
+                            GlassWave(
+                                motion: waveMotion, palette: appState.themeManager.effectivePalette,
+                                isWorking: appState.isWorking, stepCount: appState.stepCount
+                            )
                                 .padding(1)
                         }
                     }
