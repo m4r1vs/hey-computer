@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -1765,8 +1766,14 @@ sealed interface PhoneUiStep {
     data class WaitForUi(
         @SerialName("text_contains")
         val textContains: String? = null,
+        @SerialName("text_any")
+        val textAny: List<String>? = null,
+        @SerialName("text_absent")
+        val textAbsent: String? = null,
         @SerialName("package_name")
         val packageName: String? = null,
+        @SerialName("ime_visible")
+        val imeVisible: Boolean? = null,
         @SerialName("timeout_ms")
         val timeoutMs: Int? = null,
     ) : PhoneUiStep
@@ -1841,7 +1848,12 @@ object PhoneUiStepSerializer : KSerializer<PhoneUiStep> {
             })
             is PhoneUiStep.WaitForUi -> withTag("op", "wait_for_ui", buildJsonObject {
                 value.textContains?.let { put("text_contains", it) }
+                value.textAny?.let { list ->
+                    put("text_any", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+                }
+                value.textAbsent?.let { put("text_absent", it) }
                 value.packageName?.let { put("package_name", it) }
+                value.imeVisible?.let { put("ime_visible", it) }
                 value.timeoutMs?.let { put("timeout_ms", it) }
             })
         }
@@ -1965,8 +1977,14 @@ sealed interface PhoneUiAction {
     data class WaitForUi(
         @SerialName("text_contains")
         val textContains: String? = null,
+        @SerialName("text_any")
+        val textAny: List<String>? = null,
+        @SerialName("text_absent")
+        val textAbsent: String? = null,
         @SerialName("package_name")
         val packageName: String? = null,
+        @SerialName("ime_visible")
+        val imeVisible: Boolean? = null,
         @SerialName("timeout_ms")
         val timeoutMs: Int? = null,
     ) : PhoneUiAction
@@ -2075,7 +2093,12 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
             })
             is PhoneUiAction.WaitForUi -> withTag("op", "wait_for_ui", buildJsonObject {
                 value.textContains?.let { put("text_contains", it) }
+                value.textAny?.let { list ->
+                    put("text_any", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+                }
+                value.textAbsent?.let { put("text_absent", it) }
                 value.packageName?.let { put("package_name", it) }
+                value.imeVisible?.let { put("ime_visible", it) }
                 value.timeoutMs?.let { put("timeout_ms", it) }
             })
             is PhoneUiAction.Batch -> withTag("op", "batch", buildJsonObject {

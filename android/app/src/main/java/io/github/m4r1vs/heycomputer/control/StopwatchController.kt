@@ -77,7 +77,7 @@ class StopwatchController(
             textContains = null,
             packageName = clockPackage,
             timeoutMs = LAUNCH_WAIT_MS,
-        )
+        ).tree
 
         val tabNode = findStopwatchTab(tree)
         if (tabNode != null) {

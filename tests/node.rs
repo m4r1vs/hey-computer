@@ -2900,7 +2900,7 @@ async fn mobile_phone_rpcs_end_to_end_and_metadata_only_audit() {
                     ..
                 } => NodeRpcResult::PhoneScreenshot {
                     mime_type: "image/jpeg".to_string(),
-                    data_base64: "SECRET_IMAGE_B64".to_string(),
+                    data_base64: hey_computer::protocol::Base64Data("SECRET_IMAGE_B64".to_string()),
                     width: 1080,
                     height: 2400,
                     screen_width: Some(1440),

@@ -1619,7 +1619,7 @@ pub enum Reply {
         device_id: String,
         device_name: String,
         mime_type: String,
-        data_base64: String,
+        data_base64: Base64Data,
         width: u32,
         height: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1642,6 +1642,73 @@ pub enum Reply {
     Error {
         message: String,
     },
+}
+
+impl Reply {
+    /// Variant name for safe error messages without formatting arbitrary fields.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Accepted { .. } => "Accepted",
+            Self::Chunk { .. } => "Chunk",
+            Self::Progress { .. } => "Progress",
+            Self::Widget { .. } => "Widget",
+            Self::Reset { .. } => "Reset",
+            Self::Answer { .. } => "Answer",
+            Self::ThreadSnapshot { .. } => "ThreadSnapshot",
+            Self::StatusNote { .. } => "StatusNote",
+            Self::Question { .. } => "Question",
+            Self::QuestionCleared { .. } => "QuestionCleared",
+            Self::InboxQueued { .. } => "InboxQueued",
+            Self::QuestionAnswered { .. } => "QuestionAnswered",
+            Self::ThreadNotifyAck { .. } => "ThreadNotifyAck",
+            Self::ThreadList { .. } => "ThreadList",
+            Self::ThreadTranscript { .. } => "ThreadTranscript",
+            Self::ThreadInbox { .. } => "ThreadInbox",
+            Self::Failed { .. } => "Failed",
+            Self::Cancelled { .. } => "Cancelled",
+            Self::Status(_) => "Status",
+            Self::SpeakStatus { .. } => "SpeakStatus",
+            Self::SpeakStarted { .. } => "SpeakStarted",
+            Self::SpeakFinished { .. } => "SpeakFinished",
+            Self::Ok { .. } => "Ok",
+            Self::NotifyAccepted { .. } => "NotifyAccepted",
+            Self::NotifyRelease { .. } => "NotifyRelease",
+            Self::DraftResumed { .. } => "DraftResumed",
+            Self::CodingResult { .. } => "CodingResult",
+            Self::CodingList { .. } => "CodingList",
+            Self::CodingOutput { .. } => "CodingOutput",
+            Self::HistoryFeed { .. } => "HistoryFeed",
+            Self::Turn { .. } => "Turn",
+            Self::Conversation { .. } => "Conversation",
+            Self::LastAnswer { .. } => "LastAnswer",
+            Self::RecallHits { .. } => "RecallHits",
+            Self::ScheduleList { .. } => "ScheduleList",
+            Self::ScheduleDetail { .. } => "ScheduleDetail",
+            Self::Schedule { .. } => "Schedule",
+            Self::DraftList { .. } => "DraftList",
+            Self::Draft { .. } => "Draft",
+            Self::MemorySnapshot { .. } => "MemorySnapshot",
+            Self::MemoryWritten { .. } => "MemoryWritten",
+            Self::ProjectsList { .. } => "ProjectsList",
+            Self::ProjectDetail { .. } => "ProjectDetail",
+            Self::DeviceList { .. } => "DeviceList",
+            Self::EnrollToken { .. } => "EnrollToken",
+            Self::DeviceRevoked { .. } => "DeviceRevoked",
+            Self::PasskeyBootstrap { .. } => "PasskeyBootstrap",
+            Self::ServerCaInfo { .. } => "ServerCaInfo",
+            Self::AuditList { .. } => "AuditList",
+            Self::HostList { .. } => "HostList",
+            Self::HostContext { .. } => "HostContext",
+            Self::HostExecResult { .. } => "HostExecResult",
+            Self::HostFileData { .. } => "HostFileData",
+            Self::HostFileWritten { .. } => "HostFileWritten",
+            Self::HostAskResult { .. } => "HostAskResult",
+            Self::PhoneResult { .. } => "PhoneResult",
+            Self::PhoneScreenshot { .. } => "PhoneScreenshot",
+            Self::PhoneTaskResult { .. } => "PhoneTaskResult",
+            Self::Error { .. } => "Error",
+        }
+    }
 }
 
 /// Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]
@@ -2259,8 +2326,19 @@ pub enum PhoneUiStep {
     WaitForUi {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text_contains: Option<String>,
+        /// Succeed when any visible node's text, content description, or hint
+        /// contains at least one of these substrings (case-insensitive, 1..=8).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_any: Option<Vec<String>>,
+        /// Succeed only when no visible node contains this substring
+        /// (case-insensitive), useful for waiting out loading overlays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_absent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         package_name: Option<String>,
+        /// Require the soft keyboard (IME) window to be visible (`true`) or hidden (`false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ime_visible: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u32>,
     },
@@ -2364,8 +2442,19 @@ pub enum PhoneUiAction {
     WaitForUi {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text_contains: Option<String>,
+        /// Succeed when any visible node's text, content description, or hint
+        /// contains at least one of these substrings (case-insensitive, 1..=8).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_any: Option<Vec<String>>,
+        /// Succeed only when no visible node contains this substring
+        /// (case-insensitive), useful for waiting out loading overlays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_absent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         package_name: Option<String>,
+        /// Require the soft keyboard (IME) window to be visible (`true`) or hidden (`false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ime_visible: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u32>,
     },
@@ -2636,7 +2725,7 @@ pub enum NodeRpcResult {
     },
     PhoneScreenshot {
         mime_type: String,
-        data_base64: String,
+        data_base64: Base64Data,
         width: u32,
         height: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2650,6 +2739,30 @@ pub enum NodeRpcResult {
         code: NodeErrorCode,
         message: String,
     },
+}
+
+impl NodeRpcResult {
+    /// Variant name for safe error messages without formatting arbitrary payloads.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Context { .. } => "Context",
+            Self::Ok => "Ok",
+            Self::ExecOutput { .. } => "ExecOutput",
+            Self::FileData { .. } => "FileData",
+            Self::FileWritten { .. } => "FileWritten",
+            Self::CodingStarted { .. } => "CodingStarted",
+            Self::CodingTakeoverWindow { .. } => "CodingTakeoverWindow",
+            Self::CodingHandbackOk { .. } => "CodingHandbackOk",
+            Self::CodingOutput { .. } => "CodingOutput",
+            Self::CodingSessions { .. } => "CodingSessions",
+            Self::CodingRepoCheck { .. } => "CodingRepoCheck",
+            Self::AgentStarted { .. } => "AgentStarted",
+            Self::AgentStatus { .. } => "AgentStatus",
+            Self::PhoneJson { .. } => "PhoneJson",
+            Self::PhoneScreenshot { .. } => "PhoneScreenshot",
+            Self::Error { .. } => "Error",
+        }
+    }
 }
 
 /// What the node's agent reports about a task. Every kind but `Progress` is
@@ -4882,7 +4995,10 @@ mod tests {
             },
             PhoneUiAction::WaitForUi {
                 text_contains: Some("Done".to_string()),
+                text_any: Some(vec!["Next".to_string(), "Finish".to_string()]),
+                text_absent: Some("Loading".to_string()),
                 package_name: None,
+                ime_visible: Some(false),
                 timeout_ms: Some(3000),
             },
             PhoneUiAction::Batch {
@@ -4897,6 +5013,14 @@ mod tests {
                     PhoneUiStep::TapNode {
                         index: 2,
                         long_click: None,
+                    },
+                    PhoneUiStep::WaitForUi {
+                        text_contains: None,
+                        text_any: Some(vec!["DESCEND".to_string(), "SURFACE".to_string()]),
+                        text_absent: None,
+                        package_name: Some("com.brave.browser".to_string()),
+                        ime_visible: Some(false),
+                        timeout_ms: Some(5000),
                     },
                     PhoneUiStep::CaptureTree {
                         max_nodes: Some(60),
@@ -4952,13 +5076,15 @@ mod tests {
 
         let res_shot = NodeRpcResult::PhoneScreenshot {
             mime_type: "image/jpeg".to_string(),
-            data_base64: "AQID".to_string(),
+            data_base64: Base64Data("SECRET_SHOT_CANARY".to_string()),
             width: 320,
             height: 640,
             screen_width: Some(1440),
             screen_height: Some(3120),
             package_name: Some("com.example".to_string()),
         };
+        assert_eq!(res_shot.kind_name(), "PhoneScreenshot");
+        assert!(!format!("{res_shot:?}").contains("SECRET_SHOT_CANARY"));
         let encoded = serde_json::to_string(&res_shot).unwrap();
         assert_eq!(
             serde_json::from_str::<NodeRpcResult>(&encoded).unwrap(),
@@ -4969,13 +5095,15 @@ mod tests {
             device_id: "m1".to_string(),
             device_name: "pixel".to_string(),
             mime_type: "image/jpeg".to_string(),
-            data_base64: "AQID".to_string(),
+            data_base64: Base64Data("SECRET_SHOT_CANARY".to_string()),
             width: 320,
             height: 640,
             screen_width: Some(1440),
             screen_height: Some(3120),
             package_name: None,
         };
+        assert_eq!(reply_shot.kind_name(), "PhoneScreenshot");
+        assert!(!format!("{reply_shot:?}").contains("SECRET_SHOT_CANARY"));
         let encoded = encode(&reply_shot);
         assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), reply_shot);
     }

@@ -71,6 +71,11 @@ data class ScreenTreeResult(
     val imeVisible: Boolean = false,
 )
 
+data class WaitForUiResult(
+    val tree: ScreenTreeResult,
+    val matched: Boolean,
+)
+
 data class UiOpResult(
     val ok: Boolean,
     val error: String? = null,
@@ -105,13 +110,46 @@ class HarnessAccessibilityService : AccessibilityService() {
         private const val MAX_PARENT_CLIMB = 20
         private const val MAX_TREE_NODES = 300
         private const val SCREENSHOT_TIMEOUT_MS = 5_000L
-        private const val MIN_WAIT_MS = 200L
-        private const val MAX_WAIT_MS = 10_000L
-        private const val EVENT_POLL_INTERVAL_MS = 250L
+        private const val MIN_WAIT_MS = 100L
+        private const val MAX_WAIT_MS = 15_000L
+        private const val EVENT_POLL_INTERVAL_MS = 150L
         private const val HIDE_KEYBOARD_TIMEOUT_MS = 600L
         private const val HIDE_KEYBOARD_POLL_MS = 60L
         private const val DEFAULT_SETTLE_MS = 200L
         private const val MAX_SETTLE_MS = 5_000L
+
+        internal fun matchesWaitCriteria(
+            tree: ScreenTreeResult,
+            textContains: String? = null,
+            textAny: List<String>? = null,
+            textAbsent: String? = null,
+            packageName: String? = null,
+            imeVisible: Boolean? = null,
+        ): Boolean {
+            fun containsNeedle(needle: String): Boolean = tree.nodes.any { node ->
+                node.text?.contains(needle, ignoreCase = true) == true ||
+                    node.contentDesc?.contains(needle, ignoreCase = true) == true ||
+                    node.hintText?.contains(needle, ignoreCase = true) == true
+            }
+
+            val expectedPackage = packageName?.trim()?.takeIf { it.isNotEmpty() }
+            if (expectedPackage != null && tree.packageName != expectedPackage) return false
+
+            if (imeVisible != null && tree.imeVisible != imeVisible) return false
+
+            val expectedText = textContains?.trim()?.takeIf { it.isNotEmpty() }
+            if (expectedText != null && !containsNeedle(expectedText)) return false
+
+            val anyNeedles = textAny
+                ?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+                .orEmpty()
+            if (anyNeedles.isNotEmpty() && anyNeedles.none(::containsNeedle)) return false
+
+            val forbidden = textAbsent?.trim()?.takeIf { it.isNotEmpty() }
+            if (forbidden != null && containsNeedle(forbidden)) return false
+
+            return true
+        }
     }
 
     private val activeNodes = ConcurrentHashMap<Int, AccessibilityNodeInfo>()
@@ -676,28 +714,33 @@ class HarnessAccessibilityService : AccessibilityService() {
         controlOverlay?.whileHidden(capture) ?: capture()
 
     suspend fun waitForUi(
-        textContains: String?,
-        packageName: String?,
+        textContains: String? = null,
+        textAny: List<String>? = null,
+        textAbsent: String? = null,
+        packageName: String? = null,
+        imeVisible: Boolean? = null,
         timeoutMs: Long = 3_000L,
-    ): ScreenTreeResult {
+    ): WaitForUiResult {
         val safeTimeout = timeoutMs.coerceIn(MIN_WAIT_MS, MAX_WAIT_MS)
         val deadline = SystemClock.elapsedRealtime() + safeTimeout
-        val expectedText = textContains?.takeIf { it.isNotEmpty() }
-        val expectedPackage = packageName?.takeIf { it.isNotEmpty() }
 
         while (true) {
             val tree = captureScreenTree()
-            val packageMatches = expectedPackage == null || tree.packageName == expectedPackage
-            val textMatches = expectedText == null || tree.nodes.any { node ->
-                node.text?.contains(expectedText, ignoreCase = true) == true ||
-                    node.contentDesc?.contains(expectedText, ignoreCase = true) == true
-            }
-            if (packageMatches && textMatches) {
-                return tree
+            if (
+                matchesWaitCriteria(
+                    tree = tree,
+                    textContains = textContains,
+                    textAny = textAny,
+                    textAbsent = textAbsent,
+                    packageName = packageName,
+                    imeVisible = imeVisible,
+                )
+            ) {
+                return WaitForUiResult(tree = tree, matched = true)
             }
             val remaining = deadline - SystemClock.elapsedRealtime()
             if (remaining <= 0L) {
-                return tree
+                return WaitForUiResult(tree = tree, matched = false)
             }
             withTimeoutOrNull(minOf(remaining, EVENT_POLL_INTERVAL_MS)) {
                 eventFlow.first()

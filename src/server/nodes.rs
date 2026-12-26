@@ -838,7 +838,7 @@ impl NodeRegistry {
                 if let Some(sh) = screen_height {
                     meta["screen_height"] = serde_json::json!(sh);
                 }
-                meta["b64_bytes"] = serde_json::json!(data_base64.len());
+                meta["b64_bytes"] = serde_json::json!(data_base64.0.len());
                 (AuditOutcome::Ok, format!("{event_type} ok"))
             }
             Ok(NodeRpcResult::Error { code, .. }) => {
@@ -1752,12 +1752,18 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
             }),
             PhoneUiAction::WaitForUi {
                 text_contains,
+                text_any,
+                text_absent,
                 package_name,
+                ime_visible,
                 timeout_ms,
             } => serde_json::json!({
                 "op": "wait_for_ui",
                 "has_text_filter": text_contains.is_some(),
+                "text_any_count": text_any.as_ref().map_or(0, Vec::len),
+                "has_text_absent": text_absent.is_some(),
                 "has_package": package_name.is_some(),
+                "has_ime_visible": ime_visible.is_some(),
                 "timeout_ms": timeout_ms,
             }),
             PhoneUiAction::Batch {
@@ -2441,7 +2447,9 @@ mod tests {
                 },
                 NodeRpcResult::PhoneScreenshot {
                     mime_type: "image/jpeg".to_string(),
-                    data_base64: "SECRET_SCREENSHOT_BYTES_BASE64".to_string(),
+                    data_base64: crate::protocol::Base64Data(
+                        "SECRET_SCREENSHOT_BYTES_BASE64".to_string(),
+                    ),
                     width: 1080,
                     height: 2400,
                     screen_width: Some(1440),

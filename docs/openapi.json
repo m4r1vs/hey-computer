@@ -3520,7 +3520,7 @@
         "additionalProperties": false,
         "properties": {
           "data_base64": {
-            "type": "string"
+            "$ref": "#/components/schemas/Base64Data"
           },
           "height": {
             "format": "int64",
@@ -4945,6 +4945,13 @@
       "PhoneUiActionWaitForUi": {
         "additionalProperties": false,
         "properties": {
+          "ime_visible": {
+            "description": "Require the soft keyboard (IME) window to be visible (`true`) or hidden (`false`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "op": {
             "const": "wait_for_ui",
             "type": "string"
@@ -4952,6 +4959,23 @@
           "package_name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "text_absent": {
+            "description": "Succeed only when no visible node contains this substring\n(case-insensitive), useful for waiting out loading overlays.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text_any": {
+            "description": "Succeed when any visible node's text, content description, or hint\ncontains at least one of these substrings (case-insensitive, 1..=8).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -5286,6 +5310,13 @@
       "PhoneUiStepWaitForUi": {
         "additionalProperties": false,
         "properties": {
+          "ime_visible": {
+            "description": "Require the soft keyboard (IME) window to be visible (`true`) or hidden (`false`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "op": {
             "const": "wait_for_ui",
             "type": "string"
@@ -5293,6 +5324,23 @@
           "package_name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "text_absent": {
+            "description": "Succeed only when no visible node contains this substring\n(case-insensitive), useful for waiting out loading overlays.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text_any": {
+            "description": "Succeed when any visible node's text, content description, or hint\ncontains at least one of these substrings (case-insensitive, 1..=8).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -7103,7 +7151,7 @@
       "ReplyPhoneScreenshot": {
         "properties": {
           "data_base64": {
-            "type": "string"
+            "$ref": "#/components/schemas/Base64Data"
           },
           "device_id": {
             "type": "string"

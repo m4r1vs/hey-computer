@@ -442,6 +442,67 @@ class PhoneRpcDispatcherTest {
         }
     }
 
+    @Test
+    fun waitForUiCriteriaMatchesTextAnyAbsentHintAndIme() {
+        val tree = io.github.m4r1vs.heycomputer.accessibility.ScreenTreeResult(
+            packageName = "com.brave.browser",
+            screenWidth = 1440,
+            screenHeight = 3120,
+            imeVisible = true,
+            truncated = false,
+            nodes = listOf(
+                io.github.m4r1vs.heycomputer.accessibility.UiNodeSnapshot(
+                    index = 0,
+                    viewId = null,
+                    className = "android.widget.EditText",
+                    text = null,
+                    contentDesc = null,
+                    hintText = "Type answer...",
+                    left = 100,
+                    top = 100,
+                    right = 900,
+                    bottom = 220,
+                    clickable = true,
+                    longClickable = false,
+                    editable = true,
+                    scrollable = false,
+                    checked = null,
+                    checkable = false,
+                    focused = true,
+                    enabled = true,
+                ),
+                io.github.m4r1vs.heycomputer.accessibility.UiNodeSnapshot(
+                    index = 1,
+                    viewId = null,
+                    className = "android.widget.Button",
+                    text = "DESCEND ▼",
+                    contentDesc = null,
+                    hintText = null,
+                    left = 100,
+                    top = 300,
+                    right = 500,
+                    bottom = 420,
+                    clickable = true,
+                    longClickable = false,
+                    editable = false,
+                    scrollable = false,
+                    checked = null,
+                    checkable = false,
+                    focused = false,
+                    enabled = true,
+                ),
+            ),
+        )
+
+        val match = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.Companion::matchesWaitCriteria
+        assertTrue(match(tree, "type answer", null, null, "com.brave.browser", true))
+        assertTrue(match(tree, null, listOf("SURFACE", "descend"), "Loading", "com.brave.browser", true))
+        assertFalse(match(tree, null, listOf("SURFACE", "corrects to"), null, null, null))
+        assertFalse(match(tree, null, listOf("DESCEND"), "descend", null, null))
+        assertFalse(match(tree, null, listOf("DESCEND"), null, null, false))
+        assertFalse(match(tree, null, listOf("DESCEND"), null, "com.android.chrome", null))
+    }
+
     private fun monitor(scope: CoroutineScope) = PhoneControlMonitor(
         scope = scope,
         follow = { emptyFlow() },

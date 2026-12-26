@@ -3679,7 +3679,10 @@ async fn dispatch_request_inner(
                     message: format!("{code:?}: {message}"),
                 },
                 Ok(other) => Reply::Error {
-                    message: format!("unexpected mobile reply for phone_screenshot: {other:?}"),
+                    message: format!(
+                        "unexpected mobile reply for phone_screenshot: {}",
+                        other.kind_name()
+                    ),
                 },
                 Err(code) => Reply::Error {
                     message: format!("mobile `{}` screenshot failed: {code:?}", target_info.name),
@@ -4149,7 +4152,10 @@ where
             message: format!("{code:?}: {message}"),
         },
         Ok(other) => Reply::Error {
-            message: format!("unexpected mobile reply for {tool_name}: {other:?}"),
+            message: format!(
+                "unexpected mobile reply for {tool_name}: {}",
+                other.kind_name()
+            ),
         },
         Err(code) => Reply::Error {
             message: format!("mobile `{}` {tool_name} failed: {code:?}", target_info.name),

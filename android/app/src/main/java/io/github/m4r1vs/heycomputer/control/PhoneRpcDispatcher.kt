@@ -358,12 +358,21 @@ class AndroidPhoneActionHandler(
             }
 
             is PhoneUiAction.WaitForUi -> {
-                val tree = service.waitForUi(
+                val res = service.waitForUi(
                     textContains = action.textContains,
+                    textAny = action.textAny,
+                    textAbsent = action.textAbsent,
                     packageName = action.packageName,
+                    imeVisible = action.imeVisible,
                     timeoutMs = action.timeoutMs?.toLong() ?: 3_000L,
                 )
-                NodeRpcResult.PhoneJson(service.toJson(tree))
+                val treeJson = service.toJson(res.tree)
+                NodeRpcResult.PhoneJson(
+                    buildJsonObject {
+                        for ((k, v) in treeJson) put(k, v)
+                        put("matched", res.matched)
+                    },
+                )
             }
 
             is PhoneUiAction.Batch -> handleUiBatch(action, isStopped = { false }) { _, block -> block() }
@@ -403,6 +412,7 @@ class AndroidPhoneActionHandler(
             var stepErr: String? = null
             var submitted: Boolean? = null
             var dismissed: Boolean? = null
+            var matched: Boolean? = null
             var stepOp = ""
             var capturedHere: io.github.m4r1vs.heycomputer.accessibility.ScreenTreeResult? = null
 
@@ -491,11 +501,20 @@ class AndroidPhoneActionHandler(
 
                     is PhoneUiStep.WaitForUi -> {
                         stepOp = "wait_for_ui"
-                        capturedHere = service.waitForUi(
+                        val res = service.waitForUi(
                             textContains = step.textContains,
+                            textAny = step.textAny,
+                            textAbsent = step.textAbsent,
                             packageName = step.packageName,
+                            imeVisible = step.imeVisible,
                             timeoutMs = step.timeoutMs?.toLong() ?: 3_000L,
                         )
+                        capturedHere = res.tree
+                        matched = res.matched
+                        if (!res.matched) {
+                            stepOk = false
+                            stepErr = "timed out waiting for UI"
+                        }
                     }
                 }
             }
@@ -520,6 +539,7 @@ class AndroidPhoneActionHandler(
                 put("ok", stepOk)
                 submitted?.let { put("submitted", it) }
                 dismissed?.let { put("dismissed", it) }
+                matched?.let { put("matched", it) }
                 stepErr?.let { put("error", it) }
             }
             if (stepOk) {

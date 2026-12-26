@@ -10702,8 +10702,9 @@ impl Conductor {
                 return;
             }
         };
-        let display_profile = self
-            .display_profile_name(resolved.name.as_deref())
+        let display_profile = resolved
+            .name
+            .clone()
             .unwrap_or_else(|| "default".to_string());
         let outcome_err = |out: Outcome| -> String {
             match out {
@@ -10810,7 +10811,7 @@ impl Conductor {
         let thought_level = resolved.thought_level.clone();
 
         tracing::info!(
-            "turn {}: starting phone_task sub-agent #{sub_id} (profile={display_profile}, reused={reused_session}, timeout={}s)",
+            "turn {}: starting phone_task sub-agent #{sub_id} (profile={display_profile}, model={model}, thought={thought_level}, reused={reused_session}, timeout={}s)",
             spec.auth.turn_id,
             spec.timeout.as_secs()
         );

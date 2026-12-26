@@ -1156,10 +1156,18 @@ class OpenApiContractTest {
             "hide_keyboard" to PhoneUiAction.HideKeyboard(returnTree = true, settleMs = 100),
             "wait_ms" to PhoneUiAction.WaitMs(ms = 250),
             "screenshot" to PhoneUiAction.Screenshot(maxWidth = 1080, quality = 75),
-            "wait_for_ui" to PhoneUiAction.WaitForUi(
+            "wait_for_ui minimal" to PhoneUiAction.WaitForUi(
                 textContains = "Stopwatch",
                 packageName = "com.example.clock",
                 timeoutMs = 2_000,
+            ),
+            "wait_for_ui maximal" to PhoneUiAction.WaitForUi(
+                textContains = "Prompt",
+                textAny = listOf("DESCEND", "SURFACE", "corrects to"),
+                textAbsent = "Loading",
+                packageName = "com.brave.browser",
+                imeVisible = true,
+                timeoutMs = 6_000,
             ),
             "batch" to PhoneUiAction.Batch(
                 steps = listOf(
@@ -1167,6 +1175,12 @@ class OpenApiContractTest {
                     PhoneUiStep.WaitMs(ms = 300),
                     PhoneUiStep.HideKeyboard,
                     PhoneUiStep.SetText(index = 4, text = "hello", submit = false),
+                    PhoneUiStep.WaitForUi(
+                        textAny = listOf("DESCEND", "SURFACE"),
+                        textAbsent = "Loading",
+                        imeVisible = false,
+                        timeoutMs = 5_000,
+                    ),
                     PhoneUiStep.CaptureTree(maxNodes = 60, includeNonInteractive = false),
                 ),
                 stopOnError = true,

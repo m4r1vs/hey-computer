@@ -1641,6 +1641,58 @@ fn validate_settle_ms(settle_ms: Option<u32>) -> std::result::Result<(), String>
     Ok(())
 }
 
+const MAX_WAIT_FOR_UI_TIMEOUT_MS: u32 = 15_000;
+const MIN_WAIT_FOR_UI_TIMEOUT_MS: u32 = 100;
+const DEFAULT_WAIT_FOR_UI_TIMEOUT_MS: u32 = 3_000;
+const MAX_WAIT_FOR_UI_TEXT_ANY: usize = 8;
+const MAX_WAIT_FOR_UI_NEEDLE_CHARS: usize = 120;
+const MAX_PHONE_UI_BATCH_WAIT_BUDGET_MS: u64 = 35_000;
+
+fn validate_wait_for_ui(
+    text_contains: Option<&str>,
+    text_any: Option<&[String]>,
+    text_absent: Option<&str>,
+    package_name: Option<&str>,
+    ime_visible: Option<bool>,
+    timeout_ms: Option<u32>,
+    prefix: &str,
+) -> std::result::Result<u64, String> {
+    if let Some(ms) = timeout_ms
+        && !(MIN_WAIT_FOR_UI_TIMEOUT_MS..=MAX_WAIT_FOR_UI_TIMEOUT_MS).contains(&ms)
+    {
+        return Err(format!(
+            "{prefix}`timeout_ms` must be between {MIN_WAIT_FOR_UI_TIMEOUT_MS} and {MAX_WAIT_FOR_UI_TIMEOUT_MS}"
+        ));
+    }
+    if let Some(needles) = text_any {
+        if needles.is_empty() || needles.len() > MAX_WAIT_FOR_UI_TEXT_ANY {
+            return Err(format!(
+                "{prefix}`text_any` must contain between 1 and {MAX_WAIT_FOR_UI_TEXT_ANY} entries"
+            ));
+        }
+        for needle in needles {
+            let trimmed = needle.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_WAIT_FOR_UI_NEEDLE_CHARS {
+                return Err(format!(
+                    "{prefix}`text_any` entries must be non-empty and at most {MAX_WAIT_FOR_UI_NEEDLE_CHARS} characters"
+                ));
+            }
+        }
+    }
+    let has_text = text_contains.is_some_and(|s| !s.trim().is_empty());
+    let has_any = text_any.is_some_and(|v| !v.is_empty());
+    let has_absent = text_absent.is_some_and(|s| !s.trim().is_empty());
+    let has_pkg = package_name.is_some_and(|s| !s.trim().is_empty());
+    if !(has_text || has_any || has_absent || has_pkg || ime_visible.is_some()) {
+        return Err(format!(
+            "{prefix}`wait_for_ui` requires at least one of `text_contains`, `text_any`, `text_absent`, `package_name`, or `ime_visible`"
+        ));
+    }
+    Ok(u64::from(
+        timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_UI_TIMEOUT_MS),
+    ))
+}
+
 fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String> {
     match action {
         PhoneUiAction::ClickNode { settle_ms, .. }
@@ -1657,6 +1709,29 @@ fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String>
             }
             Ok(())
         }
+        PhoneUiAction::Screenshot { .. } => Err(
+            "`phone_ui` does not accept `op: \"screenshot\"`; call the `phone_screenshot` tool instead."
+                .to_string(),
+        ),
+        PhoneUiAction::WaitForUi {
+            text_contains,
+            text_any,
+            text_absent,
+            package_name,
+            ime_visible,
+            timeout_ms,
+        } => {
+            validate_wait_for_ui(
+                text_contains.as_deref(),
+                text_any.as_deref(),
+                text_absent.as_deref(),
+                package_name.as_deref(),
+                *ime_visible,
+                *timeout_ms,
+                "",
+            )?;
+            Ok(())
+        }
         PhoneUiAction::Batch {
             steps, settle_ms, ..
         } => {
@@ -1668,18 +1743,46 @@ fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String>
                     "`steps` exceeds maximum of {MAX_PHONE_UI_BATCH_STEPS} steps"
                 ));
             }
+            let mut wait_budget_ms: u64 = u64::from(settle_ms.unwrap_or(0));
             for (idx, step) in steps.iter().enumerate() {
-                if let PhoneUiStep::WaitMs { ms } = step
-                    && !(1..=5_000).contains(ms)
-                {
-                    return Err(format!("step {idx}: `ms` must be between 1 and 5000"));
+                match step {
+                    PhoneUiStep::WaitMs { ms } => {
+                        if !(1..=5_000).contains(ms) {
+                            return Err(format!("step {idx}: `ms` must be between 1 and 5000"));
+                        }
+                        wait_budget_ms = wait_budget_ms.saturating_add(u64::from(*ms));
+                    }
+                    PhoneUiStep::WaitForUi {
+                        text_contains,
+                        text_any,
+                        text_absent,
+                        package_name,
+                        ime_visible,
+                        timeout_ms,
+                    } => {
+                        let prefix = format!("step {idx}: ");
+                        let step_wait = validate_wait_for_ui(
+                            text_contains.as_deref(),
+                            text_any.as_deref(),
+                            text_absent.as_deref(),
+                            package_name.as_deref(),
+                            *ime_visible,
+                            *timeout_ms,
+                            &prefix,
+                        )?;
+                        wait_budget_ms = wait_budget_ms.saturating_add(step_wait);
+                    }
+                    _ => {}
                 }
+            }
+            if wait_budget_ms > MAX_PHONE_UI_BATCH_WAIT_BUDGET_MS {
+                return Err(format!(
+                    "combined batch wait budget ({wait_budget_ms} ms) exceeds maximum of {MAX_PHONE_UI_BATCH_WAIT_BUDGET_MS} ms"
+                ));
             }
             validate_settle_ms(*settle_ms)
         }
-        PhoneUiAction::CaptureTree { .. }
-        | PhoneUiAction::Screenshot { .. }
-        | PhoneUiAction::WaitForUi { .. } => Ok(()),
+        PhoneUiAction::CaptureTree { .. } => Ok(()),
     }
 }
 
@@ -2107,6 +2210,9 @@ fn format_phone_ui_result(device_name: &str, data: &Value) -> Option<String> {
     // Direct ScreenTreeResult (`capture_tree` / `wait_for_ui`).
     if obj.contains_key("nodes") {
         let tree = format_compact_phone_tree(obj)?;
+        if let Some(matched) = obj.get("matched").and_then(Value::as_bool) {
+            return Some(format!("device={device_name} matched={matched} {tree}"));
+        }
         return Some(format!("device={device_name} {tree}"));
     }
 
@@ -2136,6 +2242,9 @@ fn format_phone_ui_result(device_name: &str, data: &Value) -> Option<String> {
                 }
                 if let Some(dis) = step.get("dismissed").and_then(Value::as_bool) {
                     extras.push(format!("dismissed={dis}"));
+                }
+                if let Some(matched) = step.get("matched").and_then(Value::as_bool) {
+                    extras.push(format!("matched={matched}"));
                 }
                 if extras.is_empty() {
                     let _ = write!(header, "{idx}:{op}=ok");
@@ -2517,7 +2626,7 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
                     &device_id,
                     &device_name,
                     &mime_type,
-                    &data_base64,
+                    &data_base64.0,
                     width,
                     height,
                     screen_width,
@@ -2566,8 +2675,30 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
                 "content": [{ "type": "text", "text": payload.to_string() }],
             })
         }
-        other => mcp_error_result(format!("unexpected daemon reply: {other:?}")),
+        other => mcp_error_result(format!("unexpected daemon reply: {}", other.kind_name())),
     }
+}
+
+/// Remove the internal `op: "screenshot"` variant from the `phone_ui` MCP tool
+/// schema so models always use the dedicated `phone_screenshot` tool instead.
+fn strip_phone_ui_screenshot_variant(mut schema: Value) -> Value {
+    let is_screenshot_branch = |branch: &Value| -> bool {
+        let Some(op) = branch.pointer("/properties/op") else {
+            return false;
+        };
+        if op.get("const").and_then(Value::as_str) == Some("screenshot") {
+            return true;
+        }
+        op.get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("screenshot"))
+    };
+    for key in ["oneOf", "anyOf"] {
+        if let Some(arr) = schema.get_mut(key).and_then(Value::as_array_mut) {
+            arr.retain(|branch| !is_screenshot_branch(branch));
+        }
+    }
+    schema
 }
 
 fn hosts_tool_schemas() -> Value {
@@ -2755,12 +2886,12 @@ fn hosts_tool_schemas() -> Value {
         },
         {
             "name": "phone_ui",
-            "description": "Inspect the accessibility UI tree (returned in compact text with @cx,cy centers and ime=true/false) or execute single/batched UI actions (tap_node, click_node, set_text, scroll_node, tap, swipe, global_action, hide_keyboard, wait_ms, wait_for_ui, batch) on a connected phone. Prefer `capture_tree` with default `include_non_interactive: false` (keeps all TextViews and labels), `tap_node` for WebView/browser buttons, `batch` to chain multiple steps in one round-trip, and `return_tree: true` to inspect the updated screen without an extra call (interactive human threads only).",
+            "description": "Inspect the accessibility UI tree (returned in compact text with @cx,cy centers and ime=true/false) or execute single/batched UI actions (tap_node, click_node, set_text, scroll_node, tap, swipe, global_action, hide_keyboard, wait_ms, wait_for_ui, batch) on a connected phone. Prefer `capture_tree` with default `include_non_interactive: false`, `tap_node` for WebView/browser buttons, `batch` with `wait_for_ui` (`text_any`, `text_absent`, `ime_visible`) instead of blind `wait_ms` sleeps, and `swipe` over `scroll_node` in browsers. Never pass `op: \"screenshot\"` here — use `phone_screenshot` instead (interactive human threads only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": device_prop.clone(),
-                    "action": inline_schema(schemars::schema_for!(PhoneUiAction)),
+                    "action": strip_phone_ui_screenshot_variant(inline_schema(schemars::schema_for!(PhoneUiAction))),
                     "caller_turn_id": caller_turn_id_prop.clone()
                 },
                 "required": ["action"]
@@ -3596,7 +3727,7 @@ async fn execute_threads_call(socket: Option<&Path>, call: ThreadsToolCall) -> V
                 "content": [{ "type": "text", "text": out.to_string() }],
             })
         }
-        other => mcp_error_result(format!("unexpected daemon reply: {other:?}")),
+        other => mcp_error_result(format!("unexpected daemon reply: {}", other.kind_name())),
     }
 }
 
@@ -6691,10 +6822,14 @@ mod tests {
                     ),
                     ("action", json!({ "op": "capture_tree" })),
                     ("action", json!({ "op": "capture_tree", "max_nodes": 50 })),
-                    ("action", json!({ "op": "screenshot" })),
+                    ("action", json!({ "op": "hide_keyboard" })),
                     (
                         "action",
                         json!({ "op": "wait_for_ui", "text_contains": "OK" }),
+                    ),
+                    (
+                        "action",
+                        json!({ "op": "wait_for_ui", "text_any": ["OK", "Done"], "ime_visible": false }),
                     ),
                     ("caller_turn_id", json!(8)),
                     ("caller_turn_id", absent.clone()),
@@ -7146,15 +7281,20 @@ mod tests {
             "total": 2,
             "steps": [
                 { "step": 0, "op": "hide_keyboard", "ok": true, "dismissed": true },
-                { "step": 1, "op": "capture_tree", "ok": true }
+                { "step": 1, "op": "wait_for_ui", "ok": true, "matched": true }
             ],
             "tree": raw_tree
         });
         let compact_batch = format_phone_ui_result("Phone", &batch).unwrap();
         assert!(compact_batch.starts_with(
-            "device=Phone batch ok=true 2/2 [0:hide_keyboard=ok(dismissed=true), 1:capture_tree=ok]\n"
+            "device=Phone batch ok=true 2/2 [0:hide_keyboard=ok(dismissed=true), 1:wait_for_ui=ok(matched=true)]\n"
         ));
         assert!(compact_batch.contains("pkg=com.brave.browser"));
+
+        let mut matched_tree = raw_tree.clone();
+        matched_tree["matched"] = json!(false);
+        let compact_wait = format_phone_ui_result("Phone", &matched_tree).unwrap();
+        assert!(compact_wait.starts_with("device=Phone matched=false pkg=com.brave.browser"));
 
         // Non-tree payloads (e.g. phone_device) return None so JSON passes through.
         assert!(format_phone_ui_result("Phone", &json!({ "ok": true })).is_none());
@@ -7211,6 +7351,86 @@ mod tests {
             )
             .is_err()
         );
+        // Legacy op="screenshot" on phone_ui is rejected and omitted from the MCP schema.
+        let shot_err = parse_hosts_tool_args(
+            "phone_ui",
+            &json!({ "action": { "op": "screenshot", "max_width": 720 } }),
+        )
+        .unwrap_err();
+        assert!(shot_err.contains("phone_screenshot"));
+        let schemas = hosts_tool_schemas();
+        let phone_ui_schema = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "phone_ui")
+            .unwrap();
+        let action_one_of = phone_ui_schema["inputSchema"]["properties"]["action"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert!(
+            !action_one_of
+                .iter()
+                .any(|b| b["properties"]["op"]["const"] == "screenshot"),
+            "phone_ui schema must not advertise op=screenshot"
+        );
+        assert!(
+            action_one_of
+                .iter()
+                .any(|b| b["properties"]["op"]["const"] == "wait_for_ui")
+        );
+
+        // wait_for_ui requires at least one predicate and valid text_any / timeout_ms.
+        assert!(
+            parse_hosts_tool_args("phone_ui", &json!({ "action": { "op": "wait_for_ui" } }))
+                .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "wait_for_ui", "text_any": [] } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "wait_for_ui", "text_any": ["A"], "timeout_ms": 20_000 } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({
+                    "action": {
+                        "op": "wait_for_ui",
+                        "text_any": ["DESCEND", "SURFACE"],
+                        "text_absent": "Loading",
+                        "ime_visible": false,
+                        "timeout_ms": 6000
+                    }
+                })
+            )
+            .is_ok()
+        );
+        // Combined wait budget in batch is capped below the daemon RPC timeout.
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({
+                    "action": {
+                        "op": "batch",
+                        "steps": [
+                            { "op": "wait_for_ui", "text_contains": "A", "timeout_ms": 15000 },
+                            { "op": "wait_for_ui", "text_contains": "B", "timeout_ms": 15000 },
+                            { "op": "wait_for_ui", "text_contains": "C", "timeout_ms": 10000 }
+                        ]
+                    }
+                })
+            )
+            .is_err()
+        );
         assert!(
             parse_hosts_tool_args(
                 "phone_ui",
@@ -7219,9 +7439,8 @@ mod tests {
                         "op": "batch",
                         "steps": [
                             { "op": "tap_node", "index": 3 },
-                            { "op": "wait_ms", "ms": 300 },
-                            { "op": "hide_keyboard" },
-                            { "op": "capture_tree" }
+                            { "op": "wait_for_ui", "text_any": ["DESCEND", "SURFACE"], "timeout_ms": 6000 },
+                            { "op": "hide_keyboard" }
                         ],
                         "return_tree": true,
                         "settle_ms": 150

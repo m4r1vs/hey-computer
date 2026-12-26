@@ -1307,7 +1307,7 @@ mod tests {
                 rpc_id: "p3".into(),
                 result: Box::new(NodeRpcResult::PhoneScreenshot {
                     mime_type: "image/jpeg".into(),
-                    data_base64: "/9j/4AAQ".into(),
+                    data_base64: Base64Data("/9j/4AAQ".into()),
                     width: 1080,
                     height: 2400,
                     screen_width: Some(1440),
