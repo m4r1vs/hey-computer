@@ -183,6 +183,7 @@ pub enum PolicyLane {
     Restricted,
     Caller,
     SandboxCaller,
+    PhoneAgent,
 }
 
 /// Reason category behind a [`LanePolicy`] denial.
@@ -505,16 +506,73 @@ impl LanePolicy {
         }
     }
 
+    /// Dedicated server-side phone-control sub-agent lane (`phone_task`).
+    ///
+    /// Strictly scoped to phone-control tools (`hosts/phone_*`,
+    /// `hosts/host_open_url`, `hosts/host_clipboard_copy`), non-blocking
+    /// progress notes (`threads/notify_user`), and reading screenshots/schemas
+    /// under `artifacts_dir` / `agent_dir`. Denies shell commands, web/file
+    /// writes, external MCP servers, `mcp-ui`, and recursive `hosts/phone_task`.
+    pub fn phone_agent(
+        artifacts_dir: Option<PathBuf>,
+        agent_dir: Option<PathBuf>,
+        always_proceed: bool,
+    ) -> Self {
+        let allowed_read_paths = artifacts_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .into_iter()
+            .collect();
+        let allowed_mcp_tools = [
+            "hosts/phone_ui",
+            "hosts/phone_screenshot",
+            "hosts/phone_device",
+            "hosts/phone_clock",
+            "hosts/phone_notifications",
+            "hosts/host_open_url",
+            "hosts/host_clipboard_copy",
+            "threads/notify_user",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        Self {
+            lane: PolicyLane::PhoneAgent,
+            deny_commands: Policy::new(&[]),
+            deny_tool_kinds: RESTRICTED_DENY_KINDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            deny_tool_names: RESTRICTED_DENY_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            allow_mcp: true,
+            allow_mcp_ui: false,
+            allow_threads: true,
+            allow_hosts: true,
+            allowed_mcp_servers: None,
+            allowed_mcp_tools,
+            known_mcp_servers: vec![
+                crate::config::INTERNAL_HOSTS_MCP_SERVER.to_string(),
+                crate::config::INTERNAL_THREADS_MCP_SERVER.to_string(),
+                crate::mcp::INTERNAL_UI_MCP_SERVER.to_string(),
+            ],
+            allowed_read_paths: Some(allowed_read_paths),
+            allowed_mcp_schema_agent_dir: agent_dir,
+            always_proceed,
+        }
+    }
+
     /// Which lane this policy governs.
     pub fn lane(&self) -> PolicyLane {
         self.lane
     }
 
-    /// Whether this policy governs a restricted or sandbox-caller lane.
+    /// Whether this policy governs a restricted, sandbox-caller, or phone-agent lane.
     pub fn is_restricted(&self) -> bool {
         matches!(
             self.lane,
-            PolicyLane::Restricted | PolicyLane::SandboxCaller
+            PolicyLane::Restricted | PolicyLane::SandboxCaller | PolicyLane::PhoneAgent
         )
     }
 
@@ -3276,6 +3334,101 @@ EOF
         assert!(matches!(
             deny_all.evaluate_permission(&json!({
                 "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": vault_note.to_str().unwrap()}}
+            })),
+            PermissionDecision::Deny { ref tag, .. } if tag == "read"
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phone_agent_lane_scopes_mcp_and_reads_strictly() {
+        use serde_json::json;
+        let root =
+            std::env::temp_dir().join(format!("hc-phone-agent-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let artifacts = root.join("artifacts");
+        let agent_dir = root.join("agy");
+        let schema_dir = agent_dir.join("antigravity-cli/mcp/hosts");
+        let secret_dir = root.join("secrets");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::create_dir_all(&schema_dir).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+
+        let shot = artifacts.join("phone-s24.jpg");
+        let schema = schema_dir.join("phone_ui.json");
+        let secret = secret_dir.join("token.txt");
+        std::fs::write(&shot, b"jpg").unwrap();
+        std::fs::write(&schema, b"{}").unwrap();
+        std::fs::write(&secret, b"secret").unwrap();
+
+        let policy = LanePolicy::phone_agent(Some(artifacts), Some(agent_dir), true);
+        assert_eq!(policy.lane(), PolicyLane::PhoneAgent);
+        assert!(policy.is_restricted());
+
+        // Allowed phone MCP tools + threads/notify_user.
+        for (server, tool) in [
+            ("hosts", "phone_ui"),
+            ("hosts", "phone_screenshot"),
+            ("hosts", "phone_device"),
+            ("hosts", "phone_clock"),
+            ("hosts", "phone_notifications"),
+            ("hosts", "host_open_url"),
+            ("hosts", "host_clipboard_copy"),
+            ("threads", "notify_user"),
+        ] {
+            let call = json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "rawInput": { "ServerName": server, "ToolName": tool }
+                }
+            });
+            assert_eq!(
+                policy.evaluate_permission(&call),
+                PermissionDecision::Allow,
+                "expected phone_agent to allow {server}/{tool}"
+            );
+        }
+
+        // Denied: recursive phone_task, host_exec, ask_user, mcp-ui, external MCP, shell, subagents.
+        for bad in [
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "hosts", "ToolName": "phone_task"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "hosts", "ToolName": "host_exec"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "threads", "ToolName": "ask_user"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "mcp-ui", "ToolName": "show_widget"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "call_mcp_tool", "rawInput": {"ServerName": "slack", "ToolName": "channels_list"}}}),
+            json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "id"}}}),
+            json!({"toolCall": {"kind": "other", "name": "invoke_subagent"}}),
+            json!({"toolCall": {"kind": "edit", "name": "write_file"}}),
+        ] {
+            assert!(
+                matches!(
+                    policy.evaluate_permission(&bad),
+                    PermissionDecision::Deny { .. }
+                ),
+                "expected phone_agent to deny {bad}"
+            );
+            let denied_update = policy.denied_update_info(&bad["toolCall"]).unwrap();
+            assert!(denied_update.abort_on_in_progress);
+        }
+
+        // Reads allowed only for artifacts + MCP schemas; outside denied.
+        assert_eq!(
+            policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": shot.to_str().unwrap()}}
+            })),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": schema.to_str().unwrap()}}
+            })),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            policy.evaluate_permission(&json!({
+                "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": secret.to_str().unwrap()}}
             })),
             PermissionDecision::Deny { ref tag, .. } if tag == "read"
         ));

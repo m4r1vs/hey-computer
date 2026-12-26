@@ -6,6 +6,7 @@ import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
 import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
 import io.github.m4r1vs.heycomputer.wire.PhoneGlobalAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
+import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
 import java.io.IOException
@@ -124,6 +125,20 @@ class PhoneControlMonitorTest {
         assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.Tap(x = 1, y = 2)))
         assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.SetText(index = 1, text = "x")))
         assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.GlobalAction(PhoneGlobalAction.BACK)))
+        assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.TapNode(index = 4)))
+        assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.HideKeyboard()))
+        assertEquals(0L, waited(PhoneUiAction.WaitMs(ms = 100)))
+
+        suspend fun waitedStep(step: PhoneUiStep): Long {
+            val before = testScheduler.currentTime
+            var at = 0L
+            monitor.duringBatchStep(auth, step) { at = testScheduler.currentTime }
+            return at - before
+        }
+        assertEquals(0L, waitedStep(PhoneUiStep.CaptureTree()))
+        assertEquals(0L, waitedStep(PhoneUiStep.WaitMs(ms = 100)))
+        assertEquals(PhoneControlMonitor.BATCH_LOOK_AHEAD_MS, waitedStep(PhoneUiStep.TapNode(index = 4)))
+        assertEquals(PhoneControlMonitor.BATCH_LOOK_AHEAD_MS, waitedStep(PhoneUiStep.HideKeyboard))
     }
 
     @Test

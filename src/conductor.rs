@@ -261,8 +261,9 @@ use crate::policy::{LanePolicy, PermissionDecision, PolicyLane};
 use crate::present::{Presentation, Presenter};
 use crate::protocol::{
     ACTOR_ENV, ActiveThreadSummary, Actor, AgentState, CallerKind, FailReason, InboxMessage,
-    InputSource, NodeExecAuth, NotifyKind, OriginContext, PendingQuestion, QuestionKind, Reply,
-    SpeakAction, Status, StatusNote, StatusNoteKind, ThreadRunState, WidgetSpec, actor_env_value,
+    InputSource, NodeExecAuth, NotifyKind, OriginContext, PendingQuestion, PhoneTaskStatus,
+    QuestionKind, Reply, SpeakAction, Status, StatusNote, StatusNoteKind, ThreadRunState,
+    WidgetSpec, actor_env_value,
 };
 use crate::routing::{self, HeuristicResult, TierChoice};
 use crate::server::host_agent::{HostAgentManager, HostProgress, HostTaskEnd, HostTaskView};
@@ -1392,6 +1393,29 @@ type ThreadCancelResult = std::result::Result<(Option<u64>, Vec<u64>), String>;
 /// What [`Handle::host_ask_wait`] answers.
 pub type HostAskWaited = std::result::Result<Option<Arc<HostTaskEnd>>, String>;
 
+/// Input specification for a server-side `phone_task` sub-agent execution.
+#[derive(Debug, Clone)]
+pub struct PhoneTaskSpec {
+    pub auth: NodeExecAuth,
+    pub device_id: String,
+    pub device_name: String,
+    pub prompt: String,
+    pub profile: Option<String>,
+    pub new_session: bool,
+    pub timeout: Duration,
+}
+
+/// Result returned by [`Handle::run_phone_task`].
+#[derive(Debug, Clone)]
+pub struct PhoneTaskRunResult {
+    pub profile: String,
+    pub reused_session: bool,
+    pub status: PhoneTaskStatus,
+    pub text: String,
+    pub duration_ms: u64,
+    pub steps: u32,
+}
+
 enum Message {
     Ask(Box<Ask>),
     TriageNotification {
@@ -1490,6 +1514,19 @@ enum Message {
     },
     /// A running host task of a running or parked turn says what it does.
     HostProgress(HostProgress),
+    /// Run a dedicated fast phone-control sub-agent session bound to a verified
+    /// parent interactive human thread turn (`phone_task`).
+    RunPhoneTask {
+        spec: PhoneTaskSpec,
+        cancel_rx: oneshot::Receiver<()>,
+        reply: oneshot::Sender<std::result::Result<PhoneTaskRunResult, String>>,
+    },
+    /// Return a finished phone sub-agent session to the warm cache (or close it).
+    FinishPhoneTask {
+        key: (u64, String),
+        warm: Option<WarmPhoneSession>,
+        close_session: Option<String>,
+    },
     /// The suspended turn's [`WaitSet`] is ready to resume it. `coding` is
     /// `None` when it held no coding session; the state of its host tasks is
     /// read from their manager.
@@ -2596,6 +2633,26 @@ impl Handle {
                     carried: false,
                 },
                 grace,
+                cancel_rx,
+                reply: tx,
+            })
+            .map_err(|_| "the assistant conductor stopped".to_string())?;
+        rx.await
+            .map_err(|_| "the assistant conductor dropped the reply".to_string())?
+    }
+
+    /// Delegate a multi-step phone-control task to a dedicated fast sub-agent
+    /// session (`SessionLane::PhoneAgent`) running on the OAuth conductor and
+    /// bound to the verified parent human turn in `spec.auth`.
+    pub async fn run_phone_task(
+        &self,
+        spec: PhoneTaskSpec,
+        cancel_rx: oneshot::Receiver<()>,
+    ) -> std::result::Result<PhoneTaskRunResult, String> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::RunPhoneTask {
+                spec,
                 cancel_rx,
                 reply: tx,
             })
@@ -4333,6 +4390,8 @@ impl Conductor {
             caller_active: HashSet::new(),
             caller_queue: VecDeque::new(),
             triage_active: 0,
+            warm_phone_sessions: HashMap::new(),
+            next_phone_sub_id: 0,
             failures: 0,
             restart_at: None,
             next_memory_check: None,
@@ -4360,6 +4419,15 @@ enum SessionLane {
     RoutingTriage,
     RestrictedTriage,
     RestrictedEnrich,
+    PhoneAgent,
+}
+
+/// Cached warm `SessionLane::PhoneAgent` session keyed by `(conversation_id, device_id)`.
+struct WarmPhoneSession {
+    session: String,
+    model: String,
+    thought_level: String,
+    last_used: Instant,
 }
 
 /// A running agent process shared by concurrent lanes.
@@ -4512,6 +4580,10 @@ struct Conductor {
     caller_active: HashSet<u64>,
     caller_queue: VecDeque<Ask>,
     triage_active: usize,
+    /// Warm `SessionLane::PhoneAgent` sessions keyed by `(conversation_id, device_id)`.
+    warm_phone_sessions: HashMap<(u64, String), WarmPhoneSession>,
+    /// Monotonic id for namespacing phone sub-agent tool call ids in parent inflight maps.
+    next_phone_sub_id: u64,
     /// Agent deaths in a row, for the restart back-off.
     failures: u32,
     restart_at: Option<Instant>,
@@ -5173,6 +5245,20 @@ impl Conductor {
                     Some(Message::HostProgress(progress)) => {
                         self.handle_host_progress(progress);
                     }
+                    Some(Message::RunPhoneTask {
+                        spec,
+                        cancel_rx,
+                        reply,
+                    }) => {
+                        self.handle_run_phone_task(spec, cancel_rx, reply).await;
+                    }
+                    Some(Message::FinishPhoneTask {
+                        key,
+                        warm,
+                        close_session,
+                    }) => {
+                        self.handle_finish_phone_task(key, warm, close_session);
+                    }
                     Some(Message::WaitReady {
                         conversation_id,
                         turn_id,
@@ -5381,7 +5467,11 @@ impl Conductor {
                     self.cancel_host_task(&wait.task_id);
                     let _ = reply.send(Err("the daemon is shutting down".to_string()));
                 }
-                Message::FinishTriage { .. }
+                Message::RunPhoneTask { reply, .. } => {
+                    let _ = reply.send(Err("the daemon is shutting down".to_string()));
+                }
+                Message::FinishPhoneTask { .. }
+                | Message::FinishTriage { .. }
                 | Message::HostProgress(_)
                 | Message::ExpireNeedsAttention { .. }
                 | Message::ClearNeedsAttention { .. }
@@ -10569,6 +10659,276 @@ impl Conductor {
         self.publish_thread_state();
     }
 
+    async fn handle_run_phone_task(
+        &mut self,
+        spec: PhoneTaskSpec,
+        cancel_rx: oneshot::Receiver<()>,
+        reply: oneshot::Sender<std::result::Result<PhoneTaskRunResult, String>>,
+    ) {
+        if self.credential != Credential::OAuth {
+            let _ = reply.send(Err(
+                "phone_task is only available on the interactive human agent (SEC-4)".to_string(),
+            ));
+            return;
+        }
+        let parent = self
+            .threads
+            .get(&spec.auth.conversation_id)
+            .and_then(|t| t.running.as_ref())
+            .filter(|r| {
+                r.turn_id == spec.auth.turn_id
+                    && r.actor == Actor::Human
+                    && !r.restricted
+                    && !r.is_caller
+                    && !r.hidden
+            })
+            .map(|r| (r.handles.clone(), Arc::clone(&r.token)));
+        let Some((parent_handles, parent_token)) = parent else {
+            let _ = reply.send(Err(format!(
+                "parent human turn #{} is not currently running",
+                spec.auth.turn_id
+            )));
+            return;
+        };
+
+        let effective_profile = spec
+            .profile
+            .as_deref()
+            .or_else(|| self.config.default_phone_agent_profile());
+        let resolved = match self.config.resolve_profile(effective_profile) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                let _ = reply.send(Err(format!("invalid phone_task profile: {e}")));
+                return;
+            }
+        };
+        let display_profile = self
+            .display_profile_name(resolved.name.as_deref())
+            .unwrap_or_else(|| "default".to_string());
+        let outcome_err = |out: Outcome| -> String {
+            match out {
+                Outcome::Failed { message, .. } => message,
+                Outcome::Answer { text, .. } => text,
+            }
+        };
+
+        if self.live.is_none() {
+            let _ = reply.send(Err("the assistant agent is not running".to_string()));
+            return;
+        }
+
+        let key = (spec.auth.conversation_id, spec.device_id.clone());
+        let warm_ttl = Duration::from_secs(self.config.phone_agent.warm_ttl_secs);
+        self.evict_warm_phone_sessions();
+        let existing_warm = self.warm_phone_sessions.remove(&key);
+        let mut reused_session = false;
+        let session =
+            if let Some(warm) = existing_warm {
+                if !spec.new_session && warm.last_used.elapsed() < warm_ttl {
+                    match self
+                        .apply_profile_switch(
+                            &warm.session,
+                            &warm.model,
+                            &warm.thought_level,
+                            &resolved,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            reused_session = true;
+                            warm.session
+                        }
+                        Ok(false) => {
+                            if let Some(live) = &self.live {
+                                drop(live.conn.start_call(
+                                    "session/close",
+                                    json!({"sessionId": warm.session}),
+                                ));
+                            }
+                            match self
+                                .new_session_for_lane(&resolved, SessionLane::PhoneAgent)
+                                .await
+                            {
+                                Ok(s) => s,
+                                Err(out) => {
+                                    let _ = reply.send(Err(outcome_err(out)));
+                                    return;
+                                }
+                            }
+                        }
+                        Err(out) => {
+                            let _ = reply.send(Err(outcome_err(out)));
+                            return;
+                        }
+                    }
+                } else {
+                    if let Some(live) = &self.live {
+                        drop(
+                            live.conn
+                                .start_call("session/close", json!({"sessionId": warm.session})),
+                        );
+                    }
+                    match self
+                        .new_session_for_lane(&resolved, SessionLane::PhoneAgent)
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(out) => {
+                            let _ = reply.send(Err(outcome_err(out)));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                match self
+                    .new_session_for_lane(&resolved, SessionLane::PhoneAgent)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(out) => {
+                        let _ = reply.send(Err(outcome_err(out)));
+                        return;
+                    }
+                }
+            };
+
+        let Some(live) = &self.live else {
+            let _ = reply.send(Err("the assistant agent exited".to_string()));
+            return;
+        };
+        let client = live.conn.client();
+        let sub = client.subscribe(&session);
+        let always_proceed = environment::uses_always_proceed(&self.config, self.credential);
+        let artifacts_dir = self.paths.as_ref().map(|p| p.artifacts.clone());
+        let agent_dir = self.paths.as_ref().map(|p| p.agent_dir.clone());
+        let policy = LanePolicy::phone_agent(artifacts_dir, agent_dir, always_proceed);
+        self.next_phone_sub_id = self.next_phone_sub_id.wrapping_add(1);
+        let sub_id = self.next_phone_sub_id;
+        let inbox_tx = self.inbox_tx.clone();
+        let stop = Arc::clone(&self.stop);
+        let model = resolved.model.clone();
+        let thought_level = resolved.thought_level.clone();
+
+        tracing::info!(
+            "turn {}: starting phone_task sub-agent #{sub_id} (profile={display_profile}, reused={reused_session}, timeout={}s)",
+            spec.auth.turn_id,
+            spec.timeout.as_secs()
+        );
+
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let (outcome, keep_warm) = run_phone_subagent_prompt(
+                client,
+                sub,
+                &session,
+                sub_id,
+                &spec,
+                &display_profile,
+                reused_session,
+                &policy,
+                &parent_handles,
+                &parent_token,
+                &stop,
+                cancel_rx,
+                started,
+            )
+            .await;
+
+            tracing::info!(
+                "turn {}: phone_task sub-agent #{sub_id} finished {:?} in {:.2}s ({} steps)",
+                spec.auth.turn_id,
+                outcome.status,
+                outcome.duration_ms as f64 / 1000.0,
+                outcome.steps
+            );
+
+            let (warm, close_session) = if keep_warm {
+                (
+                    Some(WarmPhoneSession {
+                        session,
+                        model,
+                        thought_level,
+                        last_used: Instant::now(),
+                    }),
+                    None,
+                )
+            } else {
+                (None, Some(session))
+            };
+            let _ = inbox_tx.send(Message::FinishPhoneTask {
+                key,
+                warm,
+                close_session,
+            });
+            let _ = reply.send(Ok(outcome));
+        });
+    }
+
+    fn handle_finish_phone_task(
+        &mut self,
+        key: (u64, String),
+        warm: Option<WarmPhoneSession>,
+        close_session: Option<String>,
+    ) {
+        if let Some(sess) = close_session
+            && let Some(live) = &self.live
+        {
+            drop(
+                live.conn
+                    .start_call("session/close", json!({"sessionId": sess})),
+            );
+        }
+        if let Some(warm_sess) = warm
+            && self.live.is_some()
+        {
+            if let Some(old) = self.warm_phone_sessions.insert(key, warm_sess)
+                && let Some(live) = &self.live
+            {
+                drop(
+                    live.conn
+                        .start_call("session/close", json!({"sessionId": old.session})),
+                );
+            }
+            self.evict_warm_phone_sessions();
+        }
+    }
+
+    fn evict_warm_phone_sessions(&mut self) {
+        let ttl = Duration::from_secs(self.config.phone_agent.warm_ttl_secs);
+        let max_keep = self.config.phone_agent.warm_sessions.max(1);
+        let mut to_close = Vec::new();
+        self.warm_phone_sessions.retain(|_, w| {
+            if w.last_used.elapsed() >= ttl {
+                to_close.push(w.session.clone());
+                false
+            } else {
+                true
+            }
+        });
+        while self.warm_phone_sessions.len() > max_keep {
+            let oldest_key = self
+                .warm_phone_sessions
+                .iter()
+                .min_by_key(|(_, w)| w.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key
+                && let Some(evicted) = self.warm_phone_sessions.remove(&k)
+            {
+                to_close.push(evicted.session);
+            } else {
+                break;
+            }
+        }
+        if let Some(live) = &self.live {
+            for sess in to_close {
+                drop(
+                    live.conn
+                        .start_call("session/close", json!({"sessionId": sess})),
+                );
+            }
+        }
+    }
+
     async fn handle_wait_ready(
         &mut self,
         conversation_id: u64,
@@ -11484,6 +11844,7 @@ impl Conductor {
     }
 
     async fn stop_agent(&mut self) {
+        self.warm_phone_sessions.clear();
         self.threads
             .retain(|_, t| t.running.is_some() || t.suspended.is_some() || !t.inbox.is_empty());
         for t in self.threads.values_mut() {
@@ -11518,6 +11879,7 @@ impl Conductor {
         let ended = live.conn.reap().await;
         tracing::warn!("the agent exited: {}", ended.status);
         tracing::debug!("the agent's last stderr: {}", ended.tail);
+        self.warm_phone_sessions.clear();
         self.threads
             .retain(|_, t| t.running.is_some() || t.suspended.is_some() || !t.inbox.is_empty());
         for t in self.threads.values_mut() {
@@ -11951,6 +12313,7 @@ impl Conductor {
                 SessionLane::RoutingTriage => &paths.lane_instructions.triage,
                 SessionLane::RestrictedTriage => &paths.lane_instructions.restricted,
                 SessionLane::RestrictedEnrich => &paths.lane_instructions.restricted_enrich,
+                SessionLane::PhoneAgent => &paths.lane_instructions.phone_agent,
             };
             json!({
                 "cwd": paths.session_workspace,
@@ -11970,6 +12333,7 @@ impl Conductor {
                 SessionLane::RoutingTriage => &paths.triage_workspace,
                 SessionLane::RestrictedTriage => &paths.restricted_workspace,
                 SessionLane::RestrictedEnrich => &paths.restricted_enrich_workspace,
+                SessionLane::PhoneAgent => &paths.phone_agent_workspace,
             };
             json!({"cwd": legacy_cwd, "mcpServers": []})
         };
@@ -13631,6 +13995,474 @@ fn clear_hosts_inflight(running: Option<&RunningHandles>, tc_id: Option<&str>) {
     }
 }
 
+/// Removes only the namespaced inflight tool-call entries added by one
+/// `phone_task` sub-agent run, leaving the parent turn's own inflight calls
+/// untouched.
+struct ScopedSubagentInflightGuard<'a> {
+    running: &'a RunningHandles,
+    prefix: String,
+}
+
+impl Drop for ScopedSubagentInflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut hosts_removed = false;
+        if let Ok(mut calls) = self.running.inflight_hosts_calls.lock() {
+            let before = calls.len();
+            calls.retain(|c| !c.id.starts_with(&self.prefix));
+            hosts_removed = calls.len() != before;
+        }
+        if let Ok(mut calls) = self.running.inflight_threads_calls.lock() {
+            calls.retain(|(id, _)| !id.starts_with(&self.prefix));
+        }
+        if hosts_removed {
+            self.running.hosts_inflight_notify.notify_waiters();
+        }
+    }
+}
+
+/// Run one prompt on a dedicated `SessionLane::PhoneAgent` session, enforcing
+/// [`LanePolicy::phone_agent`] and forwarding its `hosts`/`threads` inflight
+/// announcements under a collision-free prefix on `parent_handles`.
+///
+/// Returns `(result, keep_warm)`.
+#[allow(clippy::too_many_arguments)]
+async fn run_phone_subagent_prompt(
+    client: AcpClient,
+    mut sub: SessionSubscription,
+    session: &str,
+    sub_id: u64,
+    spec: &PhoneTaskSpec,
+    display_profile: &str,
+    reused_session: bool,
+    policy: &LanePolicy,
+    parent_handles: &RunningHandles,
+    parent_token: &CancelToken,
+    stop: &CancelToken,
+    mut cancel_rx: oneshot::Receiver<()>,
+    started: Instant,
+) -> (PhoneTaskRunResult, bool) {
+    let prefix = format!("phone-sub:{sub_id}:");
+    let _guard = ScopedSubagentInflightGuard {
+        running: parent_handles,
+        prefix: prefix.clone(),
+    };
+    let ns_id =
+        |raw: Option<&str>| -> String { format!("{prefix}{}", raw.unwrap_or("__sub_call")) };
+
+    let prompt_text = format!(
+        "[Turn metadata: conversation_id={}, turn_id={}]\n\
+         [Target phone: {}]\n\n{}",
+        spec.auth.conversation_id, spec.auth.turn_id, spec.device_name, spec.prompt
+    );
+    let mut response = client.start_call(
+        "session/prompt",
+        json!({
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": prompt_text}],
+        }),
+    );
+
+    let mut answer_text = String::new();
+    let mut steps: u32 = 0;
+    let mut seen_tool_ids: HashSet<String> = HashSet::new();
+    let mut denied_call_ids: HashSet<String> = HashSet::new();
+    let mut pending_denied_calls: HashMap<String, (String, String, bool)> = HashMap::new();
+    let mut allowed_call_ids: HashSet<String> = HashSet::new();
+    let mut lazy_mcp_call_names: HashMap<String, &'static str> = HashMap::new();
+    let deadline = Instant::now() + spec.timeout;
+
+    enum SubAbort {
+        Timeout,
+        Cancelled,
+        DeniedTool(String),
+        AgentDied,
+    }
+
+    enum SubStep {
+        Event(Option<SessionEvent>),
+        Responded(std::result::Result<Value, CallError>),
+        Timeout,
+        Cancelled,
+    }
+
+    let ended: std::result::Result<std::result::Result<Value, CallError>, SubAbort> = loop {
+        let step = tokio::select! {
+            biased;
+            event = sub.recv() => SubStep::Event(event),
+            result = &mut response => {
+                SubStep::Responded(result.unwrap_or(Err(CallError::Closed)))
+            },
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => SubStep::Timeout,
+            _ = parent_token.cancelled() => SubStep::Cancelled,
+            _ = stop.cancelled() => SubStep::Cancelled,
+            _ = &mut cancel_rx => SubStep::Cancelled,
+        };
+        match step {
+            SubStep::Responded(res) => break Ok(res),
+            SubStep::Timeout => break Err(SubAbort::Timeout),
+            SubStep::Cancelled => break Err(SubAbort::Cancelled),
+            SubStep::Event(None) => break Err(SubAbort::AgentDied),
+            SubStep::Event(Some(SessionEvent::Update(update))) => {
+                let update = &update;
+                if let Some(chunk) = acp::chunk_text(update) {
+                    answer_text.push_str(chunk);
+                    continue;
+                }
+                match update.get("sessionUpdate").and_then(Value::as_str) {
+                    Some("tool_call") => {
+                        let tc_id = acp::tool_call_id(update);
+                        let status = update.get("status").and_then(Value::as_str);
+                        let tracked_lazy = tc_id
+                            .and_then(|id| lazy_mcp_call_names.get(id).copied())
+                            .or_else(|| lazy_mcp_tool_name(update));
+                        let known_lazy = tracked_lazy == Some("call_mcp_tool");
+                        if let Some(id_str) = tc_id
+                            && let Some(lazy_name) = tracked_lazy
+                            && !matches!(status, Some("completed" | "failed" | "cancelled"))
+                        {
+                            lazy_mcp_call_names.insert(id_str.to_string(), lazy_name);
+                        }
+                        if let Some(denied_info) = policy.denied_update_info(update) {
+                            let namespaced = ns_id(tc_id);
+                            clear_hosts_inflight(Some(parent_handles), Some(&namespaced));
+                            if status == Some("completed")
+                                || (denied_info.abort_on_in_progress
+                                    && status == Some("in_progress"))
+                            {
+                                break Err(SubAbort::DeniedTool(denied_info.detail));
+                            }
+                            if let Some(id_str) = tc_id {
+                                pending_denied_calls.insert(
+                                    id_str.to_string(),
+                                    (
+                                        denied_info.tag,
+                                        denied_info.detail,
+                                        denied_info.missing_read_path,
+                                    ),
+                                );
+                            }
+                        } else {
+                            let namespaced = ns_id(tc_id);
+                            if let Some(id_str) = tc_id {
+                                allowed_call_ids.insert(id_str.to_string());
+                                if seen_tool_ids.insert(id_str.to_string()) {
+                                    steps = steps.saturating_add(1);
+                                }
+                            } else {
+                                steps = steps.saturating_add(1);
+                            }
+                            record_threads_inflight(
+                                Some(parent_handles),
+                                policy.allows_threads(),
+                                update,
+                                Some(&namespaced),
+                                status,
+                                known_lazy,
+                            );
+                            record_hosts_inflight(
+                                Some(parent_handles),
+                                policy.allows_hosts(),
+                                update,
+                                Some(&namespaced),
+                                status,
+                                known_lazy,
+                            );
+                        }
+                    }
+                    Some("tool_call_update") => {
+                        let effective = update.get("toolCall").unwrap_or(update);
+                        let tc_id =
+                            acp::tool_call_id(update).or_else(|| acp::tool_call_id(effective));
+                        let status = update
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .or_else(|| effective.get("status").and_then(Value::as_str));
+                        let is_denied_call = tc_id.is_some_and(|id| denied_call_ids.contains(id));
+                        let tracked_lazy =
+                            tc_id.and_then(|id| lazy_mcp_call_names.get(id).copied());
+                        let known_lazy = tracked_lazy == Some("call_mcp_tool");
+                        let synthesized =
+                            tracked_lazy.and_then(|name| synthesize_lazy_update(effective, name));
+                        let policy_update = synthesized.as_ref().unwrap_or(effective);
+                        let is_allowed_status_delta = tc_id
+                            .is_some_and(|id| allowed_call_ids.contains(id))
+                            && synthesized.is_none()
+                            && matches!(effective.get("name"), None | Some(Value::Null))
+                            && effective.get("kind").is_none()
+                            && acp::tool_command(effective).is_none()
+                            && crate::policy::extract_read_paths(effective).is_empty()
+                            && !(tracked_lazy.is_some() && has_raw_mcp_dispatch_fields(effective));
+                        let namespaced = ns_id(tc_id);
+                        if !is_denied_call {
+                            if let Some(id_str) = tc_id
+                                && pending_denied_calls
+                                    .get(id_str)
+                                    .is_some_and(|(_, _, missing)| *missing)
+                                && !crate::policy::extract_read_paths(effective).is_empty()
+                                && policy.denied_update_info(policy_update).is_none()
+                            {
+                                pending_denied_calls.remove(id_str);
+                                allowed_call_ids.insert(id_str.to_string());
+                            }
+                            if status == Some("completed")
+                                && let Some(id_str) = tc_id
+                                && let Some((_, detail, _)) = pending_denied_calls.remove(id_str)
+                            {
+                                break Err(SubAbort::DeniedTool(detail));
+                            }
+                            if matches!(status, Some("failed" | "cancelled"))
+                                && let Some(id_str) = tc_id
+                            {
+                                pending_denied_calls.remove(id_str);
+                            }
+                            if !is_allowed_status_delta
+                                && let Some(denied_info) = policy.denied_update_info(policy_update)
+                            {
+                                clear_hosts_inflight(Some(parent_handles), Some(&namespaced));
+                                if status == Some("completed")
+                                    || (denied_info.abort_on_in_progress
+                                        && status == Some("in_progress"))
+                                {
+                                    break Err(SubAbort::DeniedTool(denied_info.detail));
+                                }
+                                if let Some(id_str) = tc_id {
+                                    allowed_call_ids.remove(id_str);
+                                    lazy_mcp_call_names.remove(id_str);
+                                    if !matches!(status, Some("failed" | "cancelled")) {
+                                        pending_denied_calls.insert(
+                                            id_str.to_string(),
+                                            (
+                                                denied_info.tag,
+                                                denied_info.detail,
+                                                denied_info.missing_read_path,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(status, Some("completed" | "failed" | "cancelled")) {
+                            clear_hosts_inflight(Some(parent_handles), Some(&namespaced));
+                            if let Some(id_str) = tc_id {
+                                lazy_mcp_call_names.remove(id_str);
+                            }
+                        }
+                        let is_pending_denied =
+                            tc_id.is_some_and(|id| pending_denied_calls.contains_key(id));
+                        if !is_denied_call && !is_pending_denied {
+                            if !matches!(status, Some("completed" | "failed" | "cancelled"))
+                                && let Some(lazy_name) = lazy_mcp_tool_name(effective)
+                                && let Some(id_str) = tc_id
+                            {
+                                lazy_mcp_call_names.insert(id_str.to_string(), lazy_name);
+                            }
+                            record_threads_inflight(
+                                Some(parent_handles),
+                                policy.allows_threads(),
+                                update,
+                                Some(&namespaced),
+                                status,
+                                known_lazy,
+                            );
+                            record_hosts_inflight(
+                                Some(parent_handles),
+                                policy.allows_hosts(),
+                                update,
+                                Some(&namespaced),
+                                status,
+                                known_lazy,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            SubStep::Event(Some(SessionEvent::Permission {
+                id: request,
+                params,
+            })) => {
+                let perm_tc_id = params.get("toolCall").and_then(acp::tool_call_id);
+                let tracked_lazy = perm_tc_id.and_then(|id| lazy_mcp_call_names.get(id).copied());
+                let synthesized =
+                    tracked_lazy.and_then(|name| synthesize_lazy_permission(&params, name));
+                let policy_params = synthesized.as_ref().unwrap_or(&params);
+                let namespaced = ns_id(perm_tc_id);
+                let outcome = match policy.evaluate_permission(policy_params) {
+                    PermissionDecision::Deny { tag, .. } => {
+                        tracing::info!(
+                            "turn {}: phone_task sub-agent #{sub_id} refused a {tag} call",
+                            spec.auth.turn_id
+                        );
+                        clear_hosts_inflight(Some(parent_handles), Some(&namespaced));
+                        if let Some(tc_id) = perm_tc_id {
+                            pending_denied_calls.remove(tc_id);
+                            allowed_call_ids.remove(tc_id);
+                            lazy_mcp_call_names.remove(tc_id);
+                            denied_call_ids.insert(tc_id.to_string());
+                        }
+                        acp::permission_outcome(&params, &["reject_once", "reject_always"])
+                    }
+                    PermissionDecision::Allow => {
+                        let known_lazy = tracked_lazy == Some("call_mcp_tool");
+                        if let Some(tc) = params.get("toolCall") {
+                            record_threads_inflight(
+                                Some(parent_handles),
+                                policy.allows_threads(),
+                                policy_params,
+                                Some(&namespaced),
+                                None,
+                                known_lazy,
+                            );
+                            record_hosts_inflight(
+                                Some(parent_handles),
+                                policy.allows_hosts(),
+                                policy_params,
+                                Some(&namespaced),
+                                None,
+                                known_lazy,
+                            );
+                            if let Some(tc_id) = perm_tc_id {
+                                pending_denied_calls.remove(tc_id);
+                                allowed_call_ids.insert(tc_id.to_string());
+                                if let Some(lazy_name) = lazy_mcp_tool_name(tc) {
+                                    lazy_mcp_call_names.insert(tc_id.to_string(), lazy_name);
+                                }
+                                if seen_tool_ids.insert(tc_id.to_string()) {
+                                    steps = steps.saturating_add(1);
+                                }
+                            } else {
+                                steps = steps.saturating_add(1);
+                            }
+                        } else {
+                            record_threads_inflight(
+                                Some(parent_handles),
+                                policy.allows_threads(),
+                                policy_params,
+                                Some(&namespaced),
+                                None,
+                                known_lazy,
+                            );
+                            record_hosts_inflight(
+                                Some(parent_handles),
+                                policy.allows_hosts(),
+                                policy_params,
+                                Some(&namespaced),
+                                None,
+                                known_lazy,
+                            );
+                        }
+                        acp::permission_outcome(&params, &["allow_once", "allow_always"])
+                    }
+                };
+                client.respond(request, outcome);
+            }
+        }
+    };
+
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match ended {
+        Ok(Ok(_)) => {
+            let trimmed = answer_text.trim().to_string();
+            let text = if trimmed.is_empty() {
+                "Phone sub-agent finished without returning a summary.".to_string()
+            } else {
+                trimmed
+            };
+            (
+                PhoneTaskRunResult {
+                    profile: display_profile.to_string(),
+                    reused_session,
+                    status: PhoneTaskStatus::Completed,
+                    text,
+                    duration_ms,
+                    steps,
+                },
+                true,
+            )
+        }
+        Ok(Err(err)) => (
+            PhoneTaskRunResult {
+                profile: display_profile.to_string(),
+                reused_session,
+                status: PhoneTaskStatus::Failed,
+                text: format!("Phone sub-agent failed: {err}"),
+                duration_ms,
+                steps,
+            },
+            false,
+        ),
+        Err(SubAbort::AgentDied) => (
+            PhoneTaskRunResult {
+                profile: display_profile.to_string(),
+                reused_session,
+                status: PhoneTaskStatus::Failed,
+                text: "The assistant exited while running the phone sub-agent.".to_string(),
+                duration_ms,
+                steps,
+            },
+            false,
+        ),
+        Err(SubAbort::Timeout) => {
+            let cancel_state = cancel_turn(&client, &mut sub, session, &mut response).await;
+            let keep_warm = matches!(cancel_state, CancelState::Stopped);
+            let partial = answer_text.trim();
+            let text = if partial.is_empty() {
+                format!(
+                    "Phone sub-agent reached the {}s wait limit after {steps} tool step(s). Call `phone_task` again to continue from the same phone session.",
+                    spec.timeout.as_secs()
+                )
+            } else {
+                format!(
+                    "{partial}\n\n[Reached {}s wait limit after {steps} tool step(s). Call `phone_task` again to continue.]",
+                    spec.timeout.as_secs()
+                )
+            };
+            (
+                PhoneTaskRunResult {
+                    profile: display_profile.to_string(),
+                    reused_session,
+                    status: PhoneTaskStatus::TimedOut,
+                    text,
+                    duration_ms,
+                    steps,
+                },
+                keep_warm,
+            )
+        }
+        Err(SubAbort::Cancelled) => {
+            let _ = cancel_turn(&client, &mut sub, session, &mut response).await;
+            (
+                PhoneTaskRunResult {
+                    profile: display_profile.to_string(),
+                    reused_session,
+                    status: PhoneTaskStatus::Cancelled,
+                    text: "Phone sub-agent was cancelled.".to_string(),
+                    duration_ms,
+                    steps,
+                },
+                false,
+            )
+        }
+        Err(SubAbort::DeniedTool(detail)) => {
+            let _ = cancel_turn(&client, &mut sub, session, &mut response).await;
+            let summary = summarize_denied_detail(&detail);
+            (
+                PhoneTaskRunResult {
+                    profile: display_profile.to_string(),
+                    reused_session,
+                    status: PhoneTaskStatus::Failed,
+                    text: format!(
+                        "Phone sub-agent attempted a disallowed tool (`{summary}`) and was stopped."
+                    ),
+                    duration_ms,
+                    steps,
+                },
+                false,
+            )
+        }
+    }
+}
+
 /// What a notification says of the arguments of the `hosts` call `id`, or
 /// `None` when it says nothing, or nothing that can still matter.
 fn announced_hosts_arguments(
@@ -14488,6 +15320,7 @@ async fn turn(
                         PolicyLane::Restricted => "in a restricted lane",
                         PolicyLane::Caller => "in a caller lane",
                         PolicyLane::SandboxCaller => "in a sandbox caller lane",
+                        PolicyLane::PhoneAgent => "in a phone sub-agent lane",
                         PolicyLane::Standard => "without permission",
                     };
                     (
@@ -15532,6 +16365,8 @@ mod tests {
             caller_active: HashSet::new(),
             caller_queue: VecDeque::new(),
             triage_active: 0,
+            warm_phone_sessions: HashMap::new(),
+            next_phone_sub_id: 0,
             failures: 0,
             restart_at: None,
             next_memory_check: None,
@@ -22432,5 +23267,185 @@ done
         );
         assert!(!conductor.threads.contains_key(&queued));
         assert!(marked_as_cancelled(&handle).is_empty());
+    }
+
+    #[tokio::test]
+    async fn phone_subagent_authorizes_phone_ui_preserves_parent_calls_and_blocks_recursion() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "hc-phone-subagent-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent_script = dir.join("mock-phone-agent.sh");
+        let release_file = dir.join("release");
+
+        std::fs::write(
+            &agent_script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"session/prompt"'*)
+      mid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      case "$line" in
+        *RECURSE_TEST*)
+          printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ps1","update":{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"call_mcp_tool","kind":"execute","status":"in_progress","rawInput":{{"ServerName":"hosts","ToolName":"phone_task","Arguments":{{"prompt":"loop"}}}}}}}}}}'
+          sleep 0.2
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$mid"
+          ;;
+        *)
+          printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ps1","update":{{"sessionUpdate":"tool_call","toolCallId":"call-1","name":"call_mcp_tool","kind":"execute","status":"in_progress","rawInput":{{"ServerName":"hosts","ToolName":"phone_ui","Arguments":{{"action":{{"op":"capture_tree"}},"caller_turn_id":42}}}}}}}}}}'
+          i=0
+          while [ ! -f "{}" ] && [ "$i" -lt 200 ]; do
+            sleep 0.01
+            i=$((i + 1))
+          done
+          printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ps1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed"}}}}}}'
+          printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ps1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Phone goal complete."}}}}}}}}'
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$mid"
+          ;;
+      esac
+      ;;
+    *'"method":"session/cancel"'*)
+      ;;
+  esac
+done
+"#,
+                release_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let argv = vec![
+            "/bin/sh".to_string(),
+            agent_script.to_string_lossy().into_owned(),
+        ];
+        let (handle, _conductor) = make_test_handle_and_conductor(Config::default());
+        let running = make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify));
+        register_active_host_auth(&handle, 42, 4, Actor::Human, Lane::Thread, &running);
+
+        // Parent turn already has an inflight `phone_task` with the same raw toolCallId `call-1`.
+        running
+            .inflight_hosts_calls
+            .lock()
+            .unwrap()
+            .push_back(InflightHostsCall {
+                id: "call-1".to_string(),
+                tool: "phone_task".to_string(),
+                arguments: InflightArguments::Pending,
+                used: true,
+                bound: true,
+            });
+
+        let (conn, _eof) = crate::acp::Connection::spawn(&argv, &dir, &dir).unwrap();
+        let client = conn.client();
+        let sub = client.subscribe("ps1");
+        let policy = LanePolicy::phone_agent(Some(dir.clone()), Some(dir.clone()), true);
+        let parent_token = CancelToken::default();
+        let stop = CancelToken::default();
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let spec = PhoneTaskSpec {
+            auth: NodeExecAuth {
+                turn_id: 42,
+                conversation_id: 4,
+                actor: Actor::Human,
+                lane: Lane::Thread,
+            },
+            device_id: "dev-phone".to_string(),
+            device_name: "Test Phone".to_string(),
+            prompt: "Inspect screen".to_string(),
+            profile: Some("fast".to_string()),
+            new_session: false,
+            timeout: Duration::from_secs(5),
+        };
+
+        let expected_key = HostsCallKey::from_call(
+            crate::mcp::parse_hosts_tool_args(
+                "phone_ui",
+                &json!({"action": {"op": "capture_tree"}, "caller_turn_id": 42}),
+            )
+            .unwrap(),
+        );
+        let handle_bg = handle.clone();
+        let release_bg = release_file.clone();
+        let auth_task = tokio::spawn(async move {
+            let auth = handle_bg
+                .authorize_host_call(
+                    "phone_ui",
+                    Some(42),
+                    Some(&expected_key),
+                    Duration::from_secs(2),
+                    HostsArgumentCheck::Enforce,
+                )
+                .await;
+            let _ = std::fs::write(&release_bg, "go");
+            auth
+        });
+
+        let (result, keep_warm) = run_phone_subagent_prompt(
+            client.clone(),
+            sub,
+            "ps1",
+            1,
+            &spec,
+            "fast",
+            false,
+            &policy,
+            &running,
+            &parent_token,
+            &stop,
+            cancel_rx,
+            Instant::now(),
+        )
+        .await;
+        let authorized = auth_task
+            .await
+            .unwrap()
+            .expect("subagent phone_ui must authorize");
+        assert_eq!(authorized.turn_id, 42);
+        assert_eq!(result.status, PhoneTaskStatus::Completed);
+        assert_eq!(result.text, "Phone goal complete.");
+        assert_eq!(result.steps, 1);
+        assert!(keep_warm);
+
+        // Parent's own `call-1` entry must still be intact after subagent guard drops.
+        {
+            let calls = running.inflight_hosts_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].id, "call-1");
+            assert_eq!(calls[0].tool, "phone_task");
+        }
+
+        // Case 2: Disallowed recursive `hosts/phone_task` aborts immediately and does not stay warm.
+        let sub2 = client.subscribe("ps1");
+        let (_cancel_tx2, cancel_rx2) = oneshot::channel();
+        let spec2 = PhoneTaskSpec {
+            prompt: "RECURSE_TEST".to_string(),
+            ..spec
+        };
+        let (result2, keep_warm2) = run_phone_subagent_prompt(
+            client,
+            sub2,
+            "ps1",
+            2,
+            &spec2,
+            "fast",
+            true,
+            &policy,
+            &running,
+            &parent_token,
+            &stop,
+            cancel_rx2,
+            Instant::now(),
+        )
+        .await;
+        assert_eq!(result2.status, PhoneTaskStatus::Failed);
+        assert!(result2.text.contains("disallowed tool"), "{}", result2.text);
+        assert!(!keep_warm2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

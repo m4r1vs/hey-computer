@@ -197,6 +197,7 @@ class AppContainer(context: Context) {
         hasNotificationPermission = { turnNotificationManager.hasNotificationPermission() },
         actionHandler = phoneActionHandler,
         monitor = phoneControlMonitor,
+        onOpeningExternalUi = { overlayController.dismissForPhoneControl() },
     ).also { dispatcher ->
         phoneRpcDispatcherRef = dispatcher
         HarnessAccessibilityService.onConnectionChanged = {
@@ -235,6 +236,20 @@ class AppContainer(context: Context) {
         },
         haptics = hapticController,
     )
+
+    init {
+        applicationScope.launch {
+            phoneControlMonitor.control.collect { ctrl ->
+                if (
+                    ctrl != null &&
+                    ctrl.deed != io.github.m4r1vs.heycomputer.control.PhoneDeed.WAITING &&
+                    ctrl.deed != io.github.m4r1vs.heycomputer.control.PhoneDeed.STOPPED
+                ) {
+                    overlayController.dismissForPhoneControl()
+                }
+            }
+        }
+    }
 }
 
 class HeyComputerApp : Application() {

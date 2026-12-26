@@ -49,6 +49,9 @@ pub struct Config {
     pub projects: ProjectsConfig,
     #[serde(default)]
     pub caller: CallerConfig,
+    /// Configuration for the server-side `phone_task` phone-control sub-agent (`[phone_agent]`).
+    #[serde(default)]
+    pub phone_agent: PhoneAgentConfig,
     #[serde(default)]
     pub coding: CodingConfig,
     #[serde(default)]
@@ -1119,6 +1122,35 @@ impl Default for CallerConfig {
             max_concurrent: 4,
             max_queued: 32,
             profile: None,
+        }
+    }
+}
+
+/// Configuration for the server-side `phone_task` phone-control sub-agent (`[phone_agent]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PhoneAgentConfig {
+    /// Optional named profile for `phone_task` sessions (`None` falls back to
+    /// `routing.fast_profile` when non-default, else `"fast"` when configured
+    /// in `[profiles]`, else base `[agent]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Default inline wait timeout in seconds (`1..=150`, safely below agy's
+    /// 180 s MCP tool call cutoff).
+    pub max_wait_secs: u64,
+    /// Close an idle warm phone sub-agent session after this many seconds (`1..=86_400`).
+    pub warm_ttl_secs: u64,
+    /// Maximum warm phone sub-agent sessions cached across conversations (`1..=32`).
+    pub warm_sessions: usize,
+}
+
+impl Default for PhoneAgentConfig {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            max_wait_secs: crate::protocol::DEFAULT_PHONE_TASK_WAIT_SECS,
+            warm_ttl_secs: 600,
+            warm_sessions: 4,
         }
     }
 }
@@ -2891,6 +2923,7 @@ impl Config {
         }
         self.validate_projects()?;
         self.validate_caller()?;
+        self.validate_phone_agent()?;
         self.validate_coding()?;
         self.server.validate()?;
         self.client.validate()?;
@@ -2982,6 +3015,27 @@ impl Config {
             .profile
             .as_deref()
             .or_else(|| self.profiles.contains_key("fast").then_some("fast"))
+    }
+
+    /// Effective default profile name for server-side `phone_task` sub-agent
+    /// sessions when the caller omits `profile`: `phone_agent.profile`, else
+    /// `routing.fast_profile` when configured and non-default, else `"fast"`
+    /// when `[profiles.fast]` exists, else `None` (base `[agent]`).
+    pub fn default_phone_agent_profile(&self) -> Option<&str> {
+        if let Some(p) = self
+            .phone_agent
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(p);
+        }
+        let fast = self.routing.fast_profile.trim();
+        if !fast.is_empty() && fast != "default" && self.profiles.contains_key(fast) {
+            return Some(fast);
+        }
+        self.profiles.contains_key("fast").then_some("fast")
     }
 
     /// `state_dir`, or `$HEY_COMPUTER_STATE_DIR`, or `$XDG_STATE_HOME/hey-computer`,
@@ -3093,6 +3147,35 @@ impl Config {
             && let Err(msg) = self.resolve_profile(Some(profile))
         {
             bail!("caller.profile: {msg}");
+        }
+        Ok(())
+    }
+
+    fn validate_phone_agent(&self) -> Result<()> {
+        let p = &self.phone_agent;
+        if !(1..=crate::protocol::MAX_PHONE_TASK_WAIT_SECS).contains(&p.max_wait_secs) {
+            bail!(
+                "phone_agent.max_wait_secs must be between 1 and {}, not {}",
+                crate::protocol::MAX_PHONE_TASK_WAIT_SECS,
+                p.max_wait_secs
+            );
+        }
+        if !(1..=86_400).contains(&p.warm_ttl_secs) {
+            bail!(
+                "phone_agent.warm_ttl_secs must be between 1 and 86400, not {}",
+                p.warm_ttl_secs
+            );
+        }
+        if !(1..=32).contains(&p.warm_sessions) {
+            bail!(
+                "phone_agent.warm_sessions must be between 1 and 32, not {}",
+                p.warm_sessions
+            );
+        }
+        if let Some(profile) = p.profile.as_deref()
+            && let Err(msg) = self.resolve_profile(Some(profile))
+        {
+            bail!("phone_agent.profile: {msg}");
         }
         Ok(())
     }
@@ -4708,5 +4791,37 @@ mod tests {
             },
         );
         assert!(bad_guide_ctrl.validate().is_err());
+    }
+
+    #[test]
+    fn phone_agent_config_defaults_resolution_and_validation() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.default_phone_agent_profile(), None);
+        assert!(cfg.validate().is_ok());
+
+        cfg.profiles.insert("fast".to_string(), Profile::default());
+        assert_eq!(cfg.default_phone_agent_profile(), Some("fast"));
+
+        cfg.profiles
+            .insert("helium".to_string(), Profile::default());
+        cfg.routing.fast_profile = "helium".to_string();
+        assert_eq!(cfg.default_phone_agent_profile(), Some("helium"));
+
+        cfg.profiles.insert("phone".to_string(), Profile::default());
+        cfg.phone_agent.profile = Some("phone".to_string());
+        assert_eq!(cfg.default_phone_agent_profile(), Some("phone"));
+        assert!(cfg.validate().is_ok());
+
+        let mut bad_prof = cfg.clone();
+        bad_prof.phone_agent.profile = Some("missing".to_string());
+        assert!(bad_prof.validate().is_err());
+
+        let mut bad_wait = cfg.clone();
+        bad_wait.phone_agent.max_wait_secs = 200;
+        assert!(bad_wait.validate().is_err());
+
+        let mut bad_sessions = cfg;
+        bad_sessions.phone_agent.warm_sessions = 0;
+        assert!(bad_sessions.validate().is_err());
     }
 }

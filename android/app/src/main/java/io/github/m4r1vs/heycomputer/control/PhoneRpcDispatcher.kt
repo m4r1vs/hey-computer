@@ -20,12 +20,14 @@ import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
 import io.github.m4r1vs.heycomputer.wire.PhoneGlobalAction
 import io.github.m4r1vs.heycomputer.wire.PhoneNotificationAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
+import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
 import io.github.m4r1vs.heycomputer.wire.RingerMode
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
 import io.github.m4r1vs.heycomputer.wire.StopwatchCommand
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -33,12 +35,20 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 interface PhoneActionHandler {
     suspend fun handleClock(action: PhoneClockAction): NodeRpcResult
     suspend fun handleDevice(action: PhoneDeviceAction): NodeRpcResult
     suspend fun handleNotification(action: PhoneNotificationAction): NodeRpcResult
     suspend fun handleUi(action: PhoneUiAction): NodeRpcResult
+    suspend fun handleUiBatch(
+        action: PhoneUiAction.Batch,
+        isStopped: () -> Boolean,
+        runStep: suspend (PhoneUiStep, suspend () -> Unit) -> Unit,
+    ): NodeRpcResult = handleUi(action)
     suspend fun handleClipboardCopy(text: String): NodeRpcResult
     suspend fun handleOpenUrl(url: String): NodeRpcResult
 }
@@ -224,34 +234,28 @@ class AndroidPhoneActionHandler(
             }
 
             is PhoneUiAction.ClickNode -> {
-                val ok = service.clickNode(
+                val res = service.clickNodeDetailed(
                     index = action.index,
                     longClick = action.longClick ?: false,
                 )
-                if (ok) {
-                    NodeRpcResult.Ok
-                } else {
-                    NodeRpcResult.Error(
-                        code = NodeErrorCode.FAILED,
-                        message = "Failed to click UI node at index ${action.index}",
-                    )
-                }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
             }
 
-            is PhoneUiAction.SetText -> withContext(Dispatchers.Main.immediate) {
-                val ok = service.setTextOnNode(
+            is PhoneUiAction.TapNode -> {
+                val res = service.tapNodeDetailed(
+                    index = action.index,
+                    longClick = action.longClick ?: false,
+                )
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
+            }
+
+            is PhoneUiAction.SetText -> {
+                val res = service.setTextOnNodeDetailed(
                     index = action.index,
                     text = action.text,
                     submit = action.submit ?: false,
                 )
-                if (ok) {
-                    NodeRpcResult.Ok
-                } else {
-                    NodeRpcResult.Error(
-                        code = NodeErrorCode.FAILED,
-                        message = "Failed to set text on UI node at index ${action.index}",
-                    )
-                }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
             }
 
             is PhoneUiAction.ScrollNode -> {
@@ -259,14 +263,15 @@ class AndroidPhoneActionHandler(
                     index = action.index,
                     direction = action.direction.toWireName(),
                 )
-                if (ok) {
-                    NodeRpcResult.Ok
+                val res = if (ok) {
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(ok = true)
                 } else {
-                    NodeRpcResult.Error(
-                        code = NodeErrorCode.FAILED,
-                        message = "Failed to scroll ${action.direction.toWireName()}",
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(
+                        ok = false,
+                        error = "Failed to scroll ${action.direction.toWireName()}",
                     )
                 }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
             }
 
             is PhoneUiAction.Tap -> {
@@ -275,14 +280,15 @@ class AndroidPhoneActionHandler(
                     y = action.y.toFloat(),
                     durationMs = action.durationMs?.toLong() ?: 50L,
                 )
-                if (ok) {
-                    NodeRpcResult.Ok
+                val res = if (ok) {
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(ok = true)
                 } else {
-                    NodeRpcResult.Error(
-                        code = NodeErrorCode.FAILED,
-                        message = "Failed to tap (${action.x}, ${action.y})",
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(
+                        ok = false,
+                        error = "Failed to tap (${action.x}, ${action.y})",
                     )
                 }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
             }
 
             is PhoneUiAction.Swipe -> {
@@ -293,26 +299,41 @@ class AndroidPhoneActionHandler(
                     endY = action.endY.toFloat(),
                     durationMs = action.durationMs?.toLong() ?: 300L,
                 )
-                if (ok) {
-                    NodeRpcResult.Ok
+                val res = if (ok) {
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(ok = true)
                 } else {
-                    NodeRpcResult.Error(
-                        code = NodeErrorCode.FAILED,
-                        message = "Failed to swipe from (${action.startX}, ${action.startY}) to (${action.endX}, ${action.endY})",
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(
+                        ok = false,
+                        error = "Failed to swipe from (${action.startX}, ${action.startY}) to (${action.endX}, ${action.endY})",
                     )
                 }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
             }
 
-            is PhoneUiAction.GlobalAction -> withContext(Dispatchers.Main.immediate) {
-                val ok = service.performGlobalActionByName(action.action.toWireName())
-                if (ok) {
-                    NodeRpcResult.Ok
+            is PhoneUiAction.GlobalAction -> {
+                val ok = withContext(Dispatchers.Main.immediate) {
+                    service.performGlobalActionByName(action.action.toWireName())
+                }
+                val res = if (ok) {
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(ok = true)
                 } else {
-                    NodeRpcResult.Error(
-                        code = NodeErrorCode.FAILED,
-                        message = "Global action '${action.action.toWireName()}' failed",
+                    io.github.m4r1vs.heycomputer.accessibility.UiOpResult(
+                        ok = false,
+                        error = "Global action '${action.action.toWireName()}' failed",
                     )
                 }
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
+            }
+
+            is PhoneUiAction.HideKeyboard -> {
+                val res = service.hideKeyboardDetailed()
+                opResultToRpc(service, res, action.returnTree, action.settleMs)
+            }
+
+            is PhoneUiAction.WaitMs -> {
+                val safeMs = action.ms.coerceIn(1, 5_000).toLong()
+                delay(safeMs)
+                NodeRpcResult.Ok
             }
 
             is PhoneUiAction.Screenshot -> {
@@ -327,6 +348,8 @@ class AndroidPhoneActionHandler(
                             dataBase64 = shot.dataBase64,
                             width = shot.width,
                             height = shot.height,
+                            screenWidth = shot.screenWidth.takeIf { it > 0 },
+                            screenHeight = shot.screenHeight.takeIf { it > 0 },
                             packageName = shot.packageName,
                         )
                     },
@@ -342,7 +365,224 @@ class AndroidPhoneActionHandler(
                 )
                 NodeRpcResult.PhoneJson(service.toJson(tree))
             }
+
+            is PhoneUiAction.Batch -> handleUiBatch(action, isStopped = { false }) { _, block -> block() }
         }
+    }
+
+    override suspend fun handleUiBatch(
+        action: PhoneUiAction.Batch,
+        isStopped: () -> Boolean,
+        runStep: suspend (PhoneUiStep, suspend () -> Unit) -> Unit,
+    ): NodeRpcResult {
+        val service = HarnessAccessibilityService.instance
+            ?: return NodeRpcResult.Error(
+                code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
+                message = "Accessibility Service must be enabled for UI control",
+            )
+        if (action.steps.isEmpty() || action.steps.size > MAX_BATCH_STEPS) {
+            return NodeRpcResult.Error(
+                code = NodeErrorCode.INVALID_ARGUMENT,
+                message = "Batch must contain between 1 and $MAX_BATCH_STEPS steps",
+            )
+        }
+        val stopOnError = action.stopOnError ?: true
+        val stepSummaries = mutableListOf<JsonObject>()
+        var lastTree: io.github.m4r1vs.heycomputer.accessibility.ScreenTreeResult? = null
+        var allOk = true
+        var completed = 0
+
+        for ((idx, step) in action.steps.withIndex()) {
+            if (isStopped()) {
+                return NodeRpcResult.Error(
+                    code = NodeErrorCode.FAILED,
+                    message = "The owner took the phone back and stopped this turn. Do not try again.",
+                )
+            }
+            var stepOk = true
+            var stepErr: String? = null
+            var submitted: Boolean? = null
+            var dismissed: Boolean? = null
+            var stepOp = ""
+            var capturedHere: io.github.m4r1vs.heycomputer.accessibility.ScreenTreeResult? = null
+
+            runStep(step) {
+                when (step) {
+                    is PhoneUiStep.CaptureTree -> {
+                        stepOp = "capture_tree"
+                        capturedHere = withContext(Dispatchers.Main.immediate) {
+                            service.captureScreenTree(
+                                maxNodes = step.maxNodes ?: 120,
+                                includeNonInteractive = step.includeNonInteractive ?: false,
+                            )
+                        }
+                    }
+
+                    is PhoneUiStep.ClickNode -> {
+                        stepOp = "click_node"
+                        val r = service.clickNodeDetailed(step.index, step.longClick ?: false)
+                        stepOk = r.ok
+                        stepErr = r.error
+                    }
+
+                    is PhoneUiStep.TapNode -> {
+                        stepOp = "tap_node"
+                        val r = service.tapNodeDetailed(step.index, step.longClick ?: false)
+                        stepOk = r.ok
+                        stepErr = r.error
+                    }
+
+                    is PhoneUiStep.SetText -> {
+                        stepOp = "set_text"
+                        val r = service.setTextOnNodeDetailed(step.index, step.text, step.submit ?: false)
+                        stepOk = r.ok
+                        stepErr = r.error
+                        submitted = r.submitted
+                    }
+
+                    is PhoneUiStep.ScrollNode -> {
+                        stepOp = "scroll_node"
+                        stepOk = service.scrollNode(step.index, step.direction.toWireName())
+                        if (!stepOk) stepErr = "Failed to scroll ${step.direction.toWireName()}"
+                    }
+
+                    is PhoneUiStep.Tap -> {
+                        stepOp = "tap"
+                        stepOk = service.tapCoordinates(
+                            step.x.toFloat(),
+                            step.y.toFloat(),
+                            step.durationMs?.toLong() ?: 50L,
+                        )
+                        if (!stepOk) stepErr = "Failed to tap (${step.x}, ${step.y})"
+                    }
+
+                    is PhoneUiStep.Swipe -> {
+                        stepOp = "swipe"
+                        stepOk = service.swipe(
+                            step.startX.toFloat(),
+                            step.startY.toFloat(),
+                            step.endX.toFloat(),
+                            step.endY.toFloat(),
+                            step.durationMs?.toLong() ?: 300L,
+                        )
+                        if (!stepOk) stepErr = "Failed to swipe"
+                    }
+
+                    is PhoneUiStep.GlobalAction -> {
+                        stepOp = "global_action"
+                        stepOk = withContext(Dispatchers.Main.immediate) {
+                            service.performGlobalActionByName(step.action.toWireName())
+                        }
+                        if (!stepOk) stepErr = "Global action '${step.action.toWireName()}' failed"
+                    }
+
+                    PhoneUiStep.HideKeyboard -> {
+                        stepOp = "hide_keyboard"
+                        val r = service.hideKeyboardDetailed()
+                        stepOk = r.ok
+                        stepErr = r.error
+                        dismissed = r.dismissed
+                    }
+
+                    is PhoneUiStep.WaitMs -> {
+                        stepOp = "wait_ms"
+                        delay(step.ms.coerceIn(1, 5_000).toLong())
+                    }
+
+                    is PhoneUiStep.WaitForUi -> {
+                        stepOp = "wait_for_ui"
+                        capturedHere = service.waitForUi(
+                            textContains = step.textContains,
+                            packageName = step.packageName,
+                            timeoutMs = step.timeoutMs?.toLong() ?: 3_000L,
+                        )
+                    }
+                }
+            }
+
+            if (isStopped()) {
+                return NodeRpcResult.Error(
+                    code = NodeErrorCode.FAILED,
+                    message = "The owner took the phone back and stopped this turn. Do not try again.",
+                )
+            }
+
+            if (capturedHere != null) {
+                lastTree = capturedHere
+            } else if (stepOk) {
+                // Any mutating step invalidates an earlier captured tree in this batch.
+                if (step !is PhoneUiStep.WaitMs) lastTree = null
+            }
+
+            stepSummaries += buildJsonObject {
+                put("step", idx)
+                put("op", stepOp)
+                put("ok", stepOk)
+                submitted?.let { put("submitted", it) }
+                dismissed?.let { put("dismissed", it) }
+                stepErr?.let { put("error", it) }
+            }
+            if (stepOk) {
+                completed++
+            } else {
+                allOk = false
+                if (stopOnError) break
+            }
+        }
+
+        val wantTree = action.returnTree == true || (!allOk && lastTree == null)
+        val finalTree = when {
+            lastTree != null -> lastTree
+            wantTree -> service.settleAndCapture(action.settleMs)
+            else -> null
+        }
+
+        return NodeRpcResult.PhoneJson(
+            buildJsonObject {
+                put("ok", allOk)
+                put("completed", completed)
+                put("total", action.steps.size)
+                put("steps", buildJsonArray { stepSummaries.forEach(::add) })
+                if (finalTree != null) {
+                    put("tree", service.toJson(finalTree))
+                }
+            },
+        )
+    }
+
+    private suspend fun opResultToRpc(
+        service: HarnessAccessibilityService,
+        res: io.github.m4r1vs.heycomputer.accessibility.UiOpResult,
+        returnTree: Boolean?,
+        settleMs: Int?,
+    ): NodeRpcResult {
+        if (!res.ok) {
+            return NodeRpcResult.Error(
+                code = NodeErrorCode.FAILED,
+                message = res.error ?: "UI action failed",
+            )
+        }
+        val includeTree = returnTree == true
+        val hasExtra = res.submitted != null || res.wasVisible != null || res.dismissed != null
+        if (!includeTree && !hasExtra) {
+            return NodeRpcResult.Ok
+        }
+        val tree = if (includeTree) service.settleAndCapture(settleMs) else null
+        return NodeRpcResult.PhoneJson(
+            buildJsonObject {
+                put("ok", true)
+                res.submitted?.let { put("submitted", it) }
+                res.wasVisible?.let { put("was_visible", it) }
+                res.dismissed?.let { put("dismissed", it) }
+                if (tree != null) {
+                    put("tree", service.toJson(tree))
+                }
+            },
+        )
+    }
+
+    private companion object {
+        const val MAX_BATCH_STEPS = 20
     }
 
     override suspend fun handleClipboardCopy(text: String): NodeRpcResult =
@@ -446,6 +686,7 @@ class PhoneRpcDispatcher internal constructor(
     private val actionHandler: PhoneActionHandler,
     private val monitor: PhoneControlMonitor,
     private val hasNotificationPermission: () -> Boolean = { false },
+    private val onOpeningExternalUi: () -> Unit = {},
 ) {
     constructor(
         scope: CoroutineScope,
@@ -457,6 +698,7 @@ class PhoneRpcDispatcher internal constructor(
         actionHandler: PhoneActionHandler,
         monitor: PhoneControlMonitor,
         hasNotificationPermission: () -> Boolean = { false },
+        onOpeningExternalUi: () -> Unit = {},
     ) : this(
         scope = scope,
         connectionState = wsClient.connectionState,
@@ -469,6 +711,7 @@ class PhoneRpcDispatcher internal constructor(
         actionHandler = actionHandler,
         monitor = monitor,
         hasNotificationPermission = hasNotificationPermission,
+        onOpeningExternalUi = onOpeningExternalUi,
     )
 
     init {
@@ -586,6 +829,16 @@ class PhoneRpcDispatcher internal constructor(
                             code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
                             message = "Accessibility Service must be enabled for UI control",
                         )
+                    } else if (rpc.action is PhoneUiAction.Batch) {
+                        actionHandler.handleUiBatch(
+                            action = rpc.action,
+                            isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                            runStep = { step, block ->
+                                monitor.duringBatchStep(rpc.auth, step) {
+                                    if (!monitor.isStopped(rpc.auth.turnId)) block()
+                                }
+                            },
+                        )
                     } else {
                         monitor.during(rpc.auth, rpc.action) {
                             // It may have been stopped between the look and the tap, or in the middle of a gesture.
@@ -598,7 +851,10 @@ class PhoneRpcDispatcher internal constructor(
 
                 is NodeRpc.ClipboardCopy -> actionHandler.handleClipboardCopy(rpc.text)
 
-                is NodeRpc.OpenUrl -> actionHandler.handleOpenUrl(rpc.url)
+                is NodeRpc.OpenUrl -> {
+                    onOpeningExternalUi()
+                    actionHandler.handleOpenUrl(rpc.url)
+                }
 
                 is NodeRpc.Unknown -> NodeRpcResult.Error(
                     code = NodeErrorCode.UNSUPPORTED_CAPABILITY,

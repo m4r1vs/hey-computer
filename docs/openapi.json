@@ -3540,6 +3540,22 @@
               "null"
             ]
           },
+          "screen_height": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "screen_width": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "width": {
             "format": "int64",
             "minimum": 0,
@@ -4434,19 +4450,33 @@
         ],
         "type": "object"
       },
+      "PhoneTaskStatus": {
+        "description": "Terminal status of a server-side [`Request::PhoneTask`] sub-agent run.",
+        "enum": [
+          "completed",
+          "timed_out",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
       "PhoneUiAction": {
         "description": "Typed UI accessibility, gesture, and screenshot actions dispatched to a mobile node.",
         "discriminator": {
           "mapping": {
+            "batch": "#/components/schemas/PhoneUiActionBatch",
             "capture_tree": "#/components/schemas/PhoneUiActionCaptureTree",
             "click_node": "#/components/schemas/PhoneUiActionClickNode",
             "global_action": "#/components/schemas/PhoneUiActionGlobalAction",
+            "hide_keyboard": "#/components/schemas/PhoneUiActionHideKeyboard",
             "screenshot": "#/components/schemas/PhoneUiActionScreenshot",
             "scroll_node": "#/components/schemas/PhoneUiActionScrollNode",
             "set_text": "#/components/schemas/PhoneUiActionSetText",
             "swipe": "#/components/schemas/PhoneUiActionSwipe",
             "tap": "#/components/schemas/PhoneUiActionTap",
-            "wait_for_ui": "#/components/schemas/PhoneUiActionWaitForUi"
+            "tap_node": "#/components/schemas/PhoneUiActionTapNode",
+            "wait_for_ui": "#/components/schemas/PhoneUiActionWaitForUi",
+            "wait_ms": "#/components/schemas/PhoneUiActionWaitMs"
           },
           "propertyName": "op"
         },
@@ -4456,6 +4486,9 @@
           },
           {
             "$ref": "#/components/schemas/PhoneUiActionClickNode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionTapNode"
           },
           {
             "$ref": "#/components/schemas/PhoneUiActionSetText"
@@ -4473,12 +4506,62 @@
             "$ref": "#/components/schemas/PhoneUiActionGlobalAction"
           },
           {
+            "$ref": "#/components/schemas/PhoneUiActionHideKeyboard"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionWaitMs"
+          },
+          {
             "$ref": "#/components/schemas/PhoneUiActionScreenshot"
           },
           {
             "$ref": "#/components/schemas/PhoneUiActionWaitForUi"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionBatch"
           }
         ]
+      },
+      "PhoneUiActionBatch": {
+        "additionalProperties": false,
+        "description": "Execute a sequence of up to 20 UI steps on the phone in a single round-trip.",
+        "properties": {
+          "op": {
+            "const": "batch",
+            "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/PhoneUiStep"
+            },
+            "type": "array"
+          },
+          "stop_on_error": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op",
+          "steps"
+        ],
+        "type": "object"
       },
       "PhoneUiActionCaptureTree": {
         "additionalProperties": false,
@@ -4525,6 +4608,20 @@
           "op": {
             "const": "click_node",
             "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4542,11 +4639,53 @@
           "op": {
             "const": "global_action",
             "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
           "op",
           "action"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionHideKeyboard": {
+        "additionalProperties": false,
+        "description": "Dismiss the on-screen keyboard only when an IME window is actually visible.\nSafe no-op when no keyboard is shown (never triggers unwanted app back navigation).",
+        "properties": {
+          "op": {
+            "const": "hide_keyboard",
+            "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
         ],
         "type": "object"
       },
@@ -4598,6 +4737,20 @@
           "op": {
             "const": "scroll_node",
             "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4617,6 +4770,20 @@
           "op": {
             "const": "set_text",
             "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "submit": {
             "type": [
@@ -4658,6 +4825,20 @@
             "const": "swipe",
             "type": "string"
           },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "start_x": {
             "format": "int32",
             "type": "integer"
@@ -4691,6 +4872,20 @@
             "const": "tap",
             "type": "string"
           },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "x": {
             "format": "int32",
             "type": "integer"
@@ -4704,6 +4899,46 @@
           "op",
           "x",
           "y"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionTapNode": {
+        "additionalProperties": false,
+        "description": "Dispatch a gesture tap at the screen bounds center of node `index`.\nMore reliable than `click_node` on WebView/Chromium elements whose JS\nhandlers ignore accessibility `ACTION_CLICK`.",
+        "properties": {
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "long_click": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "tap_node",
+            "type": "string"
+          },
+          "return_tree": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op",
+          "index"
         ],
         "type": "object"
       },
@@ -4737,6 +4972,366 @@
         },
         "required": [
           "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionWaitMs": {
+        "additionalProperties": false,
+        "description": "Sleep for `ms` milliseconds (`1..=5000`), useful between steps or before inspecting UI.",
+        "properties": {
+          "ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "const": "wait_ms",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "ms"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStep": {
+        "description": "Non-recursive UI step executed inside [`PhoneUiAction::Batch`].",
+        "discriminator": {
+          "mapping": {
+            "capture_tree": "#/components/schemas/PhoneUiStepCaptureTree",
+            "click_node": "#/components/schemas/PhoneUiStepClickNode",
+            "global_action": "#/components/schemas/PhoneUiStepGlobalAction",
+            "hide_keyboard": "#/components/schemas/PhoneUiStepHideKeyboard",
+            "scroll_node": "#/components/schemas/PhoneUiStepScrollNode",
+            "set_text": "#/components/schemas/PhoneUiStepSetText",
+            "swipe": "#/components/schemas/PhoneUiStepSwipe",
+            "tap": "#/components/schemas/PhoneUiStepTap",
+            "tap_node": "#/components/schemas/PhoneUiStepTapNode",
+            "wait_for_ui": "#/components/schemas/PhoneUiStepWaitForUi",
+            "wait_ms": "#/components/schemas/PhoneUiStepWaitMs"
+          },
+          "propertyName": "op"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PhoneUiStepCaptureTree"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepClickNode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepTapNode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepSetText"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepScrollNode"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepTap"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepSwipe"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepGlobalAction"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepHideKeyboard"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepWaitMs"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiStepWaitForUi"
+          }
+        ]
+      },
+      "PhoneUiStepCaptureTree": {
+        "additionalProperties": false,
+        "properties": {
+          "include_non_interactive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_nodes": {
+            "format": "int32",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "capture_tree",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepClickNode": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "long_click": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "click_node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "index"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepGlobalAction": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/PhoneGlobalAction"
+          },
+          "op": {
+            "const": "global_action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "action"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepHideKeyboard": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "hide_keyboard",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepScrollNode": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/ScrollDirection"
+          },
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "scroll_node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "direction"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepSetText": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "const": "set_text",
+            "type": "string"
+          },
+          "submit": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "index",
+          "text"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepSwipe": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "end_x": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "end_y": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "op": {
+            "const": "swipe",
+            "type": "string"
+          },
+          "start_x": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "start_y": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "op",
+          "start_x",
+          "start_y",
+          "end_x",
+          "end_y"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepTap": {
+        "additionalProperties": false,
+        "properties": {
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "tap",
+            "type": "string"
+          },
+          "x": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "y": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "op",
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepTapNode": {
+        "additionalProperties": false,
+        "properties": {
+          "index": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "long_click": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "tap_node",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "index"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepWaitForUi": {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "wait_for_ui",
+            "type": "string"
+          },
+          "package_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text_contains": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiStepWaitMs": {
+        "additionalProperties": false,
+        "properties": {
+          "ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "const": "wait_ms",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "ms"
         ],
         "type": "object"
       },
@@ -5392,6 +5987,7 @@
             "passkey_bootstrap": "#/components/schemas/ReplyPasskeyBootstrap",
             "phone_result": "#/components/schemas/ReplyPhoneResult",
             "phone_screenshot": "#/components/schemas/ReplyPhoneScreenshot",
+            "phone_task_result": "#/components/schemas/ReplyPhoneTaskResult",
             "progress": "#/components/schemas/ReplyProgress",
             "project_detail": "#/components/schemas/ReplyProjectDetail",
             "projects_list": "#/components/schemas/ReplyProjectsList",
@@ -5590,6 +6186,9 @@
           },
           {
             "$ref": "#/components/schemas/ReplyPhoneScreenshot"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyPhoneTaskResult"
           },
           {
             "$ref": "#/components/schemas/ReplyError"
@@ -6526,6 +7125,22 @@
               "null"
             ]
           },
+          "screen_height": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "screen_width": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "type": {
             "const": "phone_screenshot",
             "type": "string"
@@ -6544,6 +7159,54 @@
           "data_base64",
           "width",
           "height"
+        ],
+        "type": "object"
+      },
+      "ReplyPhoneTaskResult": {
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "device_name": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "reused_session": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PhoneTaskStatus"
+          },
+          "steps": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "phone_task_result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "device_id",
+          "device_name",
+          "profile",
+          "reused_session",
+          "status",
+          "text",
+          "duration_ms",
+          "steps"
         ],
         "type": "object"
       },
@@ -7177,6 +7840,7 @@
             "phone_device": "#/components/schemas/RequestPhoneDevice",
             "phone_notifications": "#/components/schemas/RequestPhoneNotifications",
             "phone_screenshot": "#/components/schemas/RequestPhoneScreenshot",
+            "phone_task": "#/components/schemas/RequestPhoneTask",
             "phone_ui": "#/components/schemas/RequestPhoneUi",
             "project_get": "#/components/schemas/RequestProjectGet",
             "project_memory_write": "#/components/schemas/RequestProjectMemoryWrite",
@@ -7417,6 +8081,9 @@
           },
           {
             "$ref": "#/components/schemas/RequestPhoneScreenshot"
+          },
+          {
+            "$ref": "#/components/schemas/RequestPhoneTask"
           }
         ]
       },
@@ -8860,6 +9527,55 @@
         },
         "required": [
           "type"
+        ],
+        "type": "object"
+      },
+      "RequestPhoneTask": {
+        "additionalProperties": false,
+        "description": "Internal `mcp-hosts`: delegate a multi-step phone-control task to a\ndedicated fast phone-control sub-agent session on the server.",
+        "properties": {
+          "caller_turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_wait_secs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "new_session": {
+            "type": "boolean"
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "type": {
+            "const": "phone_task",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "prompt"
         ],
         "type": "object"
       },

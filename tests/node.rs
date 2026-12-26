@@ -2903,6 +2903,8 @@ async fn mobile_phone_rpcs_end_to_end_and_metadata_only_audit() {
                     data_base64: "SECRET_IMAGE_B64".to_string(),
                     width: 1080,
                     height: 2400,
+                    screen_width: Some(1440),
+                    screen_height: Some(3120),
                     package_name: Some("com.example.ui".to_string()),
                 },
                 NodeRpc::PhoneUi { .. } => NodeRpcResult::PhoneJson {
@@ -2998,6 +3000,8 @@ async fn mobile_phone_rpcs_end_to_end_and_metadata_only_audit() {
                     index: 2,
                     text: "SECRET_TYPED_UI".to_string(),
                     submit: Some(false),
+                    return_tree: None,
+                    settle_ms: None,
                 },
                 auth: auth.clone(),
             },

@@ -78,6 +78,16 @@ pub const MAX_HOST_AGENT_RESULT_BYTES: usize = 1024 * 1024;
 /// yields. agy cuts an MCP call off after 180 s.
 pub const MAX_HOST_ASK_WAIT_SECS: u64 = 120;
 
+/// Default inline wait (in seconds) for `phone_task`.
+pub const DEFAULT_PHONE_TASK_WAIT_SECS: u64 = 120;
+
+/// Maximum inline wait (in seconds) for `phone_task`, kept safely below agy's
+/// 180 s MCP tool call cutoff.
+pub const MAX_PHONE_TASK_WAIT_SECS: u64 = 150;
+
+/// Maximum number of steps allowed in a single [`PhoneUiAction::Batch`].
+pub const MAX_PHONE_UI_BATCH_STEPS: usize = 20;
+
 // A file travels as base64 in one line or frame, next to a path and its auth.
 const _: () = assert!(base64_len(MAX_HOST_FILE_BYTES) + 64 * 1024 < MAX_REQUEST_LINE);
 
@@ -1183,6 +1193,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_turn_id: Option<u64>,
     },
+    /// Internal `mcp-hosts`: delegate a multi-step phone-control task to a
+    /// dedicated fast phone-control sub-agent session on the server.
+    PhoneTask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        new_session: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_wait_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_turn_id: Option<u64>,
+    },
 }
 
 impl Request {
@@ -1259,6 +1284,7 @@ impl Request {
             Self::PhoneNotifications { .. } => "phone_notifications",
             Self::PhoneUi { .. } => "phone_ui",
             Self::PhoneScreenshot { .. } => "phone_screenshot",
+            Self::PhoneTask { .. } => "phone_task",
         }
     }
 }
@@ -1597,7 +1623,21 @@ pub enum Reply {
         width: u32,
         height: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         package_name: Option<String>,
+    },
+    PhoneTaskResult {
+        device_id: String,
+        device_name: String,
+        profile: String,
+        reused_session: bool,
+        status: PhoneTaskStatus,
+        text: String,
+        duration_ms: u64,
+        steps: u32,
     },
     Error {
         message: String,
@@ -2154,10 +2194,20 @@ pub enum PhoneGlobalAction {
     MediaPlayPause,
 }
 
-/// Typed UI accessibility, gesture, and screenshot actions dispatched to a mobile node.
+/// Terminal status of a server-side [`Request::PhoneTask`] sub-agent run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneTaskStatus {
+    Completed,
+    TimedOut,
+    Failed,
+    Cancelled,
+}
+
+/// Non-recursive UI step executed inside [`PhoneUiAction::Batch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PhoneUiAction {
+pub enum PhoneUiStep {
     CaptureTree {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_nodes: Option<u16>,
@@ -2165,6 +2215,11 @@ pub enum PhoneUiAction {
         include_non_interactive: Option<bool>,
     },
     ClickNode {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        long_click: Option<bool>,
+    },
+    TapNode {
         index: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         long_click: Option<bool>,
@@ -2197,6 +2252,109 @@ pub enum PhoneUiAction {
     GlobalAction {
         action: PhoneGlobalAction,
     },
+    HideKeyboard,
+    WaitMs {
+        ms: u32,
+    },
+    WaitForUi {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_contains: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+    },
+}
+
+/// Typed UI accessibility, gesture, and screenshot actions dispatched to a mobile node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PhoneUiAction {
+    CaptureTree {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_nodes: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_non_interactive: Option<bool>,
+    },
+    ClickNode {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        long_click: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    /// Dispatch a gesture tap at the screen bounds center of node `index`.
+    /// More reliable than `click_node` on WebView/Chromium elements whose JS
+    /// handlers ignore accessibility `ACTION_CLICK`.
+    TapNode {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        long_click: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    SetText {
+        index: u32,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    ScrollNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        direction: ScrollDirection,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    Tap {
+        x: i32,
+        y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    Swipe {
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    GlobalAction {
+        action: PhoneGlobalAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    /// Dismiss the on-screen keyboard only when an IME window is actually visible.
+    /// Safe no-op when no keyboard is shown (never triggers unwanted app back navigation).
+    HideKeyboard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+    },
+    /// Sleep for `ms` milliseconds (`1..=5000`), useful between steps or before inspecting UI.
+    WaitMs { ms: u32 },
     Screenshot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_width: Option<u16>,
@@ -2210,6 +2368,16 @@ pub enum PhoneUiAction {
         package_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u32>,
+    },
+    /// Execute a sequence of up to 20 UI steps on the phone in a single round-trip.
+    Batch {
+        steps: Vec<PhoneUiStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_on_error: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
     },
 }
 
@@ -2471,6 +2639,10 @@ pub enum NodeRpcResult {
         data_base64: String,
         width: u32,
         height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_height: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         package_name: Option<String>,
     },
@@ -4656,20 +4828,34 @@ mod tests {
             PhoneUiAction::ClickNode {
                 index: 3,
                 long_click: Some(true),
+                return_tree: Some(true),
+                settle_ms: Some(150),
+            },
+            PhoneUiAction::TapNode {
+                index: 5,
+                long_click: None,
+                return_tree: Some(true),
+                settle_ms: None,
             },
             PhoneUiAction::SetText {
                 index: 4,
                 text: "hello".to_string(),
                 submit: Some(true),
+                return_tree: None,
+                settle_ms: None,
             },
             PhoneUiAction::ScrollNode {
                 index: Some(1),
                 direction: ScrollDirection::Down,
+                return_tree: None,
+                settle_ms: None,
             },
             PhoneUiAction::Tap {
                 x: 100,
                 y: 200,
                 duration_ms: Some(50),
+                return_tree: None,
+                settle_ms: None,
             },
             PhoneUiAction::Swipe {
                 start_x: 10,
@@ -4677,10 +4863,19 @@ mod tests {
                 end_x: 10,
                 end_y: 100,
                 duration_ms: Some(300),
+                return_tree: None,
+                settle_ms: None,
             },
             PhoneUiAction::GlobalAction {
                 action: PhoneGlobalAction::Home,
+                return_tree: None,
+                settle_ms: None,
             },
+            PhoneUiAction::HideKeyboard {
+                return_tree: Some(true),
+                settle_ms: Some(100),
+            },
+            PhoneUiAction::WaitMs { ms: 250 },
             PhoneUiAction::Screenshot {
                 max_width: Some(720),
                 quality: Some(75),
@@ -4689,6 +4884,28 @@ mod tests {
                 text_contains: Some("Done".to_string()),
                 package_name: None,
                 timeout_ms: Some(3000),
+            },
+            PhoneUiAction::Batch {
+                steps: vec![
+                    PhoneUiStep::Tap {
+                        x: 500,
+                        y: 1200,
+                        duration_ms: None,
+                    },
+                    PhoneUiStep::WaitMs { ms: 300 },
+                    PhoneUiStep::HideKeyboard,
+                    PhoneUiStep::TapNode {
+                        index: 2,
+                        long_click: None,
+                    },
+                    PhoneUiStep::CaptureTree {
+                        max_nodes: Some(60),
+                        include_non_interactive: Some(false),
+                    },
+                ],
+                stop_on_error: Some(true),
+                return_tree: Some(true),
+                settle_ms: Some(150),
             },
         ];
         for action in ui_actions {
@@ -4738,6 +4955,8 @@ mod tests {
             data_base64: "AQID".to_string(),
             width: 320,
             height: 640,
+            screen_width: Some(1440),
+            screen_height: Some(3120),
             package_name: Some("com.example".to_string()),
         };
         let encoded = serde_json::to_string(&res_shot).unwrap();
@@ -4753,6 +4972,8 @@ mod tests {
             data_base64: "AQID".to_string(),
             width: 320,
             height: 640,
+            screen_width: Some(1440),
+            screen_height: Some(3120),
             package_name: None,
         };
         let encoded = encode(&reply_shot);

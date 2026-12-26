@@ -1310,6 +1310,8 @@ mod tests {
                     data_base64: "/9j/4AAQ".into(),
                     width: 1080,
                     height: 2400,
+                    screen_width: Some(1440),
+                    screen_height: Some(3120),
                     package_name: Some("com.example.app".into()),
                 }),
             },

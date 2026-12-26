@@ -15,6 +15,7 @@ import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
 import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
 import io.github.m4r1vs.heycomputer.wire.PhoneNotificationAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
+import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
 import io.github.m4r1vs.heycomputer.wire.StopwatchCommand
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -391,6 +392,56 @@ class PhoneRpcDispatcherTest {
         }
     }
 
+    @Test
+    fun batchRoutesThroughMonitorAndOpenUrlDismissesAssistantOverlay() = runTest {
+        val connection = MutableStateFlow<WsConnectionState>(
+            WsConnectionState.Connected(deviceId = "dev-1", role = DeviceRole.MOBILE),
+        )
+        val enrollment = MutableStateFlow(EnrollmentState(remoteControlEnabled = true))
+        val a11y = MutableStateFlow(true)
+        val notif = MutableStateFlow(false)
+        val sentResponses = mutableListOf<Pair<String, NodeRpcResult>>()
+        val handler = RecordingPhoneActionHandler()
+        var dismissedCount = 0
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val dispatcher = PhoneRpcDispatcher(
+                scope = scope,
+                connectionState = connection,
+                enrollmentState = enrollment,
+                isAccessibilityConnected = a11y,
+                isNotificationListenerConnected = notif,
+                isKeyguardLocked = { false },
+                sendPresence = { true },
+                sendRpcResponse = { id, res -> sentResponses += id to res; true },
+                actionHandler = handler,
+                monitor = monitor(scope),
+                onOpeningExternalUi = { dismissedCount++ },
+            )
+            dispatcher.handleRpc("url-1", NodeRpc.OpenUrl("https://krillion.io"))
+            dispatcher.handleRpc(
+                "batch-1",
+                NodeRpc.PhoneUi(
+                    action = PhoneUiAction.Batch(
+                        steps = listOf(
+                            PhoneUiStep.TapNode(index = 2),
+                            PhoneUiStep.HideKeyboard,
+                            PhoneUiStep.CaptureTree(),
+                        ),
+                    ),
+                    auth = humanAuth,
+                ),
+            )
+            advanceUntilIdle()
+            assertEquals(1, dismissedCount)
+            assertEquals(listOf("open_url", "ui_batch:3"), handler.calls)
+            assertEquals(2, sentResponses.size)
+            assertTrue(sentResponses.all { it.second !is NodeRpcResult.Error })
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun monitor(scope: CoroutineScope) = PhoneControlMonitor(
         scope = scope,
         follow = { emptyFlow() },
@@ -417,6 +468,18 @@ class PhoneRpcDispatcherTest {
 
         override suspend fun handleUi(action: PhoneUiAction): NodeRpcResult {
             calls += "ui"
+            return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
+        }
+
+        override suspend fun handleUiBatch(
+            action: PhoneUiAction.Batch,
+            isStopped: () -> Boolean,
+            runStep: suspend (PhoneUiStep, suspend () -> Unit) -> Unit,
+        ): NodeRpcResult {
+            calls += "ui_batch:${action.steps.size}"
+            for (step in action.steps) {
+                runStep(step) {}
+            }
             return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
         }
 

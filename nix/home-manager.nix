@@ -1102,6 +1102,13 @@
     || cfg.caller.maxQueued != null
     || cfg.caller.profile != null;
 
+  phoneAgentConfigured =
+    cfg.phoneAgent.profile
+    != null
+    || cfg.phoneAgent.maxWaitSecs != null
+    || cfg.phoneAgent.warmTtlSecs != null
+    || cfg.phoneAgent.warmSessions != null;
+
   codingConfigured =
     cfg.coding.defaultCli
     != null
@@ -2592,6 +2599,32 @@ in {
       };
     };
 
+    phoneAgent = {
+      profile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional named profile for server-side `phone_task` sub-agent sessions (`[phone_agent].profile`; defaults to `routing.fast_profile` or `\"fast\"` when configured, else `[agent]`).";
+      };
+
+      maxWaitSecs = mkOption {
+        type = types.nullOr (types.ints.between 1 150);
+        default = null;
+        description = "Default inline wait timeout in seconds for `phone_task` (`[phone_agent].max_wait_secs`, default `120`).";
+      };
+
+      warmTtlSecs = mkOption {
+        type = types.nullOr (types.ints.between 1 86400);
+        default = null;
+        description = "Idle lifetime in seconds of warm `phone_task` sub-agent sessions (`[phone_agent].warm_ttl_secs`, default `600`).";
+      };
+
+      warmSessions = mkOption {
+        type = types.nullOr (types.ints.between 1 32);
+        default = null;
+        description = "Maximum warm `phone_task` sub-agent sessions kept across conversations (`[phone_agent].warm_sessions`, default `4`).";
+      };
+    };
+
     coding = {
       enable = mkOption {
         type = types.bool;
@@ -2885,6 +2918,12 @@ in {
         max_concurrent = mkIf (cfg.caller.maxConcurrent != null) (mkDefault cfg.caller.maxConcurrent);
         max_queued = mkIf (cfg.caller.maxQueued != null) (mkDefault cfg.caller.maxQueued);
         profile = mkIf (cfg.caller.profile != null) (mkDefault cfg.caller.profile);
+      };
+      phone_agent = mkIf phoneAgentConfigured {
+        profile = mkIf (cfg.phoneAgent.profile != null) (mkDefault cfg.phoneAgent.profile);
+        max_wait_secs = mkIf (cfg.phoneAgent.maxWaitSecs != null) (mkDefault cfg.phoneAgent.maxWaitSecs);
+        warm_ttl_secs = mkIf (cfg.phoneAgent.warmTtlSecs != null) (mkDefault cfg.phoneAgent.warmTtlSecs);
+        warm_sessions = mkIf (cfg.phoneAgent.warmSessions != null) (mkDefault cfg.phoneAgent.warmSessions);
       };
       coding = mkIf codingConfigured {
         default_cli = mkIf (cfg.coding.defaultCli != null) (mkDefault cfg.coding.defaultCli);

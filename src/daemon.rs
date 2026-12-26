@@ -3564,6 +3564,10 @@ async fn dispatch_request_inner(
                     .await;
                 }
             }
+            let timeout = match &action {
+                crate::protocol::PhoneUiAction::Batch { .. } => Duration::from_secs(45),
+                _ => Duration::from_secs(25),
+            };
             let reply = dispatch_phone_json_rpc(
                 svc,
                 &trust,
@@ -3572,7 +3576,7 @@ async fn dispatch_request_inner(
                 device.as_deref(),
                 caller_turn_id,
                 hosts_call.as_ref(),
-                Duration::from_secs(25),
+                timeout,
                 |auth| crate::protocol::NodeRpc::PhoneUi { action, auth },
             )
             .await;
@@ -3657,6 +3661,8 @@ async fn dispatch_request_inner(
                     data_base64,
                     width,
                     height,
+                    screen_width,
+                    screen_height,
                     package_name,
                 }) => Reply::PhoneScreenshot {
                     device_id: target_info.device_id,
@@ -3665,6 +3671,8 @@ async fn dispatch_request_inner(
                     data_base64,
                     width,
                     height,
+                    screen_width,
+                    screen_height,
                     package_name,
                 },
                 Ok(crate::protocol::NodeRpcResult::Error { code, message }) => Reply::Error {
@@ -3679,6 +3687,160 @@ async fn dispatch_request_inner(
             };
             send_reply(&reply_tx, reply).await
         }
+        Request::PhoneTask {
+            device,
+            prompt,
+            profile,
+            new_session,
+            max_wait_secs,
+            caller_turn_id,
+        } => {
+            if let Some(reply) = handle_phone_task(
+                svc,
+                &trust,
+                &reply_tx,
+                PhoneTaskArgs {
+                    device,
+                    prompt,
+                    profile,
+                    new_session,
+                    max_wait_secs,
+                    caller_turn_id,
+                },
+                hosts_call.as_ref(),
+            )
+            .await
+            {
+                send_reply(&reply_tx, reply).await
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+struct PhoneTaskArgs {
+    device: Option<String>,
+    prompt: String,
+    profile: Option<String>,
+    new_session: bool,
+    max_wait_secs: Option<u64>,
+    caller_turn_id: Option<u64>,
+}
+
+async fn handle_phone_task(
+    svc: &DaemonServices,
+    trust: &CallerTrust,
+    reply_tx: &tokio::sync::mpsc::Sender<Reply>,
+    args: PhoneTaskArgs,
+    hosts_call: Option<&crate::mcp::HostsCallKey>,
+) -> Option<Reply> {
+    const EVENT: &str = "node.phone_task";
+    let error = |message: String| Some(Reply::Error { message });
+    match trust {
+        CallerTrust::LocalUnix => {}
+        CallerTrust::MtlsDevice(_) | CallerTrust::SandboxCaller { .. } => {
+            audit_host_denied(svc, trust, args.caller_turn_id, EVENT, "non_local_caller").await;
+            return error("phone_task is only permitted via local daemon socket".to_string());
+        }
+    }
+    let auth = match svc
+        .handle
+        .authorize_host_rpc("phone_task", args.caller_turn_id, hosts_call)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(denied) => {
+            audit_host_unauthorized(svc, trust, args.caller_turn_id, EVENT, &denied).await;
+            return error(denied.message);
+        }
+    };
+    if args.prompt.trim().is_empty() {
+        return error("the task for the phone sub-agent is empty".to_string());
+    }
+    if args.prompt.len() > protocol::MAX_PROMPT_TEXT_BYTES {
+        return error(format!(
+            "the phone task is longer than {} bytes",
+            protocol::MAX_PROMPT_TEXT_BYTES
+        ));
+    }
+    let origin_dev = svc.handle.turn_origin_device_id(auth.turn_id);
+    let target = match svc
+        .nodes
+        .resolve_mobile(args.device.as_deref(), origin_dev.as_deref())
+    {
+        Ok(target) => target,
+        Err(code) => return error(format!("mobile device unavailable: {code:?}")),
+    };
+    let caps = target.capabilities;
+    if !(caps.phone_ui || caps.phone_device || caps.phone_clock || caps.phone_notifications) {
+        return error(format!(
+            "mobile `{}` has no remote phone-control capabilities enabled",
+            target.name
+        ));
+    }
+    let default_wait = svc
+        .config
+        .phone_agent
+        .max_wait_secs
+        .clamp(1, protocol::MAX_PHONE_TASK_WAIT_SECS);
+    let wait_secs = args
+        .max_wait_secs
+        .unwrap_or(default_wait)
+        .clamp(1, protocol::MAX_PHONE_TASK_WAIT_SECS);
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let spec = conductor::PhoneTaskSpec {
+        auth: auth.clone(),
+        device_id: target.device_id.clone(),
+        device_name: target.name.clone(),
+        prompt: args.prompt,
+        profile: args.profile,
+        new_session: args.new_session,
+        timeout: Duration::from_secs(wait_secs),
+    };
+    let result = tokio::select! {
+        res = svc.handle.run_phone_task(spec, cancel_rx) => res,
+        () = reply_tx.closed() => {
+            let _ = cancel_tx.send(());
+            tracing::debug!("phone_task client disconnected while waiting");
+            return None;
+        }
+    };
+    match result {
+        Ok(outcome) => {
+            let _ = svc
+                .store
+                .append_audit_event(crate::store::NewAuditEvent {
+                    created_at: crate::store::unix_timestamp_ms(),
+                    actor: "human".to_string(),
+                    device_id: Some(target.device_id.clone()),
+                    turn_id: Some(auth.turn_id),
+                    event_type: EVENT.to_string(),
+                    summary: format!("phone_task {:?}", outcome.status),
+                    outcome: match outcome.status {
+                        protocol::PhoneTaskStatus::Completed => crate::store::AuditOutcome::Ok,
+                        _ => crate::store::AuditOutcome::Error,
+                    },
+                    meta: serde_json::json!({
+                        "profile": outcome.profile,
+                        "reused_session": outcome.reused_session,
+                        "duration_ms": outcome.duration_ms,
+                        "steps": outcome.steps,
+                    }),
+                })
+                .await;
+            Some(Reply::PhoneTaskResult {
+                device_id: target.device_id,
+                device_name: target.name,
+                profile: outcome.profile,
+                reused_session: outcome.reused_session,
+                status: outcome.status,
+                text: outcome.text,
+                duration_ms: outcome.duration_ms,
+                steps: outcome.steps,
+            })
+        }
+        Err(message) => error(message),
     }
 }
 

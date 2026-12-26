@@ -345,6 +345,20 @@ class AssistantOverlayController(
         autoDismissJob = null
     }
 
+    /**
+     * Hides the assistant bottom sheet when autonomous phone control takes over
+     * the display (or opens a URL/app) so the sheet does not obscure the target
+     * app or intercept accessibility focus. Keeps the sheet open when waiting
+     * for a runtime user question.
+     */
+    fun dismissForPhoneControl() {
+        if (!isSessionVisible) return
+        val current = _uiState.value
+        if (current is OverlayUiState.Streaming && current.pendingQuestion != null) return
+        cancelAutoDismiss()
+        _autoDismissEvents.tryEmit(Unit)
+    }
+
     fun onStartFollowUpVoice(turnId: Long, conversationId: Long?) {
         if (!backend.enrollmentState.value.isEnrolled) {
             onSessionShown()

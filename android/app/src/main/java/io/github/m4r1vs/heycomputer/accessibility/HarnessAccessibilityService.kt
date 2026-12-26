@@ -16,6 +16,7 @@ import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import io.github.m4r1vs.heycomputer.HeyComputerApp
 import io.github.m4r1vs.heycomputer.control.ScreenPoint
 import java.io.ByteArrayOutputStream
@@ -25,6 +26,7 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +47,7 @@ data class UiNodeSnapshot(
     val className: String?,
     val text: String?,
     val contentDesc: String?,
+    val hintText: String? = null,
     val left: Int,
     val top: Int,
     val right: Int,
@@ -55,6 +58,7 @@ data class UiNodeSnapshot(
     val scrollable: Boolean,
     val checked: Boolean?,
     val checkable: Boolean,
+    val focused: Boolean = false,
     val enabled: Boolean,
 )
 
@@ -64,6 +68,15 @@ data class ScreenTreeResult(
     val screenHeight: Int,
     val nodes: List<UiNodeSnapshot>,
     val truncated: Boolean,
+    val imeVisible: Boolean = false,
+)
+
+data class UiOpResult(
+    val ok: Boolean,
+    val error: String? = null,
+    val submitted: Boolean? = null,
+    val wasVisible: Boolean? = null,
+    val dismissed: Boolean? = null,
 )
 
 data class ScreenshotCapture(
@@ -71,6 +84,8 @@ data class ScreenshotCapture(
     val dataBase64: String,
     val width: Int,
     val height: Int,
+    val screenWidth: Int,
+    val screenHeight: Int,
     val packageName: String?,
 )
 
@@ -93,6 +108,10 @@ class HarnessAccessibilityService : AccessibilityService() {
         private const val MIN_WAIT_MS = 200L
         private const val MAX_WAIT_MS = 10_000L
         private const val EVENT_POLL_INTERVAL_MS = 250L
+        private const val HIDE_KEYBOARD_TIMEOUT_MS = 600L
+        private const val HIDE_KEYBOARD_POLL_MS = 60L
+        private const val DEFAULT_SETTLE_MS = 200L
+        private const val MAX_SETTLE_MS = 5_000L
     }
 
     private val activeNodes = ConcurrentHashMap<Int, AccessibilityNodeInfo>()
@@ -151,21 +170,54 @@ class HarnessAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun isImeVisible(): Boolean = runCatching {
+        windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+    }.getOrDefault(false)
+
+    /**
+     * Picks the best active application root. If `rootInActiveWindow` belongs
+     * to our own assistant overlay (a non-application window) while another
+     * app window is active underneath, fall back to that application window so
+     * a racing bottom-sheet dismiss does not hide the target app.
+     */
+    private fun resolveTargetRoot(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        val allWindows = runCatching { windows }.getOrNull().orEmpty()
+        if (active != null && active.packageName?.toString() == packageName) {
+            val activeWin = allWindows.firstOrNull { it.isActive }
+            if (activeWin != null && activeWin.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val underApp = allWindows
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .maxByOrNull { it.layer }
+                    ?.root
+                if (underApp != null && underApp.packageName?.toString() != packageName) {
+                    return underApp
+                }
+            }
+        }
+        return active ?: allWindows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .maxByOrNull { it.layer }
+            ?.root
+    }
+
     fun captureScreenTree(
         maxNodes: Int = 120,
         includeNonInteractive: Boolean = false,
     ): ScreenTreeResult = synchronized(treeLock) {
         val (screenWidth, screenHeight) = readScreenDimensions()
+        val imeVisible = isImeVisible()
         val limit = maxNodes.coerceIn(1, MAX_TREE_NODES)
         activeNodes.clear()
 
-        val root = rootInActiveWindow
+        val root = resolveTargetRoot()
             ?: return@synchronized ScreenTreeResult(
                 packageName = _currentPackageName.value,
                 screenWidth = screenWidth,
                 screenHeight = screenHeight,
                 nodes = emptyList(),
                 truncated = false,
+                imeVisible = imeVisible,
             )
 
         val pkg = root.packageName?.toString() ?: _currentPackageName.value
@@ -182,39 +234,48 @@ class HarnessAccessibilityService : AccessibilityService() {
 
             val text = node.text?.toString()?.takeIf { it.isNotEmpty() }
             val contentDesc = node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
+            val hintText = node.hintText?.toString()?.takeIf { it.isNotEmpty() }
             val interactive = node.isClickable ||
                 node.isLongClickable ||
                 node.isEditable ||
                 node.isScrollable ||
                 node.isCheckable
-            val keep = includeNonInteractive || interactive || !text.isNullOrBlank() || !contentDesc.isNullOrBlank()
+            val keep = includeNonInteractive ||
+                interactive ||
+                !text.isNullOrBlank() ||
+                !contentDesc.isNullOrBlank() ||
+                !hintText.isNullOrBlank()
 
             if (keep) {
-                val index = results.size
                 node.getBoundsInScreen(rect)
-                @Suppress("DEPRECATION")
-                val checkedState = if (node.isCheckable) node.isChecked else null
-                activeNodes[index] = node
-                results.add(
-                    UiNodeSnapshot(
-                        index = index,
-                        viewId = node.viewIdResourceName,
-                        className = node.className?.toString(),
-                        text = text,
-                        contentDesc = contentDesc,
-                        left = rect.left,
-                        top = rect.top,
-                        right = rect.right,
-                        bottom = rect.bottom,
-                        clickable = node.isClickable,
-                        longClickable = node.isLongClickable,
-                        editable = node.isEditable,
-                        scrollable = node.isScrollable,
-                        checked = checkedState,
-                        checkable = node.isCheckable,
-                        enabled = node.isEnabled,
-                    ),
-                )
+                if (includeNonInteractive || !rect.isEmpty) {
+                    val index = results.size
+                    @Suppress("DEPRECATION")
+                    val checkedState = if (node.isCheckable) node.isChecked else null
+                    activeNodes[index] = node
+                    results.add(
+                        UiNodeSnapshot(
+                            index = index,
+                            viewId = node.viewIdResourceName,
+                            className = node.className?.toString(),
+                            text = text,
+                            contentDesc = contentDesc,
+                            hintText = hintText,
+                            left = rect.left,
+                            top = rect.top,
+                            right = rect.right,
+                            bottom = rect.bottom,
+                            clickable = node.isClickable,
+                            longClickable = node.isLongClickable,
+                            editable = node.isEditable,
+                            scrollable = node.isScrollable,
+                            checked = checkedState,
+                            checkable = node.isCheckable,
+                            focused = node.isFocused,
+                            enabled = node.isEnabled,
+                        ),
+                    )
+                }
             }
 
             val childCount = node.childCount
@@ -236,7 +297,16 @@ class HarnessAccessibilityService : AccessibilityService() {
             screenHeight = screenHeight,
             nodes = results,
             truncated = truncated,
+            imeVisible = imeVisible,
         )
+    }
+
+    suspend fun settleAndCapture(settleMs: Int? = null): ScreenTreeResult {
+        val wait = (settleMs?.toLong() ?: DEFAULT_SETTLE_MS).coerceIn(0L, MAX_SETTLE_MS)
+        if (wait > 0L) {
+            delay(wait)
+        }
+        return withContext(Dispatchers.Main.immediate) { captureScreenTree() }
     }
 
     /** The middle of a node of the last tree that was captured. */
@@ -246,8 +316,22 @@ class HarnessAccessibilityService : AccessibilityService() {
         return if (rect.isEmpty) null else ScreenPoint(rect.exactCenterX(), rect.exactCenterY())
     }
 
-    suspend fun clickNode(index: Int, longClick: Boolean = false): Boolean {
-        val node = activeNodes[index] ?: return false
+    private fun lookupRefreshedNode(index: Int): Pair<AccessibilityNodeInfo?, String?> {
+        val node = activeNodes[index]
+            ?: return null to "node index $index not found (last tree has ${activeNodes.size} nodes; call capture_tree first)"
+        if (!node.refresh()) {
+            val pkg = rootInActiveWindow?.packageName?.toString() ?: _currentPackageName.value
+            return null to "node index $index is stale (screen changed; current package=$pkg)"
+        }
+        return node to null
+    }
+
+    suspend fun clickNode(index: Int, longClick: Boolean = false): Boolean =
+        clickNodeDetailed(index, longClick).ok
+
+    suspend fun clickNodeDetailed(index: Int, longClick: Boolean = false): UiOpResult {
+        val (node, err) = lookupRefreshedNode(index)
+        if (node == null) return UiOpResult(ok = false, error = err)
         val action = if (longClick) {
             AccessibilityNodeInfo.ACTION_LONG_CLICK
         } else {
@@ -259,7 +343,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         while (current != null && depth < MAX_PARENT_CLIMB) {
             val matches = if (longClick) current.isLongClickable else current.isClickable
             if (matches && current.performAction(action)) {
-                return true
+                return UiOpResult(ok = true)
             }
             current = current.parent
             depth++
@@ -267,25 +351,116 @@ class HarnessAccessibilityService : AccessibilityService() {
 
         val rect = Rect()
         node.getBoundsInScreen(rect)
-        if (rect.isEmpty) return false
-        return tapCoordinates(
+        if (rect.isEmpty) {
+            return UiOpResult(ok = false, error = "node index $index has empty screen bounds")
+        }
+        val tapped = tapCoordinates(
             x = rect.exactCenterX(),
             y = rect.exactCenterY(),
             durationMs = if (longClick) 600L else 50L,
         )
+        return if (tapped) {
+            UiOpResult(ok = true)
+        } else {
+            UiOpResult(ok = false, error = "gesture fallback tap failed on node index $index")
+        }
     }
 
-    fun setTextOnNode(index: Int, text: String, submit: Boolean = false): Boolean {
-        val node = activeNodes[index] ?: return false
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    /**
+     * Dispatches a real touch gesture at the refreshed bounds center of node
+     * [index]. Works reliably on WebView/Chromium elements where accessibility
+     * `ACTION_CLICK` can return true without firing JS pointer/click handlers.
+     */
+    suspend fun tapNodeDetailed(index: Int, longClick: Boolean = false): UiOpResult {
+        val (node, err) = lookupRefreshedNode(index)
+        if (node == null) return UiOpResult(ok = false, error = err)
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.isEmpty) {
+            return UiOpResult(ok = false, error = "node index $index has empty screen bounds")
+        }
+        val tapped = tapCoordinates(
+            x = rect.exactCenterX(),
+            y = rect.exactCenterY(),
+            durationMs = if (longClick) 600L else 50L,
+        )
+        return if (tapped) {
+            UiOpResult(ok = true)
+        } else {
+            UiOpResult(ok = false, error = "failed to tap node index $index at (${rect.exactCenterX().roundToInt()}, ${rect.exactCenterY().roundToInt()})")
+        }
+    }
+
+    suspend fun setTextOnNodeDetailed(index: Int, text: String, submit: Boolean = false): UiOpResult {
+        val (node, err) = lookupRefreshedNode(index)
+        if (node == null) return UiOpResult(ok = false, error = err)
+        if (!node.isEditable) {
+            return UiOpResult(
+                ok = false,
+                error = "node index $index (${node.className}) is not editable",
+            )
+        }
+
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        val setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        if (setOk && submit) {
-            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        var setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        // WebView/Chromium inputs sometimes reject ACTION_SET_TEXT until tapped/focused.
+        if (!setOk) {
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (!rect.isEmpty) {
+                tapCoordinates(rect.exactCenterX(), rect.exactCenterY(), durationMs = 40L)
+            } else {
+                node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+            delay(80L)
+            if (node.refresh()) {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                setOk = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
         }
-        return setOk
+        if (!setOk) {
+            val pkg = rootInActiveWindow?.packageName?.toString() ?: _currentPackageName.value
+            return UiOpResult(
+                ok = false,
+                error = "ACTION_SET_TEXT rejected on node index $index (package=$pkg, focused=${node.isFocused})",
+            )
+        }
+
+        val submitted = if (submit) {
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } else {
+            null
+        }
+        return UiOpResult(ok = true, submitted = submitted)
+    }
+
+    /**
+     * Dismisses the soft keyboard only when an IME window is actually visible.
+     * Safe no-op when no keyboard is shown (never triggers unwanted app Back).
+     */
+    suspend fun hideKeyboardDetailed(): UiOpResult {
+        if (!isImeVisible()) {
+            return UiOpResult(ok = true, wasVisible = false, dismissed = false)
+        }
+        val dispatched = withContext(Dispatchers.Main.immediate) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }
+        if (!dispatched) {
+            return UiOpResult(ok = false, error = "failed to dispatch Back to hide keyboard", wasVisible = true, dismissed = false)
+        }
+        val deadline = SystemClock.elapsedRealtime() + HIDE_KEYBOARD_TIMEOUT_MS
+        while (isImeVisible()) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) break
+            withTimeoutOrNull(minOf(remaining, HIDE_KEYBOARD_POLL_MS)) {
+                eventFlow.first()
+            }
+        }
+        return UiOpResult(ok = true, wasVisible = true, dismissed = !isImeVisible())
     }
 
     suspend fun scrollNode(index: Int?, direction: String): Boolean {
@@ -406,6 +581,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         quality: Int = 75,
     ): Result<ScreenshotCapture> {
         val packageAtCapture = _currentPackageName.value
+        val (screenWidth, screenHeight) = readScreenDimensions()
         val captureResult = withoutControlOverlay {
             withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) { captureDisplay() }
         } ?: return Result.failure(IllegalStateException("takeScreenshot timed out"))
@@ -449,6 +625,8 @@ class HarnessAccessibilityService : AccessibilityService() {
                         dataBase64 = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP),
                         width = scaledBitmap.width,
                         height = scaledBitmap.height,
+                        screenWidth = screenWidth,
+                        screenHeight = screenHeight,
                         packageName = packageAtCapture,
                     )
                 } finally {
@@ -531,6 +709,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         put("package_name", tree.packageName)
         put("screen_width", tree.screenWidth)
         put("screen_height", tree.screenHeight)
+        put("ime_visible", tree.imeVisible)
         put("truncated", tree.truncated)
         put(
             "nodes",
@@ -539,23 +718,25 @@ class HarnessAccessibilityService : AccessibilityService() {
                     add(
                         buildJsonObject {
                             put("index", node.index)
-                            put("view_id", node.viewId)
-                            put("class_name", node.className)
-                            put("text", node.text)
-                            put("content_desc", node.contentDesc)
+                            node.viewId?.let { put("view_id", it) }
+                            node.className?.let { put("class_name", it) }
+                            node.text?.let { put("text", it) }
+                            node.contentDesc?.let { put("content_desc", it) }
+                            node.hintText?.let { put("hint_text", it) }
                             putJsonObject("bounds") {
                                 put("left", node.left)
                                 put("top", node.top)
                                 put("right", node.right)
                                 put("bottom", node.bottom)
                             }
-                            put("clickable", node.clickable)
-                            put("long_clickable", node.longClickable)
-                            put("editable", node.editable)
-                            put("scrollable", node.scrollable)
-                            put("checked", node.checked)
-                            put("checkable", node.checkable)
-                            put("enabled", node.enabled)
+                            if (node.clickable) put("clickable", true)
+                            if (node.longClickable) put("long_clickable", true)
+                            if (node.editable) put("editable", true)
+                            if (node.scrollable) put("scrollable", true)
+                            if (node.checkable) put("checkable", true)
+                            node.checked?.let { put("checked", it) }
+                            if (node.focused) put("focused", true)
+                            if (!node.enabled) put("enabled", false)
                         },
                     )
                 }

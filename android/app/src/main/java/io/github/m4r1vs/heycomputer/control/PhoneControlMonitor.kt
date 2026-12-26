@@ -5,6 +5,7 @@ import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
 import io.github.m4r1vs.heycomputer.wire.PhoneDeviceAction
 import io.github.m4r1vs.heycomputer.wire.PhoneGlobalAction
 import io.github.m4r1vs.heycomputer.wire.PhoneUiAction
+import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
 import kotlin.math.abs
@@ -76,17 +77,25 @@ class PhoneControlMonitor(
     fun isStopped(turnId: Long): Boolean = turnId in stoppedTurns
 
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneUiAction, block: suspend () -> T): T =
-        during(auth, action.deed()?.let { auth.does(it).with(action) }, block)
+        during(auth, action.deed()?.let { auth.does(it).with(action) }, LOOK_AHEAD_MS, block)
+
+    suspend fun <T> duringBatchStep(auth: NodeExecAuth, step: PhoneUiStep, block: suspend () -> T): T =
+        during(auth, step.deed()?.let { auth.does(it).with(step) }, BATCH_LOOK_AHEAD_MS, block)
 
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneDeviceAction, block: suspend () -> T): T =
-        during(auth, action.deed()?.let { auth.does(it) }, block)
+        during(auth, action.deed()?.let { auth.does(it) }, LOOK_AHEAD_MS, block)
 
     suspend fun <T> during(auth: NodeExecAuth, action: PhoneClockAction, block: suspend () -> T): T =
-        during(auth, action.deed()?.let { auth.does(it) }, block)
+        during(auth, action.deed()?.let { auth.does(it) }, LOOK_AHEAD_MS, block)
 
     private fun NodeExecAuth.does(deed: PhoneDeed) = PhoneControl(turnId, conversationId, deed)
 
-    private suspend fun <T> during(auth: NodeExecAuth, control: PhoneControl?, block: suspend () -> T): T {
+    private suspend fun <T> during(
+        auth: NodeExecAuth,
+        control: PhoneControl?,
+        lookAheadMs: Long,
+        block: suspend () -> T,
+    ): T {
         if (control == null) return block()
         val deed = control.deed
         val step = ++steps
@@ -94,7 +103,7 @@ class PhoneControlMonitor(
         leaveWhenIdle(auth.turnId)
         followTurn(auth)
         // The eyes and the tool are there before the finger is.
-        if (deed != PhoneDeed.LOOKING && deed != PhoneDeed.OPENING) delay(LOOK_AHEAD_MS)
+        if (lookAheadMs > 0L && deed != PhoneDeed.LOOKING && deed != PhoneDeed.OPENING) delay(lookAheadMs)
         try {
             return block()
         } finally {
@@ -188,15 +197,32 @@ class PhoneControlMonitor(
 
     private fun PhoneUiAction.deed(): PhoneDeed? = when (this) {
         is PhoneUiAction.CaptureTree, is PhoneUiAction.Screenshot, is PhoneUiAction.WaitForUi -> PhoneDeed.LOOKING
-        is PhoneUiAction.ClickNode, is PhoneUiAction.Tap -> PhoneDeed.TAPPING
+        is PhoneUiAction.ClickNode, is PhoneUiAction.TapNode, is PhoneUiAction.Tap -> PhoneDeed.TAPPING
         is PhoneUiAction.SetText -> PhoneDeed.TYPING
         is PhoneUiAction.ScrollNode, is PhoneUiAction.Swipe -> PhoneDeed.SCROLLING
+        is PhoneUiAction.HideKeyboard -> PhoneDeed.NAVIGATING
+        is PhoneUiAction.WaitMs -> null
+        is PhoneUiAction.Batch -> steps.firstNotNullOfOrNull { it.deed() }
         is PhoneUiAction.GlobalAction ->
+            if (action == PhoneGlobalAction.MEDIA_PLAY_PAUSE) null else PhoneDeed.NAVIGATING
+    }
+
+    private fun PhoneUiStep.deed(): PhoneDeed? = when (this) {
+        is PhoneUiStep.CaptureTree, is PhoneUiStep.WaitForUi -> PhoneDeed.LOOKING
+        is PhoneUiStep.ClickNode, is PhoneUiStep.TapNode, is PhoneUiStep.Tap -> PhoneDeed.TAPPING
+        is PhoneUiStep.SetText -> PhoneDeed.TYPING
+        is PhoneUiStep.ScrollNode, is PhoneUiStep.Swipe -> PhoneDeed.SCROLLING
+        PhoneUiStep.HideKeyboard -> PhoneDeed.NAVIGATING
+        is PhoneUiStep.WaitMs -> null
+        is PhoneUiStep.GlobalAction ->
             if (action == PhoneGlobalAction.MEDIA_PLAY_PAUSE) null else PhoneDeed.NAVIGATING
     }
 
     private fun PhoneControl.with(action: PhoneUiAction): PhoneControl = when (action) {
         is PhoneUiAction.ClickNode ->
+            copy(target = centerOfNode(action.index), fingerMs = if (action.longClick == true) LONG_CLICK_MS else null)
+
+        is PhoneUiAction.TapNode ->
             copy(target = centerOfNode(action.index), fingerMs = if (action.longClick == true) LONG_CLICK_MS else null)
 
         is PhoneUiAction.SetText -> copy(target = centerOfNode(action.index))
@@ -209,16 +235,51 @@ class PhoneControlMonitor(
         is PhoneUiAction.Swipe -> copy(
             target = ScreenPoint(action.startX.toFloat(), action.startY.toFloat()),
             end = ScreenPoint(action.endX.toFloat(), action.endY.toFloat()),
-            direction = action.direction(),
+            direction = swipeDirection(action.startX, action.startY, action.endX, action.endY),
             fingerMs = action.durationMs,
         )
 
         is PhoneUiAction.GlobalAction -> copy(global = action.action)
-        is PhoneUiAction.CaptureTree, is PhoneUiAction.Screenshot, is PhoneUiAction.WaitForUi -> this
+        is PhoneUiAction.HideKeyboard -> copy(global = PhoneGlobalAction.BACK)
+        is PhoneUiAction.WaitMs,
+        is PhoneUiAction.Batch,
+        is PhoneUiAction.CaptureTree,
+        is PhoneUiAction.Screenshot,
+        is PhoneUiAction.WaitForUi,
+        -> this
+    }
+
+    private fun PhoneControl.with(step: PhoneUiStep): PhoneControl = when (step) {
+        is PhoneUiStep.ClickNode ->
+            copy(target = centerOfNode(step.index), fingerMs = if (step.longClick == true) LONG_CLICK_MS else null)
+
+        is PhoneUiStep.TapNode ->
+            copy(target = centerOfNode(step.index), fingerMs = if (step.longClick == true) LONG_CLICK_MS else null)
+
+        is PhoneUiStep.SetText -> copy(target = centerOfNode(step.index))
+        is PhoneUiStep.Tap ->
+            copy(target = ScreenPoint(step.x.toFloat(), step.y.toFloat()), fingerMs = step.durationMs)
+
+        is PhoneUiStep.ScrollNode ->
+            copy(target = step.index?.let(centerOfNode), direction = step.direction)
+
+        is PhoneUiStep.Swipe -> copy(
+            target = ScreenPoint(step.startX.toFloat(), step.startY.toFloat()),
+            end = ScreenPoint(step.endX.toFloat(), step.endY.toFloat()),
+            direction = swipeDirection(step.startX, step.startY, step.endX, step.endY),
+            fingerMs = step.durationMs,
+        )
+
+        is PhoneUiStep.GlobalAction -> copy(global = step.action)
+        PhoneUiStep.HideKeyboard -> copy(global = PhoneGlobalAction.BACK)
+        is PhoneUiStep.WaitMs,
+        is PhoneUiStep.CaptureTree,
+        is PhoneUiStep.WaitForUi,
+        -> this
     }
 
     /** Where the content goes on: a finger that moves up scrolls down. */
-    private fun PhoneUiAction.Swipe.direction(): ScrollDirection {
+    private fun swipeDirection(startX: Int, startY: Int, endX: Int, endY: Int): ScrollDirection {
         val right = startX - endX
         val down = startY - endY
         return when {
@@ -240,6 +301,8 @@ class PhoneControlMonitor(
 
     companion object {
         const val LOOK_AHEAD_MS = 380L
+        /** Faster look-ahead inside multi-step batches so rapid sequences do not stall timers. */
+        const val BATCH_LOOK_AHEAD_MS = 100L
 
         /** How long the word of an action stays when the action is over already. */
         const val AFTERGLOW_MS = 700L

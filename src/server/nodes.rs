@@ -825,11 +825,19 @@ impl NodeRegistry {
                 data_base64,
                 width,
                 height,
+                screen_width,
+                screen_height,
                 ..
             }) => {
                 meta["mime_type"] = serde_json::json!(mime_type);
                 meta["width"] = serde_json::json!(width);
                 meta["height"] = serde_json::json!(height);
+                if let Some(sw) = screen_width {
+                    meta["screen_width"] = serde_json::json!(sw);
+                }
+                if let Some(sh) = screen_height {
+                    meta["screen_height"] = serde_json::json!(sh);
+                }
                 meta["b64_bytes"] = serde_json::json!(data_base64.len());
                 (AuditOutcome::Ok, format!("{event_type} ok"))
             }
@@ -1656,37 +1664,86 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
                 "max_nodes": max_nodes,
                 "include_non_interactive": include_non_interactive,
             }),
-            PhoneUiAction::ClickNode { index, long_click } => serde_json::json!({
+            PhoneUiAction::ClickNode {
+                index,
+                long_click,
+                return_tree,
+                ..
+            } => serde_json::json!({
                 "op": "click_node",
                 "index": index,
                 "long_click": long_click,
+                "return_tree": return_tree,
+            }),
+            PhoneUiAction::TapNode {
+                index,
+                long_click,
+                return_tree,
+                ..
+            } => serde_json::json!({
+                "op": "tap_node",
+                "index": index,
+                "long_click": long_click,
+                "return_tree": return_tree,
             }),
             PhoneUiAction::SetText {
                 index,
                 text,
                 submit,
+                return_tree,
+                ..
             } => serde_json::json!({
                 "op": "set_text",
                 "index": index,
                 "text_bytes": text.len(),
                 "submit": submit,
+                "return_tree": return_tree,
             }),
-            PhoneUiAction::ScrollNode { index, direction } => serde_json::json!({
+            PhoneUiAction::ScrollNode {
+                index,
+                direction,
+                return_tree,
+                ..
+            } => serde_json::json!({
                 "op": "scroll_node",
                 "index": index,
                 "direction": direction,
+                "return_tree": return_tree,
             }),
-            PhoneUiAction::Tap { duration_ms, .. } => serde_json::json!({
+            PhoneUiAction::Tap {
+                duration_ms,
+                return_tree,
+                ..
+            } => serde_json::json!({
                 "op": "tap",
                 "duration_ms": duration_ms,
+                "return_tree": return_tree,
             }),
-            PhoneUiAction::Swipe { duration_ms, .. } => serde_json::json!({
+            PhoneUiAction::Swipe {
+                duration_ms,
+                return_tree,
+                ..
+            } => serde_json::json!({
                 "op": "swipe",
                 "duration_ms": duration_ms,
+                "return_tree": return_tree,
             }),
-            PhoneUiAction::GlobalAction { action } => serde_json::json!({
+            PhoneUiAction::GlobalAction {
+                action,
+                return_tree,
+                ..
+            } => serde_json::json!({
                 "op": "global_action",
                 "action": action,
+                "return_tree": return_tree,
+            }),
+            PhoneUiAction::HideKeyboard { return_tree, .. } => serde_json::json!({
+                "op": "hide_keyboard",
+                "return_tree": return_tree,
+            }),
+            PhoneUiAction::WaitMs { ms } => serde_json::json!({
+                "op": "wait_ms",
+                "ms": ms,
             }),
             PhoneUiAction::Screenshot { max_width, quality } => serde_json::json!({
                 "op": "screenshot",
@@ -1702,6 +1759,17 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
                 "has_text_filter": text_contains.is_some(),
                 "has_package": package_name.is_some(),
                 "timeout_ms": timeout_ms,
+            }),
+            PhoneUiAction::Batch {
+                steps,
+                stop_on_error,
+                return_tree,
+                ..
+            } => serde_json::json!({
+                "op": "batch",
+                "step_count": steps.len(),
+                "stop_on_error": stop_on_error,
+                "return_tree": return_tree,
             }),
         },
     }
@@ -2366,6 +2434,8 @@ mod tests {
                         index: 1,
                         text: "SECRET_TYPED_PASSWORD".to_string(),
                         submit: Some(true),
+                        return_tree: None,
+                        settle_ms: None,
                     },
                     auth: auth.clone(),
                 },
@@ -2374,6 +2444,8 @@ mod tests {
                     data_base64: "SECRET_SCREENSHOT_BYTES_BASE64".to_string(),
                     width: 1080,
                     height: 2400,
+                    screen_width: Some(1440),
+                    screen_height: Some(3120),
                     package_name: Some("com.secret.app".to_string()),
                 },
             ),

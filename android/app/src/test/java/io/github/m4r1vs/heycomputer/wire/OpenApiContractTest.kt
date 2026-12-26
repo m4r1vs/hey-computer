@@ -234,6 +234,8 @@ class OpenApiContractTest {
                 dataBase64 = "AAEC",
                 width = 1080,
                 height = 2340,
+                screenWidth = 1440,
+                screenHeight = 3120,
                 packageName = "com.example.app",
             ),
             "Error" to NodeRpcResult.Error(
@@ -1137,23 +1139,39 @@ class OpenApiContractTest {
 
         val uiActions = listOf(
             "capture_tree" to PhoneUiAction.CaptureTree(maxNodes = 120, includeNonInteractive = true),
-            "click_node" to PhoneUiAction.ClickNode(index = 3, longClick = true),
-            "set_text" to PhoneUiAction.SetText(index = 4, text = "hello", submit = true),
-            "scroll_node" to PhoneUiAction.ScrollNode(index = 2, direction = ScrollDirection.DOWN),
-            "tap" to PhoneUiAction.Tap(x = 100, y = 200, durationMs = 50),
+            "click_node" to PhoneUiAction.ClickNode(index = 3, longClick = true, returnTree = true, settleMs = 150),
+            "tap_node" to PhoneUiAction.TapNode(index = 5, longClick = false, returnTree = true, settleMs = 200),
+            "set_text" to PhoneUiAction.SetText(index = 4, text = "hello", submit = true, returnTree = true),
+            "scroll_node" to PhoneUiAction.ScrollNode(index = 2, direction = ScrollDirection.DOWN, returnTree = true),
+            "tap" to PhoneUiAction.Tap(x = 100, y = 200, durationMs = 50, returnTree = true),
             "swipe" to PhoneUiAction.Swipe(
                 startX = 100,
                 startY = 500,
                 endX = 100,
                 endY = 100,
                 durationMs = 300,
+                returnTree = true,
             ),
-            "global_action" to PhoneUiAction.GlobalAction(action = PhoneGlobalAction.BACK),
+            "global_action" to PhoneUiAction.GlobalAction(action = PhoneGlobalAction.BACK, returnTree = true),
+            "hide_keyboard" to PhoneUiAction.HideKeyboard(returnTree = true, settleMs = 100),
+            "wait_ms" to PhoneUiAction.WaitMs(ms = 250),
             "screenshot" to PhoneUiAction.Screenshot(maxWidth = 1080, quality = 75),
             "wait_for_ui" to PhoneUiAction.WaitForUi(
                 textContains = "Stopwatch",
                 packageName = "com.example.clock",
                 timeoutMs = 2_000,
+            ),
+            "batch" to PhoneUiAction.Batch(
+                steps = listOf(
+                    PhoneUiStep.TapNode(index = 2),
+                    PhoneUiStep.WaitMs(ms = 300),
+                    PhoneUiStep.HideKeyboard,
+                    PhoneUiStep.SetText(index = 4, text = "hello", submit = false),
+                    PhoneUiStep.CaptureTree(maxNodes = 60, includeNonInteractive = false),
+                ),
+                stopOnError = true,
+                returnTree = true,
+                settleMs = 150,
             ),
         )
         for ((label, action) in uiActions) {

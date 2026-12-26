@@ -32,6 +32,7 @@
     lib.optionals cfg.skills.enable (
       [
         "${cfg.package}/share/hey-computer/skills/hosts"
+        "${cfg.package}/share/hey-computer/skills/phone"
         "${cfg.package}/share/hey-computer/skills/recall"
         "${cfg.package}/share/hey-computer/skills/schedule"
         "${cfg.package}/share/hey-computer/skills/day-plan"

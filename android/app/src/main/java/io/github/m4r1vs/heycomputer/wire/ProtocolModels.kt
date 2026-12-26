@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -1689,6 +1690,165 @@ enum class PhoneGlobalAction {
     MEDIA_PLAY_PAUSE,
 }
 
+@Serializable(with = PhoneUiStepSerializer::class)
+sealed interface PhoneUiStep {
+    @Serializable
+    data class CaptureTree(
+        @SerialName("max_nodes")
+        val maxNodes: Int? = null,
+        @SerialName("include_non_interactive")
+        val includeNonInteractive: Boolean? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class ClickNode(
+        val index: Int,
+        @SerialName("long_click")
+        val longClick: Boolean? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class TapNode(
+        val index: Int,
+        @SerialName("long_click")
+        val longClick: Boolean? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class SetText(
+        val index: Int,
+        val text: String,
+        val submit: Boolean? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class ScrollNode(
+        val index: Int? = null,
+        val direction: ScrollDirection,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class Tap(
+        val x: Int,
+        val y: Int,
+        @SerialName("duration_ms")
+        val durationMs: Int? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class Swipe(
+        @SerialName("start_x")
+        val startX: Int,
+        @SerialName("start_y")
+        val startY: Int,
+        @SerialName("end_x")
+        val endX: Int,
+        @SerialName("end_y")
+        val endY: Int,
+        @SerialName("duration_ms")
+        val durationMs: Int? = null,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class GlobalAction(
+        val action: PhoneGlobalAction,
+    ) : PhoneUiStep
+
+    data object HideKeyboard : PhoneUiStep
+
+    @Serializable
+    data class WaitMs(
+        val ms: Int,
+    ) : PhoneUiStep
+
+    @Serializable
+    data class WaitForUi(
+        @SerialName("text_contains")
+        val textContains: String? = null,
+        @SerialName("package_name")
+        val packageName: String? = null,
+        @SerialName("timeout_ms")
+        val timeoutMs: Int? = null,
+    ) : PhoneUiStep
+}
+
+object PhoneUiStepSerializer : KSerializer<PhoneUiStep> {
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("PhoneUiStep")
+
+    override fun deserialize(decoder: Decoder): PhoneUiStep {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: throw SerializationException("PhoneUiStepSerializer requires a JSON decoder")
+        val obj = jsonDecoder.decodeJsonElement().jsonObject
+        return when (val op = obj["op"]?.jsonPrimitive?.contentOrNull.orEmpty()) {
+            "capture_tree" -> InboundJson.decodeFromJsonElement(PhoneUiStep.CaptureTree.serializer(), obj)
+            "click_node" -> InboundJson.decodeFromJsonElement(PhoneUiStep.ClickNode.serializer(), obj)
+            "tap_node" -> InboundJson.decodeFromJsonElement(PhoneUiStep.TapNode.serializer(), obj)
+            "set_text" -> InboundJson.decodeFromJsonElement(PhoneUiStep.SetText.serializer(), obj)
+            "scroll_node" -> InboundJson.decodeFromJsonElement(PhoneUiStep.ScrollNode.serializer(), obj)
+            "tap" -> InboundJson.decodeFromJsonElement(PhoneUiStep.Tap.serializer(), obj)
+            "swipe" -> InboundJson.decodeFromJsonElement(PhoneUiStep.Swipe.serializer(), obj)
+            "global_action" -> InboundJson.decodeFromJsonElement(PhoneUiStep.GlobalAction.serializer(), obj)
+            "hide_keyboard" -> PhoneUiStep.HideKeyboard
+            "wait_ms" -> InboundJson.decodeFromJsonElement(PhoneUiStep.WaitMs.serializer(), obj)
+            "wait_for_ui" -> InboundJson.decodeFromJsonElement(PhoneUiStep.WaitForUi.serializer(), obj)
+            else -> throw SerializationException("Unknown PhoneUiStep op: '$op'")
+        }
+    }
+
+    override fun serialize(encoder: Encoder, value: PhoneUiStep) {
+        val jsonEncoder = encoder as? JsonEncoder
+            ?: throw SerializationException("PhoneUiStepSerializer requires a JSON encoder")
+        val obj = when (value) {
+            is PhoneUiStep.CaptureTree -> withTag("op", "capture_tree", buildJsonObject {
+                value.maxNodes?.let { put("max_nodes", it) }
+                value.includeNonInteractive?.let { put("include_non_interactive", it) }
+            })
+            is PhoneUiStep.ClickNode -> withTag("op", "click_node", buildJsonObject {
+                put("index", value.index)
+                value.longClick?.let { put("long_click", it) }
+            })
+            is PhoneUiStep.TapNode -> withTag("op", "tap_node", buildJsonObject {
+                put("index", value.index)
+                value.longClick?.let { put("long_click", it) }
+            })
+            is PhoneUiStep.SetText -> withTag("op", "set_text", buildJsonObject {
+                put("index", value.index)
+                put("text", value.text)
+                value.submit?.let { put("submit", it) }
+            })
+            is PhoneUiStep.ScrollNode -> withTag("op", "scroll_node", buildJsonObject {
+                value.index?.let { put("index", it) }
+                put("direction", OutboundJson.encodeToJsonElement(ScrollDirection.serializer(), value.direction))
+            })
+            is PhoneUiStep.Tap -> withTag("op", "tap", buildJsonObject {
+                put("x", value.x)
+                put("y", value.y)
+                value.durationMs?.let { put("duration_ms", it) }
+            })
+            is PhoneUiStep.Swipe -> withTag("op", "swipe", buildJsonObject {
+                put("start_x", value.startX)
+                put("start_y", value.startY)
+                put("end_x", value.endX)
+                put("end_y", value.endY)
+                value.durationMs?.let { put("duration_ms", it) }
+            })
+            is PhoneUiStep.GlobalAction -> withTag("op", "global_action", buildJsonObject {
+                put("action", OutboundJson.encodeToJsonElement(PhoneGlobalAction.serializer(), value.action))
+            })
+            PhoneUiStep.HideKeyboard -> buildJsonObject { put("op", "hide_keyboard") }
+            is PhoneUiStep.WaitMs -> withTag("op", "wait_ms", buildJsonObject {
+                put("ms", value.ms)
+            })
+            is PhoneUiStep.WaitForUi -> withTag("op", "wait_for_ui", buildJsonObject {
+                value.textContains?.let { put("text_contains", it) }
+                value.packageName?.let { put("package_name", it) }
+                value.timeoutMs?.let { put("timeout_ms", it) }
+            })
+        }
+        jsonEncoder.encodeJsonElement(obj)
+    }
+}
+
 @Serializable(with = PhoneUiActionSerializer::class)
 sealed interface PhoneUiAction {
     @Serializable
@@ -1704,6 +1864,21 @@ sealed interface PhoneUiAction {
         val index: Int,
         @SerialName("long_click")
         val longClick: Boolean? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+    ) : PhoneUiAction
+
+    @Serializable
+    data class TapNode(
+        val index: Int,
+        @SerialName("long_click")
+        val longClick: Boolean? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
     ) : PhoneUiAction
 
     @Serializable
@@ -1711,12 +1886,20 @@ sealed interface PhoneUiAction {
         val index: Int,
         val text: String,
         val submit: Boolean? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
     ) : PhoneUiAction
 
     @Serializable
     data class ScrollNode(
         val index: Int? = null,
         val direction: ScrollDirection,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
     ) : PhoneUiAction
 
     @Serializable
@@ -1725,6 +1908,10 @@ sealed interface PhoneUiAction {
         val y: Int,
         @SerialName("duration_ms")
         val durationMs: Int? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
     ) : PhoneUiAction
 
     @Serializable
@@ -1739,11 +1926,32 @@ sealed interface PhoneUiAction {
         val endY: Int,
         @SerialName("duration_ms")
         val durationMs: Int? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
     ) : PhoneUiAction
 
     @Serializable
     data class GlobalAction(
         val action: PhoneGlobalAction,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+    ) : PhoneUiAction
+
+    @Serializable
+    data class HideKeyboard(
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+    ) : PhoneUiAction
+
+    @Serializable
+    data class WaitMs(
+        val ms: Int,
     ) : PhoneUiAction
 
     @Serializable
@@ -1762,6 +1970,17 @@ sealed interface PhoneUiAction {
         @SerialName("timeout_ms")
         val timeoutMs: Int? = null,
     ) : PhoneUiAction
+
+    @Serializable
+    data class Batch(
+        val steps: List<PhoneUiStep>,
+        @SerialName("stop_on_error")
+        val stopOnError: Boolean? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+    ) : PhoneUiAction
 }
 
 object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
@@ -1774,13 +1993,17 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
         return when (val op = obj["op"]?.jsonPrimitive?.contentOrNull.orEmpty()) {
             "capture_tree" -> InboundJson.decodeFromJsonElement(PhoneUiAction.CaptureTree.serializer(), obj)
             "click_node" -> InboundJson.decodeFromJsonElement(PhoneUiAction.ClickNode.serializer(), obj)
+            "tap_node" -> InboundJson.decodeFromJsonElement(PhoneUiAction.TapNode.serializer(), obj)
             "set_text" -> InboundJson.decodeFromJsonElement(PhoneUiAction.SetText.serializer(), obj)
             "scroll_node" -> InboundJson.decodeFromJsonElement(PhoneUiAction.ScrollNode.serializer(), obj)
             "tap" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Tap.serializer(), obj)
             "swipe" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Swipe.serializer(), obj)
             "global_action" -> InboundJson.decodeFromJsonElement(PhoneUiAction.GlobalAction.serializer(), obj)
+            "hide_keyboard" -> InboundJson.decodeFromJsonElement(PhoneUiAction.HideKeyboard.serializer(), obj)
+            "wait_ms" -> InboundJson.decodeFromJsonElement(PhoneUiAction.WaitMs.serializer(), obj)
             "screenshot" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Screenshot.serializer(), obj)
             "wait_for_ui" -> InboundJson.decodeFromJsonElement(PhoneUiAction.WaitForUi.serializer(), obj)
+            "batch" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Batch.serializer(), obj)
             else -> throw SerializationException("Unknown PhoneUiAction op: '$op'")
         }
     }
@@ -1796,20 +2019,34 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
             is PhoneUiAction.ClickNode -> withTag("op", "click_node", buildJsonObject {
                 put("index", value.index)
                 value.longClick?.let { put("long_click", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
+            })
+            is PhoneUiAction.TapNode -> withTag("op", "tap_node", buildJsonObject {
+                put("index", value.index)
+                value.longClick?.let { put("long_click", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
             })
             is PhoneUiAction.SetText -> withTag("op", "set_text", buildJsonObject {
                 put("index", value.index)
                 put("text", value.text)
                 value.submit?.let { put("submit", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
             })
             is PhoneUiAction.ScrollNode -> withTag("op", "scroll_node", buildJsonObject {
                 value.index?.let { put("index", it) }
                 put("direction", OutboundJson.encodeToJsonElement(ScrollDirection.serializer(), value.direction))
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
             })
             is PhoneUiAction.Tap -> withTag("op", "tap", buildJsonObject {
                 put("x", value.x)
                 put("y", value.y)
                 value.durationMs?.let { put("duration_ms", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
             })
             is PhoneUiAction.Swipe -> withTag("op", "swipe", buildJsonObject {
                 put("start_x", value.startX)
@@ -1817,9 +2054,20 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
                 put("end_x", value.endX)
                 put("end_y", value.endY)
                 value.durationMs?.let { put("duration_ms", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
             })
             is PhoneUiAction.GlobalAction -> withTag("op", "global_action", buildJsonObject {
                 put("action", OutboundJson.encodeToJsonElement(PhoneGlobalAction.serializer(), value.action))
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
+            })
+            is PhoneUiAction.HideKeyboard -> withTag("op", "hide_keyboard", buildJsonObject {
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
+            })
+            is PhoneUiAction.WaitMs -> withTag("op", "wait_ms", buildJsonObject {
+                put("ms", value.ms)
             })
             is PhoneUiAction.Screenshot -> withTag("op", "screenshot", buildJsonObject {
                 value.maxWidth?.let { put("max_width", it) }
@@ -1829,6 +2077,19 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
                 value.textContains?.let { put("text_contains", it) }
                 value.packageName?.let { put("package_name", it) }
                 value.timeoutMs?.let { put("timeout_ms", it) }
+            })
+            is PhoneUiAction.Batch -> withTag("op", "batch", buildJsonObject {
+                put(
+                    "steps",
+                    buildJsonArray {
+                        for (step in value.steps) {
+                            add(OutboundJson.encodeToJsonElement(PhoneUiStep.serializer(), step))
+                        }
+                    },
+                )
+                value.stopOnError?.let { put("stop_on_error", it) }
+                value.returnTree?.let { put("return_tree", it) }
+                value.settleMs?.let { put("settle_ms", it) }
             })
         }
         jsonEncoder.encodeJsonElement(obj)
@@ -1945,6 +2206,10 @@ sealed interface NodeRpcResult {
         val dataBase64: String,
         val width: Int,
         val height: Int,
+        @SerialName("screen_width")
+        val screenWidth: Int? = null,
+        @SerialName("screen_height")
+        val screenHeight: Int? = null,
         @SerialName("package_name")
         val packageName: String? = null,
     ) : NodeRpcResult
@@ -1987,6 +2252,8 @@ object NodeRpcResultSerializer : KSerializer<NodeRpcResult> {
                 put("data_base64", value.dataBase64)
                 put("width", value.width)
                 put("height", value.height)
+                value.screenWidth?.let { put("screen_width", it) }
+                value.screenHeight?.let { put("screen_height", it) }
                 value.packageName?.let { put("package_name", it) }
             }
             is NodeRpcResult.Error -> buildJsonObject {

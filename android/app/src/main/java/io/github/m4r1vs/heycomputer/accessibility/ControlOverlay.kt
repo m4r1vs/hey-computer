@@ -168,7 +168,8 @@ internal class ControlOverlay(
             LayoutParams.WRAP_CONTENT,
             LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                LayoutParams.FLAG_LAYOUT_NO_LIMITS or LayoutParams.FLAG_HARDWARE_ACCELERATED or touch,
+                LayoutParams.FLAG_LAYOUT_NO_LIMITS or LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                LayoutParams.FLAG_KEEP_SCREEN_ON or touch,
             PixelFormat.TRANSLUCENT,
         ).apply {
             title = "Hey Computer control"
