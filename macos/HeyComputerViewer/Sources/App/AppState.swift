@@ -929,7 +929,8 @@ public final class AppState {
         _ = try? await bridge.send(command: "detach", fields: ["stream_id": .uint(sid)])
     }
 
-    /// Close the prompt's thread, which goes on in the daemon and ends in a notification.
+    /// Close the prompt's thread, which goes on in the daemon and ends in a notification. What was
+    /// typed but not sent stays for the next time.
     public func leaveThread() {
         if isStreaming {
             if let sid = activeStreamId {
@@ -939,8 +940,6 @@ public final class AppState {
                 leavesNextStream = true
             }
         }
-        composerText = ""
-        attachments = []
         toasts = []
         pageHeight = 0
         startNewThread(focusComposer: false)

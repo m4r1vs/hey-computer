@@ -14,6 +14,8 @@ final class PromptController {
     private let router = CanvasBridgeRouter()
     private var panel: PromptPanel?
     private var focusLoss: (any NSObjectProtocol)?
+    private var openedAt = Date.distantPast
+    private var tookFocusBack = false
 
     init(notifications: NotificationService, openInWindow: @escaping (OpenRequest) -> Void) {
         appState = AppState(notifications: notifications, isPrompt: true)
@@ -33,14 +35,16 @@ final class PromptController {
         if panel == nil { makePanel() }
     }
 
-    /// Always a new prompt. A thread it still shows goes on without it, and only what was typed into
-    /// an unused one stays.
+    /// Always a new prompt, with what was typed last and not sent. A thread it still shows goes on
+    /// without it.
     func open() {
         guard let panel else { return }
         if !presentation.isOpen || appState.hasThread { appState.leaveThread() }
         if !presentation.isOpen {
             if let frame = Self.frame() { panel.setFrame(frame, display: false) }
             presentation.isOpen = true
+            openedAt = .now
+            tookFocusBack = false
         }
         panel.makeKeyAndOrderFront(nil)
         appState.triggerComposerFocus()
@@ -89,15 +93,20 @@ final class PromptController {
             forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
         ) { [weak self] _ in
             // Once it is known what has the focus now: the choice of a file to attach takes it too.
-            Task { @MainActor in self?.closeIfUnused() }
+            Task { @MainActor in self?.closeUnlessFocused() }
         }
         self.panel = panel
     }
 
-    /// A click elsewhere closes only what holds nothing.
-    private func closeIfUnused() {
-        guard panel?.isKeyWindow == false, NSApp.modalWindow == nil, !appState.hasThread,
-              appState.composerText.isEmpty, appState.attachments.isEmpty else { return }
+    /// Whatever else gets the keyboard closes it, so that two overlays are never open together.
+    private func closeUnlessFocused() {
+        guard let panel, presentation.isOpen, !panel.isKeyWindow, NSApp.modalWindow == nil else { return }
+        // An overlay that closes for this one gives the focus back to its app, and that can come after.
+        if !tookFocusBack, Date.now.timeIntervalSince(openedAt) < 0.6 {
+            tookFocusBack = true
+            panel.makeKeyAndOrderFront(nil)
+            return
+        }
         close()
     }
 }
