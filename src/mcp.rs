@@ -5930,6 +5930,9 @@ mod tests {
                 json!({ "host": "desk", "text": "größer 日本語", "caller_turn_id": 7 }),
                 vec![
                     ("host", json!("laptop")),
+                    // Left out, the device the request came from is meant: a
+                    // call that names one is another call.
+                    ("host", absent.clone()),
                     ("text", json!("grösser 日本語")),
                     // Text is compared as it is: no trimming here, and no
                     // Unicode normalisation (u + combining diaeresis).
@@ -5944,6 +5947,7 @@ mod tests {
                 json!({ "host": "desk", "url": "https://example.org/a", "caller_turn_id": 7 }),
                 vec![
                     ("host", json!("laptop")),
+                    ("host", absent.clone()),
                     ("url", json!("https://example.org/b")),
                     ("caller_turn_id", json!(8)),
                     ("caller_turn_id", absent.clone()),
@@ -6349,6 +6353,16 @@ mod tests {
                 }),
             ),
             ("list_hosts", json!({}), json!({ "caller_turn_id": null })),
+            (
+                "host_open_url",
+                json!({ "url": "https://example.org/a" }),
+                json!({ "host": " ", "url": "https://example.org/a" }),
+            ),
+            (
+                "host_clipboard_copy",
+                json!({ "text": "a" }),
+                json!({ "host": null, "text": "a" }),
+            ),
             (
                 "phone_screenshot",
                 json!({}),

@@ -13477,6 +13477,8 @@ async fn the_text_before_a_wait_survives_a_step_that_is_run_again() {
     assert!(again.contains(&plan), "{log}");
     assert!(!again.contains(&lost), "{log}");
     assert!(again.contains("is already shown to the user"), "{log}");
+    // The session is a new one, and the prompt says that as well.
+    assert!(again.contains("Note: This is a new session."), "{log}");
     assert!(
         again.contains("Anything you wrote after that wait did not reach the user"),
         "{log}"
