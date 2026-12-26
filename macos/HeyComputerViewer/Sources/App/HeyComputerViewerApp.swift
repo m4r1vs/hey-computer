@@ -561,7 +561,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task {
             // Ahead of the first use, which should not have to wait.
             await prompt.prepare(parsed)
-            if parsed.ask { prompt.open() }
+            if parsed.ask { prompt.open(parsed.askContext) }
         }
         if startInBackground {
             Task {
@@ -588,7 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         case .open(let openReq) where openReq.ask:
             await prompt.prepare(openReq)
-            prompt.open()
+            prompt.open(openReq.askContext)
             return .success
 
         case .open(let openReq):

@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import Security
+import UniformTypeIdentifiers
 import ViewerShared
 
 // MARK: - Navigation & UI Models (Consumed by Wave 3A SwiftUI Views)
@@ -86,6 +87,22 @@ public struct ComposerAttachment: Identifiable, Equatable, Sendable {
         self.displayName = displayName ?? URL(fileURLWithPath: path).lastPathComponent
         self.mimeType = mimeType
         self.byteSize = byteSize
+    }
+
+    /// Nil unless it is a file that exists.
+    init?(fileURL url: URL) {
+        guard url.isFileURL else { return nil }
+        let path = url.standardizedFileURL.path
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
+            return nil
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        self.init(
+            path: path,
+            mimeType: UTType(filenameExtension: url.pathExtension.lowercased())?.preferredMIMEType,
+            byteSize: (attrs?[.size] as? NSNumber)?.int64Value
+        )
     }
 }
 
@@ -266,6 +283,8 @@ public final class AppState {
     public var attachments: [ComposerAttachment] = []
     public var composerFocusTrigger: Int = 0
     public var composerHint: String?
+    /// What the prompt was opened for, until it is sent or left
+    public private(set) var askContext: AskContext?
 
     // Canvas bridge & overlay state
     public var isCanvasReady: Bool = false
@@ -762,18 +781,22 @@ public final class AppState {
     }
 
     public func sendPrompt(interrupt: Bool = false) async {
-        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { trimmed = askContext?.defaultPrompt ?? "" }
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
         let attachmentPaths = attachments.map(\.path)
         let project = selectedProjectSlug
-        let replyTo = lastTurnId
-        // The daemon decides which conversation the first request of a prompt belongs to.
-        let isNew = !isPrompt && replyTo == nil
+        let replyTo = lastTurnId ?? askContext?.replyTo
+        let interrupt = interrupt || askContext?.steer == true
+        // The daemon decides which conversation the first request of a prompt belongs to, unless it is
+        // about something else than the last one.
+        let isNew = replyTo == nil && (!isPrompt || askContext?.attachments.isEmpty == false)
 
         composerText = ""
         attachments = []
         composerHint = nil
+        askContext = nil
 
         await sendPromptText(
             trimmed,
@@ -970,7 +993,24 @@ public final class AppState {
         }
         toasts = []
         pageHeight = 0
+        setAskContext(nil)
         startNewThread(focusComposer: false)
+    }
+
+    /// Replaces that of the last time. What the user has attached stays, like what they have typed.
+    public func setAskContext(_ context: AskContext?, attachments files: [ComposerAttachment] = []) {
+        if let old = askContext {
+            attachments.removeAll { old.attachments.contains($0.path) }
+            composerHint = nil
+        }
+        guard var context else {
+            askContext = nil
+            return
+        }
+        context.attachments = files.map(\.path)
+        attachments = files + attachments
+        composerHint = context.hint
+        askContext = context
     }
 
     /// The daemon says nothing about a request that never reached it, and the prompt is closed.

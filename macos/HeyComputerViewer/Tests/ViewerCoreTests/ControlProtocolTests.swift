@@ -148,6 +148,21 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertNil(OpenRequest.from(url: try XCTUnwrap(URL(string: "https://example.org/open"))))
     }
 
+    func testAskContextFromArguments() throws {
+        let req = try ViewerCLIArgs.parse(
+            ["--ask", "--attach", "note.txt", "--attach=/tmp/b.png", "--reply-to", "#42", "--steer",
+             "--placeholder", "Ask about it…", "--default", "What is this?", "--hint", "Return asks"],
+            cwd: "/work"
+        ).get()
+        XCTAssertTrue(req.ask)
+        XCTAssertEqual(req.askContext, AskContext(
+            attachments: ["/work/note.txt", "/tmp/b.png"], replyTo: 42, steer: true,
+            placeholder: "Ask about it…", defaultPrompt: "What is this?", hint: "Return asks"
+        ))
+        let line = try ControlProtocol.encodeLine(ControlRequest.open(req))
+        XCTAssertEqual(try ControlProtocol.decodeRequest(from: line), .open(req))
+    }
+
     func testURLSchemeStripsUntrustedOverrideParams() throws {
         let adversarialOpen = try XCTUnwrap(
             URL(string: "hey-computer://open?turn_id=42&config=/tmp/evil.toml&socket=/tmp/evil.sock&state_dir=/tmp/evil&file=/etc/passwd")
@@ -161,6 +176,8 @@ final class ControlProtocolTests: XCTestCase {
 
         // A web page must not be able to put a prompt over other apps.
         XCTAssertFalse(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://open?ask=1")))).ask)
+        let link = "hey-computer://open?ask=1&attach=/etc/hosts&default=x&ask_context=x&reply_to=7"
+        XCTAssertNil(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: link)))).askContext)
 
         let adversarialProject = try XCTUnwrap(
             URL(string: "hey-computer://projects/alpha?config=/tmp/evil.toml&socket=/tmp/evil.sock&stateDir=/tmp/evil&path=/etc/passwd")

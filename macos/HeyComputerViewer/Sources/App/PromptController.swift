@@ -37,9 +37,15 @@ final class PromptController {
 
     /// Always a new prompt, with what was typed last and not sent. A thread it still shows goes on
     /// without it.
-    func open() {
+    func open(_ context: AskContext? = nil) {
         guard let panel else { return }
         if !presentation.isOpen || appState.hasThread { appState.leaveThread() }
+        let paths = context?.attachments ?? []
+        let files = Self.copies(of: paths)
+        appState.setAskContext(context, attachments: files)
+        if files.count < paths.count {
+            appState.showToast("Couldn't attach every file", kind: .error)
+        }
         if !presentation.isOpen {
             if let frame = Self.frame() { panel.setFrame(frame, display: false) }
             presentation.isOpen = true
@@ -48,6 +54,25 @@ final class PromptController {
         }
         panel.makeKeyAndOrderFront(nil)
         appState.triggerComposerFocus()
+    }
+
+    /// The program that asks may delete its files once the prompt is open. A copy takes no space on APFS.
+    private static func copies(of paths: [String]) -> [ComposerAttachment] {
+        let files = FileManager.default
+        return paths.compactMap { path in
+            let folder = files.temporaryDirectory.appending(path: "hey-computer-ask-\(UUID().uuidString)")
+            let source = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            let copy = folder.appending(path: source.lastPathComponent)
+            do {
+                try files.createDirectory(
+                    at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                try files.copyItem(at: source, to: copy)
+            } catch {
+                return nil
+            }
+            return ComposerAttachment(fileURL: copy)
+        }
     }
 
     func close() {

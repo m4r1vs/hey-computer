@@ -55,25 +55,6 @@ private enum ComposerPasteFileHelper {
         }
         return rep.representation(using: .png, properties: [:])
     }
-
-    static func attachment(fromFileURL url: URL) -> ComposerAttachment? {
-        guard url.isFileURL else { return nil }
-        let path = url.standardizedFileURL.path
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
-            return nil
-        }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let size = (attrs?[.size] as? NSNumber)?.int64Value
-        let ext = url.pathExtension.lowercased()
-        let mime = UTType(filenameExtension: ext)?.preferredMIMEType
-        return ComposerAttachment(
-            path: path,
-            displayName: url.lastPathComponent,
-            mimeType: mime,
-            byteSize: size
-        )
-    }
 }
 
 // MARK: - Auto-Growing Multiline NSTextView
@@ -137,7 +118,7 @@ private final class ComposerNSTextView: NSTextView {
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL], !fileURLs.isEmpty {
-            let items = fileURLs.compactMap { ComposerPasteFileHelper.attachment(fromFileURL: $0) }
+            let items = fileURLs.compactMap { ComposerAttachment(fileURL: $0) }
             if !items.isEmpty {
                 onAttachItems?(items)
                 return
@@ -369,6 +350,7 @@ public struct FloatingComposerView: View {
     private var canSubmit: Bool {
         !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !appState.attachments.isEmpty
+            || appState.askContext?.defaultPrompt != nil
     }
 
     private var canQueueOrSteer: Bool {
@@ -389,7 +371,7 @@ public struct FloatingComposerView: View {
         if appState.isStreaming {
             return appState.copy.ask.queuePlaceholder
         }
-        return appState.copy.ask.placeholder
+        return appState.askContext?.placeholder ?? appState.copy.ask.placeholder
     }
 
     public var body: some View {
@@ -709,7 +691,7 @@ public struct FloatingComposerView: View {
         panel.title = "Attach Files or Images"
 
         if panel.runModal() == .OK {
-            let picked = panel.urls.compactMap { ComposerPasteFileHelper.attachment(fromFileURL: $0) }
+            let picked = panel.urls.compactMap { ComposerAttachment(fileURL: $0) }
             appendAttachments(picked)
         }
     }
@@ -730,7 +712,7 @@ public struct FloatingComposerView: View {
                     }
                     guard let fileURL = resolvedURL, fileURL.isFileURL else { return }
                     Task { @MainActor in
-                        if let attachment = ComposerPasteFileHelper.attachment(fromFileURL: fileURL) {
+                        if let attachment = ComposerAttachment(fileURL: fileURL) {
                             appendAttachments([attachment])
                         }
                     }

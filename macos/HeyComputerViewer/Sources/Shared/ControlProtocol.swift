@@ -156,6 +156,33 @@ public enum ControlProtocol {
     }
 }
 
+/// What a request from the floating prompt is about, given by the program that opens it.
+public struct AskContext: Codable, Equatable, Sendable {
+    /// Paths of files. The app copies them, so they need not outlive the request.
+    public var attachments: [String]
+    /// A turn or conversation to go on with. Without one, a prompt with attachments starts a new one.
+    public var replyTo: UInt64?
+    /// Interrupt what `replyTo` is doing, instead of waiting for it.
+    public var steer: Bool
+    public var placeholder: String?
+    /// Sent if nothing is typed
+    public var defaultPrompt: String?
+    /// Says what that is
+    public var hint: String?
+
+    public init(
+        attachments: [String] = [], replyTo: UInt64? = nil, steer: Bool = false,
+        placeholder: String? = nil, defaultPrompt: String? = nil, hint: String? = nil
+    ) {
+        self.attachments = attachments
+        self.replyTo = replyTo
+        self.steer = steer
+        self.placeholder = placeholder
+        self.defaultPrompt = defaultPrompt
+        self.hint = hint
+    }
+}
+
 public struct OpenRequest: Codable, Equatable, Sendable {
     public var turnId: UInt64?
     public var file: String?
@@ -174,6 +201,8 @@ public struct OpenRequest: Codable, Equatable, Sendable {
     public var background: Bool
     /// Show the floating prompt instead of the window.
     public var ask: Bool
+    /// Like the paths below, never from a URL: it can name files and send a prompt with one key.
+    public var askContext: AskContext?
     public var config: String?
     public var socket: String?
     public var stateDir: String?
@@ -195,6 +224,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         dropCap: Bool = false,
         background: Bool = false,
         ask: Bool = false,
+        askContext: AskContext? = nil,
         config: String? = nil,
         socket: String? = nil,
         stateDir: String? = nil
@@ -215,6 +245,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         self.dropCap = dropCap
         self.background = background
         self.ask = ask
+        self.askContext = askContext
         self.config = config
         self.socket = socket
         self.stateDir = stateDir
@@ -237,6 +268,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         case dropCap = "drop_cap"
         case background
         case ask
+        case askContext = "ask_context"
         case config
         case socket
         case stateDir = "state_dir"
@@ -260,6 +292,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         self.dropCap = try c.decodeIfPresent(Bool.self, forKey: .dropCap) ?? false
         self.background = try c.decodeIfPresent(Bool.self, forKey: .background) ?? false
         self.ask = try c.decodeIfPresent(Bool.self, forKey: .ask) ?? false
+        self.askContext = try c.decodeIfPresent(AskContext.self, forKey: .askContext)
         self.config = try c.decodeIfPresent(String.self, forKey: .config)
         self.socket = try c.decodeIfPresent(String.self, forKey: .socket)
         self.stateDir = try c.decodeIfPresent(String.self, forKey: .stateDir)
@@ -619,7 +652,13 @@ public enum ViewerCLIArgs {
       --focus-composer      Focus the bottom prompt composer on open
       --toggle              Toggle window visibility (scratchpad mode)
       --drop-cap            Enable editorial drop caps
-      --ask                 Show the floating prompt, always empty
+      --ask                 Show the floating prompt, for a new conversation
+        --attach <PATH>       with a file, more than once for several
+        --reply-to <ID>       to go on with the conversation of a turn
+        --steer               and interrupt what it is doing
+        --placeholder <TEXT>  with this text while nothing is typed
+        --default <PROMPT>    that sends this if nothing is typed
+        --hint <TEXT>         and says so
       --background          Ensure Hey Computer is running in the background without showing a window
       --config <PATH>       Path to config.toml
       --socket <PATH>       Daemon Unix socket path
@@ -634,6 +673,7 @@ public enum ViewerCLIArgs {
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> Result<OpenRequest, CLIParseError> {
         var req = OpenRequest()
+        var ask = AskContext()
         var positional: String?
         var parsingOptions = true
         var i = 0
@@ -721,6 +761,24 @@ public enum ViewerCLIArgs {
                     req.background = true
                 case "--ask":
                     req.ask = true
+                case "--steer":
+                    ask.steer = true
+                case "--attach", "--reply-to", "--placeholder", "--default", "--hint":
+                    switch consumeValue(flag: flag, inlineValue: inlineValue) {
+                    case .failure(let err): return .failure(err)
+                    case .success(let val):
+                        switch flag {
+                        case "--attach": ask.attachments.append(resolvePath(val, cwd: cwd))
+                        case "--placeholder": ask.placeholder = val
+                        case "--default": ask.defaultPrompt = val
+                        case "--hint": ask.hint = val
+                        default:
+                            guard let id = ControlProtocol.parseNumericTurnArg(val) else {
+                                return .failure(.invalidTurnId(val))
+                            }
+                            ask.replyTo = id
+                        }
+                    }
                 case "--config":
                     switch consumeValue(flag: flag, inlineValue: inlineValue) {
                     case .failure(let err): return .failure(err)
@@ -757,6 +815,11 @@ public enum ViewerCLIArgs {
             }
 
             i += 1
+        }
+
+        if ask != AskContext() {
+            req.ask = true
+            req.askContext = ask
         }
 
         if let rawPositional = positional {
