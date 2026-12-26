@@ -16,6 +16,7 @@ import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.StatusNote
+import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -78,6 +79,9 @@ sealed interface OverlayUiState {
         val promptText: String,
         val answerMarkdown: String,
         val statusNotes: List<StatusNote> = emptyList(),
+        val title: String? = null,
+        val isLoadingDetails: Boolean = false,
+        val errorDetail: String? = null,
     ) : OverlayUiState
 
     data class LocalActionConfirmed(
@@ -122,11 +126,24 @@ class AssistantOverlayController(
     private val _autoDismissEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val autoDismissEvents: SharedFlow<Unit> = _autoDismissEvents.asSharedFlow()
 
+    private val _pickerConversations = MutableStateFlow(
+        backend.cachedHistoryFeed.value?.let { buildPickerConversations(it) }.orEmpty(),
+    )
+    val pickerConversations: StateFlow<List<PickerConversation>> = _pickerConversations.asStateFlow()
+
+    private val _isPickerLoading = MutableStateFlow(false)
+    val isPickerLoading: StateFlow<Boolean> = _isPickerLoading.asStateFlow()
+
     private var listeningEpoch: Long = 0L
     private var isListeningActive: Boolean = false
     private var downloadEpoch: Long = 0L
     private var supportCheckJob: Job? = null
     private var autoDismissJob: Job? = null
+    private var feedRefreshJob: Job? = null
+    private var hoverPrefetchJob: Job? = null
+    private var loadPickedConversationJob: Job? = null
+    private var lastHoveredConversationId: Long? = null
+    private var attachedForOverlayView: Boolean = false
     private var suppressTerminalSnapshot: Boolean = false
     private var preparedForCurrentShow: Boolean = false
     private var pendingConversationId: Long? = null
@@ -163,11 +180,22 @@ class AssistantOverlayController(
                 applyActiveTurnSnapshot(snapshot)
             }
         }
+
+        scope.launch {
+            backend.cachedHistoryFeed.collect { feed ->
+                val items = feed?.let { buildPickerConversations(it) }.orEmpty()
+                _pickerConversations.value = items
+                if (items.isNotEmpty()) {
+                    _isPickerLoading.value = false
+                }
+            }
+        }
     }
 
     fun prepareForShow(showCompletedTurn: Boolean = false) {
         cancelSpeechAndDownload()
         cancelAutoDismiss()
+        cancelPickerJobs()
         overlayOpenHapticJob?.cancel()
         overlayOpenHapticJob = null
         preparedForCurrentShow = true
@@ -224,6 +252,8 @@ class AssistantOverlayController(
         val enrollment = backend.enrollmentState.value
         if (!enrollment.isEnrolled) return
 
+        onPrefetchConversations()
+
         val active = backend.activeTurn.value
         if (
             active != null && (
@@ -245,9 +275,16 @@ class AssistantOverlayController(
         overlayOpenHapticJob?.cancel()
         overlayOpenHapticJob = null
         preparedForCurrentShow = false
+        cancelPickerJobs(includeFeedRefresh = true)
         // Release the mic and invalidate late callbacks, but keep any server stream running.
         cancelSpeechAndDownload()
         cancelAutoDismiss()
+
+        // Viewing a running thread from the picker must not hijack the next power-button hold.
+        if (attachedForOverlayView) {
+            attachedForOverlayView = false
+            backend.clearActiveTurn()
+        }
 
         val active = backend.activeTurn.value
         if (active == null || (!active.isStreaming && active.pendingQuestion == null)) {
@@ -268,8 +305,193 @@ class AssistantOverlayController(
             activeLanguages = parseConfiguredLanguages(preferredLanguageTag.ifBlank { null }),
         )
 
+    fun onPrefetchConversations() {
+        if (!backend.enrollmentState.value.isEnrolled) return
+        if (feedRefreshJob?.isActive == true) return
+        _isPickerLoading.value = _pickerConversations.value.isEmpty()
+        feedRefreshJob = scope.launch {
+            try {
+                backend.fetchHistoryFeed(limit = PICKER_FEED_LIMIT)
+                    .onSuccess { feed ->
+                        if (backend.cachedHistoryFeed.value == null) {
+                            _pickerConversations.value = buildPickerConversations(feed)
+                        }
+                    }
+            } finally {
+                _isPickerLoading.value = false
+            }
+        }
+    }
+
+    fun onPickerEngaged() {
+        lastHoveredConversationId = null
+        hoverPrefetchJob?.cancel()
+        hoverPrefetchJob = null
+        cancelSpeechAndDownload()
+        cancelAutoDismiss()
+        haptics.play(HapticCue.PICKER_OPEN)
+        onPrefetchConversations()
+    }
+
+    fun onPickerHover(conversationId: Long?) {
+        if (conversationId == lastHoveredConversationId) return
+        lastHoveredConversationId = conversationId
+        hoverPrefetchJob?.cancel()
+        hoverPrefetchJob = null
+        if (conversationId != null) {
+            haptics.play(HapticCue.PICKER_TICK)
+            if (
+                backend.enrollmentState.value.isEnrolled &&
+                backend.cachedConversation(conversationId) == null
+            ) {
+                hoverPrefetchJob = scope.launch {
+                    delay(HOVER_PREFETCH_DELAY_MS)
+                    backend.fetchConversation(conversationId, limit = 1)
+                }
+            }
+        }
+    }
+
+    fun onPickerHoverAllConversations() {
+        if (lastHoveredConversationId == ALL_CONVERSATIONS_HOVER_ID) return
+        lastHoveredConversationId = ALL_CONVERSATIONS_HOVER_ID
+        hoverPrefetchJob?.cancel()
+        hoverPrefetchJob = null
+        haptics.play(HapticCue.PICKER_TICK)
+    }
+
+    fun onPickerCancelled() {
+        lastHoveredConversationId = null
+        hoverPrefetchJob?.cancel()
+        hoverPrefetchJob = null
+        if (
+            backend.enrollmentState.value.isEnrolled &&
+            hasRecordAudioPermission() &&
+            _uiState.value is OverlayUiState.Listening
+        ) {
+            startVoiceFlow(conversationId = null, replyToTurnId = null)
+        }
+    }
+
+    fun onSelectPickedConversation(item: PickerConversation) {
+        cancelPickerJobs()
+        cancelSpeechAndDownload()
+        cancelAutoDismiss()
+        haptics.play(HapticCue.PICKER_SELECT)
+
+        pendingConversationId = item.conversationId
+        pendingReplyToTurnId = item.latestTurnId
+
+        if (item.isActive && item.status != TurnStatus.QUEUED) {
+            suppressTerminalSnapshot = false
+            attachedForOverlayView = true
+            lastReceivedHapticTurnId = -1L
+            lastQuestionHapticKey = null
+            lastErrorHapticKey = null
+            _uiState.value = OverlayUiState.Streaming(
+                promptText = item.requestPreview.ifBlank { item.title },
+                turnId = item.latestTurnId,
+                conversationId = item.conversationId,
+                progressStatus = item.subtitle.ifBlank { null },
+            )
+            backend.attachToConversation(item.conversationId)
+            return
+        }
+
+        if (item.isActive && item.status == TurnStatus.QUEUED) {
+            suppressTerminalSnapshot = true
+            attachedForOverlayView = false
+            val initialPrompt = item.requestPreview.ifBlank { item.title }
+            _uiState.value = OverlayUiState.Completed(
+                turnId = item.latestTurnId,
+                conversationId = item.conversationId,
+                promptText = initialPrompt,
+                answerMarkdown = "",
+                title = item.title,
+                isLoadingDetails = true,
+            )
+            loadPickedConversationJob = scope.launch {
+                val result = backend.fetchTurn(item.latestTurnId)
+                if (!isActive) return@launch
+                result.fold(
+                    onSuccess = { turn ->
+                        _uiState.update { state ->
+                            if (state is OverlayUiState.Completed && state.turnId == item.latestTurnId) {
+                                state.copy(
+                                    promptText = turn?.request?.ifBlank { null } ?: initialPrompt,
+                                    answerMarkdown = turn?.answer.orEmpty()
+                                        .ifBlank { QUEUED_PLACEHOLDER_ANSWER },
+                                    statusNotes = turn?.statusNotes.orEmpty(),
+                                    isLoadingDetails = false,
+                                    errorDetail = turn?.errorMessage?.takeIf { it.isNotBlank() },
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                    },
+                    onFailure = { error ->
+                        _uiState.update { state ->
+                            if (state is OverlayUiState.Completed && state.turnId == item.latestTurnId) {
+                                state.copy(
+                                    answerMarkdown = QUEUED_PLACEHOLDER_ANSWER,
+                                    isLoadingDetails = false,
+                                    errorDetail = error.message?.takeIf { it.isNotBlank() },
+                                )
+                            } else {
+                                state
+                            }
+                        }
+                    },
+                )
+            }
+            return
+        }
+
+        suppressTerminalSnapshot = true
+        attachedForOverlayView = false
+        val cachedTurn = backend.cachedConversation(item.conversationId)?.turns?.lastOrNull()
+        if (cachedTurn != null) {
+            pendingReplyToTurnId = cachedTurn.id
+            _uiState.value = OverlayUiState.Completed(
+                turnId = cachedTurn.id,
+                conversationId = item.conversationId,
+                promptText = cachedTurn.request.ifBlank { item.title },
+                answerMarkdown = cachedTurn.answer,
+                statusNotes = cachedTurn.statusNotes,
+                title = item.title,
+                isLoadingDetails = false,
+                errorDetail = cachedTurn.errorMessage?.takeIf { it.isNotBlank() } ?: item.errorPreview,
+            )
+            if (cachedTurn.id == item.latestTurnId) {
+                return
+            }
+            loadPickedConversationJob = launchLoadLatestPickedTurn(item)
+            return
+        }
+
+        _uiState.value = OverlayUiState.Completed(
+            turnId = item.latestTurnId,
+            conversationId = item.conversationId,
+            promptText = item.requestPreview.ifBlank { item.title },
+            answerMarkdown = item.answerPreview,
+            title = item.title,
+            isLoadingDetails = true,
+            errorDetail = item.errorPreview,
+        )
+        loadPickedConversationJob = launchLoadLatestPickedTurn(item)
+    }
+
+    fun onQuickOpenConversations() {
+        cancelPickerJobs()
+        cancelSpeechAndDownload()
+        cancelAutoDismiss()
+        haptics.play(HapticCue.PICKER_SELECT)
+    }
+
     fun onTapToEdit() {
         val current = _uiState.value as? OverlayUiState.Listening ?: return
+        cancelPickerJobs()
         invalidateListening()
         cancelAutoDismiss()
         suppressTerminalSnapshot = true
@@ -311,6 +533,8 @@ class AssistantOverlayController(
             else -> pendingConversationId
         }
 
+        attachedForOverlayView = false
+        cancelPickerJobs()
         cancelSpeechAndDownload()
         cancelAutoDismiss()
         if (replyToTurnId == null && tryHandleLocalAction(trimmed)) {
@@ -336,6 +560,8 @@ class AssistantOverlayController(
 
     fun onSendLocalPromptToAssistant() {
         val promptText = (_uiState.value as? OverlayUiState.LocalActionConfirmed)?.promptText ?: return
+        attachedForOverlayView = false
+        cancelPickerJobs()
         cancelAutoDismiss()
         suppressTerminalSnapshot = false
         pendingConversationId = null
@@ -375,6 +601,8 @@ class AssistantOverlayController(
     }
 
     fun onStartFollowUpVoice(turnId: Long, conversationId: Long?) {
+        attachedForOverlayView = false
+        cancelPickerJobs()
         if (!backend.enrollmentState.value.isEnrolled) {
             onSessionShown()
             return
@@ -383,6 +611,8 @@ class AssistantOverlayController(
     }
 
     fun onStartNewVoice() {
+        attachedForOverlayView = false
+        cancelPickerJobs()
         if (!backend.enrollmentState.value.isEnrolled) {
             onSessionShown()
             return
@@ -404,6 +634,7 @@ class AssistantOverlayController(
             is OverlayUiState.Error -> current.replyToTurnId
             else -> pendingReplyToTurnId
         }
+        cancelPickerJobs()
         cancelSpeechAndDownload()
         cancelAutoDismiss()
         suppressTerminalSnapshot = true
@@ -430,6 +661,8 @@ class AssistantOverlayController(
     fun onRetry() {
         val current = _uiState.value as? OverlayUiState.Error ?: return
         if (current.isRevoked) return
+        attachedForOverlayView = false
+        cancelPickerJobs()
 
         val prompt = current.retryPrompt?.trim()
         if (!prompt.isNullOrEmpty()) {
@@ -876,11 +1109,24 @@ class AssistantOverlayController(
                         previous.isCancelling &&
                         (previous.turnId == null || previous.turnId == snapshot.turnId)
 
+                val sameConversation = previous != null &&
+                    previous.conversationId != null &&
+                    previous.conversationId == snapshot.conversationId
+                // attachToConversation emits an empty placeholder before ThreadSnapshot arrives.
+                val isAttachPlaceholder = sameConversation &&
+                    snapshot.turnId == null &&
+                    snapshot.promptText.isBlank() &&
+                    snapshot.streamedMarkdown.isEmpty() &&
+                    snapshot.pendingQuestion == null
+
                 _uiState.value = OverlayUiState.Streaming(
-                    promptText = snapshot.promptText,
-                    turnId = snapshot.turnId,
+                    promptText = snapshot.promptText.ifBlank {
+                        if (sameConversation) previous.promptText else ""
+                    },
+                    turnId = snapshot.turnId ?: if (isAttachPlaceholder) previous.turnId else null,
                     conversationId = snapshot.conversationId,
-                    progressStatus = snapshot.progressStatus,
+                    progressStatus = snapshot.progressStatus
+                        ?: if (isAttachPlaceholder) previous.progressStatus else null,
                     statusNotes = snapshot.statusNotes,
                     streamedMarkdown = snapshot.streamedMarkdown,
                     pendingQuestion = snapshot.pendingQuestion,
@@ -938,6 +1184,67 @@ class AssistantOverlayController(
         return true
     }
 
+    private fun launchLoadLatestPickedTurn(item: PickerConversation): Job = scope.launch {
+        val result = backend.fetchConversation(item.conversationId, limit = 1)
+        if (!isActive) return@launch
+        result.fold(
+            onSuccess = { loaded ->
+                val latest = loaded.turns.lastOrNull()
+                _uiState.update { state ->
+                    if (state is OverlayUiState.Completed && state.conversationId == item.conversationId) {
+                        if (latest != null) {
+                            pendingReplyToTurnId = latest.id
+                            state.copy(
+                                turnId = latest.id,
+                                promptText = latest.request.ifBlank { item.title },
+                                answerMarkdown = latest.answer,
+                                statusNotes = latest.statusNotes,
+                                title = item.title,
+                                isLoadingDetails = false,
+                                errorDetail = latest.errorMessage?.takeIf { it.isNotBlank() }
+                                    ?: item.errorPreview,
+                            )
+                        } else {
+                            state.copy(isLoadingDetails = false)
+                        }
+                    } else {
+                        state
+                    }
+                }
+            },
+            onFailure = { error ->
+                _uiState.update { state ->
+                    if (state is OverlayUiState.Completed && state.conversationId == item.conversationId) {
+                        state.copy(
+                            isLoadingDetails = false,
+                            errorDetail = state.errorDetail
+                                ?: if (state.answerMarkdown.isBlank()) {
+                                    error.message?.takeIf { it.isNotBlank() }
+                                } else {
+                                    null
+                                },
+                        )
+                    } else {
+                        state
+                    }
+                }
+            },
+        )
+    }
+
+    private fun cancelPickerJobs(includeFeedRefresh: Boolean = false) {
+        lastHoveredConversationId = null
+        hoverPrefetchJob?.cancel()
+        hoverPrefetchJob = null
+        loadPickedConversationJob?.cancel()
+        loadPickedConversationJob = null
+        if (includeFeedRefresh) {
+            feedRefreshJob?.cancel()
+            feedRefreshJob = null
+            _isPickerLoading.value = false
+        }
+    }
+
     private fun invalidateListening() {
         listeningEpoch++
         if (isListeningActive) {
@@ -965,5 +1272,9 @@ class AssistantOverlayController(
     private companion object {
         const val NO_MATCH_BANNER = "Didn't catch that — tap mic or type"
         const val OVERLAY_OPEN_HAPTIC_DELAY_MS = 35L
+        const val PICKER_FEED_LIMIT = 20L
+        const val HOVER_PREFETCH_DELAY_MS = 120L
+        const val ALL_CONVERSATIONS_HOVER_ID = -1L
+        const val QUEUED_PLACEHOLDER_ANSWER = "Queued — waiting for a slot…"
     }
 }

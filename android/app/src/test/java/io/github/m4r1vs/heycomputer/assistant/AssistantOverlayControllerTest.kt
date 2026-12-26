@@ -13,13 +13,18 @@ import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.FailReason
+import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
+import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.InputSource
+import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
+import io.github.m4r1vs.heycomputer.wire.TurnOrigin
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
+import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -744,6 +749,420 @@ class AssistantOverlayControllerTest {
         }
     }
 
+    @Test
+    fun onSessionShownPrefetchesFeedAndExposesPickerConversations() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.historyFeedResult = Result.success(
+            Reply.HistoryFeed(
+                nowMs = 1_000L,
+                activeThreads = listOf(
+                    sampleActiveThread(
+                        id = 2021L,
+                        conversationId = 202L,
+                        status = TurnStatus.RUNNING,
+                        title = "Compare quotes",
+                        latestStatus = "Reading quote-2.pdf",
+                    ),
+                ),
+                items = listOf(
+                    sampleHistoryItem(
+                        id = 71L,
+                        conversationId = 7L,
+                        title = "Next train",
+                        answerPreview = "Leaves at 08:52.",
+                        relativeTime = "12 minutes ago",
+                    ),
+                ),
+            ),
+        )
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+
+            assertEquals(listOf(20L), backend.historyFeedLimits)
+            assertFalse(controller.isPickerLoading.value)
+            assertEquals(listOf(202L, 7L), controller.pickerConversations.value.map { it.conversationId })
+            assertEquals("12m", controller.pickerConversations.value[1].ageOrElapsed)
+        }
+    }
+
+    @Test
+    fun onPickerEngagedCancelsSttAndPlaysPickerOpen() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        withController(this, backend, speech, hasPermission = true, haptics = haptics) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            haptics.played.clear()
+
+            controller.onPickerEngaged()
+            advanceUntilIdle()
+
+            assertEquals(1, speech.cancelListeningCalls)
+            assertEquals(listOf(HapticCue.PICKER_OPEN), haptics.played)
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+        }
+    }
+
+    @Test
+    fun onPickerHoverPlaysTickOncePerDistinctIdAndDebouncesPrefetch() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.cachedConversations[10L] = LoadedTurns(listOf(sampleTurn(id = 101L, conversationId = 10L)))
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        withController(this, backend, speech, hasPermission = true, haptics = haptics) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            haptics.played.clear()
+
+            controller.onPickerHover(20L)
+            controller.onPickerHover(20L)
+            assertEquals(listOf(HapticCue.PICKER_TICK), haptics.played)
+
+            // Before 120ms debounce elapses, scrubbing to another item cancels prefetch for 20L.
+            advanceTimeBy(60L)
+            assertTrue(backend.fetchConversationCalls.isEmpty())
+
+            controller.onPickerHover(30L)
+            assertEquals(listOf(HapticCue.PICKER_TICK, HapticCue.PICKER_TICK), haptics.played)
+
+            advanceTimeBy(121L)
+            assertEquals(listOf(Triple(30L, null, 1L)), backend.fetchConversationCalls)
+
+            // Hovering an already-cached conversation plays a tick without prefetching.
+            controller.onPickerHover(10L)
+            advanceTimeBy(200L)
+            assertEquals(3, haptics.played.size)
+            assertEquals(listOf(Triple(30L, null, 1L)), backend.fetchConversationCalls)
+
+            // Hovering "All conversations" plays a tick once without prefetching.
+            controller.onPickerHoverAllConversations()
+            controller.onPickerHoverAllConversations()
+            advanceTimeBy(200L)
+            assertEquals(4, haptics.played.size)
+            assertEquals(listOf(Triple(30L, null, 1L)), backend.fetchConversationCalls)
+
+            // Leaving hover targets plays no haptic.
+            controller.onPickerHover(null)
+            assertEquals(4, haptics.played.size)
+        }
+    }
+
+    @Test
+    fun onPickerCancelledRestartsVoiceListeningAndCancelsHoverPrefetch() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            assertEquals(1, speech.startListeningCalls)
+
+            controller.onPickerEngaged()
+            controller.onPickerHover(20L)
+            advanceTimeBy(50L)
+            controller.onPickerCancelled()
+            advanceTimeBy(200L)
+            advanceUntilIdle()
+
+            assertTrue(backend.fetchConversationCalls.isEmpty())
+            assertEquals(2, speech.startListeningCalls)
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+        }
+    }
+
+    @Test
+    fun onSelectPickedConversationShowsPreviewThenUpgradesFromFetch() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val note = StatusNote(atMs = 500L, kind = StatusNoteKind.STATUS, text = "Checked schedule")
+        backend.fetchConversationResults[7L] = Result.success(
+            LoadedTurns(
+                turns = listOf(
+                    sampleTurn(
+                        id = 71L,
+                        conversationId = 7L,
+                        request = "When does the next train leave?",
+                        answer = "The next train leaves at **08:52**.",
+                        statusNotes = listOf(note),
+                    ),
+                ),
+            ),
+        )
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        val picked = PickerConversation(
+            conversationId = 7L,
+            latestTurnId = 71L,
+            title = "Next train",
+            subtitle = "Short preview",
+            ageOrElapsed = "12m",
+            status = TurnStatus.COMPLETED,
+            isActive = false,
+            requestPreview = "Next train?",
+            answerPreview = "Short preview",
+        )
+        withController(this, backend, speech, hasPermission = true, haptics = haptics) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            haptics.played.clear()
+
+            controller.onSelectPickedConversation(picked)
+
+            assertEquals(listOf(HapticCue.PICKER_SELECT), haptics.played)
+            val loading = controller.uiState.value as OverlayUiState.Completed
+            assertTrue(loading.isLoadingDetails)
+            assertEquals("Next train?", loading.promptText)
+            assertEquals("Short preview", loading.answerMarkdown)
+            assertEquals("Next train", loading.title)
+
+            advanceUntilIdle()
+
+            assertEquals(listOf(Triple(7L, null, 1L)), backend.fetchConversationCalls)
+            val loaded = controller.uiState.value as OverlayUiState.Completed
+            assertFalse(loaded.isLoadingDetails)
+            assertEquals(71L, loaded.turnId)
+            assertEquals("When does the next train leave?", loaded.promptText)
+            assertEquals("The next train leaves at **08:52**.", loaded.answerMarkdown)
+            assertEquals(listOf(note), loaded.statusNotes)
+        }
+    }
+
+    @Test
+    fun onSelectPickedConversationUsesCachedTurnImmediatelyWithoutFetch() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val cachedTurn = sampleTurn(
+            id = 82L,
+            conversationId = 8L,
+            request = "Cached prompt",
+            answer = "Full cached **answer**",
+        )
+        backend.cachedConversations[8L] = LoadedTurns(turns = listOf(cachedTurn))
+        val speech = FakeSpeechController()
+        val picked = PickerConversation(
+            conversationId = 8L,
+            latestTurnId = 82L,
+            title = "Cached thread",
+            subtitle = "Short preview",
+            ageOrElapsed = "5m",
+            status = TurnStatus.COMPLETED,
+            isActive = false,
+            requestPreview = "Short prompt",
+            answerPreview = "Short preview",
+        )
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+
+            controller.onSelectPickedConversation(picked)
+
+            val completed = controller.uiState.value as OverlayUiState.Completed
+            assertFalse(completed.isLoadingDetails)
+            assertEquals(82L, completed.turnId)
+            assertEquals("Cached prompt", completed.promptText)
+            assertEquals("Full cached **answer**", completed.answerMarkdown)
+
+            advanceUntilIdle()
+            assertTrue(backend.fetchConversationCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun onSelectPickedActiveThreadAttachesAndClearsOnHideUnlessFollowUpStarted() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val runningItem = PickerConversation(
+            conversationId = 202L,
+            latestTurnId = 2021L,
+            title = "Kitchen quotes",
+            subtitle = "Reading quote-2.pdf",
+            ageOrElapsed = "47s",
+            status = TurnStatus.RUNNING,
+            isActive = true,
+            requestPreview = "Compare the three quotes",
+        )
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+
+            controller.onSelectPickedConversation(runningItem)
+
+            assertEquals(listOf(202L), backend.attachCalls)
+            val initial = controller.uiState.value as OverlayUiState.Streaming
+            assertEquals(202L, initial.conversationId)
+            assertEquals(2021L, initial.turnId)
+            assertEquals("Compare the three quotes", initial.promptText)
+            assertEquals("Reading quote-2.pdf", initial.progressStatus)
+
+            // Placeholder emitted by attachToConversation before ThreadSnapshot must not blank the prompt.
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                conversationId = 202L,
+                promptText = "",
+                isStreaming = true,
+            )
+            advanceUntilIdle()
+            val placeholder = controller.uiState.value as OverlayUiState.Streaming
+            assertEquals("Compare the three quotes", placeholder.promptText)
+            assertEquals(2021L, placeholder.turnId)
+
+            // Live ThreadSnapshot arrives.
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 2021L,
+                conversationId = 202L,
+                promptText = "Compare the three quotes",
+                streamedMarkdown = "Quote 1 misses installation.",
+                isStreaming = true,
+            )
+            advanceUntilIdle()
+
+            // Dismissing after only viewing clears activeTurn so the next power-button hold starts fresh.
+            controller.onSessionHidden()
+            assertEquals(1, backend.clearActiveTurnCalls)
+            assertNull(backend.activeTurnFlow.value)
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+
+            // Re-open, pick the running thread, and send a follow-up -> hide must keep the follow-up alive.
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSelectPickedConversation(runningItem)
+            controller.onSubmitTyped("Check warranty terms too")
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 2022L,
+                conversationId = 202L,
+                promptText = "Check warranty terms too",
+                isStreaming = true,
+            )
+            advanceUntilIdle()
+
+            controller.onSessionHidden()
+            assertEquals(1, backend.clearActiveTurnCalls)
+            assertTrue(controller.uiState.value is OverlayUiState.Streaming)
+        }
+    }
+
+    @Test
+    fun onSelectPickedQueuedThreadFetchesTurnWithoutAttaching() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.fetchTurnResults[2031L] = Result.success(
+            sampleTurn(
+                id = 2031L,
+                conversationId = 203L,
+                status = TurnStatus.QUEUED,
+                request = "Back up the photos to NAS",
+                answer = "",
+            ),
+        )
+        val speech = FakeSpeechController()
+        val queuedItem = PickerConversation(
+            conversationId = 203L,
+            latestTurnId = 2031L,
+            title = "Back up the photos",
+            subtitle = "Queued",
+            ageOrElapsed = "3s",
+            status = TurnStatus.QUEUED,
+            isActive = true,
+            requestPreview = "Back up the photos",
+        )
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+
+            controller.onSelectPickedConversation(queuedItem)
+            assertTrue(backend.attachCalls.isEmpty())
+            val loading = controller.uiState.value as OverlayUiState.Completed
+            assertTrue(loading.isLoadingDetails)
+
+            advanceUntilIdle()
+            assertEquals(listOf(2031L), backend.fetchTurnCalls)
+            assertTrue(backend.attachCalls.isEmpty())
+            val loaded = controller.uiState.value as OverlayUiState.Completed
+            assertFalse(loaded.isLoadingDetails)
+            assertEquals("Back up the photos to NAS", loaded.promptText)
+            assertEquals("Queued — waiting for a slot…", loaded.answerMarkdown)
+        }
+    }
+
+    @Test
+    fun onQuickOpenConversationsCancelsSttAndPlaysPickerSelect() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val haptics = RecordingHapticsPlayer()
+        withController(this, backend, speech, hasPermission = true, haptics = haptics) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            haptics.played.clear()
+
+            controller.onQuickOpenConversations()
+
+            assertEquals(1, speech.cancelListeningCalls)
+            assertEquals(listOf(HapticCue.PICKER_SELECT), haptics.played)
+        }
+    }
+
+    private fun sampleActiveThread(
+        id: Long,
+        conversationId: Long,
+        status: TurnStatus,
+        title: String,
+        request: String = title,
+        elapsedSecs: Long = 30L,
+        latestStatus: String? = null,
+    ) = HistoryActiveThread(
+        id = id,
+        conversationId = conversationId,
+        lane = Lane.THREAD,
+        status = status,
+        createdAtMs = 0L,
+        elapsedSecs = elapsedSecs,
+        title = title,
+        request = request,
+        origin = TurnOrigin.TYPED,
+        latestStatus = latestStatus,
+    )
+
+    private fun sampleHistoryItem(
+        id: Long,
+        conversationId: Long,
+        title: String,
+        requestPreview: String = title,
+        answerPreview: String = "",
+        relativeTime: String = "5 minutes ago",
+    ) = HistoryItem(
+        id = id,
+        conversationId = conversationId,
+        turnCount = 1L,
+        lane = Lane.THREAD,
+        status = TurnStatus.COMPLETED,
+        origin = TurnOrigin.TYPED,
+        createdAtMs = 0L,
+        createdLocal = "2026-01-01 12:00",
+        createdDate = "2026-01-01",
+        relativeTime = relativeTime,
+        title = title,
+        requestPreview = requestPreview,
+        answerPreview = answerPreview,
+        widgetCount = 0L,
+        hasAnswer = answerPreview.isNotBlank(),
+    )
+
+    private fun sampleTurn(
+        id: Long,
+        conversationId: Long,
+        status: TurnStatus = TurnStatus.COMPLETED,
+        request: String = "Prompt $id",
+        answer: String = "Answer $id",
+        statusNotes: List<StatusNote> = emptyList(),
+    ) = TurnRecord(
+        id = id,
+        lane = Lane.THREAD,
+        status = status,
+        conversationId = conversationId,
+        createdAtMs = id,
+        request = request,
+        answer = answer,
+        statusNotes = statusNotes,
+    )
+
     private class RecordingHapticsPlayer : HapticsPlayer {
         val played = mutableListOf<HapticCue>()
 
@@ -831,6 +1250,19 @@ class AssistantOverlayControllerTest {
         val enrollmentFlow = MutableStateFlow(initialEnrollment)
         val connectionFlow = MutableStateFlow<WsConnectionState>(WsConnectionState.Disconnected)
         val activeTurnFlow = MutableStateFlow<ActiveTurnSnapshot?>(null)
+        val cachedHistoryFeedFlow = MutableStateFlow<Reply.HistoryFeed?>(null)
+
+        val cachedConversations = mutableMapOf<Long, LoadedTurns>()
+        var historyFeedResult: Result<Reply.HistoryFeed> = Result.success(
+            Reply.HistoryFeed(nowMs = 0L, items = emptyList(), activeThreads = emptyList()),
+        )
+        val historyFeedLimits = mutableListOf<Long>()
+        val attachCalls = mutableListOf<Long>()
+        var clearActiveTurnCalls: Int = 0
+        val fetchConversationCalls = mutableListOf<Triple<Long, Long?, Long>>()
+        val fetchConversationResults = mutableMapOf<Long, Result<LoadedTurns>>()
+        val fetchTurnCalls = mutableListOf<Long>()
+        val fetchTurnResults = mutableMapOf<Long, Result<TurnRecord?>>()
 
         val askCalls = mutableListOf<AskCall>()
         val answerCalls = mutableListOf<Pair<Long, String>>()
@@ -839,6 +1271,10 @@ class AssistantOverlayControllerTest {
         override val enrollmentState: StateFlow<EnrollmentState> = enrollmentFlow
         override val connectionState: StateFlow<WsConnectionState> = connectionFlow
         override val activeTurn: StateFlow<ActiveTurnSnapshot?> = activeTurnFlow
+        override val cachedHistoryFeed: StateFlow<Reply.HistoryFeed?> = cachedHistoryFeedFlow
+
+        override fun cachedConversation(conversationId: Long): LoadedTurns? =
+            cachedConversations[conversationId]
 
         override fun startAsk(
             text: String,
@@ -849,7 +1285,9 @@ class AssistantOverlayControllerTest {
             askCalls += AskCall(text, source, replyToTurnId, forceNew)
         }
 
-        override fun attachToConversation(conversationId: Long) = Unit
+        override fun attachToConversation(conversationId: Long) {
+            attachCalls += conversationId
+        }
 
         override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
             answerCalls += conversationId to answer
@@ -862,20 +1300,36 @@ class AssistantOverlayControllerTest {
         }
 
         override fun clearActiveTurn() {
+            clearActiveTurnCalls++
             activeTurnFlow.value = null
         }
 
-        override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> =
-            error("Not implemented in fake")
+        override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
+            historyFeedLimits += limit
+            return historyFeedResult.onSuccess { cachedHistoryFeedFlow.value = it }
+        }
 
         override suspend fun fetchConversation(
             conversationId: Long,
             before: Long?,
             limit: Long,
-        ): Result<LoadedTurns> = error("Not implemented in fake")
+        ): Result<LoadedTurns> {
+            fetchConversationCalls += Triple(conversationId, before, limit)
+            val result = fetchConversationResults[conversationId] ?: Result.success(LoadedTurns())
+            if (before == null) {
+                result.onSuccess { loaded ->
+                    if (loaded.turns.isNotEmpty()) {
+                        cachedConversations[conversationId] = loaded
+                    }
+                }
+            }
+            return result
+        }
 
-        override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> =
-            error("Not implemented in fake")
+        override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> {
+            fetchTurnCalls += turnId
+            return fetchTurnResults[turnId] ?: Result.success(null)
+        }
 
         override suspend fun fetchStatus(): Result<Reply.Status> =
             error("Not implemented in fake")

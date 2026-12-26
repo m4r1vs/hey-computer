@@ -21,6 +21,7 @@ import io.github.m4r1vs.heycomputer.wire.DeviceRole
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
+import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.NodePresentation
 import io.github.m4r1vs.heycomputer.wire.NodePresentationKind
@@ -35,8 +36,14 @@ import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import java.io.IOException
+import kotlin.math.sin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 internal class MainReference(
     val route: MainRoute,
@@ -85,7 +92,21 @@ internal class ReferenceBackend(
     override val enrollmentState = MutableStateFlow(enrollment)
     override val connectionState = MutableStateFlow(connection)
     override val activeTurn = MutableStateFlow(live)
+    override val cachedHistoryFeed = MutableStateFlow(
+        if (feed == Loading.DONE) {
+            Reply.HistoryFeed(nowMs = 0L, items = history, activeThreads = active)
+        } else {
+            null
+        },
+    )
     private var feedsFetched = 0
+
+    override fun cachedConversation(conversationId: Long): LoadedTurns? =
+        if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
+            LoadedTurns(turns, hasMore = false)
+        } else {
+            null
+        }
 
     override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
         val isFirst = feedsFetched++ == 0
@@ -608,3 +629,339 @@ internal val NOTIFICATIONS: Map<String, (TurnNotificationManager) -> Unit> = map
         )
     },
 )
+
+/**
+ * Interactive debug backend for `overlay-orb-demo`: pre-populates the picker with [ACTIVE] and
+ * [HISTORY], serves tailored Markdown per conversation (instant after hover prefetch), and streams
+ * live progress or questions when attaching to active threads.
+ */
+internal class OrbDemoBackend(
+    private val scope: CoroutineScope,
+) : HeyComputerBackend by GalleryBackend {
+    override val enrollmentState = MutableStateFlow(ENROLLED)
+    override val connectionState = MutableStateFlow<WsConnectionState>(
+        WsConnectionState.Connected("orb-demo", DeviceRole.MOBILE),
+    )
+    override val activeTurn = MutableStateFlow<ActiveTurnSnapshot?>(null)
+    override val cachedHistoryFeed = MutableStateFlow<Reply.HistoryFeed?>(
+        Reply.HistoryFeed(nowMs = 0L, items = HISTORY, activeThreads = ACTIVE),
+    )
+
+    private val prefetched = HashSet<Long>()
+    private var liveJob: Job? = null
+    private var nextTurnId = 900L
+
+    private val turnsByConversation: Map<Long, List<TurnRecord>> = mapOf(
+        THREAD to ANSWERED,
+        201L to listOf(
+            demoTurn(
+                id = 201L,
+                conversationId = 201L,
+                request = "Plan the ride to the office for tomorrow",
+                answer = "",
+                status = TurnStatus.NEEDS_ATTENTION,
+                notes = NOTES,
+            ),
+        ),
+        202L to listOf(
+            demoTurn(
+                id = 202L,
+                conversationId = 202L,
+                request = "Compare the three quotes for the kitchen and tell me which one leaves something out",
+                answer = "",
+                status = TurnStatus.RUNNING,
+                notes = listOf(
+                    StatusNote(0L, StatusNoteKind.STATUS, "Opened quote-1.pdf and quote-2.pdf"),
+                    StatusNote(1L, StatusNoteKind.NARRATION, "Checking line items for electrical rough-in and demolition."),
+                ),
+            ),
+        ),
+        203L to listOf(
+            demoTurn(
+                id = 203L,
+                conversationId = 203L,
+                request = "Back up the photos",
+                answer = "",
+                status = TurnStatus.QUEUED,
+            ),
+        ),
+        302L to listOf(
+            demoTurn(
+                id = 302L,
+                conversationId = 302L,
+                request = "Turn the living room lights off at eleven",
+                answer = "",
+                status = TurnStatus.FAILED,
+                error = "Computer did not answer within 10 minutes.",
+            ),
+        ),
+        303L to listOf(
+            demoTurn(
+                id = 303L,
+                conversationId = 303L,
+                request = "Add oat milk",
+                answer = "Added **oat milk** to your shopping list. You now have six items:\n\n" +
+                    "- Sourdough bread\n" +
+                    "- Oat milk *(barista)*\n" +
+                    "- Cherry tomatoes\n" +
+                    "- Espresso beans\n" +
+                    "- Olive oil\n" +
+                    "- Basil",
+                notes = listOf(
+                    StatusNote(0L, StatusNoteKind.STATUS, "Updated Shopping.md in vault"),
+                ),
+            ),
+        ),
+        304L to listOf(
+            demoTurn(
+                id = 304L,
+                conversationId = 304L,
+                request = "And who reviewed them?",
+                answer = "Two people approved **#418 (mTLS session renewal)**, while the other two have no reviews yet:\n\n" +
+                    "1. **#418** — Reviewed by Hannah & Lukas *(low risk)*\n" +
+                    "2. **#421** — Unreviewed: touches SQLite migration ordering *(highest risk before the holidays)*\n" +
+                    "3. **#423** — Unreviewed: Compose layout polish",
+                notes = listOf(
+                    StatusNote(0L, StatusNoteKind.STATUS, "Checked GitHub PR reviews"),
+                ),
+            ),
+        ),
+    )
+
+    override fun cachedConversation(conversationId: Long): LoadedTurns? {
+        if (conversationId !in prefetched) return null
+        val turns = turnsByConversation[conversationId] ?: return null
+        return LoadedTurns(turns, hasMore = false)
+    }
+
+    override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
+        val feed = cachedHistoryFeed.value
+            ?: Reply.HistoryFeed(nowMs = 0L, items = HISTORY, activeThreads = ACTIVE)
+        return Result.success(feed)
+    }
+
+    override suspend fun fetchConversation(
+        conversationId: Long,
+        before: Long?,
+        limit: Long,
+    ): Result<LoadedTurns> {
+        if (conversationId !in prefetched) {
+            delay(80L)
+            prefetched.add(conversationId)
+        }
+        val turns = turnsByConversation[conversationId].orEmpty()
+        return Result.success(LoadedTurns(turns.takeLast(limit.toInt()), hasMore = false))
+    }
+
+    override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> {
+        delay(60L)
+        return Result.success(turnsByConversation.values.flatten().firstOrNull { it.id == turnId })
+    }
+
+    override fun attachToConversation(conversationId: Long) {
+        liveJob?.cancel()
+        when (conversationId) {
+            201L -> {
+                activeTurn.value = ActiveTurnSnapshot(
+                    turnId = 201L,
+                    conversationId = 201L,
+                    promptText = "Plan the ride to the office for tomorrow",
+                    progressStatus = "Waiting for your answer",
+                    statusNotes = NOTES,
+                    streamedMarkdown = "",
+                    pendingQuestion = question(QuestionKind.YES_NO),
+                    isStreaming = true,
+                )
+            }
+
+            202L -> {
+                val base = ActiveTurnSnapshot(
+                    turnId = 202L,
+                    conversationId = 202L,
+                    promptText = "Compare the three quotes for the kitchen and tell me which one leaves something out",
+                    progressStatus = "Reading quote-2.pdf",
+                    statusNotes = listOf(
+                        StatusNote(0L, StatusNoteKind.STATUS, "Opened quote-1.pdf and quote-2.pdf"),
+                        StatusNote(1L, StatusNoteKind.NARRATION, "Quote B omits under-cabinet wiring and haul-away."),
+                    ),
+                    streamedMarkdown = "Comparing the three kitchen quotes:\n\n" +
+                        "- **Quote A** includes demolition, electrical rough-in, and countertop fitting.\n" +
+                        "- **Quote B** leaves out under-cabinet lighting and plumbing relocation.",
+                    isStreaming = true,
+                )
+                activeTurn.value = base
+                liveJob = scope.launch {
+                    val tail = "\n- **Quote C** bundles everything, but marks appliance hookup as time-and-materials."
+                    for (i in 1..tail.length step 8) {
+                        delay(110L)
+                        activeTurn.value = base.copy(
+                            progressStatus = "Summarizing differences",
+                            streamedMarkdown = base.streamedMarkdown + tail.take(i),
+                        )
+                    }
+                    activeTurn.value = base.copy(
+                        progressStatus = null,
+                        streamedMarkdown = base.streamedMarkdown + tail,
+                        isStreaming = false,
+                        isCompleted = true,
+                    )
+                }
+            }
+
+            else -> {
+                activeTurn.value = RUNNING.copy(conversationId = conversationId)
+            }
+        }
+    }
+
+    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
+        liveJob?.cancel()
+        val current = activeTurn.value ?: return Result.success(Unit)
+        val replyText = if (answer.equals("yes", ignoreCase = true)) {
+            "Moved the **10:00 sync** to **10:30** so you have time for a shower after the 40-minute ride."
+        } else {
+            "Kept the **10:00 sync** as scheduled. Plan to leave by **08:50** to arrive comfortably."
+        }
+        activeTurn.value = current.copy(
+            progressStatus = "Updating calendar",
+            pendingQuestion = null,
+            streamedMarkdown = "",
+            isStreaming = true,
+        )
+        liveJob = scope.launch {
+            delay(280L)
+            activeTurn.value = current.copy(
+                progressStatus = null,
+                pendingQuestion = null,
+                streamedMarkdown = replyText,
+                isStreaming = false,
+                isCompleted = true,
+            )
+        }
+        return Result.success(Unit)
+    }
+
+    override fun startAsk(
+        text: String,
+        source: InputSource,
+        replyToTurnId: Long?,
+        forceNew: Boolean,
+    ) {
+        liveJob?.cancel()
+        val turnId = nextTurnId++
+        val start = ActiveTurnSnapshot(
+            turnId = turnId,
+            conversationId = THREAD,
+            promptText = text,
+            progressStatus = "Thinking…",
+            isStreaming = true,
+        )
+        activeTurn.value = start
+        liveJob = scope.launch {
+            val full = "Got it — **$text**.\n\nEverything is lined up and ready whenever you want to continue."
+            delay(220L)
+            for (len in 10..full.length step 12) {
+                activeTurn.value = start.copy(
+                    progressStatus = "Writing answer",
+                    streamedMarkdown = full.take(len),
+                )
+                delay(70L)
+            }
+            activeTurn.value = start.copy(
+                progressStatus = null,
+                streamedMarkdown = full,
+                isStreaming = false,
+                isCompleted = true,
+            )
+        }
+    }
+
+    override suspend fun cancelTurn(turnId: Long): Result<Unit> {
+        liveJob?.cancel()
+        activeTurn.value = activeTurn.value?.copy(
+            isStreaming = false,
+            failReason = FailReason.CANCELLED,
+        )
+        return Result.success(Unit)
+    }
+
+    override fun clearActiveTurn() {
+        liveJob?.cancel()
+        activeTurn.value = null
+    }
+
+    private fun demoTurn(
+        id: Long,
+        conversationId: Long,
+        request: String,
+        answer: String,
+        status: TurnStatus = TurnStatus.COMPLETED,
+        notes: List<StatusNote> = emptyList(),
+        error: String? = null,
+    ) = TurnRecord(
+        id = id,
+        lane = Lane.THREAD,
+        status = status,
+        profile = "fast",
+        conversationId = conversationId,
+        createdAtMs = id,
+        request = request,
+        answer = answer,
+        statusNotes = notes,
+        errorMessage = error,
+    )
+}
+
+/**
+ * Calm mock speech controller for `overlay-orb-demo`: stays gently listening with low ambient RMS
+ * wobble and never auto-submits synthetic transcripts while the user tests orb gestures.
+ */
+internal class CalmDemoSpeech(private val scope: CoroutineScope) : SpeechController {
+    private var ambientJob: Job? = null
+
+    override suspend fun checkSupport(preferredLanguageTag: String?) = SpeechSupportStatus(
+        available = true,
+        installedLanguages = listOf("en-US"),
+        supportedLanguages = listOf("en-US"),
+        pendingLanguages = emptyList(),
+        resolvedLanguageTag = "en-US",
+        needsDownload = false,
+        configuredLanguages = listOf("en-US"),
+        readyLanguages = listOf("en-US"),
+    )
+
+    override fun startListening(
+        languageTag: String,
+        switchLanguages: List<String>,
+        onEvent: (SpeechEvent) -> Unit,
+    ) {
+        ambientJob?.cancel()
+        onEvent(SpeechEvent.Ready)
+        ambientJob = scope.launch {
+            var tick = 0
+            while (isActive) {
+                val rms = 1.2f + 1.8f * sin(tick * 0.45f)
+                onEvent(SpeechEvent.RmsChanged(rms))
+                tick++
+                delay(120L)
+            }
+        }
+    }
+
+    override fun downloadModel(languageTag: String, onEvent: (SpeechEvent) -> Unit) = Unit
+
+    override fun stopListening() {
+        ambientJob?.cancel()
+        ambientJob = null
+    }
+
+    override fun cancelListening() {
+        ambientJob?.cancel()
+        ambientJob = null
+    }
+
+    override fun release() {
+        ambientJob?.cancel()
+        ambientJob = null
+    }
+}

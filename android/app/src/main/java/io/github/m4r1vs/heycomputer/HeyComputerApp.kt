@@ -113,6 +113,9 @@ class AppContainer(context: Context) {
             applicationScope.launch {
                 repositoryRef?.renewCertificateIfNeeded(force = false)
             }
+            applicationScope.launch {
+                repositoryRef?.fetchHistoryFeed(limit = 20)
+            }
             if (canUpdateItself) UpdateJobService.scheduleAfterConnect(appContext)
         },
         onNodeRpcRequest = { rpcId, rpc ->

@@ -7,10 +7,16 @@ import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.HttpClientProvider
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.wire.DeviceRole
+import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
+import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.InboundJson
 import io.github.m4r1vs.heycomputer.wire.InputSource
+import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
 import io.github.m4r1vs.heycomputer.wire.Reply
+import io.github.m4r1vs.heycomputer.wire.TurnOrigin
+import io.github.m4r1vs.heycomputer.wire.TurnRecord
+import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import io.github.m4r1vs.heycomputer.wire.WsServerFrame
 import java.net.Proxy
 import java.util.concurrent.LinkedBlockingQueue
@@ -34,6 +40,7 @@ import okhttp3.WebSocketListener
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -45,6 +52,7 @@ class HeyComputerRepositoryThreadTest {
     private val requests = LinkedBlockingQueue<JsonObject>()
 
     /** Sent for every request, followed by `done`. */
+    @Volatile
     private var reply: Reply? = null
 
     @Before
@@ -63,6 +71,10 @@ class HeyComputerRepositoryThreadTest {
                 requests.add(frame.getValue("request").jsonObject)
                 reply?.let { webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = it)) }
                 webSocket.sendFrame(WsServerFrame.Done(reqId = reqId))
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
             }
         }
         server.enqueue(MockResponse.Builder().webSocketUpgrade(listener).build())
@@ -152,6 +164,108 @@ class HeyComputerRepositoryThreadTest {
         repository.attachToConversation(7L)
         assertRefused(repository, "The live view ended. Refresh to see the answer.")
     }
+
+    @Test
+    fun fetchHistoryFeedCachesItemsAndNarrowLimitPreservesThem() = runBlocking {
+        val item1 = historyItem(id = 11L, conversationId = 1L, title = "First")
+        val item2 = historyItem(id = 21L, conversationId = 2L, title = "Second")
+        val active1 = activeThread(id = 31L, conversationId = 3L, title = "Running 1")
+        val active2 = activeThread(id = 41L, conversationId = 4L, title = "Running 2")
+
+        reply = Reply.HistoryFeed(nowMs = 100L, items = listOf(item1, item2), activeThreads = listOf(active1))
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+
+        assertTrue(withTimeout(10_000) { repository.fetchHistoryFeed(limit = 20L) }.isSuccess)
+        assertEquals(
+            Reply.HistoryFeed(nowMs = 100L, items = listOf(item1, item2), activeThreads = listOf(active1)),
+            repository.cachedHistoryFeed.value,
+        )
+
+        // ThreadDetailScreen probes active threads with limit = 1; existing cached items must stay intact.
+        reply = Reply.HistoryFeed(nowMs = 200L, items = listOf(item1), activeThreads = listOf(active2))
+        assertTrue(withTimeout(10_000) { repository.fetchHistoryFeed(limit = 1L) }.isSuccess)
+        assertEquals(
+            Reply.HistoryFeed(nowMs = 200L, items = listOf(item1, item2), activeThreads = listOf(active2)),
+            repository.cachedHistoryFeed.value,
+        )
+
+        assertTrue(withTimeout(10_000) { repository.fetchHistoryFeed(limit = 10L) }.isSuccess)
+        assertEquals(
+            Reply.HistoryFeed(nowMs = 200L, items = listOf(item1), activeThreads = listOf(active2)),
+            repository.cachedHistoryFeed.value,
+        )
+    }
+
+    @Test
+    fun fetchConversationCachesTurnsKeepsRicherEntryAndClearsOnUnenroll() = runBlocking {
+        val turn1 = turnRecord(id = 70L, conversationId = 7L, answer = "First answer")
+        val turn2 = turnRecord(id = 71L, conversationId = 7L, answer = "Second answer")
+        val turn2Refreshed = turnRecord(id = 71L, conversationId = 7L, answer = "Second answer updated")
+
+        reply = Reply.Conversation(turns = listOf(turn1, turn2), hasMore = false)
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+
+        assertTrue(withTimeout(10_000) { repository.fetchConversation(7L, limit = 20L) }.isSuccess)
+        assertEquals(LoadedTurns(listOf(turn1, turn2), hasMore = false), repository.cachedConversation(7L))
+
+        // Narrow prefetch (limit = 1) with the same latest turn refreshes it without discarding older turns.
+        reply = Reply.Conversation(turns = listOf(turn2Refreshed), hasMore = true)
+        assertTrue(withTimeout(10_000) { repository.fetchConversation(7L, limit = 1L) }.isSuccess)
+        assertEquals(
+            LoadedTurns(listOf(turn1, turn2Refreshed), hasMore = false),
+            repository.cachedConversation(7L),
+        )
+
+        reply = Reply.HistoryFeed(nowMs = 300L, items = listOf(historyItem(11L, 1L, "First")), activeThreads = emptyList())
+        assertTrue(withTimeout(10_000) { repository.fetchHistoryFeed(limit = 20L) }.isSuccess)
+        assertEquals(300L, repository.cachedHistoryFeed.value?.nowMs)
+
+        repository.unenroll()
+        assertNull(repository.cachedHistoryFeed.value)
+        assertNull(repository.cachedConversation(7L))
+    }
+
+    private fun historyItem(id: Long, conversationId: Long, title: String) = HistoryItem(
+        id = id,
+        conversationId = conversationId,
+        turnCount = 1L,
+        lane = Lane.THREAD,
+        status = TurnStatus.COMPLETED,
+        origin = TurnOrigin.TYPED,
+        createdAtMs = id,
+        createdLocal = "2026-01-01 12:00",
+        createdDate = "2026-01-01",
+        relativeTime = "5m",
+        title = title,
+        requestPreview = title,
+        answerPreview = "Answer",
+        widgetCount = 0L,
+        hasAnswer = true,
+    )
+
+    private fun activeThread(id: Long, conversationId: Long, title: String) = HistoryActiveThread(
+        id = id,
+        conversationId = conversationId,
+        lane = Lane.THREAD,
+        status = TurnStatus.RUNNING,
+        createdAtMs = id,
+        elapsedSecs = 10L,
+        title = title,
+        request = title,
+        origin = TurnOrigin.TYPED,
+    )
+
+    private fun turnRecord(id: Long, conversationId: Long, answer: String) = TurnRecord(
+        id = id,
+        lane = Lane.THREAD,
+        status = TurnStatus.COMPLETED,
+        conversationId = conversationId,
+        createdAtMs = id,
+        request = "Prompt $id",
+        answer = answer,
+    )
 
     private suspend fun HeyComputerRepository.connected() {
         connectionState.first { it is WsConnectionState.Connected }

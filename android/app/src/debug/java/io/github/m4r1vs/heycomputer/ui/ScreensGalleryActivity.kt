@@ -103,6 +103,7 @@ internal object GalleryBackend : HeyComputerBackend {
     )
     override val connectionState = MutableStateFlow<WsConnectionState>(WsConnectionState.Connected("gallery", null))
     override val activeTurn = MutableStateFlow<ActiveTurnSnapshot?>(null)
+    override val cachedHistoryFeed = MutableStateFlow<Reply.HistoryFeed?>(null)
 
     private val threads = buildMap {
         put(1L, MutableList(LONG_THREAD_TURNS) { turn(1L + it, 1L, "Question ${it + 1} of a long thread") })
@@ -129,44 +130,44 @@ internal object GalleryBackend : HeyComputerBackend {
 
     override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> {
         delay(NETWORK_MS)
-        return Result.success(
-            Reply.HistoryFeed(
-                nowMs = 0L,
-                items = threads.filterKeys { it != RUNNING_THREAD }.map { (id, turns) ->
-                    HistoryItem(
-                        id = turns.last().id,
-                        conversationId = id,
-                        turnCount = turns.size.toLong(),
-                        lane = Lane.THREAD,
-                        status = TurnStatus.COMPLETED,
-                        origin = TurnOrigin.TYPED,
-                        createdAtMs = 0L,
-                        createdLocal = "2026-01-01 12:00",
-                        createdDate = "2026-01-01",
-                        relativeTime = "2 hours ago",
-                        title = turns.first().request,
-                        requestPreview = turns.last().request,
-                        answerPreview = "Here is a short answer.",
-                        widgetCount = 0L,
-                        hasAnswer = true,
-                    )
-                },
-                activeThreads = listOf(
-                    HistoryActiveThread(
-                        id = RUNNING_THREAD + 1,
-                        conversationId = RUNNING_THREAD,
-                        lane = Lane.THREAD,
-                        status = TurnStatus.RUNNING,
-                        createdAtMs = 0L,
-                        elapsedSecs = 75L,
-                        title = "What is on today?",
-                        request = "And tomorrow?",
-                        origin = TurnOrigin.TYPED,
-                        latestStatus = "Checking the calendar",
-                    ),
+        val feed = Reply.HistoryFeed(
+            nowMs = 0L,
+            items = threads.filterKeys { it != RUNNING_THREAD }.map { (id, turns) ->
+                HistoryItem(
+                    id = turns.last().id,
+                    conversationId = id,
+                    turnCount = turns.size.toLong(),
+                    lane = Lane.THREAD,
+                    status = TurnStatus.COMPLETED,
+                    origin = TurnOrigin.TYPED,
+                    createdAtMs = 0L,
+                    createdLocal = "2026-01-01 12:00",
+                    createdDate = "2026-01-01",
+                    relativeTime = "2 hours ago",
+                    title = turns.first().request,
+                    requestPreview = turns.last().request,
+                    answerPreview = "Here is a short answer.",
+                    widgetCount = 0L,
+                    hasAnswer = true,
+                )
+            },
+            activeThreads = listOf(
+                HistoryActiveThread(
+                    id = RUNNING_THREAD + 1,
+                    conversationId = RUNNING_THREAD,
+                    lane = Lane.THREAD,
+                    status = TurnStatus.RUNNING,
+                    createdAtMs = 0L,
+                    elapsedSecs = 75L,
+                    title = "What is on today?",
+                    request = "And tomorrow?",
+                    origin = TurnOrigin.TYPED,
+                    latestStatus = "Checking the calendar",
                 ),
             ),
         )
+        cachedHistoryFeed.value = feed
+        return Result.success(feed)
     }
 
     override suspend fun fetchConversation(

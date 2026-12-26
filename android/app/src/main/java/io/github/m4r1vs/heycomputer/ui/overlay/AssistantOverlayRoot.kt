@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -67,6 +68,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -76,6 +81,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
@@ -109,6 +115,14 @@ fun AssistantOverlayRoot(
     modifier: Modifier = Modifier,
     onSendLocalPromptToAssistant: () -> Unit = {},
     onCancelAutoDismiss: () -> Unit = {},
+    pickerConversations: List<PickerConversation> = emptyList(),
+    isPickerLoading: Boolean = false,
+    onPickerEngaged: () -> Unit = {},
+    onPickerHover: (Long?) -> Unit = {},
+    onPickerHoverAllConversations: () -> Unit = {},
+    onPickerCancelled: () -> Unit = {},
+    onSelectPickedConversation: (PickerConversation) -> Unit = {},
+    onOpenConversationsSeamless: () -> Unit = {},
     haptics: HapticsPlayer = NoOpHapticsPlayer,
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -131,7 +145,13 @@ fun AssistantOverlayRoot(
         }
     }
 
-    val scrim by animateFloatAsState(if (isAtEdge) 0.12f else 0.32f, label = "assistantScrim")
+    val scrimTarget = when {
+        morph.isFlickExpanding -> 0f
+        morph.pickerEngaged -> 0.36f * (1f - morph.cancelProgress * 0.55f)
+        isAtEdge -> 0.12f
+        else -> 0.32f
+    }
+    val scrim by animateFloatAsState(scrimTarget, label = "assistantScrim")
     val typeInstead: () -> Unit = {
         when (state) {
             is OverlayUiState.Listening -> onTapToEdit()
@@ -151,7 +171,11 @@ fun AssistantOverlayRoot(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onDismiss,
+                onClick = {
+                    if (!morph.isTouching && !morph.pickerEngaged && !morph.isFlickExpanding) {
+                        onDismiss()
+                    }
+                },
             ),
     ) {
         val maxContentHeight = maxHeight * 0.62f
@@ -163,6 +187,20 @@ fun AssistantOverlayRoot(
             isListening = isAtEdge,
             onOpen = onTapToEdit,
             onBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
+            pickerConversations = pickerConversations,
+            onSwipeDownThreshold = { haptics.play(HapticCue.SWIPE_COMMIT) },
+            onPickerEngaged = onPickerEngaged,
+            onPickerHover = onPickerHover,
+            onPickerHoverAllConversations = onPickerHoverAllConversations,
+            onPickerCancelled = onPickerCancelled,
+            onSelectPickedConversation = onSelectPickedConversation,
+            onOpenConversationsSeamless = onOpenConversationsSeamless,
+        )
+
+        ConversationPicker(
+            state = morph,
+            conversations = pickerConversations,
+            isLoading = isPickerLoading,
         )
 
         if (!isAtEdge) {
@@ -181,6 +219,11 @@ fun AssistantOverlayRoot(
                     OverlayCard(
                         state = state,
                         onSwipeUp = typeInstead,
+                        isMorphingFromPicker = morph.isPickerMorphing,
+                        pickerMorphRect = morph.currentPickerMorphRect,
+                        cardTargetRect = morph.cardTarget,
+                        pickerMorphProgress = morph.flowed,
+                        onCardBounds = { morph.cardTarget = it },
                         modifier = Modifier.weight(1f, fill = false),
                     ) { current ->
                         when (current) {
@@ -233,22 +276,35 @@ fun AssistantOverlayRoot(
                     }
 
                     if (state.hasInput) {
-                        OverlayComposer(
-                            state = state,
-                            focusRequester = focusRequester,
-                            onTapToEdit = onTapToEdit,
-                            onStopListening = onStopListening,
-                            onDraftChanged = onDraftChanged,
-                            onSubmitTyped = onSubmitTyped,
-                            onStartFollowUpVoice = onStartFollowUpVoice,
-                            onStartVoiceFromEditing = onStartVoiceFromEditing,
-                            onCancelTurn = onCancelTurn,
-                            onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
-                        )
+                        val composerModifier = if (morph.isPickerMorphing) {
+                            val t = morph.flowed.coerceIn(0f, 1f)
+                            Modifier.graphicsLayer {
+                                alpha = t.within(0.40f, 0.88f)
+                                translationY = (1f - t.within(0.36f, 0.94f)) * 20.dp.toPx()
+                            }
+                        } else {
+                            Modifier
+                        }
+                        Box(modifier = composerModifier) {
+                            OverlayComposer(
+                                state = state,
+                                focusRequester = focusRequester,
+                                onTapToEdit = onTapToEdit,
+                                onStopListening = onStopListening,
+                                onDraftChanged = onDraftChanged,
+                                onSubmitTyped = onSubmitTyped,
+                                onStartFollowUpVoice = onStartFollowUpVoice,
+                                onStartVoiceFromEditing = onStartVoiceFromEditing,
+                                onCancelTurn = onCancelTurn,
+                                onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
+                            )
+                        }
                     }
                 }
             }
         }
+
+        FlickExpandWash(state = morph)
     }
 }
 
@@ -274,6 +330,11 @@ private val OverlayUiState.hasInput: Boolean
 private fun OverlayCard(
     state: OverlayUiState,
     onSwipeUp: () -> Unit,
+    isMorphingFromPicker: Boolean,
+    pickerMorphRect: Rect?,
+    cardTargetRect: Rect?,
+    pickerMorphProgress: Float,
+    onCardBounds: (Rect) -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable (OverlayUiState) -> Unit,
 ) {
@@ -300,33 +361,80 @@ private fun OverlayCard(
             Spacer(Modifier.fillMaxWidth())
             return@AnimatedContent
         }
-        Surface(
+        // Measure on the untranslated wrapper so graphicsLayer morph offsets never feed back into
+        // cardTargetRect.
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = if (current.hasInput) 8.dp else 0.dp)
-                // Consume taps inside the card so they do not bubble to the dismiss scrim.
-                .pointerInput(Unit) { detectTapGestures { } }
-                .pointerInput(Unit) {
-                    var dragged = 0f
-                    detectVerticalDragGestures(
-                        onDragStart = { dragged = 0f },
-                        onDragEnd = { if (dragged <= -40.dp.toPx()) swipeUp() },
-                    ) { _, amount -> dragged += amount }
-                },
-            shape = ShapeDefaults.ExtraLarge,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            shadowElevation = 6.dp,
+                .onGloballyPositioned { onCardBounds(it.boundsInRoot()) },
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(top = 8.dp)
-                        .size(width = 32.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
-                )
-                content(current)
+            val morphingModifier = when {
+                isMorphingFromPicker && pickerMorphRect != null && cardTargetRect != null -> {
+                    val morphRect = pickerMorphRect
+                    val targetRect = cardTargetRect
+                    Modifier.graphicsLayer {
+                        translationX = morphRect.left - targetRect.left
+                        translationY = morphRect.top - targetRect.top
+                        val width = morphRect.width.coerceAtLeast(1f)
+                        val height = morphRect.height.coerceAtLeast(1f)
+                        val cornerPx = ShapeDefaults.ExtraLarge.topStart.toPx(Size(width, height), this)
+                        clip = true
+                        shape = GenericShape { _, _ ->
+                            addRoundRect(
+                                RoundRect(
+                                    left = 0f,
+                                    top = 0f,
+                                    right = width,
+                                    bottom = height,
+                                    cornerRadius = CornerRadius(cornerPx, cornerPx),
+                                ),
+                            )
+                        }
+                        alpha = pickerMorphProgress.within(0.28f, 0.72f)
+                    }
+                }
+
+                isMorphingFromPicker -> {
+                    // Frame 1 before cardTargetRect is measured: stay invisible under the morph shell.
+                    Modifier.graphicsLayer { alpha = 0f }
+                }
+
+                else -> Modifier
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(morphingModifier)
+                    // Consume taps inside the card so they do not bubble to the dismiss scrim.
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .pointerInput(Unit) {
+                        var dragged = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { dragged = 0f },
+                            onDragEnd = { if (dragged <= -40.dp.toPx()) swipeUp() },
+                        ) { _, amount -> dragged += amount }
+                    },
+                shape = ShapeDefaults.ExtraLarge,
+                color = if (isMorphingFromPicker) {
+                    Color.Transparent
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                shadowElevation = if (isMorphingFromPicker) 0.dp else 6.dp,
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(top = 8.dp)
+                            .size(width = 32.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
+                    )
+                    content(current)
+                }
             }
         }
     }

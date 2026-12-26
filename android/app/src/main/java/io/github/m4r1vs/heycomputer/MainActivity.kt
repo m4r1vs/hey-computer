@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_CONVERSATION_ID = "io.github.m4r1vs.heycomputer.extra.CONVERSATION_ID"
         const val EXTRA_REQUEST_MIC = "io.github.m4r1vs.heycomputer.extra.REQUEST_MIC"
         const val EXTRA_OPEN_ACTIVE_TURN = TurnNotificationManager.EXTRA_OPEN_ACTIVE_TURN
+        const val EXTRA_OPEN_CONVERSATIONS = "io.github.m4r1vs.heycomputer.extra.OPEN_CONVERSATIONS"
     }
 
     private val pairing by viewModels<PairingViewModel> {
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
     private var pendingConversationId by mutableLongStateOf(-1L)
     private var pendingRequestMic by mutableStateOf(false)
     private var pendingOpenActiveTurn by mutableStateOf(false)
+    private var pendingOpenConversations by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -124,6 +126,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeRequestMic = { pendingRequestMic = false },
                     pendingOpenActiveTurn = pendingOpenActiveTurn,
                     onConsumeOpenActiveTurn = { pendingOpenActiveTurn = false },
+                    pendingOpenConversations = pendingOpenConversations,
+                    onConsumeOpenConversations = { pendingOpenConversations = false },
                 )
             }
         }
@@ -161,6 +165,10 @@ class MainActivity : ComponentActivity() {
             pendingOpenActiveTurn = true
             intent.removeExtra(EXTRA_OPEN_ACTIVE_TURN)
         }
+        if (intent.getBooleanExtra(EXTRA_OPEN_CONVERSATIONS, false)) {
+            pendingOpenConversations = true
+            intent.removeExtra(EXTRA_OPEN_CONVERSATIONS)
+        }
     }
 }
 
@@ -175,6 +183,8 @@ private fun HeyComputerRoot(
     onConsumeRequestMic: () -> Unit,
     pendingOpenActiveTurn: Boolean,
     onConsumeOpenActiveTurn: () -> Unit,
+    pendingOpenConversations: Boolean,
+    onConsumeOpenConversations: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -262,7 +272,7 @@ private fun HeyComputerRoot(
 
     var route by rememberSaveable(stateSaver = MainRoute.Saver) { mutableStateOf(null) }
 
-    LaunchedEffect(isLoaded, pendingConversationId, pendingOpenActiveTurn) {
+    LaunchedEffect(isLoaded, pendingConversationId, pendingOpenActiveTurn, pendingOpenConversations) {
         if (!isLoaded) return@LaunchedEffect
         if (pendingOpenActiveTurn) {
             val targetConversationId = if (pendingConversationId >= 0L) {
@@ -275,6 +285,13 @@ private fun HeyComputerRoot(
             if (pendingConversationId >= 0L) {
                 onConsumeConversationId()
             }
+        } else if (pendingOpenConversations) {
+            route = if (enrollmentState.isEnrolled) {
+                MainRoute.Conversations
+            } else {
+                MainRoute.Setup
+            }
+            onConsumeOpenConversations()
         } else if (pendingConversationId >= 0L) {
             route = MainRoute.ThreadDetail(pendingConversationId)
             onConsumeConversationId()

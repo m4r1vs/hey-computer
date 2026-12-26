@@ -1,5 +1,7 @@
 package io.github.m4r1vs.heycomputer.ui.reference
 
+import android.app.ActivityOptions
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -13,18 +15,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import io.github.m4r1vs.heycomputer.MainRoute
+import io.github.m4r1vs.heycomputer.assistant.AssistantOverlayController
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
-import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
+import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
-import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
+import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -57,14 +62,25 @@ class ReferenceActivity : ComponentActivity() {
 }
 
 /**
- * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS]. Its input bar
- * leads from one state to the next, without anything behind it.
+ * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
+ * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
+ * floating conversation picker.
  */
 class OverlayReferenceActivity : ComponentActivity() {
+    private var demoController: AssistantOverlayController? = null
+    private var demoSpeech: CalmDemoSpeech? = null
+    private var pendingFinish: Runnable? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
+        if (name == ORB_DEMO_VIEW) {
+            setupOrbDemo()
+            prepare()
+            return
+        }
+
         var state by mutableStateOf(requireNotNull(OVERLAYS[name]) { "No overlay \"$name\"" })
         setContent {
             HeyComputerTheme {
@@ -91,6 +107,101 @@ class OverlayReferenceActivity : ComponentActivity() {
             }
         }
         prepare()
+    }
+
+    override fun onDestroy() {
+        pendingFinish?.let { window.decorView.removeCallbacks(it) }
+        pendingFinish = null
+        demoController?.onSessionHidden()
+        demoController = null
+        demoSpeech?.release()
+        demoSpeech = null
+        super.onDestroy()
+    }
+
+    private fun setupOrbDemo() {
+        val backend = OrbDemoBackend(lifecycleScope)
+        val speech = CalmDemoSpeech(lifecycleScope)
+        val haptics = AndroidHapticController(applicationContext) { true }
+        val controller = AssistantOverlayController(
+            scope = lifecycleScope,
+            backend = backend,
+            speechController = speech,
+            hasRecordAudioPermission = { true },
+            haptics = haptics,
+        )
+        demoSpeech = speech
+        demoController = controller
+        controller.prepareForShow()
+        controller.onSessionShown()
+
+        setContent {
+            val state by controller.uiState.collectAsStateWithLifecycle()
+            val sessionEpoch by controller.sessionEpoch.collectAsStateWithLifecycle()
+            val pickerConversations by controller.pickerConversations.collectAsStateWithLifecycle()
+            val isPickerLoading by controller.isPickerLoading.collectAsStateWithLifecycle()
+            HeyComputerTheme {
+                AssistantOverlayRoot(
+                    state = state,
+                    sessionEpoch = sessionEpoch,
+                    onDismiss = ::finish,
+                    onTapToEdit = { controller.onTapToEdit() },
+                    onStopListening = { controller.onStopListening() },
+                    onDraftChanged = { controller.onDraftChanged(it) },
+                    onSubmitTyped = { controller.onSubmitTyped(it) },
+                    onStartFollowUpVoice = { turnId, conversationId ->
+                        controller.onStartFollowUpVoice(turnId, conversationId)
+                    },
+                    onSwitchToTyping = { controller.onSwitchToTyping() },
+                    onStartVoiceFromEditing = { controller.onStartVoiceFromEditing() },
+                    onAnswerQuestion = { controller.onAnswerQuestion(it) },
+                    onCancelTurn = { controller.onCancelTurn() },
+                    onRetry = { controller.onRetry() },
+                    onDownloadModelRetry = { controller.onDownloadModelRetry() },
+                    onOpenSetup = { openReferenceView("setup") },
+                    onGrantMicrophone = {},
+                    onOpenInApp = { openReferenceView("thread") },
+                    onOpenLink = {},
+                    onSendLocalPromptToAssistant = { controller.onSendLocalPromptToAssistant() },
+                    onCancelAutoDismiss = { controller.cancelAutoDismiss() },
+                    pickerConversations = pickerConversations,
+                    isPickerLoading = isPickerLoading,
+                    onPickerEngaged = { controller.onPickerEngaged() },
+                    onPickerHover = { id -> controller.onPickerHover(id) },
+                    onPickerHoverAllConversations = { controller.onPickerHoverAllConversations() },
+                    onPickerCancelled = { controller.onPickerCancelled() },
+                    onSelectPickedConversation = { item -> controller.onSelectPickedConversation(item) },
+                    onOpenConversationsSeamless = {
+                        controller.onQuickOpenConversations()
+                        openReferenceView("conversations", seamless = true)
+                    },
+                    haptics = haptics,
+                )
+            }
+        }
+    }
+
+    private fun openReferenceView(view: String, seamless: Boolean = false) {
+        val intent = Intent(this, ReferenceActivity::class.java).putExtra("view", view)
+        if (seamless) {
+            val options = ActivityOptions.makeCustomAnimation(this, android.R.anim.fade_in, 0).toBundle()
+            startActivity(intent, options)
+            pendingFinish?.let { window.decorView.removeCallbacks(it) }
+            val task = Runnable {
+                pendingFinish = null
+                if (!isFinishing) finish()
+            }
+            pendingFinish = task
+            window.decorView.postDelayed(task, SEAMLESS_FINISH_DELAY_MS)
+        } else {
+            startActivity(intent)
+            finish()
+        }
+    }
+
+    private companion object {
+        const val ORB_DEMO_VIEW = "overlay-orb-demo"
+        const val SEAMLESS_FINISH_DELAY_MS = 210L
     }
 }
 

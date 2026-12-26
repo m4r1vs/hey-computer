@@ -83,9 +83,12 @@ fun ConversationsScreen(
     val listState = rememberLazyListState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    var activeThreads by remember { mutableStateOf<List<HistoryActiveThread>>(emptyList()) }
-    var historyItems by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
-    var hasLoadedOnce by remember { mutableStateOf(false) }
+    val cachedFeed = remember(repository, enrollmentState.isEnrolled) {
+        if (enrollmentState.isEnrolled) repository.cachedHistoryFeed.value else null
+    }
+    var activeThreads by remember { mutableStateOf(cachedFeed?.activeThreads.orEmpty()) }
+    var historyItems by remember { mutableStateOf(cachedFeed?.items.orEmpty()) }
+    var hasLoadedOnce by remember { mutableStateOf(cachedFeed != null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isRevokedError by remember { mutableStateOf(false) }

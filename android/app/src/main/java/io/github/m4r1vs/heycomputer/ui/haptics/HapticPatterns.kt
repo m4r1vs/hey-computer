@@ -3,6 +3,10 @@ package io.github.m4r1vs.heycomputer.ui.haptics
 enum class HapticCue {
     OVERLAY_OPEN,
     SWITCH_TO_TYPING,
+    SWIPE_COMMIT,
+    PICKER_OPEN,
+    PICKER_TICK,
+    PICKER_SELECT,
     MESSAGE_SENT,
     MESSAGE_RECEIVED,
     LOCAL_ACTION_DONE,
@@ -84,6 +88,43 @@ object HapticPatternCatalog {
             ),
             fallbackTimingsMs = longArrayOf(0, 12, 198, 18),
             fallbackAmplitudes = intArrayOf(0, 45, 0, 110),
+            isGesture = true,
+        )
+
+        HapticCue.SWIPE_COMMIT -> HapticRecipe(
+            steps = listOf(
+                HapticStep(HapticPrimitive.TICK, 0.36f, 0),
+            ),
+            fallbackTimingsMs = longArrayOf(0, 10),
+            fallbackAmplitudes = intArrayOf(0, 92),
+            isGesture = true,
+        )
+
+        HapticCue.PICKER_OPEN -> HapticRecipe(
+            steps = listOf(
+                HapticStep(HapticPrimitive.LOW_TICK, 0.24f, 0),
+                HapticStep(HapticPrimitive.TICK, 0.40f, 36),
+            ),
+            fallbackTimingsMs = longArrayOf(0, 10, 36, 12),
+            fallbackAmplitudes = intArrayOf(0, 56, 0, 102),
+            isGesture = true,
+        )
+
+        HapticCue.PICKER_TICK -> HapticRecipe(
+            steps = listOf(
+                HapticStep(HapticPrimitive.TICK, 0.28f, 0),
+            ),
+            fallbackTimingsMs = longArrayOf(0, 8),
+            fallbackAmplitudes = intArrayOf(0, 68),
+            isGesture = true,
+        )
+
+        HapticCue.PICKER_SELECT -> HapticRecipe(
+            steps = listOf(
+                HapticStep(HapticPrimitive.CLICK, 0.40f, 0),
+            ),
+            fallbackTimingsMs = longArrayOf(0, 12),
+            fallbackAmplitudes = intArrayOf(0, 102),
             isGesture = true,
         )
 

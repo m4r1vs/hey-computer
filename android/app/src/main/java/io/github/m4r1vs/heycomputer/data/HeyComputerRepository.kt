@@ -54,6 +54,9 @@ interface HeyComputerBackend {
     val enrollmentState: StateFlow<EnrollmentState>
     val connectionState: StateFlow<WsConnectionState>
     val activeTurn: StateFlow<ActiveTurnSnapshot?>
+    val cachedHistoryFeed: StateFlow<Reply.HistoryFeed?>
+
+    fun cachedConversation(conversationId: Long): LoadedTurns? = null
 
     fun startAsk(
         text: String,
@@ -117,9 +120,26 @@ class HeyComputerRepository(
     private val _activeTurn = MutableStateFlow<ActiveTurnSnapshot?>(null)
     override val activeTurn: StateFlow<ActiveTurnSnapshot?> = _activeTurn.asStateFlow()
 
+    private val _cachedHistoryFeed = MutableStateFlow<Reply.HistoryFeed?>(null)
+    override val cachedHistoryFeed: StateFlow<Reply.HistoryFeed?> = _cachedHistoryFeed.asStateFlow()
+
+    private val conversationCache = object : LinkedHashMap<Long, LoadedTurns>(
+        MAX_CACHED_CONVERSATIONS + 1,
+        0.75f,
+        true,
+    ) {
+        override fun removeEldestEntry(eldest: Map.Entry<Long, LoadedTurns>): Boolean =
+            size > MAX_CACHED_CONVERSATIONS
+    }
+
     private val renewMutex = Mutex()
     private var nextRenewAllowedAtMs: Long = 0L
     private var activeTurnJob: Job? = null
+
+    override fun cachedConversation(conversationId: Long): LoadedTurns? =
+        synchronized(conversationCache) {
+            conversationCache[conversationId]
+        }
 
     init {
         applicationScope.launch {
@@ -370,7 +390,11 @@ class HeyComputerRepository(
     override suspend fun fetchHistoryFeed(limit: Long): Result<Reply.HistoryFeed> =
         singleReplyRequest(Request.HistoryFeed(limit = limit)) { reply ->
             when (reply) {
-                is Reply.HistoryFeed -> Result.success(reply)
+                is Reply.HistoryFeed -> {
+                    updateCachedHistoryFeed(reply, limit)
+                    Result.success(reply)
+                }
+
                 is Reply.Error -> Result.failure(IOException(reply.message))
                 is Reply.Failed -> Result.failure(IOException(reply.message))
                 else -> Result.failure(IOException("Unexpected reply type: $reply"))
@@ -386,7 +410,14 @@ class HeyComputerRepository(
             Request.ConversationGet(id = conversationId, before = before, limit = limit),
         ) { reply ->
             when (reply) {
-                is Reply.Conversation -> Result.success(LoadedTurns(reply.turns, reply.hasMore))
+                is Reply.Conversation -> {
+                    val loaded = LoadedTurns(reply.turns, reply.hasMore)
+                    if (before == null) {
+                        cacheConversation(conversationId, loaded)
+                    }
+                    Result.success(loaded)
+                }
+
                 is Reply.Error -> Result.failure(IOException(reply.message))
                 is Reply.Failed -> Result.failure(IOException(reply.message))
                 else -> Result.failure(IOException("Unexpected reply type: $reply"))
@@ -483,6 +514,7 @@ class HeyComputerRepository(
                 saved = true
                 // Nothing asked of the previous server may still be sent to this one.
                 clearActiveTurn()
+                clearCaches()
                 wsClient.stop()
                 wsClient.reconnectWith(UrlNormalizer.deriveWsUrl(apiUrl), client)
                 if (previousAlias.isNotBlank()) {
@@ -626,6 +658,7 @@ class HeyComputerRepository(
     override suspend fun unenroll() {
         val currentAlias = store.state.value.activeKeyAlias
         clearActiveTurn()
+        clearCaches()
         wsClient.stop()
         if (currentAlias.isNotBlank()) {
             httpClientProvider.evictMtlsClient(currentAlias)
@@ -748,6 +781,45 @@ class HeyComputerRepository(
         wsClient.stop()
     }
 
+    private fun updateCachedHistoryFeed(feed: Reply.HistoryFeed, limit: Long) {
+        _cachedHistoryFeed.update { existing ->
+            // Narrow active-thread checks (e.g. limit = 1) must not truncate the cached list.
+            if (existing == null || limit >= HISTORY_CACHE_MIN_LIMIT) {
+                feed
+            } else {
+                existing.copy(
+                    nowMs = feed.nowMs,
+                    activeThreads = feed.activeThreads,
+                )
+            }
+        }
+    }
+
+    private fun cacheConversation(conversationId: Long, fetched: LoadedTurns) {
+        if (fetched.turns.isEmpty()) return
+        synchronized(conversationCache) {
+            val existing = conversationCache[conversationId]
+            val fetchedLast = fetched.turns.last()
+            val merged = if (
+                existing != null &&
+                fetched.turns.size < existing.turns.size &&
+                existing.turns.lastOrNull()?.id == fetchedLast.id
+            ) {
+                existing.copy(turns = existing.turns.dropLast(1) + fetchedLast)
+            } else {
+                existing?.withNewest(fetched) ?: fetched
+            }
+            conversationCache[conversationId] = merged
+        }
+    }
+
+    private fun clearCaches() {
+        _cachedHistoryFeed.value = null
+        synchronized(conversationCache) {
+            conversationCache.clear()
+        }
+    }
+
     private fun safeDeleteKey(alias: String) {
         try {
             keyProvider.deleteKey(alias)
@@ -760,5 +832,7 @@ class HeyComputerRepository(
         const val RENEWAL_WINDOW_MS = 14L * 86_400_000L
         const val RENEW_FAILURE_COOLDOWN_MS = 5_000L
         const val RENEW_NO_PROGRESS_COOLDOWN_MS = 3_600_000L
+        const val HISTORY_CACHE_MIN_LIMIT = 10L
+        const val MAX_CACHED_CONVERSATIONS = 16
     }
 }

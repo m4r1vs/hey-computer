@@ -9,6 +9,13 @@ class HapticPatternsTest {
 
     @Test
     fun allRecipesAreValid() {
+        val gestureCues = setOf(
+            HapticCue.SWITCH_TO_TYPING,
+            HapticCue.SWIPE_COMMIT,
+            HapticCue.PICKER_OPEN,
+            HapticCue.PICKER_TICK,
+            HapticCue.PICKER_SELECT,
+        )
         for (cue in HapticCue.entries) {
             val recipe = HapticPatternCatalog.recipeFor(cue)
             val label = "$cue"
@@ -41,7 +48,7 @@ class HapticPatternsTest {
                 )
             }
 
-            if (cue == HapticCue.SWITCH_TO_TYPING) {
+            if (cue in gestureCues) {
                 assertTrue("$label should be marked isGesture = true", recipe.isGesture)
             } else {
                 assertFalse("$label should be marked isGesture = false", recipe.isGesture)

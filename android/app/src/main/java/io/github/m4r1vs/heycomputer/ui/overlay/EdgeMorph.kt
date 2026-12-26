@@ -1,9 +1,10 @@
 package io.github.m4r1vs.heycomputer.ui.overlay
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -11,18 +12,21 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,40 +35,122 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
  * How the assistant comes on screen: a drop runs out of the edge at the side key, tears off and floats
- * beside it. Later it flows into the place of the card and the input bar.
+ * beside it. Later it flows into the place of the card and the input bar, or blooms leftward into the
+ * floating conversation picker.
  */
 @Stable
 internal class EdgeMorphState {
     /** Where it flows to, which moves along with the keyboard. */
     var target by mutableStateOf<Rect?>(null)
+
+    /** Exact bounds of the destination conversation card (excluding composer), for picker morph. */
+    var cardTarget by mutableStateOf<Rect?>(null)
+
+    /** Live bounds of the floating picker card, used as origin for flick wash and card morph. */
+    var pickerBounds: Rect? = null
+
+    /** Frozen bounds of the floating picker when a conversation is selected. */
+    var pickerOriginRect by mutableStateOf<Rect?>(null)
+
+    /** Index of the conversation selected from the picker, kept vivid longer during the morph. */
+    var selectedPickerIndex by mutableIntStateOf(-1)
+
+    /** Live bounds of the resting orb, used as fallback origin for quick-flick wash. */
+    var orbBounds: Rect? = null
+
+    /** Vertical resting center of the orb in root pixels, for velocity normalization. */
+    var orbRestCenterY: Float = 0f
+
+    // Gesture & picker state owned here so release/launch never snaps back between pointer and flight.
+    var isTouching by mutableStateOf(false)
+    var dragOffsetX by mutableFloatStateOf(0f)
+    var dragOffsetY by mutableFloatStateOf(0f)
+    var downProgress by mutableFloatStateOf(0f)
+    var downCommitted by mutableStateOf(false)
+    var leftProgress by mutableFloatStateOf(0f)
+    var pickerEngaged by mutableStateOf(false)
+    var pickerTarget by mutableStateOf<PickerTarget>(PickerTarget.None)
+    var inCancelZone by mutableStateOf(false)
+    var cancelProgress by mutableFloatStateOf(0f)
+    var scrubOffsetY by mutableFloatStateOf(0f)
+
+    /** Set when selecting a conversation from the picker so the picker morphs into the card. */
+    var leftViaPicker by mutableStateOf(false)
+    var pickerMorphFinished by mutableStateOf(false)
+
+    val isPickerMorphing: Boolean get() = leftViaPicker && !pickerMorphFinished
+
+    // Launch snapshot frozen right before invoking onOpen(), eliminating drag-end snap-back.
+    var hasLaunched by mutableStateOf(false)
+    var launchOffsetX by mutableFloatStateOf(0f)
+    var launchOffsetY by mutableFloatStateOf(0f)
+    var launchVelocityY by mutableFloatStateOf(0f)
+    var launchDownProgress by mutableFloatStateOf(0f)
+
+    // Full-screen wash when quick-flicking left or selecting "All conversations".
+    var isFlickExpanding by mutableStateOf(false)
+    var flickOriginRect by mutableStateOf<Rect?>(null)
+    private val flickExpanding = Animatable(0f)
+    val flickExpand: Float get() = flickExpanding.value
+
     private val leaving = Animatable(0f)
     private val tearing = Animatable(0f)
     private val flowing = Animatable(0f)
+    private var fastTearRequested by mutableStateOf(false)
+
+    // IME-aware live target tracking so the blob curves straight into the rising composer.
+    private val targetLeft = Animatable(0f)
+    private val targetTop = Animatable(0f)
+    private val targetRight = Animatable(0f)
+    private val targetBottom = Animatable(0f)
+    private var hasTrackedTarget by mutableStateOf(false)
+    private var trackTargetJob: Job? = null
+
+    // Live card-target tracking so a picker-to-card morph smoothly adapts as full Markdown arrives.
+    private val cardLeft = Animatable(0f)
+    private val cardTop = Animatable(0f)
+    private val cardRight = Animatable(0f)
+    private val cardBottom = Animatable(0f)
+    private var hasTrackedCardTarget by mutableStateOf(false)
+    private var trackCardTargetJob: Job? = null
+    private var springBackJob: Job? = null
 
     /** From inside the edge to where it floats, and a little beyond before it comes to rest. */
     val out: Float get() = leaving.value
@@ -73,24 +159,271 @@ internal class EdgeMorphState {
     val torn: Float get() = tearing.value
     val flowed: Float get() = flowing.value
 
-    /** The drop has nearly arrived when the content appears on it. */
-    val contentAlpha: Float get() = flowed.within(0.68f, 0.86f)
+    /** Whether early swipe forced immediate tear-off so depth should not stall at TEARS_AT. */
+    val isFastTearing: Boolean get() = fastTearRequested
+
+    /** The drop has nearly arrived when the content appears on it; picker morph fades per-layer. */
+    val contentAlpha: Float
+        get() = if (leftViaPicker) 1f else flowed.within(0.70f, 0.90f)
+
+    /** Smoothly spring-tracked target rect that absorbs abrupt IME inset jumps mid-flight. */
+    val trackedTarget: Rect?
+        get() = if (hasTrackedTarget) {
+            Rect(targetLeft.value, targetTop.value, targetRight.value, targetBottom.value)
+        } else {
+            target
+        }
+
+    /** Smoothly spring-tracked destination rect of the overlay conversation card. */
+    val trackedCardTarget: Rect?
+        get() = if (hasTrackedCardTarget) {
+            Rect(cardLeft.value, cardTop.value, cardRight.value, cardBottom.value)
+        } else {
+            cardTarget
+        }
+
+    /** Current interpolated root bounds of the card while morphing from the floating picker. */
+    val currentPickerMorphRect: Rect?
+        get() {
+            if (!isPickerMorphing) return null
+            val from = pickerOriginRect ?: return null
+            val to = trackedCardTarget ?: return from
+            return lerp(from, to, flowed.coerceIn(0f, 1f))
+        }
 
     suspend fun emerge() = coroutineScope {
-        launch { leaving.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = 120f)) }
-        snapshotFlow { out }.first { it >= TEARS_AT }
-        tearing.animateTo(1f, tween(TEAR_MS, easing = LinearOutSlowInEasing))
+        val emergeJob = launch {
+            leaving.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = 120f))
+        }
+        snapshotFlow { out >= TEARS_AT || fastTearRequested }.first { it }
+        if (fastTearRequested && out < TEARS_AT) {
+            emergeJob.cancel()
+            launch { leaving.animateTo(1f, spring(dampingRatio = 0.92f, stiffness = 720f)) }
+            tearing.animateTo(1f, tween(FAST_TEAR_MS, easing = LinearOutSlowInEasing))
+        } else {
+            tearing.animateTo(1f, tween(TEAR_MS, easing = LinearOutSlowInEasing))
+        }
     }
 
     suspend fun leaveEdge() {
-        snapshotFlow { target != null && torn > 0f }.first { it }
-        flowing.animateTo(1f, tween(FLOW_MS, easing = LinearEasing))
+        if (leftViaPicker) {
+            fastTearRequested = true
+            if (pickerOriginRect == null) {
+                flowing.snapTo(1f)
+                pickerMorphFinished = true
+                return
+            }
+            val initialCard = snapshotFlow { cardTarget }.first { it != null } ?: run {
+                flowing.snapTo(1f)
+                pickerMorphFinished = true
+                return
+            }
+            initTrackedCardTarget(initialCard)
+            flowing.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 250f),
+            )
+            pickerMorphFinished = true
+            return
+        }
+        if (torn == 0f) {
+            fastTearRequested = true
+        }
+        val initialTarget = snapshotFlow { target }.first { it != null } ?: return
+        initTrackedTarget(initialTarget)
+        val startY = orbRestCenterY + launchOffsetY
+        val verticalDist = (initialTarget.center.y - startY).coerceAtLeast(MIN_FLIGHT_DISTANCE_PX)
+        val normalizedVelocity = if (launchVelocityY > 0f) {
+            (launchVelocityY / verticalDist).coerceIn(0f, MAX_LAUNCH_VELOCITY)
+        } else {
+            0f
+        }
+        flowing.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 240f),
+            initialVelocity = normalizedVelocity,
+        )
+    }
+
+    fun updateTrackedTarget(rect: Rect, scope: CoroutineScope) {
+        trackTargetJob?.cancel()
+        if (!hasTrackedTarget || flowed >= 0.96f || leftViaPicker) {
+            trackTargetJob = scope.launch {
+                targetLeft.snapTo(rect.left)
+                targetTop.snapTo(rect.top)
+                targetRight.snapTo(rect.right)
+                targetBottom.snapTo(rect.bottom)
+                hasTrackedTarget = true
+            }
+            return
+        }
+        val spec = spring<Float>(dampingRatio = 0.95f, stiffness = 900f)
+        trackTargetJob = scope.launch {
+            launch { targetLeft.animateTo(rect.left, spec) }
+            launch { targetTop.animateTo(rect.top, spec) }
+            launch { targetRight.animateTo(rect.right, spec) }
+            launch { targetBottom.animateTo(rect.bottom, spec) }
+        }
+    }
+
+    private suspend fun initTrackedTarget(rect: Rect) {
+        if (hasTrackedTarget) return
+        trackTargetJob?.cancel()
+        targetLeft.snapTo(rect.left)
+        targetTop.snapTo(rect.top)
+        targetRight.snapTo(rect.right)
+        targetBottom.snapTo(rect.bottom)
+        hasTrackedTarget = true
+    }
+
+    fun updateTrackedCardTarget(rect: Rect, scope: CoroutineScope) {
+        trackCardTargetJob?.cancel()
+        if (!hasTrackedCardTarget || !isPickerMorphing) {
+            trackCardTargetJob = scope.launch {
+                cardLeft.snapTo(rect.left)
+                cardTop.snapTo(rect.top)
+                cardRight.snapTo(rect.right)
+                cardBottom.snapTo(rect.bottom)
+                hasTrackedCardTarget = true
+            }
+            return
+        }
+        val spec = spring<Float>(dampingRatio = 0.92f, stiffness = 620f)
+        trackCardTargetJob = scope.launch {
+            launch { cardLeft.animateTo(rect.left, spec) }
+            launch { cardTop.animateTo(rect.top, spec) }
+            launch { cardRight.animateTo(rect.right, spec) }
+            launch { cardBottom.animateTo(rect.bottom, spec) }
+        }
+    }
+
+    private suspend fun initTrackedCardTarget(rect: Rect) {
+        if (hasTrackedCardTarget) return
+        trackCardTargetJob?.cancel()
+        cardLeft.snapTo(rect.left)
+        cardTop.snapTo(rect.top)
+        cardRight.snapTo(rect.right)
+        cardBottom.snapTo(rect.bottom)
+        hasTrackedCardTarget = true
+    }
+
+    fun applyGestureSnapshot(snapshot: OrbGestureSnapshot) {
+        isTouching = snapshot.isTouching
+        dragOffsetX = snapshot.dragOffset.x
+        dragOffsetY = snapshot.dragOffset.y
+        downProgress = snapshot.downProgress
+        downCommitted = snapshot.downCommitted
+        leftProgress = snapshot.leftProgress
+        pickerEngaged = snapshot.pickerEngaged
+        pickerTarget = snapshot.pickerTarget
+        inCancelZone = snapshot.inCancelZone
+        cancelProgress = snapshot.cancelProgress
+        scrubOffsetY = snapshot.scrubOffsetY
+    }
+
+    fun captureLaunch(offsetX: Float, offsetY: Float, velocityY: Float, downProgress: Float) {
+        springBackJob?.cancel()
+        springBackJob = null
+        isTouching = false
+        pickerEngaged = false
+        inCancelZone = false
+        cancelProgress = 0f
+        leftProgress = 0f
+        launchOffsetX = offsetX
+        launchOffsetY = offsetY
+        launchVelocityY = velocityY.coerceAtLeast(0f)
+        launchDownProgress = downProgress.coerceAtLeast(0f)
+        dragOffsetX = offsetX
+        dragOffsetY = offsetY
+        this.downProgress = launchDownProgress
+        hasLaunched = true
+    }
+
+    fun cancelSpringBack() {
+        springBackJob?.cancel()
+        springBackJob = null
+    }
+
+    fun beginPickerMorph(selectedIndex: Int) {
+        springBackJob?.cancel()
+        springBackJob = null
+        pickerOriginRect = pickerBounds
+        selectedPickerIndex = selectedIndex
+        leftViaPicker = true
+        pickerMorphFinished = false
+        isTouching = false
+        pickerEngaged = false
+        inCancelZone = false
+        cancelProgress = 0f
+        leftProgress = 0f
+        dragOffsetX = 0f
+        dragOffsetY = 0f
+        downProgress = 0f
+    }
+
+    fun endTouchForFlick() {
+        springBackJob?.cancel()
+        springBackJob = null
+        isTouching = false
+        pickerEngaged = false
+    }
+
+    fun endTouchAndSpringBack(scope: CoroutineScope) {
+        if (hasLaunched) return
+        isTouching = false
+        downCommitted = false
+        pickerEngaged = false
+        inCancelZone = false
+        springBackJob?.cancel()
+        val startX = dragOffsetX
+        val startY = dragOffsetY
+        val startDown = downProgress
+        val startLeft = leftProgress
+        val startCancel = cancelProgress
+        val startScrub = scrubOffsetY
+        val spec = spring<Float>(dampingRatio = 0.72f, stiffness = 460f)
+        springBackJob = scope.launch {
+            coroutineScope {
+                if (startX != 0f) {
+                    launch { animate(startX, 0f, animationSpec = spec) { v, _ -> dragOffsetX = v } }
+                }
+                if (startY != 0f) {
+                    launch { animate(startY, 0f, animationSpec = spec) { v, _ -> dragOffsetY = v } }
+                }
+                if (startDown != 0f) {
+                    launch { animate(startDown, 0f, animationSpec = spec) { v, _ -> downProgress = v } }
+                }
+                if (startLeft != 0f) {
+                    launch { animate(startLeft, 0f, animationSpec = spec) { v, _ -> leftProgress = v } }
+                }
+                if (startCancel != 0f) {
+                    launch { animate(startCancel, 0f, animationSpec = spec) { v, _ -> cancelProgress = v } }
+                }
+                if (startScrub != 0f) {
+                    launch { animate(startScrub, 0f, animationSpec = spec) { v, _ -> scrubOffsetY = v } }
+                }
+            }
+            pickerTarget = PickerTarget.None
+        }
+    }
+
+    suspend fun startFlickExpand(origin: Rect?, onComplete: () -> Unit) {
+        if (isFlickExpanding) return
+        isFlickExpanding = true
+        flickOriginRect = origin
+        flickExpanding.snapTo(0f)
+        flickExpanding.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = FLICK_EXPAND_MS, easing = FastOutSlowInEasing),
+        )
+        onComplete()
     }
 }
 
 /**
- * A tap on the drop or a swipe down calls [onOpen] while it listens. [onBeat] is called each time that the
- * shape in it starts to change into the next one.
+ * A tap on the drop or a swipe down calls [onOpen] while it listens; a swipe left opens the floating
+ * conversation picker or quick-flicks straight to all conversations. [onBeat] is called each time that
+ * the shape in it starts to change into the next one.
  */
 @Composable
 internal fun EdgeMorph(
@@ -99,18 +432,54 @@ internal fun EdgeMorph(
     isListening: Boolean,
     onOpen: () -> Unit,
     onBeat: () -> Unit,
+    pickerConversations: List<PickerConversation> = emptyList(),
+    onSwipeDownThreshold: () -> Unit = {},
+    onPickerEngaged: () -> Unit = {},
+    onPickerHover: (Long?) -> Unit = {},
+    onPickerHoverAllConversations: () -> Unit = {},
+    onPickerCancelled: () -> Unit = {},
+    onSelectPickedConversation: (PickerConversation) -> Unit = {},
+    onOpenConversationsSeamless: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
     val pill = colors.surfaceContainerHighest
     // The one of the two that is light, in both modes: it is on black.
     val shape = if (colors.primary.luminance() > 0.35f) colors.primary else colors.inversePrimary
     val scope = rememberCoroutineScope()
-    val open by rememberUpdatedState(onOpen)
-    val pulled = remember(state) { Animatable(0f) }
+
+    val currentIsListening by rememberUpdatedState(isListening)
+    val currentConversations by rememberUpdatedState(pickerConversations)
+    val currentOnOpen by rememberUpdatedState(onOpen)
+    val currentOnSwipeDownThreshold by rememberUpdatedState(onSwipeDownThreshold)
+    val currentOnPickerEngaged by rememberUpdatedState(onPickerEngaged)
+    val currentOnPickerHover by rememberUpdatedState(onPickerHover)
+    val currentOnPickerHoverAll by rememberUpdatedState(onPickerHoverAllConversations)
+    val currentOnPickerCancelled by rememberUpdatedState(onPickerCancelled)
+    val currentOnSelectPicked by rememberUpdatedState(onSelectPickedConversation)
+    val currentOnOpenConversationsSeamless by rememberUpdatedState(onOpenConversationsSeamless)
+
+    LaunchedEffect(state) {
+        launch {
+            snapshotFlow { state.target }.collect { rect ->
+                if (rect != null) state.updateTrackedTarget(rect, this)
+            }
+        }
+        launch {
+            snapshotFlow { state.cardTarget }.collect { rect ->
+                if (rect != null) state.updateTrackedCardTarget(rect, this)
+            }
+        }
+    }
+
     val loudness by animateFloatAsState(
         level(),
         spring(dampingRatio = 0.6f, stiffness = 420f),
         label = "assistantLoudness",
+    )
+    val pickerBloom by animateFloatAsState(
+        targetValue = if (state.pickerEngaged) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
+        label = "edgeOrbPickerBloom",
     )
     val floating = rememberInfiniteTransition(label = "assistantFloating")
     val phase by floating.animateFloat(
@@ -120,113 +489,389 @@ internal fun EdgeMorph(
         label = "assistantFloating",
     )
     val path = remember { Path() }
+    val density = LocalDensity.current
+    val currentDensity by rememberUpdatedState(density.density)
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val isPortrait = maxHeight > maxWidth
-        val center = maxHeight * (if (isPortrait) SIDE_KEY_CENTER else 0.5f)
+        val center = orbCenterDp(maxWidth, maxHeight)
+        val screenWidthPx = with(density) { maxWidth.toPx() }
+        val centerPx = with(density) { center.toPx() }
+        val currentScreenWidthPx by rememberUpdatedState(screenWidthPx)
+        var hitBoxOrigin by remember { mutableStateOf(Offset.Zero) }
+
+        LaunchedEffect(state, centerPx) {
+            state.orbRestCenterY = centerPx
+        }
 
         Canvas(Modifier.fillMaxSize()) {
-            val alpha = 1f - state.flowed.within(0.86f, 1f)
-            if (alpha == 0f) return@Canvas
+            if (state.leftViaPicker) return@Canvas
+            val flightAlpha = 1f - state.flowed.within(0.76f, 0.94f)
+            // Hand off smoothly to the picker's liquid thumb-bead, and re-emerge as thumb cancels back.
+            val orbPresence = (1f - pickerBloom * (1f - state.cancelProgress)).coerceIn(0f, 1f)
+            val alpha = flightAlpha * orbPresence
+            if (alpha <= 0.001f) return@Canvas
+
+            val effOffsetX = if (state.hasLaunched) state.launchOffsetX else state.dragOffsetX
+            val effOffsetY = if (state.hasLaunched) state.launchOffsetY else state.dragOffsetY
+            val effDownProgress = if (state.hasLaunched) {
+                state.launchDownProgress * (1f - state.flowed.within(0f, 0.14f))
+            } else {
+                state.downProgress
+            }
+            val effLeftProgress = if (state.hasLaunched || state.pickerEngaged) 0f else state.leftProgress
+            val bob = sin(phase) * BOB.toPx() * state.torn * (1f - state.flowed.within(0f, 0.15f))
+
             val drop = Drop(
                 edge = size.width,
-                center = center.toPx() + pulled.value + sin(phase) * BOB.toPx() * state.torn,
-                radius = RADIUS.toPx(),
+                center = center.toPx() + effOffsetY + bob,
+                offsetX = effOffsetX,
+                radius = RADIUS.toPx() * lerp(0.84f, 1f, orbPresence),
                 rest = REST.toPx(),
                 out = state.out,
                 torn = state.torn,
+                fastTear = state.isFastTearing,
                 loudness = loudness,
                 phase = phase,
+                downProgress = effDownProgress,
+                leftProgress = effLeftProgress,
             )
+            state.orbBounds = drop.ball
+
             path.rewind()
-            val to = state.target
+            val to = state.trackedTarget
             if (to == null || state.flowed == 0f) {
                 drop.trace(path)
             } else {
                 val blob = blobOnTheWay(drop.ball, to, state.flowed)
-                // Round all the way, until it gets the corners of the card or the pill.
+                // Round at launch, then relax to the composer pill radius as the blob lands.
                 val round = minOf(blob.height, blob.width) / 2
-                val corner = lerp(round, minOf(round, (PILL_HEIGHT / 2).toPx()), state.flowed.within(0.5f, 0.86f))
+                val corner = lerp(
+                    round,
+                    minOf(round, (PILL_HEIGHT / 2).toPx()),
+                    state.flowed.within(0.24f, 0.78f),
+                )
                 val outline = RoundedOutline(blob, corner)
                 // What is left at the edge, and the ripples of the ball, go on until they are gone.
                 drop.traceRemains(path)
-                val settled = state.flowed.within(0f, 0.12f)
+                val settled = state.flowed.within(0f, 0.14f)
                 path.trace { lerp(drop.ballAt(2 * PI.toFloat() * it), outline.at(it), settled) }
             }
-            drawPath(path, lerp(Color.Black, pill, state.flowed.within(0.25f, 0.72f)), alpha = alpha)
+            drawPath(path, lerp(Color.Black, pill, state.flowed.within(0.10f, 0.58f)), alpha = alpha)
         }
 
-        if (state.flowed < 0.25f) {
+        if (state.flowed < 0.25f && !state.leftViaPicker) {
+            val shapeFade = (1f - state.flowed.within(0f, 0.24f)) *
+                (1f - pickerBloom.within(0f, 0.45f) * (1f - state.cancelProgress))
+            if (shapeFade > 0.005f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(y = center - TOUCH / 2)
+                        .size(TOUCH)
+                        .graphicsLayer {
+                            val effOffsetX = if (state.hasLaunched) state.launchOffsetX else state.dragOffsetX
+                            val effOffsetY = if (state.hasLaunched) state.launchOffsetY else state.dragOffsetY
+                            val bob = sin(phase) * BOB.toPx() * state.torn * (1f - state.flowed.within(0f, 0.15f))
+                            translationY = effOffsetY + bob
+                            translationX = size.width / 2 - depthOf(state.out, RADIUS.toPx(), REST.toPx()) + effOffsetX
+                            val launchScale = lerp(1f, 0.72f, state.flowed.within(0f, 0.24f))
+                            val stretch = teardropScale(
+                                if (state.hasLaunched) state.launchDownProgress else state.downProgress,
+                            )
+                            scaleX = launchScale * lerp(1f, stretch.x, 0.5f)
+                            scaleY = launchScale * lerp(1f, stretch.y, 0.5f)
+                            alpha = state.out.within(0.45f, 0.9f) * shapeFade
+                        },
+                ) {
+                    ListeningShape(
+                        color = shape,
+                        onBeat = { if (isListening && !state.pickerEngaged) onBeat() },
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(44.dp)
+                            .graphicsLayer {
+                                scaleX = 1f + 0.22f * loudness
+                                scaleY = scaleX
+                            },
+                    )
+                }
+            }
+
+            // Stationary touch hit-box: never applies visual drag translation to itself so pointer
+            // coordinates stay in a stable root space and system back gestures are excluded here.
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .offset(y = center - TOUCH / 2)
                     .size(TOUCH)
-                    .graphicsLayer {
-                        translationY = pulled.value + sin(phase) * BOB.toPx() * state.torn
-                        translationX = size.width / 2 - depthOf(state.out, RADIUS.toPx(), REST.toPx())
-                        alpha = state.out.within(0.45f, 0.9f) * (1f - state.flowed.within(0f, 0.2f))
-                    }
+                    .systemGestureExclusion()
+                    .onGloballyPositioned { hitBoxOrigin = it.positionInRoot() }
                     .then(
                         if (!isListening) {
                             Modifier
                         } else {
-                            Modifier
-                                .semantics { contentDescription = "Listening. Tap to type." }
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = { open() },
-                                )
-                                .pointerInput(state) {
-                                    detectVerticalDragGestures(
-                                        onDragEnd = { scope.launch { pulled.animateTo(0f) } },
-                                        onDragCancel = { scope.launch { pulled.animateTo(0f) } },
-                                    ) { change, amount ->
+                            Modifier.semantics {
+                                contentDescription = "Listening. Tap to type."
+                                onClick(label = "Type") {
+                                    currentOnOpen()
+                                    true
+                                }
+                            }
+                        },
+                    )
+                    .pointerInput(state) {
+                        val tracker = OrbGestureTracker()
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (!currentIsListening || state.isFlickExpanding || state.hasLaunched) {
+                                return@awaitEachGesture
+                            }
+
+                            state.cancelSpringBack()
+                            val pointerId = down.id
+                            var lastRootX = hitBoxOrigin.x + down.position.x
+                            var lastRootY = hitBoxOrigin.y + down.position.y
+                            var lastTimeMs = down.uptimeMillis
+
+                            val downSnapshot = tracker.onDown(
+                                x = lastRootX,
+                                y = lastRootY,
+                                timeMs = lastTimeMs,
+                                screenWidthPx = currentScreenWidthPx,
+                                density = currentDensity,
+                            )
+                            state.applyGestureSnapshot(downSnapshot)
+
+                            var prevDownCommitted = false
+                            var prevPickerEngaged = false
+                            var prevPickerTarget: PickerTarget = PickerTarget.None
+                            var committedEarly = false
+                            var cancelled = false
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    lastRootX = hitBoxOrigin.x + change.position.x
+                                    lastRootY = hitBoxOrigin.y + change.position.y
+                                    lastTimeMs = change.uptimeMillis
+
+                                    if (!change.pressed) {
+                                        if (change.changedToUp()) {
+                                            change.consume()
+                                        } else {
+                                            cancelled = true
+                                        }
+                                        break
+                                    }
+
+                                    val (snapshot, moveResult) = tracker.onMove(
+                                        x = lastRootX,
+                                        y = lastRootY,
+                                        timeMs = lastTimeMs,
+                                        itemCount = currentConversations.size,
+                                    )
+                                    if (snapshot.direction != OrbGestureDirection.UNDECIDED) {
                                         change.consume()
-                                        // It follows downwards, and hardly upwards.
-                                        val by = if (amount > 0f || pulled.value > 0f) amount else amount * 0.2f
-                                        val next = pulled.value + by
-                                        scope.launch { pulled.snapTo(next) }
-                                        if (next > SWIPE.toPx()) open()
+                                    }
+                                    state.applyGestureSnapshot(snapshot)
+
+                                    if (snapshot.downCommitted && !prevDownCommitted) {
+                                        currentOnSwipeDownThreshold()
+                                    }
+                                    prevDownCommitted = snapshot.downCommitted
+
+                                    if (snapshot.pickerEngaged && !prevPickerEngaged) {
+                                        prevPickerEngaged = true
+                                        // Seed target without emitting PICKER_TICK so PICKER_OPEN is not stomped.
+                                        prevPickerTarget = snapshot.pickerTarget
+                                        currentOnPickerEngaged()
+                                    } else if (snapshot.pickerEngaged && snapshot.pickerTarget != prevPickerTarget) {
+                                        prevPickerTarget = snapshot.pickerTarget
+                                        when (val target = snapshot.pickerTarget) {
+                                            is PickerTarget.Item -> {
+                                                currentOnPickerHover(
+                                                    currentConversations.getOrNull(target.index)?.conversationId,
+                                                )
+                                            }
+
+                                            PickerTarget.AllConversations -> currentOnPickerHoverAll()
+                                            PickerTarget.None -> currentOnPickerHover(null)
+                                        }
+                                    }
+
+                                    if (moveResult is OrbGestureResult.SwipeDownOpenTyping) {
+                                        committedEarly = true
+                                        change.consume()
+                                        state.captureLaunch(
+                                            offsetX = snapshot.dragOffset.x,
+                                            offsetY = moveResult.visualOffsetY,
+                                            velocityY = moveResult.velocityYPxPerSec,
+                                            downProgress = snapshot.downProgress,
+                                        )
+                                        currentOnOpen()
+                                        break
                                     }
                                 }
-                        },
-                    ),
-            ) {
-                ListeningShape(
-                    color = shape,
-                    onBeat = { if (isListening) onBeat() },
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(44.dp)
-                        .graphicsLayer {
-                            scaleX = 1f + 0.22f * loudness
-                            scaleY = scaleX
-                        },
-                )
-            }
+                            } catch (e: CancellationException) {
+                                val cancelResult = tracker.onCancel()
+                                state.endTouchAndSpringBack(scope)
+                                if (cancelResult is OrbGestureResult.PickerCancelled || prevPickerEngaged) {
+                                    currentOnPickerCancelled()
+                                }
+                                throw e
+                            }
+
+                            if (committedEarly) return@awaitEachGesture
+
+                            if (cancelled) {
+                                val cancelResult = tracker.onCancel()
+                                state.endTouchAndSpringBack(scope)
+                                if (cancelResult is OrbGestureResult.PickerCancelled || prevPickerEngaged) {
+                                    currentOnPickerCancelled()
+                                }
+                                return@awaitEachGesture
+                            }
+
+                            val result = tracker.onUp(
+                                x = lastRootX,
+                                y = lastRootY,
+                                timeMs = lastTimeMs,
+                                itemCount = currentConversations.size,
+                            )
+                            when (result) {
+                                OrbGestureResult.TapOpenTyping -> {
+                                    state.captureLaunch(
+                                        offsetX = state.dragOffsetX,
+                                        offsetY = state.dragOffsetY,
+                                        velocityY = 0f,
+                                        downProgress = state.downProgress,
+                                    )
+                                    currentOnOpen()
+                                }
+
+                                is OrbGestureResult.SwipeDownOpenTyping -> {
+                                    state.captureLaunch(
+                                        offsetX = state.dragOffsetX,
+                                        offsetY = result.visualOffsetY,
+                                        velocityY = result.velocityYPxPerSec,
+                                        downProgress = state.downProgress,
+                                    )
+                                    currentOnOpen()
+                                }
+
+                                OrbGestureResult.QuickFlickOpenConversations,
+                                OrbGestureResult.PickerSelectAllConversations,
+                                -> {
+                                    val origin = if (prevPickerEngaged) {
+                                        state.pickerBounds ?: state.orbBounds
+                                    } else {
+                                        state.orbBounds ?: state.pickerBounds
+                                    }
+                                    state.endTouchForFlick()
+                                    scope.launch {
+                                        state.startFlickExpand(origin) {
+                                            currentOnOpenConversationsSeamless()
+                                        }
+                                    }
+                                }
+
+                                is OrbGestureResult.PickerSelectConversation -> {
+                                    val picked = currentConversations.getOrNull(result.index)
+                                    if (picked != null) {
+                                        state.beginPickerMorph(result.index)
+                                        currentOnSelectPicked(picked)
+                                    } else {
+                                        state.endTouchAndSpringBack(scope)
+                                        currentOnPickerCancelled()
+                                    }
+                                }
+
+                                OrbGestureResult.PickerCancelled -> {
+                                    state.endTouchAndSpringBack(scope)
+                                    currentOnPickerCancelled()
+                                }
+
+                                OrbGestureResult.None -> {
+                                    state.endTouchAndSpringBack(scope)
+                                }
+                            }
+                        }
+                    },
+            )
         }
     }
 }
 
 /**
- * A ball that has left the edge and becomes [to]. It falls with its lower end first, and gets as wide as
- * [to] only while it lands.
+ * Fast expanding background-colored wash that unfolds from the picker or orb to full screen when
+ * quick-flicking left or selecting "All conversations", masking the activity handoff cleanly.
+ */
+@Composable
+internal fun FlickExpandWash(state: EdgeMorphState, modifier: Modifier = Modifier) {
+    val progress = state.flickExpand
+    if (progress <= 0f) return
+    val washColor = MaterialTheme.colorScheme.background
+    Canvas(modifier.fillMaxSize()) {
+        val defaultCenterY = if (size.height > size.width) {
+            size.height * SIDE_KEY_CENTER
+        } else {
+            size.height * 0.5f
+        }
+        val origin = state.flickOriginRect ?: Rect(
+            left = size.width - 140.dp.toPx(),
+            top = defaultCenterY - 56.dp.toPx(),
+            right = size.width - 16.dp.toPx(),
+            bottom = defaultCenterY + 56.dp.toPx(),
+        )
+        val left = lerp(origin.left, 0f, progress)
+        val top = lerp(origin.top, 0f, progress)
+        val right = lerp(origin.right, size.width, progress)
+        val bottom = lerp(origin.bottom, size.height, progress)
+        val corner = lerp(32.dp.toPx(), 0f, progress)
+        val alpha = progress.within(0f, 0.35f)
+        drawRoundRect(
+            color = washColor,
+            topLeft = Offset(left, top),
+            size = Size((right - left).coerceAtLeast(0f), (bottom - top).coerceAtLeast(0f)),
+            cornerRadius = CornerRadius(corner, corner),
+            alpha = alpha,
+        )
+    }
+}
+
+/** Shared resting vertical center of the side-key orb for both [EdgeMorph] and [ConversationPicker]. */
+internal fun orbCenterDp(maxWidth: Dp, maxHeight: Dp): Dp =
+    maxHeight * (if (maxHeight > maxWidth) SIDE_KEY_CENTER else 0.5f)
+
+/**
+ * A ball that has left the edge and becomes [to]. Motion starts on frame 0 with no dead zone: the
+ * lower edge leads immediately with the spring's velocity while the upper edge and width follow
+ * smoothly, landing together by `flowed = 0.92f`.
  */
 private fun blobOnTheWay(ball: Rect, to: Rect, flowed: Float): Rect {
-    val first = Falling.transform(flowed.within(0.08f, 0.74f))
-    val last = Falling.transform(flowed.within(0.2f, 0.86f))
-    val wide = Falling.transform(flowed.within(0.22f, 0.86f))
+    // Lower edge leads from frame 0 while the upper edge trails strictly behind, guaranteeing the
+    // liquid drop stays plump and never pinches thin mid-flight.
+    val first = flowed.within(0f, 0.84f)
+    val last = minOf(first, smoothStep(flowed.within(0.10f, 0.94f)))
+    val wide = smoothStep(flowed.within(0.12f, 0.94f))
+    val top = lerp(ball.top, to.top, if (to.top > ball.top) last else first)
+    val minHeight = lerp(ball.height, to.height, first)
+    val bottom = lerp(ball.bottom, to.bottom, first).coerceAtLeast(top + minHeight)
     return Rect(
         left = lerp(ball.left, to.left, wide),
-        top = lerp(ball.top, to.top, if (to.top > ball.top) last else first),
+        top = top,
         right = lerp(ball.right, to.right, wide),
-        bottom = lerp(ball.bottom, to.bottom, first),
+        bottom = bottom,
     )
 }
 
-private fun Float.within(start: Float, end: Float): Float = ((this - start) / (end - start)).coerceIn(0f, 1f)
+private fun smoothStep(t: Float): Float {
+    val c = t.coerceIn(0f, 1f)
+    return c * c * (3f - 2f * c)
+}
+
+internal fun Float.within(start: Float, end: Float): Float = ((this - start) / (end - start)).coerceIn(0f, 1f)
 
 /** How far the middle of the drop is from the edge; at first it is just hidden behind it. */
 private fun depthOf(out: Float, radius: Float, rest: Float): Float = lerp(-radius, rest, out)
@@ -242,14 +887,23 @@ private fun depthOf(out: Float, radius: Float, rest: Float): Float = lerp(-radiu
 private class Drop(
     private val edge: Float,
     private val center: Float,
+    private val offsetX: Float,
     private val radius: Float,
     private val rest: Float,
     private val out: Float,
     private val torn: Float,
+    private val fastTear: Boolean,
     private val loudness: Float,
     private val phase: Float,
+    private val downProgress: Float,
+    private val leftProgress: Float,
 ) {
-    private val depth = depthOf(if (torn == 0f) out.coerceAtMost(TEARS_AT) else out, radius, rest)
+    private val baseDepth = depthOf(
+        if (torn == 0f && !fastTear) out.coerceAtMost(TEARS_AT) else out,
+        radius,
+        rest,
+    )
+    private val depth = baseDepth - offsetX
     private val tearDepth = depthOf(TEARS_AT, radius, rest)
 
     /** The radius with which the two circles touch each other when the ball is at [tearDepth]. */
@@ -257,19 +911,37 @@ private class Drop(
     private val neck = lerp(
         radius * 1.4f,
         tearNeck,
-        ((depth + radius) / (tearDepth + radius)).coerceIn(0f, 1f),
+        ((baseDepth + radius) / (tearDepth + radius)).coerceIn(0f, 1f),
     )
-    private val apart = sqrt(((radius + neck) * (radius + neck) - (depth - neck) * (depth - neck)).coerceAtLeast(0f))
+    private val apart = sqrt(
+        ((radius + neck) * (radius + neck) - (baseDepth - neck) * (baseDepth - neck)).coerceAtLeast(0f),
+    )
 
-    val ball: Rect get() = Rect(Offset(edge - depth, center), radius)
+    private val stretch = teardropScale(downProgress)
+    private val extraY = (stretch.y - 1f).coerceAtLeast(0f)
+    private val leftPull = leftProgress.coerceIn(0f, 1f) * LEFT_PULL_STRETCH
 
-    fun trace(path: Path) = if (torn == 0f) traceHanging(path) else { traceRemains(path); traceBall(path) }
+    val ball: Rect
+        get() {
+            val cx = edge - depth
+            val rx = radius * stretch.x * (1f + leftPull)
+            val topR = radius * (1f + 0.75f * extraY) / (1f + leftPull * 0.45f)
+            val bottomR = radius * (1f + 1.25f * extraY) / (1f + leftPull * 0.45f)
+            return Rect(cx - rx, center - topR, cx + rx, center + bottomR)
+        }
+
+    fun trace(path: Path) = if (torn == 0f && !fastTear) {
+        traceHanging(path)
+    } else {
+        traceRemains(path)
+        traceBall(path)
+    }
 
     private fun traceHanging(path: Path) {
-        val angle = atan2(apart, depth - neck)
+        val angle = atan2(apart, baseDepth - neck)
         path.moveTo(edge, center - apart)
         arc(path, neck, -apart, neck, PI.toFloat(), angle)
-        arc(path, depth, 0f, radius, angle - PI.toFloat(), PI.toFloat() - angle)
+        arc(path, baseDepth, 0f, radius, angle - PI.toFloat(), PI.toFloat() - angle)
         arc(path, neck, apart, neck, -angle, -PI.toFloat())
         path.close()
     }
@@ -287,7 +959,10 @@ private class Drop(
 
     private fun traceBall(path: Path) = path.trace { ballAt(2 * PI.toFloat() * it) }
 
-    /** The outline of the free ball, from the side of the edge upwards. It trembles with the voice. */
+    /**
+     * The outline of the free ball, from the side of the edge upwards. Trembles with the voice and
+     * pulls into an area-preserving teardrop with the lower half leading under downward drag.
+     */
     fun ballAt(angle: Float): Offset {
         val ripple = sin(2 * angle + phase * 2) * (0.012f + 0.035f * loudness) +
             sin(3 * angle - phase * 3) * (0.008f + 0.03f * loudness)
@@ -295,7 +970,18 @@ private class Drop(
         val fromTip = minOf(angle, 2 * PI.toFloat() - angle) / TIP_ANGLE
         val tip = if (fromTip < 1f) (1f - fromTip) * (1f - fromTip) * (1f - torn.within(0f, 0.9f)) else 0f
         val reach = radius * (1f + torn * (ripple + 0.14f * loudness)) + tip * (tearDepth - radius - tearNeck)
-        return Offset(edge - depth + reach * cos(angle), center - reach * sin(angle))
+
+        val cosA = cos(angle)
+        val sinA = sin(angle)
+        // Lower half (sinA < 0) stretches further like liquid gravity; upper neck tapers softly.
+        val scaleYAtAngle = (1f + extraY * (1f - 0.25f * sinA)) / (1f + leftPull * 0.45f)
+        val leftSideBias = if (cosA < 0f) 1.15f else 0.75f
+        val scaleXAtAngle = stretch.x * (1f - 0.10f * extraY * sinA) * (1f + leftPull * leftSideBias)
+
+        return Offset(
+            edge - depth + reach * cosA * scaleXAtAngle,
+            center - reach * sinA * scaleYAtAngle,
+        )
     }
 
     private fun arc(path: Path, depth: Float, below: Float, radius: Float, from: Float, to: Float) {
@@ -352,15 +1038,15 @@ private inline fun Path.trace(at: (Float) -> Offset) {
  * Where the middle of the side key is on the display's right edge, from its top, measured on a picture
  * of the Galaxy S24 Ultra. Android has a value for it, but Samsung left that at its default.
  */
-private const val SIDE_KEY_CENTER = 0.413f
+internal const val SIDE_KEY_CENTER = 0.413f
 
-private val RADIUS = 30.dp
+internal val ORB_RADIUS = 30.dp
+internal val ORB_REST = 50.dp
 
-/** From the edge to the middle of the drop, when it floats. */
-private val REST = 50.dp
+private val RADIUS = ORB_RADIUS
+private val REST = ORB_REST
 private val BOB = 2.5.dp
 private val TOUCH = 96.dp
-private val SWIPE = 56.dp
 
 /** How far out the drop is when it tears off. */
 private const val TEARS_AT = 0.94f
@@ -368,6 +1054,9 @@ private const val TIP_ANGLE = 0.6f
 private const val ARC_POINTS = 40
 private const val POINTS = 320
 private const val TEAR_MS = 280
+private const val FAST_TEAR_MS = 110
 private const val FLOAT_MS = 3_200
-private const val FLOW_MS = 640
-private val Falling = CubicBezierEasing(0.35f, 0f, 0.1f, 1f)
+private const val FLICK_EXPAND_MS = 155
+private const val MIN_FLIGHT_DISTANCE_PX = 180f
+private const val MAX_LAUNCH_VELOCITY = 3.2f
+private const val LEFT_PULL_STRETCH = 0.14f
