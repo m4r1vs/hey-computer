@@ -3253,7 +3253,9 @@
 
     const widgetsWrap = el("div", "turn-widgets");
     const widgets = Array.isArray(turn.widgets) ? turn.widgets : [];
-    if (window.HCWidgets && typeof window.HCWidgets.renderWidget === "function") {
+    if (window.HCWidgets && typeof window.HCWidgets.mountTurnWidgets === "function") {
+      window.HCWidgets.mountTurnWidgets(body, widgetsWrap, widgets);
+    } else if (window.HCWidgets && typeof window.HCWidgets.renderWidget === "function") {
       widgets.forEach(function (w) {
         widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
       });
@@ -5102,10 +5104,18 @@
 
       if (Array.isArray(ev.widgets) && window.HCWidgets) {
         t.widgets = ev.widgets;
-        activeStreamRef.refs.widgetsWrap.innerHTML = "";
-        ev.widgets.forEach(function (w) {
-          activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
-        });
+        if (typeof window.HCWidgets.mountTurnWidgets === "function") {
+          window.HCWidgets.mountTurnWidgets(
+            activeStreamRef.refs.body,
+            activeStreamRef.refs.widgetsWrap,
+            ev.widgets
+          );
+        } else {
+          activeStreamRef.refs.widgetsWrap.innerHTML = "";
+          ev.widgets.forEach(function (w) {
+            activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
+          });
+        }
       }
       renderTurnActivityLog(activeStreamRef.refs.activityWrap, t.statusNotes, {
         thinking: isTurnActivelyThinking(t)
@@ -5606,6 +5616,19 @@
         if (ref.pendingHtml !== null && ref.pendingHtml !== undefined) {
           replaceBodyHtml(ref.refs.body, ref.pendingHtml);
           ref.pendingHtml = null;
+          if (
+            window.HCWidgets &&
+            typeof window.HCWidgets.mountTurnWidgets === "function" &&
+            Array.isArray(ref.turn.widgets) &&
+            ref.turn.widgets.length > 0 &&
+            ref.refs.body.querySelector(".widget-slot")
+          ) {
+            window.HCWidgets.mountTurnWidgets(
+              ref.refs.body,
+              ref.refs.widgetsWrap,
+              ref.turn.widgets
+            );
+          }
         }
       });
     }
@@ -5615,15 +5638,20 @@
     if (!activeStreamRef || !window.HCWidgets) return;
     if (Array.isArray(ev.widgets)) {
       activeStreamRef.turn.widgets = ev.widgets;
-      activeStreamRef.refs.widgetsWrap.innerHTML = "";
-      ev.widgets.forEach(function (w) {
-        activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
-      });
     } else if (ev.widget) {
       activeStreamRef.turn.widgets.push(ev.widget);
-      activeStreamRef.refs.widgetsWrap.appendChild(
-        window.HCWidgets.renderWidget(ev.widget)
+    }
+    if (typeof window.HCWidgets.mountTurnWidgets === "function") {
+      window.HCWidgets.mountTurnWidgets(
+        activeStreamRef.refs.body,
+        activeStreamRef.refs.widgetsWrap,
+        activeStreamRef.turn.widgets
       );
+    } else {
+      activeStreamRef.refs.widgetsWrap.innerHTML = "";
+      activeStreamRef.turn.widgets.forEach(function (w) {
+        activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
+      });
     }
     updateActivatedDayPlanDates(null);
   }
@@ -5729,12 +5757,22 @@
     }
     hydrateTurnContent(activeStreamRef.refs.body, activeStreamRef.turn.id);
 
-    if (Array.isArray(ev.widgets) && window.HCWidgets) {
+    if (Array.isArray(ev.widgets)) {
       activeStreamRef.turn.widgets = ev.widgets;
-      activeStreamRef.refs.widgetsWrap.innerHTML = "";
-      ev.widgets.forEach(function (w) {
-        activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
-      });
+    }
+    if (window.HCWidgets && Array.isArray(activeStreamRef.turn.widgets)) {
+      if (typeof window.HCWidgets.mountTurnWidgets === "function") {
+        window.HCWidgets.mountTurnWidgets(
+          activeStreamRef.refs.body,
+          activeStreamRef.refs.widgetsWrap,
+          activeStreamRef.turn.widgets
+        );
+      } else {
+        activeStreamRef.refs.widgetsWrap.innerHTML = "";
+        activeStreamRef.turn.widgets.forEach(function (w) {
+          activeStreamRef.refs.widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
+        });
+      }
     }
 
     activeStreamRef.turn.toolCalls = normalizeProvenance(activeStreamRef.turn);
@@ -6932,14 +6970,23 @@
 
   function captureStaticWidgetHtml(cardEl) {
     if (!cardEl) return null;
-    const wrap = cardEl.querySelector(".turn-widgets");
-    if (!wrap || !wrap.innerHTML || !wrap.innerHTML.trim()) return null;
-    const clone = wrap.cloneNode(true);
-    const forbidden = clone.querySelectorAll("script, iframe, object, embed");
+    const inlineWidgets = cardEl.querySelectorAll(".turn-body .widget-slot > .hc-widget");
+    const bottomWrap = cardEl.querySelector(".turn-widgets");
+    const bottomWidgets = bottomWrap ? bottomWrap.querySelectorAll(":scope > .hc-widget") : [];
+    if (inlineWidgets.length === 0 && bottomWidgets.length === 0) return null;
+
+    const bucket = document.createElement("div");
+    Array.prototype.forEach.call(inlineWidgets, function (w) {
+      bucket.appendChild(w.cloneNode(true));
+    });
+    Array.prototype.forEach.call(bottomWidgets, function (w) {
+      bucket.appendChild(w.cloneNode(true));
+    });
+    const forbidden = bucket.querySelectorAll("script, iframe, object, embed");
     Array.prototype.forEach.call(forbidden, function (n) {
       if (n.parentNode) n.parentNode.removeChild(n);
     });
-    const allEls = clone.querySelectorAll("*");
+    const allEls = bucket.querySelectorAll("*");
     Array.prototype.forEach.call(allEls, function (node) {
       ["src", "href", "action", "formaction"].forEach(function (attr) {
         const val = node.getAttribute(attr);
@@ -6948,7 +6995,7 @@
         }
       });
     });
-    const html = clone.innerHTML.trim();
+    const html = bucket.innerHTML.trim();
     return html ? html : null;
   }
 

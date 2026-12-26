@@ -243,6 +243,14 @@ pub(crate) fn pair(pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
                 lang,
                 raw: unmark(&raw).unwrap_or(raw),
             }),
+            // Widget slots are only valid at the top level, never inside `<details>`.
+            Piece::WidgetSlot { target } if !open.is_empty() => {
+                out.push(Piece::Event(Event::Start(Tag::Paragraph)));
+                out.push(Piece::Event(Event::Text(
+                    format!("::widget[{target}]").into(),
+                )));
+                out.push(Piece::Event(Event::End(TagEnd::Paragraph)));
+            }
             other => out.push(other),
         }
     }

@@ -387,8 +387,8 @@ body.hide-turn-info .turn-info-strip {
   overflow-wrap: anywhere;
 }
 
-body.drop-cap-enabled .hc-doc-view .markdown-content > p:first-of-type::first-letter,
-.hc-doc-view.always-drop-cap .markdown-content > p:first-of-type::first-letter {
+body.drop-cap-enabled .hc-doc-view .markdown-content:not(.markdown-content-cont) > p:first-of-type::first-letter,
+.hc-doc-view.always-drop-cap .markdown-content:not(.markdown-content-cont) > p:first-of-type::first-letter {
   float: left;
   font-size: 4.5rem;
   line-height: 0.72;

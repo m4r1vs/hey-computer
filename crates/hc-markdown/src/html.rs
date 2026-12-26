@@ -81,6 +81,23 @@ fn render_markdown_inner(
             title,
             id: CowStr::Borrowed(""),
         }),
+        Piece::WidgetSlot { target } => {
+            if interactive {
+                // Close `.markdown-content` around the slot so mounted widgets
+                // never inherit editorial prose typography, and mark subsequent
+                // chunks with `markdown-content-cont` so drop-cap stays on the
+                // first prose block only.
+                Event::Html(
+                    format!(
+                        "</div><div class=\"widget-slot\" data-widget-slot=\"{}\"></div><div class=\"markdown-content markdown-content-cont\">",
+                        escape_html(&target)
+                    )
+                    .into(),
+                )
+            } else {
+                Event::Html("".into())
+            }
+        }
     });
     // A table cannot scroll by itself, so one wider than the page needs a box.
     let events = events.flat_map(|event| match event {
@@ -202,4 +219,66 @@ fn render_code_block(
     format!(
         "<div class=\"code-block\" data-code-index=\"{index}\" data-lang=\"{escaped_lang}\" data-runnable=\"{runnable}\" data-raw=\"{escaped_raw}\">\n  <div class=\"code-toolbar\">\n    <span class=\"code-lang\">{escaped_lang}</span>\n    <button type=\"button\" class=\"code-btn\" data-action=\"copy-code\" title=\"Copy code\">Copy</button>{run_btn}\n  </div>\n  <div class=\"code-body\">\n    {gutter}\n    <pre class=\"shiki-flexoki\"><code>{highlighted}</code></pre>\n  </div>\n  <div class=\"code-output\" hidden></div>\n</div>\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{render_markdown, render_markdown_for_export};
+    use crate::export_text::markdown_to_plain_text;
+    use crate::plain::plain_text;
+    use crate::tree::{Block, parse};
+
+    #[test]
+    fn inline_widget_slot_splits_html_and_strips_from_plain_and_tree() {
+        let md = "# Morning Brief\n\nFirst paragraph.\n\n::widget[album_of_the_day]\n\nSecond paragraph.";
+        let html = render_markdown(md);
+        assert!(
+            html.starts_with("<div class=\"markdown-content\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "</div><div class=\"widget-slot\" data-widget-slot=\"album_of_the_day\"></div><div class=\"markdown-content markdown-content-cont\">"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains("::widget["), "{html}");
+
+        // Static exports, plain notifications, and Android tree strip the slot cleanly.
+        let exp = render_markdown_for_export(md);
+        assert!(
+            !exp.contains("widget-slot") && !exp.contains("::widget["),
+            "{exp}"
+        );
+        assert_eq!(
+            plain_text(md),
+            "Morning Brief\nFirst paragraph.\nSecond paragraph."
+        );
+        assert_eq!(
+            markdown_to_plain_text(md),
+            "Morning Brief\n\nFirst paragraph.\n\nSecond paragraph."
+        );
+        let doc = parse(md);
+        assert_eq!(doc.blocks.len(), 3);
+        assert!(matches!(doc.blocks[0], Block::Heading { .. }));
+        assert!(matches!(doc.blocks[1], Block::Paragraph { .. }));
+        assert!(matches!(doc.blocks[2], Block::Paragraph { .. }));
+    }
+
+    #[test]
+    fn widget_slot_syntax_ignored_in_code_quotes_lists_and_invalid_names() {
+        for md in [
+            "`::widget[album_of_the_day]`",
+            "```\n::widget[album_of_the_day]\n```",
+            "> ::widget[album_of_the_day]",
+            "- ::widget[album_of_the_day]",
+            "<details><summary>S</summary>\n\n::widget[album_of_the_day]\n\n</details>",
+            "::widget[bad name]",
+            "::widget[<script>]",
+            "Before ::widget[album_of_the_day] after",
+        ] {
+            let html = render_markdown(md);
+            assert!(!html.contains("widget-slot"), "{md}\n{html}");
+        }
+    }
 }

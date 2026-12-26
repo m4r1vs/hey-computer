@@ -4,7 +4,7 @@
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-use crate::pieces::{CalloutKind, OPTIONS};
+use crate::pieces::{CalloutKind, OPTIONS, parse_widget_slot};
 
 /// Convert raw Markdown into clean, readable plain text via `pulldown_cmark`
 /// (stripping raw `**`/`#`/backtick clutter while preserving paragraphs,
@@ -126,7 +126,36 @@ impl PlainTextRenderer {
     }
 
     fn render_events(&mut self, events: &[Event<'_>]) {
-        for ev in events {
+        let mut idx = 0usize;
+        while idx < events.len() {
+            let ev = &events[idx];
+            if matches!(ev, Event::Start(Tag::Paragraph))
+                && self.list_stack.is_empty()
+                && self.blockquote_stack.is_empty()
+                && self.table.is_none()
+            {
+                let mut j = idx + 1;
+                let mut text_buf = String::new();
+                let mut text_only = true;
+                while j < events.len() {
+                    match &events[j] {
+                        Event::End(TagEnd::Paragraph) => break,
+                        Event::Text(t) => text_buf.push_str(t),
+                        _ => {
+                            text_only = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if text_only
+                    && matches!(events.get(j), Some(Event::End(TagEnd::Paragraph)))
+                    && parse_widget_slot(&text_buf).is_some()
+                {
+                    idx = j + 1;
+                    continue;
+                }
+            }
             match ev {
                 Event::Start(Tag::Paragraph) => {
                     if let Some(has_content) = self.item_has_content_stack.last_mut() {
@@ -432,6 +461,7 @@ impl PlainTextRenderer {
                 }
                 _ => {}
             }
+            idx += 1;
         }
     }
 

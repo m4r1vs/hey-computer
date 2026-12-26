@@ -49,6 +49,26 @@ pub(crate) enum Piece<'a> {
         target: ImageTarget,
         title: CowStr<'a>,
     },
+    /// Standalone top-level `::widget[<id-or-kind>]` slot for inline widget mounting.
+    WidgetSlot {
+        target: String,
+    },
+}
+
+/// Recognize a standalone `::widget[<target>]` placeholder line.
+/// `<target>` matches a widget `id` or `kind` (`1..=64` ASCII `[A-Za-z0-9_-]`).
+pub(crate) fn parse_widget_slot(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix("::widget[")?.strip_suffix(']')?.trim();
+    if inner.is_empty()
+        || inner.len() > 64
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(inner.to_string())
 }
 
 pub(crate) struct ImageTarget {
@@ -66,11 +86,40 @@ pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
     let events: Vec<Event<'_>> = Parser::new_ext(safe_md, OPTIONS).collect();
     let mut out: Vec<Piece<'_>> = Vec::with_capacity(events.len());
     let mut quote_is_callout: Vec<bool> = Vec::new();
+    let mut container_depth: usize = 0;
 
     let mut i = 0usize;
     while i < events.len() {
         match &events[i] {
+            Event::Start(Tag::Paragraph) if container_depth == 0 => {
+                // Only match a standalone top-level paragraph containing pure text
+                // (never inline code, links, emphasis, or nested containers).
+                let mut j = i + 1;
+                let mut text_buf = String::new();
+                let mut text_only = true;
+                while j < events.len() {
+                    match &events[j] {
+                        Event::End(TagEnd::Paragraph) => break,
+                        Event::Text(t) => text_buf.push_str(t),
+                        _ => {
+                            text_only = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if text_only
+                    && matches!(events.get(j), Some(Event::End(TagEnd::Paragraph)))
+                    && let Some(target) = parse_widget_slot(&text_buf)
+                {
+                    out.push(Piece::WidgetSlot { target });
+                    i = j + 1;
+                    continue;
+                }
+                out.push(Piece::Event(events[i].clone()));
+            }
             Event::Start(Tag::BlockQuote(gfm_kind)) => {
+                container_depth += 1;
                 i += 1;
                 // Fallback for `[!NOTE]` written on the same line as body text.
                 let manual = match gfm_kind {
@@ -91,11 +140,22 @@ pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
                 continue;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
+                container_depth = container_depth.saturating_sub(1);
                 out.push(if quote_is_callout.pop().unwrap_or(false) {
                     Piece::CalloutEnd
                 } else {
                     Piece::Event(Event::End(TagEnd::BlockQuote(None)))
                 });
+            }
+            Event::Start(Tag::List(_) | Tag::Item | Tag::Table(_) | Tag::FootnoteDefinition(_)) => {
+                container_depth += 1;
+                out.push(Piece::Event(events[i].clone()));
+            }
+            Event::End(
+                TagEnd::List(_) | TagEnd::Item | TagEnd::Table | TagEnd::FootnoteDefinition,
+            ) => {
+                container_depth = container_depth.saturating_sub(1);
+                out.push(Piece::Event(events[i].clone()));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 let lang = match kind {
