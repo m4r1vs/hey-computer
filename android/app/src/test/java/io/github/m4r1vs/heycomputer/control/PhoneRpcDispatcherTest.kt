@@ -503,6 +503,151 @@ class PhoneRpcDispatcherTest {
         assertFalse(match(tree, null, listOf("DESCEND"), null, "com.android.chrome", null))
     }
 
+    @Test
+    fun denseListTreePruningCollapsesWrappersAndDuplicateLabels() {
+        fun node(
+            idx: Int,
+            viewId: String? = null,
+            cls: String = "android.widget.LinearLayout",
+            text: String? = null,
+            desc: String? = null,
+            left: Int = 0,
+            top: Int = 520,
+            right: Int = 1440,
+            bottom: Int = 772,
+            click: Boolean = false,
+            longClick: Boolean = false,
+            scroll: Boolean = false,
+        ) = io.github.m4r1vs.heycomputer.accessibility.UiNodeSnapshot(
+            index = idx,
+            viewId = viewId,
+            className = cls,
+            text = text,
+            contentDesc = desc,
+            hintText = null,
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            clickable = click,
+            longClickable = longClick,
+            editable = false,
+            scrollable = scroll,
+            checked = null,
+            checkable = false,
+            focused = false,
+            enabled = true,
+        )
+
+        // Synthetic 8-node Instagram row: outer LinearLayout + same-bounds #follow_list_container,
+        // FrameLayout avatar + duplicate-desc ImageView, username, subtitle, button, options icon.
+        val candidates = listOf(
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(0, click = true),
+                parentIdx = null,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(1, viewId = "com.instagram.android:id/follow_list_container", click = true),
+                parentIdx = 0,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(2, viewId = "com.instagram.android:id/follow_list_user_imageview", cls = "android.widget.FrameLayout", desc = "Profile photo", left = 56, top = 530, right = 287, bottom = 761, click = true, longClick = true),
+                parentIdx = 1,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(3, viewId = "com.instagram.android:id/follow_list_user_imageview", cls = "android.widget.ImageView", desc = "Profile photo", left = 73, top = 547, right = 269, bottom = 743),
+                parentIdx = 2,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(4, viewId = "com.instagram.android:id/follow_list_username", cls = "android.widget.TextView", text = "alice", left = 329, top = 583, right = 643, bottom = 639),
+                parentIdx = 1,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(5, viewId = "com.instagram.android:id/follow_list_subtitle", cls = "android.widget.TextView", text = "Alice", left = 329, top = 639, right = 439, bottom = 695),
+                parentIdx = 1,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(6, viewId = "com.instagram.android:id/follow_list_row_large_follow_button", cls = "android.widget.TextView", text = "Following", desc = "Following alice", left = 908, top = 590, right = 1300, bottom = 702, click = true),
+                parentIdx = 1,
+            ),
+            io.github.m4r1vs.heycomputer.accessibility.TreeCandidate(
+                node(7, cls = "android.widget.ImageView", desc = "Options", left = 1300, top = 576, right = 1440, bottom = 716, click = true),
+                parentIdx = 1,
+            ),
+        )
+
+        val (pruned, truncated) = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.pruneCandidates(
+            candidates,
+            limit = 120,
+        )
+        assertFalse(truncated)
+        // Dropped outer wrapper (merged #follow_list_container onto index 0) and duplicate avatar ImageView.
+        assertEquals(6, pruned.size)
+        assertEquals("com.instagram.android:id/follow_list_container", pruned[0].snapshot.viewId)
+        assertTrue(pruned[0].snapshot.clickable)
+        assertEquals("Profile photo", pruned[1].snapshot.contentDesc)
+        assertEquals("alice", pruned[2].snapshot.text)
+        assertEquals("Alice", pruned[3].snapshot.text)
+        assertEquals("Following", pruned[4].snapshot.text)
+        assertEquals("Options", pruned[5].snapshot.contentDesc)
+    }
+
+    @Test
+    fun scrollCollectMergesUpgradesPartialRowsAndStopsAtMarker() {
+        val collected = mutableListOf<List<String>>()
+        val seen = HashSet<List<String>>()
+
+        // Screen 1 ends with a clipped partial row `["charlie", "Follow Back"]` (subtitle clipped off bottom).
+        val added1 = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.mergeCollectedRows(
+            collected,
+            seen,
+            listOf(
+                listOf("alice", "Alice", "Following"),
+                listOf("bob", "Bob", "Following"),
+                listOf("charlie", "Follow Back"),
+            ),
+        )
+        assertEquals(3, added1)
+
+        // Screen 2 starts with clipped top fragment `["Bob", "Following"]` and lone `"Following"` (both ignored),
+        // upgrades `["charlie", "Follow Back"]` in place, and adds `dave`.
+        val added2 = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.mergeCollectedRows(
+            collected,
+            seen,
+            listOf(
+                listOf("Bob", "Following"),
+                listOf("Following"),
+                listOf("charlie", "Charlie", "Follow Back"),
+                listOf("dave", "Dave", "Following"),
+            ),
+        )
+        assertEquals(2, added2)
+        assertEquals(
+            listOf(
+                listOf("alice", "Alice", "Following"),
+                listOf("bob", "Bob", "Following"),
+                listOf("charlie", "Charlie", "Follow Back"),
+                listOf("dave", "Dave", "Following"),
+            ),
+            collected,
+        )
+
+        // Flat row clustering groups stacked left-column lines + right-column badge in reading order
+        // and stops cleanly before stopWhenText marker.
+        val (flatRows, hitMarker) = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.clusterFlatNodesIntoRows(
+            listOf(
+                io.github.m4r1vs.heycomputer.accessibility.FlatTextEntry(100, 140, 20, "eve"),
+                io.github.m4r1vs.heycomputer.accessibility.FlatTextEntry(137, 175, 20, "Eve Display"),
+                io.github.m4r1vs.heycomputer.accessibility.FlatTextEntry(110, 165, 400, "Following"),
+                io.github.m4r1vs.heycomputer.accessibility.FlatTextEntry(240, 280, 20, "Suggested for you"),
+                io.github.m4r1vs.heycomputer.accessibility.FlatTextEntry(340, 380, 20, "stranger"),
+            ),
+            stopWhenText = "suggested for you",
+        )
+        assertTrue(hitMarker)
+        assertEquals(listOf(listOf("eve", "Eve Display", "Following")), flatRows)
+    }
+
     private fun monitor(scope: CoroutineScope) = PhoneControlMonitor(
         scope = scope,
         follow = { emptyFlow() },
@@ -542,6 +687,14 @@ class PhoneRpcDispatcherTest {
                 runStep(step) {}
             }
             return NodeRpcResult.PhoneJson(buildJsonObject { put("ok", true) })
+        }
+
+        override suspend fun handleUiScrollCollect(
+            action: PhoneUiAction.ScrollCollect,
+            isStopped: () -> Boolean,
+        ): NodeRpcResult {
+            calls += "ui_scroll_collect:${action.maxSwipes ?: 20}"
+            return NodeRpcResult.PhoneJson(buildJsonObject { put("scroll_collect", true) })
         }
 
         override suspend fun handleClipboardCopy(text: String): NodeRpcResult {

@@ -2468,6 +2468,44 @@ pub enum PhoneUiAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_ms: Option<u32>,
     },
+    /// Scroll through a list container on the phone, collecting and deduplicating
+    /// visible rows across swipes in a single RPC.
+    ScrollCollect {
+        /// Optional node index of the scrollable container from the last
+        /// `capture_tree`. When omitted, auto-selects the innermost visible
+        /// scrollable container matching `direction`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        /// Scroll direction (`down` default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<ScrollDirection>,
+        /// Maximum swipes to perform (`1..=40`, default `20`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_swipes: Option<u8>,
+        /// Fraction of container height/width to swipe per step (`25..=85`,
+        /// default `65` for ~35% overlap).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swipe_percent: Option<u8>,
+        /// Settle delay after each swipe in milliseconds (`100..=3000`, default `350`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settle_ms: Option<u32>,
+        /// Stop after this many consecutive swipes add zero new rows (`1..=5`,
+        /// default `2`, with one automatic pagination wiggle-retry first).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_on_unchanged: Option<u8>,
+        /// Stop immediately (excluding rows at/after this marker) when any row
+        /// contains this case-insensitive substring (e.g. `"Suggested for you"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_when_text: Option<String>,
+        /// Optional resource-ID suffixes (e.g. `["follow_list_username",
+        /// "follow_list_subtitle"]`) to extract as columns per row. When omitted,
+        /// extracts all distinct visible text nodes per row in reading order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_ids: Option<Vec<String>>,
+        /// Include the final compact UI tree in the response (default `false`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_tree: Option<bool>,
+    },
 }
 
 /// Typed capability RPC issued by the server to a connected host or mobile node.
@@ -5030,6 +5068,20 @@ mod tests {
                 stop_on_error: Some(true),
                 return_tree: Some(true),
                 settle_ms: Some(150),
+            },
+            PhoneUiAction::ScrollCollect {
+                index: Some(8),
+                direction: Some(ScrollDirection::Down),
+                max_swipes: Some(25),
+                swipe_percent: Some(65),
+                settle_ms: Some(350),
+                stop_on_unchanged: Some(2),
+                stop_when_text: Some("Suggested for you".to_string()),
+                view_ids: Some(vec![
+                    "follow_list_username".to_string(),
+                    "follow_list_subtitle".to_string(),
+                ]),
+                return_tree: Some(false),
             },
         ];
         for action in ui_actions {

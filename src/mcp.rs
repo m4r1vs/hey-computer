@@ -1332,11 +1332,15 @@ fn parse_action<T: serde::de::DeserializeOwned>(
     args: &Value,
     tool_name: &str,
 ) -> std::result::Result<T, String> {
-    let raw = args
-        .get("action")
-        .ok_or_else(|| format!("missing object field `action` for `{tool_name}`"))?;
+    let raw = args.get("action").ok_or_else(|| {
+        format!(
+            "missing object field `action` for `{tool_name}` (wrap parameters inside `\"action\": {{\"op\": ...}}`)"
+        )
+    })?;
     if !raw.is_object() {
-        return Err(format!("`action` for `{tool_name}` must be a JSON object"));
+        return Err(format!(
+            "`action` for `{tool_name}` must be a JSON object (e.g. `\"action\": {{\"op\": ...}}`)"
+        ));
     }
     serde_json::from_value(raw.clone())
         .map_err(|e| format!("invalid `action` for `{tool_name}`: {e}"))
@@ -1693,6 +1697,17 @@ fn validate_wait_for_ui(
     ))
 }
 
+const MAX_SCROLL_COLLECT_SWIPES: u8 = 40;
+const MIN_SCROLL_COLLECT_SWIPE_PERCENT: u8 = 25;
+const MAX_SCROLL_COLLECT_SWIPE_PERCENT: u8 = 85;
+const MIN_SCROLL_COLLECT_SETTLE_MS: u32 = 100;
+const MAX_SCROLL_COLLECT_SETTLE_MS: u32 = 3_000;
+const MAX_SCROLL_COLLECT_UNCHANGED: u8 = 5;
+const MAX_SCROLL_COLLECT_VIEW_IDS: usize = 12;
+const MAX_SCROLL_COLLECT_INLINE_ROWS: usize = 30;
+const MAX_SCROLL_COLLECT_INLINE_BYTES: usize = 3_000;
+const SCROLL_COLLECT_PREVIEW_EDGE: usize = 8;
+
 fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String> {
     match action {
         PhoneUiAction::ClickNode { settle_ms, .. }
@@ -1781,6 +1796,70 @@ fn validate_ui_action(action: &PhoneUiAction) -> std::result::Result<(), String>
                 ));
             }
             validate_settle_ms(*settle_ms)
+        }
+        PhoneUiAction::ScrollCollect {
+            max_swipes,
+            swipe_percent,
+            settle_ms,
+            stop_on_unchanged,
+            stop_when_text,
+            view_ids,
+            ..
+        } => {
+            if let Some(n) = max_swipes
+                && !(1..=MAX_SCROLL_COLLECT_SWIPES).contains(n)
+            {
+                return Err(format!(
+                    "`max_swipes` must be between 1 and {MAX_SCROLL_COLLECT_SWIPES}"
+                ));
+            }
+            if let Some(pct) = swipe_percent
+                && !(MIN_SCROLL_COLLECT_SWIPE_PERCENT..=MAX_SCROLL_COLLECT_SWIPE_PERCENT)
+                    .contains(pct)
+            {
+                return Err(format!(
+                    "`swipe_percent` must be between {MIN_SCROLL_COLLECT_SWIPE_PERCENT} and {MAX_SCROLL_COLLECT_SWIPE_PERCENT}"
+                ));
+            }
+            if let Some(ms) = settle_ms
+                && !(MIN_SCROLL_COLLECT_SETTLE_MS..=MAX_SCROLL_COLLECT_SETTLE_MS).contains(ms)
+            {
+                return Err(format!(
+                    "`settle_ms` must be between {MIN_SCROLL_COLLECT_SETTLE_MS} and {MAX_SCROLL_COLLECT_SETTLE_MS}"
+                ));
+            }
+            if let Some(u) = stop_on_unchanged
+                && !(1..=MAX_SCROLL_COLLECT_UNCHANGED).contains(u)
+            {
+                return Err(format!(
+                    "`stop_on_unchanged` must be between 1 and {MAX_SCROLL_COLLECT_UNCHANGED}"
+                ));
+            }
+            if let Some(marker) = stop_when_text {
+                let trimmed = marker.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > MAX_WAIT_FOR_UI_NEEDLE_CHARS {
+                    return Err(format!(
+                        "`stop_when_text` must be non-empty and at most {MAX_WAIT_FOR_UI_NEEDLE_CHARS} characters"
+                    ));
+                }
+            }
+            if let Some(ids) = view_ids {
+                if ids.is_empty() || ids.len() > MAX_SCROLL_COLLECT_VIEW_IDS {
+                    return Err(format!(
+                        "`view_ids` must contain between 1 and {MAX_SCROLL_COLLECT_VIEW_IDS} entries"
+                    ));
+                }
+                for id in ids {
+                    let trimmed = id.trim();
+                    if trimmed.is_empty() || trimmed.chars().count() > MAX_WAIT_FOR_UI_NEEDLE_CHARS
+                    {
+                        return Err(format!(
+                            "`view_ids` entries must be non-empty and at most {MAX_WAIT_FOR_UI_NEEDLE_CHARS} characters"
+                        ));
+                    }
+                }
+            }
+            Ok(())
         }
         PhoneUiAction::CaptureTree { .. } => Ok(()),
     }
@@ -2020,6 +2099,132 @@ fn save_phone_screenshot(
         );
     }
     Ok(payload)
+}
+
+fn sanitize_tsv_cell(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut last_space = false;
+    for ch in cell.trim().chars() {
+        if matches!(ch, '\t' | '\r' | '\n') || ch.is_control() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Format a `phone_ui` `scroll_collect` payload, persisting non-empty collected
+/// rows to a `0600` TSV file in `artifacts_dir` and returning either all rows
+/// inline (for small lists) or a compact head/tail preview plus `artifact_path`.
+fn format_scroll_collect_result(
+    artifacts_dir: &Path,
+    device_name: &str,
+    data: &Value,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let obj = data
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("scroll_collect payload is not a JSON object"))?;
+    let pkg = obj
+        .get("package_name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let swipes = obj.get("swipes").and_then(Value::as_u64).unwrap_or(0);
+    let reached_end = obj
+        .get("reached_end")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reason = obj
+        .get("stopped_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    let mut rows: Vec<String> = Vec::new();
+    if let Some(items) = obj.get("items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(cols) = item.as_array() {
+                let line = cols
+                    .iter()
+                    .map(|c| c.as_str().map(sanitize_tsv_cell).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\t");
+                if !line.trim().is_empty() {
+                    rows.push(line);
+                }
+            } else if let Some(s) = item.as_str() {
+                let clean = sanitize_tsv_cell(s);
+                if !clean.is_empty() {
+                    rows.push(clean);
+                }
+            }
+        }
+    }
+
+    let tsv = if rows.is_empty() {
+        String::new()
+    } else {
+        let mut buf = rows.join("\n");
+        buf.push('\n');
+        buf
+    };
+
+    let artifact_path = if !rows.is_empty() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let path = artifacts_dir.join(format!(
+            "phone-collect-{}-{}.tsv",
+            sanitize_file_name_part(device_name, 24),
+            &id[..12],
+        ));
+        crate::memory::atomic_write_0600(&path, tsv.as_bytes())?;
+        Some(path)
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(512);
+    let _ = write!(
+        out,
+        "device={device_name} scroll_collect pkg={pkg} items={} swipes={swipes} reached_end={reached_end} reason={reason}",
+        rows.len()
+    );
+    if let Some(path) = &artifact_path {
+        let _ = write!(out, " artifact_path={}", path.display());
+    }
+
+    if rows.len() <= MAX_SCROLL_COLLECT_INLINE_ROWS && tsv.len() <= MAX_SCROLL_COLLECT_INLINE_BYTES
+    {
+        for (i, row) in rows.iter().enumerate() {
+            let _ = write!(out, "\n{}. {row}", i + 1);
+        }
+    } else {
+        let omitted = rows.len().saturating_sub(SCROLL_COLLECT_PREVIEW_EDGE * 2);
+        let _ = write!(
+            out,
+            "\npreview (first {SCROLL_COLLECT_PREVIEW_EDGE} / last {SCROLL_COLLECT_PREVIEW_EDGE} of {}; read artifact_path or use shell awk/comm for full TSV):",
+            rows.len()
+        );
+        for (i, row) in rows.iter().take(SCROLL_COLLECT_PREVIEW_EDGE).enumerate() {
+            let _ = write!(out, "\n{}. {row}", i + 1);
+        }
+        let _ = write!(out, "\n... ({omitted} more rows in artifact_path) ...");
+        let start_tail = rows.len().saturating_sub(SCROLL_COLLECT_PREVIEW_EDGE);
+        for (offset, row) in rows[start_tail..].iter().enumerate() {
+            let _ = write!(out, "\n{}. {row}", start_tail + offset + 1);
+        }
+    }
+
+    if let Some(tree_obj) = obj.get("tree").and_then(Value::as_object)
+        && let Some(tree) = format_compact_phone_tree(tree_obj)
+    {
+        out.push('\n');
+        out.push_str(&tree);
+    }
+    Ok(out)
 }
 
 /// Format an Android accessibility tree JSON payload into a compact, lossless
@@ -2594,7 +2799,20 @@ async fn execute_hosts_call(socket: Option<&Path>, call: HostsToolCall) -> Value
             device_name,
             data,
         } => {
-            if let Some(compact) = format_phone_ui_result(&device_name, &data) {
+            if data.get("scroll_collect") == Some(&Value::Bool(true)) {
+                let formatted = tokio::task::spawn_blocking(move || {
+                    format_scroll_collect_result(&hosts_artifacts_dir()?, &device_name, &data)
+                })
+                .await
+                .context("storing phone scroll_collect artifact")
+                .and_then(|res| res);
+                match formatted {
+                    Ok(text) => json!({
+                        "content": [{ "type": "text", "text": text }],
+                    }),
+                    Err(e) => mcp_error_result(format!("{e:#}")),
+                }
+            } else if let Some(compact) = format_phone_ui_result(&device_name, &data) {
                 json!({
                     "content": [{ "type": "text", "text": compact }],
                 })
@@ -2886,7 +3104,7 @@ fn hosts_tool_schemas() -> Value {
         },
         {
             "name": "phone_ui",
-            "description": "Inspect the accessibility UI tree (returned in compact text with @cx,cy centers and ime=true/false) or execute single/batched UI actions (tap_node, click_node, set_text, scroll_node, tap, swipe, global_action, hide_keyboard, wait_ms, wait_for_ui, batch) on a connected phone. Prefer `capture_tree` with default `include_non_interactive: false`, `tap_node` for WebView/browser buttons, `batch` with `wait_for_ui` (`text_any`, `text_absent`, `ime_visible`) instead of blind `wait_ms` sleeps, and `swipe` over `scroll_node` in browsers. Never pass `op: \"screenshot\"` here — use `phone_screenshot` instead (interactive human threads only).",
+            "description": "Inspect the accessibility UI tree (returned in compact text with @cx,cy centers and ime=true/false) or execute single/batched UI actions (tap_node, click_node, set_text, scroll_node, tap, swipe, global_action, hide_keyboard, wait_ms, wait_for_ui, batch, scroll_collect) on a connected phone. Prefer `capture_tree` with default `include_non_interactive: false`, `tap_node` for WebView/browser buttons, `batch` with `wait_for_ui` (`text_any`, `text_absent`, `ime_visible`) instead of blind `wait_ms` sleeps, `scroll_collect` for reading/harvesting multi-screen lists (saves a `.tsv` artifact), and `swipe` over `scroll_node` in browsers or RecyclerViews. Never pass `op: \"screenshot\"` here — use `phone_screenshot` instead (interactive human threads only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -6831,6 +7049,14 @@ mod tests {
                         "action",
                         json!({ "op": "wait_for_ui", "text_any": ["OK", "Done"], "ime_visible": false }),
                     ),
+                    (
+                        "action",
+                        json!({
+                            "op": "scroll_collect",
+                            "max_swipes": 15,
+                            "stop_when_text": "Suggested for you"
+                        }),
+                    ),
                     ("caller_turn_id", json!(8)),
                     ("caller_turn_id", absent.clone()),
                 ],
@@ -7449,5 +7675,121 @@ mod tests {
             )
             .is_ok()
         );
+
+        // Missing or non-object `action` hints to wrap `op` inside `"action": {...}`.
+        let flat_err =
+            parse_hosts_tool_args("phone_ui", &json!({ "op": "capture_tree" })).unwrap_err();
+        assert!(flat_err.contains("\"action\": {\"op\""));
+        let str_err =
+            parse_hosts_tool_args("phone_device", &json!({ "action": "launch_app" })).unwrap_err();
+        assert!(str_err.contains("\"action\": {\"op\""));
+
+        // scroll_collect bounds validation.
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "scroll_collect", "max_swipes": 0 } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "scroll_collect", "max_swipes": 41 } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "scroll_collect", "swipe_percent": 20 } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "scroll_collect", "view_ids": [] } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({
+                    "action": {
+                        "op": "scroll_collect",
+                        "max_swipes": 25,
+                        "swipe_percent": 65,
+                        "settle_ms": 350,
+                        "stop_on_unchanged": 2,
+                        "stop_when_text": "Suggested for you",
+                        "view_ids": ["follow_list_username", "follow_list_subtitle"]
+                    }
+                })
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn phone_scroll_collect_saves_tsv_artifact_and_previews_large_lists() {
+        let dir = std::env::temp_dir().join(format!(
+            "hc-phone-collect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Small list: saved to TSV artifact AND rendered completely inline.
+        let small = json!({
+            "scroll_collect": true,
+            "package_name": "com.instagram.android",
+            "items": [
+                ["alice", "Alice\tSmith", "Following"],
+                ["bob", "Bob\nJones", "Follow Back"]
+            ],
+            "item_count": 2,
+            "swipes": 1,
+            "reached_end": true,
+            "stopped_reason": "end_of_list"
+        });
+        let small_out = format_scroll_collect_result(&dir, "Marius' Phone", &small).unwrap();
+        assert!(small_out.contains("items=2 swipes=1 reached_end=true reason=end_of_list"));
+        assert!(small_out.contains("artifact_path="));
+        assert!(small_out.contains("1. alice\tAlice Smith\tFollowing"));
+        assert!(small_out.contains("2. bob\tBob Jones\tFollow Back"));
+
+        // Large list (> 30 rows): saved to TSV artifact, compact first-8/last-8 preview.
+        let many_items: Vec<Value> = (1..=45)
+            .map(|i| json!([format!("user_{i}"), format!("User {i}"), "Following"]))
+            .collect();
+        let large = json!({
+            "scroll_collect": true,
+            "package_name": "com.instagram.android",
+            "items": many_items,
+            "item_count": 45,
+            "swipes": 6,
+            "reached_end": false,
+            "stopped_reason": "max_swipes"
+        });
+        let large_out = format_scroll_collect_result(&dir, "Marius' Phone", &large).unwrap();
+        assert!(large_out.contains("items=45 swipes=6 reached_end=false reason=max_swipes"));
+        assert!(large_out.contains("... (29 more rows in artifact_path) ..."));
+        assert!(large_out.contains("1. user_1\tUser 1\tFollowing"));
+        assert!(large_out.contains("45. user_45\tUser 45\tFollowing"));
+        assert!(!large_out.contains("20. user_20"));
+
+        let path_str = large_out
+            .split("artifact_path=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let saved = std::fs::read_to_string(path_str).unwrap();
+        assert_eq!(saved.lines().count(), 45);
+        assert!(saved.contains("user_20\tUser 20\tFollowing"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

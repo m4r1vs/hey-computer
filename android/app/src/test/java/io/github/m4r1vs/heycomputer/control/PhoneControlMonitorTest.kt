@@ -127,6 +127,9 @@ class PhoneControlMonitorTest {
         assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.GlobalAction(PhoneGlobalAction.BACK)))
         assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.TapNode(index = 4)))
         assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.HideKeyboard()))
+        assertEquals(PhoneControlMonitor.LOOK_AHEAD_MS, waited(PhoneUiAction.ScrollCollect(maxSwipes = 10)))
+        assertEquals(PhoneDeed.SCROLLING, monitor.deed)
+        assertEquals(ScrollDirection.DOWN, monitor.control.value?.direction)
         assertEquals(0L, waited(PhoneUiAction.WaitMs(ms = 100)))
 
         suspend fun waitedStep(step: PhoneUiStep): Long {

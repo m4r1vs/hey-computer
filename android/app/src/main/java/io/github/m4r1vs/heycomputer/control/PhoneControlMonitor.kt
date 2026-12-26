@@ -199,7 +199,7 @@ class PhoneControlMonitor(
         is PhoneUiAction.CaptureTree, is PhoneUiAction.Screenshot, is PhoneUiAction.WaitForUi -> PhoneDeed.LOOKING
         is PhoneUiAction.ClickNode, is PhoneUiAction.TapNode, is PhoneUiAction.Tap -> PhoneDeed.TAPPING
         is PhoneUiAction.SetText -> PhoneDeed.TYPING
-        is PhoneUiAction.ScrollNode, is PhoneUiAction.Swipe -> PhoneDeed.SCROLLING
+        is PhoneUiAction.ScrollNode, is PhoneUiAction.Swipe, is PhoneUiAction.ScrollCollect -> PhoneDeed.SCROLLING
         is PhoneUiAction.HideKeyboard -> PhoneDeed.NAVIGATING
         is PhoneUiAction.WaitMs -> null
         is PhoneUiAction.Batch -> steps.firstNotNullOfOrNull { it.deed() }
@@ -231,6 +231,12 @@ class PhoneControlMonitor(
 
         is PhoneUiAction.ScrollNode ->
             copy(target = action.index?.let(centerOfNode), direction = action.direction)
+
+        is PhoneUiAction.ScrollCollect ->
+            copy(
+                target = action.index?.let(centerOfNode),
+                direction = action.direction ?: ScrollDirection.DOWN,
+            )
 
         is PhoneUiAction.Swipe -> copy(
             target = ScreenPoint(action.startX.toFloat(), action.startY.toFloat()),

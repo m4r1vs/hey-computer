@@ -1187,6 +1187,18 @@ class OpenApiContractTest {
                 returnTree = true,
                 settleMs = 150,
             ),
+            "scroll_collect minimal" to PhoneUiAction.ScrollCollect(),
+            "scroll_collect maximal" to PhoneUiAction.ScrollCollect(
+                index = 8,
+                direction = ScrollDirection.DOWN,
+                maxSwipes = 25,
+                swipePercent = 65,
+                settleMs = 350,
+                stopOnUnchanged = 2,
+                stopWhenText = "Suggested for you",
+                viewIds = listOf("follow_list_username", "follow_list_subtitle"),
+                returnTree = true,
+            ),
         )
         for ((label, action) in uiActions) {
             val encoded = OutboundJson.encodeToJsonElement(PhoneUiAction.serializer(), action)

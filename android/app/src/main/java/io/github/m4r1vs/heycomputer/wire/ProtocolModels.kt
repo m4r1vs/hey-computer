@@ -1999,6 +1999,26 @@ sealed interface PhoneUiAction {
         @SerialName("settle_ms")
         val settleMs: Int? = null,
     ) : PhoneUiAction
+
+    @Serializable
+    data class ScrollCollect(
+        val index: Int? = null,
+        val direction: ScrollDirection? = null,
+        @SerialName("max_swipes")
+        val maxSwipes: Int? = null,
+        @SerialName("swipe_percent")
+        val swipePercent: Int? = null,
+        @SerialName("settle_ms")
+        val settleMs: Int? = null,
+        @SerialName("stop_on_unchanged")
+        val stopOnUnchanged: Int? = null,
+        @SerialName("stop_when_text")
+        val stopWhenText: String? = null,
+        @SerialName("view_ids")
+        val viewIds: List<String>? = null,
+        @SerialName("return_tree")
+        val returnTree: Boolean? = null,
+    ) : PhoneUiAction
 }
 
 object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
@@ -2022,6 +2042,7 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
             "screenshot" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Screenshot.serializer(), obj)
             "wait_for_ui" -> InboundJson.decodeFromJsonElement(PhoneUiAction.WaitForUi.serializer(), obj)
             "batch" -> InboundJson.decodeFromJsonElement(PhoneUiAction.Batch.serializer(), obj)
+            "scroll_collect" -> InboundJson.decodeFromJsonElement(PhoneUiAction.ScrollCollect.serializer(), obj)
             else -> throw SerializationException("Unknown PhoneUiAction op: '$op'")
         }
     }
@@ -2113,6 +2134,21 @@ object PhoneUiActionSerializer : KSerializer<PhoneUiAction> {
                 value.stopOnError?.let { put("stop_on_error", it) }
                 value.returnTree?.let { put("return_tree", it) }
                 value.settleMs?.let { put("settle_ms", it) }
+            })
+            is PhoneUiAction.ScrollCollect -> withTag("op", "scroll_collect", buildJsonObject {
+                value.index?.let { put("index", it) }
+                value.direction?.let {
+                    put("direction", OutboundJson.encodeToJsonElement(ScrollDirection.serializer(), it))
+                }
+                value.maxSwipes?.let { put("max_swipes", it) }
+                value.swipePercent?.let { put("swipe_percent", it) }
+                value.settleMs?.let { put("settle_ms", it) }
+                value.stopOnUnchanged?.let { put("stop_on_unchanged", it) }
+                value.stopWhenText?.let { put("stop_when_text", it) }
+                value.viewIds?.let { list ->
+                    put("view_ids", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+                }
+                value.returnTree?.let { put("return_tree", it) }
             })
         }
         jsonEncoder.encodeJsonElement(obj)

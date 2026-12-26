@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -48,6 +49,10 @@ interface PhoneActionHandler {
         action: PhoneUiAction.Batch,
         isStopped: () -> Boolean,
         runStep: suspend (PhoneUiStep, suspend () -> Unit) -> Unit,
+    ): NodeRpcResult = handleUi(action)
+    suspend fun handleUiScrollCollect(
+        action: PhoneUiAction.ScrollCollect,
+        isStopped: () -> Boolean,
     ): NodeRpcResult = handleUi(action)
     suspend fun handleClipboardCopy(text: String): NodeRpcResult
     suspend fun handleOpenUrl(url: String): NodeRpcResult
@@ -376,7 +381,57 @@ class AndroidPhoneActionHandler(
             }
 
             is PhoneUiAction.Batch -> handleUiBatch(action, isStopped = { false }) { _, block -> block() }
+
+            is PhoneUiAction.ScrollCollect -> handleUiScrollCollect(action, isStopped = { false })
         }
+    }
+
+    override suspend fun handleUiScrollCollect(
+        action: PhoneUiAction.ScrollCollect,
+        isStopped: () -> Boolean,
+    ): NodeRpcResult {
+        val service = HarnessAccessibilityService.instance
+            ?: return NodeRpcResult.Error(
+                code = NodeErrorCode.UNSUPPORTED_CAPABILITY,
+                message = "Accessibility Service must be enabled for UI control",
+            )
+        val res = service.scrollCollect(
+            index = action.index,
+            direction = action.direction?.toWireName() ?: "down",
+            maxSwipes = action.maxSwipes ?: 20,
+            swipePercent = action.swipePercent ?: 65,
+            settleMs = action.settleMs?.toLong() ?: 350L,
+            stopOnUnchanged = action.stopOnUnchanged ?: 2,
+            stopWhenText = action.stopWhenText,
+            viewIds = action.viewIds,
+            returnTree = action.returnTree ?: false,
+            isStopped = isStopped,
+        )
+        if (res.stoppedReason == "stopped" || isStopped()) {
+            return NodeRpcResult.Error(
+                code = NodeErrorCode.FAILED,
+                message = "The owner took the phone back and stopped this turn. Do not try again.",
+            )
+        }
+        return NodeRpcResult.PhoneJson(
+            buildJsonObject {
+                put("scroll_collect", true)
+                res.packageName?.let { put("package_name", it) }
+                put("item_count", res.items.size)
+                put("swipes", res.swipes)
+                put("reached_end", res.reachedEnd)
+                put("stopped_reason", res.stoppedReason)
+                put(
+                    "items",
+                    buildJsonArray {
+                        for (row in res.items) {
+                            add(buildJsonArray { row.forEach { add(JsonPrimitive(it)) } })
+                        }
+                    },
+                )
+                res.finalTree?.let { put("tree", service.toJson(it)) }
+            },
+        )
     }
 
     override suspend fun handleUiBatch(
@@ -859,6 +914,18 @@ class PhoneRpcDispatcher internal constructor(
                                 }
                             },
                         )
+                    } else if (rpc.action is PhoneUiAction.ScrollCollect) {
+                        monitor.during(rpc.auth, rpc.action) {
+                            val result = if (monitor.isStopped(rpc.auth.turnId)) {
+                                null
+                            } else {
+                                actionHandler.handleUiScrollCollect(
+                                    action = rpc.action,
+                                    isStopped = { monitor.isStopped(rpc.auth.turnId) },
+                                )
+                            }
+                            if (result == null || monitor.isStopped(rpc.auth.turnId)) stoppedError() else result
+                        }
                     } else {
                         monitor.during(rpc.auth, rpc.action) {
                             // It may have been stopped between the look and the tap, or in the middle of a gesture.

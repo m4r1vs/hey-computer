@@ -76,6 +76,21 @@ data class WaitForUiResult(
     val matched: Boolean,
 )
 
+data class ScrollCollectResult(
+    val packageName: String?,
+    val items: List<List<String>>,
+    val swipes: Int,
+    val reachedEnd: Boolean,
+    val stoppedReason: String,
+    val finalTree: ScreenTreeResult? = null,
+)
+
+internal data class TreeCandidate(
+    val snapshot: UiNodeSnapshot,
+    val parentIdx: Int?,
+    val rawNode: AccessibilityNodeInfo? = null,
+)
+
 data class UiOpResult(
     val ok: Boolean,
     val error: String? = null,
@@ -117,6 +132,202 @@ class HarnessAccessibilityService : AccessibilityService() {
         private const val HIDE_KEYBOARD_POLL_MS = 60L
         private const val DEFAULT_SETTLE_MS = 200L
         private const val MAX_SETTLE_MS = 5_000L
+        private const val MAX_COLLECTED_ITEMS = 1_000
+        private const val COLLECT_RECENT_WINDOW = 60
+        private const val SCROLL_COLLECT_SWIPE_DURATION_MS = 280L
+        private const val SCROLL_COLLECT_WIGGLE_DURATION_MS = 180L
+        private const val SCROLL_COLLECT_STALL_WAIT_MS = 800L
+        private const val SCROLL_COLLECT_WIGGLE_SETTLE_MS = 900L
+
+        /**
+         * Conservative lossless pruning for dense Android lists (when
+         * `includeNonInteractive == false`):
+         * 1. Collapse unlabeled exact-bounds wrapper containers, preserving the
+         *    richer `viewId` and merging `clickable`/`longClickable`/`focused`.
+         * 2. Drop non-interactive child nodes whose label (`contentDesc` or
+         *    `text`) exactly duplicates their nearest kept ancestor's label.
+         */
+        internal fun pruneCandidates(
+            candidates: List<TreeCandidate>,
+            limit: Int,
+        ): Pair<List<TreeCandidate>, Boolean> {
+            val kept = mutableListOf<TreeCandidate>()
+            val oldToKept = HashMap<Int, Int>(candidates.size)
+            var truncated = false
+
+            for ((origIdx, cand) in candidates.withIndex()) {
+                val parentKeptIdx = cand.parentIdx?.let { oldToKept[it] }
+                val parent = parentKeptIdx?.let { kept[it] }
+                val s = cand.snapshot
+
+                val isUnlabeled = s.text.isNullOrBlank() &&
+                    s.contentDesc.isNullOrBlank() &&
+                    s.hintText.isNullOrBlank()
+                val isSimpleContainer = isUnlabeled && !s.editable && !s.scrollable && !s.checkable
+
+                if (parent != null && isSimpleContainer) {
+                    val p = parent.snapshot
+                    val parentUnlabeled = p.text.isNullOrBlank() &&
+                        p.contentDesc.isNullOrBlank() &&
+                        p.hintText.isNullOrBlank()
+                    if (
+                        parentUnlabeled &&
+                        !p.editable &&
+                        !p.scrollable &&
+                        !p.checkable &&
+                        p.left == s.left &&
+                        p.top == s.top &&
+                        p.right == s.right &&
+                        p.bottom == s.bottom
+                    ) {
+                        val preferChildId = p.viewId.isNullOrBlank() && !s.viewId.isNullOrBlank()
+                        val mergedSnapshot = p.copy(
+                            viewId = if (preferChildId) s.viewId else p.viewId,
+                            className = if (preferChildId) s.className else p.className,
+                            clickable = p.clickable || s.clickable,
+                            longClickable = p.longClickable || s.longClickable,
+                            focused = p.focused || s.focused,
+                        )
+                        val mergedRaw = if (preferChildId && cand.rawNode != null) cand.rawNode else parent.rawNode
+                        kept[parentKeptIdx] = parent.copy(snapshot = mergedSnapshot, rawNode = mergedRaw)
+                        oldToKept[origIdx] = parentKeptIdx
+                        continue
+                    }
+                }
+
+                val isNonInteractive = !s.clickable &&
+                    !s.longClickable &&
+                    !s.editable &&
+                    !s.scrollable &&
+                    !s.checkable
+                if (parent != null && isNonInteractive && s.hintText.isNullOrBlank()) {
+                    val p = parent.snapshot
+                    val dupDesc = s.text.isNullOrBlank() &&
+                        !s.contentDesc.isNullOrBlank() &&
+                        s.contentDesc == p.contentDesc
+                    val dupText = !s.text.isNullOrBlank() &&
+                        s.contentDesc.isNullOrBlank() &&
+                        (s.text == p.text || s.text == p.contentDesc)
+                    if (dupDesc || dupText) {
+                        oldToKept[origIdx] = parentKeptIdx
+                        continue
+                    }
+                }
+
+                if (kept.size >= limit) {
+                    truncated = true
+                    break
+                }
+                val newIdx = kept.size
+                kept.add(cand.copy(snapshot = s.copy(index = newIdx), parentIdx = parentKeptIdx))
+                oldToKept[origIdx] = newIdx
+            }
+
+            return kept to truncated
+        }
+
+        private fun isOrderedSubsequence(shorter: List<String>, longer: List<String>): Boolean {
+            if (shorter.isEmpty() || shorter.size >= longer.size) return false
+            var j = 0
+            for (el in longer) {
+                if (el == shorter[j]) {
+                    j++
+                    if (j == shorter.size) return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Merge a newly scraped screen's rows into [collected] in encounter
+         * order with exact dedup + partial-edge-row subsequence upgrade/skip:
+         * - Exact duplicate -> skip
+         * - New row extends a recent clipped row with the same leading cell
+         *   (e.g. `["alice"]` or `["alice","Following"]` -> `["alice","Alice","Following"]`)
+         *   -> upgrade in place and count as progress
+         * - New row is a clipped subsequence of an already-collected recent row
+         *   (e.g. top-clipped `["Alice","Following"]` or `["Following"]`) -> skip
+         * Returns the number of newly added or upgraded rows.
+         */
+        internal fun mergeCollectedRows(
+            collected: MutableList<List<String>>,
+            seen: MutableSet<List<String>>,
+            screenRows: List<List<String>>,
+            maxItems: Int = MAX_COLLECTED_ITEMS,
+        ): Int {
+            var addedOrUpgraded = 0
+            for (raw in screenRows) {
+                val row = raw.map { it.trim() }.dropLastWhile { it.isEmpty() }
+                if (row.isEmpty() || row.all { it.isEmpty() }) continue
+                if (row in seen) continue
+
+                val windowStart = maxOf(0, collected.size - COLLECT_RECENT_WINDOW)
+                var handled = false
+                for (i in collected.lastIndex downTo windowStart) {
+                    val existing = collected[i]
+                    if (
+                        row.size > existing.size &&
+                        existing.firstOrNull() == row.firstOrNull() &&
+                        isOrderedSubsequence(existing, row)
+                    ) {
+                        seen.remove(existing)
+                        collected[i] = row
+                        seen.add(row)
+                        addedOrUpgraded++
+                        handled = true
+                        break
+                    }
+                    if (isOrderedSubsequence(row, existing)) {
+                        handled = true
+                        break
+                    }
+                }
+                if (handled) continue
+                if (collected.size >= maxItems) break
+
+                collected.add(row)
+                seen.add(row)
+                addedOrUpgraded++
+            }
+            return addedOrUpgraded
+        }
+
+        /**
+         * Group flat `(top, bottom, left, text)` elements into horizontal row
+         * bands for WebView or non-RecyclerView scroll containers.
+         */
+        internal fun clusterFlatNodesIntoRows(
+            entries: List<FlatTextEntry>,
+            stopWhenText: String? = null,
+        ): Pair<List<List<String>>, Boolean> {
+            val sorted = entries.sortedWith(compareBy<FlatTextEntry>({ it.top }, { it.left }))
+            val bands = mutableListOf<MutableList<FlatTextEntry>>()
+            var bandBottom = Int.MIN_VALUE
+            for (entry in sorted) {
+                if (bands.isEmpty() || entry.top >= bandBottom) {
+                    bands.add(mutableListOf(entry))
+                    bandBottom = entry.bottom
+                } else {
+                    bands.last().add(entry)
+                    if (entry.bottom > bandBottom) bandBottom = entry.bottom
+                }
+            }
+            val needle = stopWhenText?.trim()?.takeIf { it.isNotEmpty() }
+            val rows = mutableListOf<List<String>>()
+            for (band in bands) {
+                val ordered = band.sortedWith(compareBy<FlatTextEntry>({ it.left }, { it.top }))
+                if (needle != null && ordered.any { it.text.contains(needle, ignoreCase = true) }) {
+                    return rows to true
+                }
+                val cols = linkedSetOf<String>()
+                for (item in ordered) {
+                    val t = item.text.trim()
+                    if (t.isNotEmpty()) cols.add(t)
+                }
+                if (cols.isNotEmpty()) rows.add(cols.toList())
+            }
+            return rows to false
+        }
 
         internal fun matchesWaitCriteria(
             tree: ScreenTreeResult,
@@ -259,13 +470,14 @@ class HarnessAccessibilityService : AccessibilityService() {
             )
 
         val pkg = root.packageName?.toString() ?: _currentPackageName.value
-        val results = mutableListOf<UiNodeSnapshot>()
+        val candidates = mutableListOf<TreeCandidate>()
+        val candidateCap = if (includeNonInteractive) limit else minOf(limit * 2 + 40, MAX_TREE_NODES * 2)
         val rect = Rect()
-        var truncated = false
+        var traversalTruncated = false
 
-        fun traverse(node: AccessibilityNodeInfo) {
-            if (results.size >= limit) {
-                truncated = true
+        fun traverse(node: AccessibilityNodeInfo, parentCandIdx: Int?) {
+            if (candidates.size >= candidateCap) {
+                traversalTruncated = true
                 return
             }
             if (!node.isVisibleToUser) return
@@ -284,57 +496,72 @@ class HarnessAccessibilityService : AccessibilityService() {
                 !contentDesc.isNullOrBlank() ||
                 !hintText.isNullOrBlank()
 
+            var nextParentIdx = parentCandIdx
             if (keep) {
                 node.getBoundsInScreen(rect)
                 if (includeNonInteractive || !rect.isEmpty) {
-                    val index = results.size
+                    val idx = candidates.size
                     @Suppress("DEPRECATION")
                     val checkedState = if (node.isCheckable) node.isChecked else null
-                    activeNodes[index] = node
-                    results.add(
-                        UiNodeSnapshot(
-                            index = index,
-                            viewId = node.viewIdResourceName,
-                            className = node.className?.toString(),
-                            text = text,
-                            contentDesc = contentDesc,
-                            hintText = hintText,
-                            left = rect.left,
-                            top = rect.top,
-                            right = rect.right,
-                            bottom = rect.bottom,
-                            clickable = node.isClickable,
-                            longClickable = node.isLongClickable,
-                            editable = node.isEditable,
-                            scrollable = node.isScrollable,
-                            checked = checkedState,
-                            checkable = node.isCheckable,
-                            focused = node.isFocused,
-                            enabled = node.isEnabled,
+                    candidates.add(
+                        TreeCandidate(
+                            snapshot = UiNodeSnapshot(
+                                index = idx,
+                                viewId = node.viewIdResourceName,
+                                className = node.className?.toString(),
+                                text = text,
+                                contentDesc = contentDesc,
+                                hintText = hintText,
+                                left = rect.left,
+                                top = rect.top,
+                                right = rect.right,
+                                bottom = rect.bottom,
+                                clickable = node.isClickable,
+                                longClickable = node.isLongClickable,
+                                editable = node.isEditable,
+                                scrollable = node.isScrollable,
+                                checked = checkedState,
+                                checkable = node.isCheckable,
+                                focused = node.isFocused,
+                                enabled = node.isEnabled,
+                            ),
+                            parentIdx = parentCandIdx,
+                            rawNode = node,
                         ),
                     )
+                    nextParentIdx = idx
                 }
             }
 
             val childCount = node.childCount
             for (i in 0 until childCount) {
-                if (results.size >= limit) {
-                    truncated = true
+                if (candidates.size >= candidateCap) {
+                    traversalTruncated = true
                     return
                 }
                 val child = node.getChild(i) ?: continue
-                traverse(child)
+                traverse(child, nextParentIdx)
             }
         }
 
-        traverse(root)
+        traverse(root, null)
+
+        val (finalCandidates, pruneTruncated) = if (includeNonInteractive) {
+            candidates.take(limit) to (traversalTruncated || candidates.size > limit)
+        } else {
+            pruneCandidates(candidates, limit)
+        }
+        val results = finalCandidates.mapIndexed { idx, cand ->
+            cand.rawNode?.let { activeNodes[idx] = it }
+            cand.snapshot.copy(index = idx)
+        }
 
         ScreenTreeResult(
             packageName = pkg,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             nodes = results,
-            truncated = truncated,
+            truncated = traversalTruncated || pruneTruncated,
             imeVisible = imeVisible,
         )
     }
@@ -600,6 +827,460 @@ class HarnessAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(gesture, safeDuration + 2_000L)
     }
 
+    suspend fun scrollCollect(
+        index: Int? = null,
+        direction: String = "down",
+        maxSwipes: Int = 20,
+        swipePercent: Int = 65,
+        settleMs: Long = 350L,
+        stopOnUnchanged: Int = 2,
+        stopWhenText: String? = null,
+        viewIds: List<String>? = null,
+        returnTree: Boolean = false,
+        isStopped: () -> Boolean = { false },
+    ): ScrollCollectResult {
+        val dir = direction.trim().lowercase(Locale.ROOT).takeIf {
+            it in setOf("down", "up", "left", "right")
+        } ?: "down"
+        val safeMaxSwipes = maxSwipes.coerceIn(1, 40)
+        val safeFraction = swipePercent.coerceIn(25, 85) / 100f
+        val safeSettleMs = settleMs.coerceIn(100L, 3_000L)
+        val safeStopUnchanged = stopOnUnchanged.coerceIn(1, 5)
+        val cleanMarker = stopWhenText?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanViewIds = viewIds
+            ?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+            ?.takeIf { it.isNotEmpty() }
+
+        val collected = mutableListOf<List<String>>()
+        val seen = HashSet<List<String>>()
+        var swipesDone = 0
+        var unchangedStreak = 0
+        var hitStopMarker = false
+        var pkg: String? = _currentPackageName.value
+
+        fun captureSnapshotAndBounds(): Triple<List<List<String>>, Boolean, Rect> = synchronized(treeLock) {
+            val (screenW, screenH) = readScreenDimensions()
+            val root = resolveTargetRoot()
+            pkg = root?.packageName?.toString() ?: pkg
+            val container = resolveScrollCollectContainer(root, index, dir, screenW, screenH)
+            val bounds = Rect()
+            if (container != null) {
+                container.getBoundsInScreen(bounds)
+            }
+            if (bounds.isEmpty) {
+                bounds.set(0, (screenH * 0.1f).roundToInt(), screenW, (screenH * 0.9f).roundToInt())
+            }
+            val (rows, stoppedByMarker) = if (container != null) {
+                extractRowsFromContainer(container, bounds, cleanViewIds, cleanMarker)
+            } else {
+                emptyList<List<String>>() to false
+            }
+            Triple(rows, stoppedByMarker, bounds)
+        }
+
+        suspend fun performDirectionalSwipe(bounds: Rect, fraction: Float, swipeDir: String, durationMs: Long): Boolean {
+            val insetX = (bounds.width() * 0.12f).coerceAtLeast(24f)
+            val insetY = (bounds.height() * 0.12f).coerceAtLeast(24f)
+            val cx = bounds.exactCenterX()
+            val cy = bounds.exactCenterY()
+            val availH = (bounds.height() - insetY * 2f).coerceAtLeast(60f)
+            val availW = (bounds.width() - insetX * 2f).coerceAtLeast(60f)
+            val spanY = availH * fraction
+            val spanX = availW * fraction
+            val (sx, sy, ex, ey) = when (swipeDir) {
+                "down" -> {
+                    val startY = bounds.bottom - insetY
+                    floatArrayOf(cx, startY, cx, (startY - spanY).coerceAtLeast(bounds.top + insetY))
+                }
+                "up" -> {
+                    val startY = bounds.top + insetY
+                    floatArrayOf(cx, startY, cx, (startY + spanY).coerceAtMost(bounds.bottom - insetY))
+                }
+                "right" -> {
+                    val startX = bounds.right - insetX
+                    floatArrayOf(startX, cy, (startX - spanX).coerceAtLeast(bounds.left + insetX), cy)
+                }
+                "left" -> {
+                    val startX = bounds.left + insetX
+                    floatArrayOf(startX, cy, (startX + spanX).coerceAtMost(bounds.right - insetX), cy)
+                }
+                else -> return false
+            }
+            return swipe(sx, sy, ex, ey, durationMs = durationMs)
+        }
+
+        val oppositeDir = when (dir) {
+            "down" -> "up"
+            "up" -> "down"
+            "right" -> "left"
+            else -> "right"
+        }
+
+        // Collect initial screen before swiping.
+        var (initialRows, initialMarker, bounds) = withContext(Dispatchers.Main.immediate) {
+            captureSnapshotAndBounds()
+        }
+        mergeCollectedRows(collected, seen, initialRows, MAX_COLLECTED_ITEMS)
+        if (initialMarker) {
+            val finalTree = if (returnTree) withContext(Dispatchers.Main.immediate) { captureScreenTree() } else null
+            return ScrollCollectResult(
+                packageName = pkg,
+                items = collected,
+                swipes = 0,
+                reachedEnd = true,
+                stoppedReason = "stop_when_text",
+                finalTree = finalTree,
+            )
+        }
+
+        var stoppedReason = "max_swipes"
+        var reachedEnd = false
+
+        while (swipesDone < safeMaxSwipes && collected.size < MAX_COLLECTED_ITEMS) {
+            if (isStopped()) {
+                stoppedReason = "stopped"
+                break
+            }
+            if (!performDirectionalSwipe(bounds, safeFraction, dir, SCROLL_COLLECT_SWIPE_DURATION_MS)) {
+                stoppedReason = "swipe_failed"
+                break
+            }
+            swipesDone++
+            if (isStopped()) {
+                stoppedReason = "stopped"
+                break
+            }
+            delay(safeSettleMs)
+            if (isStopped()) {
+                stoppedReason = "stopped"
+                break
+            }
+
+            val (rows, markerHit, nextBounds) = withContext(Dispatchers.Main.immediate) {
+                captureSnapshotAndBounds()
+            }
+            bounds = nextBounds
+            val added = mergeCollectedRows(collected, seen, rows, MAX_COLLECTED_ITEMS)
+            if (markerHit) {
+                hitStopMarker = true
+                reachedEnd = true
+                stoppedReason = "stop_when_text"
+                break
+            }
+            if (collected.size >= MAX_COLLECTED_ITEMS) {
+                stoppedReason = "max_items"
+                break
+            }
+            if (added > 0) {
+                unchangedStreak = 0
+                continue
+            }
+
+            unchangedStreak++
+            if (unchangedStreak == 1 && safeStopUnchanged > 1 && !isStopped()) {
+                // Pagination stall recovery: wait briefly for network-backed lists,
+                // then do one gentle reverse-and-forward wiggle (unlocks RecyclerView spinners).
+                delay(SCROLL_COLLECT_STALL_WAIT_MS)
+                if (isStopped()) {
+                    stoppedReason = "stopped"
+                    break
+                }
+                val (lateRows, lateMarker, lateBounds) = withContext(Dispatchers.Main.immediate) {
+                    captureSnapshotAndBounds()
+                }
+                bounds = lateBounds
+                val lateAdded = mergeCollectedRows(collected, seen, lateRows, MAX_COLLECTED_ITEMS)
+                if (lateMarker) {
+                    hitStopMarker = true
+                    reachedEnd = true
+                    stoppedReason = "stop_when_text"
+                    break
+                }
+                if (lateAdded > 0) {
+                    unchangedStreak = 0
+                    continue
+                }
+                performDirectionalSwipe(bounds, 0.18f, oppositeDir, SCROLL_COLLECT_WIGGLE_DURATION_MS)
+                delay(200L)
+                if (isStopped()) {
+                    stoppedReason = "stopped"
+                    break
+                }
+                performDirectionalSwipe(bounds, safeFraction, dir, SCROLL_COLLECT_SWIPE_DURATION_MS)
+                delay(SCROLL_COLLECT_WIGGLE_SETTLE_MS)
+                if (isStopped()) {
+                    stoppedReason = "stopped"
+                    break
+                }
+                val (wiggleRows, wiggleMarker, wiggleBounds) = withContext(Dispatchers.Main.immediate) {
+                    captureSnapshotAndBounds()
+                }
+                bounds = wiggleBounds
+                val wiggleAdded = mergeCollectedRows(collected, seen, wiggleRows, MAX_COLLECTED_ITEMS)
+                if (wiggleMarker) {
+                    hitStopMarker = true
+                    reachedEnd = true
+                    stoppedReason = "stop_when_text"
+                    break
+                }
+                if (wiggleAdded > 0) {
+                    unchangedStreak = 0
+                    continue
+                }
+            }
+
+            if (unchangedStreak >= safeStopUnchanged) {
+                reachedEnd = true
+                stoppedReason = "end_of_list"
+                break
+            }
+        }
+
+        val finalTree = if (returnTree && stoppedReason != "stopped") {
+            withContext(Dispatchers.Main.immediate) { captureScreenTree() }
+        } else {
+            null
+        }
+        return ScrollCollectResult(
+            packageName = pkg,
+            items = collected,
+            swipes = swipesDone,
+            reachedEnd = reachedEnd || hitStopMarker,
+            stoppedReason = stoppedReason,
+            finalTree = finalTree,
+        )
+    }
+
+    private fun resolveScrollCollectContainer(
+        root: AccessibilityNodeInfo?,
+        index: Int?,
+        direction: String,
+        screenW: Int,
+        screenH: Int,
+    ): AccessibilityNodeInfo? {
+        if (index != null) {
+            var cur = activeNodes[index]?.also { it.refresh() }
+            var depth = 0
+            while (cur != null && depth < MAX_PARENT_CLIMB) {
+                if (cur.isScrollable) return cur
+                cur = cur.parent
+                depth++
+            }
+        }
+        if (root == null) return null
+
+        val wantedAction = when (direction) {
+            "down" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id
+            "up" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id
+            "right" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+            "left" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
+            else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        }
+        val minArea = (screenW.toLong() * screenH.toLong()) / 5L
+        val rect = Rect()
+
+        var bestDirNode: AccessibilityNodeInfo? = null
+        var bestDirDepth = -1
+        var bestDirArea = -1L
+
+        var bestAnyNode: AccessibilityNodeInfo? = null
+        var bestAnyDepth = -1
+        var bestAnyArea = -1L
+
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        while (queue.isNotEmpty()) {
+            val (node, depth) = queue.removeFirst()
+            if (!node.isVisibleToUser) continue
+            if (node.isScrollable) {
+                node.getBoundsInScreen(rect)
+                val area = rect.width().toLong().coerceAtLeast(0L) * rect.height().toLong().coerceAtLeast(0L)
+                if (area >= minArea) {
+                    val hasDir = node.actionList.any { it.id == wantedAction }
+                    if (hasDir && (depth > bestDirDepth || (depth == bestDirDepth && area > bestDirArea))) {
+                        bestDirNode = node
+                        bestDirDepth = depth
+                        bestDirArea = area
+                    }
+                    if (depth > bestAnyDepth || (depth == bestAnyDepth && area > bestAnyArea)) {
+                        bestAnyNode = node
+                        bestAnyDepth = depth
+                        bestAnyArea = area
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                queue.add(child to depth + 1)
+            }
+        }
+        return bestDirNode ?: bestAnyNode ?: root
+    }
+
+    private fun extractRowsFromContainer(
+        container: AccessibilityNodeInfo,
+        containerBounds: Rect,
+        viewIds: List<String>?,
+        stopWhenText: String?,
+    ): Pair<List<List<String>>, Boolean> {
+        val isWebView = container.className?.toString()?.endsWith("WebView") == true
+        val maxChildHeight = (containerBounds.height() * 0.75f).roundToInt().coerceAtLeast(100)
+
+        fun visibleChildrenOf(parent: AccessibilityNodeInfo): List<Pair<AccessibilityNodeInfo, Rect>> {
+            val out = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+            val r = Rect()
+            for (i in 0 until parent.childCount) {
+                val child = parent.getChild(i) ?: continue
+                if (!child.isVisibleToUser) continue
+                child.getBoundsInScreen(r)
+                if (r.isEmpty || r.height() < 24 || !Rect.intersects(r, containerBounds)) continue
+                out.add(child to Rect(r))
+            }
+            return out
+        }
+
+        var listRoot = container
+        if (!isWebView) {
+            // Drill through wrapper containers that expose only one visible child
+            // (even when hidden/GONE siblings exist, e.g. Settings ScrollView -> RecyclerView).
+            var visibleChildren = visibleChildrenOf(listRoot)
+            var drill = 0
+            while (drill < 10 && visibleChildren.size == 1) {
+                listRoot = visibleChildren[0].first
+                visibleChildren = visibleChildrenOf(listRoot)
+                drill++
+            }
+
+            // Expand oversized section wrappers (e.g. a RecyclerView inside a ScrollView
+            // alongside a header) into their row children.
+            val rowNodes = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+            fun expandRows(nodes: List<Pair<AccessibilityNodeInfo, Rect>>, depth: Int) {
+                for ((node, bounds) in nodes) {
+                    if (depth < 4 && bounds.height() > maxChildHeight) {
+                        val sub = visibleChildrenOf(node)
+                        if (sub.size >= 2) {
+                            expandRows(sub, depth + 1)
+                            continue
+                        }
+                    }
+                    rowNodes.add(node to bounds)
+                }
+            }
+            expandRows(visibleChildren, 0)
+
+            val isNativeListClass = listRoot.className?.toString()?.let { cls ->
+                cls.endsWith("RecyclerView") || cls.endsWith("ListView") || cls.endsWith("GridView")
+            } == true
+            val looksLikeItemList = (isNativeListClass && rowNodes.isNotEmpty()) ||
+                (rowNodes.size >= 2 && rowNodes.count { (_, r) -> r.height() <= maxChildHeight } >= 2)
+
+            if (looksLikeItemList) {
+                val sorted = rowNodes.sortedWith(compareBy({ it.second.top }, { it.second.left }))
+                val rows = mutableListOf<List<String>>()
+                for ((rowNode, _) in sorted) {
+                    if (stopWhenText != null && subtreeContainsText(rowNode, stopWhenText)) {
+                        return rows to true
+                    }
+                    val cols = extractRowFields(rowNode, viewIds)
+                    if (cols.isNotEmpty()) rows.add(cols)
+                }
+                return rows to false
+            }
+        }
+
+        // Fallback for WebView and flat non-list containers: cluster visible leaf
+        // text nodes by vertical row bands, skipping the root container itself and
+        // oversized non-leaf wrappers (such as a WebView's full-screen document title).
+        val flat = mutableListOf<FlatTextEntry>()
+        val maxFlatHeight = (containerBounds.height() * 0.5f).roundToInt().coerceAtLeast(120)
+        val r = Rect()
+        fun collectFlat(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser) return
+            val vid = node.viewIdResourceName
+            val txt = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val desc = node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val matchesViewId = viewIds == null || (vid != null && viewIds.any { matchesViewIdSuffix(vid, it) })
+            val value = txt ?: if (node.childCount == 0) desc else null
+            if (value != null && matchesViewId) {
+                node.getBoundsInScreen(r)
+                val oversizedWrapper = node.childCount > 0 && r.height() >= maxFlatHeight
+                if (!oversizedWrapper && r.height() >= 8 && r.width() > 0 && Rect.intersects(r, containerBounds)) {
+                    flat.add(FlatTextEntry(top = r.top, bottom = r.bottom, left = r.left, text = value))
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                collectFlat(child)
+            }
+        }
+        for (i in 0 until listRoot.childCount) {
+            val child = listRoot.getChild(i) ?: continue
+            collectFlat(child)
+        }
+        return clusterFlatNodesIntoRows(flat, stopWhenText)
+    }
+
+    private fun matchesViewIdSuffix(fullId: String, wanted: String): Boolean {
+        val clean = wanted.removePrefix("#")
+        return fullId == clean || fullId.endsWith("/$clean")
+    }
+
+    private fun subtreeContainsText(root: AccessibilityNodeInfo, needle: String): Boolean {
+        if (!root.isVisibleToUser) return false
+        if (root.text?.toString()?.contains(needle, ignoreCase = true) == true) return true
+        if (root.contentDescription?.toString()?.contains(needle, ignoreCase = true) == true) return true
+        for (i in 0 until root.childCount) {
+            val child = root.getChild(i) ?: continue
+            if (subtreeContainsText(child, needle)) return true
+        }
+        return false
+    }
+
+    private fun extractRowFields(rowNode: AccessibilityNodeInfo, viewIds: List<String>?): List<String> {
+        if (viewIds != null) {
+            val byId = HashMap<String, String>()
+            fun walk(node: AccessibilityNodeInfo) {
+                if (!node.isVisibleToUser) return
+                val vid = node.viewIdResourceName
+                if (vid != null) {
+                    val value = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    if (value != null) {
+                        for (wanted in viewIds) {
+                            if (wanted !in byId && matchesViewIdSuffix(vid, wanted)) {
+                                byId[wanted] = value
+                            }
+                        }
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val child = node.getChild(i) ?: continue
+                    walk(child)
+                }
+            }
+            walk(rowNode)
+            if (byId.isEmpty()) return emptyList()
+            return viewIds.map { byId[it].orEmpty() }.dropLastWhile { it.isEmpty() }
+        }
+
+        val texts = linkedSetOf<String>()
+        val fallbackDescs = linkedSetOf<String>()
+        fun walk(node: AccessibilityNodeInfo, ancestorDesc: String?) {
+            if (!node.isVisibleToUser) return
+            val t = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (t != null) texts.add(t)
+            val d = node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (d != null && d != ancestorDesc) fallbackDescs.add(d)
+            val nextDesc = d ?: ancestorDesc
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child, nextDesc)
+            }
+        }
+        walk(rowNode, null)
+        return if (texts.isNotEmpty()) texts.toList() else fallbackDescs.toList()
+    }
+
     fun performGlobalActionByName(name: String): Boolean {
         return when (name.trim().lowercase(Locale.ROOT)) {
             "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -862,3 +1543,10 @@ class HarnessAccessibilityService : AccessibilityService() {
         return true
     }
 }
+
+internal data class FlatTextEntry(
+    val top: Int,
+    val bottom: Int,
+    val left: Int,
+    val text: String,
+)

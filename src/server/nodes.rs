@@ -1777,6 +1777,27 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
                 "stop_on_error": stop_on_error,
                 "return_tree": return_tree,
             }),
+            PhoneUiAction::ScrollCollect {
+                direction,
+                max_swipes,
+                swipe_percent,
+                settle_ms,
+                stop_on_unchanged,
+                stop_when_text,
+                view_ids,
+                return_tree,
+                ..
+            } => serde_json::json!({
+                "op": "scroll_collect",
+                "direction": direction,
+                "max_swipes": max_swipes,
+                "swipe_percent": swipe_percent,
+                "settle_ms": settle_ms,
+                "stop_on_unchanged": stop_on_unchanged,
+                "has_stop_when_text": stop_when_text.is_some(),
+                "view_id_count": view_ids.as_ref().map_or(0, Vec::len),
+                "return_tree": return_tree,
+            }),
         },
     }
 }

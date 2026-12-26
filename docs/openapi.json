@@ -4470,6 +4470,7 @@
             "global_action": "#/components/schemas/PhoneUiActionGlobalAction",
             "hide_keyboard": "#/components/schemas/PhoneUiActionHideKeyboard",
             "screenshot": "#/components/schemas/PhoneUiActionScreenshot",
+            "scroll_collect": "#/components/schemas/PhoneUiActionScrollCollect",
             "scroll_node": "#/components/schemas/PhoneUiActionScrollNode",
             "set_text": "#/components/schemas/PhoneUiActionSetText",
             "swipe": "#/components/schemas/PhoneUiActionSwipe",
@@ -4519,6 +4520,9 @@
           },
           {
             "$ref": "#/components/schemas/PhoneUiActionBatch"
+          },
+          {
+            "$ref": "#/components/schemas/PhoneUiActionScrollCollect"
           }
         ]
       },
@@ -4711,6 +4715,103 @@
             "minimum": 0,
             "type": [
               "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "PhoneUiActionScrollCollect": {
+        "additionalProperties": false,
+        "description": "Scroll through a list container on the phone, collecting and deduplicating\nvisible rows across swipes in a single RPC.",
+        "properties": {
+          "direction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScrollDirection"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Scroll direction (`down` default)."
+          },
+          "index": {
+            "description": "Optional node index of the scrollable container from the last\n`capture_tree`. When omitted, auto-selects the innermost visible\nscrollable container matching `direction`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_swipes": {
+            "description": "Maximum swipes to perform (`1..=40`, default `20`).",
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "const": "scroll_collect",
+            "type": "string"
+          },
+          "return_tree": {
+            "description": "Include the final compact UI tree in the response (default `false`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "settle_ms": {
+            "description": "Settle delay after each swipe in milliseconds (`100..=3000`, default `350`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stop_on_unchanged": {
+            "description": "Stop after this many consecutive swipes add zero new rows (`1..=5`,\ndefault `2`, with one automatic pagination wiggle-retry first).",
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stop_when_text": {
+            "description": "Stop immediately (excluding rows at/after this marker) when any row\ncontains this case-insensitive substring (e.g. `\"Suggested for you\"`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "swipe_percent": {
+            "description": "Fraction of container height/width to swipe per step (`25..=85`,\ndefault `65` for ~35% overlap).",
+            "format": "int32",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "view_ids": {
+            "description": "Optional resource-ID suffixes (e.g. `[\"follow_list_username\",\n\"follow_list_subtitle\"]`) to extract as columns per row. When omitted,\nextracts all distinct visible text nodes per row in reading order.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           }
