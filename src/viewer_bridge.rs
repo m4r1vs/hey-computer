@@ -86,7 +86,9 @@ pub struct BridgeConfig {
     pub skills_dir: Option<PathBuf>,
     pub assets_dir: PathBuf,
     pub socket: Option<PathBuf>,
+    /// As found at the start; see [`BridgeState::effective_transport`].
     pub transport: Option<Transport>,
+    pub force_remote: bool,
     #[cfg(test)]
     export_dir_override: Option<PathBuf>,
 }
@@ -116,6 +118,7 @@ impl BridgeConfig {
             assets_dir,
             socket,
             transport,
+            force_remote,
             #[cfg(test)]
             export_dir_override: None,
         }
@@ -170,6 +173,14 @@ impl BridgeState {
     }
 
     fn effective_transport(&self) -> Option<Transport> {
+        // At login the app and the node start together, and the app may be first.
+        if !self.cfg.force_remote
+            && self.is_remote_mode()
+            && !matches!(self.cfg.transport, Some(Transport::NodeProxySocket(_)))
+            && let Some(node) = Transport::through_node(&self.cfg.config)
+        {
+            return Some(node);
+        }
         self.cfg.transport.clone().or_else(|| {
             (!self.is_remote_mode())
                 .then(|| self.cfg.socket.clone().map(Transport::LocalSocket))
@@ -4503,8 +4514,32 @@ mod tests {
             assets_dir: resolve_assets_dir(),
             socket: Some(root.join("missing.sock")),
             transport: None,
+            force_remote: false,
             export_dir_override: Some(export_dir),
         }
+    }
+
+    #[test]
+    fn a_node_that_starts_after_the_bridge_is_used() {
+        let root = temp_dir("late-node");
+        let mut cfg = base_test_cfg(&root);
+        cfg.config.node.enabled = true;
+        cfg.config.node.socket = root.join("node.sock");
+        let state = |cfg: &BridgeConfig| {
+            let (out_tx, _) = mpsc::unbounded_channel();
+            BridgeState::new(cfg.clone(), out_tx)
+        };
+        let bridge = state(&cfg);
+        assert!(bridge.effective_transport().is_none());
+
+        let _node = std::os::unix::net::UnixListener::bind(root.join("node.sock")).unwrap();
+        assert!(matches!(
+            bridge.effective_transport(),
+            Some(Transport::NodeProxySocket(_))
+        ));
+
+        cfg.force_remote = true;
+        assert!(state(&cfg).effective_transport().is_none());
     }
 
     async fn read_json_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Value {

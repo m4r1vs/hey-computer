@@ -572,12 +572,8 @@ impl Transport {
             });
         }
         if remote_configured {
-            if !force_remote
-                && config.client.prefer_local_socket
-                && let Ok(sock) = resolve_node_compat_socket(config)
-                && std::os::unix::net::UnixStream::connect(&sock).is_ok()
-            {
-                return Ok(Self::NodeProxySocket(sock));
+            if !force_remote && let Some(node) = Self::through_node(config) {
+                return Ok(node);
             }
             if !api_url.is_empty() {
                 return Ok(Self::Remote(Arc::new(RemoteClient::from_config(config)?)));
@@ -588,6 +584,20 @@ impl Transport {
             bail!("--remote requires [client].api_url or HEY_COMPUTER_API_URL");
         }
         Ok(Self::LocalSocket(ipc::socket_path(None)?))
+    }
+
+    /// The way through this machine's host node, if it listens.
+    ///
+    /// Whoever keeps a transport has to ask again before each request: the node may have started
+    /// later. A direct connection carries the certificate of the node, so the server takes it for
+    /// the node come back and drops the other one, and the node does the same to it in return.
+    pub fn through_node(config: &Config) -> Option<Self> {
+        if !config.client.prefer_local_socket {
+            return None;
+        }
+        let sock = resolve_node_compat_socket(config).ok()?;
+        std::os::unix::net::UnixStream::connect(&sock).ok()?;
+        Some(Self::NodeProxySocket(sock))
     }
 
     /// Returns `true` whenever authoritative state lives on a remote server
