@@ -193,6 +193,17 @@ public final class AppState {
     public let themeManager: ThemeManager
     public let notifications: NotificationService
 
+    /// Whether it belongs to the floating prompt instead of the window.
+    public let isPrompt: Bool
+    /// What the prompt leaves to the window.
+    public var onOpenInWindow: ((OpenRequest) -> Void)?
+    /// Height of the whole page, which the prompt grows with.
+    public private(set) var pageHeight: Double = 0
+    /// Streams that the prompt closed. Each is let go once the daemon has taken the request: before
+    /// that, the request would be lost with it.
+    private var streamsLeft: Set<String> = []
+    private var leavesNextStream = false
+
     /// Per-session 64-hex random token bound into `START_BRIDGE_JS` for authenticating `WKWebView` messages.
     public let ipcToken: String
 
@@ -236,6 +247,8 @@ public final class AppState {
     private var lastStep: String?
     /// An answer is being made. Not so while the turn waits for the user.
     public var isWorking: Bool { isStreaming && !isAwaitingAnswer }
+    /// Whether something was asked since the last new thread.
+    public var hasThread: Bool { isStreaming || canvasMode == .thread }
     public var activeConversationId: UInt64?
     public var streamingTurnId: UInt64?
     public var queuedPrompts: [InboxMessage] = []
@@ -278,8 +291,10 @@ public final class AppState {
     public init(
         bridge: BridgeClient = BridgeClient(),
         themeManager: ThemeManager = ThemeManager(),
-        notifications: NotificationService = NotificationService()
+        notifications: NotificationService = NotificationService(),
+        isPrompt: Bool = false
     ) {
+        self.isPrompt = isPrompt
         self.bridge = bridge
         self.themeManager = themeManager
         self.notifications = notifications
@@ -736,7 +751,8 @@ public final class AppState {
         let profile = selectedProfile
         let project = selectedProjectSlug
         let replyTo = activeThread?.latestTurnId ?? selectedTurnId
-        let isNew = (activeThread == nil)
+        // The daemon decides which conversation the first request of a prompt belongs to.
+        let isNew = !isPrompt && activeThread == nil
 
         composerText = ""
         attachments = []
@@ -807,6 +823,13 @@ public final class AppState {
 
         do {
             let data = try await bridge.send(command: "ask", fields: fields)
+            if let sid = data?["streamId"]?.uint64Value.map(String.init) {
+                if leavesNextStream {
+                    leavesNextStream = false
+                    streamsLeft.insert(sid)
+                }
+                if streamsLeft.contains(sid) { return }
+            }
             if let sidNum = data?["streamId"]?.uint64Value ?? data?["stream_id"]?.uint64Value {
                 activeStreamId = String(sidNum)
             } else if let sidStr = data?["streamId"]?.stringValue ?? data?["stream_id"]?.stringValue {
@@ -840,6 +863,11 @@ public final class AppState {
                 dispatchCanvasEvent("stream_start", payload: optimisticPayload)
             }
         } catch {
+            if leavesNextStream {
+                leavesNextStream = false
+                reportLost(error.localizedDescription)
+                return
+            }
             isStreaming = false
             activeStreamId = nil
             dispatchCanvasEvent("stream_error", payload: [
@@ -906,6 +934,37 @@ public final class AppState {
         activeStreamId = nil
         isStreaming = false
         _ = try? await bridge.send(command: "detach", fields: ["stream_id": .uint(sid)])
+    }
+
+    /// Close the prompt's thread, which goes on in the daemon and ends in a notification.
+    public func leaveThread() {
+        if isStreaming {
+            if let sid = activeStreamId {
+                streamsLeft.insert(sid)
+                if streamingTurnId != nil { letGo(ofStream: sid) }
+            } else {
+                leavesNextStream = true
+            }
+        }
+        composerText = ""
+        attachments = []
+        toasts = []
+        pageHeight = 0
+        startNewThread(focusComposer: false)
+    }
+
+    /// The daemon says nothing about a request that never reached it, and the prompt is closed.
+    private func reportLost(_ message: String) {
+        Task {
+            _ = await notifications.present(
+                PresentNotificationRequest(title: "Your request did not get through", body: message)
+            )
+        }
+    }
+
+    private func letGo(ofStream sid: String) {
+        guard let number = UInt64(sid) else { return }
+        Task { _ = try? await bridge.send(command: "detach", fields: ["stream_id": .uint(number)]) }
     }
 
     public func cancelActiveStream(conversationId: UInt64? = nil) async {
@@ -1520,9 +1579,33 @@ public final class AppState {
         }
     }
 
+    /// What the page of the prompt means differently.
+    private func handlePromptMessage(_ type: String, _ payload: AnyCodable) -> Bool {
+        var request = OpenRequest()
+        switch type {
+        case "page_height":
+            pageHeight = payload["height"]?.doubleValue ?? 0
+            return true
+        case "scroll_changed":
+            // Where to go on reading is the window's to remember.
+            return true
+        case "open_project":
+            request.project = payload["slug"]?.stringValue
+        case "open_schedule":
+            request.schedule = payload["target"]?.stringValue
+        case "open_history_turn":
+            request.turnId = payload["turnId"]?.uint64Value ?? payload["turn_id"]?.uint64Value
+        default:
+            return false
+        }
+        if request.hasExplicitDestination { onOpenInWindow?(request) }
+        return true
+    }
+
     public func handleCanvasMessage(_ msg: [String: Any]) {
         guard let msgType = msg["type"] as? String else { return }
         let anyPayload = AnyCodable.from(foundationObject: msg)
+        if isPrompt, handlePromptMessage(msgType, anyPayload) { return }
 
         switch msgType {
         case "canvas_ready":
@@ -1992,6 +2075,21 @@ public final class AppState {
 
     private func handleBridgeEvent(_ ev: BridgeEvent) {
         let payloadDict = ev.data?.objectValue ?? [:]
+        if let sid = ev.streamId {
+            // The first event can come before the reply that names the stream.
+            if leavesNextStream, sid != activeStreamId {
+                leavesNextStream = false
+                streamsLeft.insert(sid)
+            }
+            if streamsLeft.contains(sid) {
+                if ev.event == "stream_start" {
+                    letGo(ofStream: sid)
+                } else if ev.event == "stream_error" {
+                    reportLost(payloadDict["message"]?.stringValue ?? "")
+                }
+                return
+            }
+        }
         noteProgress(of: ev.event, payload: payloadDict)
 
         switch ev.event {

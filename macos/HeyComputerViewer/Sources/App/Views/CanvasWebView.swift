@@ -475,7 +475,7 @@ enum CanvasAssetResolver {
 
         return """
         <!doctype html>
-        <html lang="en" data-theme="\(escapeHTMLAttribute(pref))" data-system-dark="\(sysDark ? "true" : "false")" data-resolved-theme="\(escapeHTMLAttribute(resolved))" data-glass class="\(htmlClass)" style="\(inlineStyle)">
+        <html lang="en" data-theme="\(escapeHTMLAttribute(pref))" data-system-dark="\(sysDark ? "true" : "false")" data-resolved-theme="\(escapeHTMLAttribute(resolved))" data-glass\(appState.isPrompt ? " data-prompt" : "") class="\(htmlClass)" style="\(inlineStyle)">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">

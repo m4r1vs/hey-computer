@@ -91,5 +91,6 @@ Pressing `Esc` peels back one layer at a time in strict order:
 ## Platform Notes
 
 - **Appearance:** The macOS viewer automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette.
+- **Floating prompt:** On macOS, `hey-computer-viewer --ask` shows the composer over whatever is open, without making Hey Computer the active app. The answer rises out of it. Called again it starts over with an empty prompt, and a running thread goes on without it. `Esc` closes it and leaves a running thread running, a click elsewhere closes it only while it is empty, and `⌘O` opens the thread in the window.
 - **Window lifecycle:** On macOS, `⌘W`, `q`, `Ctrl+q`, `Ctrl+w`, and step 5 of `Esc` hide the window while keeping the viewer resident for instant scratchpad reopen (`hey-computer-viewer --toggle` or `⌘Q` to quit completely).
 - **Single source of truth:** The macOS `?` Shortcuts sheet renders directly from `macos/HeyComputerViewer/Sources/App/KeyboardShortcuts.swift`, which mirrors this document.

@@ -312,12 +312,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let appState = AppState()
     private var controlServer: ControlSocketServer?
     private var mainWindow: NSWindow?
+    private lazy var prompt = PromptController(notifications: appState.notifications) { [weak self] request in
+        Task { await self?.appState.handleOpenRequest(request) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
 
         let launchRequest = parseLaunchArguments()
-        let startInBackground = launchRequest.background && !launchRequest.hasExplicitDestination
+        let startInBackground = launchRequest.ask
+            || launchRequest.background && !launchRequest.hasExplicitDestination
 
         // Keep Dock clean while resident in background; switch to `.regular` when launching
         // interactively (or on first window open) so macOS & yabai attach AXStandardWindow.
@@ -355,6 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appState.themeManager.stopObserving()
         Task {
             await appState.shutdown()
+            await prompt.appState.shutdown()
         }
     }
 
@@ -553,6 +558,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func dispatchLaunchRequest(_ parsed: OpenRequest, startInBackground: Bool) {
+        Task {
+            // Ahead of the first use, which should not have to wait.
+            await prompt.prepare(parsed)
+            if parsed.ask { prompt.open() }
+        }
         if startInBackground {
             Task {
                 if parsed.config != nil || parsed.socket != nil || parsed.stateDir != nil {
@@ -574,6 +584,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func handleControlRequest(_ request: ControlRequest) async -> ControlReply {
         switch request {
         case .ping:
+            return .success
+
+        case .open(let openReq) where openReq.ask:
+            await prompt.prepare(openReq)
+            prompt.open()
             return .success
 
         case .open(let openReq):

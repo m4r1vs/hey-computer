@@ -3395,6 +3395,12 @@
       handleHostEvent(pendingBootEvents.shift());
     }
 
+    if (document.documentElement.hasAttribute("data-prompt")) {
+      // The floating prompt is as high as its page.
+      new ResizeObserver(function () {
+        hostPost({ type: "page_height", height: Math.ceil(readingColumn.parentElement.offsetHeight) });
+      }).observe(readingColumn);
+    }
     window.addEventListener("scroll", onWindowScroll, { passive: true });
     window.addEventListener("wheel", cancelScrollAnim, { passive: true });
     window.addEventListener("pointerdown", cancelScrollAnim, { passive: true });

@@ -1,0 +1,140 @@
+import AppKit
+import SwiftUI
+import ViewerShared
+
+/// The prompt that floats over whatever is open: the composer of the window, and above it the answer.
+///
+/// It takes the keyboard but never makes this app the active one, so that the app below stays the one
+/// that a request is about. Closing it leaves the thread running.
+@MainActor
+final class PromptController {
+    /// Not that of the window, which shows another thread at the same time.
+    let appState: AppState
+    private let presentation = PromptPresentation()
+    private let router = CanvasBridgeRouter()
+    private var panel: PromptPanel?
+    private var focusLoss: (any NSObjectProtocol)?
+
+    init(notifications: NotificationService, openInWindow: @escaping (OpenRequest) -> Void) {
+        appState = AppState(notifications: notifications, isPrompt: true)
+        appState.onOpenInWindow = { [weak self] request in
+            self?.close()
+            openInWindow(request)
+        }
+    }
+
+    func prepare(_ request: OpenRequest) async {
+        if request.config != nil || request.socket != nil || request.stateDir != nil {
+            await appState.bridge.reconfigure(
+                configPath: request.config, socketPath: request.socket, stateDir: request.stateDir
+            )
+        }
+        if !appState.isBooted { await appState.boot() }
+        if panel == nil { makePanel() }
+    }
+
+    /// Always a new prompt. A thread it still shows goes on without it, and only what was typed into
+    /// an unused one stays.
+    func open() {
+        guard let panel else { return }
+        if !presentation.isOpen || appState.hasThread { appState.leaveThread() }
+        if !presentation.isOpen {
+            if let screen = NSScreen.main { panel.setFrame(Self.frame(on: screen), display: false) }
+            presentation.isOpen = true
+        }
+        panel.makeKeyAndOrderFront(nil)
+        appState.triggerComposerFocus()
+    }
+
+    func close() {
+        guard presentation.isOpen else { return }
+        presentation.isOpen = false
+        let closing = presentation.closing
+        Task {
+            // Until it is out of sight.
+            try? await Task.sleep(for: .seconds(PromptPresentation.fade))
+            guard !presentation.isOpen, closing == presentation.closing else { return }
+            panel?.orderOut(nil)
+            appState.leaveThread()
+        }
+    }
+
+    /// Centered at the bottom. It keeps its size, and what grows is inside.
+    private static func frame(on screen: NSScreen) -> NSRect {
+        let room = screen.visibleFrame
+        let width = min(room.width, 740 + 2 * PromptView.margin)
+        return NSRect(
+            x: room.midX - width / 2, y: room.minY + room.height * 0.08,
+            width: width, height: room.height * 0.8
+        )
+    }
+
+    private func makePanel() {
+        appState.themeManager.startObservingSystemAppearance()
+        appState.onCanvasEvent = { [router] type, payload in
+            router.routeAppStateEvent(type: type, payload: payload, selectedTab: .threads)
+        }
+        let panel = PromptPanel(onClose: { [weak self] in self?.close() })
+        let host = NSHostingView(rootView: PromptView(appState: appState, router: router, presentation: presentation))
+        host.sizingOptions = []
+        panel.contentView = host
+        if let screen = NSScreen.main { panel.setFrame(Self.frame(on: screen), display: false) }
+        focusLoss = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            // Once it is known what has the focus now: the choice of a file to attach takes it too.
+            Task { @MainActor in self?.closeIfUnused() }
+        }
+        self.panel = panel
+    }
+
+    /// A click elsewhere closes only what holds nothing.
+    private func closeIfUnused() {
+        guard panel?.isKeyWindow == false, NSApp.modalWindow == nil, !appState.hasThread,
+              appState.composerText.isEmpty, appState.attachments.isEmpty else { return }
+        close()
+    }
+}
+
+@MainActor
+@Observable
+final class PromptPresentation {
+    static let fade = 0.22
+
+    var isOpen = false {
+        didSet { if !isOpen { closing += 1 } }
+    }
+
+    private(set) var closing = 0
+}
+
+private final class PromptPanel: NSPanel {
+    private let onClose: () -> Void
+
+    init(onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        isOpaque = false
+        backgroundColor = .clear
+        // The glass has its own.
+        hasShadow = false
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        title = "Ask Computer"
+    }
+
+    override var canBecomeKey: Bool { true }
+
+    /// Escape closes it from wherever the focus is, unless it ends a composed character.
+    override func sendEvent(_ event: NSEvent) {
+        let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+        if event.type == .keyDown, event.keyCode == 53, !isComposing {
+            onClose()
+            return
+        }
+        super.sendEvent(event)
+    }
+}

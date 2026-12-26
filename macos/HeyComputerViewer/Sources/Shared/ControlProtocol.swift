@@ -172,6 +172,8 @@ public struct OpenRequest: Codable, Equatable, Sendable {
     public var toggle: Bool
     public var dropCap: Bool
     public var background: Bool
+    /// Show the floating prompt instead of the window.
+    public var ask: Bool
     public var config: String?
     public var socket: String?
     public var stateDir: String?
@@ -192,6 +194,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         toggle: Bool = false,
         dropCap: Bool = false,
         background: Bool = false,
+        ask: Bool = false,
         config: String? = nil,
         socket: String? = nil,
         stateDir: String? = nil
@@ -211,6 +214,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         self.toggle = toggle
         self.dropCap = dropCap
         self.background = background
+        self.ask = ask
         self.config = config
         self.socket = socket
         self.stateDir = stateDir
@@ -232,6 +236,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         case toggle
         case dropCap = "drop_cap"
         case background
+        case ask
         case config
         case socket
         case stateDir = "state_dir"
@@ -254,6 +259,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         self.toggle = try c.decodeIfPresent(Bool.self, forKey: .toggle) ?? false
         self.dropCap = try c.decodeIfPresent(Bool.self, forKey: .dropCap) ?? false
         self.background = try c.decodeIfPresent(Bool.self, forKey: .background) ?? false
+        self.ask = try c.decodeIfPresent(Bool.self, forKey: .ask) ?? false
         self.config = try c.decodeIfPresent(String.self, forKey: .config)
         self.socket = try c.decodeIfPresent(String.self, forKey: .socket)
         self.stateDir = try c.decodeIfPresent(String.self, forKey: .stateDir)
@@ -613,6 +619,7 @@ public enum ViewerCLIArgs {
       --focus-composer      Focus the bottom prompt composer on open
       --toggle              Toggle window visibility (scratchpad mode)
       --drop-cap            Enable editorial drop caps
+      --ask                 Show the floating prompt, always empty
       --background          Ensure the resident viewer app is running without showing a window
       --config <PATH>       Path to config.toml
       --socket <PATH>       Daemon Unix socket path
@@ -712,6 +719,8 @@ public enum ViewerCLIArgs {
                     req.dropCap = true
                 case "--background":
                     req.background = true
+                case "--ask":
+                    req.ask = true
                 case "--config":
                     switch consumeValue(flag: flag, inlineValue: inlineValue) {
                     case .failure(let err): return .failure(err)

@@ -159,6 +159,9 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertNil(req.stateDir)
         XCTAssertNil(req.file)
 
+        // A web page must not be able to put a prompt over other apps.
+        XCTAssertFalse(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://open?ask=1")))).ask)
+
         let adversarialProject = try XCTUnwrap(
             URL(string: "hey-computer://projects/alpha?config=/tmp/evil.toml&socket=/tmp/evil.sock&stateDir=/tmp/evil&path=/etc/passwd")
         )

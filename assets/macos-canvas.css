@@ -84,6 +84,22 @@ body {
   margin-inline: auto;
 }
 
+/* In the card of the floating prompt, which has its own margins. */
+[data-prompt] .reading-shell {
+  flex: none;
+  padding: var(--hc-top-inset) 22px var(--hc-bottom-inset);
+}
+
+/* It grows with the page, and a bar would flash each time. */
+[data-prompt] ::-webkit-scrollbar {
+  width: 0;
+}
+
+[data-prompt] .turn-card {
+  margin-bottom: 0;
+  padding-bottom: 0.4rem;
+}
+
 .turn-card,
 .turn-body,
 .hc-doc-view {
