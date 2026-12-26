@@ -47,6 +47,7 @@ public struct MainSplitView: View {
     @State private var actionToasts: [ActionToast] = []
     @State private var isExportingPDF: Bool = false
     @State private var lastGKeyTime: Date?
+    @State private var waveMotion: WaveMotion?
 
     private let topChromeInset: CGFloat = 52
 
@@ -173,6 +174,10 @@ public struct MainSplitView: View {
         .onDisappear {
             keyMonitor.stop()
         }
+        .task(id: appState.bootFlags.assetsDir) {
+            waveMotion = CanvasAssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
+                .flatMap { try? WaveMotion(turnLook: $0) }
+        }
         .onChange(of: nativeWindowTitle) { _, nextTitle in
             syncWindowTitle(nextTitle)
         }
@@ -262,6 +267,12 @@ public struct MainSplitView: View {
                     if abs(composerHeight - measured) > 1 {
                         composerHeight = measured
                         router.setPrimaryInsets(top: topChromeInset, bottom: measured + 34)
+                    }
+                }
+                .background {
+                    if let waveMotion {
+                        GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount)
+                            .padding(1)
                     }
                 }
                 .padding(.horizontal, 20)

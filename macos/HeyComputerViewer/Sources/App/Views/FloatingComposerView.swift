@@ -550,6 +550,8 @@ public struct FloatingComposerView: View {
             .padding(.top, 12)
             .padding(.bottom, 10)
             .frame(maxWidth: 740)
+            // The system's glass is a light gray on a dark page, and a dark tint only makes it grayer.
+            .background(.black.opacity(isDark ? 0.3 : 0), in: .rect(cornerRadius: 24))
             .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)

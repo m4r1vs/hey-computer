@@ -226,7 +226,16 @@ public final class AppState {
 
     // Live streaming state
     public var activeStreamId: String?
-    public var isStreaming: Bool = false
+    public var isStreaming: Bool = false {
+        didSet { if !isStreaming { isAwaitingAnswer = false } }
+    }
+    /// The running turn has asked something and goes on only after an answer.
+    public private(set) var isAwaitingAnswer: Bool = false
+    /// Counts the steps of all turns.
+    public private(set) var stepCount: Int = 0
+    private var lastStep: String?
+    /// An answer is being made. Not so while the turn waits for the user.
+    public var isWorking: Bool { isStreaming && !isAwaitingAnswer }
     public var activeConversationId: UInt64?
     public var streamingTurnId: UInt64?
     public var queuedPrompts: [InboxMessage] = []
@@ -1961,8 +1970,29 @@ public final class AppState {
         }
     }
 
+    /// What the wave shows of a turn.
+    private func noteProgress(of event: String, payload: [String: AnyCodable]) {
+        switch event {
+        case "stream_snapshot":
+            isAwaitingAnswer = payload["pendingQuestion"]?.objectValue != nil
+        case "stream_question":
+            isAwaitingAnswer = true
+        case "stream_progress":
+            // The daemon repeats the step that it is at.
+            let step = payload["status"]?.stringValue
+            if step != lastStep { stepCount += 1 }
+            lastStep = step
+        case "stream_start", "stream_question_cleared", "stream_chunk", "stream_reset",
+             "stream_done", "stream_error", "stream_attach_ended":
+            isAwaitingAnswer = false
+        default:
+            break
+        }
+    }
+
     private func handleBridgeEvent(_ ev: BridgeEvent) {
         let payloadDict = ev.data?.objectValue ?? [:]
+        noteProgress(of: ev.event, payload: payloadDict)
 
         switch ev.event {
         case "stream_snapshot":
