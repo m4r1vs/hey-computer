@@ -1041,8 +1041,8 @@ in
       test -f "$XDG_STATE_HOME/hey-computer/restricted-workspace/AGENTS.md" || { echo "missing restricted-workspace AGENTS.md" >&2; exit 1; }
       test -f "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md" || { echo "missing restricted-enrich-workspace AGENTS.md" >&2; exit 1; }
       grep -qiE "any (other )?tool call" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
-      grep -q "asked by a coding CLI" "$XDG_STATE_HOME/hey-computer/caller-workspace/AGENTS.md"
-      refuse grep -q "Personal desktop assistant" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
+      grep -q "Asked by a coding CLI" "$XDG_STATE_HOME/hey-computer/caller-workspace/AGENTS.md"
+      refuse grep -q "Computer (Hey Computer)" "$XDG_STATE_HOME/hey-computer/restricted-enrich-workspace/AGENTS.md"
       grep -q "Alice's Notes" $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
       grep -q "Prefer metric units." $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
       grep -q "report the failure plainly" $XDG_STATE_HOME/hey-computer/workspace/AGENTS.md
