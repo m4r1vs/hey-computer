@@ -279,6 +279,8 @@ private struct ComposerTextView: NSViewRepresentable {
 
         if textView.string != text {
             textView.string = text
+            // Its steps are about a text that is gone.
+            context.coordinator.undoManager.removeAllActions()
             textView.notifyHeight()
         }
 
@@ -295,6 +297,10 @@ private struct ComposerTextView: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextView
         var lastFocusTrigger: Int
+        /// Not that of the window, which its other text fields share.
+        let undoManager = UndoManager()
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undoManager }
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
