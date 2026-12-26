@@ -669,29 +669,7 @@ public struct FloatingComposerView: View {
     // MARK: - Helpers
 
     private func submitComposer(interrupt: Bool) async {
-        let trimmed = appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            await appState.sendPrompt(interrupt: interrupt)
-            return
-        }
-        guard !appState.attachments.isEmpty else { return }
-        let attachmentPaths = appState.attachments.map(\.path)
-        let project = appState.selectedProjectSlug
-        let replyTo = appState.activeThread?.latestTurnId ?? appState.selectedTurnId
-        let isNew = (appState.activeThread == nil)
-
-        appState.attachments = []
-        appState.composerHint = nil
-
-        await appState.sendPromptText(
-            "",
-            projectSlug: project,
-            replyTo: isNew ? nil : replyTo,
-            interrupt: interrupt,
-            newConversation: isNew,
-            hidePrompt: false,
-            attachments: attachmentPaths
-        )
+        await appState.sendPrompt(interrupt: interrupt)
     }
 
     private func iconForAttachment(_ item: ComposerAttachment) -> String {

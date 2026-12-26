@@ -250,7 +250,10 @@ public final class AppState {
     /// Whether something was asked since the last new thread.
     public var hasThread: Bool { isStreaming || canvasMode == .thread }
     public var activeConversationId: UInt64?
+    /// The turn being answered. Unknown until the daemon has accepted the request.
     public var streamingTurnId: UInt64?
+    /// Stop was pressed before the turn had a number.
+    @ObservationIgnored private var stopsNextTurn = false
     public var queuedPrompts: [InboxMessage] = []
 
     // Composer state
@@ -712,6 +715,7 @@ public final class AppState {
         standaloneMarkdown = nil
         activeConversationId = nil
         streamingTurnId = nil
+        stopsNextTurn = false
         activeStreamId = nil
         isStreaming = false
         queuedPrompts = []
@@ -740,13 +744,15 @@ public final class AppState {
 
     public func sendPrompt(interrupt: Bool = false) async {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
         let attachmentPaths = attachments.map(\.path)
         let project = selectedProjectSlug
-        let replyTo = activeThread?.latestTurnId ?? selectedTurnId
+        // A thread that is at its first answer is known by nothing but that turn.
+        let running = isStreaming ? streamingTurnId : nil
+        let replyTo = running ?? activeThread?.latestTurnId ?? selectedTurnId
         // The daemon decides which conversation the first request of a prompt belongs to.
-        let isNew = !isPrompt && activeThread == nil
+        let isNew = !isPrompt && activeThread == nil && running == nil
 
         composerText = ""
         attachments = []
@@ -779,6 +785,8 @@ public final class AppState {
         localStreamSeq &+= 1
         let fallbackLocalId = "local-\(localStreamSeq)"
         isStreaming = true
+        streamingTurnId = nil
+        stopsNextTurn = false
         canvasMode = .thread
 
         let effectiveProfile = (profile ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -875,7 +883,8 @@ public final class AppState {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        guard let convId = activeConversationId ?? activeThread?.primaryConversationId else {
+        // The daemon finds the conversation from any of its turns.
+        guard let convId = streamingTurnId ?? activeConversationId ?? activeThread?.primaryConversationId else {
             await sendPrompt(interrupt: false)
             return
         }
@@ -923,6 +932,8 @@ public final class AppState {
     }
 
     public func detachActiveStream() async {
+        streamingTurnId = nil
+        stopsNextTurn = false
         guard let sidStr = activeStreamId, let sid = UInt64(sidStr) else { return }
         activeStreamId = nil
         isStreaming = false
@@ -959,18 +970,35 @@ public final class AppState {
         Task { _ = try? await bridge.send(command: "detach", fields: ["stream_id": .uint(number)]) }
     }
 
+    /// Stop the turn on screen, or the given conversation.
     public func cancelActiveStream(conversationId: UInt64? = nil) async {
-        let targetConv = conversationId ?? activeConversationId ?? activeThread?.primaryConversationId
-        guard let convId = targetConv else { return }
+        var targets: [UInt64]
+        if let conversationId {
+            targets = [conversationId]
+        } else if let turnId = streamingTurnId {
+            // The conversation first, which takes the queued prompts along. It can be unknown, or
+            // an earlier turn of the thread, and then only the turn's own number stops anything.
+            targets = [turnId]
+            if let convId = activeConversationId, convId != turnId { targets.insert(convId, at: 0) }
+        } else {
+            stopsNextTurn = isStreaming
+            return
+        }
 
         do {
-            _ = try await bridge.send(command: "cancel_thread", fields: [
-                "conversation_id": .uint(convId),
-            ])
+            for target in targets {
+                _ = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(target)])
+            }
             showToast("Cancellation requested", kind: .info)
         } catch {
             showToast("Cancel failed: \(error.localizedDescription)", kind: .error)
         }
+    }
+
+    private func stopIfAsked() {
+        guard stopsNextTurn, streamingTurnId != nil else { return }
+        stopsNextTurn = false
+        Task { await cancelActiveStream() }
     }
 
     public func answerQuestion(conversationId: UInt64, answer: String) async {
@@ -2095,6 +2123,7 @@ public final class AppState {
                 streamingTurnId = tid
             }
             dispatchCanvasEvent("stream_snapshot", payload: payloadDict)
+            stopIfAsked()
 
         case "stream_start":
             isStreaming = true
@@ -2106,6 +2135,7 @@ public final class AppState {
                 streamingTurnId = tid
             }
             dispatchCanvasEvent("stream_start", payload: payloadDict)
+            stopIfAsked()
 
         case "stream_progress",
              "stream_status_note",
