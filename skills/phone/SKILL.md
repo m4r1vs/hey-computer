@@ -1,6 +1,6 @@
 ---
 name: phone
-description: Controls the user's connected Android phone — alarms, timers, stopwatch, media, volume, DND, flashlight, apps, notifications, and autonomous multi-step UI control (`phone_task`, `phone_ui`, `phone_screenshot`, `phone_device`, `phone_clock`, `phone_notifications`). Use whenever the user asks to do something on their phone or interact with an app or web page on their phone.
+description: Controls the user's connected Android phone — alarms, timers, stopwatch, media, volume, DND, flashlight, apps, notifications, and autonomous multi-step UI control (`phone_task`, `phone_ui`, `phone_screenshot`, `phone_device`, `phone_clock`, `phone_notifications`). Use whenever the user asks to do something on their phone or interact with an app or web page on their phone. For multi-step app control or list scraping, read ONLY `phone_task.json` (skip `phone_ui.json` and `phone_device.json`).
 ---
 
 # Controlling the Phone (`phone_*` tools on `hosts`)
@@ -32,7 +32,7 @@ description: Controls the user's connected Android phone — alarms, timers, sto
 ## Direct `phone_ui` best practices
 
 1. **Compact UI trees first:** `phone_ui` `capture_tree` with default `include_non_interactive: false` already keeps all visible `TextView`s, labels, hints, `ime=true/false`, and precomputed `@cx,cy` tap centers in compact text (while pruning redundant same-bounds wrappers and duplicate child labels). Only pass `include_non_interactive: true` if an unlabeled clickable container is missing.
-2. **Harvest multi-screen lists in one RPC with `scroll_collect`:** Instead of swiping one screen per LLM turn, call `phone_ui` `{"op":"scroll_collect","max_swipes":25,"swipe_percent":65,"stop_when_text":"Suggested for you","view_ids":["..."]}` (all fields optional). It scrolls on-device with automatic deduplication, partial-row merging, and pagination wiggle-retry, and saves a `.tsv` file to `artifact_path`.
+2. **Harvest multi-screen lists in one RPC with `scroll_collect`:** Instead of swiping one screen per LLM turn, call `phone_ui` `{"op":"scroll_collect","max_swipes":80,"swipe_percent":65,"stop_when_text":"Suggested for you","view_ids":["..."],"return_tree":true}` (all fields optional; `max_swipes` up to `100`). It drags with an end-of-stroke brake hold (no kinetic fling overshoot), automatically deduplicates and wiggles past pagination spinners, and saves a `.tsv` file to `artifact_path`.
 3. **Batch multi-step UI sequences with event-driven `wait_for_ui`:** Use `phone_ui` `batch` (up to 20 steps) and prefer `wait_for_ui` (`text_contains`, `text_any`, `text_absent`, `package_name`, `ime_visible`, `timeout_ms` up to 15000) over blind multi-second `wait_ms` sleeps:
    - Tap + wait for next screen to appear:
      `{"op":"batch","steps":[{"op":"tap_node","index":14},{"op":"wait_for_ui","text_any":["Next","Done"],"ime_visible":false,"timeout_ms":6000}]}`

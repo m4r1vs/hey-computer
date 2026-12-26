@@ -597,39 +597,64 @@ class PhoneRpcDispatcherTest {
         val collected = mutableListOf<List<String>>()
         val seen = HashSet<List<String>>()
 
-        // Screen 1 ends with a clipped partial row `["charlie", "Follow Back"]` (subtitle clipped off bottom).
+        // Screen 1 ends with a clipped partial row `["charlie", "", "Follow Back"]` (subtitle clipped off bottom)
+        // plus a normal user with legitimately blank subtitle `["nodisplay", "", "Following"]`.
         val added1 = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.mergeCollectedRows(
             collected,
             seen,
             listOf(
                 listOf("alice", "Alice", "Following"),
                 listOf("bob", "Bob", "Following"),
-                listOf("charlie", "Follow Back"),
+                listOf("nodisplay", "", "Following"),
+                listOf("charlie", "", "Follow Back"),
             ),
         )
-        assertEquals(3, added1)
+        assertEquals(4, added1)
 
-        // Screen 2 starts with clipped top fragment `["Bob", "Following"]` and lone `"Following"` (both ignored),
-        // upgrades `["charlie", "Follow Back"]` in place, and adds `dave`.
+        // Screen 2 starts with:
+        // - top-clipped positional empty-username remnant `["", "Bob", "Following"]` (suppressed!)
+        // - top-clipped button-only remnant `["", "", "Following"]` (suppressed!)
+        // - distinct blank-subtitle user `["otherblank", "", "Following"]` (NOT suppressed!)
+        // - full `["charlie", "Charlie", "Follow Back"]` (upgrades `["charlie", "", "Follow Back"]` in place!)
+        // - new `["dave", "Dave", "Following"]`
         val added2 = io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.mergeCollectedRows(
             collected,
             seen,
             listOf(
+                listOf("", "Bob", "Following"),
+                listOf("", "", "Following"),
                 listOf("Bob", "Following"),
                 listOf("Following"),
                 listOf("charlie", "Charlie", "Follow Back"),
+                listOf("otherblank", "", "Following"),
                 listOf("dave", "Dave", "Following"),
             ),
         )
-        assertEquals(2, added2)
+        assertEquals(3, added2)
         assertEquals(
             listOf(
                 listOf("alice", "Alice", "Following"),
                 listOf("bob", "Bob", "Following"),
+                listOf("nodisplay", "", "Following"),
                 listOf("charlie", "Charlie", "Follow Back"),
+                listOf("otherblank", "", "Following"),
                 listOf("dave", "Dave", "Following"),
             ),
             collected,
+        )
+
+        // Overlap detection matches exact and partial positional rows, and detects disjoint jumps.
+        assertTrue(
+            io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.screensOverlap(
+                listOf(listOf("alice", "Alice", "Following"), listOf("bob", "Bob", "Following")),
+                listOf(listOf("", "Bob", "Following"), listOf("charlie", "Charlie", "Following")),
+            ),
+        )
+        assertFalse(
+            io.github.m4r1vs.heycomputer.accessibility.HarnessAccessibilityService.screensOverlap(
+                listOf(listOf("alice", "Alice", "Following"), listOf("bob", "Bob", "Following")),
+                listOf(listOf("dave", "Dave", "Following"), listOf("eve", "Eve", "Following")),
+            ),
         )
 
         // Flat row clustering groups stacked left-column lines + right-column badge in reading order

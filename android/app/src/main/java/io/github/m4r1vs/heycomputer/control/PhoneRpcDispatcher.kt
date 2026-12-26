@@ -398,9 +398,9 @@ class AndroidPhoneActionHandler(
         val res = service.scrollCollect(
             index = action.index,
             direction = action.direction?.toWireName() ?: "down",
-            maxSwipes = action.maxSwipes ?: 20,
+            maxSwipes = action.maxSwipes ?: 25,
             swipePercent = action.swipePercent ?: 65,
-            settleMs = action.settleMs?.toLong() ?: 350L,
+            settleMs = action.settleMs?.toLong() ?: 200L,
             stopOnUnchanged = action.stopOnUnchanged ?: 2,
             stopWhenText = action.stopWhenText,
             viewIds = action.viewIds,
@@ -419,6 +419,7 @@ class AndroidPhoneActionHandler(
                 res.packageName?.let { put("package_name", it) }
                 put("item_count", res.items.size)
                 put("swipes", res.swipes)
+                put("gap_swipes", res.gapSwipes)
                 put("reached_end", res.reachedEnd)
                 put("stopped_reason", res.stoppedReason)
                 put(

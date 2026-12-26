@@ -2479,14 +2479,15 @@ pub enum PhoneUiAction {
         /// Scroll direction (`down` default).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direction: Option<ScrollDirection>,
-        /// Maximum swipes to perform (`1..=40`, default `20`).
+        /// Maximum swipes to perform (`1..=100`, default `25`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_swipes: Option<u8>,
         /// Fraction of container height/width to swipe per step (`25..=85`,
-        /// default `65` for ~35% overlap).
+        /// default `65` for ~35% overlap; executed with an end-of-stroke brake
+        /// hold so lists stop without kinetic fling overshoot).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         swipe_percent: Option<u8>,
-        /// Settle delay after each swipe in milliseconds (`100..=3000`, default `350`).
+        /// Settle delay after each swipe in milliseconds (`100..=3000`, default `200`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settle_ms: Option<u32>,
         /// Stop after this many consecutive swipes add zero new rows (`1..=5`,

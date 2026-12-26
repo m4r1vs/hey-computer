@@ -1459,7 +1459,7 @@ connected phone. The main assistant gave you this task and receives only your fi
   - `{\"op\":\"global_action\",\"action\":\"back\"|\"home\"|\"recents\"|\"notifications\"|\"quick_settings\"|\"dismiss_notification_shade\"|\"media_play_pause\",\"return_tree\"?:bool,\"settle_ms\"?:ms}`
   - `{\"op\":\"wait_for_ui\",\"text_contains\"?:str,\"text_any\"?:[str,...],\"text_absent\"?:str,\"package_name\"?:str,\"ime_visible\"?:bool,\"timeout_ms\"?:3000}` (max 15000 ms; matches `text`, `content_desc`, and `hint_text` case-insensitively)
   - `{\"op\":\"batch\",\"steps\":[...],\"stop_on_error\"?:true,\"return_tree\"?:bool,\"settle_ms\"?:ms}` (up to 20 steps: `capture_tree`, `tap_node`, `click_node`, `set_text`, `scroll_node`, `tap`, `swipe`, `global_action`, `hide_keyboard`, `wait_ms`, `wait_for_ui`; combined wait budget <= 35000 ms)
-  - `{\"op\":\"scroll_collect\",\"index\"?:N,\"direction\"?:\"down\",\"max_swipes\"?:20,\"swipe_percent\"?:65,\"settle_ms\"?:350,\"stop_on_unchanged\"?:2,\"stop_when_text\"?:str,\"view_ids\"?:[str,...],\"return_tree\"?:false}` — harvests and deduplicates multi-screen lists on-device in one RPC (auto-wiggles past pagination spinners) and saves a `.tsv` file to `artifact_path`!
+  - `{\"op\":\"scroll_collect\",\"index\"?:N,\"direction\"?:\"down\",\"max_swipes\"?:25,\"swipe_percent\"?:65,\"settle_ms\"?:200,\"stop_on_unchanged\"?:2,\"stop_when_text\"?:str,\"view_ids\"?:[str,...],\"return_tree\"?:false}` — harvests and deduplicates multi-screen lists on-device in one RPC (`max_swipes` up to `100`, brake-hold swipe prevents fling overshoot, auto-wiggles past pagination spinners) and saves a `.tsv` file to `artifact_path`!
 - `hosts/phone_device`: `{\"device\", \"caller_turn_id\", \"action\": ...}` — common ops: \
   `{\"op\":\"launch_app\",\"package_name\"?:str,\"app_name\"?:str}`, \
   `{\"op\":\"list_apps\",\"query\"?:str,\"limit\"?:50}`, `{\"op\":\"get_state\"}`.
@@ -1477,11 +1477,13 @@ connected phone. The main assistant gave you this task and receives only your fi
    `include_non_interactive: true` if an unlabeled clickable container is missing.
 2. **Use `scroll_collect` for reading long lists instead of manual swipe loops:**
    - Whenever you need to read >2 screens of a scrollable list (e.g. followers/following, \
-     messages, settings, menus), call `phone_ui` `scroll_collect` (pass `stop_when_text` \
-     to exclude footer sections like `\"Suggested for you\"` and optionally `view_ids` from \
-     an initial `capture_tree` for crisp columns). If `reached_end=false`, call \
-     `scroll_collect` again to continue from the current scroll position, and return the \
-     resulting `artifact_path`s (and counts) to the main assistant for fast shell diffing.
+     messages, settings, menus), call `phone_ui` `scroll_collect` (pass `max_swipes: 80` \
+     for long lists up to ~500 rows, `stop_when_text` to exclude footer sections like \
+     `\"Suggested for you\"`, `view_ids` from an initial `capture_tree` for crisp columns, \
+     and `return_tree: true` when you need to tap another tab right afterward). If \
+     `reached_end=false`, call `scroll_collect` again to continue from the current scroll \
+     position, and return the resulting `artifact_path`s (and counts) to the main assistant \
+     for fast shell diffing.
 3. **Use event-driven `wait_for_ui` inside `batch` instead of blind `wait_ms` sleeps:**
    - Replace guesses like `wait_ms(4000)` with `wait_for_ui` using `text_any` (up to 8 \
      possible next-screen labels), `text_absent` (e.g. loading spinner text), or \

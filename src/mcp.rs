@@ -1697,7 +1697,7 @@ fn validate_wait_for_ui(
     ))
 }
 
-const MAX_SCROLL_COLLECT_SWIPES: u8 = 40;
+const MAX_SCROLL_COLLECT_SWIPES: u8 = 100;
 const MIN_SCROLL_COLLECT_SWIPE_PERCENT: u8 = 25;
 const MAX_SCROLL_COLLECT_SWIPE_PERCENT: u8 = 85;
 const MIN_SCROLL_COLLECT_SETTLE_MS: u32 = 100;
@@ -2135,6 +2135,7 @@ fn format_scroll_collect_result(
         .and_then(Value::as_str)
         .unwrap_or("unknown");
     let swipes = obj.get("swipes").and_then(Value::as_u64).unwrap_or(0);
+    let gap_swipes = obj.get("gap_swipes").and_then(Value::as_u64).unwrap_or(0);
     let reached_end = obj
         .get("reached_end")
         .and_then(Value::as_bool)
@@ -2192,6 +2193,9 @@ fn format_scroll_collect_result(
         "device={device_name} scroll_collect pkg={pkg} items={} swipes={swipes} reached_end={reached_end} reason={reason}",
         rows.len()
     );
+    if gap_swipes > 0 {
+        let _ = write!(out, " gap_swipes={gap_swipes}");
+    }
     if let Some(path) = &artifact_path {
         let _ = write!(out, " artifact_path={}", path.display());
     }
@@ -7695,9 +7699,16 @@ mod tests {
         assert!(
             parse_hosts_tool_args(
                 "phone_ui",
-                &json!({ "action": { "op": "scroll_collect", "max_swipes": 41 } })
+                &json!({ "action": { "op": "scroll_collect", "max_swipes": 101 } })
             )
             .is_err()
+        );
+        assert!(
+            parse_hosts_tool_args(
+                "phone_ui",
+                &json!({ "action": { "op": "scroll_collect", "max_swipes": 100 } })
+            )
+            .is_ok()
         );
         assert!(
             parse_hosts_tool_args(
@@ -7769,11 +7780,16 @@ mod tests {
             "items": many_items,
             "item_count": 45,
             "swipes": 6,
+            "gap_swipes": 1,
             "reached_end": false,
             "stopped_reason": "max_swipes"
         });
         let large_out = format_scroll_collect_result(&dir, "Marius' Phone", &large).unwrap();
-        assert!(large_out.contains("items=45 swipes=6 reached_end=false reason=max_swipes"));
+        assert!(
+            large_out
+                .contains("items=45 swipes=6 reached_end=false reason=max_swipes gap_swipes=1")
+        );
+        assert!(!small_out.contains("gap_swipes="));
         assert!(large_out.contains("... (29 more rows in artifact_path) ..."));
         assert!(large_out.contains("1. user_1\tUser 1\tFollowing"));
         assert!(large_out.contains("45. user_45\tUser 45\tFollowing"));

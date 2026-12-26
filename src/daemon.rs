@@ -3565,7 +3565,7 @@ async fn dispatch_request_inner(
                 }
             }
             let timeout = match &action {
-                crate::protocol::PhoneUiAction::ScrollCollect { .. } => Duration::from_secs(75),
+                crate::protocol::PhoneUiAction::ScrollCollect { .. } => Duration::from_secs(120),
                 crate::protocol::PhoneUiAction::Batch { .. } => Duration::from_secs(45),
                 _ => Duration::from_secs(25),
             };

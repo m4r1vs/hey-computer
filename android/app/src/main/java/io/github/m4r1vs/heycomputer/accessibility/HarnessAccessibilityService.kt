@@ -80,6 +80,7 @@ data class ScrollCollectResult(
     val packageName: String?,
     val items: List<List<String>>,
     val swipes: Int,
+    val gapSwipes: Int = 0,
     val reachedEnd: Boolean,
     val stoppedReason: String,
     val finalTree: ScreenTreeResult? = null,
@@ -134,7 +135,11 @@ class HarnessAccessibilityService : AccessibilityService() {
         private const val MAX_SETTLE_MS = 5_000L
         private const val MAX_COLLECTED_ITEMS = 1_000
         private const val COLLECT_RECENT_WINDOW = 60
-        private const val SCROLL_COLLECT_SWIPE_DURATION_MS = 280L
+        private const val SCROLL_COLLECT_MAX_SWIPES = 100
+        private const val SCROLL_COLLECT_SWIPE_DURATION_MS = 240L
+        private const val SCROLL_COLLECT_BRAKE_HOLD_MS = 120L
+        private const val SCROLL_COLLECT_MAX_DURATION_MS = 105_000L
+        private const val SCROLL_COLLECT_MAX_BACKTRACKS = 6
         private const val SCROLL_COLLECT_WIGGLE_DURATION_MS = 180L
         private const val SCROLL_COLLECT_STALL_WAIT_MS = 800L
         private const val SCROLL_COLLECT_WIGGLE_SETTLE_MS = 900L
@@ -239,14 +244,59 @@ class HarnessAccessibilityService : AccessibilityService() {
         }
 
         /**
+         * Returns true when [partial] is a strictly less complete version of
+         * [full], supporting both positional `view_ids` rows with `""`
+         * placeholders (e.g. top-clipped `["", "Jonna", "Following"]` vs
+         * `["jonna_handle", "Jonna", "Following"]`, or bottom-clipped
+         * `["alice", "", "Following"]` vs `["alice", "Alice", "Following"]`)
+         * and compact non-`view_ids` rows (`["alice"]`, `["Alice", "Following"]`).
+         */
+        internal fun isPartialRowOf(partial: List<String>, full: List<String>): Boolean {
+            val partialNonEmpty = partial.count { it.isNotEmpty() }
+            val fullNonEmpty = full.count { it.isNotEmpty() }
+            if (partialNonEmpty == 0 || partialNonEmpty >= fullNonEmpty) return false
+
+            if (partial.size <= full.size && (partial.any { it.isEmpty() } || full.any { it.isEmpty() })) {
+                val positionalMatch = partial.indices.all { idx ->
+                    partial[idx].isEmpty() || partial[idx] == full[idx]
+                }
+                if (positionalMatch) return true
+            }
+
+            val pClean = partial.filter { it.isNotEmpty() }
+            val fClean = full.filter { it.isNotEmpty() }
+            return isOrderedSubsequence(pClean, fClean)
+        }
+
+        internal fun screensOverlap(
+            prevRows: List<List<String>>,
+            currRows: List<List<String>>,
+        ): Boolean {
+            val normPrev = prevRows
+                .map { raw -> raw.map { it.trim() }.dropLastWhile { it.isEmpty() } }
+                .filter { it.any(String::isNotEmpty) }
+            val normCurr = currRows
+                .map { raw -> raw.map { it.trim() }.dropLastWhile { it.isEmpty() } }
+                .filter { it.any(String::isNotEmpty) }
+            if (normPrev.isEmpty() || normCurr.isEmpty()) return false
+            return normCurr.any { cur ->
+                normPrev.any { prev ->
+                    cur == prev || isPartialRowOf(cur, prev) || isPartialRowOf(prev, cur)
+                }
+            }
+        }
+
+        /**
          * Merge a newly scraped screen's rows into [collected] in encounter
-         * order with exact dedup + partial-edge-row subsequence upgrade/skip:
+         * order with exact dedup + partial-edge-row positional/subsequence
+         * upgrade and clipped-fragment suppression:
          * - Exact duplicate -> skip
-         * - New row extends a recent clipped row with the same leading cell
-         *   (e.g. `["alice"]` or `["alice","Following"]` -> `["alice","Alice","Following"]`)
-         *   -> upgrade in place and count as progress
-         * - New row is a clipped subsequence of an already-collected recent row
-         *   (e.g. top-clipped `["Alice","Following"]` or `["Following"]`) -> skip
+         * - New row extends a recent clipped row with the same non-empty
+         *   leading cell (e.g. `["alice"]` or `["alice","","Following"]` ->
+         *   `["alice","Alice","Following"]`) -> upgrade in place and count as progress
+         * - New row is a clipped fragment of an already-collected recent row
+         *   (e.g. top-clipped `["","Jonna","Following"]`, `["Alice","Following"]`,
+         *   or `["","","Following"]`) -> skip
          * Returns the number of newly added or upgraded rows.
          */
         internal fun mergeCollectedRows(
@@ -265,11 +315,9 @@ class HarnessAccessibilityService : AccessibilityService() {
                 var handled = false
                 for (i in collected.lastIndex downTo windowStart) {
                     val existing = collected[i]
-                    if (
-                        row.size > existing.size &&
-                        existing.firstOrNull() == row.firstOrNull() &&
-                        isOrderedSubsequence(existing, row)
-                    ) {
+                    val samePrimaryKey = existing.firstOrNull()?.isNotEmpty() == true &&
+                        existing.firstOrNull() == row.firstOrNull()
+                    if (samePrimaryKey && isPartialRowOf(existing, row)) {
                         seen.remove(existing)
                         collected[i] = row
                         seen.add(row)
@@ -277,7 +325,7 @@ class HarnessAccessibilityService : AccessibilityService() {
                         handled = true
                         break
                     }
-                    if (isOrderedSubsequence(row, existing)) {
+                    if (isPartialRowOf(row, existing)) {
                         handled = true
                         break
                     }
@@ -827,12 +875,63 @@ class HarnessAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(gesture, safeDuration + 2_000L)
     }
 
+    /**
+     * Drag from `(startX, startY)` to `(endX, endY)` over [durationMs] and hold
+     * stationary at the endpoint for [holdMs] before lifting (`ACTION_UP`).
+     * The brief end-of-stroke dwell drains Android's `VelocityTracker` so
+     * `OverScroller` does not trigger kinetic fling overshoot past the viewport.
+     */
+    suspend fun swipeControlled(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = SCROLL_COLLECT_SWIPE_DURATION_MS,
+        holdMs: Long = SCROLL_COLLECT_BRAKE_HOLD_MS,
+    ): Boolean {
+        if (!startX.isFinite() || !startY.isFinite() || !endX.isFinite() || !endY.isFinite()) {
+            return false
+        }
+        if (startX < 0f || startY < 0f || endX < 0f || endY < 0f) {
+            return false
+        }
+        val safeDrag = durationMs.coerceIn(50L, 5_000L)
+        val safeHold = holdMs.coerceIn(0L, 500L)
+        if (safeHold == 0L) {
+            return swipe(startX, startY, endX, endY, safeDrag)
+        }
+        val dragPath = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val dragStroke = GestureDescription.StrokeDescription(dragPath, 0L, safeDrag, true)
+        val holdPath = Path().apply { moveTo(endX, endY) }
+        val holdStroke = dragStroke.continueStroke(holdPath, 0L, safeHold, false)
+        val dragGesture = GestureDescription.Builder().addStroke(dragStroke).build()
+        val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()
+
+        val area = RectF(
+            minOf(startX, endX),
+            minOf(startY, endY),
+            maxOf(startX, endX),
+            maxOf(startY, endY),
+        )
+        suspend fun runBoth(): Boolean {
+            if (!dispatchGestureNow(dragGesture, safeDrag + 2_000L)) {
+                return false
+            }
+            return dispatchGestureNow(holdGesture, safeHold + 2_000L)
+        }
+        val overlay = controlOverlay ?: return runBoth()
+        return overlay.lettingThrough(area) { runBoth() }
+    }
+
     suspend fun scrollCollect(
         index: Int? = null,
         direction: String = "down",
-        maxSwipes: Int = 20,
+        maxSwipes: Int = 25,
         swipePercent: Int = 65,
-        settleMs: Long = 350L,
+        settleMs: Long = 200L,
         stopOnUnchanged: Int = 2,
         stopWhenText: String? = null,
         viewIds: List<String>? = null,
@@ -842,7 +941,7 @@ class HarnessAccessibilityService : AccessibilityService() {
         val dir = direction.trim().lowercase(Locale.ROOT).takeIf {
             it in setOf("down", "up", "left", "right")
         } ?: "down"
-        val safeMaxSwipes = maxSwipes.coerceIn(1, 40)
+        val safeMaxSwipes = maxSwipes.coerceIn(1, SCROLL_COLLECT_MAX_SWIPES)
         val safeFraction = swipePercent.coerceIn(25, 85) / 100f
         val safeSettleMs = settleMs.coerceIn(100L, 3_000L)
         val safeStopUnchanged = stopOnUnchanged.coerceIn(1, 5)
@@ -851,9 +950,12 @@ class HarnessAccessibilityService : AccessibilityService() {
             ?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
             ?.takeIf { it.isNotEmpty() }
 
+        val startedAtMs = SystemClock.elapsedRealtime()
         val collected = mutableListOf<List<String>>()
         val seen = HashSet<List<String>>()
         var swipesDone = 0
+        var gapSwipes = 0
+        var backtracksDone = 0
         var unchangedStreak = 0
         var hitStopMarker = false
         var pkg: String? = _currentPackageName.value
@@ -878,7 +980,13 @@ class HarnessAccessibilityService : AccessibilityService() {
             Triple(rows, stoppedByMarker, bounds)
         }
 
-        suspend fun performDirectionalSwipe(bounds: Rect, fraction: Float, swipeDir: String, durationMs: Long): Boolean {
+        suspend fun performDirectionalSwipe(
+            bounds: Rect,
+            fraction: Float,
+            swipeDir: String,
+            durationMs: Long,
+            brakeHoldMs: Long = SCROLL_COLLECT_BRAKE_HOLD_MS,
+        ): Boolean {
             val insetX = (bounds.width() * 0.12f).coerceAtLeast(24f)
             val insetY = (bounds.height() * 0.12f).coerceAtLeast(24f)
             val cx = bounds.exactCenterX()
@@ -906,7 +1014,7 @@ class HarnessAccessibilityService : AccessibilityService() {
                 }
                 else -> return false
             }
-            return swipe(sx, sy, ex, ey, durationMs = durationMs)
+            return swipeControlled(sx, sy, ex, ey, durationMs = durationMs, holdMs = brakeHoldMs)
         }
 
         val oppositeDir = when (dir) {
@@ -927,18 +1035,24 @@ class HarnessAccessibilityService : AccessibilityService() {
                 packageName = pkg,
                 items = collected,
                 swipes = 0,
+                gapSwipes = 0,
                 reachedEnd = true,
                 stoppedReason = "stop_when_text",
                 finalTree = finalTree,
             )
         }
 
+        var prevScreenRows = initialRows
         var stoppedReason = "max_swipes"
         var reachedEnd = false
 
         while (swipesDone < safeMaxSwipes && collected.size < MAX_COLLECTED_ITEMS) {
             if (isStopped()) {
                 stoppedReason = "stopped"
+                break
+            }
+            if (SystemClock.elapsedRealtime() - startedAtMs >= SCROLL_COLLECT_MAX_DURATION_MS) {
+                stoppedReason = "timeout"
                 break
             }
             if (!performDirectionalSwipe(bounds, safeFraction, dir, SCROLL_COLLECT_SWIPE_DURATION_MS)) {
@@ -960,7 +1074,54 @@ class HarnessAccessibilityService : AccessibilityService() {
                 captureSnapshotAndBounds()
             }
             bounds = nextBounds
-            val added = mergeCollectedRows(collected, seen, rows, MAX_COLLECTED_ITEMS)
+
+            var added = 0
+            // Detect zero-overlap jump (e.g. a custom scroller that still coasted
+            // past a full screen) and step back half a swipe before merging `rows`
+            // so any skipped items are recovered in encounter order.
+            if (
+                !markerHit &&
+                prevScreenRows.size >= 3 &&
+                rows.size >= 3 &&
+                !screensOverlap(prevScreenRows, rows)
+            ) {
+                if (backtracksDone < SCROLL_COLLECT_MAX_BACKTRACKS && !isStopped()) {
+                    backtracksDone++
+                    val halfFraction = (safeFraction * 0.45f).coerceAtLeast(0.18f)
+                    if (performDirectionalSwipe(bounds, halfFraction, oppositeDir, SCROLL_COLLECT_SWIPE_DURATION_MS)) {
+                        delay(safeSettleMs)
+                        if (isStopped()) {
+                            stoppedReason = "stopped"
+                            break
+                        }
+                        val (midRows, midMarker, midBounds) = withContext(Dispatchers.Main.immediate) {
+                            captureSnapshotAndBounds()
+                        }
+                        bounds = midBounds
+                        if (!screensOverlap(prevScreenRows, midRows)) {
+                            gapSwipes++
+                        }
+                        added += mergeCollectedRows(collected, seen, midRows, MAX_COLLECTED_ITEMS)
+                        if (midMarker) {
+                            hitStopMarker = true
+                            reachedEnd = true
+                            stoppedReason = "stop_when_text"
+                            break
+                        }
+                        performDirectionalSwipe(bounds, halfFraction, dir, SCROLL_COLLECT_SWIPE_DURATION_MS)
+                        delay(safeSettleMs)
+                    } else {
+                        gapSwipes++
+                    }
+                } else {
+                    gapSwipes++
+                }
+            }
+
+            added += mergeCollectedRows(collected, seen, rows, MAX_COLLECTED_ITEMS)
+            if (rows.isNotEmpty()) {
+                prevScreenRows = rows
+            }
             if (markerHit) {
                 hitStopMarker = true
                 reachedEnd = true
@@ -990,6 +1151,9 @@ class HarnessAccessibilityService : AccessibilityService() {
                 }
                 bounds = lateBounds
                 val lateAdded = mergeCollectedRows(collected, seen, lateRows, MAX_COLLECTED_ITEMS)
+                if (lateRows.isNotEmpty()) {
+                    prevScreenRows = lateRows
+                }
                 if (lateMarker) {
                     hitStopMarker = true
                     reachedEnd = true
@@ -1000,7 +1164,7 @@ class HarnessAccessibilityService : AccessibilityService() {
                     unchangedStreak = 0
                     continue
                 }
-                performDirectionalSwipe(bounds, 0.18f, oppositeDir, SCROLL_COLLECT_WIGGLE_DURATION_MS)
+                performDirectionalSwipe(bounds, 0.18f, oppositeDir, SCROLL_COLLECT_WIGGLE_DURATION_MS, brakeHoldMs = 0L)
                 delay(200L)
                 if (isStopped()) {
                     stoppedReason = "stopped"
@@ -1017,6 +1181,9 @@ class HarnessAccessibilityService : AccessibilityService() {
                 }
                 bounds = wiggleBounds
                 val wiggleAdded = mergeCollectedRows(collected, seen, wiggleRows, MAX_COLLECTED_ITEMS)
+                if (wiggleRows.isNotEmpty()) {
+                    prevScreenRows = wiggleRows
+                }
                 if (wiggleMarker) {
                     hitStopMarker = true
                     reachedEnd = true
@@ -1045,6 +1212,7 @@ class HarnessAccessibilityService : AccessibilityService() {
             packageName = pkg,
             items = collected,
             swipes = swipesDone,
+            gapSwipes = gapSwipes,
             reachedEnd = reachedEnd || hitStopMarker,
             stoppedReason = stoppedReason,
             finalTree = finalTree,
@@ -1177,12 +1345,19 @@ class HarnessAccessibilityService : AccessibilityService() {
             if (looksLikeItemList) {
                 val sorted = rowNodes.sortedWith(compareBy({ it.second.top }, { it.second.left }))
                 val rows = mutableListOf<List<String>>()
-                for ((rowNode, _) in sorted) {
+                for ((rowNode, rowBounds) in sorted) {
                     if (stopWhenText != null && subtreeContainsText(rowNode, stopWhenText)) {
                         return rows to true
                     }
                     val cols = extractRowFields(rowNode, viewIds)
-                    if (cols.isNotEmpty()) rows.add(cols)
+                    // When `view_ids` requests structured columns and a row touches the
+                    // top clip boundary with its primary column scrolled offscreen, skip
+                    // the clipped remnant rather than emitting an empty-key row.
+                    val topClippedEmptyPrimary = viewIds != null &&
+                        viewIds.size >= 2 &&
+                        cols.firstOrNull().isNullOrEmpty() &&
+                        rowBounds.top <= containerBounds.top + 12
+                    if (cols.isNotEmpty() && !topClippedEmptyPrimary) rows.add(cols)
                 }
                 return rows to false
             }

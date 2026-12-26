@@ -4749,7 +4749,7 @@
             ]
           },
           "max_swipes": {
-            "description": "Maximum swipes to perform (`1..=40`, default `20`).",
+            "description": "Maximum swipes to perform (`1..=100`, default `25`).",
             "format": "int32",
             "maximum": 255,
             "minimum": 0,
@@ -4770,7 +4770,7 @@
             ]
           },
           "settle_ms": {
-            "description": "Settle delay after each swipe in milliseconds (`100..=3000`, default `350`).",
+            "description": "Settle delay after each swipe in milliseconds (`100..=3000`, default `200`).",
             "format": "int64",
             "minimum": 0,
             "type": [
@@ -4796,7 +4796,7 @@
             ]
           },
           "swipe_percent": {
-            "description": "Fraction of container height/width to swipe per step (`25..=85`,\ndefault `65` for ~35% overlap).",
+            "description": "Fraction of container height/width to swipe per step (`25..=85`,\ndefault `65` for ~35% overlap; executed with an end-of-stroke brake\nhold so lists stop without kinetic fling overshoot).",
             "format": "int32",
             "maximum": 255,
             "minimum": 0,
