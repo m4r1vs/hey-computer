@@ -22,23 +22,27 @@ internal enum class ConversationFilter {
     RUNNING,
     ;
 
-    private val status: TurnStatus
+    val label: String
         get() = when (this) {
             NEEDS_INPUT -> TurnStatus.NEEDS_ATTENTION
             RUNNING -> TurnStatus.RUNNING
-        }
+        }.label
 
-    val label: String get() = status.label
-
-    fun finds(status: TurnStatus): Boolean = status == this.status
+    /** By what the list shows, not by the feed, which takes a moment to know of an answer. */
+    fun finds(conversation: ListedConversation): Boolean = when (this) {
+        NEEDS_INPUT -> conversation.phase == ConversationPhase.ASKS
+        RUNNING -> conversation.phase == ConversationPhase.RUNS
+    }
 
     companion object {
         /**
-         * Those that would find one of [statuses]. A [chosen] one stays when the last thing it found is gone:
+         * Those that would find one of [conversations]. A [chosen] one stays when the last thing it found is gone:
          * nobody could switch it off otherwise.
          */
-        fun offered(statuses: Collection<TurnStatus>, chosen: ConversationFilter?): List<ConversationFilter> =
-            entries.filter { it == chosen || statuses.any(it::finds) }
+        fun offered(
+            conversations: List<ListedConversation>,
+            chosen: ConversationFilter?,
+        ): List<ConversationFilter> = entries.filter { it == chosen || conversations.any(it::finds) }
     }
 }
 

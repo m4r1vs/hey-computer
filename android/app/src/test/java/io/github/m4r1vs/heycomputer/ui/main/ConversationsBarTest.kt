@@ -3,7 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.main
 import androidx.compose.runtime.saveable.SaverScope
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.Density
-import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -97,11 +96,11 @@ class ConversationsBarTest {
 
     @Test
     fun onlyFiltersThatFindSomethingAreOffered() {
-        val none = ConversationFilter.offered(listOf(TurnStatus.QUEUED), chosen = null)
+        val none = ConversationFilter.offered(listOf(row(ConversationPhase.WAITS), row(ConversationPhase.DONE)), chosen = null)
         assertEquals(emptyList<ConversationFilter>(), none)
-        val asks = ConversationFilter.offered(listOf(TurnStatus.NEEDS_ATTENTION, TurnStatus.QUEUED), chosen = null)
+        val asks = ConversationFilter.offered(listOf(row(ConversationPhase.ASKS)), chosen = null)
         assertEquals(listOf(ConversationFilter.NEEDS_INPUT), asks)
-        val both = ConversationFilter.offered(listOf(TurnStatus.RUNNING, TurnStatus.NEEDS_ATTENTION), chosen = null)
+        val both = ConversationFilter.offered(listOf(row(ConversationPhase.RUNS), row(ConversationPhase.ASKS)), chosen = null)
         assertEquals(ConversationFilter.entries.toList(), both)
     }
 
@@ -144,4 +143,6 @@ class ConversationsBarTest {
         assertEquals(ConversationFilter.NEEDS_INPUT, restored?.filter)
         assertEquals(1f, restored?.progress)
     }
+
+    private fun row(phase: ConversationPhase) = ListedConversation(id = 1L, title = "", phase = phase, line = "")
 }

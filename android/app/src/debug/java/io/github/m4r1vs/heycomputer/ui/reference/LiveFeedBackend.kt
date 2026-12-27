@@ -60,8 +60,8 @@ internal class LiveFeedBackend(
     private var history = HISTORY + OLDER
 
     override suspend fun fetchHistoryFeed(limit: Long, query: String?): Result<Reply.HistoryFeed> {
-        delay(NETWORK_MS)
         val words = query.orEmpty()
+        delay(if (words.isBlank()) NETWORK_MS else SEARCH_MS)
         val passed = (System.currentTimeMillis() - openedAtMs) / 1_000L
         // As the server sorts it.
         val sorted = active.sortedWith(compareBy({ ORDER.indexOf(it.status) }, { it.id }))
@@ -69,7 +69,7 @@ internal class LiveFeedBackend(
         return Result.success(
             Reply.HistoryFeed(
                 nowMs = 0L,
-                items = filterHistoryItems(history, words),
+                items = filterHistoryItems(if (words.isBlank()) history else history + ARCHIVE, words),
                 activeThreads = filterActiveThreads(sorted, words),
             ),
         )
@@ -133,6 +133,7 @@ internal class LiveFeedBackend(
         const val QUOTES = 202L
         const val PHOTOS = 203L
         const val NETWORK_MS = 120L
+        const val SEARCH_MS = 700L
         const val ANSWER_MS = 700L
         const val STEP_MS = 5_000L
         const val QUOTES_QUESTION = "Quote 2 leaves out taking the old kitchen away. Shall I ask?"
@@ -140,6 +141,12 @@ internal class LiveFeedBackend(
 
         fun ask(question: String, kind: QuestionKind = QuestionKind.YES_NO) =
             PendingQuestion(question, kind, askedAtMs = System.currentTimeMillis())
+
+        /** Only a search finds these: they are too old for the feed. */
+        val ARCHIVE: List<HistoryItem> = listOf(
+            Triple("Which oven fits a 60 cm niche?", "Any built-in one. The kitchen plan says 59.8 cm.", "3mo"),
+            Triple("Compare the train passes", "The monthly one pays off from 12 rides.", "3mo"),
+        ).mapIndexed { index, (title, answer, age) -> historyItem(500L + index, title, 1L, age, title, answer) }
 
         /** Enough for the list to scroll. */
         val OLDER: List<HistoryItem> = listOf(

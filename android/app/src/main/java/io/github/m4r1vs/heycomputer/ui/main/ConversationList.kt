@@ -96,6 +96,8 @@ internal fun ConversationList(
     onAnswer: (QuestionKey, isYes: Boolean) -> Unit,
     modifier: Modifier = Modifier,
     words: List<String> = emptyList(),
+    /** Whatever the search asks for. The list begins at its top when that changes. */
+    question: Any? = null,
     listState: LazyListState = rememberLazyListState(),
     /** Above the first row, for what went wrong. */
     banner: (@Composable () -> Unit)? = null,
@@ -107,7 +109,7 @@ internal fun ConversationList(
     val open = if (words.isEmpty()) active.firstOrNull { it.phase == ConversationPhase.ASKS } else null
     val group = active.filter { it !== open }
     val now by elapsedClock(isRunning = isVisible && active.isNotEmpty())
-    KeepPlace(conversations, banner != null, listState)
+    KeepPlace(conversations, banner != null, question, listState)
 
     val motion = MaterialTheme.motionScheme
     LazyColumn(
@@ -172,15 +174,24 @@ internal fun ConversationList(
 /**
  * A list holds on to the row at its top. That is right while one reads the history and something changes above
  * it, but the row itself may be on its way to another group, and at the very top a new row or the banner would
- * stay hidden.
+ * stay hidden. Those who ask for something else want to see the first of what was found.
  */
 @Composable
-private fun KeepPlace(conversations: List<ListedConversation>, hasBanner: Boolean, listState: LazyListState) {
-    val shown = conversations to hasBanner
+private fun KeepPlace(
+    conversations: List<ListedConversation>,
+    hasBanner: Boolean,
+    question: Any?,
+    listState: LazyListState,
+) {
+    val shown = Triple(conversations, hasBanner, question)
     val last = remember { arrayOf(shown) }
     SideEffect {
-        val (before, hadBanner) = last[0]
+        val (before, hadBanner, lastQuestion) = last[0]
         last[0] = shown
+        if (question != lastQuestion) {
+            listState.requestScrollToItem(0)
+            return@SideEffect
+        }
         // The request would end a fling.
         if (before == conversations && hadBanner == hasBanner || listState.isScrollInProgress) return@SideEffect
         val index = listState.firstVisibleItemIndex

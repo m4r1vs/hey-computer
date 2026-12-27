@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
@@ -12,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -23,9 +25,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -44,6 +48,7 @@ import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.InputSource
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 /**
@@ -69,14 +74,11 @@ internal fun MainScreens(
     val cache = remember(enrollmentState.deviceId) { ThreadCache() }
     // Without an enrollment there is nothing below Setup.
     val hasBase = enrollmentState.isEnrolled || route != MainRoute.Setup
-    var isSearchingConversations by remember {
-        mutableStateOf(searchRequestToken > 0 && enrollmentState.isEnrolled && route == MainRoute.Conversations)
+    // It is known here because the input bar makes room for it.
+    val search = key(enrollmentState.deviceId) {
+        rememberConversationsBarState(searchRequestToken, canSearch = enrollmentState.isEnrolled)
     }
-    LaunchedEffect(route) {
-        if (route != MainRoute.Conversations) {
-            isSearchingConversations = false
-        }
-    }
+    val isListOnTop = route == MainRoute.Conversations
 
     CardStack(
         card = route.takeIf { it != MainRoute.Conversations },
@@ -90,20 +92,31 @@ internal fun MainScreens(
                         repository = repository,
                         enrollmentState = enrollmentState,
                         connectionState = connectionState,
-                        isVisible = isResumed && route == MainRoute.Conversations,
+                        search = search,
+                        isVisible = isResumed && isListOnTop,
                         dockHeight = remember(dock) { { dock.height } },
                         onOpenConversation = { id, title -> onRoute(MainRoute.ThreadDetail(id, title)) },
                         onOpenSetup = { onRoute(MainRoute.Setup) },
-                        searchRequestToken = searchRequestToken,
-                        onSearchActiveChanged = { isSearchingConversations = it },
                     )
                 }
             }
         },
         usesDock = { it is MainRoute.ThreadDetail },
         dock = {
-            if (hasBase && !(route == MainRoute.Conversations && isSearchingConversations)) {
+            if (hasBase) {
+                // A thread that was found has the input bar as well.
+                val share by animateFloatAsState(
+                    if (isListOnTop) 1f else 0f,
+                    MaterialTheme.motionScheme.defaultSpatialSpec(),
+                    label = "dock",
+                )
+                val isKeyboardOfSearch by remember(search, isListOnTop) {
+                    derivedStateOf { isListOnTop && search.progress > 0f }
+                }
                 DockedComposer(
+                    modifier = Modifier.leaving { search.progress * share },
+                    isAway = isListOnTop && search.isSearching,
+                    ignoresKeyboard = isKeyboardOfSearch,
                     dock = dock,
                     route = route,
                     speechController = speechController,
@@ -146,6 +159,15 @@ internal fun MainScreens(
                 )
             }
         }
+    }
+}
+
+/** Down and out of the screen, by [part] of its height. When it is gone it can neither be touched nor heard. */
+private fun Modifier.leaving(part: () -> Float): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    layout(placeable.width, placeable.height) {
+        val gone = part().coerceAtLeast(0f)
+        if (gone < 1f) placeable.place(0, (placeable.height * gone).roundToInt())
     }
 }
 
@@ -215,6 +237,10 @@ private fun DockedComposer(
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
     onNewThread: (text: String, source: InputSource) -> Unit,
+    /** While the search has its place. */
+    isAway: Boolean,
+    ignoresKeyboard: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     val openThread = route as? MainRoute.ThreadDetail
     var listDraft by rememberSaveable(stateSaver = Draft.Saver) { mutableStateOf(Draft()) }
@@ -233,6 +259,8 @@ private fun DockedComposer(
         focus.clearFocus()
     }
 
+    LaunchedEffect(isAway) { if (isAway) dictation.cancel() }
+
     LaunchedEffect(dictation.error) {
         delay(ERROR_MS)
         dictation.dismissError()
@@ -240,14 +268,21 @@ private fun DockedComposer(
 
     val density = LocalDensity.current
     val background = MaterialTheme.colorScheme.background
+    // The keyboard of the search would lift the bar, just when it is to go down.
+    val below = if (ignoresKeyboard) {
+        WindowInsets.navigationBars
+    } else {
+        WindowInsets.ime.union(WindowInsets.navigationBars)
+    }
     Box(
-        Modifier
+        modifier
+            .then(if (isAway) Modifier.clearAndSetSemantics {} else Modifier)
             .onSizeChanged { dock.height = with(density) { it.height.toDp() } }
             // What scrolls behind the bar fades out, so that nothing can be read below it.
             .drawBehind {
                 drawRect(Brush.verticalGradient(listOf(Color.Transparent, background), endY = FADE.toPx()))
             }
-            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+            .windowInsetsPadding(below)
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         val thread = dock.thread.takeIf { openThread != null }

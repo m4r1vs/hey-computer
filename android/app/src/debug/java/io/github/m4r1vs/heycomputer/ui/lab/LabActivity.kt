@@ -38,5 +38,4 @@ private val PROTOTYPES: Map<String, @Composable (state: String) -> Unit> = mapOf
     "question" to { QuestionPrototype(it) },
     "setup" to { SetupPrototype(it) },
     "type" to { TypePrototype(it) },
-    "search" to { SearchPrototype(it) },
 )

@@ -6,7 +6,8 @@ import java.util.Locale
 
 private val WHITESPACE = Regex("\\s+")
 
-private fun queryTokens(query: String): List<String> {
+/** The words of [query], each of which has to be found. */
+internal fun queryTokens(query: String): List<String> {
     val trimmed = query.trim()
     if (trimmed.isEmpty()) return emptyList()
     return trimmed.lowercase(Locale.ROOT).split(WHITESPACE).filter { it.isNotEmpty() }

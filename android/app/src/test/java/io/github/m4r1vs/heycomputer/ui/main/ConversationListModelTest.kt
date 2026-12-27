@@ -151,6 +151,24 @@ class ConversationListModelTest {
     }
 
     @Test
+    fun theSecondTapOfADoubleTapDoesNotAnswerTheNextQuestion() {
+        // The first question is answered at 10 000, and the next one opens in its place 120 ms later.
+        assertTrue(takesAnswer(given = null, openedAtMs = 4_000L, nowMs = 10_000L))
+        assertFalse(takesAnswer(GivenAnswer.Sending(true), openedAtMs = 4_000L, nowMs = 10_100L))
+        assertFalse(takesAnswer(given = null, openedAtMs = 10_120L, nowMs = 10_200L))
+        assertFalse(takesAnswer(given = null, openedAtMs = 10_120L, nowMs = 10_619L))
+        assertTrue(takesAnswer(given = null, openedAtMs = 10_120L, nowMs = 10_620L))
+    }
+
+    @Test
+    fun onlyAFailedAnswerCanBeGivenAgain() {
+        fun again(given: GivenAnswer) = takesAnswer(given, openedAtMs = 0L, nowMs = 5_000L)
+        assertTrue(again(GivenAnswer.Failed(true, "Timed out")))
+        assertFalse(again(GivenAnswer.Accepted(true)))
+        assertFalse(again(GivenAnswer.TooLate))
+    }
+
+    @Test
     fun theTimeDoesNotJumpWithTheFeed() {
         val first = settleStarts(emptyMap(), listOf(turn(1, 1, TurnStatus.RUNNING, elapsedSecs = 10)), 100_000L)
         assertEquals(90_000L, first[1L])

@@ -5,7 +5,6 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -18,27 +17,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 
 /**
- * What is going on, as "1 needs your input · 2 running". Each part comes, counts and goes on its own. It leads to
- * the question, if there is one, with [onShowQuestion].
+ * What is going on, as "1 needs your input · 2 running". Each part comes, counts and goes on its own.
  */
 @Composable
-internal fun ConversationSummary(
-    conversations: List<ListedConversation>,
-    onShowQuestion: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+internal fun ConversationSummary(conversations: List<ListedConversation>, modifier: Modifier = Modifier) {
     val parts = PARTS.map { phase -> phase to conversations.count { it.phase == phase } }
-    val isAsked = parts.first().second > 0
     val spoken = parts.filter { it.second > 0 }
         .joinToString { (phase, count) -> "$count ${phase.label(count)}" }
         .ifEmpty { NOTHING_RUNS }
@@ -48,26 +38,10 @@ internal fun ConversationSummary(
     val exit = fadeOut(motion.fastEffectsSpec()) + shrinkHorizontally(motion.defaultSpatialSpec(), Alignment.Start)
 
     Row(
-        modifier
-            .then(
-                if (isAsked) {
-                    // It is only words in the bar: a ripple would draw a box around them.
-                    Modifier.clickable(interactionSource = null, indication = null, onClick = onShowQuestion)
-                } else {
-                    Modifier
-                },
-            )
-            .clearAndSetSemantics {
-                contentDescription = spoken
-                liveRegion = LiveRegionMode.Polite
-                if (isAsked) {
-                    role = Role.Button
-                    onClick("Show the question") {
-                        onShowQuestion()
-                        true
-                    }
-                }
-            },
+        modifier.clearAndSetSemantics {
+            contentDescription = spoken
+            liveRegion = LiveRegionMode.Polite
+        },
     ) {
         AnimatedVisibility(parts.all { it.second == 0 }, enter = enter, exit = exit) {
             Text(NOTHING_RUNS, maxLines = 1, softWrap = false)

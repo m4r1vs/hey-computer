@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
+import android.os.SystemClock
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -92,15 +93,10 @@ private fun Question(
     modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
-    // The next question opens where the last one was: a double tap on Yes must not answer both. The server takes
-    // an answer for whatever is asked at the time, so that nothing else would stop it.
-    var isReady by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        delay(ANSWERABLE_AFTER_MS)
-        isReady = true
-    }
     val given = question.answer
-    val canAnswer = isAsked && isReady && (given == null || given is GivenAnswer.Failed)
+    // This is composed when its row opens, which may be long after the feed first had the question.
+    val openedAtMs = remember { SystemClock.uptimeMillis() }
+    fun canAnswer() = isAsked && takesAnswer(given, openedAtMs, SystemClock.uptimeMillis())
     val sending = when (given) {
         is GivenAnswer.Sending -> given.isYes
         is GivenAnswer.Accepted -> given.isYes
@@ -124,11 +120,11 @@ private fun Question(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (question.isYesNo) {
-                Answer(true, given, sending, onClick = { if (canAnswer) onAnswer(true) })
-                Answer(false, given, sending, onClick = { if (canAnswer) onAnswer(false) })
+                Answer(true, given, sending, onClick = { if (canAnswer()) onAnswer(true) })
+                Answer(false, given, sending, onClick = { if (canAnswer()) onAnswer(false) })
             } else {
                 Button(
-                    onClick = { if (isAsked && isReady) onOpen() },
+                    onClick = { if (canAnswer()) onOpen() },
                     shapes = ButtonDefaults.shapes(),
                     colors = ButtonDefaults.buttonColors(colors.onTertiaryContainer, colors.tertiaryContainer),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
@@ -214,7 +210,6 @@ private fun NotSent(failed: GivenAnswer.Failed, modifier: Modifier) {
     }
 }
 
-private const val ANSWERABLE_AFTER_MS = 500L
 private const val LATE_MS = 300L
 
 /** In characters. About four lines of a headline. */

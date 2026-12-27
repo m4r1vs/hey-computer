@@ -157,6 +157,14 @@ internal val Boolean.answerLabel: String
     get() = if (this) SharedCopy.shared.turn.yes else SharedCopy.shared.turn.no
 
 /**
+ * Whether a tap at [nowMs] is meant for the question that opened at [openedAtMs]. The next question opens where the
+ * last one was, so that a double tap on Yes would answer both: the server takes an answer for whatever is asked at
+ * the time, and nothing else would stop it.
+ */
+internal fun takesAnswer(given: GivenAnswer?, openedAtMs: Long, nowMs: Long): Boolean =
+    nowMs - openedAtMs >= ANSWERABLE_AFTER_MS && (given == null || given is GivenAnswer.Failed)
+
+/**
  * When each of the [active] turns started, on the clock of [nowMs]. The feed only says for how many whole seconds
  * one has been running. The old value stays unless it is clearly wrong, or the count would jump with each feed.
  */
@@ -216,5 +224,6 @@ internal fun formatElapsed(secs: Long): String {
 }
 
 private const val ALREADY_ANSWERED = "Already answered"
+private const val ANSWERABLE_AFTER_MS = 500L
 private const val EXCERPT_LEAD = 24
 private const val START_TOLERANCE_MS = 1_500L

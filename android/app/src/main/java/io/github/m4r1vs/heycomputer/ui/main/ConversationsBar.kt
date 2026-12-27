@@ -10,6 +10,7 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -41,10 +42,8 @@ import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.TopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -61,7 +60,9 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
@@ -73,6 +74,7 @@ import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -92,6 +94,7 @@ import kotlinx.coroutines.launch
  * @param filters those that would find something, from [ConversationFilter.offered]. Without any the list moves up.
  * @param isActive false while something else covers the screen. The back gesture is then not for the search.
  * @param summary one line in the text style and the color that are set for it.
+ * @param onShowQuestion what a tap on the summary does, or null if there is nothing to show.
  * @param connection a badge beside the icons, or nothing.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -106,6 +109,7 @@ internal fun ConversationsBar(
     onOpenSetup: () -> Unit,
     modifier: Modifier = Modifier,
     connection: @Composable () -> Unit = {},
+    onShowQuestion: (() -> Unit)? = null,
     summary: @Composable () -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
@@ -230,6 +234,25 @@ internal fun ConversationsBar(
                 }
             }
             Filters(state, filters)
+            // Not in the summary itself: that is scaled, and so low that a finger would miss it.
+            Box(
+                if (onShowQuestion == null) {
+                    Modifier
+                } else {
+                    Modifier
+                        // It lies over words: a ripple would draw a box around them.
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onShowQuestion,
+                        )
+                        .semantics {
+                            contentDescription = "Show the question"
+                            traversalIndex = -1f
+                        }
+                },
+            )
             Box { connection() }
             Box {
                 IconButton(onClick = onOpenSetup) {
@@ -247,7 +270,7 @@ internal fun ConversationsBar(
                         isLoading = isLoading && state.isSearching && isActive,
                         onOpen = {
                             state.open()
-                            // Not when the bar has grown: he can type at once.
+                            // Not only when the bar has grown: the first letter may come before.
                             state.focus.requestFocus()
                             keyboard?.show()
                         },
@@ -256,7 +279,7 @@ internal fun ConversationsBar(
                 }
             }
         },
-    ) { (titleText, summaryText, filterGroup, badge, settings, search), constraints ->
+    ) { (titleText, summaryText, filterGroup, summaryTarget, badge, settings, search), constraints ->
         val width = constraints.maxWidth
         val row = BAR_ROW.roundToPx()
         val side = SIDE.roundToPx()
@@ -290,6 +313,10 @@ internal fun ConversationsBar(
         val summaryRoom = lerp(loose.maxWidth.toFloat(), roomInRow, collapsed) / summaryScale
         val count = summaryText.measure(Constraints(maxWidth = summaryRoom.roundToInt().coerceAtLeast(0)))
         val filterButtons = filterGroup.measure(loose)
+        val finger = BAR_BUTTON.roundToPx()
+        val target = summaryTarget.measure(
+            Constraints.fixed((count.width * summaryScale).roundToInt().coerceAtLeast(finger), finger),
+        )
 
         layout(width, (row + room + offset).roundToInt()) {
             val gone = part(progress, lerp(0.25f, 0f, collapsed), lerp(0.55f, 0.35f, collapsed))
@@ -317,6 +344,11 @@ internal fun ConversationsBar(
                     translationY = place.summaryTop + lift
                     alpha = 1f - gone
                 }
+                if (gone == 0f) {
+                    val middle = place.summaryTop + summaryHeight * place.summaryScale / 2
+                    val lowest = row + room + offset - finger
+                    target.place(side, minOf(middle - finger / 2, lowest).roundToInt())
+                }
             }
             // It slides below the bar when the list scrolls.
             if (progress > 0f && collapsed < 0.95f) {
@@ -342,12 +374,11 @@ internal fun ConversationsBar(
 }
 
 private operator fun <T> List<T>.component6(): T = this[5]
+private operator fun <T> List<T>.component7(): T = this[6]
 
 /**
- * What the search asks of the list below: to begin at its top, together with the whole header, whenever something
- * else is asked for, and to make room for the results when it is dragged.
- *
- * @param results what the list shows. It stays at its top when more of them arrive.
+ * What the search asks of the screen around the list: to show the whole header whenever something else is asked
+ * for, and to make room for the results when they are dragged. [ConversationList] itself begins at its top then.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -355,40 +386,35 @@ internal fun SearchedList(
     state: ConversationsBarState,
     listState: LazyListState,
     scrollBehavior: TopAppBarScrollBehavior,
-    results: Any?,
 ) {
-    val shown = remember { Shown() }
     val keyboard = LocalSoftwareKeyboardController.current
     val motion = MaterialTheme.motionScheme
-    // Before the new rows are laid out: a list holds on to the row that it begins with, and would hide those that
-    // come in above it.
-    DisposableEffect(state.isSearching, state.query, state.filter) {
-        if (shown.isNarrowed || state.isNarrowed) listState.requestScrollToItem(0)
-        shown.isNarrowed = state.isNarrowed
-        onDispose {}
-    }
-    DisposableEffect(results) {
-        if (state.isNarrowed && !listState.canScrollBackward) listState.requestScrollToItem(0)
-        onDispose {}
-    }
     LaunchedEffect(state.isSearching, state.query, state.filter) {
-        val scroll = scrollBehavior.state
         if (state.isSearching && !state.isNarrowed && listState.canScrollBackward) {
-            launch { scroll.moveTo(0f, motion.defaultSpatialSpec()) }
-            listState.animateScrollToItem(0)
+            listState.animateToTop(scrollBehavior.state, motion.defaultSpatialSpec())
         } else {
+            // The list goes there while it is laid out.
             withFrameNanos {}
+            if (!listState.canScrollBackward) scrollBehavior.state.show(motion.defaultSpatialSpec())
         }
-        if (listState.canScrollBackward) return@LaunchedEffect
-        scroll.contentOffset = 0f
-        scroll.moveTo(0f, motion.defaultSpatialSpec())
     }
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     LaunchedEffect(isDragged) { if (isDragged && state.isSearching) keyboard?.hide() }
 }
 
-/** Whether the list was last asked for less than everything. */
-private class Shown(var isNarrowed: Boolean = false)
+/** With the whole [bar], which does not hear of a list that scrolls without a finger. */
+@OptIn(ExperimentalMaterial3Api::class)
+internal suspend fun LazyListState.animateToTop(bar: TopAppBarState, spec: AnimationSpec<Float>) = coroutineScope {
+    launch { bar.moveTo(0f, spec) }
+    animateScrollToItem(0)
+    bar.contentOffset = 0f
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+private suspend fun TopAppBarState.show(spec: AnimationSpec<Float>) {
+    contentOffset = 0f
+    moveTo(0f, spec)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 private suspend fun TopAppBarState.moveTo(
