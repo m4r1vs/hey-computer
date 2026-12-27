@@ -273,11 +273,6 @@ internal fun ConversationsScreen(
     )
     SideEffect { lastNotice[0] = notice }
 
-    fun showQuestion() {
-        // It is the first row, below the banner if there is one.
-        scope.launch { listState.animateToTop(scrollBehavior.state, motion.defaultSpatialSpec()) }
-    }
-
     SearchedList(search, listState, scrollBehavior)
     val pull = rememberPullToRefreshState()
     Scaffold(
@@ -302,11 +297,6 @@ internal fun ConversationsScreen(
                 isActive = isVisible,
                 onOpenSetup = onOpenSetup,
                 connection = { ConnectionProblemBadge(connectionState = connectionState) },
-                onShowQuestion = if (conversations.any(ConversationFilter.NEEDS_INPUT::finds)) ::showQuestion else null,
-                summary = {
-                    // It claims nothing about a list that is not there, but keeps its place for when it is.
-                    if (conversations.isEmpty()) Text("") else ConversationSummary(conversations)
-                },
             )
         },
     ) { bar ->

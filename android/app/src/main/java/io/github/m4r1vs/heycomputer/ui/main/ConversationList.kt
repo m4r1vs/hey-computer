@@ -2,7 +2,6 @@ package io.github.m4r1vs.heycomputer.ui.main
 
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
@@ -264,7 +263,7 @@ private fun ConversationRow(
     val outline = remember { Path() }
 
     val textStart = if (isDone) EDGE else EDGE + MARK + 12.dp
-    val textTop = if (isDone) 10.dp else 14.dp
+    val textTop = if (isDone) DONE_TOP else 14.dp
     val shownStart by animateDpAsState(textStart, motion.slowSpatialSpec(), label = "textStart")
     val shownTop by animateDpAsState(textTop, motion.slowSpatialSpec(), label = "textTop")
 
@@ -312,21 +311,21 @@ private fun ConversationRow(
                     .fillMaxWidth()
                     .padding(start = textStart, end = EDGE, top = textTop, bottom = textTop)
                     .offset { IntOffset(0, (shownTop - textTop).roundToPx()) },
+                verticalArrangement = Arrangement.spacedBy(if (isDone) 4.dp else 0.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = markedText(conversation.title, words),
                         style = when (conversation.phase) {
                             ConversationPhase.ASKS -> MaterialTheme.typography.titleMediumEmphasized
-                            ConversationPhase.RUNS, ConversationPhase.WAITS -> MaterialTheme.typography.titleMedium
-                            ConversationPhase.DONE -> MaterialTheme.typography.bodyLarge
+                            else -> MaterialTheme.typography.titleMedium
                         },
                         color = content,
-                        maxLines = if (isDone) 1 else 2,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).then(glide),
                     )
-                    TurnCount(conversation, Modifier.align(Alignment.CenterVertically))
+                    QueuedTurns(conversation, Modifier.align(Alignment.CenterVertically))
                 }
                 // Not by their baselines: that of a line that slides moves with it.
                 Row(
@@ -334,7 +333,7 @@ private fun ConversationRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusLine(conversation, words, isOpen, Modifier.weight(1f).then(glide))
-                    Time(conversation, isOpen, now)
+                    Elapsed(conversation, isOpen, now)
                 }
             }
             ConversationQuestion(
@@ -356,44 +355,28 @@ private fun ListedConversation.spokenState(): String? = when (phase) {
     ConversationPhase.DONE -> if (isFailed) "Failed" else null
 }
 
-/** The turns that there were, or those that are still to come. One is not worth a number. */
+/** The turns that are still to come after this one. */
 @Composable
-private fun TurnCount(conversation: ListedConversation, modifier: Modifier) {
-    val (text, spoken) = when {
-        conversation.waitingTurns > 0 ->
-            "+${conversation.waitingTurns}" to "${conversation.waitingTurns} more queued"
-
-        conversation.turnCount > 1 -> "${conversation.turnCount}" to "${conversation.turnCount} turns"
-        else -> return
-    }
+private fun QueuedTurns(conversation: ListedConversation, modifier: Modifier) {
+    if (conversation.waitingTurns == 0) return
     Text(
-        text = text,
+        text = "+${conversation.waitingTurns}",
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.semantics { contentDescription = spoken },
+        modifier = modifier.semantics { contentDescription = "${conversation.waitingTurns} more queued" },
     )
 }
 
-/** How long it has been going on, or how long ago it was. */
+/** How long it has been going on. What is over has no number at all. */
 @Composable
-private fun Time(conversation: ListedConversation, isOpen: Boolean, now: () -> Long) {
-    val color = MaterialTheme.colorScheme.run { if (isOpen) onTertiaryContainer else onSurfaceVariant }
-    Crossfade(
-        targetState = conversation.phase == ConversationPhase.DONE,
-        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-        label = "time",
-    ) { isDone ->
-        Text(
-            text = if (isDone) {
-                conversation.age
-            } else {
-                conversation.startedAtMs?.let { formatElapsed((now() - it) / 1_000L) }.orEmpty()
-            },
-            style = MaterialTheme.typography.labelMedium,
-            color = color,
-            maxLines = 1,
-        )
-    }
+private fun Elapsed(conversation: ListedConversation, isOpen: Boolean, now: () -> Long) {
+    val startedAtMs = conversation.startedAtMs ?: return
+    Text(
+        text = formatElapsed((now() - startedAtMs) / 1_000L),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.run { if (isOpen) onTertiaryContainer else onSurfaceVariant },
+        maxLines = 1,
+    )
 }
 
 private fun corner(isOpen: Boolean, isPressed: Boolean, isAtEnd: Boolean): Dp = when {
@@ -439,7 +422,7 @@ private fun StatusLine(conversation: ListedConversation, words: List<String>, is
             style = when (shownTone) {
                 Tone.STEP -> type.bodyMedium
                 Tone.ASKS, Tone.ASKS_NEXT -> type.bodyMediumEmphasized
-                Tone.QUIET, Tone.FAILED -> type.bodySmall
+                Tone.QUIET, Tone.FAILED -> type.bodyMedium
             },
             color = when (shownTone) {
                 Tone.STEP, Tone.QUIET -> colors.onSurfaceVariant
@@ -447,7 +430,8 @@ private fun StatusLine(conversation: ListedConversation, words: List<String>, is
                 Tone.ASKS_NEXT -> colors.tertiary
                 Tone.FAILED -> colors.error
             },
-            maxLines = 1,
+            // What is over is read here, and what goes on is only glanced at.
+            maxLines = if (conversation.phase == ConversationPhase.DONE) 2 else 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -494,6 +478,7 @@ private fun InteractionSource.isFeltPress(): State<Boolean> = produceState(false
 
 private val EDGE = 16.dp
 private val MARK = 40.dp
+private val DONE_TOP = 18.dp
 private val MARK_TOP = 16.dp
 private val GAP = 2.dp
 private val GAP_BELOW_OPEN = 6.dp

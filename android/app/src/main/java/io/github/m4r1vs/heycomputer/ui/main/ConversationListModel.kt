@@ -4,7 +4,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import io.github.m4r1vs.heycomputer.assistant.formatCompactAge
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
@@ -47,8 +46,6 @@ internal data class ListedConversation(
     val question: ListedQuestion? = null,
     /** On the clock that [settleStarts] was given. */
     val startedAtMs: Long? = null,
-    val age: String = "",
-    val turnCount: Long = 1L,
     /** Turns of the same conversation that wait behind this one. */
     val waitingTurns: Int = 0,
     val isFailed: Boolean = false,
@@ -158,8 +155,6 @@ private fun HistoryItem.toRow(answers: Map<QuestionKey, GivenAnswer>): ListedCon
             ?: answerPreview.takeIf(String::isNotBlank)
             ?: requestPreview.takeIf { it.isNotBlank() && it != title }
             ?: status.label,
-        age = formatCompactAge(relativeTime.ifBlank { createdLocal }),
-        turnCount = turnCount,
         isFailed = error != null || status == TurnStatus.FAILED,
         note = answers.noteFor(conversationId),
         hidden = listOfNotNull(answerPreview, requestPreview, scheduleName, projectSlug),

@@ -60,27 +60,10 @@ class ConversationsBarTest {
     }
 
     @Test
-    fun theCollapsedTitleAndItsCountFitTheRow() = with(density) {
-        // As high as they are with a font scale of 1.3.
-        val place = titlePlace(
-            collapsed = 1f,
-            titleHeight = 60f,
-            summaryHeight = 31f,
-            smallTitle = 25f / 38f,
-            largeSummary = 1f,
-            smallSummary = 0.75f,
-        )
-        assertTrue(place.titleTop >= 0f)
-        assertEquals(place.titleTop + 60f * 25f / 38f, place.summaryTop, 0.01f)
-        assertEquals(64f - place.titleTop, place.summaryTop + 31f * 0.75f, 0.01f)
-    }
-
-    @Test
-    fun aCountThatIsTooLongGetsSmallerButStaysReadable() {
-        assertEquals(0.75f, fittingScale(0.75f, length = 200f, room = 200f), 0.01f)
-        assertEquals(0.6f, fittingScale(0.75f, length = 200f, room = 120f), 0.01f)
-        assertEquals(0.4875f, fittingScale(0.75f, length = 200f, room = 10f), 0.01f)
-        assertEquals(1f, fittingScale(1f, length = 0f, room = 0f), 0.01f)
+    fun theCollapsedTitleIsInTheMiddleOfTheRow() = with(density) {
+        assertEquals(64f, titlePlace(0f, height = 60f, small = 0.6f).top, 0.01f)
+        val place = titlePlace(1f, height = 60f, small = 0.6f)
+        assertEquals(64f - place.top, place.top + 60f * place.scale, 0.01f)
     }
 
     @Test

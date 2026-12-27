@@ -10,7 +10,6 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -32,23 +31,19 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonShapes
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.TopAppBarState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -60,7 +55,6 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -79,8 +73,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
- * The head of the conversations: their title with the [summary] below it, which shrinks into the row of icons when
- * the list scrolls, and the search that grows out of its icon.
+ * The head of the conversations: their title, which shrinks into the row of icons when the list scrolls, and the search that grows out of its icon.
  *
  * One number says how far the search is open ([ConversationsBarState.progress]). A spring drives it after a tap,
  * the finger during a back gesture. The bounds of the bar and everything that makes room for it are computed from
@@ -95,8 +88,6 @@ import kotlinx.coroutines.launch
  * @param isLoading while the server is searching. A pause between two letters is not to end it.
  * @param filters those that would find something, from [ConversationFilter.offered]. Without any the list moves up.
  * @param isActive false while something else covers the screen. The back gesture is then not for the search.
- * @param summary one line in the text style and the color that are set for it.
- * @param onShowQuestion what a tap on the summary does, or null if there is nothing to show.
  * @param connection a badge beside the icons, or nothing.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -112,8 +103,6 @@ internal fun ConversationsBar(
     onOpenSetup: () -> Unit,
     modifier: Modifier = Modifier,
     connection: @Composable () -> Unit = {},
-    onShowQuestion: (() -> Unit)? = null,
-    summary: @Composable () -> Unit,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -192,7 +181,6 @@ internal fun ConversationsBar(
     )
     val background = MaterialTheme.colorScheme.background
     val smallTitle = type.headlineSmall.fontSize.value / type.displaySmall.fontSize.value
-    val smallSummary = type.labelMedium.fontSize.value / type.titleMedium.fontSize.value
 
     Layout(
         modifier = modifier
@@ -238,38 +226,7 @@ internal fun ConversationsBar(
                     Modifier.clearAndSetSemantics {}
                 },
             )
-            Box(
-                Modifier
-                    .clipToBounds()
-                    .semantics {
-                        isTraversalGroup = true
-                        traversalIndex = -1f
-                    },
-            ) {
-                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
-                    ProvideTextStyle(type.titleMedium, summary)
-                }
-            }
             Filters(state, filters)
-            // Not in the summary itself: that is scaled, and so low that a finger would miss it.
-            Box(
-                if (onShowQuestion == null) {
-                    Modifier
-                } else {
-                    Modifier
-                        // It lies over words: a ripple would draw a box around them.
-                        .clickable(
-                            interactionSource = null,
-                            indication = null,
-                            role = Role.Button,
-                            onClick = onShowQuestion,
-                        )
-                        .semantics {
-                            contentDescription = "Show the question"
-                            traversalIndex = -1f
-                        }
-                },
-            )
             Box { connection() }
             Box {
                 IconButton(onClick = onOpenSetup) {
@@ -296,7 +253,7 @@ internal fun ConversationsBar(
                 }
             }
         },
-    ) { (titleText, summaryText, filterGroup, summaryTarget, badge, settings, search), constraints ->
+    ) { (titleText, filterGroup, badge, settings, search), constraints ->
         val width = constraints.maxWidth
         val row = BAR_ROW.roundToPx()
         val side = SIDE.roundToPx()
@@ -310,9 +267,7 @@ internal fun ConversationsBar(
         val problem = badge.measure(Constraints(maxWidth = (iconsLeft - side).coerceAtLeast(0) / 2, maxHeight = row))
         val problemLeft = iconsLeft - problem.width
 
-        // The summary is measured before the bar knows how far it is collapsed, as its height decides on that.
-        val summaryHeight = summaryText.maxIntrinsicHeight(loose.maxWidth)
-        val titleRoom = (title.height + summaryHeight + HEADER_BOTTOM.toPx()) * titleRoomPart.coerceAtLeast(0f)
+        val titleRoom = (title.height + HEADER_BOTTOM.toPx()) * titleRoomPart.coerceAtLeast(0f)
         val room = headerRoom(progress, titleRoom, filterRoom)
         // A filter that is on stays in sight. Without it nobody would know why the list is that short.
         val canLeave = if (state.filter == null) room else 0f
@@ -320,51 +275,19 @@ internal fun ConversationsBar(
         val offset = scroll.heightOffset.coerceIn(-canLeave, 0f)
         val collapsed = if (room > 0f) -offset / room else 0f
 
-        // In the row it ends before the icons. A large font makes it too long there: it gets smaller, as a count
-        // that is cut off is worse than a small one.
-        val summaryLength = summaryText.maxIntrinsicWidth(summaryHeight).toFloat()
-        val roomInRow = (problemLeft - side - 8.dp.toPx()).coerceAtLeast(0f)
-        val largeScale = fittingScale(1f, summaryLength, loose.maxWidth.toFloat())
-        val rowScale = fittingScale(smallSummary, summaryLength, roomInRow)
-        val summaryScale = lerp(largeScale, rowScale, collapsed)
-        val summaryRoom = lerp(loose.maxWidth.toFloat(), roomInRow, collapsed) / summaryScale
-        val count = summaryText.measure(Constraints(maxWidth = summaryRoom.roundToInt().coerceAtLeast(0)))
         val filterButtons = filterGroup.measure(loose)
-        val finger = BAR_BUTTON.roundToPx()
-        val target = summaryTarget.measure(
-            Constraints.fixed((count.width * summaryScale).roundToInt().coerceAtLeast(finger), finger),
-        )
 
         layout(width, (row + room + offset).roundToInt()) {
             val gone = part(progress, lerp(0.25f, 0f, collapsed), lerp(0.55f, 0.35f, collapsed))
             if (gone < 1f) {
-                val place = titlePlace(
-                    collapsed = collapsed,
-                    titleHeight = title.height.toFloat(),
-                    summaryHeight = summaryHeight.toFloat(),
-                    smallTitle = smallTitle,
-                    largeSummary = largeScale,
-                    smallSummary = rowScale,
-                )
+                val place = titlePlace(collapsed, title.height.toFloat(), smallTitle)
                 val lift = -20.dp.toPx() * gone
                 title.placeWithLayer(side, 0) {
                     transformOrigin = TransformOrigin(0f, 0f)
-                    scaleX = place.titleScale
-                    scaleY = place.titleScale
-                    translationY = place.titleTop + lift
+                    scaleX = place.scale
+                    scaleY = place.scale
+                    translationY = place.top + lift
                     alpha = (1f - gone) * titleAlpha
-                }
-                count.placeWithLayer(side, 0) {
-                    transformOrigin = TransformOrigin(0f, 0f)
-                    scaleX = place.summaryScale
-                    scaleY = place.summaryScale
-                    translationY = place.summaryTop + lift
-                    alpha = (1f - gone) * titleAlpha
-                }
-                if (gone == 0f) {
-                    val middle = place.summaryTop + summaryHeight * place.summaryScale / 2
-                    val lowest = row + room + offset - finger
-                    target.place(side, minOf(middle - finger / 2, lowest).roundToInt())
                 }
             }
             // It slides below the bar when the list scrolls.
@@ -389,9 +312,6 @@ internal fun ConversationsBar(
         }
     }
 }
-
-private operator fun <T> List<T>.component6(): T = this[5]
-private operator fun <T> List<T>.component7(): T = this[6]
 
 /**
  * What the search asks of the screen around the list: to show the whole header whenever something else is asked

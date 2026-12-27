@@ -40,27 +40,13 @@ internal fun Density.headerRoom(progress: Float, title: Float, filters: Float): 
     lerp(title, minOf(title, FILTERS_MAX_ROOM.toPx()) * filters.coerceIn(0f, 1f), progress.coerceIn(0f, 1f))
 
 /** The title on its way from below the icons, where it is large, into their row. */
-internal class TitlePlace(val titleTop: Float, val titleScale: Float, val summaryTop: Float, val summaryScale: Float)
+internal class TitlePlace(val top: Float, val scale: Float)
 
-/** [collapsed] is 0 for the large title and 1 for the one in the row. */
-internal fun Density.titlePlace(
-    collapsed: Float,
-    titleHeight: Float,
-    summaryHeight: Float,
-    smallTitle: Float,
-    largeSummary: Float,
-    smallSummary: Float,
-): TitlePlace {
-    val titleScale = lerp(1f, smallTitle, collapsed)
-    val summaryScale = lerp(largeSummary, smallSummary, collapsed)
-    val inRow = (BAR_ROW.toPx() - titleHeight * smallTitle - summaryHeight * smallSummary) / 2
-    val top = lerp(BAR_ROW.toPx(), inRow, collapsed)
-    return TitlePlace(top, titleScale, top + titleHeight * titleScale, summaryScale)
-}
-
-/** [scale], or less if a line of [length] does not fit [room] with it. Below a limit nobody could read it. */
-internal fun fittingScale(scale: Float, length: Float, room: Float): Float =
-    if (length * scale <= room) scale else (room / length).coerceAtLeast(scale * SMALLEST)
+/** [collapsed] is 0 for the large title and 1 for the one in the row, which is [small] times as large. */
+internal fun Density.titlePlace(collapsed: Float, height: Float, small: Float): TitlePlace = TitlePlace(
+    top = lerp(BAR_ROW.toPx(), (BAR_ROW.toPx() - height * small) / 2, collapsed),
+    scale = lerp(1f, small, collapsed),
+)
 
 /**
  * A point of the lower half of the pill [bar], [way] (0 to 1) along from the middle of its left end to that of its
@@ -106,4 +92,3 @@ internal val SEARCH_CIRCLE = 40.dp
 internal val SEARCH_ICON_FROM_END = BAR_END + BAR_BUTTON + BAR_BUTTON / 2
 private val FILTERS_MAX_ROOM = 88.dp
 private const val SQUEEZE = 6f
-private const val SMALLEST = 0.65f
