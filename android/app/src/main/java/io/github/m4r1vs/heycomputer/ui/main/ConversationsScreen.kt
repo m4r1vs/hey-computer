@@ -306,6 +306,8 @@ internal fun ConversationsScreen(
             ConversationsBar(
                 state = search,
                 scrollBehavior = scrollBehavior,
+                // Where there are none, Computer introduces itself, and that is the headline. A filter needs the room.
+                hasTitle = conversations.isNotEmpty() || !hasLoadedOnce || errorMessage != null || filter != null,
                 isLoading = isSearchLoading,
                 filters = ConversationFilter.offered(conversations, filter),
                 canSearch = enrollmentState.isEnrolled,

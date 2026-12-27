@@ -90,6 +90,8 @@ import kotlinx.coroutines.launch
  * It is made for the `topBar` of a Scaffold and keeps to the contract of Material's own bars: [scrollBehavior]
  * says how far it is collapsed, and the bar says how far it can. [SearchedList] ties the list below to it.
  *
+ * @param hasTitle false where something else is the headline of the screen: two of them would compete. The icons
+ * stay, and the room of the title goes to what is below.
  * @param isLoading while the server is searching. A pause between two letters is not to end it.
  * @param filters those that would find something, from [ConversationFilter.offered]. Without any the list moves up.
  * @param isActive false while something else covers the screen. The back gesture is then not for the search.
@@ -102,6 +104,7 @@ import kotlinx.coroutines.launch
 internal fun ConversationsBar(
     state: ConversationsBarState,
     scrollBehavior: TopAppBarScrollBehavior,
+    hasTitle: Boolean,
     isLoading: Boolean,
     filters: List<ConversationFilter>,
     canSearch: Boolean,
@@ -177,6 +180,16 @@ internal fun ConversationsBar(
         motion.defaultSpatialSpec(),
         label = "filterRoom",
     )
+    val titleRoomPart by animateFloatAsState(
+        if (hasTitle) 1f else 0f,
+        motion.defaultSpatialSpec(),
+        label = "titleRoom",
+    )
+    val titleAlpha by animateFloatAsState(
+        if (hasTitle) 1f else 0f,
+        motion.defaultEffectsSpec(),
+        label = "titleAlpha",
+    )
     val background = MaterialTheme.colorScheme.background
     val smallTitle = type.headlineSmall.fontSize.value / type.displaySmall.fontSize.value
     val smallSummary = type.labelMedium.fontSize.value / type.titleMedium.fontSize.value
@@ -216,9 +229,13 @@ internal fun ConversationsBar(
                 softWrap = false,
                 overflow = TextOverflow.Visible,
                 // It is read first, although the icons are higher up.
-                modifier = Modifier.semantics {
-                    heading()
-                    traversalIndex = -2f
+                modifier = if (hasTitle) {
+                    Modifier.semantics {
+                        heading()
+                        traversalIndex = -2f
+                    }
+                } else {
+                    Modifier.clearAndSetSemantics {}
                 },
             )
             Box(
@@ -295,7 +312,7 @@ internal fun ConversationsBar(
 
         // The summary is measured before the bar knows how far it is collapsed, as its height decides on that.
         val summaryHeight = summaryText.maxIntrinsicHeight(loose.maxWidth)
-        val titleRoom = title.height + summaryHeight + HEADER_BOTTOM.toPx()
+        val titleRoom = (title.height + summaryHeight + HEADER_BOTTOM.toPx()) * titleRoomPart.coerceAtLeast(0f)
         val room = headerRoom(progress, titleRoom, filterRoom)
         // A filter that is on stays in sight. Without it nobody would know why the list is that short.
         val canLeave = if (state.filter == null) room else 0f
@@ -335,14 +352,14 @@ internal fun ConversationsBar(
                     scaleX = place.titleScale
                     scaleY = place.titleScale
                     translationY = place.titleTop + lift
-                    alpha = 1f - gone
+                    alpha = (1f - gone) * titleAlpha
                 }
                 count.placeWithLayer(side, 0) {
                     transformOrigin = TransformOrigin(0f, 0f)
                     scaleX = place.summaryScale
                     scaleY = place.summaryScale
                     translationY = place.summaryTop + lift
-                    alpha = 1f - gone
+                    alpha = (1f - gone) * titleAlpha
                 }
                 if (gone == 0f) {
                     val middle = place.summaryTop + summaryHeight * place.summaryScale / 2

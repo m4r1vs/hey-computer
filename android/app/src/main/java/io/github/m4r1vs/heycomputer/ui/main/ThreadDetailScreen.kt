@@ -492,7 +492,7 @@ internal fun ThreadDetailScreen(
                 ) {
                     Text(
                         text = SharedCopy.shared.ask.emptySubtitle,
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.widthIn(max = 280.dp),
@@ -579,7 +579,8 @@ private fun NotLoaded(
             }
             Text(
                 text = "This conversation did not load",
-                style = MaterialTheme.typography.headlineSmall,
+                // The headline of this screen is the title of the conversation.
+                style = MaterialTheme.typography.titleMedium,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 20.dp).semantics { heading() },
             )
