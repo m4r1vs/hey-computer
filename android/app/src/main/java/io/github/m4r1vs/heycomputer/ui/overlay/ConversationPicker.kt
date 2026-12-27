@@ -70,8 +70,9 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 /**
- * The conversations as cards that float on their own, like the notifications of the phone. They come out of
- * the side-key orb one after the other while the user scrubs vertically along the right thumb lane. Driven purely by [EdgeMorphState] so a single continuous
+ * The conversations as a group of cards, like the notifications of the phone: close together, and only round
+ * where there is no other next to them. They come out of the side-key orb one after the other while the user
+ * scrubs vertically along the right thumb lane. Driven purely by [EdgeMorphState] so a single continuous
  * thumb gesture selects a thread, jumps to conversation search at the bottom, or slides back to
  * the right bezel to cancel.
  */
@@ -233,7 +234,7 @@ internal fun ConversationPicker(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    // The shadows are within it.
+                    // The scrolling column would cut off the cards when they swing past their place.
                     .padding(start = 16.dp - CARD_PADDING, end = 72.dp - CARD_PADDING)
                     .offset { IntOffset(0, clampedTopPx.roundToInt()) }
                     .onSizeChanged { pickerHeightPx = it.height }
@@ -259,6 +260,7 @@ internal fun ConversationPicker(
                             PickerConversationCard(
                                 item = item,
                                 isFocused = isFocused,
+                                shape = cardShape(index, conversations.size),
                                 modifier = Modifier.floating(index, index, isFocused),
                             )
                         }
@@ -266,7 +268,8 @@ internal fun ConversationPicker(
                     SearchConversationsCard(
                         isFocused = !isMorphingToCard && !state.inCancelZone &&
                             focusedTarget == PickerTarget.SearchConversations,
-                        modifier = Modifier.floating(SEARCH_CARD, count, false),
+                        // Not one of the group.
+                        modifier = Modifier.padding(top = SEARCH_GAP - CARD_GAP).floating(SEARCH_CARD, count, false),
                     )
                 }
             }
@@ -284,13 +287,13 @@ internal fun ConversationPicker(
                         width = with(density) { morphRect.width.coerceAtLeast(1f).toDp() },
                         height = with(density) { morphRect.height.coerceAtLeast(1f).toDp() },
                     ),
-                shape = RoundedCornerShape(lerp(CARD_CORNER, 28.dp, morphT)),
+                shape = cardShape(state.selectedPickerIndex, conversations.size, morphT),
                 color = lerp(
                     if (needsAttention) colors.tertiaryContainer else colors.primaryContainer,
                     colors.surfaceContainerHigh,
                     morphT.within(0.05f, 0.5f),
                 ),
-                shadowElevation = 6.dp,
+                shadowElevation = 6.dp * morphT,
             ) {
                 val textAlpha = 1f - morphT.within(0.10f, 0.42f)
                 if (textAlpha > 0.005f) {
@@ -301,13 +304,21 @@ internal fun ConversationPicker(
     }
 }
 
+/** Of the card at [index] of [count], and on its way to that of the conversation at [morphT]. */
+private fun cardShape(index: Int, count: Int, morphT: Float = 0f): Shape {
+    val top = lerp(if (index == 0) OUTER_CORNER else INNER_CORNER, CONVERSATION_CORNER, morphT)
+    val bottom = lerp(if (index == count - 1) OUTER_CORNER else INNER_CORNER, CONVERSATION_CORNER, morphT)
+    return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
+}
+
+/** Without a shadow, which would lie on the card above it. */
 @Composable
 private fun FloatingCard(
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    shape: Shape = RoundedCornerShape(CARD_CORNER),
+    shape: Shape = RoundedCornerShape(OUTER_CORNER),
     content: @Composable () -> Unit,
-) = Surface(modifier.fillMaxWidth(), shape = shape, color = color, shadowElevation = 6.dp, content = content)
+) = Surface(modifier.fillMaxWidth(), shape = shape, color = color, content = content)
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -347,7 +358,12 @@ private val PickerConversation.needsAttention: Boolean
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun PickerConversationCard(item: PickerConversation, isFocused: Boolean, modifier: Modifier = Modifier) {
+private fun PickerConversationCard(
+    item: PickerConversation,
+    isFocused: Boolean,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+) {
     val colors = MaterialTheme.colorScheme
     val container by animateColorAsState(
         targetValue = when {
@@ -358,7 +374,7 @@ private fun PickerConversationCard(item: PickerConversation, isFocused: Boolean,
         animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
         label = "pickerCardBg",
     )
-    FloatingCard(modifier, container) { PickerConversation(item, isFocused) }
+    FloatingCard(modifier, container, shape) { PickerConversation(item, isFocused) }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -464,14 +480,18 @@ private const val PICKER_CLOSE_MS = 105
 /** How much of the time is between the first and the last card. */
 private const val LAG = 0.4f
 
-private val CARD_CORNER = 24.dp
-private val CARD_GAP = 8.dp
+/** Where the group ends, and where one card is next to another. */
+private val OUTER_CORNER = 24.dp
+private val INNER_CORNER = 4.dp
+private val CONVERSATION_CORNER = 28.dp
+private val CARD_GAP = 2.dp
+private val SEARCH_GAP = 8.dp
 
 /** Around all of them. */
 private val CARD_PADDING = 8.dp
 
 /** From one card to the next, until they are measured. */
-private val CARD_PITCH = 72.dp
+private val CARD_PITCH = 60.dp
 
 /** Aligns the first conversation beside the orb's resting center. */
 private val HEADER_ALIGN_OFFSET = 40.dp
