@@ -78,7 +78,10 @@ sealed interface OverlayUiState {
         val answerError: String? = null,
         val clearedQuestion: ClearedQuestion? = null,
         val isCancelling: Boolean = false,
-    ) : OverlayUiState
+    ) : OverlayUiState {
+        /** Not while there is a question: the server would take whatever is said for its answer. */
+        val canBeNudged: Boolean get() = turnId != null && pendingQuestion == null && !isCancelling
+    }
 
     data class Completed(
         val turnId: Long,
@@ -112,6 +115,22 @@ sealed interface OverlayUiState {
         val conversationId: Long? = null,
     ) : OverlayUiState
 }
+
+/** Whether what is being written since [before] is still meant for the same conversation. */
+internal fun OverlayUiState.goesOnFrom(before: OverlayUiState?): Boolean {
+    val (turn, conversation) = before?.thread ?: return false
+    val (turnNow, conversationNow) = thread ?: return false
+    // A new conversation has no number yet.
+    val isJustAccepted = before is OverlayUiState.Streaming && this is OverlayUiState.Streaming && turn == null
+    return isJustAccepted || turn != null && turn == turnNow || conversation != null && conversation == conversationNow
+}
+
+private val OverlayUiState.thread: Pair<Long?, Long?>?
+    get() = when (this) {
+        is OverlayUiState.Streaming -> turnId to conversationId
+        is OverlayUiState.Completed -> turnId to conversationId
+        else -> null
+    }
 
 @OptIn(ExperimentalContracts::class)
 private fun OverlayUiState.asks(question: PendingQuestion, conversationId: Long): Boolean {
@@ -531,11 +550,29 @@ class AssistantOverlayController(
         }
     }
 
+    /** Computer drops what it does right now, and goes on in the same conversation with [text] in mind. */
+    private fun nudge(running: OverlayUiState.Streaming, text: String) {
+        val turnId = running.turnId ?: return
+        if (!running.canBeNudged) return
+        // It is a turn of this phone from here on, also if it was only looked at.
+        attachedForOverlayView = false
+        cancelPickerJobs()
+        suppressTerminalSnapshot = false
+        pendingReplyToTurnId = turnId
+        pendingConversationId = running.conversationId
+        lastReceivedHapticTurnId = -1L
+        lastErrorHapticKey = null
+        _uiState.value = OverlayUiState.Streaming(promptText = text, conversationId = running.conversationId)
+        haptics.play(HapticCue.MESSAGE_SENT)
+        backend.startAsk(text = text, source = InputSource.TYPED, replyToTurnId = turnId, isNudge = true)
+    }
+
     fun onSubmitTyped(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
         val current = _uiState.value
+        if (current is OverlayUiState.Streaming) return nudge(current, trimmed)
         val replyToTurnId = when (current) {
             is OverlayUiState.Completed -> current.turnId
             is OverlayUiState.Editing -> current.replyToTurnId

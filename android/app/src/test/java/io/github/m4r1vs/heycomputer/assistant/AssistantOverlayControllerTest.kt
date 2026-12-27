@@ -359,6 +359,56 @@ class AssistantOverlayControllerTest {
         }
     }
 
+    @Test
+    fun whatIsTypedWhileATurnRunsSteersIt() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.activeTurnFlow.value = ActiveTurnSnapshot(turnId = 9L, conversationId = 15L, promptText = "plan a trip")
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSubmitTyped(" by train ")
+            advanceUntilIdle()
+
+            val call = backend.askCalls.single()
+            assertEquals(AskCall("by train", InputSource.TYPED, 9L, forceNew = false, isNudge = true), call)
+            val streaming = controller.uiState.value as OverlayUiState.Streaming
+            assertEquals("by train", streaming.promptText)
+            assertEquals(15L, streaming.conversationId)
+            assertNull(streaming.turnId)
+            // Not before the server knows of it.
+            controller.onSubmitTyped("no, by bike")
+            assertEquals(1, backend.askCalls.size)
+        }
+    }
+
+    @Test
+    fun aNudgeIsNeverTheAnswerToAQuestion() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.activeTurnFlow.value = asking("Delete all of it?", askedAtMs = 1L)
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSubmitTyped("and hurry")
+            advanceUntilIdle()
+
+            assertEquals(0, backend.askCalls.size)
+            assertEquals(0, backend.answerCalls.size)
+        }
+    }
+
+    @Test
+    fun whatIsBeingWrittenOutlivesTheTurnButNotTheConversation() {
+        val running = OverlayUiState.Streaming(promptText = "a", turnId = null)
+        val accepted = running.copy(turnId = 9L)
+        val done = OverlayUiState.Completed(turnId = 9L, conversationId = 15L, promptText = "a", answerMarkdown = "b")
+        assertTrue(accepted.goesOnFrom(running))
+        assertTrue(done.goesOnFrom(accepted))
+        assertTrue(done.copy(turnId = 12L).goesOnFrom(done))
+        assertFalse(done.copy(turnId = 12L, conversationId = 16L).goesOnFrom(done))
+        assertFalse(OverlayUiState.Listening().goesOnFrom(done))
+        assertFalse(done.goesOnFrom(null))
+    }
+
     private fun asking(question: String, askedAtMs: Long) = ActiveTurnSnapshot(
         turnId = 77L,
         conversationId = 15L,
@@ -1327,6 +1377,7 @@ class AssistantOverlayControllerTest {
         val source: InputSource,
         val replyToTurnId: Long?,
         val forceNew: Boolean,
+        val isNudge: Boolean = false,
     )
 
     private class FakeSpeechController(
@@ -1422,8 +1473,9 @@ class AssistantOverlayControllerTest {
             source: InputSource,
             replyToTurnId: Long?,
             forceNew: Boolean,
+            isNudge: Boolean,
         ) {
-            askCalls += AskCall(text, source, replyToTurnId, forceNew)
+            askCalls += AskCall(text, source, replyToTurnId, forceNew, isNudge)
         }
 
         override fun attachToConversation(conversationId: Long) {

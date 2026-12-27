@@ -75,6 +75,8 @@ interface HeyComputerBackend {
         source: InputSource,
         replyToTurnId: Long? = null,
         forceNew: Boolean = false,
+        /** Steers the turn that runs in the conversation of [replyToTurnId] at once, instead of waiting for its end. */
+        isNudge: Boolean = false,
     )
 
     fun attachToConversation(conversationId: Long)
@@ -183,6 +185,7 @@ class HeyComputerRepository(
         source: InputSource,
         replyToTurnId: Long?,
         forceNew: Boolean,
+        isNudge: Boolean,
     ) {
         activeTurnJob?.cancel()
         val trimmed = text.trim()
@@ -198,6 +201,7 @@ class HeyComputerRepository(
             new = forceNew,
             source = source,
             replyTo = replyToTurnId,
+            interrupt = isNudge && replyToTurnId != null,
             stream = true,
             origin = OriginContext(
                 deviceId = currentEnrollment.deviceId.ifBlank { null },

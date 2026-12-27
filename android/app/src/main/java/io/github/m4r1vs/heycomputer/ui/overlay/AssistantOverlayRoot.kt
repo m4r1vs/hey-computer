@@ -82,9 +82,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.assistant.goesOnFrom
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
@@ -552,20 +554,31 @@ private fun OverlayComposer(
     val editing = state as? OverlayUiState.Editing
     val listening = state as? OverlayUiState.Listening
     val streaming = state as? OverlayUiState.Streaming
-    // Not the turn: that of a picked conversation can still turn out to be a later one.
-    val followed = completed?.let { it.conversationId ?: it.turnId }
-    var followUp by rememberSaveable(followed) { mutableStateOf("") }
-    val text = editing?.draftText ?: if (completed != null) followUp else ""
+    // What is said next to a turn, or after it: the answer may come while it is being written.
+    var next by rememberSaveable { mutableStateOf("") }
+    val last = remember { arrayOf<OverlayUiState?>(null) }
+    LaunchedEffect(state) {
+        if (!state.goesOnFrom(last[0])) next = ""
+        last[0] = state
+    }
+    val text = editing?.draftText ?: if (completed != null || streaming != null) next else ""
+    val focusManager = LocalFocusManager.current
 
     Composer(
         text = text,
-        onTextChange = { if (completed != null) followUp = it else onDraftChanged(it) },
+        onTextChange = { if (completed != null || streaming != null) next = it else onDraftChanged(it) },
         placeholder = when {
             streaming?.isCancelling == true -> "Cancelling…"
-            streaming != null -> "Keeps running when closed"
+            streaming?.pendingQuestion != null -> "Answer above"
+            streaming != null -> "Nudge ${SharedCopy.shared.brand.ai}…"
             else -> SharedCopy.shared.ask.placeholder
         },
-        onSend = { onSubmitTyped(text) },
+        onSend = {
+            // The bar stays open for a nudge, but the keyboard would cover what happens now.
+            focusManager.clearFocus()
+            next = ""
+            onSubmitTyped(text)
+        },
         onDictate = {
             if (completed != null) {
                 onStartFollowUpVoice(completed.turnId, completed.conversationId)
@@ -575,7 +588,7 @@ private fun OverlayComposer(
         },
         // Taps beside the text do not close the assistant.
         modifier = Modifier.pointerInput(Unit) { detectTapGestures { } },
-        enabled = streaming == null,
+        enabled = streaming == null || streaming.canBeNudged,
         listening = listening?.let {
             ComposerListening(
                 transcript = it.partialText,

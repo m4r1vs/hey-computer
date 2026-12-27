@@ -148,6 +148,18 @@ class HeyComputerRepositoryThreadTest {
     }
 
     @Test
+    fun onlyANudgeInterrupts() = runBlocking {
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        repository.startAsk("by train", InputSource.TYPED, replyToTurnId = 9L, isNudge = true)
+        val nudge = requests.poll(5, TimeUnit.SECONDS).toString()
+        assertTrue(nudge, "\"interrupt\":true" in nudge && "\"reply_to\":9" in nudge)
+        repository.startAsk("and then?", InputSource.TYPED, replyToTurnId = 9L)
+        val followUp = requests.poll(5, TimeUnit.SECONDS).toString()
+        assertTrue(followUp, "interrupt" !in followUp)
+    }
+
+    @Test
     fun aRefusedAttachIsNotLeftRunning() = runBlocking {
         reply = Reply.Error(message = "thread #7 is not active")
         val repository = repository()
