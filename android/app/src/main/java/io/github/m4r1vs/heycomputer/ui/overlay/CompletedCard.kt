@@ -29,11 +29,13 @@ import io.github.m4r1vs.heycomputer.ui.components.SettledQuestions
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
+import io.github.m4r1vs.heycomputer.ui.components.settledQuestions
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 
 @Composable
 internal fun CompletedCard(
     state: OverlayUiState.Completed,
+    answeredHere: List<StatusNote>,
     maxContentHeight: Dp,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
@@ -59,7 +61,8 @@ internal fun CompletedCard(
             Spacer(modifier = Modifier.height(6.dp))
             TurnSteps(notes = steps, maxListHeight = STEPS_HEIGHT)
         }
-        SettledQuestions(state.statusNotes)
+        // They were already there while it ran, so they do not come in again.
+        SettledQuestions(settledQuestions(state.statusNotes, answeredHere))
 
         if (state.errorDetail != null) {
             Spacer(modifier = Modifier.height(8.dp))

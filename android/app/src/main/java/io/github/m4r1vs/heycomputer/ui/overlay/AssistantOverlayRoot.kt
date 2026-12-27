@@ -58,6 +58,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -97,6 +98,8 @@ import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.wire.StatusNote
+import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 
 @Composable
 fun AssistantOverlayRoot(
@@ -171,6 +174,15 @@ fun AssistantOverlayRoot(
             focusRequester.requestFocus()
             keyboard?.show()
         }
+    }
+
+    // The server lists an answered question only once the turn is loaded anew, so the finished card gets it from here.
+    val streaming = state as? OverlayUiState.Streaming
+    val answers = remember(sessionEpoch, streaming?.turnId ?: (state as? OverlayUiState.Completed)?.turnId) {
+        mutableStateMapOf<String, String>()
+    }
+    LaunchedEffect(answers, streaming?.answerError) {
+        if (streaming?.answerError != null) streaming.pendingQuestion?.let { answers.remove(it.question) }
     }
 
     val scrimTarget = when {
@@ -300,7 +312,10 @@ fun AssistantOverlayRoot(
                             is OverlayUiState.Streaming -> StreamingCard(
                                 state = current,
                                 maxContentHeight = maxContentHeight,
-                                onAnswerQuestion = onAnswerQuestion,
+                                onAnswerQuestion = { answer ->
+                                    current.pendingQuestion?.let { answers[it.question] = answer }
+                                    onAnswerQuestion(answer)
+                                },
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
@@ -308,6 +323,9 @@ fun AssistantOverlayRoot(
 
                             is OverlayUiState.Completed -> CompletedCard(
                                 state = current,
+                                answeredHere = answers.map { (question, answer) ->
+                                    StatusNote(0L, StatusNoteKind.QUESTION, question, answer)
+                                },
                                 maxContentHeight = maxContentHeight,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
