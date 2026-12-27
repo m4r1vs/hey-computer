@@ -11,8 +11,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.util.lerp
-import kotlin.math.PI
-import kotlin.math.cos
+import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -76,7 +75,9 @@ internal class MascotPerch(private val scope: CoroutineScope, private val spec: 
 internal object MascotFit {
     /** From its middle down to the edge, when the whole face is above it. */
     const val UP = 0.27f
-    const val LOW = 0.18f
+
+    /** How wide its body is, whatever its shape. */
+    const val BODY = 0.92f
 
     /** From its middle up to the edge, when nothing of it is left above. */
     const val AWAY = 0.62f
@@ -85,9 +86,9 @@ internal object MascotFit {
     const val ABOVE = UP + 0.5f
 }
 
-/** Where its middle is: [rise] goes from 0, behind the edge, to 1, with [sunk] of [MascotFit.UP] to [MascotFit.LOW]. */
-internal fun mascotMiddle(edge: Float, size: Float, rise: Float, sunk: Float): Float =
-    edge - size * lerp(-MascotFit.AWAY, lerp(MascotFit.UP, MascotFit.LOW, sunk), rise)
+/** Where its middle is: [rise] goes from 0, behind the edge, to 1. */
+internal fun mascotMiddle(edge: Float, size: Float, rise: Float): Float =
+    edge - size * lerp(-MascotFit.AWAY, MascotFit.UP, rise)
 
 /**
  * Where its middle is on the way: in the middle of the [drop] at first, then up to its edge and over to the side it
@@ -108,8 +109,19 @@ internal fun hasRoomAbove(edge: Float, statusBar: Float, size: Float): Boolean =
     edge - statusBar >= size * MascotFit.ABOVE
 
 /**
- * Where the shape of `ThinkingWave` is, from 0 to 1, after it was there for [millis]. An estimate, for eyes that
- * follow it: they do not have to know better.
+ * A leap between two places, along the way that something thrown takes. It gets [clear] above the higher one, and
+ * both can move meanwhile.
  */
-internal fun waveAt(millis: Long, startMs: Long, crossingMs: Float): Float =
-    (1f - cos(PI.toFloat() * (startMs + millis) / crossingMs)) / 2f
+internal class Leap(private val from: Offset, private val to: Offset, clear: Float) {
+    private val top = minOf(from.y, to.y) - clear
+    private val up = sqrt(from.y - top)
+    private val down = sqrt(to.y - top)
+
+    /** When it is at its highest, from 0 to 1. */
+    val turnsAt = up / (up + down)
+
+    fun at(part: Float): Offset {
+        val fall = (part - turnsAt) * (up + down)
+        return Offset(lerp(from.x, to.x, part), top + fall * fall)
+    }
+}

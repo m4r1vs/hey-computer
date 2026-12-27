@@ -1,12 +1,14 @@
 package io.github.m4r1vs.heycomputer.ui.components
 
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -20,15 +22,19 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
@@ -70,6 +76,8 @@ fun ThinkingWave(
     cardCorner: Dp = 40.dp,
     /** How much further in than the card the wave starts and ends. */
     waveInset: Dp = 0.dp,
+    /** The shape, if it is not always in here. */
+    swimmer: WaveSwimmer? = null,
 ) {
     val scope = rememberCoroutineScope()
     val motion = MaterialTheme.motionScheme
@@ -110,11 +118,16 @@ fun ThinkingWave(
     val outline = remember { Path() }
     val wave = remember { Path() }
     val card = stage.card
+    val hasBody = swimmer == null || swimmer.isIn || card != null
+    // The water opens for the shape.
+    val opened by animateFloatAsState(if (hasBody) 1f else 0f, motion.fastSpatialSpec(), label = "waveOpened")
+    DisposableEffect(swimmer) { onDispose { swimmer?.dryUp(stage) } }
 
     Box(
         modifier
             .fillMaxWidth()
             .then(if (card == null) Modifier.progressSemantics() else Modifier)
+            .then(if (swimmer == null) Modifier else Modifier.onPlaced { swimmer.enter(stage, it, stage::splash) })
             .drawWithContent {
                 val tint = stage.tint.value.coerceIn(0f, 1f)
                 val radius = Look.radius.dp.toPx()
@@ -144,14 +157,16 @@ fun ThinkingWave(
                     bottom = lerp(y + body, stage.cardHeight.toFloat(), tall.coerceAtLeast(0f)),
                 )
 
+                swimmer?.at = bounds.center
+
                 // The card pushes the line aside: there is no moment at which it has to be hidden.
                 val gap = Look.gap.dp.toPx()
                 val line = Look.line.dp.toPx()
                 val calm = colors.secondaryContainer
                 val crest = lerp(colors.primary, calm, 1f - stage.swell.value.coerceIn(0f, 1f))
                 wave.rewind()
-                water.trace(wave, inset + line / 2, bounds.left - gap)
-                water.trace(wave, bounds.right + gap, size.width - inset - line / 2)
+                water.trace(wave, inset + line / 2, lerp(x, bounds.left - gap, opened))
+                water.trace(wave, lerp(x, bounds.right + gap, opened), size.width - inset - line / 2)
                 val fade = (size.width - 2 * inset) * Look.fade
                 drawPath(
                     path = wave,
@@ -159,6 +174,9 @@ fun ThinkingWave(
                     style = Stroke(line, cap = StrokeCap.Round, join = StrokeJoin.Round),
                 )
 
+                drawSpray(stage.spray.value, Offset(stage.sprayAt * size.width, water.height(stage.sprayAt * size.width)), crest)
+                stage.shapeAt = x / size.width
+                if (!hasBody) return@drawWithContent
                 bounds.traceBody(
                     path = outline,
                     corner = cardCorner.toPx(),
@@ -195,6 +213,23 @@ fun ThinkingWave(
         }
     }
 }
+
+/** Drops that fly up at [from], where something fell into the water, and are gone at 1. */
+private fun DrawScope.drawSpray(flown: Float, from: Offset, color: Color) {
+    if (flown >= 1f) return
+    for ((index, drop) in Spray.withIndex()) {
+        val (aside, high) = drop
+        val fall = 4f * flown * (1f - flown)
+        drawCircle(
+            color = color,
+            radius = (if (index % 2 == 0) 2.6f else 1.8f).dp.toPx() * (1f - flown * flown),
+            center = from + Offset(aside.dp.toPx() * flown, -high.dp.toPx() * fall),
+        )
+    }
+}
+
+/** How far each drop gets to the side, and how high. */
+private val Spray = listOf(-34f to 15f, -19f to 25f, -7f to 18f, 9f to 27f, 22f to 19f, 36f to 13f)
 
 /** Where the wave and its shape are. It can slow down and speed up without a jump, unlike a function of the time. */
 private class WaveClock {

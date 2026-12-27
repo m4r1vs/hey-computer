@@ -1,8 +1,9 @@
 package io.github.m4r1vs.heycomputer.ui.overlay
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -14,13 +15,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -34,24 +34,25 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import androidx.compose.ui.zIndex
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
-import io.github.m4r1vs.heycomputer.ui.components.Beat
 import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
 import io.github.m4r1vs.heycomputer.ui.components.MascotReadsAlong
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
-import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.Reactions
 import io.github.m4r1vs.heycomputer.ui.components.TurnLook
-import io.github.m4r1vs.heycomputer.ui.components.pause
-import kotlinx.coroutines.currentCoroutineContext
+import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 /**
  * Computer itself, at the upper edge of whatever is the topmost thing of the overlay. What listened in the orb
- * opens its eyes, comes along in the drop, and from then on looks over that edge.
+ * comes along in the drop, and from then on looks over that edge. When there is something to do, it leaps into the
+ * thinking wave and is the shape on it, until the answer is there and it leaps back.
  *
- * It belongs below the card and the input bar in the root, so that it is behind them, and takes no place from
- * them. A screen reader does not find it: the cards say all that it shows.
+ * It belongs below the card and the input bar in the root, so that it is behind them, except for a leap, and takes
+ * no place from them. A screen reader does not find it: the cards say all that it shows.
  */
 @Composable
 internal fun MascotLayer(
@@ -59,8 +60,7 @@ internal fun MascotLayer(
     mascot: MascotState,
     perch: MascotPerch,
     morph: EdgeMorphState,
-    /** Whether it already had its eyes open in the orb. */
-    wasAwake: Boolean,
+    swimmer: WaveSwimmer,
     /** Whether the input bar is there, and what it shakes its head about. */
     hasInput: Boolean,
     notice: String?,
@@ -72,8 +72,8 @@ internal fun MascotLayer(
     onPoke: () -> Unit,
 ) {
     val motion = MaterialTheme.motionScheme
-    val current by rememberUpdatedState(state)
     val poked by rememberUpdatedState(onPoke)
+    val current by rememberUpdatedState(state)
     val cue = state.mascotCue(isWriting)
 
     // Only out of an orb that he saw, and not out of the picker, which has a way of its own to the card.
@@ -85,29 +85,31 @@ internal fun MascotLayer(
     var seen by remember { mutableStateOf<OverlayUiState?>(null) }
     // When what it is about was another thing.
     var before by remember { mutableStateOf<OverlayUiState?>(null) }
-    var isLeaving by remember { mutableStateOf(!staysFor(cue, before = null)) }
+    var isAway by remember { mutableStateOf(!state.hasMascot(before = null)) }
     LaunchedEffect(mascot) {
-        if (launchedAt != null && !wasAwake) mascot.react(EyesOpen)
+        // The orb may have been gone before they were open.
+        if (!swimmer.isIn) mascot.eyes.animateTo(1f, spring(dampingRatio = 0.6f, stiffness = 170f))
     }
+
+    // 0 at the edge and 1 in the wave. A turn that was not begun here has its shape there already.
+    val dive = remember { Animatable(if (state.isInTheWave && launchedAt == null) 1f else 0f) }
+    remember { swimmer.isIn = dive.value == 1f }
+    val stretch = remember { Animatable(0f) }
+    var landing by remember { mutableStateOf<MascotReaction?>(null) }
     LaunchedEffect(mascot, state, notice) {
         val last = seen
         seen = state
         mascot.wake()
-        val reaction = reactionTo(state, last) ?: return@LaunchedEffect
+        val reaction = reactionTo(state, last)
         when {
-            reaction == MascotReaction.NUDGED -> mascot.nudge(reaction.beats)
-            reaction.isBig -> mascot.cheer(reaction.beats)
-            else -> mascot.react(reaction.beats)
+            reaction == MascotReaction.NUDGED -> swimmer.splash()
+            dive.value > 0f -> landing = reaction
+            reaction != null -> mascot.take(reaction)
         }
     }
-    LaunchedEffect(mascot, cue, state::class) {
-        val last = before
-        before = current
-        isLeaving = !staysFor(cue, last)
-        if (cue.stance == Stance.LEAVING) {
-            delay(GLANCE_MS)
-            isLeaving = true
-        }
+    LaunchedEffect(mascot, state::class) {
+        isAway = !state.hasMascot(before)
+        before = state
     }
 
     val sway = remember { Animatable(0f) }
@@ -128,29 +130,64 @@ internal fun MascotLayer(
     val isWanted by remember(statusBar, width) {
         derivedStateOf {
             val edge = perch.edge
-            !isLeaving && !morph.isPickerMorphing && (launchedAt != null || morph.flowed >= 0.9f) &&
+            !isAway && !morph.isPickerMorphing && (launchedAt != null || morph.flowed >= 0.9f) &&
                 (edge == null || hasRoomAbove(edge, statusBar, width))
         }
     }
     val rise = remember { Animatable(if (launchedAt != null) 1f else 0f) }
     LaunchedEffect(isWanted) { rise.animateTo(if (isWanted) 1f else 0f, motion.defaultSpatialSpec()) }
-    val isShown by remember(statusBar, width) { derivedStateOf { isWanted || rise.value > 0.01f } }
+    val shapeSize = with(LocalDensity.current) { TurnLook.shared.wave.radius.dp.toPx() } * 2 / (width * MascotFit.BODY)
+    val clear = with(LocalDensity.current) { CLEAR.toPx() }
+    // Where it left the wave, which goes away then.
+    var cameFrom by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(mascot, state.isInTheWave) {
+        if (state.isInTheWave) {
+            if (dive.value == 1f) return@LaunchedEffect
+            cameFrom = null
+            // Not out of the middle of the drop, and not before there is water.
+            snapshotFlow { flown > LEAVES_DROP_AT && swimmer.water != null }.first { it }
+            if (dive.value == 0f) stretch.animateTo(-1f, tween(CROUCH_MS))
+            launch { stretch.animateTo(0f, spring(dampingRatio = 0.45f, stiffness = 260f), 9f) }
+            launch {
+                delay(EYES_CLOSE_AFTER_MS)
+                mascot.eyes.animateTo(0f, tween(EYES_CLOSE_MS))
+            }
+            dive.animateTo(1f, tween((LEAP_MS * (1f - dive.value)).toInt(), easing = LinearEasing))
+            swimmer.isIn = true
+            swimmer.splash()
+        } else {
+            if (dive.value == 0f) {
+                // It may have been about to leap.
+                stretch.animateTo(0f, motion.fastSpatialSpec())
+                return@LaunchedEffect
+            }
+            cameFrom = swimmer.center ?: return@LaunchedEffect dive.snapTo(0f)
+            if (dive.value == 1f) mascot.eyes.snapTo(0f)
+            swimmer.isIn = false
+            launch { mascot.eyes.animateTo(1f, spring(dampingRatio = 0.5f, stiffness = 170f)) }
+            launch { stretch.animateTo(0f, spring(dampingRatio = 0.45f, stiffness = 260f), 9f) }
+            dive.animateTo(0f, tween((LEAP_MS * dive.value).toInt(), easing = LinearEasing))
+            launch { stretch.animateTo(0f, spring(dampingRatio = 0.4f, stiffness = 300f), -9f) }
+            landing?.let(mascot::take)
+            landing = null
+        }
+    }
+    val isShown by remember(statusBar, width) {
+        derivedStateOf { !(swimmer.isIn && dive.value == 1f) && (isWanted || rise.value > 0.01f || dive.value > 0f) }
+    }
     if (!isShown) return
 
-    val sunk by animateFloatAsState(
-        if (cue.stance == Stance.UP) 0f else 1f,
-        motion.defaultSpatialSpec(),
-        label = "mascotSunk",
-    )
     val isMirrored = LocalLayoutDirection.current == LayoutDirection.Rtl
 
-    Box(Modifier.fillMaxSize()) {
-        val inset = with(LocalDensity.current) { INSET.toPx() }
-        val middle: () -> Offset = remember(isMirrored, width, inset, screenWidth) {
+    // In front of the card from the moment it gets ready, or that would come up over it.
+    val isLeaping by remember { derivedStateOf { dive.value > 0f || current.isInTheWave } }
+    Box(Modifier.fillMaxSize().zIndex(if (isLeaping) 1f else 0f)) {
+        val inset = with(LocalDensity.current) { MASCOT_INSET.toPx() }
+        val perched: () -> Offset = remember(isMirrored, width, inset, screenWidth) {
             {
                 val edge = perch.top
                 val x = if (isMirrored) screenWidth - inset else inset
-                val to = edge?.let { Offset(x, mascotMiddle(it, width, rise.value, sunk)) }
+                val to = edge?.let { Offset(x, mascotMiddle(it, width, rise.value)) }
                 val drop = if (launchedAt == null || flown == 1f) null else morph.blob
                 when {
                     drop == null -> to ?: Offset(x, -width)
@@ -159,13 +196,27 @@ internal fun MascotLayer(
                 }
             }
         }
+        val leap: () -> Leap? = remember(perched, width, clear) {
+            {
+                if (dive.value == 0f) {
+                    null
+                } else {
+                    val wave = cameFrom ?: swimmer.center
+                    // So high that all of it is above the edge when it changes to the other side of it.
+                    wave?.let { Leap(perched(), it, width * MascotFit.AWAY + clear) }
+                }
+            }
+        }
+        val middle: () -> Offset = remember(perched, leap) { { leap()?.at(dive.value) ?: perched() } }
         LaunchedEffect(mascot, middle) {
             mascot.bounds = { Rect(middle() - Offset(width, width) / 2f, Size(width, width)) }
         }
-        Looks(cue.looksAt, state, mascot, perch, caret, middle, screenWidth)
+        Looks(cue.looksAt, state, mascot, caret, middle)
 
         ComputerMascot(
             state = mascot,
+            tint = MaterialTheme.colorScheme.primary,
+            tinted = { dive.value.within(0.35f, 0.95f) },
             modifier = Modifier
                 .size(SIZE)
                 .graphicsLayer {
@@ -176,10 +227,11 @@ internal fun MascotLayer(
                     transformOrigin = TransformOrigin(0.5f, 1f)
                     translationY = at.y - size.height / 2
                     // As large as the shape in the orb at first, which it takes the place of.
-                    val scale = lerp(ORB_FACE / SIZE, 1f, flown)
-                    scaleX = scale
-                    scaleY = scale
-                    alpha = if (launchedAt == null || wasAwake) 1f else morph.flowed.within(0f, 0.06f)
+                    val scale = lerp(ORB_FACE / SIZE, 1f, flown) * lerp(1f, shapeSize, smoothStep(dive.value))
+                    // Down before it leaps, and long while it is fast.
+                    val long = stretch.value * STRETCH
+                    scaleX = scale * (1f - long * 0.7f)
+                    scaleY = scale * (1f + long)
                 }
                 .drawWithContent {
                     // What is behind the edge stays hidden while the card is still half transparent. On its way
@@ -187,13 +239,16 @@ internal fun MascotLayer(
                     val edge = maxOf(perch.edge ?: Float.MAX_VALUE, perch.top ?: Float.MAX_VALUE)
                     val below = edge + 2.dp.toPx() + size.height * (1f - flown.within(0.7f, 1f)) * 2f
                     val pad = size.width / 2
+                    // From its highest point on it is in front.
+                    val leaping = leap()
+                    if (leaping != null && dive.value > leaping.turnsAt) return@drawWithContent drawContent()
                     clipRect(-pad, -pad, size.width + pad, below - (middle().y - size.height / 2)) {
                         this@drawWithContent.drawContent()
                     }
                 },
         )
 
-        if (isWanted) {
+        if (isWanted && !isLeaping) {
             Box(
                 Modifier
                     .size(SIZE, TOUCH_HEIGHT)
@@ -218,64 +273,34 @@ internal fun MascotLayer(
     }
 }
 
+private fun MascotState.take(reaction: MascotReaction) =
+    if (reaction.isBig) cheer(reaction.beats) else react(reaction.beats)
+
 /** Points its eyes to [at]. */
 @Composable
 private fun Looks(
     at: LooksAt,
     state: OverlayUiState,
     mascot: MascotState,
-    perch: MascotPerch,
     caret: () -> Offset?,
     middle: () -> Offset,
-    screenWidth: Float,
 ) {
-    // The wave goes on below a question and next to the writing, and it is there again afterwards.
-    val waveSince = remember(state::class) { System.nanoTime() }
     if (at == LooksAt.CARET) {
-        // Only the input bar knows what is written next to a running turn, but it moves the caret.
+        // Only the input bar knows what is written below an answer, but it moves the caret.
         val text = (state as? OverlayUiState.Editing)?.draftText ?: caret().toString()
         MascotReadsAlong(mascot, text, isWriting = true, caret)
         return
     }
-    val density = LocalDensity.current
-    LaunchedEffect(mascot, at, middle, screenWidth) {
-        when (at) {
-            LooksAt.YOU, LooksAt.CARET -> mascot.attention = null
-
-            LooksAt.TEXT -> {
-                val aside = with(density) { Offset(40.dp.toPx(), 120.dp.toPx()) }
-                mascot.attention = { middle() + aside }
-            }
-
-            LooksAt.WAVE -> {
-                val wave = TurnLook.shared.wave
-                val margin = with(density) { (WAVE_INSET + wave.radius.dp).toPx() }
-                val depth = with(density) { WAVE_DEPTH.toPx() }
-                var part by mutableFloatStateOf(waveAt(0L, wave.startMs, wave.crossingMs))
-                mascot.attention = {
-                    val y = (perch.edge ?: 0f) + depth
-                    Offset(lerp(margin, screenWidth - margin, part), y)
-                }
-                // Without animations the shape stands still.
-                if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
-                while (true) {
-                    // As eyes do it, in small steps: the springs make one movement of them.
-                    pause(WAVE_STEP_MS)
-                    mascot.wake()
-                    part = waveAt((System.nanoTime() - waveSince) / 1_000_000, wave.startMs, wave.crossingMs)
-                }
-            }
-        }
+    val aside = with(LocalDensity.current) { Offset(40.dp.toPx(), 120.dp.toPx()) }
+    LaunchedEffect(mascot, at, middle) {
+        mascot.attention = if (at == LooksAt.TEXT) ({ middle() + aside }) else null
     }
 }
-
-/** From the shape in the orb to a face. */
-internal val EyesOpen = listOf(Beat(Mood.ASLEEP, 170), Beat(Mood.HAPPY, 420))
 
 private val SIZE = 52.dp
 
 /** From the side: where the rounded edge of the input bar is already straight. */
-private val INSET = 68.dp
+internal val MASCOT_INSET = 68.dp
 private val TOUCH_HEIGHT = 48.dp
 
 /** How `Composer` shakes: in dp per second, and as late, as it is only then where it belongs. */
@@ -285,9 +310,15 @@ private const val BAR_ARRIVAL_MS = 520L
 /** For each dp to the side. */
 private const val SWAY_DEGREES = 1.5f
 
-private val WAVE_INSET = 28.dp
-private val WAVE_DEPTH = 68.dp
-private const val WAVE_STEP_MS = 120L
+/** How much longer it gets when it leaps, for each unit of its spring. */
+private const val STRETCH = 0.16f
 
-/** So long it looks at the answer. */
-private const val GLANCE_MS = 1_300L
+/** Between it and the edge at the highest point of a leap. */
+private val CLEAR = 14.dp
+private const val LEAP_MS = 640
+private const val CROUCH_MS = 130
+private const val EYES_CLOSE_AFTER_MS = 330L
+private const val EYES_CLOSE_MS = 170
+
+/** The drop has got to its edge with it then. */
+private const val LEAVES_DROP_AT = 0.9f

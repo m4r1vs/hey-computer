@@ -122,7 +122,8 @@ private fun Eyes(look: Offset, modifier: Modifier) {
 /**
  * One eye of the glyph, in its units: the left one is 0. The [pupil] and the [brows] go where it looks, by 1
  * at most. The expression comes from the brow, which goes up by [lift] and turns its inner end down by [frown]
- * degrees, and from how far the eye is [open].
+ * degrees, and from how far the eye is [open]. Below 1, the [lid] also closes over what is around the pupil,
+ * until nothing is left of the eye.
  */
 internal fun DrawScope.drawEye(
     eye: Int,
@@ -132,20 +133,27 @@ internal fun DrawScope.drawEye(
     open: Float,
     lift: Float = 0f,
     frown: Float = 0f,
+    lid: Float = 1f,
 ) {
+    if (lid <= 0f) return
     val center = EyeCenters[eye]
     val outwards = if (eye == 0) -1f else 1f
     // The brow on the side it looks to goes higher.
     val raised = (brows.x * outwards).coerceAtLeast(0f)
     val lowered = brows.y.coerceAtLeast(0f)
+    // The brow lies on the closed eye and is pushed up by it.
+    val closed = (1f - lid).coerceIn(0f, 1f)
+    val shown = (lid * 6f).coerceIn(0f, 1f)
     withTransform({
-        translate(brows.x * 24f, brows.y * 55f - raised * 50f - lift)
+        translate(brows.x * 24f, brows.y * 55f - raised * 50f - lift + closed * (center.y - BROW_HEIGHT))
         rotate(outwards * (raised * 7f - lowered * 5f - frown), Offset(center.x, BROW_HEIGHT))
-    }) { drawPath(brow, Ink) }
+    }) { drawPath(brow, Ink, alpha = shown) }
 
-    drawCircle(Ink, RING_RADIUS, center, style = Stroke(RING_WIDTH))
-    val at = center + pupil * PUPIL_REACH
-    scale(1f, open, at) { drawCircle(Ink, PUPIL_RADIUS, at) }
+    scale(1f, lid.coerceIn(0.02f, 1.15f), center) {
+        drawCircle(Ink, RING_RADIUS, center, alpha = shown, style = Stroke(RING_WIDTH))
+        val at = center + pupil * PUPIL_REACH
+        scale(1f, open, at) { drawCircle(Ink, PUPIL_RADIUS, at, alpha = shown) }
+    }
 }
 
 /** The brows of both eyes, for [drawEye]. */

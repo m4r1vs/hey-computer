@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
@@ -56,8 +57,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
+import io.github.m4r1vs.heycomputer.ui.components.Beat
 import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
+import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
 import kotlin.math.PI
@@ -86,10 +89,13 @@ internal class EdgeMorphState {
     /** Exact bounds of the destination conversation card (excluding composer), for picker morph. */
     var cardTarget by mutableStateOf<Rect?>(null)
 
-    /** Live bounds of the floating picker card, used as origin for flick wash and card morph. */
+    /** Live bounds of the whole picker, used as origin for flick wash. */
     var pickerBounds: Rect? = null
 
-    /** Frozen bounds of the floating picker when a conversation is selected. */
+    /** Live bounds of its cards by their index. The chosen one becomes the card of the conversation. */
+    val pickerCards = HashMap<Int, Rect>()
+
+    /** Frozen bounds of the card of the conversation that was selected. */
     var pickerOriginRect by mutableStateOf<Rect?>(null)
 
     /** Index of the conversation selected from the picker, kept vivid longer during the morph. */
@@ -378,7 +384,7 @@ internal class EdgeMorphState {
     fun beginPickerMorph(selectedIndex: Int) {
         springBackJob?.cancel()
         springBackJob = null
-        pickerOriginRect = pickerBounds
+        pickerOriginRect = pickerCards[selectedIndex] ?: pickerBounds
         selectedPickerIndex = selectedIndex
         leftViaPicker = true
         pickerMorphFinished = false
@@ -463,8 +469,6 @@ internal class EdgeMorphState {
 internal fun EdgeMorph(
     state: EdgeMorphState,
     mascot: MascotState,
-    /** Whether the shape in the orb is a face, with its eyes open. */
-    isAwake: Boolean,
     level: () -> Float,
     isListening: Boolean,
     onOpen: () -> Unit,
@@ -525,11 +529,17 @@ internal fun EdgeMorph(
         spring(dampingRatio = 0.6f, stiffness = 420f),
         label = "assistantLoudness",
     )
-    val awake by animateFloatAsState(if (isAwake) 1f else 0f, motion.fastEffectsSpec(), label = "orbAwake")
     LaunchedEffect(mascot, isListening) {
         if (isListening) mascot.bounds = { state.orbBounds ?: Rect.Zero }
     }
-    LaunchedEffect(mascot, isAwake) { if (isAwake) mascot.react(EyesOpen) }
+    // It is a shape that comes out of the edge, and there it opens its eyes.
+    LaunchedEffect(mascot) {
+        if (!isListening) return@LaunchedEffect
+        mascot.eyes.snapTo(0f)
+        snapshotFlow { state.out > EYES_OPEN_AT || state.isTouching }.first { it }
+        mascot.react(Wakes)
+        mascot.eyes.animateTo(1f, spring(dampingRatio = 0.5f, stiffness = 170f))
+    }
     val isSheetOpen = state.pickerEngaged && !state.inCancelZone
     val capsuleAnim = remember { Animatable(0f) }
     LaunchedEffect(isSheetOpen, state.isPickerMorphing) {
@@ -795,20 +805,14 @@ internal fun EdgeMorph(
                             },
                         Alignment.Center,
                     ) {
-                        ListeningShape(
-                            color = primaryGlow,
-                            onBeat = {
-                                if (isListening && !state.pickerEngaged) {
-                                    onBeat()
-                                    // The two change their shapes together, so that the tick belongs to both.
-                                    if (isAwake) mascot.beat()
-                                }
-                            },
-                            modifier = Modifier.size(44.dp).graphicsLayer { alpha = 1f - awake },
-                        )
-                        if (awake > 0f) {
-                            ComputerMascot(mascot, Modifier.size(ORB_FACE).graphicsLayer { alpha = awake })
+                        rememberBeatClock(BEAT_MS) {
+                            if (isListening && !state.pickerEngaged) {
+                                onBeat()
+                                // So that the tick belongs to what is seen.
+                                mascot.beat()
+                            }
                         }
+                        ComputerMascot(mascot, Modifier.size(ORB_FACE).progressSemantics())
                     }
                 }
             }
@@ -1006,7 +1010,7 @@ internal fun EdgeMorph(
                                 }
 
                                 OrbGestureResult.PickerSelectSearchConversations -> {
-                                    val origin = state.pickerBounds ?: state.orbBounds
+                                    val origin = state.pickerCards[SEARCH_CARD] ?: state.pickerBounds ?: state.orbBounds
                                     state.endTouchForFlick()
                                     scope.launch {
                                         state.startFlickExpand(origin) {
@@ -1088,8 +1092,12 @@ internal fun FlickExpandWash(state: EdgeMorphState, modifier: Modifier = Modifie
     }
 }
 
-/** Of the mascot in the orb, about as large as the shape that it takes the place of. */
-internal val ORB_FACE = 36.dp
+/** Of the mascot in the orb. */
+internal val ORB_FACE = 40.dp
+
+private val Wakes = listOf(Beat(Mood.HAPPY, 620))
+private const val EYES_OPEN_AT = 0.86f
+private const val BEAT_MS = 650L
 
 /** Shared resting vertical center of the side-key orb for both [EdgeMorph] and [ConversationPicker]. */
 internal fun orbCenterDp(maxWidth: Dp, maxHeight: Dp): Dp =

@@ -77,12 +77,14 @@ internal class QuestionPlan(shown: PendingQuestion? = null) {
 }
 
 /**
- * The questions of a turn that have an answer. The server lists one only once the turn is loaded anew,
- * so until then it comes from [answeredHere].
+ * The [notes] of a turn with the answers to its questions. The server lists one only once the turn is loaded
+ * anew, so until then it comes from [answeredHere].
  */
-internal fun settledQuestions(notes: List<StatusNote>, answeredHere: List<StatusNote> = emptyList()): List<StatusNote> {
-    val listed = notes.filter(StatusNote::isSettledQuestion)
-    return listed + answeredHere.filter { own -> listed.none { it.text == own.text } }
+internal fun withAnswers(notes: List<StatusNote>, answeredHere: List<StatusNote>): List<StatusNote> {
+    val known = notes.filter(StatusNote::isSettledQuestion).map(StatusNote::text)
+    val own = answeredHere.filter { it.text !in known }
+    val asked = own.map(StatusNote::text)
+    return notes.filterNot { it.kind == StatusNoteKind.QUESTION && it.answer.isNullOrBlank() && it.text in asked } + own
 }
 
 internal val StatusNote.isSettledQuestion: Boolean

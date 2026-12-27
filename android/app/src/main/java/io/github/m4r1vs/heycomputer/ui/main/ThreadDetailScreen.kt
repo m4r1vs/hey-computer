@@ -84,17 +84,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
-import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
+import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
-import io.github.m4r1vs.heycomputer.ui.components.SettledQuestions
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
-import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
+import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
@@ -684,7 +683,7 @@ private fun TurnItem(
     }
 }
 
-/** What the turn did, and below it what it asked. */
+/** What the turn did and asked. */
 @Composable
 private fun Steps(
     notes: List<StatusNote>,
@@ -692,11 +691,7 @@ private fun Steps(
     current: String? = null,
     answeredHere: List<StatusNote> = emptyList(),
 ) {
-    if (notes.isEmpty() && !isRunning && answeredHere.isEmpty()) return
-    Column {
-        TurnSteps(notes = notes.filterNot(StatusNote::isSettledQuestion), isRunning = isRunning, current = current)
-        SettledQuestions(notes, answeredHere = answeredHere)
-    }
+    TurnSteps(withAnswers(notes, answeredHere), isRunning = isRunning, current = current)
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

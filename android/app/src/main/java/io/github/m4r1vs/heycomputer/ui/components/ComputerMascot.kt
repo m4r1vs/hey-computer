@@ -32,9 +32,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.util.lerp
@@ -103,6 +106,9 @@ internal class MascotState(
     private var isBumped by mutableStateOf(false)
     private var reaction by mutableStateOf<Beat?>(null)
     private var glance by mutableStateOf(Offset.Zero)
+
+    /** How far its eyes are open. At 0 there is no face, only a shape. */
+    val eyes = Animatable(1f)
 
     /** Goes up with everything that happens. */
     private var news by mutableIntStateOf(0)
@@ -196,7 +202,7 @@ internal class MascotState(
     }
 
     /** The next shape, along with a beat of something else. */
-    fun beat() = changeShape(CalmShapes)
+    fun beat() = changeShape(LivelyShapes)
 
     fun greet() = react(Reactions.Greeting)
 
@@ -346,7 +352,14 @@ internal fun MascotReadsAlong(mascot: MascotState, text: String, isWriting: Bool
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, isAwake: Boolean = true) {
+internal fun ComputerMascot(
+    state: MascotState,
+    modifier: Modifier = Modifier,
+    isAwake: Boolean = true,
+    /** Another color, by how much of it. */
+    tint: Color = Color.Unspecified,
+    tinted: () -> Float = { 0f },
+) {
     val motion = MaterialTheme.motionScheme
     // The look goes ahead and the brows come late. In between, the whole face leans after the look.
     val pupils = follow(Offset.VectorConverter, PupilSpring) { state.gaze.point }
@@ -424,7 +437,7 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, i
             val dent = 0.09f * press.value * (state.pressPoint.getDistance() * 2f).coerceIn(0f, 1f)
             rotate(spin) {
                 body.toPath(path, center, unit, dent, (pushedDegrees - spin) / DEGREES)
-                drawPath(path, color)
+                drawPath(path, if (tint.isSpecified) lerp(color, tint, tinted().coerceIn(0f, 1f)) else color)
             }
         }
 
@@ -452,6 +465,7 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, i
                     open = (open.value * blink.value).coerceIn(0.05f, 1.1f),
                     lift = (if (eye == 0) liftLeft.value else liftRight.value) + 60f * loudness.value,
                     frown = frown.value,
+                    lid = state.eyes.value,
                 )
             }
         }
@@ -570,6 +584,17 @@ private val Outlines = HashMap<RoundedPolygon, FloatArray>()
 /** Nearly round, for the time in which nothing happens. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val CalmShapes = listOf(MaterialShapes.Cookie9Sided, MaterialShapes.Cookie12Sided, MaterialShapes.Cookie7Sided)
+
+/** For each beat of listening another one, and all of them with room for the eyes. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+private val LivelyShapes = listOf(
+    MaterialShapes.Cookie9Sided,
+    MaterialShapes.Pentagon,
+    MaterialShapes.Sunny,
+    MaterialShapes.Cookie6Sided,
+    MaterialShapes.Cookie12Sided,
+    MaterialShapes.Cookie7Sided,
+)
 
 /** Each clearly another one than the last, and still round enough for the eyes to stay inside. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

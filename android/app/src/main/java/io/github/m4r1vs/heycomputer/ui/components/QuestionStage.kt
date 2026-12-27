@@ -3,7 +3,9 @@ package io.github.m4r1vs.heycomputer.ui.components
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -75,6 +77,14 @@ internal class QuestionStage(
     val tint: Sprung = Animatable(if (question == null) 0f else 1f)
     val hop: Sprung = Animatable(0f)
 
+    /** Drops that something threw up, from 0 to 1, and where across the wave. */
+    val spray: Sprung = Animatable(1f)
+    var sprayAt = 0f
+        private set
+
+    /** Where the shape is across the wave, for the next one. */
+    var shapeAt = 0f
+
     /** From the height of the card before to that of the next one, which takes its place. */
     val swap: Sprung = Animatable(1f)
     var heightBefore = 0
@@ -135,6 +145,18 @@ internal class QuestionStage(
     fun hop() {
         if (card != null) return
         scope.launch { hop.animateTo(0f, spring(Look.jump.damping, Look.jump.stiffness), Look.jump.velocity) }
+    }
+
+    /** The shape falls into the water, goes under and comes up again. */
+    fun splash() {
+        if (card != null) return
+        sprayAt = shapeAt
+        scope.launch {
+            spray.snapTo(0f)
+            spray.animateTo(1f, tween(SPRAY_MS, easing = LinearEasing))
+        }
+        scope.launch { hop.animateTo(0f, spring(0.28f, 260f), -Look.jump.velocity) }
+        scope.launch { swell.animateTo(1f, spring(0.22f, 90f), SPLASH) }
     }
 
     /** The host says that it is sending, or takes the question away, a moment after it got the answer. */
@@ -266,6 +288,10 @@ internal class QuestionStage(
         /** When the next question is there already. */
         const val CONFIRM_SHORT_MS = 280L
         const val GRACE_MS = 150L
+        const val SPRAY_MS = 520
+
+        /** How fast the waves get higher. */
+        const val SPLASH = 11f
     }
 }
 

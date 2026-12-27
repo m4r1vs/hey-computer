@@ -22,10 +22,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
-import io.github.m4r1vs.heycomputer.ui.components.SettledQuestions
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
-import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
+import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
+import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
@@ -38,6 +38,7 @@ internal fun StreamingCard(
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     haptics: HapticsPlayer,
+    swimmer: WaveSwimmer,
     modifier: Modifier = Modifier,
 ) {
     val answeredHere = remember(state.turnId) { mutableStateListOf<StatusNote>() }
@@ -65,6 +66,7 @@ internal fun StreamingCard(
             isSubmitting = state.isSubmittingAnswer,
             error = state.answerError,
             cleared = state.clearedQuestion,
+            swimmer = swimmer,
             onAnswer = onAnswerQuestion,
             onAnswered = { question, answer ->
                 answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, question, answer)
@@ -73,12 +75,11 @@ internal fun StreamingCard(
 
         Column(Modifier.padding(start = SIDE, end = SIDE, top = 6.dp)) {
             TurnSteps(
-                notes = state.statusNotes.filterNot(StatusNote::isSettledQuestion),
+                notes = withAnswers(state.statusNotes, answeredHere),
                 isRunning = true,
                 current = state.progressStatus,
                 maxListHeight = STEPS_HEIGHT,
             )
-            SettledQuestions(state.statusNotes, answeredHere = answeredHere)
         }
 
         if (state.streamedMarkdown.isNotEmpty()) {

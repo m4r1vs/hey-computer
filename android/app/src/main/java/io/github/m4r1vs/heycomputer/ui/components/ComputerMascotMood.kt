@@ -57,11 +57,7 @@ internal object Reactions {
     /** A bump from the side of whoever wants something else, which it takes kindly: go on, then. */
     val Nudged = listOf(Beat(Mood.SURPRISED, 480)) + Nod
 
-    /** Short, because the question itself is what matters. */
-    val PerkUp = listOf(Beat(Mood.SURPRISED, 380))
     val Surprise = listOf(Beat(Mood.SURPRISED, 1_100))
-
-    val Sorry = listOf(Beat(Mood.RUEFUL, 1_800))
 
     /** It holds on, and wonders what that was about. */
     val Rattled = listOf(Beat(Mood.BRACED, 380), Beat(Mood.PUZZLED, 1_000))

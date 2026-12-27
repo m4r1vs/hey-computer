@@ -6,7 +6,7 @@ import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.Reactions
 
 /** What the mascot is about in a state of the overlay. */
-internal data class MascotCue(val mood: Mood, val looksAt: LooksAt, val stance: Stance)
+internal data class MascotCue(val mood: Mood, val looksAt: LooksAt)
 
 internal enum class LooksAt {
     YOU,
@@ -14,80 +14,59 @@ internal enum class LooksAt {
     /** Where the writing goes on in the input bar. */
     CARET,
 
-    /** The shape that rolls along the thinking wave. */
-    WAVE,
-
     /** The text of the card below it. */
     TEXT,
 }
 
-internal enum class Stance {
-    /** The whole face is above the edge. */
-    UP,
-
-    /** Only as much as it needs to look over it. */
-    LOW,
-
-    /** One glance, and then it leaves the stage to the answer. */
-    LEAVING,
-}
-
 internal val OverlayUiState.mascotCue: MascotCue
     get() = when (this) {
-        OverlayUiState.NotEnrolled -> MascotCue(Mood.CALM, LooksAt.YOU, Stance.UP)
+        OverlayUiState.NotEnrolled -> MascotCue(Mood.CALM, LooksAt.YOU)
 
-        OverlayUiState.PermissionNeeded -> MascotCue(Mood.ASKING, LooksAt.YOU, Stance.UP)
+        OverlayUiState.PermissionNeeded -> MascotCue(Mood.ASKING, LooksAt.YOU)
 
-        is OverlayUiState.ModelDownloading -> MascotCue(Mood.CALM, LooksAt.YOU, Stance.UP)
+        is OverlayUiState.ModelDownloading -> MascotCue(Mood.CALM, LooksAt.YOU)
 
-        is OverlayUiState.Listening -> MascotCue(Mood.LISTENING, LooksAt.YOU, Stance.UP)
+        is OverlayUiState.Listening -> MascotCue(Mood.LISTENING, LooksAt.YOU)
 
-        is OverlayUiState.Editing -> MascotCue(Mood.READING, LooksAt.CARET, Stance.UP)
+        is OverlayUiState.Editing -> MascotCue(Mood.READING, LooksAt.CARET)
 
-        is OverlayUiState.Streaming -> when {
-            isAsking -> MascotCue(Mood.ASKING, LooksAt.YOU, Stance.UP)
-            isCancelling -> MascotCue(Mood.CALM, LooksAt.YOU, Stance.UP)
-            streamedMarkdown.isNotEmpty() -> MascotCue(Mood.READING, LooksAt.TEXT, Stance.LOW)
-            else -> MascotCue(Mood.CALM, LooksAt.WAVE, Stance.UP)
-        }
+        // Only on its way: it is in the wave then.
+        is OverlayUiState.Streaming -> MascotCue(Mood.CALM, LooksAt.YOU)
 
         is OverlayUiState.Completed -> if (errorDetail != null) {
-            MascotCue(Mood.RUEFUL, LooksAt.YOU, Stance.UP)
+            MascotCue(Mood.RUEFUL, LooksAt.YOU)
         } else {
-            MascotCue(Mood.READING, LooksAt.TEXT, Stance.LEAVING)
+            MascotCue(Mood.READING, LooksAt.TEXT)
         }
 
         is OverlayUiState.LocalActionConfirmed ->
-            MascotCue(if (isError) Mood.RUEFUL else Mood.HAPPY, LooksAt.YOU, Stance.UP)
+            MascotCue(if (isError) Mood.RUEFUL else Mood.HAPPY, LooksAt.YOU)
 
-        is OverlayUiState.Error -> MascotCue(Mood.RUEFUL, LooksAt.YOU, Stance.UP)
+        is OverlayUiState.Error -> MascotCue(Mood.RUEFUL, LooksAt.YOU)
     }
 
-/** The same, but while Computer works and someone [isWriting] in the input bar, its eyes are on that. */
+/** The same, but while someone [isWriting] below an answer, its eyes are on that. */
 internal fun OverlayUiState.mascotCue(isWriting: Boolean): MascotCue {
-    val isNudging = isWriting && this is OverlayUiState.Streaming && !isAsking && !isCancelling
-    return if (isNudging) MascotCue(Mood.READING, LooksAt.CARET, Stance.UP) else mascotCue
+    val goesOn = isWriting && this is OverlayUiState.Completed && errorDetail == null
+    return if (goesOn) MascotCue(Mood.READING, LooksAt.CARET) else mascotCue
 }
 
+/**
+ * Whether it is the shape on the thinking wave, for as long as there is one: also next to an answer that is still
+ * being written. So the card of a question is itself, too.
+ */
+internal val OverlayUiState.isInTheWave: Boolean get() = this is OverlayUiState.Streaming
+
 /** It does not come to an answer that it was not there for, such as one of an older conversation. */
-internal fun staysFor(cue: MascotCue, before: OverlayUiState?): Boolean =
-    cue.stance != Stance.LEAVING || before is OverlayUiState.Streaming
+internal fun OverlayUiState.hasMascot(before: OverlayUiState?): Boolean =
+    this !is OverlayUiState.Completed || errorDetail != null || before is OverlayUiState.Streaming
 
 /** How it takes the news that [now] is, or null if it just goes on. */
 internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotReaction? = when {
     before == null -> null
 
-    before is OverlayUiState.Streaming && now is OverlayUiState.Streaming && now.nudges(before) -> MascotReaction.NUDGED
-
-    // The question is still there, but the answer got lost.
-    now is OverlayUiState.Streaming && now.isAsking && now.answerError != null && !before.isAsking ->
-        MascotReaction.SORRY
-
-    now is OverlayUiState.Streaming && now.isAsking && !before.isAsking -> MascotReaction.PERK_UP
-
-    // It got what it was waiting for.
-    before.isAsking && now is OverlayUiState.Streaming && !now.isAsking && !now.isCancelling -> MascotReaction.NOD
-    now is OverlayUiState.Streaming && before.isInput -> MascotReaction.NOD
+    now is OverlayUiState.Streaming ->
+        MascotReaction.NUDGED.takeIf { before is OverlayUiState.Streaming && now.nudges(before) }
 
     now is OverlayUiState.Completed && now.errorDetail == null && before is OverlayUiState.Streaming ->
         MascotReaction.NOD
@@ -106,13 +85,5 @@ private fun OverlayUiState.Streaming.nudges(running: OverlayUiState.Streaming): 
 internal enum class MascotReaction(val beats: List<Beat>, val isBig: Boolean) {
     NOD(Reactions.Nod, isBig = false),
     NUDGED(Reactions.Nudged, isBig = false),
-    SORRY(Reactions.Sorry, isBig = false),
-    PERK_UP(Reactions.PerkUp, isBig = true),
     CHEER(Reactions.Cheer, isBig = true),
 }
-
-private val OverlayUiState.isAsking: Boolean
-    get() = this is OverlayUiState.Streaming && pendingQuestion != null && !isSubmittingAnswer && !isCancelling
-
-private val OverlayUiState.isInput: Boolean
-    get() = this is OverlayUiState.Listening || this is OverlayUiState.Editing || this is OverlayUiState.Completed

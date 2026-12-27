@@ -1,17 +1,12 @@
 package io.github.m4r1vs.heycomputer.ui.overlay
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,13 +27,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PriorityHigh
+import androidx.compose.material.icons.rounded.QuestionMark
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,17 +49,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
@@ -74,8 +70,8 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 /**
- * Floating conversation picker that blooms leftward from the side-key orb while the user scrubs
- * vertically along the right thumb lane. Driven purely by [EdgeMorphState] so a single continuous
+ * The conversations as cards that float on their own, like the notifications of the phone. They come out of
+ * the side-key orb one after the other while the user scrubs vertically along the right thumb lane. Driven purely by [EdgeMorphState] so a single continuous
  * thumb gesture selects a thread, jumps to conversation search at the bottom, or slides back to
  * the right bezel to cancel.
  */
@@ -131,7 +127,7 @@ internal fun ConversationPicker(
     val focusedTarget = state.pickerTarget
     val focusedConversation = (focusedTarget as? PickerTarget.Item)?.let { conversations.getOrNull(it.index) }
     val focusedNeedsAttention = focusedConversation != null &&
-        (focusedConversation.hasPendingQuestion || focusedConversation.status == TurnStatus.NEEDS_ATTENTION)
+        focusedConversation.needsAttention
     val hasFocus = focusedTarget != PickerTarget.None && !state.inCancelZone
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -152,24 +148,19 @@ internal fun ConversationPicker(
         val maxTopPx = (containerHeightPx - bottomInsetPx - marginPx - pickerHeightPx)
             .coerceAtLeast(minTopPx)
         val clampedTopPx = (orbCenterY - headerOffsetPx).coerceIn(minTopPx, maxTopPx)
-        val anchorFraction = if (pickerHeightPx > 0) {
-            ((orbCenterY - clampedTopPx) / pickerHeightPx).coerceIn(0.12f, 0.88f)
-        } else {
-            0.22f
-        }
 
         val rawBeadY = when (focusedTarget) {
-            PickerTarget.SearchConversations -> rowOffsets[SEARCH_ROW_KEY]?.let {
+            PickerTarget.SearchConversations -> rowOffsets[SEARCH_CARD]?.let {
                 clampedTopPx + cardTopPadPx + it - scrollState.value
             } ?: if (pickerHeightPx > 0) {
                 clampedTopPx + pickerHeightPx - with(density) { 28.dp.toPx() }
             } else {
-                orbCenterY + conversations.size * with(density) { 48.dp.toPx() }
+                orbCenterY + conversations.size * with(density) { CARD_PITCH.toPx() }
             }
 
             is PickerTarget.Item -> rowOffsets[focusedTarget.index]?.let {
                 clampedTopPx + cardTopPadPx + it - scrollState.value
-            } ?: (orbCenterY + focusedTarget.index * with(density) { 48.dp.toPx() })
+            } ?: (orbCenterY + focusedTarget.index * with(density) { CARD_PITCH.toPx() })
 
             PickerTarget.None -> orbCenterY
         }
@@ -190,328 +181,247 @@ internal fun ConversationPicker(
             }
         }
 
+        // More of them than fit are only to be reached by the thumb that scrubs.
+        val focusedRow = when (focusedTarget) {
+            is PickerTarget.Item -> focusedTarget.index
+            PickerTarget.SearchConversations -> SEARCH_CARD
+            PickerTarget.None -> null
+        }
+        LaunchedEffect(focusedRow, scrollState.maxValue) {
+            val center = focusedRow?.let(rowOffsets::get) ?: return@LaunchedEffect
+            if (scrollState.maxValue in 1..<Int.MAX_VALUE) {
+                scrollState.animateScrollTo((center - scrollState.viewportSize / 2f).roundToInt().coerceAtLeast(0))
+            }
+        }
+
         val morphT = state.flowed.coerceIn(0f, 1f)
-        val morphRect = state.currentPickerMorphRect
+        val othersAlpha = if (isMorphingToCard) 1f - morphT.within(0f, 0.24f) else 1f
+        if (othersAlpha > 0.005f) {
+            val count = conversations.size.coerceAtLeast(1)
 
-        if (isMorphingToCard && morphRect != null) {
-            // Single shared card shell morphing smoothly from the floating picker bounds straight
-            // into the overlay conversation card bounds while picker rows dissolve out.
-            val widthDp = with(density) { morphRect.width.coerceAtLeast(1f).toDp() }
-            val heightDp = with(density) { morphRect.height.coerceAtLeast(1f).toDp() }
-            val borderAlpha = 0.35f * (1f - morphT.within(0f, 0.45f))
-            val unfocusedAlpha = 1f - morphT.within(0f, 0.24f)
-            val selectedAlpha = 1f - morphT.within(0.10f, 0.42f)
-            val selectedLiftPx = with(density) { (-10.dp).toPx() } * morphT.within(0f, 0.42f)
-
-            Surface(
-                modifier = Modifier
-                    .offset { IntOffset(morphRect.left.roundToInt(), morphRect.top.roundToInt()) }
-                    .size(width = widthDp, height = heightDp),
-                shape = ShapeDefaults.ExtraLarge,
-                color = colors.surfaceContainerHigh,
-                shadowElevation = lerp(8.dp, 6.dp, morphT),
-                border = if (borderAlpha > 0.005f) {
-                    BorderStroke(1.dp, colors.outlineVariant.copy(alpha = borderAlpha))
-                } else {
-                    null
-                },
-            ) {
-                if (selectedAlpha > 0.005f) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(CARD_PADDING),
-                    ) {
-                        conversations.forEachIndexed { index, item ->
-                            val isSelected = index == state.selectedPickerIndex
-                            PickerConversationRow(
-                                item = item,
-                                isFocused = isSelected,
-                                modifier = Modifier.graphicsLayer {
-                                    alpha = if (isSelected) selectedAlpha else unfocusedAlpha
-                                    if (isSelected) translationY = selectedLiftPx
-                                },
-                            )
-                        }
-
-                        HorizontalDivider(
-                            modifier = Modifier
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                                .graphicsLayer { alpha = unfocusedAlpha },
-                            thickness = Dp.Hairline,
-                            color = colors.outlineVariant.copy(alpha = 0.30f),
-                        )
-
-                        SearchConversationsRow(
-                            isFocused = false,
-                            modifier = Modifier.graphicsLayer { alpha = unfocusedAlpha },
-                        )
+            /** Out of the edge, the one at the orb first. */
+            fun Modifier.floating(row: Int, place: Int, isFocused: Boolean) = this
+                .onGloballyPositioned { coords ->
+                    val center = coords.positionInParent().y + coords.size.height / 2f
+                    val prev = rowOffsets[row]
+                    if (prev == null || abs(prev - center) > 0.5f) rowOffsets[row] = center
+                    state.pickerCards[row] = coords.boundsInRoot()
+                }
+                .graphicsLayer {
+                    val late = LAG * place / count
+                    val out = if (isMorphingToCard) {
+                        1f
+                    } else {
+                        // Those that are there already still swing along at the end.
+                        ((bloom - late) / (1f - LAG)).coerceIn(0f, 1f) + (bloom - 1f).coerceIn(0f, 0.06f)
+                    }
+                    val hidden = 1f - out.coerceAtMost(1f)
+                    val scale = lerp(0.8f, lerp(1f, 0.985f, tug), out)
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = TransformOrigin(1f, 0.5f)
+                    translationX = lerp(tug * 14.dp.toPx(), 56.dp.toPx(), hidden) +
+                        // The others make room for the one that was chosen.
+                        (1f - othersAlpha) * 40.dp.toPx()
+                    alpha = when {
+                        !isMorphingToCard -> out.coerceIn(0f, 1f)
+                        isFocused -> 0f
+                        else -> othersAlpha
                     }
                 }
-            }
-        } else {
-            // Main floating conversation sheet positioned beside the right thumb lane.
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 72.dp)
+                    // The shadows are within it.
+                    .padding(start = 16.dp - CARD_PADDING, end = 72.dp - CARD_PADDING)
                     .offset { IntOffset(0, clampedTopPx.roundToInt()) }
                     .onSizeChanged { pickerHeightPx = it.height }
-                    .onGloballyPositioned { state.pickerBounds = it.boundsInRoot() }
-                    .graphicsLayer {
-                        val clampedBloom = bloom.coerceIn(0f, 1.06f)
-                        val collapseT = 1f - clampedBloom.coerceAtMost(1f)
-                        val openScale = lerp(1f, 0.985f, tug)
-                        val scale = lerp(0.72f, openScale, clampedBloom)
-                        scaleX = scale
-                        scaleY = scale
-                        transformOrigin = TransformOrigin(1f, anchorFraction)
-                        translationX = lerp(tug * 14.dp.toPx(), 42.dp.toPx(), collapseT)
-                        alpha = clampedBloom.coerceIn(0f, 1f)
-                        compositingStrategy = CompositingStrategy.ModulateAlpha
-                    },
+                    .onGloballyPositioned { state.pickerBounds = it.boundsInRoot() },
             ) {
-                Surface(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = availableHeightDp),
-                    shape = ShapeDefaults.ExtraLarge,
-                    color = colors.surfaceContainerHigh,
-                    shadowElevation = 8.dp,
-                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.35f)),
+                        .heightIn(max = availableHeightDp)
+                        .verticalScroll(scrollState)
+                        .padding(CARD_PADDING),
+                    verticalArrangement = Arrangement.spacedBy(CARD_GAP),
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(scrollState)
-                            .padding(CARD_PADDING),
-                    ) {
-                        when {
-                            conversations.isEmpty() && isLoading -> PickerLoadingRow()
-                            conversations.isEmpty() -> PickerEmptyRow()
-                            else -> {
-                                conversations.forEachIndexed { index, item ->
-                                    PickerConversationRow(
-                                        item = item,
-                                        isFocused = !state.inCancelZone &&
-                                            focusedTarget == PickerTarget.Item(index),
-                                        modifier = Modifier.onGloballyPositioned { coords ->
-                                            val center = coords.positionInParent().y + coords.size.height / 2f
-                                            val prev = rowOffsets[index]
-                                            if (prev == null || abs(prev - center) > 0.5f) {
-                                                rowOffsets[index] = center
-                                            }
-                                        },
-                                    )
-                                }
+                    when {
+                        conversations.isEmpty() && isLoading -> FloatingCard(Modifier.floating(0, 0, false)) { PickerLoadingRow() }
+                        conversations.isEmpty() -> FloatingCard(Modifier.floating(0, 0, false)) { PickerEmptyRow() }
+                        else -> conversations.forEachIndexed { index, item ->
+                            val isFocused = if (isMorphingToCard) {
+                                index == state.selectedPickerIndex
+                            } else {
+                                !state.inCancelZone && focusedTarget == PickerTarget.Item(index)
                             }
+                            PickerConversationCard(
+                                item = item,
+                                isFocused = isFocused,
+                                modifier = Modifier.floating(index, index, isFocused),
+                            )
                         }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            thickness = Dp.Hairline,
-                            color = colors.outlineVariant.copy(alpha = 0.30f),
-                        )
-
-                        SearchConversationsRow(
-                            isFocused = !state.inCancelZone && focusedTarget == PickerTarget.SearchConversations,
-                            modifier = Modifier.onGloballyPositioned { coords ->
-                                val center = coords.positionInParent().y + coords.size.height / 2f
-                                val prev = rowOffsets[SEARCH_ROW_KEY]
-                                if (prev == null || abs(prev - center) > 0.5f) {
-                                    rowOffsets[SEARCH_ROW_KEY] = center
-                                }
-                            },
-                        )
                     }
+                    SearchConversationsCard(
+                        isFocused = !isMorphingToCard && !state.inCancelZone &&
+                            focusedTarget == PickerTarget.SearchConversations,
+                        modifier = Modifier.floating(SEARCH_CARD, count, false),
+                    )
+                }
+            }
+        }
+
+        val morphRect = state.currentPickerMorphRect
+        val chosen = conversations.getOrNull(state.selectedPickerIndex)
+        if (isMorphingToCard && morphRect != null && chosen != null) {
+            // The card that was chosen grows into that of the conversation.
+            val needsAttention = chosen.needsAttention
+            Surface(
+                modifier = Modifier
+                    .offset { IntOffset(morphRect.left.roundToInt(), morphRect.top.roundToInt()) }
+                    .size(
+                        width = with(density) { morphRect.width.coerceAtLeast(1f).toDp() },
+                        height = with(density) { morphRect.height.coerceAtLeast(1f).toDp() },
+                    ),
+                shape = RoundedCornerShape(lerp(CARD_CORNER, 28.dp, morphT)),
+                color = lerp(
+                    if (needsAttention) colors.tertiaryContainer else colors.primaryContainer,
+                    colors.surfaceContainerHigh,
+                    morphT.within(0.05f, 0.5f),
+                ),
+                shadowElevation = 6.dp,
+            ) {
+                val textAlpha = 1f - morphT.within(0.10f, 0.42f)
+                if (textAlpha > 0.005f) {
+                    PickerConversation(chosen, isFocused = true, Modifier.graphicsLayer { alpha = textAlpha })
                 }
             }
         }
     }
 }
 
+@Composable
+private fun FloatingCard(
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    shape: Shape = RoundedCornerShape(CARD_CORNER),
+    content: @Composable () -> Unit,
+) = Surface(modifier.fillMaxWidth(), shape = shape, color = color, shadowElevation = 6.dp, content = content)
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun SearchConversationsRow(
-    isFocused: Boolean,
-    modifier: Modifier = Modifier,
-) {
+private fun SearchConversationsCard(isFocused: Boolean, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
-    val containerColor by animateColorAsState(
-        targetValue = if (isFocused) colors.primaryContainer else Color.Transparent,
+    val container by animateColorAsState(
+        targetValue = if (isFocused) colors.primaryContainer else colors.surfaceContainerHigh,
         animationSpec = motion.fastEffectsSpec(),
         label = "searchConversationsBg",
     )
-    val contentColor by animateColorAsState(
+    val content by animateColorAsState(
         targetValue = if (isFocused) colors.onPrimaryContainer else colors.onSurface,
         animationSpec = motion.fastEffectsSpec(),
         label = "searchConversationsFg",
     )
-    val iconColor by animateColorAsState(
-        targetValue = if (isFocused) colors.onPrimaryContainer else colors.onSurfaceVariant,
-        animationSpec = motion.fastEffectsSpec(),
-        label = "searchConversationsIcon",
-    )
-
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = PICKER_ROW_SHAPE,
-        color = containerColor,
-    ) {
+    FloatingCard(modifier, container, CircleShape) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Search,
-                contentDescription = null,
-                tint = iconColor,
-                modifier = Modifier.size(16.dp),
-            )
+            Icon(Icons.Rounded.Search, contentDescription = null, Modifier.size(20.dp), tint = content)
             Text(
                 text = "Search conversations",
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                color = contentColor,
+                style = MaterialTheme.typography.titleSmall,
+                color = content,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
         }
     }
 }
 
+private val PickerConversation.needsAttention: Boolean
+    get() = hasPendingQuestion || status == TurnStatus.NEEDS_ATTENTION
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun PickerConversationRow(
-    item: PickerConversation,
-    isFocused: Boolean,
-    modifier: Modifier = Modifier,
-) {
+private fun PickerConversationCard(item: PickerConversation, isFocused: Boolean, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val container by animateColorAsState(
+        targetValue = when {
+            isFocused && item.needsAttention -> colors.tertiaryContainer
+            isFocused -> colors.primaryContainer
+            else -> colors.surfaceContainerHigh
+        },
+        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+        label = "pickerCardBg",
+    )
+    FloatingCard(modifier, container) { PickerConversation(item, isFocused) }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun PickerConversation(item: PickerConversation, isFocused: Boolean, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
-    val needsAttention = item.hasPendingQuestion || item.status == TurnStatus.NEEDS_ATTENTION
-
-    val containerColor by animateColorAsState(
-        targetValue = when {
-            isFocused && needsAttention -> colors.tertiaryContainer
-            isFocused -> colors.primaryContainer
-            else -> Color.Transparent
-        },
+    val type = MaterialTheme.typography
+    val onContainer = if (item.needsAttention) colors.onTertiaryContainer else colors.onPrimaryContainer
+    val title by animateColorAsState(
+        targetValue = if (isFocused) onContainer else colors.onSurface,
         animationSpec = motion.fastEffectsSpec(),
-        label = "pickerRowBg",
+        label = "pickerCardTitle",
     )
-    val titleColor by animateColorAsState(
-        targetValue = when {
-            isFocused && needsAttention -> colors.onTertiaryContainer
-            isFocused -> colors.onPrimaryContainer
-            else -> colors.onSurface
-        },
+    val text by animateColorAsState(
+        targetValue = if (isFocused) onContainer.copy(alpha = 0.84f) else colors.onSurfaceVariant,
         animationSpec = motion.fastEffectsSpec(),
-        label = "pickerRowTitle",
+        label = "pickerCardText",
     )
-    val metaColor by animateColorAsState(
-        targetValue = when {
-            isFocused && needsAttention -> colors.onTertiaryContainer.copy(alpha = 0.84f)
-            isFocused -> colors.onPrimaryContainer.copy(alpha = 0.84f)
-            else -> colors.onSurfaceVariant
-        },
-        animationSpec = motion.fastEffectsSpec(),
-        label = "pickerRowMeta",
-    )
-
-    val dotColor = when {
-        isFocused && needsAttention -> colors.onTertiaryContainer
-        isFocused -> colors.onPrimaryContainer
-        needsAttention -> colors.tertiary
-        item.isActive && item.status == TurnStatus.RUNNING -> colors.primary
-        item.errorPreview != null -> colors.error
-        else -> colors.onSurfaceVariant.copy(alpha = 0.40f)
-    }
-
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = PICKER_ROW_SHAPE,
-        color = containerColor,
+    Row(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier.size(16.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .background(dotColor, CircleShape),
-                    )
-                }
+        PickerMark(item, Modifier.padding(top = 2.dp).size(32.dp))
+        Column(Modifier.weight(1f).animateContentSize(motion.fastSpatialSpec())) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = item.title,
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = titleColor,
+                    style = type.titleSmall,
+                    color = title,
                     maxLines = if (isFocused) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).alignByBaseline(),
                 )
-                if (item.hasPendingQuestion) {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isFocused) {
-                            colors.onTertiaryContainer.copy(alpha = 0.14f)
-                        } else {
-                            colors.tertiaryContainer
-                        },
-                    ) {
-                        Text(
-                            text = "Reply?",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.onTertiaryContainer,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
-                } else if (item.ageOrElapsed.isNotBlank()) {
-                    Text(
-                        text = item.ageOrElapsed,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = metaColor,
-                        maxLines = 1,
-                    )
+                if (item.ageOrElapsed.isNotBlank()) {
+                    Text(item.ageOrElapsed, Modifier.alignByBaseline(), text, style = type.labelSmall, maxLines = 1)
                 }
             }
-
-            AnimatedVisibility(
-                visible = isFocused && item.subtitle.isNotBlank(),
-                enter = fadeIn(motion.fastEffectsSpec()) + expandVertically(motion.fastSpatialSpec()),
-                exit = fadeOut(motion.fastEffectsSpec()) + shrinkVertically(motion.fastSpatialSpec()),
-            ) {
+            if (item.subtitle.isNotBlank()) {
                 Text(
                     text = item.subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = metaColor,
-                    maxLines = 2,
+                    style = type.bodySmall,
+                    color = text,
+                    maxLines = if (isFocused) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 24.dp, top = 4.dp),
                 )
             }
         }
+    }
+}
+
+/** Where a notification has the icon of its app: what the conversation is up to. */
+@Composable
+private fun PickerMark(item: PickerConversation, modifier: Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val (icon, container, content) = when {
+        item.needsAttention -> Triple(Icons.Rounded.QuestionMark, colors.tertiary, colors.onTertiary)
+        item.isActive -> Triple(Icons.Rounded.MoreHoriz, colors.primary, colors.onPrimary)
+        item.errorPreview != null -> Triple(Icons.Rounded.PriorityHigh, colors.errorContainer, colors.onErrorContainer)
+        else -> Triple(Icons.Rounded.Check, colors.surfaceContainerHighest, colors.onSurfaceVariant)
+    }
+    Box(modifier.background(container, CircleShape), Alignment.Center) {
+        Icon(icon, contentDescription = null, Modifier.size(18.dp), tint = content)
     }
 }
 
@@ -546,15 +456,23 @@ private fun PickerEmptyRow() {
     )
 }
 
-private const val SEARCH_ROW_KEY = -1
+/** Of the card for the search, where the others have their index. */
+internal const val SEARCH_CARD = -1
 private const val PICKER_OPEN_DELAY_MS = 45L
 private const val PICKER_CLOSE_MS = 105
 
-/** Concentric inner corner radius matching `ShapeDefaults.ExtraLarge` (28 dp) minus [CARD_PADDING]. */
-private val CARD_OUTER_RADIUS = 28.dp
-private val CARD_PADDING = 8.dp
-private val PICKER_ROW_SHAPE = RoundedCornerShape(CARD_OUTER_RADIUS - CARD_PADDING)
+/** How much of the time is between the first and the last card. */
+private const val LAG = 0.4f
 
-/** Aligns the first conversation row beside the orb's resting center. */
-private val HEADER_ALIGN_OFFSET = 28.dp
+private val CARD_CORNER = 24.dp
+private val CARD_GAP = 8.dp
+
+/** Around all of them. */
+private val CARD_PADDING = 8.dp
+
+/** From one card to the next, until they are measured. */
+private val CARD_PITCH = 72.dp
+
+/** Aligns the first conversation beside the orb's resting center. */
+private val HEADER_ALIGN_OFFSET = 40.dp
 private val VERTICAL_MARGIN = 12.dp

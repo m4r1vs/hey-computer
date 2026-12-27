@@ -13,11 +13,8 @@ class MascotPerchTest {
     @Test
     fun isBehindTheEdgeAtFirstAndAboveItInTheEnd() {
         // Its body reaches half its size from the middle at most.
-        assertTrue(mascotMiddle(1_000f, size, rise = 0f, sunk = 0f) - size / 2 > 1_000f)
-        val up = mascotMiddle(1_000f, size, rise = 1f, sunk = 0f)
-        val low = mascotMiddle(1_000f, size, rise = 1f, sunk = 1f)
-        assertTrue(up < low)
-        assertTrue(low < 1_000f)
+        assertTrue(mascotMiddle(1_000f, size, rise = 0f) - size / 2 > 1_000f)
+        assertTrue(mascotMiddle(1_000f, size, rise = 1f) < 1_000f)
     }
 
     @Test
@@ -45,9 +42,16 @@ class MascotPerchTest {
     }
 
     @Test
-    fun followsTheWaveToAndFro() {
-        assertEquals(0f, waveAt(0L, startMs = 0L, crossingMs = 2_600f), 0.001f)
-        assertEquals(1f, waveAt(1_700L, startMs = 900L, crossingMs = 2_600f), 0.001f)
-        assertEquals(0f, waveAt(4_300L, startMs = 900L, crossingMs = 2_600f), 0.001f)
+    fun leapsOverBothPlacesAndLandsWhereItShould() {
+        val from = Offset(100f, 500f)
+        val to = Offset(400f, 560f)
+        val leap = Leap(from, to, clear = 80f)
+        assertEquals(from.x, leap.at(0f).x, 0.01f)
+        assertEquals(from.y, leap.at(0f).y, 0.01f)
+        assertEquals(to.x, leap.at(1f).x, 0.01f)
+        assertEquals(to.y, leap.at(1f).y, 0.01f)
+        assertEquals(420f, leap.at(leap.turnsAt).y, 0.01f)
+        assertTrue(leap.turnsAt < 0.5f)
+        for (step in 0..20) assertTrue(leap.at(step / 20f).y >= 420f - 0.01f)
     }
 }

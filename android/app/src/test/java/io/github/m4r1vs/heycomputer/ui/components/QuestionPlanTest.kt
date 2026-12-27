@@ -136,13 +136,14 @@ class QuestionPlanTest {
     }
 
     @Test
-    fun `settled questions come from the server, and until then from here`() {
+    fun `answers come from the server, and until then from here`() {
         val listed = note("Is the usual station fine?", "yes")
         val open = note("Which address?", null)
         val own = note(first.question, "no")
         val step = StatusNote(0L, StatusNoteKind.STATUS, "Reading the calendar")
-        assertEquals(listOf(listed, own), settledQuestions(listOf(step, listed, open), listOf(own)))
-        assertEquals(listOf(listed, own), settledQuestions(listOf(listed, own), listOf(own)))
+        assertEquals(listOf(step, listed, open, own), withAnswers(listOf(step, listed, open), listOf(own)))
+        assertEquals(listOf(listed, own), withAnswers(listOf(listed, own), listOf(own)))
+        assertEquals(listOf(step, own), withAnswers(listOf(note(first.question, null), step), listOf(own)))
     }
 
     @Test

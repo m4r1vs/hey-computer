@@ -25,11 +25,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
-import io.github.m4r1vs.heycomputer.ui.components.SettledQuestions
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
-import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
-import io.github.m4r1vs.heycomputer.ui.components.settledQuestions
+import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 
 @Composable
@@ -56,13 +54,11 @@ internal fun CompletedCard(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        val steps = state.statusNotes.filterNot(StatusNote::isSettledQuestion)
+        val steps = withAnswers(state.statusNotes, answeredHere)
         if (steps.isNotEmpty()) {
             Spacer(modifier = Modifier.height(6.dp))
             TurnSteps(notes = steps, maxListHeight = STEPS_HEIGHT)
         }
-        // They were already there while it ran, so they do not come in again.
-        SettledQuestions(settledQuestions(state.statusNotes, answeredHere))
 
         if (state.errorDetail != null) {
             Spacer(modifier = Modifier.height(8.dp))

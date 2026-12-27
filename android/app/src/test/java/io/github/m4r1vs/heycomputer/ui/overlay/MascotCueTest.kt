@@ -21,18 +21,16 @@ class MascotCueTest {
     fun looksAtWhatMatters() {
         assertEquals(LooksAt.CARET, OverlayUiState.Editing().mascotCue.looksAt)
         assertEquals(LooksAt.YOU, OverlayUiState.Listening().mascotCue.looksAt)
-        assertEquals(LooksAt.WAVE, thinking.mascotCue.looksAt)
-        assertEquals(LooksAt.TEXT, thinking.copy(streamedMarkdown = "Hel").mascotCue.looksAt)
         assertEquals(LooksAt.TEXT, answered.mascotCue.looksAt)
     }
 
     @Test
-    fun aQuestionComesBeforeWhatIsAlreadyWritten() {
-        val cue = asking.copy(streamedMarkdown = "So far").mascotCue
-        assertEquals(MascotCue(Mood.ASKING, LooksAt.YOU, Stance.UP), cue)
-        assertEquals(LooksAt.WAVE, submitting.mascotCue.looksAt)
-        assertEquals(LooksAt.YOU, asking.copy(isCancelling = true).mascotCue.looksAt)
-        assertEquals(Mood.CALM, asking.copy(isCancelling = true).mascotCue.mood)
+    fun isInTheWaveForAsLongAsThereIsOne() {
+        val states = listOf(thinking, asking, submitting, thinking.copy(streamedMarkdown = "Hel"), asking.copy(isCancelling = true))
+        for (state in states) assertTrue(state.isInTheWave)
+        for (state in listOf(answered, OverlayUiState.Editing(), OverlayUiState.Error("Network error", "Offline"))) {
+            assertFalse(state.isInTheWave)
+        }
     }
 
     @Test
@@ -45,34 +43,27 @@ class MascotCueTest {
         )
         for (failure in failures) {
             assertEquals(Mood.RUEFUL, failure.mascotCue.mood)
-            assertEquals(Stance.UP, failure.mascotCue.stance)
             assertNull(reactionTo(failure, before = thinking))
         }
     }
 
     @Test
-    fun leavesTheStageToAnAnswer() {
-        assertEquals(Stance.LEAVING, answered.mascotCue.stance)
-        assertTrue(staysFor(answered.mascotCue, before = thinking))
+    fun watchesOverAnAnswerThatItWorkedOn() {
+        assertTrue(answered.hasMascot(before = thinking))
         // Out of the picker, or with more of the same answer.
-        assertFalse(staysFor(answered.mascotCue, before = null))
-        assertFalse(staysFor(answered.mascotCue, before = answered.copy(isLoadingDetails = true)))
-        assertTrue(staysFor(answered.copy(errorDetail = "Failed").mascotCue, before = null))
+        assertFalse(answered.hasMascot(before = null))
+        assertFalse(answered.hasMascot(before = answered.copy(isLoadingDetails = true)))
+        assertTrue(answered.copy(errorDetail = "Failed").hasMascot(before = null))
     }
 
     @Test
     fun reactsOnceToWhatIsNew() {
         assertNull(reactionTo(thinking, before = null))
-        assertEquals(MascotReaction.NOD, reactionTo(thinking, before = OverlayUiState.Editing("Hi")))
-        assertEquals(MascotReaction.NOD, reactionTo(thinking, before = answered))
-        assertNull(reactionTo(thinking.copy(progressStatus = "Reading"), before = thinking))
-        assertEquals(MascotReaction.PERK_UP, reactionTo(asking, before = thinking))
-        assertNull(reactionTo(asking, before = asking))
-        assertEquals(MascotReaction.NOD, reactionTo(submitting, before = asking))
-        assertNull(reactionTo(thinking, before = submitting))
-        assertEquals(MascotReaction.SORRY, reactionTo(asking.copy(answerError = "Offline"), before = submitting))
-        assertNull(reactionTo(asking.copy(isCancelling = true), before = asking))
+        // It leaps then, which says enough.
+        assertNull(reactionTo(thinking, before = OverlayUiState.Editing("Hi")))
+        assertNull(reactionTo(asking, before = thinking))
         assertEquals(MascotReaction.NOD, reactionTo(answered, before = thinking))
+        assertNull(reactionTo(answered, before = answered.copy(isLoadingDetails = true)))
     }
 
     @Test
@@ -91,16 +82,13 @@ class MascotCueTest {
         assertNull(reactionTo(accepted.copy(conversationId = 4L), before = here))
         // The first request of all was not in the middle of anything.
         assertNull(reactionTo(working, before = working.copy(turnId = null)))
-        assertEquals(MascotReaction.NOD, reactionTo(nudged, before = OverlayUiState.Editing("Hi")))
     }
 
     @Test
-    fun watchesTheCaretWhileItIsBeingNudged() {
-        assertEquals(LooksAt.CARET, thinking.mascotCue(isWriting = true).looksAt)
-        assertEquals(LooksAt.CARET, thinking.copy(streamedMarkdown = "Hel").mascotCue(isWriting = true).looksAt)
-        assertEquals(thinking.mascotCue, thinking.mascotCue(isWriting = false))
-        // A question, a follow-up below an answer and an error have a cue of their own.
-        for (state in listOf(asking, answered, OverlayUiState.Error("Network error", "Offline"))) {
+    fun watchesTheCaretOfWhatIsWrittenBelowAnAnswer() {
+        assertEquals(LooksAt.CARET, answered.mascotCue(isWriting = true).looksAt)
+        assertEquals(answered.mascotCue, answered.mascotCue(isWriting = false))
+        for (state in listOf(thinking, answered.copy(errorDetail = "Failed"), OverlayUiState.Error("Network error", "Offline"))) {
             assertEquals(state.mascotCue, state.mascotCue(isWriting = true))
         }
     }

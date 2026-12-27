@@ -18,14 +18,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -41,14 +44,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 
 /**
- * What a turn did: a small pill that grows into a card with all steps. While the turn [isRunning] it
- * names the [current] one.
+ * What a turn did and asked: a small pill that grows into a card with all steps. While the turn [isRunning]
+ * it names the [current] one.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -149,9 +156,24 @@ private fun StepList(notes: List<StatusNote>, maxHeight: Dp) {
     ) {
         for (note in notes) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.padding(top = 6.dp).size(4.dp).background(colors.primary, CircleShape))
+                val answer = note.answer?.takeIf(String::isNotBlank)
+                Box(Modifier.width(12.dp).height(16.dp), Alignment.Center) {
+                    if (answer == null) {
+                        Box(Modifier.size(4.dp).background(colors.primary, CircleShape))
+                    } else {
+                        Icon(Icons.Rounded.Check, contentDescription = null, Modifier.size(12.dp), colors.tertiary)
+                    }
+                }
                 Text(
-                    text = listOfNotNull(note.text, note.answer?.takeIf(String::isNotBlank)).joinToString(" → "),
+                    text = buildAnnotatedString {
+                        append(note.text)
+                        if (answer != null) {
+                            append(" ")
+                            withStyle(SpanStyle(colors.onSurface, fontWeight = FontWeight.Bold)) {
+                                append(answerLabel(answer))
+                            }
+                        }
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                 )

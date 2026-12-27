@@ -87,11 +87,12 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
-import io.github.m4r1vs.heycomputer.assistant.goesOnFrom
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
+import io.github.m4r1vs.heycomputer.assistant.goesOnFrom
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
 import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
@@ -160,6 +161,7 @@ fun AssistantOverlayRoot(
     val mascot = remember(sessionEpoch) { MascotState(scope) }
     val perchSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     val perch = remember(sessionEpoch) { MascotPerch(scope, perchSpec) }
+    val swimmer = remember(sessionEpoch) { WaveSwimmer() }
     var caret by remember(sessionEpoch) { mutableStateOf<Offset?>(null) }
     var isWriting by remember(sessionEpoch) { mutableStateOf(false) }
     val current by rememberUpdatedState(state)
@@ -170,13 +172,9 @@ fun AssistantOverlayRoot(
     val isPushedIn = isAtEdge && morph.rightCommitted
     SideEffect {
         mascot.mood = if (isPushedIn) Mood.ASLEEP else state.mascotCue(isWriting).mood
-        perch.standOn(if (state.hasCard) state::class else InputBar)
+        // It leaps into the wave from where it is, and only out of the drop it gets to the card first.
+        if (!state.isInTheWave || perch.edge == null) perch.standOn(if (state.hasCard) state::class else InputBar)
     }
-    // It opens its eyes for the first word, which says that it is heard, and for a touch.
-    val isHeard = (state as? OverlayUiState.Listening)?.partialText?.isNotEmpty() == true
-    val isAwake = isAtEdge && (morph.isTouching || isHeard)
-    var wasAwake by remember(sessionEpoch) { mutableStateOf(false) }
-    SideEffect { if (isAtEdge) wasAwake = isAwake }
 
     LaunchedEffect(state is OverlayUiState.Editing, focusRequests) {
         if (state is OverlayUiState.Editing || focusRequests > 0) {
@@ -239,7 +237,6 @@ fun AssistantOverlayRoot(
         EdgeMorph(
             state = morph,
             mascot = mascot,
-            isAwake = isAwake,
             level = { (state as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f },
             isListening = isAtEdge,
             onOpen = onTapToEdit,
@@ -274,7 +271,7 @@ fun AssistantOverlayRoot(
                     mascot = mascot,
                     perch = perch,
                     morph = morph,
-                    wasAwake = wasAwake,
+                    swimmer = swimmer,
                     hasInput = state.hasInput,
                     notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
                     screenWidth = constraints.maxWidth.toFloat(),
@@ -291,7 +288,7 @@ fun AssistantOverlayRoot(
                     .windowInsetsPadding(
                         WindowInsets.ime.union(WindowInsets.navigationBars).union(WindowInsets.statusBars),
                     )
-                    .padding(12.dp)
+                    .padding(SIDE)
                     .onGloballyPositioned { morph.target = it.boundsInRoot() }
                     .graphicsLayer { alpha = morph.contentAlpha },
             ) {
@@ -335,6 +332,7 @@ fun AssistantOverlayRoot(
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
+                                swimmer = swimmer,
                             )
 
                             is OverlayUiState.Completed -> CompletedCard(
@@ -372,11 +370,7 @@ fun AssistantOverlayRoot(
                         } else {
                             Modifier
                         }
-                        Box(
-                            modifier = composerModifier
-                                .onFocusChanged { isWriting = it.hasFocus }
-                                .onGloballyPositioned { perch.place(InputBar, it.boundsInRoot().top) },
-                        ) {
+                        Box(composerModifier.onFocusChanged { isWriting = it.hasFocus }) {
                             OverlayComposer(
                                 state = state,
                                 focusRequester = focusRequester,
@@ -390,6 +384,7 @@ fun AssistantOverlayRoot(
                                 onCancelTurn = onCancelTurn,
                                 onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
                                 onCaret = { caret = it },
+                                onBarPlaced = { perch.place(InputBar, it) },
                             )
                         }
                     }
@@ -417,6 +412,9 @@ private val OverlayUiState.hasInput: Boolean
         is OverlayUiState.Error,
         -> false
     }
+
+/** Around the card and the input bar. */
+private val SIDE = 12.dp
 
 /** What the mascot stands on without a card, which stands for its own class. */
 private data object InputBar
@@ -561,6 +559,7 @@ private fun OverlayComposer(
     onCancelTurn: () -> Unit,
     onListeningBeat: () -> Unit,
     onCaret: (Offset?) -> Unit,
+    onBarPlaced: (top: Float) -> Unit,
 ) {
     val completed = state as? OverlayUiState.Completed
     val editing = state as? OverlayUiState.Editing
@@ -629,6 +628,8 @@ private fun OverlayComposer(
         }?.let { ComposerNotice(it, isError = false) },
         focusRequester = focusRequester,
         onCaret = onCaret,
+        barModifier = Modifier.onGloballyPositioned { onBarPlaced(it.boundsInRoot().top) },
+        speaker = (MASCOT_INSET - SIDE).takeUnless { state.hasCard },
     )
 }
 
