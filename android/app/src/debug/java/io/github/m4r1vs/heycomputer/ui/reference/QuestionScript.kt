@@ -11,7 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * A turn that asks, for `overlay-question-demo` and `thread-question-demo`. The words in [script] say what
+ * A turn that asks, for `overlay-question-demo` and `thread-question-demo`, and for each request in
+ * `overlay-orb-demo` when it is given a script. The words in [script] say what
  * happens (`--es script "open slow fail"`):
  *
  * - `open`: it asks for text, else for yes or no. `long`: with many words.

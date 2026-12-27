@@ -70,7 +70,7 @@ fun ThinkingWave(
 ) {
     val scope = rememberCoroutineScope()
     val motion = MaterialTheme.motionScheme
-    val stage = remember { QuestionStage(scope, motion, question) }
+    val stage = remember { QuestionStage(scope, motion, question, error.takeUnless { isSubmitting }) }
     SideEffect {
         stage.onAnswer = onAnswer
         stage.onAnswered = onAnswered

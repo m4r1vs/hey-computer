@@ -83,7 +83,7 @@ class OverlayReferenceActivity : ComponentActivity() {
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
         if (name == ORB_DEMO_VIEW || name == QUESTION_DEMO_VIEW) {
-            setupOrbDemo(script = intent.getStringExtra("script").orEmpty().takeIf { name == QUESTION_DEMO_VIEW })
+            setupOrbDemo(script = intent.getStringExtra("script"), isAsking = name == QUESTION_DEMO_VIEW)
             prepare()
             return
         }
@@ -126,10 +126,11 @@ class OverlayReferenceActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    /** With a [script], it opens on a turn that will ask; see [QuestionScript]. */
-    private fun setupOrbDemo(script: String?) {
+    /** With a [script], a request asks back; see [QuestionScript]. When it [isAsking], one runs already. */
+    private fun setupOrbDemo(script: String?, isAsking: Boolean) {
         val backend = OrbDemoBackend(lifecycleScope)
-        if (script != null) backend.ask("And if I take the bike instead, when do I have to leave?", script)
+        backend.script = script
+        if (isAsking) backend.ask("And if I take the bike instead, when do I have to leave?", script.orEmpty())
         val speech = CalmDemoSpeech(lifecycleScope)
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(

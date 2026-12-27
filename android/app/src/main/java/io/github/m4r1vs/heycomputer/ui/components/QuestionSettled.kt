@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -53,7 +54,7 @@ private fun SettledQuestion(note: StatusNote, isNew: Boolean) {
     val colors = MaterialTheme.colorScheme
     AnimatedVisibility(
         visibleState = remember { MutableTransitionState(!isNew).apply { targetState = true } },
-        enter = expandVertically(motion.defaultSpatialSpec()) + fadeIn(motion.slowEffectsSpec()),
+        enter = expandVertically(motion.defaultSpatialSpec(), expandFrom = Alignment.Top) + fadeIn(motion.slowEffectsSpec()),
     ) {
         Row(
             modifier = Modifier

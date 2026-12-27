@@ -25,7 +25,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal typealias Sprung = Animatable<Float, AnimationVector1D>
 
 /** What is in the card for one [question], so that a next one starts afresh even when it cuts in. */
-internal class QuestionCard(val question: PendingQuestion, isThere: Boolean = false) {
+internal class QuestionCard(val question: PendingQuestion, isThere: Boolean = false, problem: String? = null) {
     val headline = Arrival(isThere)
     val actions = Arrival(isThere)
 
@@ -38,8 +38,8 @@ internal class QuestionCard(val question: PendingQuestion, isThere: Boolean = fa
     var answer by mutableStateOf<String?>(null)
 
     /** Why the answer came back. */
-    var problem by mutableStateOf<String?>(null)
-    val trouble: Sprung = Animatable(0f)
+    var problem by mutableStateOf(problem)
+    val trouble: Sprung = Animatable(if (problem == null) 0f else 1f)
 
     /** Not before it can be read, so that a tap meant for what was there before is no answer. */
     val takesAnswer by derivedStateOf { answer == null && actions.alpha.value > 0.5f }
@@ -61,6 +61,8 @@ internal class QuestionStage(
     private val scope: CoroutineScope,
     private val motion: MotionScheme,
     question: PendingQuestion?,
+    /** Of an answer that failed while this was not on the screen. */
+    problem: String? = null,
 ) {
     /** 1 while the wave runs, 0 while it rests: how fast it goes and how high it is. */
     val pace: Sprung = Animatable(if (question == null) 1f else 0f)
@@ -78,7 +80,7 @@ internal class QuestionStage(
         private set
     var cardHeight by mutableIntStateOf(0)
 
-    var card by mutableStateOf(question?.let { QuestionCard(it, isThere = true) })
+    var card by mutableStateOf(question?.let { QuestionCard(it, isThere = true, problem) })
         private set
 
     /** Also true for an answer that was sent before this was on the screen. */

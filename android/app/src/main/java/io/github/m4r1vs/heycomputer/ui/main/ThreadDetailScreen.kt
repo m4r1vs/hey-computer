@@ -320,6 +320,7 @@ internal fun ThreadDetailScreen(
             val qKey = snap.turnId to pending.askedAtMs
             if (qKey != lastQuestionKey) {
                 lastQuestionKey = qKey
+                questionActionError = null
                 haptics.play(HapticCue.QUESTION_ASKED)
             }
         }

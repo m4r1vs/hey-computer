@@ -673,7 +673,9 @@ internal class OrbDemoBackend(
     private var nextTurnId = 900L
     private var question: QuestionScript? = null
 
-    /** [script] as in [QuestionScript]. A request that names a ride is one as well. */
+    /** What each new request turns into, as in [QuestionScript]; without one it is answered at once. */
+    var script: String? = null
+
     fun ask(prompt: String, script: String) {
         liveJob?.cancel()
         val turn = ActiveTurnSnapshot(turnId = nextTurnId++, conversationId = THREAD, promptText = prompt)
@@ -884,7 +886,7 @@ internal class OrbDemoBackend(
         forceNew: Boolean,
     ) {
         question = null
-        if ("ride" in text) return ask(text, script = text)
+        script?.let { return ask(text, it) }
         liveJob?.cancel()
         val turnId = nextTurnId++
         val start = ActiveTurnSnapshot(
