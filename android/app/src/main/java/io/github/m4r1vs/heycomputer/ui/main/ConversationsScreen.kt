@@ -127,7 +127,8 @@ fun ConversationsScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var searchActiveThreads by remember { mutableStateOf<List<HistoryActiveThread>>(emptyList()) }
     var searchHistoryItems by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
-    var isSearchLoading by remember { mutableStateOf(false) }
+    // The last query with an answer, of whatever kind. It is not another one in the pause before the server is asked.
+    var settledQuery by remember { mutableStateOf<String?>(null) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var hasCompletedServerSearch by remember { mutableStateOf(false) }
     var lastConsumedSearchToken by rememberSaveable { mutableIntStateOf(if (startSearching) searchRequestToken else 0) }
@@ -147,7 +148,7 @@ fun ConversationsScreen(
         searchQuery = ""
         searchActiveThreads = emptyList()
         searchHistoryItems = emptyList()
-        isSearchLoading = false
+        settledQuery = null
         searchError = null
         hasCompletedServerSearch = false
     }
@@ -236,7 +237,7 @@ fun ConversationsScreen(
     fun answer(question: QuestionKey, isYes: Boolean) {
         val given = answers[question]
         if (given != null && given !is GivenAnswer.Failed) return
-        haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+        if (enrollmentState.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
         answers += question to GivenAnswer.Sending(isYes)
         // Not in the row: that is gone when it is scrolled away.
         scope.launch {
@@ -263,6 +264,7 @@ fun ConversationsScreen(
     // another app as well, when the connection does, and when a turn of this phone starts or ends.
     val isConnected = connectionState is WsConnectionState.Connected
     val isActiveSearch = isSearching && searchQuery.isNotBlank()
+    val isSearchLoading = isActiveSearch && settledQuery != searchQuery.trim()
     val activeTurn by repository.activeTurn.collectAsStateWithLifecycle()
     LaunchedEffect(
         isVisible,
@@ -285,11 +287,11 @@ fun ConversationsScreen(
     LaunchedEffect(isSearching, searchQuery, isConnected, enrollmentState.isEnrolled, searchRefreshTick) {
         if (!isSearching) return@LaunchedEffect
         val trimmed = searchQuery.trim()
+        settledQuery = null
         if (trimmed.isEmpty()) {
             searchActiveThreads = emptyList()
             searchHistoryItems = emptyList()
             searchError = null
-            isSearchLoading = false
             hasCompletedServerSearch = false
             return@LaunchedEffect
         }
@@ -300,40 +302,37 @@ fun ConversationsScreen(
         searchHistoryItems = localHistory
         searchError = null
         hasCompletedServerSearch = false
-        searchListState.scrollToItem(0)
+        // Not scrollToItem: it waits for a list, and there is none until something was found.
+        searchListState.requestScrollToItem(0)
 
         if (!enrollmentState.isEnrolled) {
-            isSearchLoading = false
+            settledQuery = trimmed
             hasCompletedServerSearch = true
             return@LaunchedEffect
         }
 
         delay(SEARCH_DEBOUNCE_MS)
-        isSearchLoading = true
-        try {
-            repository.fetchHistoryFeed(limit = 50, query = trimmed)
-                .onSuccess { feed ->
-                    searchActiveThreads = filterActiveThreads(feed.activeThreads, trimmed)
-                    searchHistoryItems = feed.items
-                    searchError = null
-                    hasCompletedServerSearch = true
+        repository.fetchHistoryFeed(limit = 50, query = trimmed)
+            .onSuccess { feed ->
+                searchActiveThreads = filterActiveThreads(feed.activeThreads, trimmed)
+                searchHistoryItems = feed.items
+                searchError = null
+                hasCompletedServerSearch = true
+            }
+            .onFailure { err ->
+                val currentLocalActive = filterActiveThreads(activeThreads, trimmed)
+                val currentLocalHistory = filterHistoryItems(historyItems, trimmed)
+                searchActiveThreads = currentLocalActive
+                searchHistoryItems = currentLocalHistory
+                val hasLocalMatches = currentLocalActive.isNotEmpty() || currentLocalHistory.isNotEmpty()
+                if (!hasLocalMatches || !isConnected) {
+                    searchError = err.message ?: "Search failed"
                 }
-                .onFailure { err ->
-                    val currentLocalActive = filterActiveThreads(activeThreads, trimmed)
-                    val currentLocalHistory = filterHistoryItems(historyItems, trimmed)
-                    searchActiveThreads = currentLocalActive
-                    searchHistoryItems = currentLocalHistory
-                    val hasLocalMatches = currentLocalActive.isNotEmpty() || currentLocalHistory.isNotEmpty()
-                    if (!hasLocalMatches || !isConnected) {
-                        searchError = err.message ?: "Search failed"
-                    }
-                    if (err is DeviceRevokedException || enrollmentState.revoked) {
-                        isRevokedError = true
-                    }
+                if (err is DeviceRevokedException || enrollmentState.revoked) {
+                    isRevokedError = true
                 }
-        } finally {
-            isSearchLoading = false
-        }
+            }
+        settledQuery = trimmed
     }
 
     val conversations = remember(activeThreads, historyItems, answers, starts) {

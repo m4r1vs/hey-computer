@@ -28,6 +28,8 @@ internal class LiveFeedBackend(
     /** Every answer comes too late. */
     private val isAnsweredElsewhere: Boolean = false,
     question: String = "Shall I move the 10:00 meeting to 10:30, so that there is time for a shower?",
+    /** Of two conversations at the same time. */
+    asksTwice: Boolean = false,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow<EnrollmentState>(ENROLLED)
     override val connectionState =
@@ -47,10 +49,11 @@ internal class LiveFeedBackend(
         ),
         activeThread(
             QUOTES,
-            TurnStatus.RUNNING,
+            if (asksTwice) TurnStatus.NEEDS_ATTENTION else TurnStatus.RUNNING,
             "Compare the three quotes for the kitchen and tell me which one leaves something out",
             elapsedSecs = 47L,
             latestStatus = "Reading quote-2.pdf",
+            question = if (asksTwice) ask(QUOTES_QUESTION) else null,
         ),
         activeThread(PHOTOS, TurnStatus.QUEUED, "Back up the photos", elapsedSecs = 3L),
     )
@@ -94,7 +97,7 @@ internal class LiveFeedBackend(
                 change(QUOTES) {
                     it.copy(
                         status = TurnStatus.NEEDS_ATTENTION,
-                        pendingQuestion = ask("Quote 2 leaves out taking the old kitchen away. Shall I ask?"),
+                        pendingQuestion = ask(QUOTES_QUESTION),
                     )
                 }
             } else {
@@ -132,6 +135,7 @@ internal class LiveFeedBackend(
         const val NETWORK_MS = 120L
         const val ANSWER_MS = 700L
         const val STEP_MS = 5_000L
+        const val QUOTES_QUESTION = "Quote 2 leaves out taking the old kitchen away. Shall I ask?"
         val ORDER = listOf(TurnStatus.NEEDS_ATTENTION, TurnStatus.RUNNING, TurnStatus.QUEUED)
 
         fun ask(question: String, kind: QuestionKind = QuestionKind.YES_NO) =

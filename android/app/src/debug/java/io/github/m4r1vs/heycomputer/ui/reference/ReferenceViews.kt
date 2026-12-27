@@ -440,7 +440,11 @@ internal fun mainViews(): Map<String, MainReference> {
     return mapOf(
         "conversations" to MainReference(conversations),
         "conversations-live" to MainReference(conversations, LiveFeedBackend()),
-        "conversations-elsewhere" to MainReference(conversations, LiveFeedBackend(isAnsweredElsewhere = true, question = LONG_QUESTION)),
+        "conversations-elsewhere" to MainReference(
+            conversations,
+            LiveFeedBackend(isAnsweredElsewhere = true, question = LONG_QUESTION),
+        ),
+        "conversations-two-questions" to MainReference(conversations, LiveFeedBackend(asksTwice = true)),
         "conversations-loading" to MainReference(conversations, ReferenceBackend(feed = Loading.NEVER)),
         "conversations-empty" to MainReference(
             conversations,

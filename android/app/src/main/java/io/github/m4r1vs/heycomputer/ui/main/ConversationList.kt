@@ -150,7 +150,8 @@ internal fun ConversationList(
         }
         rows(active, group)
         if (history.isNotEmpty()) {
-            item(key = "history") {
+            // Another one for a search: it fades there, where it would otherwise cross half of the rows on its way.
+            item(key = if (words.isEmpty()) "history" else "history-found") {
                 Text(
                     text = "History",
                     style = MaterialTheme.typography.titleSmall,
