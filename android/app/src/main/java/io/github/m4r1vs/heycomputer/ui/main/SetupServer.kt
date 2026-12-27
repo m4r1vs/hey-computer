@@ -66,6 +66,8 @@ internal class ServerActions(
     var isTestResult by mutableStateOf(false)
         private set
 
+    private var lastConnection: WsConnectionState? = null
+
     fun test() = run(Action.TEST) {
         val whoami = repository.verifyConnection()
         val status = if (whoami.isSuccess) repository.fetchStatus() else null
@@ -82,6 +84,12 @@ internal class ServerActions(
             },
             onFailure = { CheckProgress(it.message ?: "Connection check failed", isError = true) },
         )
+    }
+
+    /** What a test said holds only for the [connection] it was made with. */
+    fun outdateTest(connection: WsConnectionState) {
+        if (lastConnection != null && lastConnection != connection && isTestResult) result = null
+        lastConnection = connection
     }
 
     fun renew() = run(Action.RENEW) {

@@ -167,7 +167,7 @@ internal fun LookaheadScope.SetupPairing(
         SetupRow(
             icon = Icons.Rounded.HourglassEmpty,
             title = "Everything else comes after",
-            line = "The checks, phone control and speech languages",
+            line = "The checks and the speech languages",
             titleColor = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }

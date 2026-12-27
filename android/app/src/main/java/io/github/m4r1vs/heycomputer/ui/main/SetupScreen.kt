@@ -115,6 +115,10 @@ fun SetupScreen(
     val form = remember { EnrollmentForm(repository, scope, enrollmentState) }
     LaunchedEffect(enrollmentState.dashboardBaseUrl, enrollmentState.apiBaseUrl) { form.follow(enrollmentState) }
     val server = remember { ServerActions(repository, scope) }
+    // Not while it tries again and again: that is no news.
+    if (connectionState != WsConnectionState.Connecting) {
+        LaunchedEffect(connectionState) { server.outdateTest(connectionState) }
+    }
     val downloads = remember { SpeechDownloads(speechController) { refresh() } }
     val download by downloads.state.collectAsStateWithLifecycle()
 
@@ -265,7 +269,7 @@ fun SetupScreen(
                 OpenConversations(isShown = isPaired, onOpenConversations)
                 SetupTitle("Needs you", isShown = isPaired && board.open.isNotEmpty(), needsYou = true)
                 SetupChecks(board, actions, isGroupExpanded) { isGroupExpanded = !isGroupExpanded }
-                SetupRemoteControl(enrollmentState.remoteControlEnabled, isShown = isPaired) {
+                SetupRemoteControl(enrollmentState.remoteControlEnabled) {
                     touch(if (it) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
                     scope.launch { repository.setRemoteControlEnabled(it) }
                 }
