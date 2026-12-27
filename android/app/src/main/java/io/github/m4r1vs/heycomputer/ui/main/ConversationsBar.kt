@@ -274,8 +274,10 @@ internal fun ConversationsBar(
         val summaryHeight = summaryText.maxIntrinsicHeight(loose.maxWidth)
         val titleRoom = title.height + summaryHeight + HEADER_BOTTOM.toPx()
         val room = headerRoom(progress, titleRoom, filterRoom)
-        if (scroll.heightOffsetLimit != -room) scroll.heightOffsetLimit = -room
-        val offset = scroll.heightOffset.coerceIn(-room, 0f)
+        // A filter that is on stays in sight. Without it nobody would know why the list is that short.
+        val canLeave = if (state.filter == null) room else 0f
+        if (scroll.heightOffsetLimit != -canLeave) scroll.heightOffsetLimit = -canLeave
+        val offset = scroll.heightOffset.coerceIn(-canLeave, 0f)
         val collapsed = if (room > 0f) -offset / room else 0f
 
         // In the row it ends before the icons. A large font makes it too long there: it gets smaller, as a count

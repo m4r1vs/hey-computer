@@ -14,7 +14,6 @@ import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.FocusRequester
-import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 
 /** What typing cannot ask for: a search looks at the words of a conversation, not at its state. */
@@ -23,16 +22,15 @@ internal enum class ConversationFilter {
     RUNNING,
     ;
 
-    val label: String
+    private val status: TurnStatus
         get() = when (this) {
-            NEEDS_INPUT -> SharedCopy.shared.turn.needsInput
-            RUNNING -> "Running"
+            NEEDS_INPUT -> TurnStatus.NEEDS_ATTENTION
+            RUNNING -> TurnStatus.RUNNING
         }
 
-    fun finds(status: TurnStatus): Boolean = when (this) {
-        NEEDS_INPUT -> status == TurnStatus.NEEDS_ATTENTION
-        RUNNING -> status == TurnStatus.RUNNING
-    }
+    val label: String get() = status.label
+
+    fun finds(status: TurnStatus): Boolean = status == this.status
 
     companion object {
         /**
