@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.contracts.ExperimentalContracts
+import kotlin.contracts.contract
 
 sealed interface OverlayUiState {
     data object NotEnrolled : OverlayUiState
@@ -70,6 +72,8 @@ sealed interface OverlayUiState {
         val streamedMarkdown: String = "",
         val pendingQuestion: PendingQuestion? = null,
         val isSubmittingAnswer: Boolean = false,
+        /** Why the last answer to [pendingQuestion] did not get through. */
+        val answerError: String? = null,
         val isCancelling: Boolean = false,
     ) : OverlayUiState
 
@@ -104,6 +108,14 @@ sealed interface OverlayUiState {
         val replyToTurnId: Long? = null,
         val conversationId: Long? = null,
     ) : OverlayUiState
+}
+
+@OptIn(ExperimentalContracts::class)
+private fun OverlayUiState.asks(question: PendingQuestion, conversationId: Long): Boolean {
+    contract { returns(true) implies (this@asks is OverlayUiState.Streaming) }
+    return this is OverlayUiState.Streaming &&
+        this.conversationId == conversationId &&
+        pendingQuestion == question
 }
 
 class AssistantOverlayController(
@@ -705,12 +717,13 @@ class AssistantOverlayController(
     fun onAnswerQuestion(answer: String) {
         val current = _uiState.value as? OverlayUiState.Streaming ?: return
         val conversationId = current.conversationId ?: return
+        val question = current.pendingQuestion ?: return
         val trimmed = answer.trim()
         if (trimmed.isEmpty() || current.isSubmittingAnswer) return
 
         _uiState.update { state ->
             if (state is OverlayUiState.Streaming) {
-                state.copy(isSubmittingAnswer = true)
+                state.copy(isSubmittingAnswer = true, answerError = null)
             } else {
                 state
             }
@@ -720,7 +733,8 @@ class AssistantOverlayController(
             result.fold(
                 onSuccess = {
                     _uiState.update { state ->
-                        if (state is OverlayUiState.Streaming && state.conversationId == conversationId) {
+                        // Computer can already have asked the next one.
+                        if (state.asks(question, conversationId)) {
                             state.copy(
                                 isSubmittingAnswer = false,
                                 pendingQuestion = null,
@@ -732,10 +746,10 @@ class AssistantOverlayController(
                 },
                 onFailure = { error ->
                     _uiState.update { state ->
-                        if (state is OverlayUiState.Streaming) {
+                        if (state.asks(question, conversationId)) {
                             state.copy(
                                 isSubmittingAnswer = false,
-                                progressStatus = error.message ?: "Failed to submit answer",
+                                answerError = error.message ?: "Failed to submit answer",
                             )
                         } else {
                             state
@@ -1099,11 +1113,8 @@ class AssistantOverlayController(
                     lastErrorHapticKey = null
                 }
                 val previous = _uiState.value as? OverlayUiState.Streaming
-                val keepSubmitting =
-                    previous != null &&
-                        previous.isSubmittingAnswer &&
-                        snapshot.pendingQuestion != null &&
-                        previous.pendingQuestion == snapshot.pendingQuestion
+                val isSameQuestion =
+                    snapshot.pendingQuestion != null && previous?.pendingQuestion == snapshot.pendingQuestion
                 val keepCancelling =
                     previous != null &&
                         previous.isCancelling &&
@@ -1130,7 +1141,8 @@ class AssistantOverlayController(
                     statusNotes = snapshot.statusNotes,
                     streamedMarkdown = snapshot.streamedMarkdown,
                     pendingQuestion = snapshot.pendingQuestion,
-                    isSubmittingAnswer = keepSubmitting,
+                    isSubmittingAnswer = isSameQuestion && previous?.isSubmittingAnswer == true,
+                    answerError = previous?.answerError.takeIf { isSameQuestion },
                     isCancelling = keepCancelling,
                 )
                 val pending = snapshot.pendingQuestion

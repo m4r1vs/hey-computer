@@ -14,11 +14,8 @@ import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -43,10 +40,6 @@ internal fun StreamingCard(
     haptics: HapticsPlayer,
     modifier: Modifier = Modifier,
 ) {
-    // Once there was an answer, a new "step" during the same question is why it failed: that is where the
-    // controller puts it. It belongs into the card then, and not below it as well.
-    var stepBefore by remember(state.pendingQuestion) { mutableStateOf<String?>(null) }
-    val step = stepBefore ?: state.progressStatus
     val answeredHere = remember(state.turnId) { mutableStateListOf<StatusNote>() }
 
     Column(modifier = modifier.fillMaxWidth().padding(vertical = 12.dp)) {
@@ -62,7 +55,7 @@ internal fun StreamingCard(
         Spacer(modifier = Modifier.height(8.dp))
 
         ThinkingWave(
-            step = step,
+            step = state.progressStatus,
             isThinking = state.streamedMarkdown.isEmpty() && state.pendingQuestion == null && !state.isCancelling,
             haptics = haptics,
             // The card of a question is wider than the rest: it has large type and stands in another card.
@@ -70,11 +63,8 @@ internal fun StreamingCard(
             waveInset = WIDER,
             question = state.pendingQuestion,
             isSubmitting = state.isSubmittingAnswer,
-            error = state.progressStatus.takeIf { it != step },
-            onAnswer = { answer ->
-                stepBefore = step.orEmpty()
-                onAnswerQuestion(answer)
-            },
+            error = state.answerError,
+            onAnswer = onAnswerQuestion,
             onAnswered = { question, answer ->
                 answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, question, answer)
             },
@@ -84,7 +74,7 @@ internal fun StreamingCard(
             TurnSteps(
                 notes = state.statusNotes.filterNot(StatusNote::isSettledQuestion),
                 isRunning = true,
-                current = step,
+                current = state.progressStatus,
                 maxListHeight = STEPS_HEIGHT,
             )
             SettledQuestions(state.statusNotes, answeredHere = answeredHere)
