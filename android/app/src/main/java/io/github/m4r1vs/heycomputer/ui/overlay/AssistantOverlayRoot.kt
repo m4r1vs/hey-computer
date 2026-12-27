@@ -97,6 +97,7 @@ import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
+import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
@@ -576,7 +577,7 @@ private fun OverlayComposer(
         placeholder = when {
             streaming?.isCancelling == true -> "Cancelling…"
             streaming?.pendingQuestion != null -> "Answer above"
-            streaming != null -> "Nudge ${SharedCopy.shared.brand.ai}…"
+            streaming != null -> NUDGE_PLACEHOLDER
             else -> SharedCopy.shared.ask.placeholder
         },
         onSend = {

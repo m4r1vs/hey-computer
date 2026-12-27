@@ -227,8 +227,11 @@ internal class ThreadCache {
 }
 
 internal class ThreadInput(
+    val placeholder: String,
+    val canSend: Boolean,
     val cancel: ComposerCancel?,
-    val onSend: (text: String, source: InputSource) -> Unit,
+    /** It calls [onFailed] if the text did not get anywhere, and so is still to be sent. */
+    val onSend: (text: String, source: InputSource, onFailed: () -> Unit) -> Unit,
 )
 
 /** Lets a list scroll behind the input bar, but end above it. Read while measuring, as it follows the keyboard. */
@@ -316,14 +319,17 @@ private fun DockedComposer(
         Composer(
             text = draft.text,
             onTextChange = { setDraft(Draft(it, draft.isSpoken && it.isNotBlank())) },
-            placeholder = SharedCopy.shared.ask.placeholder,
+            placeholder = thread?.placeholder ?: SharedCopy.shared.ask.placeholder,
             onSend = {
                 val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
                 val prompt = draft.text.trim()
-                val send = if (openThread != null) thread?.onSend else onNewThread
-                if (send != null) {
+                if (openThread == null) {
                     setDraft(Draft())
-                    send(prompt, source)
+                    onNewThread(prompt, source)
+                } else if (thread != null) {
+                    val sent = draft
+                    setDraft(Draft())
+                    thread.onSend(prompt, source) { if (threadDraft.text.isBlank()) threadDraft = sent }
                 }
             },
             onDictate = {
@@ -338,6 +344,7 @@ private fun DockedComposer(
                 }
             },
             enabled = enrollmentState.isEnrolled,
+            canSend = thread?.canSend != false,
             listening = if (dictation.isListening) {
                 ComposerListening(dictation.transcript, { dictation.level }, onStop = dictation::stop)
             } else {

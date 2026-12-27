@@ -48,4 +48,34 @@ class LoadedTurnsTest {
         assertEquals(whole, loaded(1L..3L, hasMore = true).withNewest(whole))
         assertEquals(loaded(1L..3L, hasMore = true), LoadedTurns().withNewest(loaded(1L..3L, hasMore = true)))
     }
+
+    private val cutShort = ActiveTurnSnapshot(
+        turnId = 7L,
+        conversationId = 1L,
+        promptText = "What can I cook?",
+        streamedMarkdown = "A stew with",
+    )
+
+    @Test
+    fun whatANudgeCutShortStaysBeforeIt() {
+        val nudged = loaded(1L..6L, hasMore = false).withInterrupted(cutShort)
+        val later = nudged.withNewest(loaded((5L..6L) + 8L, hasMore = true))
+        assertEquals((1L..8L).toList(), later.shown.map { it.id })
+        assertEquals("A stew with", later.shown[6].answer)
+        assertEquals("What can I cook?", later.shown[6].request)
+        assertEquals((1L..6L) + 8L, later.turns.map { it.id })
+        assertEquals(later.shown, nudged.withNewest(loaded((1L..6L) + 8L, hasMore = false)).shown)
+    }
+
+    @Test
+    fun aTurnThatCompletedJustBeforeTheNudgeIsShownOnce() {
+        val nudged = loaded(1L..6L, hasMore = false).withInterrupted(cutShort)
+        assertEquals(loaded(1L..8L, hasMore = false).turns, nudged.withNewest(loaded(1L..8L, hasMore = false)).shown)
+    }
+
+    @Test
+    fun aQueuedRecordOfItGivesWay() {
+        val queued = loaded(7L..7L, hasMore = false).turns.single().copy(status = TurnStatus.QUEUED)
+        assertEquals("A stew with", LoadedTurns(listOf(queued)).withInterrupted(cutShort).shown.single().answer)
+    }
 }

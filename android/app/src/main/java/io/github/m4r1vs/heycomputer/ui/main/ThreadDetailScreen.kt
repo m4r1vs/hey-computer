@@ -96,6 +96,7 @@ import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
+import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
@@ -138,11 +139,11 @@ internal fun ThreadDetailScreen(
     var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
     var loaded by remember(conversationId) { mutableStateOf(cache[effectiveConversationId]) }
-    val turns = loaded.turns
+    val turns = loaded.shown
     LaunchedEffect(loaded) { cache[effectiveConversationId] = loaded }
     // So that a recreated activity finds the turn it was scrolled to.
     var loadedCount by rememberSaveable(conversationId) { mutableStateOf(0) }
-    LaunchedEffect(turns.size) { if (turns.isNotEmpty()) loadedCount = turns.size }
+    LaunchedEffect(loaded.turns.size) { if (loaded.turns.isNotEmpty()) loadedCount = loaded.turns.size }
     var isLoadingOlder by remember(conversationId) { mutableStateOf(false) }
     var olderFailed by remember(conversationId) { mutableStateOf(false) }
     var isLoading by remember(conversationId) { mutableStateOf(effectiveConversationId != null) }
@@ -359,10 +360,33 @@ internal fun ThreadDetailScreen(
         }.collect { isDue -> if (isDue) loadOlder() }
     }
 
+    fun answer(conversationId: Long, answer: String, onFailed: () -> Unit = {}) {
+        isSubmittingQuestion = true
+        questionActionError = null
+        scope.launch {
+            repository.answerNow(conversationId, answer).onFailure { err ->
+                questionActionError = err.message ?: "Failed to submit answer"
+                onFailed()
+            }
+            isSubmittingQuestion = false
+        }
+    }
+
     val cancellable = matchingActiveTurn?.takeIf { it.isStreaming }
+    val message = threadMessage(matchingActiveTurn, isCancelling, turns.lastOrNull()?.id ?: effectiveConversationId)
     val input = ThreadInput(
+        placeholder = when {
+            isCancelling -> "Cancelling…"
+            message is ThreadMessage.Answer -> SharedCopy.shared.turn.answerHint
+            cancellable != null -> NUDGE_PLACEHOLDER
+            else -> SharedCopy.shared.ask.placeholder
+        },
+        canSend = message != ThreadMessage.NotYet && !(message is ThreadMessage.Answer && isSubmittingQuestion),
         cancel = cancellable?.let { running ->
-            ComposerCancel(isReady = running.turnId != null && !isCancelling) {
+            ComposerCancel(
+                isReady = running.turnId != null && !isCancelling,
+                isWaiting = running.openQuestion != null && !isSubmittingQuestion && !isCancelling,
+            ) {
                 val turnId = running.turnId ?: return@ComposerCancel
                 isCancelling = true
                 scope.launch {
@@ -371,9 +395,22 @@ internal fun ThreadDetailScreen(
                 }
             }
         },
-        onSend = { prompt, source ->
-            // The first turn of a thread may still be running; its id is the conversation's.
-            val replyToId = turns.lastOrNull()?.id ?: effectiveConversationId
+        onSend = send@{ prompt, source, onFailed ->
+            val replyToId = when (message) {
+                ThreadMessage.NotYet -> return@send onFailed()
+
+                is ThreadMessage.Answer -> {
+                    haptics.play(HapticCue.MESSAGE_SENT)
+                    return@send answer(message.conversationId, prompt, onFailed)
+                }
+
+                is ThreadMessage.Nudge -> {
+                    loaded = loaded.withInterrupted(message.turn)
+                    message.turnId
+                }
+
+                is ThreadMessage.Ask -> message.replyTo
+            }
             questionActionError = null
             startedNewTurnHere = true
             if (title == null) title = threadTitle(prompt)
@@ -384,7 +421,8 @@ internal fun ThreadDetailScreen(
                 text = prompt,
                 source = source,
                 replyToTurnId = replyToId,
-                forceNew = effectiveConversationId == null,
+                forceNew = replyToId == null,
+                isNudge = message is ThreadMessage.Nudge,
             )
         },
     )
@@ -534,17 +572,7 @@ internal fun ThreadDetailScreen(
                                 isSubmittingQuestion = isSubmittingQuestion,
                                 questionActionError = questionActionError,
                                 onCopy = { copyTextToClipboard(context, it) },
-                                onAnswerQuestion = { convId, answer ->
-                                    isSubmittingQuestion = true
-                                    questionActionError = null
-                                    scope.launch {
-                                        repository.answerNow(convId, answer)
-                                            .onFailure { err ->
-                                                questionActionError = err.message ?: "Failed to submit answer"
-                                            }
-                                        isSubmittingQuestion = false
-                                    }
-                                },
+                                onAnswerQuestion = { convId, text -> answer(convId, text) },
                                 onOpenSetup = onOpenSetup,
                                 haptics = haptics,
                             )

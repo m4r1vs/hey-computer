@@ -151,6 +151,35 @@ internal class ReferenceBackend(
     override fun attachToConversation(conversationId: Long) = Unit
     override fun clearActiveTurn() = Unit
 
+    private var answering: Job? = null
+
+    /** As the server does it: the turn gets its number a little later, and its conversation with the answer. */
+    override fun startAsk(
+        text: String,
+        source: InputSource,
+        replyToTurnId: Long?,
+        forceNew: Boolean,
+        isNudge: Boolean,
+    ) {
+        answering?.cancel()
+        val turnId = maxOf(turns.maxOfOrNull { it.id } ?: THREAD, activeTurn.value?.turnId ?: THREAD) + 1
+        val start = ActiveTurnSnapshot(promptText = text)
+        activeTurn.value = start
+        answering = MainScope().launch {
+            delay(300)
+            val accepted = start.copy(turnId = turnId, progressStatus = "Thinking…")
+            activeTurn.value = accepted
+            delay(4_000)
+            activeTurn.value = accepted.copy(
+                conversationId = replyToTurnId?.let { THREAD } ?: turnId,
+                progressStatus = null,
+                streamedMarkdown = "Then **leave at 8:35**: the train at 8:52 gets you there in time.",
+                isStreaming = false,
+                isCompleted = true,
+            )
+        }
+    }
+
     override suspend fun verifyConnection(): Result<DeviceRecord> =
         Result.failure(IOException("Timed out after 10 s"))
 

@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -59,6 +60,9 @@ class ComposerListening(
  */
 class ComposerCancel(val isReady: Boolean, val isWaiting: Boolean = false, val onCancel: () -> Unit)
 
+/** While Computer works: what is sent then steers it at once. */
+internal val NUDGE_PLACEHOLDER get() = "Nudge ${SharedCopy.shared.brand.ai}…"
+
 class ComposerNotice(val text: String, val isError: Boolean)
 
 /**
@@ -80,6 +84,8 @@ fun Composer(
     onDictate: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    /** Whether text can go now. Unlike [enabled], it leaves the keyboard open. */
+    canSend: Boolean = true,
     listening: ComposerListening? = null,
     cancel: ComposerCancel? = null,
     notice: ComposerNotice? = null,
@@ -202,7 +208,8 @@ fun Composer(
                 enabled = when (action) {
                     ComposerAction.CANCEL -> cancel?.isReady == true
                     ComposerAction.STOP -> true
-                    else -> enabled
+                    ComposerAction.SEND -> enabled && canSend
+                    ComposerAction.DICTATE -> enabled
                 },
                 label = when (action) {
                     ComposerAction.DICTATE -> "Start dictation"
