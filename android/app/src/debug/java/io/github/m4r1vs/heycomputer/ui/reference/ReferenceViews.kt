@@ -49,7 +49,7 @@ import kotlinx.coroutines.launch
 
 internal class MainReference(
     val route: MainRoute,
-    val backend: ReferenceBackend = ReferenceBackend(),
+    val backend: HeyComputerBackend = ReferenceBackend(),
     val isReady: Boolean = true,
     val pairing: PairingState = PairingState.None,
     val speech: SpeechController = ReferenceSpeech(),
@@ -177,7 +177,7 @@ private const val PROMPT = "And if I take the bike instead, when do I have to le
 private const val TITLE = "When does the next train to the office leave?"
 private const val PAIRING_LINK = "https://hc.example.com/pair#t=made-up-token-for-the-reference"
 
-private val ENROLLED = EnrollmentState(
+internal val ENROLLED = EnrollmentState(
     dashboardBaseUrl = "https://hc.example.com",
     apiBaseUrl = "https://api.hc.example.com",
     deviceId = "dev_0123456789abcdef",
@@ -256,7 +256,7 @@ private fun question(kind: QuestionKind) = PendingQuestion(
     askedAtMs = 1L,
 )
 
-private fun activeThread(
+internal fun activeThread(
     id: Long,
     status: TurnStatus,
     title: String,
@@ -295,7 +295,7 @@ private val ACTIVE = listOf(
     activeThread(203L, TurnStatus.QUEUED, "Back up the photos", elapsedSecs = 3L),
 )
 
-private fun historyItem(
+internal fun historyItem(
     id: Long,
     title: String,
     turnCount: Long,
@@ -322,7 +322,7 @@ private fun historyItem(
     errorPreview = error,
 )
 
-private val HISTORY = listOf(
+internal val HISTORY = listOf(
     historyItem(
         THREAD,
         TITLE,
@@ -427,6 +427,10 @@ private fun pairing(state: PairingState, enrollment: EnrollmentState = ENROLLED)
         pairing = state,
     )
 
+private const val LONG_QUESTION = "The meeting at 10:00 has eleven people in it, and three of them have no other " +
+    "time today. Shall I move it to 10:30 anyway, write to those three that the notes will follow in the afternoon, " +
+    "and put the shower and the way to the office into the calendar as well?"
+
 /** Built for each activity, as they hold state. */
 internal fun mainViews(): Map<String, MainReference> {
     val link = requireNotNull(PairingLink.parse(PAIRING_LINK))
@@ -435,6 +439,8 @@ internal fun mainViews(): Map<String, MainReference> {
     val conversations = MainRoute.Conversations
     return mapOf(
         "conversations" to MainReference(conversations),
+        "conversations-live" to MainReference(conversations, LiveFeedBackend()),
+        "conversations-elsewhere" to MainReference(conversations, LiveFeedBackend(isAnsweredElsewhere = true, question = LONG_QUESTION)),
         "conversations-loading" to MainReference(conversations, ReferenceBackend(feed = Loading.NEVER)),
         "conversations-empty" to MainReference(
             conversations,

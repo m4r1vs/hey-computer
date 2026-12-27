@@ -15,6 +15,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import io.github.m4r1vs.heycomputer.MainRoute
@@ -52,6 +55,14 @@ class ReferenceActivity : ComponentActivity() {
             return
         }
         val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
+        // 0 is a system without animations, and 5 shows each step of one on an emulator that is short of frames.
+        intent.getFloatExtra("motion", -1f).takeIf { it >= 0f }?.let { factor ->
+            val scale = object : MotionDurationScale {
+                override val scaleFactor = factor
+            }
+            window.decorView.compositionContext =
+                window.decorView.createLifecycleAwareWindowRecomposer(scale, lifecycle)
+        }
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
             HeyComputerTheme {

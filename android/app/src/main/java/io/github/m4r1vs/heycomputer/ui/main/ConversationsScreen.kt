@@ -1,12 +1,12 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,11 +18,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,24 +27,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Forum
-import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ShapeDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -70,9 +62,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -112,12 +105,18 @@ fun ConversationsScreen(
     val searchListState = rememberLazyListState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val keyboard = LocalSoftwareKeyboardController.current
+    val haptics = LocalHapticFeedback.current
 
     val cachedFeed = remember(repository, enrollmentState.isEnrolled) {
         if (enrollmentState.isEnrolled) repository.cachedHistoryFeed.value else null
     }
     var activeThreads by remember { mutableStateOf(cachedFeed?.activeThreads.orEmpty()) }
     var historyItems by remember { mutableStateOf(cachedFeed?.items.orEmpty()) }
+    // When each turn started, and what was answered here that the feed does not know of yet.
+    var starts by remember {
+        mutableStateOf(settleStarts(emptyMap(), activeThreads, SystemClock.elapsedRealtime()))
+    }
+    var answers by remember { mutableStateOf(emptyMap<QuestionKey, GivenAnswer>()) }
     var hasLoadedOnce by remember { mutableStateOf(cachedFeed != null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -203,9 +202,10 @@ fun ConversationsScreen(
             hasLoadedOnce = true
             return@withLock
         }
-        val wasAtTop = !listState.canScrollBackward
         repository.fetchHistoryFeed(limit = 50)
             .onSuccess { feed ->
+                starts = settleStarts(starts, feed.activeThreads, SystemClock.elapsedRealtime())
+                answers = answers.stillOpenIn(feed.activeThreads)
                 activeThreads = feed.activeThreads
                 historyItems = feed.items
                 errorMessage = null
@@ -219,8 +219,6 @@ fun ConversationsScreen(
                 }
             }
         hasLoadedOnce = true
-        // The list keeps the item it shows at its top, which hides a new one above it.
-        if (wasAtTop) listState.requestScrollToItem(0)
     }
 
     fun refresh() {
@@ -232,6 +230,32 @@ fun ConversationsScreen(
             load(isAsked = true)
             shownLongEnough.join()
             isRefreshing = false
+        }
+    }
+
+    fun answer(question: QuestionKey, isYes: Boolean) {
+        val given = answers[question]
+        if (given != null && given !is GivenAnswer.Failed) return
+        haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+        answers += question to GivenAnswer.Sending(isYes)
+        // Not in the row: that is gone when it is scrolled away.
+        scope.launch {
+            val result = repository.answerQuestion(question.conversationId, if (isYes) "yes" else "no")
+            if (result.isSuccess) {
+                answers += question to GivenAnswer.Accepted(isYes)
+                load(isAsked = false)
+                return@launch
+            }
+            // It may have failed because the question was answered on another device.
+            load(isAsked = false)
+            if (activeThreads.any { it.questionKey() == question }) {
+                val message = result.exceptionOrNull()?.message ?: "Failed to submit answer"
+                answers += question to GivenAnswer.Failed(isYes, message)
+            } else {
+                answers += question to GivenAnswer.TooLate
+                delay(NOTE_MS)
+                answers -= question
+            }
         }
     }
 
@@ -312,6 +336,16 @@ fun ConversationsScreen(
         }
     }
 
+    val conversations = remember(activeThreads, historyItems, answers, starts) {
+        listConversations(activeThreads, historyItems, answers, starts)
+    }
+    val searchWords = remember(searchQuery) { searchQuery.split(WHITESPACE).filter(String::isNotEmpty) }
+
+    fun showQuestion() {
+        // It is the first row, below the banner if there is one.
+        scope.launch { listState.animateScrollToItem(0) }
+    }
+
     val isRevoked = isRevokedError || enrollmentState.revoked || connectionState is WsConnectionState.Revoked
     val displayedActiveThreads = if (isActiveSearch) {
         if (hasCompletedServerSearch) {
@@ -330,6 +364,10 @@ fun ConversationsScreen(
         }
     } else {
         historyItems
+    }
+
+    val found = remember(displayedActiveThreads, displayedHistoryItems, answers, starts) {
+        listConversations(displayedActiveThreads, displayedHistoryItems, answers, starts)
     }
 
     val searchInsets = WindowInsets.ime.union(WindowInsets.navigationBars)
@@ -363,8 +401,12 @@ fun ConversationsScreen(
                     onClose = ::exitSearch,
                 )
             } else {
-                LargeTopAppBar(
+                LargeFlexibleTopAppBar(
                     title = { Text(SharedCopy.shared.sections.conversations, fontFamily = Reforma1969FontFamily) },
+                    subtitle = {
+                        // It claims nothing about a list that is not there, but keeps its place for when it is.
+                        if (conversations.isEmpty()) Text("") else ConversationSummary(conversations, ::showQuestion)
+                    },
                     actions = {
                         ConnectionProblemBadge(connectionState = connectionState)
                         if (enrollmentState.isEnrolled) {
@@ -461,15 +503,15 @@ fun ConversationsScreen(
                         }
 
                         else -> {
-                            ConversationsList(
-                                listState = searchListState,
+                            ConversationList(
+                                conversations = found,
                                 contentPadding = listContentPadding,
-                                bannerError = searchError,
-                                isRevoked = isRevoked,
-                                activeThreads = displayedActiveThreads,
-                                historyItems = displayedHistoryItems,
-                                onOpenConversation = ::openConversation,
-                                onOpenSetup = onOpenSetup,
+                                isVisible = isVisible,
+                                onOpen = { openConversation(it.id, it.title) },
+                                onAnswer = ::answer,
+                                words = searchWords,
+                                listState = searchListState,
+                                banner = searchError?.let { { ErrorBanner(it, isRevoked, onOpenSetup) } },
                             )
                         }
                     }
@@ -547,15 +589,14 @@ fun ConversationsScreen(
                         }
 
                         else -> {
-                            ConversationsList(
-                                listState = listState,
+                            ConversationList(
+                                conversations = conversations,
                                 contentPadding = listContentPadding,
-                                bannerError = errorMessage,
-                                isRevoked = isRevoked,
-                                activeThreads = activeThreads,
-                                historyItems = historyItems,
-                                onOpenConversation = ::openConversation,
-                                onOpenSetup = onOpenSetup,
+                                isVisible = isVisible,
+                                onOpen = { openConversation(it.id, it.title) },
+                                onAnswer = ::answer,
+                                listState = listState,
+                                banner = errorMessage?.let { { ErrorBanner(it, isRevoked, onOpenSetup) } },
                             )
                         }
                     }
@@ -700,273 +741,12 @@ private fun SearchTopAppBar(
 }
 
 @Composable
-private fun ConversationsList(
-    listState: LazyListState,
-    contentPadding: PaddingValues,
-    bannerError: String?,
-    isRevoked: Boolean,
-    activeThreads: List<HistoryActiveThread>,
-    historyItems: List<HistoryItem>,
-    onOpenConversation: (id: Long, title: String) -> Unit,
-    onOpenSetup: () -> Unit,
-) {
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (bannerError != null) {
-            item(key = "error_banner") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    StatusBanner(text = bannerError, isError = true)
-                    if (isRevoked) {
-                        FilledTonalButton(onClick = onOpenSetup) {
-                            Text("Open Setup")
-                        }
-                    }
-                }
-            }
-        }
-
-        if (activeThreads.isNotEmpty()) {
-            item(key = "header_active") {
-                SectionHeader(
-                    title = SharedCopy.shared.sections.activeConversations,
-                    count = activeThreads.size,
-                )
-            }
-            items(
-                items = activeThreads,
-                key = { "active_${it.conversationId}_${it.id}" },
-            ) { thread ->
-                ActiveThreadCard(
-                    thread = thread,
-                    onClick = { onOpenConversation(thread.conversationId, thread.title) },
-                )
-            }
-        }
-
-        if (historyItems.isNotEmpty()) {
-            item(key = "header_history") {
-                SectionHeader(
-                    title = "History",
-                    count = historyItems.size,
-                )
-            }
-            items(
-                items = historyItems,
-                key = { "history_${it.conversationId}_${it.id}" },
-            ) { item ->
-                HistoryItemCard(
-                    item = item,
-                    onClick = { onOpenConversation(item.conversationId, item.title) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SectionHeader(
-    title: String,
-    count: Int,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-        ) {
-            Text(
-                text = count.toString(),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ActiveThreadCard(
-    thread: HistoryActiveThread,
-    onClick: () -> Unit,
-) {
-    val statusContainer = when (thread.status) {
-        TurnStatus.NEEDS_ATTENTION -> MaterialTheme.colorScheme.tertiaryContainer
-        TurnStatus.RUNNING -> MaterialTheme.colorScheme.primaryContainer
-        else -> MaterialTheme.colorScheme.surfaceContainerHighest
-    }
-    val statusContent = when (thread.status) {
-        TurnStatus.NEEDS_ATTENTION -> MaterialTheme.colorScheme.onTertiaryContainer
-        TurnStatus.RUNNING -> MaterialTheme.colorScheme.onPrimaryContainer
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeDefaults.Large,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = statusContainer,
-                ) {
-                    Text(
-                        text = thread.status.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusContent,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
-                Text(
-                    text = formatElapsed(thread.elapsedSecs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Text(
-                text = thread.title.ifBlank { thread.request.ifBlank { "Conversation #${thread.conversationId}" } },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            val pending = thread.pendingQuestion
-            if (pending != null) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = ShapeDefaults.Medium,
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.QuestionAnswer,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = pending.question,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            } else if (!thread.latestStatus.isNullOrBlank()) {
-                Text(
-                    text = thread.latestStatus,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HistoryItemCard(
-    item: HistoryItem,
-    onClick: () -> Unit,
-) {
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeDefaults.Large,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = item.relativeTime.ifBlank { item.createdLocal },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                ) {
-                    val label = if (item.turnCount == 1L) "1 turn" else "${item.turnCount} turns"
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    )
-                }
-            }
-
-            Text(
-                text = item.title.ifBlank { "Conversation #${item.conversationId}" },
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            if (item.requestPreview.isNotBlank()) {
-                Text(
-                    text = item.requestPreview,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            if (item.answerPreview.isNotBlank()) {
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = item.answerPreview,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            if (!item.errorPreview.isNullOrBlank()) {
-                StatusBanner(text = item.errorPreview, isError = true)
+private fun ErrorBanner(text: String, isRevoked: Boolean, onOpenSetup: () -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        StatusBanner(text = text, isError = true)
+        if (isRevoked) {
+            FilledTonalButton(onClick = onOpenSetup) {
+                Text("Open Setup")
             }
         }
     }
@@ -978,18 +758,12 @@ internal val TurnStatus.label: String
         else -> name.lowercase().replaceFirstChar(Char::uppercase)
     }
 
-private fun formatElapsed(secs: Long): String {
-    val safe = secs.coerceAtLeast(0L)
-    val mins = safe / 60L
-    val rem = safe % 60L
-    return if (mins > 0L) {
-        "${mins}m ${rem.toString().padStart(2, '0')}s"
-    } else {
-        "${rem}s"
-    }
-}
-
 private const val MIN_REFRESH_MS = 700L
 private const val ACTIVE_REFRESH_MS = 4_000L
 private const val IDLE_REFRESH_MS = 30_000L
 private const val SEARCH_DEBOUNCE_MS = 220L
+
+/** How long a row says that its question was already answered. */
+private const val NOTE_MS = 4_000L
+
+private val WHITESPACE = Regex("\\s+")
