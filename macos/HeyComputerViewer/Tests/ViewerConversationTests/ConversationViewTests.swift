@@ -249,14 +249,27 @@ final class ConversationViewTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(heights.last), 2_000)
     }
 
-    func testAHeadingAfterACardHasTheRoomItHasInAPage() {
-        func gap(_ html: String, first: Bool = false, after: MarkdownPart.BlockKind? = nil) -> CGFloat {
-            ConversationPage.gap(above: MarkdownPart(html: html, text: "", isFirst: first, after: after))
+    func testTextKeepsItsDistanceFromACard() throws {
+        func gap(_ html: String, belowCard: Bool = true, first: Bool = false, after: MarkdownPart.BlockKind? = nil) -> CGFloat {
+            ConversationPage.gap(above: MarkdownPart(html: html, text: "", isFirst: first, after: after), isBelowCard: belowCard)
         }
+        XCTAssertEqual(gap("<h1>a</h1>"), 58, "the room it has in a page is more")
         XCTAssertEqual(gap("<h2>a</h2>"), 45)
-        XCTAssertEqual(gap("<h2>a</h2>", first: true), ConversationPage.gapInTurn)
-        XCTAssertEqual(gap("<hr />"), ConversationPage.gapInTurn)
-        XCTAssertEqual(gap("<h2>a</h2>", after: .paragraph), 0)
+        XCTAssertEqual(gap("<h3>a</h3>"), ConversationPage.gapAroundCard)
+        XCTAssertEqual(gap("<hr />"), ConversationPage.gapAroundCard)
+        XCTAssertEqual(gap("<p>a</p>", first: true), ConversationPage.gapAroundCard, "below a card that comes first")
+        XCTAssertEqual(gap("<h2>a</h2>", belowCard: false, first: true), ConversationPage.gapInTurn)
+        XCTAssertEqual(gap("<h2>a</h2>", belowCard: false, after: .paragraph), 0)
+
+        let widget = try Made.widget("plan", "expand/day_plan")
+        let turn = Made.turn(1, segments: [
+            Made.markdown("m0", "<p>a</p>"), Made.card(widget), Made.markdown("m1", "<p>b</p>", first: false),
+        ], widgets: [widget])
+        stage.load([turn])
+        XCTAssertEqual(
+            stage.view.blocks.compactMap { if case .segment = $0.id.part { $0.gap } else { nil } }.suffix(2),
+            [ConversationPage.gapAroundCard, ConversationPage.gapAroundCard]
+        )
     }
 
     // MARK: Holding the place

@@ -85,6 +85,33 @@ final class PageTests: XCTestCase {
         }
     }
 
+    /// One color for all but a danger, whatever the kind is.
+    func testCalloutsAndLinksHaveTheThemeColor() async {
+        let kinds = ["note", "tip", "important", "warning", "caution"]
+        let callouts = kinds.map {
+            "<aside class=\"callout callout-\($0)\"><div class=\"callout-title\">\($0)</div><div class=\"callout-body\"><p>a</p></div></aside>"
+        }
+        for isDark in [false, true] {
+            var look = Stage.look
+            look.isDark = isDark
+            stage.pool.look = look
+            stage.show([.part(MarkdownPart(html: callouts.joined() + "<p><a href=\"https://example.org\">a</a></p>"), height: 600)])
+            await stage.settle()
+            let page = stage.views[0].page(at: 0)!
+            func color(_ element: String, _ property: String) async -> String? {
+                await page.ask("return getComputedStyle(document.querySelector('\(element)')).\(property)") as? String
+            }
+            await stage.until("the look") { await color("a", "color") == "rgb(74, 105, 158)" }
+            for kind in kinds.dropLast() {
+                let title = await color(".callout-\(kind) .callout-title", "color"), edge = await color(".callout-\(kind)", "borderLeftColor")
+                XCTAssertEqual(title, "rgb(74, 105, 158)", kind)
+                XCTAssertEqual(edge, "rgb(115, 132, 50)", kind)
+            }
+            let danger = await color(".callout-caution .callout-title", "color")
+            XCTAssertEqual(danger, isDark ? "rgb(255, 149, 141)" : "rgb(134, 24, 27)")
+        }
+    }
+
     func testDropCapAndColors() async {
         var look = Stage.look
         look.dropCap = true

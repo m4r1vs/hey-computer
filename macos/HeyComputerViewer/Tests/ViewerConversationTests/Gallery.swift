@@ -65,6 +65,8 @@ final class Gallery: XCTestCase {
     private static let accents: [(name: String, light: Color, dark: Color)] = [
         // Those of `FlexokiSurfacePalette`, without a wallpaper.
         ("blue", Color(red: 0.125, green: 0.369, blue: 0.651), Color(red: 0.263, green: 0.522, blue: 0.745)),
+        // A theme color as a wallpaper gives it.
+        ("green", Color(red: 0.506, green: 0.569, blue: 0.247), Color(red: 0.506, green: 0.569, blue: 0.247)),
         ("pink", Color(red: 0.761, green: 0.094, blue: 0.357), Color(red: 0.941, green: 0.384, blue: 0.573)),
     ]
 

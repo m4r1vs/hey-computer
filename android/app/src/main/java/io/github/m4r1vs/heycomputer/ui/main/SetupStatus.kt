@@ -71,8 +71,8 @@ internal fun WsStatusBadge(
         )
         WsConnectionState.Connecting -> Triple(
             status.connecting,
-            MaterialTheme.colorScheme.tertiary,
-            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.primaryContainer,
         )
         WsConnectionState.Revoked -> Triple(
             status.revoked,

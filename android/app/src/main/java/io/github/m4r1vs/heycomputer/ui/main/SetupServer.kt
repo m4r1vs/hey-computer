@@ -157,7 +157,6 @@ internal fun LookaheadScope.SetupServer(
                 "Enrolled as ${enrollmentState.deviceName.ifBlank { "—" }}"
             },
             isEmphasized = isExpiring,
-            isError = isExpiring,
         ) { ExpandChevron(isExpanded) }
     }
     SetupSegment(
@@ -176,7 +175,11 @@ internal fun LookaheadScope.SetupServer(
             Fact("Device ID", enrollmentState.deviceId, isCode = true)
             Fact("Dashboard", enrollmentState.dashboardBaseUrl)
             Fact("API", enrollmentState.apiBaseUrl)
-            Fact("Cert Expires", expires, color = if (isExpiring) colors.error else colors.onSurface)
+            val hasExpired = isExpiring && enrollmentState.expiresAtMs <= System.currentTimeMillis()
+            Fact(
+                "Cert Expires", expires,
+                color = if (hasExpired) colors.error else if (isExpiring) colors.primary else colors.onSurface,
+            )
             Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
                 Text("WebSocket", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                 WsStatusBadge(connectionState)

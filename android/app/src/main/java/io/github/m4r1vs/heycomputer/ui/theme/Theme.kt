@@ -39,18 +39,14 @@ val successColor: Color
     @Composable get() =
         if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFF81C784) else Color(0xFF2E7D32)
 
-/** Nor one for "look at this". Fixed, so that it stays amber beside every wallpaper. */
-val warningColor: Color
-    @Composable get() =
-        if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFFFFB74D) else Color(0xFF8A5000)
-
 @Composable
 fun HeyComputerTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    // Re-read the system dynamic palette whenever Android pushes a configuration or theme overlay change.
+    // Reads the colors of the system again after each change of the configuration. New colors are one too, by its
+    // `assetsSeq`, and the windows of the services hear of it like an activity: one that is hidden, when it is shown.
     val configuration = LocalConfiguration.current
     val context = LocalContext.current
     LaunchedEffect(configuration, dynamicColor) {

@@ -337,7 +337,7 @@
       run.status === "exit"
         ? (ok ? "✓" : "✗") + " exit " + run.exitCode
         : { denied: "⊘ denied", timedOut: "⊘ timed out", cancelled: "⊘ cancelled" }[run.status];
-    status.appendChild(el("span", "exit-badge " + (ok ? "is-ok" : "is-err"), badge));
+    status.appendChild(el("span", "exit-badge " + (ok ? "is-ok" : run.status === "cancelled" ? "" : "is-err"), badge));
     if (typeof run.durationMs === "number") {
       status.appendChild(el("span", "duration-label", durationLabel(run.durationMs)));
     }
@@ -464,7 +464,6 @@
     root.style.setProperty("--primary-color", next.primaryRgb);
     root.style.setProperty("--secondary-color", next.secondaryRgb);
     root.style.setProperty("--on-primary-color", next.onPrimaryHex);
-    root.style.setProperty("--on-accent-color", next.onPrimaryHex);
     document.body.classList.toggle("drop-cap-enabled", next.dropCap);
   }
 

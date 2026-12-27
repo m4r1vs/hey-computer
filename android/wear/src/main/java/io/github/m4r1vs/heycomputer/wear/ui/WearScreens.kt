@@ -1387,7 +1387,7 @@ private fun ConnectionStatusPill(state: WsConnectionState) {
     val copy = SharedCopy.shared.status
     val (dotColor, label) = when (state) {
         is WsConnectionState.Connected -> wearSuccessColor to copy.connected
-        WsConnectionState.Connecting -> MaterialTheme.colorScheme.tertiary to copy.connecting
+        WsConnectionState.Connecting -> MaterialTheme.colorScheme.primary to copy.connecting
         WsConnectionState.Revoked -> MaterialTheme.colorScheme.error to copy.revoked
         is WsConnectionState.Error -> MaterialTheme.colorScheme.error to copy.error
         WsConnectionState.Disconnected -> MaterialTheme.colorScheme.onSurfaceVariant to copy.offline

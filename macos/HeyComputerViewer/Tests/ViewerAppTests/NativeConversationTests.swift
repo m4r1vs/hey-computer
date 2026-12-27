@@ -712,6 +712,41 @@ final class NativeConversationTests: XCTestCase {
         try await until("the schedule is open") { self.state.selectedTab == .schedules }
     }
 
+    private static let everyBlock = """
+        | Knot | Turns | Holds on |
+        | --- | --- | --- |
+        | Bowline | 1 | anything |
+        | Rolling hitch | 3 | a rope under load |
+
+        The code is as wide as the text:
+
+        ```rust
+        /// How much of the rope is left.
+        fn rest(length: u32, knots: &[Knot]) -> Option<u32> {
+            let used: u32 = knots.iter().map(|knot| knot.turns * 12).sum();
+            length.checked_sub(used)
+        }
+        ```
+
+        A formula has a line of its own:
+
+        $$T_1 = T_2 \\cdot e^{\\mu \\varphi}$$
+
+        > The sea does not care which knot it was.
+
+        > [!tip]
+        > Wet ropes hold less, so take one more turn.
+
+        <details><summary>And steel?</summary>
+
+        No knots at all.
+
+        </details>
+
+        That is all about `knots`.
+
+        """
+
     /// The rest of what the window and the prompt can show.
     func testDrawTheOtherPages() async throws {
         try XCTSkipIf(ProcessInfo.processInfo.environment["HC_NATIVE_PICTURES"] == nil, "HC_NATIVE_PICTURES is not set")
@@ -719,7 +754,7 @@ final class NativeConversationTests: XCTestCase {
         try store(2) { $0 == 2 ? try [Self.fixture("day_plan").merging(["id": "plan"]) { $1 }] : [] }
         try await daemon.start()
         let file = daemon.folder.appendingPathComponent("knots.md")
-        try "# Knots\n\n\(Self.answer.prefix(4).joined())\n```sh\ntrue\n```\n".write(to: file, atomically: true, encoding: .utf8)
+        try "# Knots\n\n\(Self.everyBlock)".write(to: file, atomically: true, encoding: .utf8)
         await launch()
         func pictures(_ name: String) async throws {
             for isDark in [false, true] {

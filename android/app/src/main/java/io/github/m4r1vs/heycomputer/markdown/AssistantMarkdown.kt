@@ -454,14 +454,14 @@ private fun DrawScope.drawCheckbox(checked: Boolean, theme: MarkdownTheme) {
         )
         return
     }
-    drawRoundRect(theme.checkedFill, topLeft, Size(side, side), CornerRadius(radius))
+    drawRoundRect(theme.accent, topLeft, Size(side, side), CornerRadius(radius))
     val tick = Path().apply {
         moveTo(topLeft.x + 0.25f * side, topLeft.y + 0.54f * side)
         lineTo(topLeft.x + 0.44f * side, topLeft.y + 0.76f * side)
         lineTo(topLeft.x + 0.75f * side, topLeft.y + 0.28f * side)
     }
     drawPath(
-        tick, theme.checkMark,
+        tick, theme.onAccent,
         style = Stroke(1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
     )
 }

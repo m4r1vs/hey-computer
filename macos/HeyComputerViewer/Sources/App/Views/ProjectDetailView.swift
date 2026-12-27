@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 public struct ProjectDetailView: View {
@@ -26,7 +27,7 @@ public struct ProjectDetailView: View {
     }
 
     private var isDark: Bool { colorScheme == .dark }
-    private var accentColor: Color { FlexokiPalette.primaryAccent(for: appState.themeManager) }
+    private var accentColor: Color { appState.themeManager.accent }
 
     public var body: some View {
         Group {
@@ -96,7 +97,7 @@ public struct ProjectDetailView: View {
                                         Label(project.threadCount == 1 ? "1 conversation" : "\(project.threadCount) conversations", systemImage: "bubble.left")
                                         if project.activeCodingCount > 0 {
                                             Label("\(project.activeCodingCount) coding", systemImage: "terminal")
-                                                .foregroundStyle(FlexokiPalette.semanticCyan(isDark: isDark))
+                                                .foregroundStyle(.accentText)
                                         }
                                     }
                                     .font(.system(size: 11))
@@ -197,7 +198,7 @@ public struct ProjectDetailView: View {
                         Label("New Conversation", systemImage: "square.and.pencil")
                             .font(.system(size: 12, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
+                    .quietButton()
                     .controlSize(.small)
 
                     Button {
@@ -206,7 +207,7 @@ public struct ProjectDetailView: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12))
                     }
-                    .buttonStyle(.bordered)
+                    .quietButton()
                     .controlSize(.small)
                     .help("Refresh project")
                 }
@@ -220,6 +221,7 @@ public struct ProjectDetailView: View {
                 Text("Coding (\(detail.codingSessions.count))").tag(ProjectSubTab.coding)
             }
             .pickerStyle(.segmented)
+            .prominentTint()
             .labelsHidden()
         }
         .padding(.horizontal, 20)
@@ -291,11 +293,8 @@ public struct ProjectDetailView: View {
         let mem = detail.memory
         let readOnlyChars = mem.readOnly.reduce(0) { $0 + $1.chars }
         let liveCombined = readOnlyChars + projectMemoryDraft.count
-        let maxBudget = max(1, mem.maxChars > 0 ? mem.maxChars : (mem.targetMaxChars > 0 ? mem.targetMaxChars : 4000))
-        let fraction = min(1.0, Double(liveCombined) / Double(maxBudget))
-        let barColor: Color = fraction > 0.95
-            ? FlexokiPalette.semanticRed(isDark: isDark)
-            : (fraction > 0.80 ? FlexokiPalette.semanticOrange(isDark: isDark) : accentColor)
+        let limit = max(1, mem.maxChars > 0 ? mem.maxChars : (mem.targetMaxChars > 0 ? mem.targetMaxChars : 4000))
+        let budget = Budget(used: liveCombined, limit: limit)
 
         return VStack(spacing: 12) {
             HStack(spacing: 12) {
@@ -305,11 +304,12 @@ public struct ProjectDetailView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     HStack(spacing: 10) {
-                        Text("\(liveCombined.formatted()) / \(maxBudget.formatted()) chars")
+                        Text("\(liveCombined.formatted()) / \(limit.formatted()) chars")
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        ProgressView(value: fraction)
-                            .tint(barColor)
+                        ProgressView(value: budget.fraction)
+                            .tint(budget.isOver ? Color.failure : AccentText.color(of: accentColor, isDark: isDark))
                             .frame(width: 140)
+                        budget.sign
                     }
                 }
 
@@ -318,7 +318,7 @@ public struct ProjectDetailView: View {
                 if projectMemoryDirty {
                     Text("Unsaved")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(FlexokiPalette.semanticOrange(isDark: isDark))
+                        .foregroundStyle(.accentText)
                 }
 
                 Button("Save Memory") {
@@ -328,7 +328,7 @@ public struct ProjectDetailView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(accentColor)
+                .prominentTint()
                 .controlSize(.small)
                 .disabled(!projectMemoryDirty)
                 .keyboardShortcut("s", modifiers: .command)
@@ -468,18 +468,6 @@ public struct ProjectDetailView: View {
     }
 
     private func statusPill(_ status: String) -> some View {
-        let color: Color = switch status.lowercased() {
-        case "active": FlexokiPalette.semanticGreen(isDark: isDark)
-        case "paused", "on-hold": FlexokiPalette.semanticYellow(isDark: isDark)
-        case "planning": FlexokiPalette.semanticBlue(isDark: isDark)
-        default: .secondary
-        }
-        return Text(status.capitalized)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2.5)
-            .background(color.opacity(isDark ? 0.16 : 0.11))
-            .clipShape(Capsule())
+        Pill(text: status.capitalized, tone: status.lowercased() == "active" ? .accent : .plain)
     }
 }

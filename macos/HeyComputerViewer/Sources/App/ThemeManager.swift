@@ -57,7 +57,7 @@ public struct FlexokiSurfacePalette: Equatable, Sendable {
 }
 
 /// Strictly follows macOS system appearance (Automatic Light / Dark) with Flexoki
-/// surfaces and optional wallpaper/boot accent palettes.
+/// surfaces and the colors of the wallpaper, if there are any.
 @MainActor
 @Observable
 public final class ThemeManager {
@@ -82,9 +82,13 @@ public final class ThemeManager {
     private var distributedObserver: NSObjectProtocol?
     private var paletteFileSource: (any DispatchSourceFileSystemObject)?
 
-    public init() {
+    private let paletteFile: URL
+
+    /// Another file is for tests.
+    public init(paletteFile: URL = ThemeManager.wallpaperPalette) {
+        self.paletteFile = paletteFile
         self.systemDark = Self.detectSystemDark(preferAppearance: true)
-        self.customPalette = Self.loadLocalPaletteFile()
+        self.customPalette = Self.palette(in: paletteFile)
     }
 
     public var isDark: Bool {
@@ -103,6 +107,12 @@ public final class ThemeManager {
         customPalette ?? surfacePalette.accent
     }
 
+    /// The theme color of the app: the first of the palette, and never the accent of the system.
+    public var accent: Color {
+        let (red, green, blue) = effectivePalette.primary ?? surfacePalette.accent.primary ?? (0, 0, 0)
+        return Color(red: Double(red) / 255, green: Double(green) / 255, blue: Double(blue) / 255)
+    }
+
     /// Always `nil` so SwiftUI inherits macOS system Light / Dark mode natively.
     public var preferredColorScheme: ColorScheme? {
         nil
@@ -117,7 +127,7 @@ public final class ThemeManager {
     /// and Liquid Glass chrome flip together on the exact same frame.
     public func syncSystemColorScheme(_ colorScheme: ColorScheme) {
         let nextDark = (colorScheme == .dark)
-        let nextPalette = Self.loadLocalPaletteFile()
+        let nextPalette = Self.palette(in: paletteFile)
         let paletteChanged = nextPalette != nil && nextPalette != customPalette
         if paletteChanged {
             customPalette = nextPalette
@@ -141,19 +151,6 @@ public final class ThemeManager {
         if changed {
             notifyThemeChanged()
         }
-    }
-
-    public func setCustomAccent(primaryRgb: String, secondaryRgb: String? = nil) {
-        guard let (pr, pg, pb) = WallpaperPalette.parseRgbTriplet(primaryRgb) else { return }
-        let (sr, sg, sb) = secondaryRgb.flatMap(WallpaperPalette.parseRgbTriplet) ?? (pr, pg, pb)
-        customPalette = WallpaperPalette(
-            primaryHex: String(format: "#%02x%02x%02x", pr, pg, pb),
-            secondaryHex: String(format: "#%02x%02x%02x", sr, sg, sb),
-            primaryRgb: "\(pr), \(pg), \(pb)",
-            secondaryRgb: "\(sr), \(sg), \(sb)",
-            onPrimaryHex: WallpaperPalette.onPrimaryHex(forRgb: primaryRgb)
-        )
-        notifyThemeChanged()
     }
 
     public func startObservingSystemAppearance() {
@@ -185,11 +182,17 @@ public final class ThemeManager {
     }
 
     /// Follows wallpaper changes. The script that writes the file truncates it first, so it is read
-    /// a moment after the event, and watched anew in case it was replaced instead.
+    /// a moment after the event, and watched anew in case it was replaced instead. While there is no
+    /// file, the nearest folder that exists is watched for it.
     private func watchPaletteFile() {
         paletteFileSource?.cancel()
         paletteFileSource = nil
-        let descriptor = open(Self.localPaletteURL.path, O_EVTONLY)
+        var watched = paletteFile
+        var descriptor = open(watched.path, O_EVTONLY)
+        while descriptor < 0, watched.path != "/" {
+            watched.deleteLastPathComponent()
+            descriptor = open(watched.path, O_EVTONLY)
+        }
         guard descriptor >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor,
@@ -208,6 +211,8 @@ public final class ThemeManager {
         source.setCancelHandler { close(descriptor) }
         paletteFileSource = source
         source.resume()
+        // It can have come just before the folder was watched.
+        if watched != paletteFile, FileManager.default.isReadableFile(atPath: paletteFile.path) { watchPaletteFile() }
     }
 
     public func stopObserving() {
@@ -223,7 +228,7 @@ public final class ThemeManager {
 
     public func refreshSystemAppearance(preferAppearance: Bool = true) {
         let nextDark = Self.detectSystemDark(preferAppearance: preferAppearance)
-        let nextPalette = Self.loadLocalPaletteFile()
+        let nextPalette = Self.palette(in: paletteFile)
         let paletteChanged = nextPalette != nil && nextPalette != customPalette
         if paletteChanged {
             customPalette = nextPalette
@@ -252,11 +257,18 @@ public final class ThemeManager {
         return style.caseInsensitiveCompare("Dark") == .orderedSame
     }
 
-    private static let localPaletteURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    /// That of the system, which the scripts of the wallpaper write.
+    public static let wallpaperPalette = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         .appendingPathComponent(".theme/palette.json")
 
-    private static func loadLocalPaletteFile() -> WallpaperPalette? {
-        guard let data = try? Data(contentsOf: localPaletteURL) else { return nil }
-        return try? JSONDecoder().decode(WallpaperPalette.self, from: data)
+    private static func palette(in file: URL) -> WallpaperPalette? {
+        guard let data = try? Data(contentsOf: file),
+              let palette = try? JSONDecoder().decode(WallpaperPalette.self, from: data), palette.primary != nil
+        else { return nil }
+        return palette
     }
+}
+
+private extension WallpaperPalette {
+    var primary: (UInt8, UInt8, UInt8)? { Self.parseRgbTriplet(primaryRgb) }
 }

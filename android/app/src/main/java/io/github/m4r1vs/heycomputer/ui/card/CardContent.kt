@@ -159,7 +159,7 @@ private const val NOT_YET = "Some of this needs a newer server."
 internal val BLOCK_GAP = 12.dp
 
 /** Between a part and what stands above it, on top of [BLOCK_GAP]. */
-private val PART_GAP = 12.dp
+private val PART_GAP = 20.dp
 
 /** The picture, what kind of card it is in a small line, and then what it is about. */
 @Composable

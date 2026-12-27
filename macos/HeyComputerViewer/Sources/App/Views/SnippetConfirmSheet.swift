@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 public struct SnippetConfirmSheet: View {
@@ -19,7 +20,7 @@ public struct SnippetConfirmSheet: View {
         heading: String? = nil,
         denied: Bool = false,
         deniedReason: String? = nil,
-        accentColor: Color = .accentColor,
+        accentColor: Color,
         onConfirm: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -37,7 +38,7 @@ public struct SnippetConfirmSheet: View {
 
     public init(
         info: SnippetConfirmInfo,
-        accentColor: Color = .accentColor,
+        accentColor: Color,
         onConfirm: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -59,10 +60,11 @@ public struct SnippetConfirmSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: denied ? "exclamationmark.shield.fill" : "terminal.fill")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(denied ? FlexokiPalette.semanticRed(isDark: isDark) : accentColor)
+                    .foregroundStyle(denied ? AnyShapeStyle(Color.failure.forWords) : AnyShapeStyle(.accentText))
+                    .environment(\.isOnTint, true)
                     .frame(width: 34, height: 34)
                     .background(
-                        (denied ? FlexokiPalette.semanticRed(isDark: isDark) : accentColor)
+                        (denied ? Color.failure : accentColor)
                             .opacity(isDark ? 0.18 : 0.12)
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -71,13 +73,7 @@ public struct SnippetConfirmSheet: View {
                     Text(heading)
                         .font(.system(size: 15.5, weight: .semibold))
                     HStack(spacing: 6) {
-                        Text(lang)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(accentColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 1.5)
-                            .background(accentColor.opacity(isDark ? 0.16 : 0.11))
-                            .clipShape(Capsule())
+                        Pill(text: lang, monospaced: true, size: 11)
 
                         if let tid = turnId, tid > 0 {
                             Text("Turn #\(tid)")
@@ -97,11 +93,11 @@ public struct SnippetConfirmSheet: View {
                     Text(deniedReason ?? "Execution is blocked by safety policy.")
                         .font(.system(size: 12.5, weight: .medium))
                 }
-                .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark))
+                .foregroundStyle(Color.failure.forWords)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FlexokiPalette.semanticRed(isDark: isDark).opacity(isDark ? 0.16 : 0.10))
+                .background(Color.failure.opacity(isDark ? 0.16 : 0.10))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
                 Text("Review the command carefully before executing it in your local shell environment.")
@@ -130,6 +126,7 @@ public struct SnippetConfirmSheet: View {
                 Button("Cancel") {
                     onCancel()
                 }
+                .quietButton()
                 .keyboardShortcut(.cancelAction)
 
                 Button {
@@ -138,7 +135,7 @@ public struct SnippetConfirmSheet: View {
                     Label("Run Snippet", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(accentColor)
+                .prominentTint()
                 .disabled(denied)
                 .keyboardShortcut(.defaultAction)
             }
@@ -146,5 +143,6 @@ public struct SnippetConfirmSheet: View {
         .padding(20)
         .frame(width: 540)
         .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        .themeColor(accentColor)
     }
 }

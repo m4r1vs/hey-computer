@@ -79,6 +79,8 @@ struct ConversationBlock: Equatable {
 /// What is shown, made from the state alone.
 struct ConversationPage {
     static let gapInTurn: CGFloat = 14
+    /// Between a card and the text above or below it.
+    static let gapAroundCard: CGFloat = 42
     static let gapBetweenTurns: CGFloat = 44
     /// `ConversationBlock.ID.item` of what stands above the first turn.
     static let head = -1
@@ -176,13 +178,14 @@ struct ConversationPage {
 
     /// A page has no room above its first block, so a heading that follows a card gets it
     /// here: what viewer.css gives it inside of a page, 1.8 times its size.
-    static func gap(above part: MarkdownPart) -> CGFloat {
+    static func gap(above part: MarkdownPart, isBelowCard: Bool) -> CGFloat {
         if part.after != nil { return 0 }
+        let gap = isBelowCard ? gapAroundCard : gapInTurn
         guard !part.isFirst, part.html.hasPrefix("<h"), let level = part.html.dropFirst(2).first?.wholeNumberValue else {
-            return gapInTurn
+            return gap
         }
         let sizes: [Int: CGFloat] = [1: 32, 2: 25, 3: 21, 4: 18.4, 5: 16.8, 6: 16.8]
-        return sizes[level].map { ($0 * 1.8).rounded() } ?? gapInTurn
+        return max(gap, sizes[level].map { ($0 * 1.8).rounded() } ?? 0)
     }
 
     private static func blocks(
@@ -207,16 +210,17 @@ struct ConversationPage {
         let notes = turn.turn.statusNotes
         let steps = ConversationBlock.Content.steps(notes, label: isLive ? label : nil, isOpen: reader.steps[turn.key] ?? false)
         if !notes.isEmpty { add(.steps, steps) }
-        for segment in answer.segments {
+        for (index, segment) in answer.segments.enumerated() {
+            let above = index == 0 ? nil : answer.segments[index - 1]
             switch segment {
             case .markdown(let markdown):
                 guard var part = answer.parts[markdown.id] else { continue }
                 part.hasDropCap = reader.keepsDropCaps && (about.isMorningBrief || about.dropCapHint)
                 let state = reader.parts[turn.key] ?? PartState()
-                add(.segment(markdown.id), .markdown(part, state), gap: gap(above: part))
+                add(.segment(markdown.id), .markdown(part, state), gap: gap(above: part, isBelowCard: above?.isCard == true))
             case .card(let id, let widgetID):
                 guard let widget = turn.turn.widgets.first(where: { $0.id == widgetID }) else { continue }
-                add(.segment(id), .card(widget, turn.withoutAnswer))
+                add(.segment(id), .card(widget, turn.withoutAnswer), gap: above?.isCard == false ? gapAroundCard : gapInTurn)
             }
         }
         // Without steps, the line goes at the end. Above the answer, it would take the answer along.
@@ -227,6 +231,10 @@ struct ConversationPage {
         if !isLive, !isDocument { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
         return blocks
     }
+}
+
+private extension AnswerSegment {
+    var isCard: Bool { if case .card = self { true } else { false } }
 }
 
 private extension ConversationTurn {

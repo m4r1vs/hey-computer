@@ -16,11 +16,11 @@ private extension View {
     }
 
     /// The one kind of surface, as behind a card.
-    func turnSurface(_ color: Color? = nil) -> some View {
+    func turnSurface(_ fill: some ShapeStyle = HierarchicalShapeStyle.quinary) -> some View {
         padding(.horizontal, 16)
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(color.map { AnyShapeStyle($0.opacity(0.16)) } ?? AnyShapeStyle(.quinary), in: .rect(cornerRadius: 12))
+            .background(fill, in: .rect(cornerRadius: 12))
     }
 }
 
@@ -91,7 +91,7 @@ public struct TurnSteps: View {
     private var title: some View {
         Text(label ?? Self.count(notes.count, copy))
             .font(.callout.weight(.medium))
-            .foregroundStyle(label == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+            .foregroundStyle(label == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.accentText))
     }
 
     private var list: some View {
@@ -177,7 +177,7 @@ private struct QuestionView: View {
                 Flow(spacing: 8) {
                     ForEach(options.indices, id: \.self) { index in
                         ViewThatFits(in: .horizontal) {
-                            Button(options[index]) { send(options[index]) }.buttonStyle(.bordered).tint(nil)
+                            Button(options[index]) { send(options[index]) }.quietButton()
                             // The system's button cuts off what does not fit, and this has to be read.
                             Button { send(options[index]) } label: {
                                 Text(options[index])
@@ -195,17 +195,18 @@ private struct QuestionView: View {
             HStack(spacing: 8) {
                 let hint = options.isEmpty ? copy.turn.answerHint : copy.turn.otherAnswerHint
                 TextField(hint, text: $text, prompt: Text(hint))
-                    .textFieldStyle(.roundedBorder)
+                    .themeField()
                     .labelsHidden()
                     .onSubmit { send(text) }
                 Button(copy.turn.sendAnswer) { send(text) }
                     .buttonStyle(.borderedProminent)
+                    .prominentTint()
                     .disabled(TurnQuestion.clean(text).isEmpty)
             }
-            if let problem { Text(problem).font(.callout).foregroundStyle(.red.mix(with: .primary, by: 0.35)) }
+            if let problem { Text(problem).font(.callout).foregroundStyle(Color.failure.forWords) }
         }
         .disabled(isSending)
-        .turnSurface(.orange)
+        .turnSurface(.tint.opacity(0.16))
         .turnColumn()
     }
 
@@ -280,7 +281,7 @@ public struct TurnBanners: View {
                 ForEach(banners.indices, id: \.self) { index in
                     switch banners[index] {
                     case .cancelled(let text): Label(text, systemImage: "nosign").labelIconToTitleSpacing(5).font(.callout).foregroundStyle(.secondary)
-                    case .failed(let title, let text): notice(title, text).turnSurface(.red)
+                    case .failed(let title, let text): notice(title, text).turnSurface(Color.failure.opacity(0.16))
                     case .refused(let text): notice(copy.turn.refused, text).turnSurface()
                     }
                 }
@@ -382,7 +383,7 @@ public struct TurnFooter: View {
         if let open {
             Button { open(name) } label: { Label(name, systemImage: symbol) }
                 .buttonStyle(.plain)
-                .foregroundStyle(.tint)
+                .foregroundStyle(.accentText)
                 .pointerStyle(.link)
         } else {
             Label(name, systemImage: symbol)
@@ -430,7 +431,7 @@ struct ConversationProject: View {
             .buttonStyle(.plain)
             .labelIconToTitleSpacing(5)
             .font(.callout)
-            .foregroundStyle(.tint)
+            .foregroundStyle(.accentText)
             .pointerStyle(.link)
             .turnColumn()
     }
@@ -441,7 +442,7 @@ struct DocumentHead: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(document.kind == .markdown ? "Markdown" : "Project Hub").font(.subheadline.weight(.semibold)).foregroundStyle(.tint)
+            Text(document.kind == .markdown ? "Markdown" : "Project Hub").font(.subheadline.weight(.semibold)).foregroundStyle(.accentText)
             Text(document.title).font(.system(.largeTitle, design: .serif, weight: .bold))
             if !document.path.isEmpty { Text(document.path).font(.callout.monospaced()).foregroundStyle(.secondary) }
         }

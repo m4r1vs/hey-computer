@@ -6970,10 +6970,8 @@ fn palette_changed_event(pal: &WallpaperPalette) -> Value {
     json!({
         "type": "palette_changed",
         "primaryHex": pal.primary_hex,
-        "secondaryHex": pal.secondary_hex,
-        "primaryRgb": pal.primary_rgb,
-        "secondaryRgb": pal.secondary_rgb,
-        "onPrimaryHex": pal.on_primary_hex,
+        "primaryLight": pal.primary_light,
+        "primaryDark": pal.primary_dark,
         "material": pal.material_roles().into_iter().collect::<HashMap<_, _>>(),
     })
 }
@@ -7318,7 +7316,6 @@ mod tests {
         load_schedule_summaries, parse_answer_filename_turn_id, parse_numeric_turn_arg,
         query_history_entries, resolve_initial_thread,
     };
-    use super::palette::parse_palette_json;
     use super::stream::normalize_ask_profile;
     use super::{
         AppState, Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles,
@@ -7538,34 +7535,6 @@ mod tests {
             "Explain Rust lifetimes",
             "Rust Lifetimes"
         ));
-    }
-
-    #[test]
-    fn parses_wallpaper_palette_rgb_hex_fallback_and_wcag_contrast() {
-        let dark_primary = r##"{
-            "primary_hex": "#597805",
-            "secondary_hex": "#d89d3f",
-            "primary_rgb": "89, 120, 5",
-            "secondary_rgb": "216, 157, 63"
-        }"##;
-        let pal = parse_palette_json(dark_primary).expect("valid dark palette");
-        assert_eq!(pal.primary_rgb, "89, 120, 5");
-        assert_eq!(pal.secondary_rgb, "216, 157, 63");
-        assert_eq!(pal.on_primary_hex, "#FFFCF0");
-
-        let html = build_shell_html("{}", "auto", "dark", true, Some(&pal), false);
-        assert!(html.contains(
-            "style=\"--primary-color: 89, 120, 5; --secondary-color: 216, 157, 63; --on-primary-color: #FFFCF0; --md-sys-color-primary: light-dark(#"
-        ));
-
-        let bright_hex_only = r##"{
-            "primary_hex": "#F2D24B",
-            "secondary_hex": "#3AA99F"
-        }"##;
-        let bright = parse_palette_json(bright_hex_only).expect("hex fallback palette");
-        assert_eq!(bright.primary_rgb, "242, 210, 75");
-        assert_eq!(bright.on_primary_hex, "#100F0F");
-        assert!(parse_palette_json("{\"primary_rgb\":\"999, 0, 1\"}").is_none());
     }
 
     #[test]
@@ -9849,8 +9818,8 @@ mod tests {
                 .find("\n  function ")
                 .expect("a function after it");
         let palette = |json: &str| super::palette::parse_palette_json(json).expect("a palette");
-        let before = palette(r##"{"primary_hex":"#205EA6","secondary_hex":"#24837B"}"##);
-        let after = palette(r##"{"primary_hex":"#AF3029","secondary_hex":"#D0A215"}"##);
+        let before = palette(r##"{"primary_hex":"#205EA6"}"##);
+        let after = palette(r##"{"primary_hex":"#AF3029"}"##);
 
         let ctx = webkit6::javascriptcore::Context::new();
         let run = |code: &str| {
@@ -9861,7 +9830,7 @@ mod tests {
                 .and_then(|value| value.to_json(0))
                 .map(|json| serde_json::from_str::<Value>(&json).expect("JSON"))
         };
-        run("const set = new Map([['--primary-color', '1, 2, 3']]);
+        run("const set = new Map([['--primary-light', '1, 2, 3']]);
              const style = {
                [Symbol.iterator]: () => set.keys(),
                setProperty: (name, value) => { set.set(name, value); },
@@ -9884,7 +9853,7 @@ mod tests {
                 .map(|(name, value)| (name.to_string(), value.into()))
                 .collect();
             assert_eq!(material, Value::Object(expected.clone()));
-            expected.insert("--primary-color".into(), "1, 2, 3".into());
+            expected.insert("--primary-light".into(), "1, 2, 3".into());
             (material, Value::Object(expected))
         };
         for pal in [&before, &after] {
@@ -9894,7 +9863,7 @@ mod tests {
 
         // A role that an event leaves out must not stay from the wallpaper before it, and what
         // is no role is not taken.
-        let left = json!({ "--primary-color": "1, 2, 3" });
+        let left = json!({ "--primary-light": "1, 2, 3" });
         assert_eq!(apply(json!({ "color": "red" })), left);
         apply(roles(&before).0);
         assert_eq!(apply(Value::Null), left);

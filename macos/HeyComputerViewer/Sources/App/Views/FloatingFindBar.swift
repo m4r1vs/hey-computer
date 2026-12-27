@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 
 public struct FloatingFindBar: View {
     @Bindable var appState: AppState
@@ -51,7 +52,7 @@ public struct FloatingFindBar: View {
                     if appState.hasFindMatch == false {
                         Text("0 matches")
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(FlexokiPalette.semanticRed(isDark: colorScheme == .dark))
+                            .foregroundStyle(.secondary)
                             .fixedSize()
                     }
 

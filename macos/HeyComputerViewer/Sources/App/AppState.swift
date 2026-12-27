@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import Security
 import UniformTypeIdentifiers
+import SwiftUI
 import ViewerConversation
 import ViewerShared
 
@@ -365,6 +366,8 @@ public final class AppState {
             conversation.view.onContentHeight = { [weak self] in self?.pageHeight = $0 }
             // It grows with the page, and a bar would flash each time.
             conversation.view.hasScroller = false
+            conversation.view.sheet = { AnyView(AnswerSheet()) }
+            conversation.view.underlap = PromptView.underlap
         } else {
             // Where to go on reading is the window's to remember.
             conversation.view.onScroll = { [weak self] in self?.noteScroll(to: $0) }
@@ -400,7 +403,7 @@ public final class AppState {
     }
 
     private func syncLook(of model: ConversationModel) {
-        model.setLook(pageLook, accent: Self.accent(of: themeManager.effectivePalette))
+        model.setLook(pageLook, accent: themeManager.accent)
         model.thinkingLabels = profileThinkingLabels
         model.showsInfo = bootFlags.showTurnInfo
         model.keepsDropCaps = keepsDropCaps

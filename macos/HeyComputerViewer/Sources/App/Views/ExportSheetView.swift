@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 
 public struct ExportSheetView: View {
     public let documentTitle: String
@@ -62,7 +63,7 @@ public struct ExportSheetView: View {
     public init(
         documentTitle: String,
         hasExportableContent: Bool,
-        accentColor: Color = .accentColor,
+        accentColor: Color,
         onSelectFormat: @escaping (String) -> Void,
         onClose: @escaping () -> Void
     ) {
@@ -80,7 +81,8 @@ public struct ExportSheetView: View {
             HStack(spacing: 10) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(.accentText)
+                    .environment(\.isOnTint, true)
                     .frame(width: 34, height: 34)
                     .background(accentColor.opacity(isDark ? 0.18 : 0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -129,7 +131,8 @@ public struct ExportSheetView: View {
                         HStack(spacing: 11) {
                             Image(systemName: opt.icon)
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(hasExportableContent ? accentColor : .secondary)
+                                .foregroundStyle(hasExportableContent ? AnyShapeStyle(.accentText) : AnyShapeStyle(.secondary))
+                                .environment(\.isOnTint, true)
                                 .frame(width: 26, height: 26)
                                 .background(accentColor.opacity(isDark ? 0.14 : 0.09))
                                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -199,12 +202,14 @@ public struct ExportSheetView: View {
                 Button("Cancel") {
                     onClose()
                 }
+                .quietButton()
                 .keyboardShortcut(.cancelAction)
             }
         }
         .padding(18)
         .frame(width: 420)
         .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        .themeColor(accentColor)
     }
 
     private func keycap(_ label: String) -> some View {

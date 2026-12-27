@@ -26,7 +26,7 @@ import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 
 /*
  * The look of an answer: `assets/viewer.css` as `assets/markdown.css` changes it. Numbers in the
- * markdown package are the ones of those files, in their units. Only the accent is Android's.
+ * markdown package are the ones of those files, in their units. The accent and the color of an error are Android's.
  */
 
 /** `html { font-size: 10pt }` */
@@ -46,6 +46,8 @@ internal val JetBrainsMonoFontFamily = FontFamily(
 data class MarkdownTheme(
     val isDark: Boolean,
     val accent: Color,
+    val onAccent: Color,
+    val error: Color,
 ) {
     private fun pick(light: Long, dark: Long) = Color(if (isDark) dark else light)
 
@@ -87,18 +89,13 @@ data class MarkdownTheme(
         )
     }
 
-    /** WebKit's checkbox in a page that does not allow changing it. */
+    /** WebKit's empty checkbox in a page that does not allow changing it. With a tick, it has the accent. */
     internal val checkboxFill = pick(0xFFFFFFFF, 0xFF1E1E1E)
     internal val checkboxBorder = pick(0xFFBFBFBF, 0xFF5C5C5C)
-    internal val checkedFill = pick(0xFFF8F8F8, 0xFF232323)
-    internal val checkMark = pick(0xFF919191, 0xFF858585)
 
     internal fun callout(kind: CalloutKind): Color = when (kind) {
-        CalloutKind.NOTE -> blue
-        CalloutKind.TIP -> green
-        CalloutKind.IMPORTANT -> purple
-        CalloutKind.WARNING -> orange
-        CalloutKind.CAUTION -> red
+        CalloutKind.NOTE, CalloutKind.TIP, CalloutKind.IMPORTANT, CalloutKind.WARNING -> accent
+        CalloutKind.CAUTION -> error
     }
 
     internal fun code(token: CodeToken): Color = when (token) {
@@ -146,9 +143,13 @@ data class MarkdownTheme(
     )
 }
 
-/** [accent] marks links, quotes and the edges of cards. The default is the colour chosen in the settings of Android. */
+/** The accent marks links, quotes, ticks and the edges of cards. It is the color chosen in the settings of Android. */
 @Composable
 fun rememberMarkdownTheme(
     isDark: Boolean = isSystemInDarkTheme(),
-    accent: Color = MaterialTheme.colorScheme.primary,
-): MarkdownTheme = remember(isDark, accent) { MarkdownTheme(isDark, accent) }
+): MarkdownTheme {
+    val colors = MaterialTheme.colorScheme
+    return remember(isDark, colors.primary, colors.onPrimary, colors.error) {
+        MarkdownTheme(isDark, colors.primary, colors.onPrimary, colors.error)
+    }
+}

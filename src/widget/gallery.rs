@@ -16,12 +16,12 @@ use serde_json::{Value, json};
 
 use crate::viewer_core::{escape_json_for_inline_script, palette, palette_style};
 
-/// The colors of a wallpaper, by the names that `--palette` takes. `default` is
-/// the stylesheet's own.
-const PALETTES: [(&str, Option<(&str, &str)>); 3] = [
+/// The theme color of a wallpaper, by the names that `--palette` takes. `default`
+/// is the stylesheet's own.
+const PALETTES: [(&str, Option<&str>); 3] = [
     ("default", None),
-    ("strong", Some(("#c2185b", "#00838f"))),
-    ("grey", Some(("#6f7174", "#8a8784"))),
+    ("strong", Some("#c2185b")),
+    ("grey", Some("#6f7174")),
 ];
 
 #[derive(Debug, Clone)]
@@ -31,7 +31,7 @@ pub struct Gallery {
     /// Only cards whose name (`expand/hue_rooms`) has one of these in it, or
     /// whose kind it is. Empty: every card.
     pub only: Vec<String>,
-    /// Names, or two colors as `#rrggbb,#rrggbb`. Empty: every name.
+    /// Names, or colors as `#rrggbb`. Empty: every name.
     pub palettes: Vec<String>,
     /// `light`, `dark`. Empty: both.
     pub themes: Vec<String>,
@@ -102,16 +102,14 @@ fn or_all<'a, T>(chosen: &'a [T], all: &'a [T]) -> &'a [T] {
 
 /// The style of the root element, as the app's page has it.
 fn colors(name: &str) -> Result<String> {
-    let pair = match PALETTES.iter().find(|(known, _)| *known == name) {
+    let color = match PALETTES.iter().find(|(known, _)| *known == name) {
         Some((_, None)) => return Ok(String::new()),
-        Some((_, Some(pair))) => *pair,
-        None => name.split_once(',').with_context(|| {
-            format!("`{name}` is no palette: default, strong, grey or #rrggbb,#rrggbb")
-        })?,
+        Some((_, Some(color))) => *color,
+        None => name,
     };
-    let raw = json!({ "primary_hex": pair.0, "secondary_hex": pair.1 });
+    let raw = json!({ "primary_hex": color });
     let parsed = palette::parse_palette_json(&raw.to_string())
-        .with_context(|| format!("`{name}` is not two colors"))?;
+        .with_context(|| format!("`{name}` is no palette: default, strong, grey or #rrggbb"))?;
     Ok(palette_style(&parsed))
 }
 
@@ -297,7 +295,7 @@ mod tests {
     #[test]
     fn a_choice_narrows_the_page_or_is_refused() {
         let mut one = gallery(&["hue_rooms"]);
-        one.palettes = vec!["#102030,#405060".into()];
+        one.palettes = vec!["#102030".into()];
         one.themes = vec!["dark".into()];
         one.widths = vec![500];
         let data = data(&one.page().unwrap());

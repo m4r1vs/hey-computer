@@ -1,33 +1,42 @@
 //! Dynamic wallpaper palette (`~/.theme/palette.json`) and system dark-mode
 //! (`~/.theme/mode` + optional GTK `gtk-application-prefer-dark-theme`) resolution.
 //!
+//! # One color
+//!
+//! The first color of the wallpaper is the theme color, and the only one the window and its cards
+//! have. It says what is chosen, active, running, new, a link or in need of attention; which of
+//! them it is, a word or a symbol says. Only an error is red and only a success is green, and those
+//! two are the same on every wallpaper. A red wallpaper makes `primary` look like `error`, one more
+//! reason for the word or symbol. The file's second color is not used.
+//!
 //! # Material color roles
 //!
-//! [`WallpaperPalette::material_roles`] turns the wallpaper's two colors into the Material 3 roles
-//! of the Linux widget cards, as CSS variables `--md-sys-color-<role>`. Each value is
-//! `light-dark(#light, #dark)`, because the palette is written once on `<html>` and has to survive
-//! a change of the theme. Without a wallpaper palette the block in `assets/viewer.css` applies; a
-//! test here keeps it equal to what this code computes.
+//! [`WallpaperPalette::material_roles`] turns that color into Material 3 roles, as CSS variables
+//! `--md-sys-color-<role>`. Each value is `light-dark(#light, #dark)`, because the palette is
+//! written once on `<html>` and has to survive a change of the theme. Without a wallpaper palette
+//! the block in `assets/viewer.css` applies; a test here keeps it equal to what this code computes.
+//!
+//! For the tints of the window `viewer.css` also has `primary`, `error` and `success` as triplets
+//! (`--primary-color`, `--error-color`, `--success-color`), and a test holds those to the roles.
 //!
 //! The contrast is a property of the tones and holds for every wallpaper, but only for these pairs.
 //! The tests check them, and the cards' CSS relies on them:
 //!
-//! - `on-X` on `X` and `on-X-container` on `X-container`, for `primary`, `secondary`, `tertiary`,
-//!   `error`, `success` and `warning`: text (4.5:1), also under a state layer.
+//! - `on-X` on `X` and `on-X-container` on `X-container`, for `primary`, `secondary`, `error` and
+//!   `success`: text (4.5:1), also under a state layer.
 //! - `on-surface` (7:1) and `on-surface-variant` (4.5:1) on every surface. Under a state layer both
 //!   keep 4.5:1.
 //! - `X` itself as text: **only on `surface`, `surface-bright` and `surface-container-lowest` to
 //!   `surface-container`**, where it keeps 4.5:1 under a state layer too. On
 //!   `surface-container-high`, `surface-container-highest` and `surface-dim`, use `on-surface`.
+//! - `primary`, `error` and `success` as text on the paper of the window (`--bg-color`,
+//!   `--secondary-bg-color`), and there also on a tint of itself of 12 % at most.
 //! - `inverse-on-surface` and `inverse-primary` on `inverse-surface`: text, without a state layer.
 //! - `outline` on every surface: 3:1, enough for the edge of a control but not for text.
 //! - `outline-variant` is decoration. Never let it be the only sign of a control or a state.
 //!
 //! A state layer is the color of the content over its background, at 10 % or less. None of this
 //! holds on a see-through surface, so cards stay opaque in glass mode.
-//!
-//! `error`, `success` and `warning` do not follow the wallpaper. A red wallpaper still makes
-//! `primary` look like `error`, so a tone needs an icon or a word beside its color.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,64 +44,37 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WallpaperPalette {
+    /// The color as the file has it: to be named, not to be drawn with.
     pub primary_hex: String,
-    pub secondary_hex: String,
-    pub primary_rgb: String,
-    pub secondary_rgb: String,
-    pub on_primary_hex: String,
+    /// The role `primary` by day and by night, as `r, g, b`.
+    pub primary_light: String,
+    pub primary_dark: String,
 }
 
-/// Parse `$HOME/.theme/palette.json` (`primary_rgb` / `secondary_rgb` with hex
-/// fallback) and compute WCAG 2.1 relative luminance for `on_primary_hex`.
+/// Parse `$HOME/.theme/palette.json`: `primary_rgb`, or else `primary_hex`.
 pub fn parse_palette_json(raw: &str) -> Option<WallpaperPalette> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
-
-    let p_hex_raw = obj
-        .get("primary_hex")
-        .or_else(|| obj.get("primaryHex"))
-        .and_then(Value::as_str);
-    let s_hex_raw = obj
-        .get("secondary_hex")
-        .or_else(|| obj.get("secondaryHex"))
-        .and_then(Value::as_str);
-    let p_rgb_raw = obj
-        .get("primary_rgb")
-        .or_else(|| obj.get("primaryRgb"))
-        .and_then(Value::as_str);
-    let s_rgb_raw = obj
-        .get("secondary_rgb")
-        .or_else(|| obj.get("secondaryRgb"))
-        .and_then(Value::as_str);
-
-    let (pr, pg, pb) = p_rgb_raw
-        .and_then(parse_rgb_triplet)
-        .or_else(|| p_hex_raw.and_then(parse_hex_rgb))?;
-    let (sr, sg, sb) = s_rgb_raw
-        .and_then(parse_rgb_triplet)
-        .or_else(|| s_hex_raw.and_then(parse_hex_rgb))?;
-
-    let primary_hex = p_hex_raw
-        .and_then(normalize_hex_color)
-        .unwrap_or_else(|| format!("#{pr:02x}{pg:02x}{pb:02x}"));
-    let secondary_hex = s_hex_raw
-        .and_then(normalize_hex_color)
-        .unwrap_or_else(|| format!("#{sr:02x}{sg:02x}{sb:02x}"));
-
-    let lum = relative_luminance(pr, pg, pb);
-    // WCAG 2.1 relative-luminance crossover against Flexoki ink `#100F0F` vs `#FFFCF0`.
-    let on_primary_hex = if lum > 0.179 {
-        "#100F0F".to_string()
-    } else {
-        "#FFFCF0".to_string()
+    let text = |snake: &str, camel: &str| {
+        obj.get(snake)
+            .or_else(|| obj.get(camel))
+            .and_then(Value::as_str)
     };
 
+    let hex = text("primary_hex", "primaryHex").and_then(parse_hex_rgb);
+    let primary = text("primary_rgb", "primaryRgb")
+        .and_then(parse_rgb_triplet)
+        .or(hex)?;
+    let (r, g, b) = primary;
+    let tint = Sources::from_theme_color(primary).primary;
+    let triplet = |tone: f64| {
+        let (r, g, b) = color_at_tone(tint, tone);
+        format!("{r}, {g}, {b}")
+    };
     Some(WallpaperPalette {
-        primary_hex,
-        secondary_hex,
-        primary_rgb: format!("{pr}, {pg}, {pb}"),
-        secondary_rgb: format!("{sr}, {sg}, {sb}"),
-        on_primary_hex,
+        primary_hex: format!("#{r:02x}{g:02x}{b:02x}"),
+        primary_light: triplet(PRIMARY_TONES.0),
+        primary_dark: triplet(PRIMARY_TONES.1),
     })
 }
 
@@ -100,10 +82,9 @@ impl WallpaperPalette {
     /// Every Material role as a CSS variable name and its `light-dark(…)` value. The module header
     /// says which pairs are readable.
     pub fn material_roles(&self) -> Vec<(&'static str, String)> {
-        // Always a triplet: `parse_palette_json` wrote it.
-        let primary = parse_rgb_triplet(&self.primary_rgb).unwrap_or_default();
-        let secondary = parse_rgb_triplet(&self.secondary_rgb).unwrap_or(primary);
-        let sources = Sources::from_wallpaper(primary, secondary);
+        // Always a color: `parse_palette_json` wrote it.
+        let primary = parse_hex_rgb(&self.primary_hex).unwrap_or_default();
+        let sources = Sources::from_theme_color(primary);
         material_roles(&sources, &sources)
     }
 }
@@ -160,11 +141,6 @@ fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
     Some((r, g, b))
 }
 
-fn normalize_hex_color(s: &str) -> Option<String> {
-    let (r, g, b) = parse_hex_rgb(s)?;
-    Some(format!("#{r:02x}{g:02x}{b:02x}"))
-}
-
 fn srgb_channel_linear(c: u8) -> f64 {
     let v = f64::from(c) / 255.0;
     if v <= 0.04045 {
@@ -172,12 +148,6 @@ fn srgb_channel_linear(c: u8) -> f64 {
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
     }
-}
-
-fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
-    0.2126 * srgb_channel_linear(r)
-        + 0.7152 * srgb_channel_linear(g)
-        + 0.0722 * srgb_channel_linear(b)
 }
 
 /// Hue in degrees and chroma, both in OKLCH.
@@ -192,48 +162,34 @@ struct Tint {
 enum Source {
     Primary,
     Secondary,
-    Tertiary,
     Neutral,
     NeutralVariant,
     Error,
     Success,
-    Warning,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Sources {
     primary: Tint,
     secondary: Tint,
-    tertiary: Tint,
     neutral: Tint,
     neutral_variant: Tint,
 }
 
 impl Sources {
-    fn from_wallpaper(primary: (u8, u8, u8), secondary: (u8, u8, u8)) -> Self {
-        let main = oklch_tint(primary);
-        let other = oklch_tint(secondary);
+    fn from_theme_color(color: (u8, u8, u8)) -> Self {
+        let main = oklch_tint(color);
         // A grey wallpaper gets grey cards, not the hue that rounding left in it.
-        let color = colorfulness(primary, main);
-        let tint = |hue: f64, chroma: f64| Tint {
-            hue,
-            chroma: chroma * color,
-        };
-        let tertiary = if colorfulness(secondary, other) < 1.0 {
-            // Material's own choice when there is no second color.
-            tint(main.hue + 60.0, 0.07)
-        } else {
-            Tint {
-                hue: other.hue,
-                chroma: other.chroma.clamp(0.07, 0.12),
-            }
+        let colorful = colorfulness(color, main);
+        let tint = |chroma: f64| Tint {
+            hue: main.hue,
+            chroma: chroma * colorful,
         };
         Self {
-            primary: tint(main.hue, main.chroma.clamp(0.09, 0.15)),
-            secondary: tint(main.hue, 0.04),
-            tertiary,
-            neutral: tint(main.hue, 0.012),
-            neutral_variant: tint(main.hue, 0.02),
+            primary: tint(main.chroma.clamp(0.09, 0.15)),
+            secondary: tint(0.04),
+            neutral: tint(0.012),
+            neutral_variant: tint(0.02),
         }
     }
 
@@ -241,7 +197,6 @@ impl Sources {
         match source {
             Source::Primary => self.primary,
             Source::Secondary => self.secondary,
-            Source::Tertiary => self.tertiary,
             Source::Neutral => self.neutral,
             Source::NeutralVariant => self.neutral_variant,
             Source::Error => Tint {
@@ -252,20 +207,17 @@ impl Sources {
                 hue: 148.0,
                 chroma: 0.14,
             },
-            // More yellow than Material's amber: as a pale container that one is too close to
-            // the pink of `error-container`.
-            Source::Warning => Tint {
-                hue: 85.0,
-                chroma: 0.15,
-            },
         }
     }
 }
 
+/// The tones of `primary` in light and in dark.
+const PRIMARY_TONES: (f64, f64) = (40.0, 80.0);
+
 /// The roles with their tones in light and in dark, from Material's baseline scheme.
 #[rustfmt::skip]
 const MATERIAL_ROLES: &[(&str, Source, f64, f64)] = &[
-    ("--md-sys-color-primary", Source::Primary, 40.0, 80.0),
+    ("--md-sys-color-primary", Source::Primary, PRIMARY_TONES.0, PRIMARY_TONES.1),
     ("--md-sys-color-on-primary", Source::Primary, 100.0, 20.0),
     ("--md-sys-color-primary-container", Source::Primary, 90.0, 30.0),
     ("--md-sys-color-on-primary-container", Source::Primary, 30.0, 90.0),
@@ -273,10 +225,6 @@ const MATERIAL_ROLES: &[(&str, Source, f64, f64)] = &[
     ("--md-sys-color-on-secondary", Source::Secondary, 100.0, 20.0),
     ("--md-sys-color-secondary-container", Source::Secondary, 90.0, 30.0),
     ("--md-sys-color-on-secondary-container", Source::Secondary, 30.0, 90.0),
-    ("--md-sys-color-tertiary", Source::Tertiary, 40.0, 80.0),
-    ("--md-sys-color-on-tertiary", Source::Tertiary, 100.0, 20.0),
-    ("--md-sys-color-tertiary-container", Source::Tertiary, 90.0, 30.0),
-    ("--md-sys-color-on-tertiary-container", Source::Tertiary, 30.0, 90.0),
     ("--md-sys-color-error", Source::Error, 40.0, 80.0),
     ("--md-sys-color-on-error", Source::Error, 100.0, 20.0),
     ("--md-sys-color-error-container", Source::Error, 90.0, 30.0),
@@ -285,10 +233,6 @@ const MATERIAL_ROLES: &[(&str, Source, f64, f64)] = &[
     ("--md-sys-color-on-success", Source::Success, 100.0, 20.0),
     ("--md-sys-color-success-container", Source::Success, 90.0, 30.0),
     ("--md-sys-color-on-success-container", Source::Success, 30.0, 90.0),
-    ("--md-sys-color-warning", Source::Warning, 40.0, 80.0),
-    ("--md-sys-color-on-warning", Source::Warning, 100.0, 20.0),
-    ("--md-sys-color-warning-container", Source::Warning, 90.0, 30.0),
-    ("--md-sys-color-on-warning-container", Source::Warning, 30.0, 90.0),
     ("--md-sys-color-surface", Source::Neutral, 98.0, 6.0),
     ("--md-sys-color-surface-dim", Source::Neutral, 87.0, 6.0),
     ("--md-sys-color-surface-bright", Source::Neutral, 98.0, 24.0),
@@ -414,14 +358,7 @@ mod tests {
     type Rgb = (u8, u8, u8);
     type Scheme = HashMap<&'static str, Rgb>;
 
-    const ACCENTS: [&str; 6] = [
-        "primary",
-        "secondary",
-        "tertiary",
-        "error",
-        "success",
-        "warning",
-    ];
+    const ACCENTS: [&str; 4] = ["primary", "secondary", "error", "success"];
     /// Where an accent may be used as text.
     const ACCENT_TEXT_SURFACES: [&str; 5] = [
         "surface",
@@ -436,12 +373,8 @@ mod tests {
         "surface-container-highest",
     ];
 
-    fn palette(primary: Rgb, secondary: Rgb) -> WallpaperPalette {
-        let hex = |(r, g, b): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
-        let raw = serde_json::json!({
-            "primary_hex": hex(primary),
-            "secondary_hex": hex(secondary),
-        });
+    fn palette((r, g, b): Rgb) -> WallpaperPalette {
+        let raw = serde_json::json!({ "primary_hex": format!("#{r:02x}{g:02x}{b:02x}") });
         parse_palette_json(&raw.to_string()).expect("a palette")
     }
 
@@ -462,7 +395,7 @@ mod tests {
     }
 
     /// A grid with every corner of sRGB, greys, almost greys, almost black and white, and noise.
-    fn seeds() -> Vec<(Rgb, Rgb)> {
+    fn seeds() -> Vec<Rgb> {
         let steps = [0u8, 51, 102, 153, 204, 255];
         let mut colors: Vec<Rgb> = Vec::new();
         for r in steps {
@@ -482,6 +415,8 @@ mod tests {
             (255, 254, 250),
             (250, 255, 255),
             (129, 145, 63),
+            (90, 10, 10),
+            (242, 210, 75),
         ]);
         let mut state = 0x2545_f491_u32;
         let mut noise = || {
@@ -489,10 +424,13 @@ mod tests {
             (state >> 24) as u8
         };
         colors.extend((0..150).map(|_| (noise(), noise(), noise())));
-        let n = colors.len();
-        (0..n)
-            .map(|i| (colors[i], colors[(i * 37 + 11) % n]))
-            .collect()
+        colors
+    }
+
+    fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+        0.2126 * srgb_channel_linear(r)
+            + 0.7152 * srgb_channel_linear(g)
+            + 0.0722 * srgb_channel_linear(b)
     }
 
     fn contrast(a: Rgb, b: Rgb) -> f64 {
@@ -529,8 +467,8 @@ mod tests {
     #[test]
     fn material_pairs_stay_readable_for_every_wallpaper() {
         let mut lowest = Lowest::default();
-        for (primary, secondary) in seeds() {
-            let roles = palette(primary, secondary).material_roles();
+        for color in seeds() {
+            let roles = palette(color).material_roles();
             for (theme, scheme) in ["light", "dark"].into_iter().zip(schemes(&roles)) {
                 let mut see = |group, content: &str, background: &str, state_layer: bool| {
                     let (c, mut b) = (scheme[content], scheme[background]);
@@ -538,7 +476,7 @@ mod tests {
                         b = pressed(b, c);
                     }
                     lowest.see(group, contrast(c, b), || {
-                        format!("{content} on {background}, {theme}, {primary:?} {secondary:?}")
+                        format!("{content} on {background}, {theme}, {color:?}")
                     });
                 };
                 for x in ACCENTS {
@@ -580,8 +518,8 @@ mod tests {
 
     #[test]
     fn material_colors_have_the_tone_of_their_role() {
-        for (primary, secondary) in seeds() {
-            let schemes = schemes(&palette(primary, secondary).material_roles());
+        for color in seeds() {
+            let schemes = schemes(&palette(color).material_roles());
             for &(name, _, light, dark) in MATERIAL_ROLES {
                 let role = name.strip_prefix("--md-sys-color-").expect("the prefix");
                 for (scheme, wanted) in schemes.iter().zip([light, dark]) {
@@ -594,7 +532,7 @@ mod tests {
                     };
                     assert!(
                         (tone - wanted).abs() <= 0.5,
-                        "{role} has tone {tone:.2}, not {wanted}, for {primary:?} {secondary:?}"
+                        "{role} has tone {tone:.2}, not {wanted}, for {color:?}"
                     );
                 }
             }
@@ -603,8 +541,8 @@ mod tests {
 
     #[test]
     fn material_surfaces_follow_the_wallpaper_and_grey_stays_grey() {
-        let surface = |primary| {
-            let [light, _] = schemes(&palette(primary, primary).material_roles());
+        let surface = |color| {
+            let [light, _] = schemes(&palette(color).material_roles());
             light["surface-container"]
         };
         let (r, g, b) = surface((32, 94, 166));
@@ -613,91 +551,173 @@ mod tests {
         assert!(r > g && r > b, "red: {r} {g} {b}");
 
         for grey in [(0, 0, 0), (1, 0, 0), (128, 128, 128), (255, 255, 255)] {
-            for scheme in schemes(&palette(grey, grey).material_roles()) {
-                for role in ["primary", "tertiary", "surface-container"] {
+            for scheme in schemes(&palette(grey).material_roles()) {
+                for role in ["primary", "secondary", "surface-container"] {
                     let (r, g, b) = scheme[role];
                     let spread = r.max(g).max(b) - r.min(g).min(b);
                     assert!(spread <= 8, "{role} for {grey:?}: {r} {g} {b}");
                 }
             }
         }
-
-        // The second color of the wallpaper is the tertiary one.
-        let [light, _] = schemes(&palette((32, 94, 166), (175, 48, 41)).material_roles());
-        let (r, g, b) = light["tertiary"];
-        assert!(r > g && r > b, "tertiary: {r} {g} {b}");
     }
 
     #[test]
-    fn material_warnings_look_the_same_on_every_wallpaper() {
-        fn oklab((r, g, b): Rgb) -> [f64; 3] {
-            let [lr, lg, lb] = [r, g, b].map(srgb_channel_linear);
-            let l = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).cbrt();
-            let m = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).cbrt();
-            let s = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).cbrt();
-            let Tint { hue, chroma } = oklch_tint((r, g, b));
-            let (sin, cos) = hue.to_radians().sin_cos();
-            [
-                0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-                chroma * cos,
-                chroma * sin,
-            ]
-        }
-
+    fn red_and_green_are_the_same_on_every_wallpaper() {
         let fixed = |roles: Vec<(&'static str, String)>| -> Vec<(&'static str, String)> {
             roles
                 .into_iter()
-                .filter(|(name, _)| {
-                    ["error", "success", "warning"]
-                        .iter()
-                        .any(|tone| name.contains(tone))
-                })
+                .filter(|(name, _)| ["error", "success"].iter().any(|tone| name.contains(tone)))
                 .collect()
         };
-        let expected = fixed(palette((0, 0, 0), (0, 0, 0)).material_roles());
-        assert_eq!(expected.len(), 12);
-        for (primary, secondary) in seeds() {
-            assert_eq!(
-                fixed(palette(primary, secondary).material_roles()),
-                expected
-            );
+        let expected = fixed(palette((0, 0, 0)).material_roles());
+        assert_eq!(expected.len(), 8);
+        for color in seeds() {
+            assert_eq!(fixed(palette(color).material_roles()), expected);
         }
+    }
 
-        for scheme in schemes(&expected) {
-            for (a, b) in [
-                ("error", "warning"),
-                ("error", "success"),
-                ("success", "warning"),
-            ] {
-                for suffix in ["", "-container"] {
-                    let [x, y] = [a, b].map(|t| oklab(scheme[format!("{t}{suffix}").as_str()]));
-                    let distance =
-                        ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2))
-                            .sqrt();
-                    assert!(
-                        distance >= 0.07,
-                        "{a}{suffix} and {b}{suffix}: {distance:.3}"
-                    );
+    /// The colors of the window: `--bg-color: 242, 240, 229;` in a block of `viewer.css`.
+    fn window_color(block: &str, name: &str) -> Rgb {
+        let (_, value) = block
+            .split_once(&format!("{name}:"))
+            .unwrap_or_else(|| panic!("{name} in {block:.60}"));
+        let value = value.split_once(';').expect("its end").0;
+        // The theme color has the wallpaper's as a variable, and its own behind that.
+        let value = value
+            .rsplit_once("light, ")
+            .or_else(|| value.rsplit_once("dark, "))
+            .map_or(value, |(_, own)| own.trim_end_matches(')'));
+        parse_rgb_triplet(value).unwrap_or_else(|| panic!("{name}: {value}"))
+    }
+
+    /// The blocks of `viewer.css` that have the colors of the window, and whether by night.
+    fn window_blocks() -> Vec<(bool, &'static str)> {
+        const CSS: &str = include_str!("../../assets/viewer.css");
+        let block = |selector: &str| {
+            let (_, rest) = CSS
+                .split_once(selector)
+                .unwrap_or_else(|| panic!("{selector}"));
+            rest.split_once('}').expect("its end").0
+        };
+        vec![
+            (false, block("[data-theme=\"light\"] {")),
+            (
+                true,
+                block("[data-theme=\"auto\"][data-system-dark=\"true\"] {"),
+            ),
+            (
+                true,
+                block("[data-theme=\"auto\"]:not([data-system-dark=\"false\"]) {"),
+            ),
+            (false, block(":root[data-glass] {")),
+            (
+                true,
+                block(":root[data-glass][data-theme=\"auto\"][data-system-dark=\"true\"] {"),
+            ),
+            (
+                true,
+                block(
+                    ":root[data-glass]:not([data-theme=\"light\"]):not([data-system-dark=\"false\"]) {",
+                ),
+            ),
+        ]
+    }
+
+    /// The most that a tint of a color may cover where the color is also the text.
+    const TINT: f64 = 0.12;
+
+    #[test]
+    fn the_theme_color_reads_on_the_paper_of_the_window() {
+        let tinted = |paper: Rgb, color: Rgb| {
+            let mix =
+                |p: u8, c: u8| (f64::from(p) * (1.0 - TINT) + f64::from(c) * TINT).round() as u8;
+            (
+                mix(paper.0, color.0),
+                mix(paper.1, color.1),
+                mix(paper.2, color.2),
+            )
+        };
+        let mut lowest = (f64::MAX, String::new());
+        for seed in seeds() {
+            let palette = palette(seed);
+            let schemes = schemes(&palette.material_roles());
+            for (dark, block) in window_blocks() {
+                let scheme = &schemes[usize::from(dark)];
+                let own = [&palette.primary_light, &palette.primary_dark][usize::from(dark)];
+                assert_eq!(parse_rgb_triplet(own), Some(scheme["primary"]), "{seed:?}");
+                for paper in ["--bg-color", "--secondary-bg-color"] {
+                    let paper_color = window_color(block, paper);
+                    for role in ["primary", "error", "success"] {
+                        let color = scheme[role];
+                        for below in [paper_color, tinted(paper_color, color)] {
+                            let ratio = contrast(color, below);
+                            if ratio < lowest.0 {
+                                lowest = (ratio, format!("{role} on {paper}, {dark}, {seed:?}"));
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        println!("{:.2} ({})", lowest.0, lowest.1);
+        assert!(lowest.0 >= 4.5, "{:.2} for {}", lowest.0, lowest.1);
+    }
+
+    /// Every tint in the stylesheet stays within what the test above covers.
+    #[test]
+    fn stylesheet_has_no_stronger_tint_below_text_of_the_same_color() {
+        let css = include_str!("../../assets/viewer.css");
+        // These are marks behind words that keep the color of the text around them.
+        let marks = ["::selection {", ".drawer-search-hit {"];
+        for color in ["primary", "error", "success"] {
+            let start = format!("background-color: rgba(var(--{color}-color), ");
+            for (at, _) in css.match_indices(&start) {
+                let selector = css[..at]
+                    .rsplit_once('{')
+                    .map(|(before, _)| before.rsplit('}').next().unwrap_or(before).trim())
+                    .unwrap_or_default();
+                if marks.iter().any(|m| m.trim_end_matches(" {") == selector) {
+                    continue;
+                }
+                let value = css[at + start.len()..].split_once(')').expect("its end").0;
+                let value: f64 = value.parse().expect("an opacity");
+                assert!(value <= TINT, "{selector}: {value}");
             }
         }
     }
 
-    /// The page without a wallpaper palette: the accents that `viewer.css` has by day and by night.
+    /// What the window has besides the roles: `primary`, `error` and `success` as triplets.
     #[test]
-    fn stylesheet_has_the_material_roles_of_its_own_accents() {
+    fn stylesheet_has_the_triplets_of_the_roles() {
+        let fallback =
+            [FALLBACK.0, FALLBACK.1].map(|color| schemes(&palette(color).material_roles()));
+        // Glass only changes the paper.
+        for (dark, block) in window_blocks()
+            .into_iter()
+            .filter(|(_, block)| !block.contains("--page-opacity"))
+        {
+            let scheme = &fallback[usize::from(dark)][usize::from(dark)];
+            for role in ["primary", "error", "success"] {
+                assert_eq!(
+                    window_color(block, &format!("--{role}-color")),
+                    scheme[role],
+                    "{role}, dark: {dark}"
+                );
+            }
+            let theme = if dark { "dark" } else { "light" };
+            assert!(block.contains(&format!("--primary-color: var(--primary-{theme}, ")));
+        }
+    }
+
+    /// The theme color without a wallpaper: olive by day, sage by night.
+    const FALLBACK: (Rgb, Rgb) = ((115, 132, 50), (156, 206, 153));
+
+    #[test]
+    fn stylesheet_has_the_material_roles_for_a_page_without_a_wallpaper() {
         let css = include_str!("../../assets/viewer.css");
-        let accents = |selector: &str| {
-            let block = css.split_once(selector).expect("the theme's block").1;
-            let color = |name: &str| {
-                let value = block.split_once(name).expect("the variable").1;
-                parse_rgb_triplet(value.split_once(';').expect("its end").0).expect("a color")
-            };
-            Sources::from_wallpaper(color("--primary-color:"), color("--secondary-color:"))
-        };
         let roles = material_roles(
-            &accents("[data-theme=\"light\"] {"),
-            &accents("[data-theme=\"dark\"],"),
+            &Sources::from_theme_color(FALLBACK.0),
+            &Sources::from_theme_color(FALLBACK.1),
         );
         let mut expected = String::from(":root {\n");
         for (name, value) in &roles {
@@ -712,22 +732,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_snake_and_camel_palettes_with_wcag_contrast() {
-        let dark_primary = parse_palette_json(
+    fn parses_the_first_color_in_snake_and_camel_case() {
+        let both = parse_palette_json(
             r##"{"primary_hex":"#205EA6","secondary_hex":"#24837B","primary_rgb":"32, 94, 166","secondary_rgb":"36, 131, 123"}"##,
         )
-        .expect("dark primary palette");
-        assert_eq!(dark_primary.primary_hex, "#205ea6");
-        assert_eq!(dark_primary.secondary_hex, "#24837b");
-        assert_eq!(dark_primary.primary_rgb, "32, 94, 166");
-        assert_eq!(dark_primary.on_primary_hex, "#FFFCF0");
+        .expect("a palette");
+        assert_eq!(both, palette((32, 94, 166)));
+        assert_eq!(both.primary_hex, "#205ea6");
 
-        let bright_primary =
-            parse_palette_json(r##"{"primaryHex":"#D0A215","secondaryHex":"#879A39"}"##)
-                .expect("bright primary palette");
-        assert_eq!(bright_primary.primary_rgb, "208, 162, 21");
-        assert_eq!(bright_primary.secondary_rgb, "135, 154, 57");
-        assert_eq!(bright_primary.on_primary_hex, "#100F0F");
+        let hex_only = parse_palette_json(r##"{"primaryHex":"#D0A215"}"##).expect("a palette");
+        assert_eq!(hex_only, palette((208, 162, 21)));
+        assert_ne!(hex_only.primary_light, hex_only.primary_dark);
 
         assert!(parse_palette_json("not json").is_none());
         assert!(parse_palette_json(r#"{"primary_rgb":"32, 94"}"#).is_none());

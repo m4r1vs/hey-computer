@@ -46,7 +46,7 @@ public struct CardView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) { inside }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil, seed: card.title) }
+            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil) }
             .task(id: plan.picture?.url) {
                 let wanted = plan.picture
                 picture = wanted.flatMap { CardPicture(known: $0.url, $0.size) }
@@ -64,11 +64,13 @@ public struct CardView: View {
                 }
             }
         }
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 18) {
             if let headline = plan.headline {
                 HeadlineLayout {
                     if let image = headline.image {
-                        ImageView(url: image.url, alt: image.alt, isCover: true).layoutValue(key: IsCover.self, value: true)
+                        ImageView(url: image.url, alt: image.alt, isCover: true)
+                            .shadow(color: .black.opacity(0.24), radius: 12, y: 5)
+                            .layoutValue(key: IsCover.self, value: true)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -84,15 +86,17 @@ public struct CardView: View {
                 }
             } else {
                 header
-                if !plan.blocks.isEmpty { BlocksView(blocks: plan.blocks) }
+                if !plan.blocks.isEmpty { BlocksView(blocks: plan.blocks, isWholeCard: true) }
             }
             if let problem = context.input.problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tone.bad.textColor ?? .red).font(.callout)
             }
         }
-        .padding(CardMetrics.padding)
-        .padding(.top, plan.hero == nil ? 2 : -CardMetrics.padding)
+        .padding(padding)
+        .padding(.top, plan.hero == nil ? 2 : -padding)
     }
+
+    private var padding: CGFloat { plan.headline == nil ? CardMetrics.padding : CardMetrics.coverPadding }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 3) {

@@ -1413,11 +1413,11 @@ pub fn format_day_plan_confirm_prompt(payload: &Value, now_local: (&str, u32, u3
 Shell HTML, Assets, Local Images, Profiles & Memory Snapshot Helpers
 -------------------------------------------------------------------------- */
 
-/// The colors of a wallpaper, for the `style` of the page's root element.
+/// The theme color of a wallpaper, for the `style` of the page's root element.
 pub fn palette_style(p: &palette::WallpaperPalette) -> String {
     let mut style = format!(
-        "--primary-color: {}; --secondary-color: {}; --on-primary-color: {};",
-        p.primary_rgb, p.secondary_rgb, p.on_primary_hex
+        "--primary-light: {}; --primary-dark: {};",
+        p.primary_light, p.primary_dark
     );
     for (name, value) in p.material_roles() {
         style.push_str(&format!(" {name}: {value};"));
@@ -1989,18 +1989,17 @@ mod tests {
         // Without a palette the stylesheet decides.
         assert!(!html.contains(" style=\""));
 
-        let pal =
-            palette::parse_palette_json(r##"{"primary_hex":"#597805","secondary_hex":"#d89d3f"}"##)
-                .expect("a palette");
+        let pal = palette::parse_palette_json(r##"{"primary_hex":"#597805"}"##).expect("a palette");
         let html = build_shell_html("{}", "auto", "dark", true, Some(&pal), true);
         let style = html
             .split_once(" style=\"")
             .and_then(|(_, rest)| rest.split_once('"'))
             .expect("the style of <html>")
             .0;
-        let mut expected =
-            "--primary-color: 89, 120, 5; --secondary-color: 216, 157, 63; --on-primary-color: #FFFCF0;"
-                .to_string();
+        let mut expected = format!(
+            "--primary-light: {}; --primary-dark: {};",
+            pal.primary_light, pal.primary_dark
+        );
         for (name, value) in pal.material_roles() {
             expected.push_str(&format!(" {name}: {value};"));
         }

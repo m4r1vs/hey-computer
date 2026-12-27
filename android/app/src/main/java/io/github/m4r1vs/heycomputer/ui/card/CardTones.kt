@@ -35,7 +35,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.theme.successColor
-import io.github.m4r1vs.heycomputer.ui.theme.warningColor
 import io.github.m4r1vs.heycomputer.widget.CardIcon
 import io.github.m4r1vs.heycomputer.widget.Tone
 
@@ -43,9 +42,9 @@ import io.github.m4r1vs.heycomputer.widget.Tone
 @Composable
 internal fun Tone.color(): Color? = when (this) {
     Tone.NEUTRAL -> null
-    Tone.ACCENT -> MaterialTheme.colorScheme.primary
+    // Told apart by [icon].
+    Tone.ACCENT, Tone.WARN -> MaterialTheme.colorScheme.primary
     Tone.GOOD -> successColor
-    Tone.WARN -> warningColor
     Tone.BAD -> MaterialTheme.colorScheme.error
 }
 

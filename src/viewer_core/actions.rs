@@ -2710,6 +2710,18 @@ pub fn write_export_file_unique(
     )
 }
 
+/// `css`, and behind it the theme color of the wallpaper, if there is one.
+pub fn with_theme_color(css: Option<&str>) -> Option<String> {
+    match super::palette::load_wallpaper_palette() {
+        Some(palette) => Some(format!(
+            "{}\n:root {{ {} }}",
+            css.unwrap_or_default(),
+            super::palette_style(&palette)
+        )),
+        None => css.map(str::to_string),
+    }
+}
+
 /// Export an [`ExportDocument`] in `.md`, `.txt`, or `.html` format to `dir`
 /// with collision-safe naming (`YYYY-MM-DD-<slug>.<ext>`).
 pub fn export_text_document_to_dir(
@@ -2725,7 +2737,7 @@ pub fn export_text_document_to_dir(
     let rendered = match format {
         ExportFormat::Markdown => render_export_markdown(doc),
         ExportFormat::Text => render_export_plain_text(doc),
-        ExportFormat::Html => render_export_html(doc, extra_css),
+        ExportFormat::Html => render_export_html(doc, with_theme_color(extra_css).as_deref()),
         ExportFormat::Pdf => bail!("PDF export must be rendered via WebKitGTK PrintOperation"),
     };
     let path = write_export_file_unique(

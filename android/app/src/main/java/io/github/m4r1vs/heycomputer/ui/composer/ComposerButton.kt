@@ -89,7 +89,7 @@ internal fun ComposerButton(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.1f)
             action == ComposerAction.DICTATE -> colors.primaryContainer
-            action == ComposerAction.CANCEL -> colors.errorContainer
+            action == ComposerAction.CANCEL -> colors.secondaryContainer
             else -> colors.primary
         },
         motion.defaultEffectsSpec(),
@@ -99,7 +99,7 @@ internal fun ComposerButton(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.38f)
             action == ComposerAction.DICTATE -> colors.onPrimaryContainer
-            action == ComposerAction.CANCEL -> colors.onErrorContainer
+            action == ComposerAction.CANCEL -> colors.onSecondaryContainer
             else -> colors.onPrimary
         },
         motion.defaultEffectsSpec(),

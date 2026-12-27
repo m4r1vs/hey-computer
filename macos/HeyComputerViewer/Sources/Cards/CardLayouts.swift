@@ -1,9 +1,15 @@
 import SwiftUI
 
+/// Of a line in `Tiles`. There is one for each tile but the first.
+struct IsTileLine: LayoutValueKey {
+    static let defaultValue = false
+}
+
 /// Tiles of one width, as many in a line as there is room for without cutting their
 /// words. One is not left alone in the last line if another number avoids that.
 struct Tiles: Layout {
     let spacing: CGFloat
+    let lineSpacing: CGFloat
     private static let widths: ClosedRange<CGFloat> = 128...280
     private static let most = 4
 
@@ -31,6 +37,7 @@ struct Tiles: Layout {
 
     private func arrange(_ width: CGFloat, _ subviews: Subviews, _ cache: inout Cache) -> Places {
         if let last = cache.last, last.room == width { return last.places }
+        let subviews = subviews.filter { !$0[IsTileLine.self] }
         let widest = cache.widest ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
         cache.widest = widest
         let needed = min(max(widest.rounded(.up), Self.widths.lowerBound), Self.widths.upperBound)
@@ -50,19 +57,25 @@ struct Tiles: Layout {
         let places = arrange(proposal.width ?? .infinity, subviews, &cache)
         return CGSize(
             width: proposal.width ?? CGFloat(places.count) * places.width + CGFloat(places.count - 1) * spacing,
-            height: places.heights.reduce(0, +) + CGFloat(max(0, places.heights.count - 1)) * spacing
+            height: places.heights.reduce(0, +) + CGFloat(max(0, places.heights.count - 1)) * lineSpacing
         )
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
         let places = arrange(bounds.width, subviews, &cache)
         let width = places.width, count = places.count, heights = places.heights
-        for (index, view) in subviews.enumerated() {
-            let line = index / count
-            let y = heights[..<line].reduce(0, +) + CGFloat(line) * spacing
+        func top(_ line: Int) -> CGFloat { bounds.minY + heights[..<line].reduce(0, +) + CGFloat(line) * lineSpacing }
+        for (index, view) in subviews.filter({ !$0[IsTileLine.self] }).enumerated() {
             view.place(
-                at: CGPoint(x: bounds.minX + CGFloat(index % count) * (width + spacing), y: bounds.minY + y),
-                proposal: ProposedViewSize(width: width, height: heights[line])
+                at: CGPoint(x: bounds.minX + CGFloat(index % count) * (width + spacing), y: top(index / count)),
+                proposal: ProposedViewSize(width: width, height: heights[index / count])
+            )
+        }
+        // Above the first of each line of tiles. The others are not needed.
+        for (index, view) in zip(1..., subviews.filter { $0[IsTileLine.self] }) {
+            view.place(
+                at: CGPoint(x: bounds.minX, y: top(index / count) - lineSpacing / 2),
+                proposal: ProposedViewSize(width: index % count == 0 ? bounds.width : 0, height: nil)
             )
         }
     }
@@ -136,9 +149,11 @@ struct UpTo: Layout {
 /// Side by side, going on in the next line where there is no room.
 public struct Flow: Layout {
     let spacing: CGFloat
+    let lineSpacing: CGFloat
 
-    public init(spacing: CGFloat) {
+    public init(spacing: CGFloat, lineSpacing: CGFloat? = nil) {
         self.spacing = spacing
+        self.lineSpacing = lineSpacing ?? spacing
     }
 
     /// As wide as it likes, or as the line is, if that is less.
@@ -168,7 +183,7 @@ public struct Flow: Layout {
         let width = lines.map(\.size.width).max() ?? 0
         return CGSize(
             width: width,
-            height: lines.map(\.size.height).reduce(0, +) + CGFloat(max(0, lines.count - 1)) * spacing
+            height: lines.map(\.size.height).reduce(0, +) + CGFloat(max(0, lines.count - 1)) * lineSpacing
         )
     }
 
@@ -183,7 +198,7 @@ public struct Flow: Layout {
                 )
                 x += own.width + spacing
             }
-            y += size.height + spacing
+            y += size.height + lineSpacing
         }
     }
 }

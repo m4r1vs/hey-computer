@@ -59,8 +59,11 @@ final class CardHostTests: XCTestCase {
     }
 
     func testTheHeightIsToldAndForeseen() async throws {
-        for fixture in ["expand/day_plan", "expand/album_of_the_day", "expand/hue_rooms", "authored/every_element"] {
-            for width in [720.0, 340.0] {
+        for fixture in [
+            "expand/day_plan", "expand/album_of_the_day", "expand/hue_rooms", "expand/dev_triage", "authored/every_element",
+            "authored/search_backend_decision", "authored/lemon_orzo_dinner", "authored/long_texts",
+        ] {
+            for width in [900.0, 720.0, 480.0, 340.0, 320.0] {
                 let view = host(try card(fixture))
                 var told: CGFloat?
                 view.onHeight = { [weak view] in
@@ -269,8 +272,8 @@ final class CardHostTests: XCTestCase {
                 XCTAssertFalse(controls.isEmpty)
                 for control in controls {
                     let place = control.convert(control.bounds, to: view)
-                    XCTAssertGreaterThanOrEqual(place.minX, 15, "\(type(of: control)) at \(width)")
-                    XCTAssertLessThanOrEqual(place.maxX, width - 15, "\(type(of: control)) at \(width)")
+                    XCTAssertGreaterThanOrEqual(place.minX, 19, "\(type(of: control)) at \(width)")
+                    XCTAssertLessThanOrEqual(place.maxX, width - 19, "\(type(of: control)) at \(width)")
                 }
                 let labels = all(NSSegmentedControl.self, in: view).map { control in
                     (0..<control.segmentCount).map { control.label(forSegment: $0) }
@@ -279,6 +282,34 @@ final class CardHostTests: XCTestCase {
                 view.removeFromSuperview()
             }
         }
+    }
+
+    /// It has no shape, so nobody aims at its letters.
+    func testAButtonOfWordsIsAsEasyToHitAsOneWithAShape() async throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            ["type": "button", "name": "b", "label": "Weather", "action": ["type": "prompt", "text": "b"]],
+        ]]))
+        let view = host(card)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: view.height(forWidth: 340))
+        view.layoutSubtreeIfNeeded()
+        // Far from any screen, but without it no click gets through.
+        window.orderBack(nil)
+        try? await Task.sleep(for: .milliseconds(200))
+        var hits = 0
+        for y in stride(from: 1.0, to: view.frame.height, by: 2) {
+            let point = view.convert(NSPoint(x: 40, y: y), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
+                )))
+            }
+            // Until it has run, it takes no other click.
+            try? await Task.sleep(for: .milliseconds(80))
+            if !requests.isEmpty { hits += 1 }
+            requests = []
+        }
+        XCTAssertGreaterThanOrEqual(hits * 2, 24)
     }
 
     /// Its buttons are gone then, and with them the cells that had nothing else.
@@ -464,11 +495,14 @@ final class CardHostTests: XCTestCase {
         view.show(card, abilities: CardAbilities(), accent: .blue)
         view.frame = NSRect(x: 0, y: 0, width: 340, height: 300)
         outside.addSubview(view)
-        await until("it is known") { CardPicture(known: url, .hero)?.colors?.count == 9 }
+        await until("it is known") { CardPicture(known: url, .hero)?.color != nil }
+        let isDark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        await until("its light is known") { CardLight.known(url, isDark: isDark) != nil }
+        XCTAssertNil(CardLight.known(url, isDark: !isDark))
         view.removeFromSuperview()
         XCTAssertTrue(CardPicture(known: url, .hero)?.image === image)
-        // The colors stay when nobody has the picture any more.
+        // The color stays when nobody has the picture any more.
         XCTAssertNil(CardPicture(known: url, .cover)?.image)
-        XCTAssertEqual(CardPicture(known: url, .cover)?.colors?.count, 9)
+        XCTAssertEqual(CardPicture(known: url, .cover)?.color, HueAndSaturation(hue: 0, saturation: 1))
     }
 }

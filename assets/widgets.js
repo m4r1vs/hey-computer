@@ -50,24 +50,7 @@
     "--secondary-text-color",
     "--muted-text-color",
     "--primary-color",
-    "--secondary-color",
     "--on-primary-color",
-    "--fx-red",
-    "--fx-red-rgb",
-    "--fx-orange",
-    "--fx-orange-rgb",
-    "--fx-yellow",
-    "--fx-yellow-rgb",
-    "--fx-green",
-    "--fx-green-rgb",
-    "--fx-cyan",
-    "--fx-cyan-rgb",
-    "--fx-blue",
-    "--fx-blue-rgb",
-    "--fx-purple",
-    "--fx-purple-rgb",
-    "--fx-magenta",
-    "--fx-magenta-rgb",
     "--tk-fg",
     "--tk-comment",
     "--tk-doc",
@@ -2493,7 +2476,7 @@
       "html, body { margin: 0; padding: 0; background: transparent; height: auto !important; min-height: 0; overflow-x: auto; overflow-y: hidden; }",
       "body { font-family: var(--font-sans, monospace); font-size: 0.88rem; line-height: 1.55; color: var(--fg, rgb(var(--primary-text-color, 16, 15, 15))); }",
       "svg, img, canvas { max-width: 100%; height: auto; }",
-      "a { color: rgb(var(--secondary-color, 74, 105, 158)); }"
+      "a { color: rgb(var(--primary-color)); }"
     );
     return lines.join("\n");
   }
@@ -3601,10 +3584,11 @@
     return mark;
   }
 
-  /* Its own icon only: the color says the tone already, and the words what it is about. */
+  /* Its own icon only: the words say what it is about. */
   function addToneAndIcon(parent, node) {
     if (TONE_ICONS[node.tone]) parent.appendChild(spokenTone(node.tone));
-    if (node.icon) parent.appendChild(icon(ICONS[node.icon]));
+    const mark = node.icon ? ICONS[node.icon] : TONE_ICONS[node.tone];
+    if (mark) parent.appendChild(icon(mark));
   }
 
   /* Those that follow each other share one outline. */
@@ -3884,7 +3868,7 @@
     }
 
     /* One of several short points in a row. A row in a row would be as tall as the one it is in. */
-    function drawPoint(row, node, facts) {
+    function drawPoint(row, node, facts, badges) {
       row.className += " hc-point";
       if (node.tone) row.dataset.tone = node.tone;
       const mark = node.icon ? ICONS[node.icon] : TONE_ICONS[node.tone];
@@ -3900,13 +3884,17 @@
       }
       if (facts) main.appendChild(facts);
       row.appendChild(main);
+      // As in a row of its own (`drawItem`).
+      if (node.tone === "warn" && mark !== TONE_ICONS.warn && !badges.some((badge) => badge.tone === "warn")) {
+        row.appendChild(icon(TONE_ICONS.warn));
+      }
     }
 
     function drawItem(row, node, path, isLit) {
       const ticks = node.name !== null;
       const [from, facts, badges] = factsOf(node, " hc-item-facts");
       if (inRow > 0 && !ticks && !node.url && node.children.length === from) {
-        drawPoint(row, node, facts);
+        drawPoint(row, node, facts, badges);
         return;
       }
       row.className += isLit ? " hc-item hc-lit" : " hc-item";
@@ -3949,8 +3937,10 @@
       if (node.subtitle) head.appendChild(words("span", "hc-item-sub", node.subtitle));
       if (node.meta) head.appendChild(metaOf(node.meta));
       if (facts) head.appendChild(facts);
-      // The box took the place of what shows the tone, and no badge says it.
-      if (ticks && TONE_ICONS[node.tone] && !badges.some((badge) => badge.tone === node.tone)) {
+      // The box took the place of what shows the tone, or the icon of the row that of a warning, which has the color
+      // of an accent. And no badge says it.
+      const isHidden = ticks || (node.tone === "warn" && mark !== TONE_ICONS.warn);
+      if (isHidden && TONE_ICONS[node.tone] && !badges.some((badge) => badge.tone === node.tone)) {
         head.appendChild(icon(TONE_ICONS[node.tone], "hc-item-tone"));
       }
       if (node.url && ticks) {

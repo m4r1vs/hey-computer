@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 public struct SidebarView: View {
@@ -29,7 +30,7 @@ public struct SidebarView: View {
     }
 
     private var accentColor: Color {
-        FlexokiPalette.primaryAccent(for: appState.themeManager)
+        appState.themeManager.accent
     }
 
     private var mergedActiveThreads: [ViewerActiveThread] {
@@ -153,7 +154,8 @@ public struct SidebarView: View {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: tab.systemImage)
                             .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? accentColor : .secondary)
+                            .foregroundStyle(selected ? AnyShapeStyle(.accentText) : AnyShapeStyle(.secondary))
+                            .environment(\.isOnTint, selected)
                             .frame(maxWidth: .infinity)
                             .frame(height: 28)
                             .background(
@@ -166,21 +168,13 @@ public struct SidebarView: View {
 
                         if tab == .threads {
                             if needsAttentionCount > 0 {
-                                badgeDot(
-                                    count: needsAttentionCount,
-                                    color: FlexokiPalette.semanticOrange(isDark: isDark)
-                                )
+                                // As in the row itself, which says "Input?".
+                                countBadge("\(needsAttentionCount)?", asksForAttention: true)
                             } else if activeThreadCount > 0 {
-                                badgeDot(
-                                    count: activeThreadCount,
-                                    color: accentColor
-                                )
+                                countBadge(activeThreadCount > 9 ? "9+" : "\(activeThreadCount)")
                             }
                         } else if tab == .coding && activeCodingCount > 0 {
-                            badgeDot(
-                                count: activeCodingCount,
-                                color: FlexokiPalette.semanticCyan(isDark: isDark)
-                            )
+                            countBadge(activeCodingCount > 9 ? "9+" : "\(activeCodingCount)")
                         }
                     }
                 }
@@ -193,15 +187,20 @@ public struct SidebarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func badgeDot(count: Int, color: Color) -> some View {
-        Text(count > 9 ? "9+" : "\(count)")
+    /// Full only when somebody has to do something.
+    private func countBadge(_ text: String, asksForAttention: Bool = false) -> some View {
+        Text(text)
             .font(.system(size: 9, weight: .bold, design: .rounded))
-            .foregroundStyle(.white)
+            .foregroundStyle(asksForAttention ? AnyShapeStyle(.white) : AnyShapeStyle(.accentText))
+            .environment(\.isOnTint, true)
             .padding(.horizontal, 4)
             .frame(minWidth: 14, minHeight: 14)
-            .background(color)
-            .clipShape(Capsule())
+            .background { countFill(asksForAttention) }
             .offset(x: -3, y: 1)
+    }
+
+    @ViewBuilder private func countFill(_ asksForAttention: Bool) -> some View {
+        if asksForAttention { Capsule().fill(.tint).prominentTint() } else { Capsule().fill(.tint.opacity(0.2)) }
     }
 
     // MARK: - 1. Threads & Recall Search
@@ -318,7 +317,7 @@ public struct SidebarView: View {
 
         HStack(alignment: .top, spacing: 8) {
             Circle()
-                .fill(isNeedsAttention ? FlexokiPalette.semanticOrange(isDark: isDark) : FlexokiPalette.semanticGreen(isDark: isDark))
+                .fill(.accentText)
                 .frame(width: 8, height: 8)
                 .opacity(reduceMotion ? 1.0 : pulseOpacity)
                 .padding(.top, 5)
@@ -339,8 +338,7 @@ public struct SidebarView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
-                                    .background(FlexokiPalette.semanticOrange(isDark: isDark))
-                                    .clipShape(Capsule())
+                                    .background { Capsule().fill(.tint).prominentTint() }
                             } else if active.elapsedSecs > 0 {
                                 Text("\(active.elapsedSecs)s")
                                     .font(.system(size: 10.5, design: .monospaced))
@@ -354,7 +352,7 @@ public struct SidebarView: View {
                         } label: {
                             Image(systemName: "stop.circle.fill")
                                 .font(.system(size: 15))
-                                .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark).opacity(0.88))
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
                         .help("Stop running conversation")
@@ -366,7 +364,7 @@ public struct SidebarView: View {
                 if let question = active.pendingQuestion?.question, !question.isEmpty {
                     Text(question)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(FlexokiPalette.semanticOrange(isDark: isDark))
+                        .foregroundStyle(.accentText)
                         .lineLimit(2)
                 } else if let statusText = active.latestStatus, !statusText.isEmpty {
                     Text(statusText)
@@ -377,10 +375,10 @@ public struct SidebarView: View {
 
                 HStack(spacing: 5) {
                     if !active.profile.isEmpty && active.profile.lowercased() != "default" {
-                        pillTag(active.profile, color: accentColor)
+                        pillTag(active.profile, tone: .accent)
                     }
                     if let slug = active.projectSlug, !slug.isEmpty {
-                        pillTag(slug, color: FlexokiPalette.semanticCyan(isDark: isDark), monospaced: true)
+                        pillTag(slug, monospaced: true)
                     }
                 }
             }
@@ -390,12 +388,12 @@ public struct SidebarView: View {
         .background(
             isSelected || isKeyboardHighlighted
                 ? accentColor.opacity(isDark ? (isKeyboardHighlighted ? 0.22 : 0.16) : (isKeyboardHighlighted ? 0.15 : 0.10))
-                : (isNeedsAttention ? FlexokiPalette.semanticOrange(isDark: isDark).opacity(isDark ? 0.12 : 0.08) : Color.clear)
+                : Color.clear
         )
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isKeyboardHighlighted ? accentColor.opacity(0.75) : Color.clear, lineWidth: 1.25)
+                .stroke(isKeyboardHighlighted ? AnyShapeStyle(.accentText.opacity(0.75)) : AnyShapeStyle(.clear), lineWidth: 1.25)
         )
         .contentShape(Rectangle())
         .onHover { inside in
@@ -458,11 +456,11 @@ public struct SidebarView: View {
             HStack(spacing: 5) {
                 let badgeLabel = !entry.profile.isEmpty ? entry.profile : entry.badge
                 if !badgeLabel.isEmpty && badgeLabel.lowercased() != "default" && badgeLabel.lowercased() != "thread" {
-                    pillTag(badgeLabel, color: profileBadgeColor(badgeLabel))
+                    pillTag(badgeLabel, tone: .accent)
                 }
 
                 if let slug = entry.projectSlug, !slug.isEmpty {
-                    pillTag(slug, color: FlexokiPalette.semanticCyan(isDark: isDark), monospaced: true)
+                    pillTag(slug, monospaced: true)
                 }
 
                 if entry.turnCount > 1 {
@@ -482,7 +480,7 @@ public struct SidebarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isKeyboardHighlighted ? accentColor.opacity(0.75) : Color.clear, lineWidth: 1.25)
+                .stroke(isKeyboardHighlighted ? AnyShapeStyle(.accentText.opacity(0.75)) : AnyShapeStyle(.clear), lineWidth: 1.25)
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -506,9 +504,7 @@ public struct SidebarView: View {
                             let isSelected = appState.selectedProject?.summary.slug == project.summary.slug
                             let isKeyboardHighlighted = appState.sidebarVisible && idx == appState.sidebarSelectionIndex
                             HStack(spacing: 9) {
-                                Circle()
-                                    .fill(projectStatusColor(project.summary.status))
-                                    .frame(width: 8, height: 8)
+                                statusSign(isOn: project.summary.status.lowercased() == "active")
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 4) {
@@ -518,11 +514,11 @@ public struct SidebarView: View {
                                         if project.summary.pinned {
                                             Image(systemName: "pin.fill")
                                                 .font(.system(size: 9.5))
-                                                .foregroundStyle(accentColor)
+                                                .foregroundStyle(.accentText)
                                         }
                                     }
 
-                                    Text(project.summary.slug)
+                                    Text(projectLine(project.summary))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -532,14 +528,14 @@ public struct SidebarView: View {
 
                                 HStack(spacing: 5) {
                                     if project.threadCount > 0 {
-                                        Label("\(project.threadCount)", systemImage: "bubble.left")
+                                        count(project.threadCount, "bubble.left")
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(.secondary)
                                     }
                                     if project.activeCodingCount > 0 {
-                                        Label("\(project.activeCodingCount)", systemImage: "terminal")
+                                        count(project.activeCodingCount, "terminal")
                                             .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundStyle(FlexokiPalette.semanticCyan(isDark: isDark))
+                                            .foregroundStyle(.accentText)
                                     }
                                 }
                             }
@@ -553,7 +549,7 @@ public struct SidebarView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(isKeyboardHighlighted ? accentColor.opacity(0.75) : Color.clear, lineWidth: 1.25)
+                                    .stroke(isKeyboardHighlighted ? AnyShapeStyle(.accentText.opacity(0.75)) : AnyShapeStyle(.clear), lineWidth: 1.25)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -603,10 +599,10 @@ public struct SidebarView: View {
                             let isKeyboardHighlighted = appState.sidebarVisible && idx == appState.sidebarSelectionIndex
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 7) {
-                                    Circle()
-                                        .fill(scheduleStatusColor(sched))
-                                        .frame(width: 8, height: 8)
-                                        .opacity(sched.running && !reduceMotion ? pulseOpacity : 1.0)
+                                    statusSign(
+                                        isOn: sched.running || sched.enabled, isRunning: sched.running,
+                                        hasFailed: !sched.running && sched.consecutiveFailures > 0
+                                    )
 
                                     Text(sched.title.isEmpty ? sched.name : sched.title)
                                         .font(.system(size: 13, weight: (isSelected || isKeyboardHighlighted) ? .semibold : .medium))
@@ -615,9 +611,9 @@ public struct SidebarView: View {
                                     Spacer(minLength: 4)
 
                                     if sched.running {
-                                        pillTag("Running", color: FlexokiPalette.semanticGreen(isDark: isDark))
+                                        pillTag("Running", tone: .accent)
                                     } else if !sched.enabled {
-                                        pillTag(appState.copy.schedules.paused, color: .secondary)
+                                        pillTag(appState.copy.schedules.paused)
                                     }
                                 }
 
@@ -646,7 +642,7 @@ public struct SidebarView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(isKeyboardHighlighted ? accentColor.opacity(0.75) : Color.clear, lineWidth: 1.25)
+                                    .stroke(isKeyboardHighlighted ? AnyShapeStyle(.accentText.opacity(0.75)) : AnyShapeStyle(.clear), lineWidth: 1.25)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -705,18 +701,15 @@ public struct SidebarView: View {
                     if let snap = appState.memorySnapshot {
                         let readOnlyChars = snap.readOnly.reduce(0) { $0 + $1.chars }
                         let liveCombined = readOnlyChars + appState.memoryDraft.count
-                        let maxBudget = max(1, snap.maxChars)
-                        let fraction = min(1.0, Double(liveCombined) / Double(maxBudget))
-                        let barColor: Color = fraction > 0.95
-                            ? FlexokiPalette.semanticRed(isDark: isDark)
-                            : (fraction > 0.80 ? FlexokiPalette.semanticOrange(isDark: isDark) : accentColor)
+                        let budget = Budget(used: liveCombined, limit: snap.maxChars)
 
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
                                 Text("\(liveCombined.formatted()) / \(snap.maxChars.formatted()) chars")
                                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                                 Spacer()
-                                Text("\(Int((fraction * 100).rounded()))%")
+                                budget.sign
+                                Text("\(Int((budget.fraction * 100).rounded()))%")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
@@ -726,8 +719,8 @@ public struct SidebarView: View {
                                     Capsule()
                                         .fill(Color.primary.opacity(isDark ? 0.12 : 0.08))
                                     Capsule()
-                                        .fill(barColor)
-                                        .frame(width: max(4, geo.size.width * fraction))
+                                        .fill(budget.fill)
+                                        .frame(width: max(4, geo.size.width * budget.fraction))
                                 }
                             }
                             .frame(height: 6)
@@ -748,11 +741,11 @@ public struct SidebarView: View {
                         if appState.memoryDirty {
                             HStack(spacing: 5) {
                                 Circle()
-                                    .fill(FlexokiPalette.semanticOrange(isDark: isDark))
+                                    .fill(.accentText)
                                     .frame(width: 6, height: 6)
                                 Text("Unsaved edits (⌘S)")
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(FlexokiPalette.semanticOrange(isDark: isDark))
+                                    .foregroundStyle(.accentText)
                             }
                         }
                     } else {
@@ -811,22 +804,29 @@ public struct SidebarView: View {
                             let isKeyboardHighlighted = appState.sidebarVisible && idx == appState.sidebarSelectionIndex
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 7) {
-                                    Circle()
-                                        .fill(codingStatusColor(session.status))
-                                        .frame(width: 8, height: 8)
-                                        .opacity(session.status.lowercased() == "running" && !reduceMotion ? pulseOpacity : 1.0)
+                                    statusSign(
+                                        isOn: session.isRunning || session.asksForInput, isRunning: session.isRunning,
+                                        hasFailed: session.hasFailed
+                                    )
 
                                     Text(codingSessionTitle(session))
                                         .font(.system(size: 13, weight: (isSelected || isKeyboardHighlighted) ? .semibold : .medium))
                                         .lineLimit(1)
+
+                                    Spacer(minLength: 4)
+
+                                    Text(session.statusWord)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(session.asksForInput ? AnyShapeStyle(.accentText) : AnyShapeStyle(.secondary))
+                                        .fixedSize()
                                 }
 
                                 HStack(spacing: 5) {
                                     if !session.cli.isEmpty {
-                                        pillTag(session.cli, color: accentColor, monospaced: true)
+                                        pillTag(session.cli, monospaced: true)
                                     }
                                     let hostLabel = session.sandboxId.map { "sandbox:\($0)" } ?? "@\(session.targetHost)"
-                                    pillTag(hostLabel, color: FlexokiPalette.semanticCyan(isDark: isDark), monospaced: true)
+                                    pillTag(hostLabel, monospaced: true)
                                 }
                             }
                             .padding(.vertical, 5)
@@ -839,7 +839,7 @@ public struct SidebarView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(isKeyboardHighlighted ? accentColor.opacity(0.75) : Color.clear, lineWidth: 1.25)
+                                    .stroke(isKeyboardHighlighted ? AnyShapeStyle(.accentText.opacity(0.75)) : AnyShapeStyle(.clear), lineWidth: 1.25)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -880,7 +880,7 @@ public struct SidebarView: View {
     private var daemonStatusFooter: some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(appState.status.daemonConnected ? FlexokiPalette.semanticGreen(isDark: isDark) : FlexokiPalette.semanticOrange(isDark: isDark))
+                .fill(appState.status.daemonConnected ? Color.success : .secondary)
                 .frame(width: 7, height: 7)
 
             Text(appState.status.daemonConnected ? appState.copy.status.connected : appState.copy.status.offline)
@@ -888,7 +888,7 @@ public struct SidebarView: View {
                 .foregroundStyle(.secondary)
 
             if appState.status.remoteMode {
-                pillTag("Remote", color: FlexokiPalette.semanticBlue(isDark: isDark))
+                pillTag("Remote")
             }
 
             Spacer()
@@ -926,14 +926,35 @@ public struct SidebarView: View {
         .listRowSeparator(.hidden)
     }
 
-    private func pillTag(_ text: String, color: Color, monospaced: Bool = false) -> some View {
-        Text(text)
-            .font(.system(size: 10, weight: .medium, design: monospaced ? .monospaced : .default))
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(color.opacity(isDark ? 0.16 : 0.11))
-            .clipShape(Capsule())
+    private func pillTag(_ text: String, tone: Pill.Tone = .plain, monospaced: Bool = false) -> some View {
+        Pill(text: text, tone: tone, monospaced: monospaced, size: 10)
+    }
+
+    /// No `Label`: in a sidebar, its symbol has the accent of the system, whatever the tint is.
+    private func count(_ number: Int, _ symbol: String) -> Text {
+        Text("\(Image(systemName: symbol)) \(number)")
+    }
+
+    /// A dot, or the sign of a failure, which no color says alone.
+    @ViewBuilder private func statusSign(isOn: Bool, isRunning: Bool = false, hasFailed: Bool = false) -> some View {
+        if hasFailed {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(Color.failure)
+                .frame(width: 8, height: 8)
+                .accessibilityLabel(appState.copy.card.bad)
+        } else {
+            Circle()
+                .fill(isOn ? AnyShapeStyle(.accentText) : AnyShapeStyle(.secondary))
+                .frame(width: 8, height: 8)
+                .opacity(isRunning && !reduceMotion ? pulseOpacity : 1.0)
+        }
+    }
+
+    /// Its name, and its state if that is not the usual one.
+    private func projectLine(_ project: ProjectSummary) -> String {
+        let status = project.status
+        return status.isEmpty || status.lowercased() == "active" ? project.slug : "\(project.slug) · \(status.capitalized)"
     }
 
     private func activeTitle(for active: ViewerActiveThread) -> String {
@@ -1011,40 +1032,5 @@ public struct SidebarView: View {
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd"
         return fmt.string(from: date)
-    }
-
-    private func profileBadgeColor(_ badge: String) -> Color {
-        switch badge.lowercased() {
-        case "fast": return FlexokiPalette.semanticGreen(isDark: isDark)
-        case "deep": return FlexokiPalette.semanticPurple(isDark: isDark)
-        case "carbon": return FlexokiPalette.semanticOrange(isDark: isDark)
-        case "automated": return FlexokiPalette.semanticBlue(isDark: isDark)
-        default: return accentColor
-        }
-    }
-
-    private func projectStatusColor(_ status: String) -> Color {
-        switch status.lowercased() {
-        case "active": return FlexokiPalette.semanticGreen(isDark: isDark)
-        case "paused", "on-hold", "hold": return FlexokiPalette.semanticYellow(isDark: isDark)
-        case "planning", "idea": return FlexokiPalette.semanticBlue(isDark: isDark)
-        default: return .secondary
-        }
-    }
-
-    private func scheduleStatusColor(_ sched: ViewerScheduleSummary) -> Color {
-        if sched.running { return FlexokiPalette.semanticGreen(isDark: isDark) }
-        if sched.consecutiveFailures > 0 { return FlexokiPalette.semanticRed(isDark: isDark) }
-        return sched.enabled ? FlexokiPalette.semanticCyan(isDark: isDark) : .secondary
-    }
-
-    private func codingStatusColor(_ status: String) -> Color {
-        switch status.lowercased() {
-        case "running": return FlexokiPalette.semanticGreen(isDark: isDark)
-        case "needs_attention": return FlexokiPalette.semanticOrange(isDark: isDark)
-        case "idle": return FlexokiPalette.semanticCyan(isDark: isDark)
-        case "failed", "error": return FlexokiPalette.semanticRed(isDark: isDark)
-        default: return .secondary
-        }
     }
 }

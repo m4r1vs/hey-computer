@@ -229,10 +229,6 @@ private fun Pill(
                         Button(
                             onClick = onStop,
                             shapes = ButtonDefaults.shapes(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            ),
                             modifier = Modifier.padding(end = 12.dp),
                         ) { Text("Stop") }
                     } else {

@@ -1,6 +1,8 @@
 import AppKit
 import Darwin
 import SwiftUI
+import ViewerCards
+import ViewerConversation
 import UniformTypeIdentifiers
 import ViewerShared
 
@@ -195,7 +197,8 @@ private struct ComposerTextView: NSViewRepresentable {
     @Binding var measuredHeight: CGFloat
     let isStreaming: Bool
     let focusTrigger: Int
-    let isDark: Bool
+    /// That can be seen on the glass.
+    let accent: Color
     let onSend: () -> Void
     let onQueue: () -> Void
     let onSteer: () -> Void
@@ -228,7 +231,6 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.allowsUndo = true
         textView.font = ComposerNSTextView.lineFont
         textView.textColor = .labelColor
-        textView.insertionPointColor = .labelColor
         textView.textContainerInset = NSSize(width: 0, height: 3)
         textView.textContainer?.lineFragmentPadding = 2
         textView.textContainer?.widthTracksTextView = true
@@ -256,7 +258,9 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.onSteer = onSteer
         textView.onAttachItems = onAttachItems
         textView.textColor = .labelColor
-        textView.insertionPointColor = .labelColor
+        // SwiftUI gives these to its own fields.
+        textView.insertionPointColor = NSColor(accent)
+        textView.selectedTextAttributes = [.backgroundColor: NSColor(accent).withAlphaComponent(0.3)]
 
         if textView.string != text {
             textView.string = text
@@ -339,12 +343,7 @@ public struct FloatingComposerView: View {
     }
 
     private var accentColor: Color {
-        FlexokiPalette.primaryAccent(for: appState.themeManager)
-    }
-
-    /// The accent comes from the wallpaper and can be as dark as the glass at night.
-    private var accentTextColor: Color {
-        isDark ? accentColor.mix(with: .white, by: 0.5) : accentColor
+        appState.themeManager.accent
     }
 
     private var canSubmit: Bool {
@@ -380,7 +379,7 @@ public struct FloatingComposerView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(accentTextColor)
+                            .foregroundStyle(.accentText)
                         Text(hint)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
@@ -429,7 +428,7 @@ public struct FloatingComposerView: View {
                         measuredHeight: $editorHeight,
                         isStreaming: appState.isStreaming,
                         focusTrigger: appState.composerFocusTrigger,
-                        isDark: isDark,
+                        accent: AccentText.color(of: accentColor, isDark: isDark),
                         onSend: {
                             Task { await submitComposer(interrupt: false) }
                         },
@@ -490,13 +489,15 @@ public struct FloatingComposerView: View {
                                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                     .lineLimit(1)
                             }
-                            .foregroundStyle(accentTextColor)
+                            .foregroundStyle(.accentText)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(accentColor.opacity(isDark ? 0.16 : 0.10))
                             .clipShape(Capsule())
                         }
                         .menuStyle(.borderlessButton)
+                        // It draws its label itself, and goes by this alone.
+                        .tint(AccentText.color(of: accentColor, isDark: isDark))
                         .fixedSize()
                         .help("Project context: \(slug)")
                     }
@@ -513,7 +514,7 @@ public struct FloatingComposerView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 10)
-            .frame(maxWidth: 740)
+            .frame(maxWidth: ConversationView.maxComposerWidth)
             // The system's glass is a light gray on a dark page, and a dark tint only makes it grayer.
             .background(.black.opacity(isDark ? 0.3 : 0), in: .rect(cornerRadius: 24))
             .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
@@ -542,6 +543,16 @@ public struct FloatingComposerView: View {
 
     // MARK: - Subviews
 
+    /// Under white words.
+    @ViewBuilder
+    private func actionFill(_ isReady: Bool, in shape: some Shape) -> some View {
+        if isReady {
+            shape.fill(.tint).prominentTint()
+        } else {
+            shape.fill(Color.primary.opacity(isDark ? 0.10 : 0.08))
+        }
+    }
+
     @ViewBuilder
     private var idleSendButton: some View {
         Button {
@@ -551,8 +562,7 @@ public struct FloatingComposerView: View {
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(canSubmit ? Color.white : Color.secondary)
                 .frame(width: 28, height: 28)
-                .background(canSubmit ? accentColor : Color.primary.opacity(isDark ? 0.10 : 0.08))
-                .clipShape(Circle())
+                .background { actionFill(canSubmit, in: .circle) }
         }
         .buttonStyle(.plain)
         .disabled(!canSubmit)
@@ -595,8 +605,7 @@ public struct FloatingComposerView: View {
                 .foregroundStyle(canQueueOrSteer ? Color.white : Color.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(canQueueOrSteer ? accentColor : Color.primary.opacity(isDark ? 0.10 : 0.07))
-                .clipShape(Capsule())
+                .background { actionFill(canQueueOrSteer, in: .capsule) }
             }
             .buttonStyle(.plain)
             .disabled(!canQueueOrSteer)
@@ -607,9 +616,9 @@ public struct FloatingComposerView: View {
             } label: {
                 Image(systemName: "stop.fill")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .frame(width: 28, height: 28)
-                    .background(FlexokiPalette.semanticRed(isDark: isDark))
+                    .background(Color.primary.opacity(isDark ? 0.16 : 0.10))
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
@@ -622,7 +631,7 @@ public struct FloatingComposerView: View {
         HStack(spacing: 6) {
             Image(systemName: iconForAttachment(item))
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(accentTextColor)
+                .foregroundStyle(.accentText)
 
             Text(item.displayName)
                 .font(.system(size: 11.5, weight: .medium))

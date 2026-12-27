@@ -30,7 +30,7 @@ struct ImageView: View {
                     }
                 }
                 .aspectRatio(aspect.ratio, contentMode: .fit)
-                .clipShape(.rect(cornerRadius: CardMetrics.groupRadius))
+                .clipShape(.rect(cornerRadius: CardMetrics.innerRadius))
         }
         .frame(maxWidth: aspect.maxWidth)
         .task(id: url) {
@@ -74,6 +74,8 @@ struct CodeView: View {
     let lines: [DiffLine]
     let isDiff: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    private let shape = RoundedRectangle(cornerRadius: CardMetrics.innerRadius)
 
     /// A view for each line takes 0.7 ms, which 2,000 lines of memory cannot have. From
     /// here on, neighbors share one, and what wraps begins below the sign.
@@ -119,14 +121,18 @@ struct CodeView: View {
         }
         .font(.callout.monospaced())
         .textSelection(.enabled)
-        .clipShape(.rect(cornerRadius: CardMetrics.groupRadius))
-        .groupFill(.code)
+        // The one thing with a ground of its own: its colors are made for a page, and not for any color.
+        .background(scheme == .dark ? Color(white: 0.07).opacity(0.82) : .white.opacity(0.85))
+        .clipShape(shape)
+        .overlay {
+            if contrast == .increased { shape.strokeBorder(.primary.opacity(0.5), lineWidth: 0.5).allowsHitTesting(false) }
+        }
     }
 
     /// The color of the first and the last line goes on to the edge.
     private func edges(_ part: Range<Int>) -> EdgeInsets {
         EdgeInsets(
-            top: part.lowerBound == 0 ? 9 : 1, leading: 12, bottom: part.upperBound == lines.count ? 9 : 1, trailing: 12
+            top: part.lowerBound == 0 ? 11 : 1, leading: 12, bottom: part.upperBound == lines.count ? 11 : 1, trailing: 12
         )
     }
 

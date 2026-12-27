@@ -1283,8 +1283,8 @@ enum DebugCommand {
         /// The checkout whose fixtures, script and stylesheet are shown.
         #[arg(long, value_name = "DIR", default_value = ".")]
         root: PathBuf,
-        /// `default`, `strong`, `grey` or two colors, `#rrggbb,#rrggbb` (repeatable).
-        #[arg(long = "palette", value_name = "COLORS")]
+        /// `default`, `strong`, `grey` or a theme color, `#rrggbb` (repeatable).
+        #[arg(long = "palette", value_name = "COLOR")]
         palettes: Vec<String>,
         /// `light` or `dark` (repeatable).
         #[arg(long = "theme", value_name = "THEME")]

@@ -23,6 +23,9 @@ import ViewerShared
 /// Where the app has gone itself, to a turn or to words that were found, is held until
 /// the reader scrolls (`goal`), because most heights become known only then.
 ///
+/// **Sheets.** With a `sheet`, the view is no page: see `SheetStack`. The glass moves and grows
+/// in the same transaction as the text on it.
+///
 /// **The end** is followed while something is being written and the reader is there.
 /// Only the reader's own scrolling upwards ends that. Content that grows while a
 /// gesture runs down does not, although the end is out of sight for a moment.
@@ -105,6 +108,9 @@ public final class ConversationView: NSView {
     static let maxWidth: CGFloat = 760
     /// The room beside the text, in which a page draws shadows.
     static let side: CGFloat = 20
+    /// The composer is wider than the cards, by as much on both sides.
+    public static let composerShare: CGFloat = 1.18
+    public static let maxComposerWidth = ((maxWidth - 2 * side) * composerShare).rounded()
     /// How near the end counts as there.
     static let nearEnd: CGFloat = 160
 
@@ -114,6 +120,24 @@ public final class ConversationView: NSView {
     /// How high all of it is, with the insets.
     public var onContentHeight: ((CGFloat) -> Void)?
     public private(set) var contentHeight: CGFloat = 0
+    /// What the text between the cards lies on, if there is no page below it. To be set before there is
+    /// content: a card is wider with it.
+    public var sheet: (() -> AnyView)? {
+        didSet { change {} }
+    }
+    /// How far this view reaches below the glass of the composer, which blurs what goes there.
+    public var underlap: CGFloat = 0 {
+        didSet { change {} }
+    }
+    /// How much of the upper edge what scrolls out fades over.
+    static let fade: CGFloat = 44
+    /// The same at the lower edge, where all of it is below the composer.
+    static let lowerFade: CGFloat = 24
+    /// From the end of the answer to the composer.
+    public static let composerGap: CGFloat = 10
+    let edges = CAGradientLayer()
+    /// To be shown behind this view, `SheetShadows.margin` larger on each side.
+    public let shadows = SheetShadows()
     public let pool: MarkdownPool
 
     let scrollView = NSScrollView()
@@ -124,6 +148,8 @@ public final class ConversationView: NSView {
     private var page = ConversationPage()
     private var slots: [Slot] = []
     private var tops: [CGFloat] = []
+    private(set) var sheets: [SheetStack.Sheet] = []
+    private(set) var sheetViews: [SheetView] = []
     private var memory: [Memory: (width: CGFloat, height: CGFloat)] = [:]
     private var topInset: CGFloat = 24
     private var bottomInset: CGFloat = 120
@@ -274,11 +300,20 @@ public final class ConversationView: NSView {
 
     private var visible: NSRect { scrollView.contentView.bounds }
     private var endY: CGFloat { max(0, document.frame.height - visible.height) }
-    private var columnWidth: CGFloat { min(Self.maxWidth, bounds.width) }
+    private var columnWidth: CGFloat {
+        guard sheet == nil else { return min(Self.maxWidth, bounds.width) }
+        // The composer has this room at its sides, too.
+        let sides = 2 * Self.side
+        return min(Self.maxWidth, max(0, ((bounds.width - sides) / Self.composerShare).rounded() + sides))
+    }
+
+    /// In the middle of this view as the composer is, and not of what a scroll bar leaves.
+    private func centered(_ width: CGFloat) -> CGFloat { ((bounds.width - width) / 2).rounded() }
 
     private func contentWidth(of block: ConversationBlock) -> CGFloat {
         // A page has its own margin.
         if case .markdown = block.content { return columnWidth }
+        if sheet != nil, case .card = block.content { return columnWidth }
         return max(1, columnWidth - 2 * Self.side)
     }
 
@@ -354,6 +389,7 @@ public final class ConversationView: NSView {
             layOut()
             settle()
         }
+        placeSheets()
         CATransaction.commit()
         isChanging = false
         lastY = visible.minY
@@ -365,19 +401,30 @@ public final class ConversationView: NSView {
     }
 
     private func layOut() {
-        tops = []
-        tops.reserveCapacity(slots.count)
-        var y = topInset
-        for slot in slots {
-            y += slot.block.gap
-            tops.append(y)
-            y += slot.height
+        let height: CGFloat
+        if sheet == nil {
+            tops = []
+            tops.reserveCapacity(slots.count)
+            var y = topInset
+            for slot in slots {
+                y += slot.block.gap
+                tops.append(y)
+                y += slot.height
+            }
+            height = y + bottomInset
+            sheets = []
+        } else {
+            let stack = SheetStack(
+                slots.map { .init(kind: $0.block.kind, gap: $0.block.gap, height: $0.height) },
+                padding: .init(top: topInset, bottom: bottomInset)
+            )
+            (tops, sheets, height) = (stack.tops, stack.sheets, stack.height)
         }
-        if contentHeight != y + bottomInset {
-            contentHeight = y + bottomInset
+        if contentHeight != height {
+            contentHeight = height
             onContentHeight?(contentHeight)
         }
-        let size = NSSize(width: scrollView.contentSize.width, height: max(contentHeight, visible.height))
+        let size = NSSize(width: scrollView.contentSize.width, height: max(contentHeight + underlap, visible.height))
         if document.frame.size != size { document.setFrameSize(size) }
         for index in slots.indices {
             if let view = slots[index].view { place(view, at: index) }
@@ -389,9 +436,58 @@ public final class ConversationView: NSView {
     private func place(_ view: NSView, at index: Int) {
         let width = contentWidth(of: slots[index].block)
         let frame = NSRect(
-            x: ((document.bounds.width - width) / 2).rounded(), y: tops[index], width: width, height: slots[index].height
+            x: centered(width), y: tops[index], width: width, height: slots[index].height
         )
         if view.frame != frame { view.frame = frame }
+    }
+
+    /// Glass for what is in sight.
+    private func placeSheets() {
+        guard let sheet else {
+            for view in sheetViews { view.removeFromSuperview() }
+            sheetViews = []
+            layer?.mask = nil
+            return shadows.show([])
+        }
+        let visible = visible
+        guard !visible.isEmpty else { return }
+        let faded = min(Self.fade, visible.minY)
+        let lower = underlap > 0 ? visible.height - underlap + Self.composerGap : visible.height
+        fadeEdges(faded, below: lower, height: visible.height)
+        let x = centered(columnWidth)
+        var frames: [(NSRect, isCard: Bool)] = []
+        for part in sheets {
+            guard let shown = SheetStack.shown(part, in: visible.minY...visible.maxY) else { continue }
+            let frame = NSRect(x: x, y: shown.lowerBound, width: columnWidth, height: shown.upperBound - shown.lowerBound)
+            frames.append((frame, part.isCard))
+        }
+        let glass = frames.filter { !$0.isCard }
+        while sheetViews.count < glass.count {
+            let view = SheetView(rootView: sheet())
+            document.addSubview(view, positioned: .below, relativeTo: nil)
+            sheetViews.append(view)
+        }
+        while sheetViews.count > glass.count { sheetViews.removeLast().removeFromSuperview() }
+        for (view, part) in zip(sheetViews, glass) where view.frame != part.0 { view.frame = part.0 }
+        shadows.show(
+            frames.map { $0.0.offsetBy(dx: -visible.minX, dy: -visible.minY) },
+            in: CGRect(x: 0, y: faded, width: visible.width, height: max(0, lower - faded))
+        )
+    }
+
+    /// Nothing ends at a line: above, it fades as soon as something has scrolled out, and below, from
+    /// the edge of the composer on. Nothing that is not behind it fades.
+    private func fadeEdges(_ faded: CGFloat, below lower: CGFloat, height: CGFloat) {
+        wantsLayer = true
+        if layer?.mask !== edges { layer?.mask = edges }
+        edges.frame = CGRect(origin: .zero, size: bounds.size)
+        let top = NSColor.black.withAlphaComponent(1 - faded / Self.fade).cgColor
+        let full = NSColor.black.cgColor
+        edges.colors = [top, full, full, underlap > 0 ? NSColor.clear.cgColor : full]
+        edges.locations = [0, Self.fade / height, lower / height, (lower + Self.lowerFade) / height].map { NSNumber(value: Double(min(1, $0))) }
+        let isUpsideDown = layer?.contentsAreFlipped() == false
+        edges.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
+        edges.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
     }
 
     private func scroll(toY y: CGFloat) {
@@ -553,7 +649,7 @@ public final class ConversationView: NSView {
     }
 
     private func host(_ view: NSView, _ content: some View) {
-        (view as? HostedBlock)?.show(AnyView(content.tint(cards.accent)))
+        (view as? HostedBlock)?.show(AnyView(content.themeColor(cards.accent)))
     }
 
     /// Another accent, which the views do not ask for.
@@ -659,7 +755,7 @@ public final class ConversationView: NSView {
 
     /// With the keys of Vim. `isRepeat` is for a key that is held.
     public func scroll(by action: String, isRepeat: Bool = false) {
-        let page = max(120, (visible.height - topInset - bottomInset) / 2)
+        let page = max(120, (visible.height - topInset - bottomInset - underlap) / 2)
         let distance: CGFloat
         switch action {
         case "down": distance = 64
@@ -798,7 +894,7 @@ public final class ConversationView: NSView {
     public func scroll(byKey key: UInt16, shift: Bool) -> Bool {
         let focus = window?.firstResponder as? NSView
         guard focus == nil || pool.hasFocus || focus === scrollView || focus === self || focus === window?.contentView else { return false }
-        let step = max(120, visible.height - topInset - bottomInset - 40)
+        let step = max(120, visible.height - topInset - bottomInset - underlap - 40)
         switch key {
         case 125: scroll(toY: visible.minY + 40)
         case 126: scroll(toY: visible.minY - 40)
@@ -871,7 +967,7 @@ public final class ConversationView: NSView {
     private func go(to words: CGRect, in part: MarkdownPartView) -> Bool {
         guard let slot = slots.first(where: { $0.view === part }) else { return true }
         followsEnd = false
-        goal = .block(slot.block.id, below: ((visible.height - topInset - bottomInset) / 3 - words.minY).rounded())
+        goal = .block(slot.block.id, below: ((visible.height - topInset - bottomInset - underlap) / 3 - words.minY).rounded())
         change {}
         onScroll?(visible.minY)
         return true

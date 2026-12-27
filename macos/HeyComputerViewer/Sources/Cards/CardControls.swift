@@ -37,7 +37,7 @@ struct SwitchView: View {
             card?.change(.tick($0), of: control)
         })
         .toggleStyle(.switch)
-        .controlSize(.mini)
+        .controlSize(.small)
         .labelsHidden()
         .disabled(card?.canChange(control) != true)
     }
@@ -124,6 +124,7 @@ struct ChoiceView: View {
             }
         }
         .pickerStyle(.menu)
+        .buttonBorderShape(.capsule)
         .tint(nil)
         .labelsHidden()
         .disabled(!isEnabled)
@@ -178,6 +179,7 @@ private struct Segments: NSViewRepresentable {
         let control = NSSegmentedControl()
         control.trackingMode = .selectOne
         control.segmentDistribution = .fillProportionally
+        control.borderShape = .capsule
         control.target = context.coordinator
         control.action = #selector(Coordinator.choose)
         return control
@@ -192,6 +194,7 @@ private struct Segments: NSViewRepresentable {
             control.setLabel(option.label, forSegment: index)
         }
         control.isEnabled = isEnabled
+        control.selectedSegmentBezelColor = NSColor(ProminentTint.color(in: context.environment))
         show(in: control)
     }
 
@@ -207,6 +210,9 @@ private struct Segments: NSViewRepresentable {
 
 struct ButtonsView: View {
     let buttons: [CardNode.Button]
+    /// A list has them again in each row. In all of them, the accent would be the loudest thing on
+    /// the card, so only the first of a row has it, and says for the others what they are.
+    var areInRow = false
     @Environment(\.card) private var card
 
     private var shown: [CardNode.Button] {
@@ -215,22 +221,16 @@ struct ButtonsView: View {
 
     var body: some View {
         if !shown.isEmpty {
-            Flow(spacing: 10) { all }
-        }
-    }
-
-    private var all: some View {
-        ForEach(shown, id: \.name) { button in
-            if button.name == card?.prominent {
-                view(button).buttonStyle(.borderedProminent)
-            } else if case .url? = button.action {
-                // `.link` has the blue of the system, whatever the accent is.
-                view(button).buttonStyle(.plain)
-                    .foregroundStyle(.accentText)
-                    .pointerStyle(.link).padding(.trailing, 6)
-            } else {
-                // Without the accent, which would make each of them ask for attention.
-                view(button).buttonStyle(.bordered).tint(nil)
+            Flow(spacing: 20, lineSpacing: 10) {
+                ForEach(shown, id: \.name) { button in
+                    if button.name == card?.prominent {
+                        view(button).buttonStyle(.borderedProminent).prominentTint()
+                    } else {
+                        view(button)
+                            .pointerStyle(button.isLink ? .link : nil)
+                            .wordButton(isQuiet: areInRow && button.name != shown.first?.name)
+                    }
+                }
             }
         }
     }
@@ -242,21 +242,48 @@ struct ButtonsView: View {
             if card?.input.running.contains(button.name) == true {
                 // As wide as before, so that the others stay in place.
                 Text(button.label).hidden().overlay { ProgressView().controlSize(.mini) }
-            } else if let symbol = button.icon?.symbol, !button.isPlainLink(card?.prominent) {
+            } else if let symbol = button.icon?.symbol, !(button.isLink && button.name != card?.prominent) {
                 Label(button.label, systemImage: symbol).labelIconToTitleSpacing(5)
             } else {
                 Text(button.label)
             }
         }
-        // A button has one line, and on a narrow card a long one is cut.
+        // With a shape around it, it has one line, and on a narrow card a long one is cut.
         .help(button.label.count > 30 ? button.label : "")
+        .buttonBorderShape(.capsule)
         .disabled(card?.canRun(.button(button)) != true)
     }
 }
 
 private extension CardNode.Button {
-    func isPlainLink(_ prominent: String?) -> Bool {
-        if case .url? = action { name != prominent } else { false }
+    var isLink: Bool { if case .url? = action { true } else { false } }
+}
+
+/// Only words, but as easy to hit as with a shape around them.
+private struct WordButtonStyle: ButtonStyle {
+    let isQuiet: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .fontWeight(.medium)
+            .foregroundStyle(
+                configuration.role == .destructive ? AnyShapeStyle(Color.failure.forWords)
+                    : isQuiet ? AnyShapeStyle(.smallPrint) : AnyShapeStyle(.accentText)
+            )
+            .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.6 : 1)
+            .padding(room)
+            .contentShape(.rect)
+    }
+}
+
+private let room = EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8)
+
+private extension View {
+    /// The room for the pointer is taken back out here: no click gets through outside of a button.
+    func wordButton(isQuiet: Bool = false) -> some View {
+        buttonStyle(WordButtonStyle(isQuiet: isQuiet))
+            .padding(EdgeInsets(top: -room.top, leading: -room.leading, bottom: -room.bottom, trailing: -room.trailing))
     }
 }
 
@@ -276,7 +303,7 @@ struct FieldView: View {
                 input(control, text, prompt: Text(verbatim: ""))
             }
         } else {
-            input(control, text, prompt: Text(field.label))
+            input(control, text, prompt: Text(field.label).foregroundStyle(.smallPrint))
         }
     }
 
@@ -287,9 +314,10 @@ struct FieldView: View {
             } set: {
                 card?.hold(.text(CardNode.Field.text(from: $0)), of: control)
             }, prompt: prompt)
-            .textFieldStyle(.roundedBorder)
+            .textFieldStyle(.plain)
             .labelsHidden()
             .focused($isFocused)
+            .modifier(FieldShape(isFocused: $isFocused))
             .disabled(card?.canChange(control) != true)
             .onSubmit {
                 isTyping = true
@@ -304,7 +332,7 @@ struct FieldView: View {
             }
             if field.action != nil, card?.access(field.action) != .hidden {
                 Button(card?.copy.send ?? "") { send(control, text) }
-                    .buttonStyle(.bordered).tint(nil)
+                    .wordButton()
                     .disabled(text.isEmpty || card?.canRun(control) != true)
             }
         }
@@ -312,5 +340,33 @@ struct FieldView: View {
 
     private func send(_ control: CardNode, _ text: String) {
         if text.isEmpty { isTyping = false } else { card?.run(control) }
+    }
+}
+
+/// The system has a capsule for a field only from macOS 27 on, and beside all the others a
+/// box is the loudest thing on the card.
+private struct FieldShape: ViewModifier {
+    let isFocused: FocusState<Bool>.Binding
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .frame(height: CardMetrics.controlHeight)
+            .background {
+                // The field itself is only as high as its words.
+                Capsule().fill(.quaternary.opacity(contrast == .increased ? 0 : 0.6))
+                    .contentShape(.capsule)
+                    .onTapGesture { isFocused.wrappedValue = true }
+                    .pointerStyle(.horizontalText)
+                    .accessibilityHidden(true)
+            }
+            .overlay {
+                if isFocused.wrappedValue {
+                    Capsule().strokeBorder(.tint, lineWidth: 2).allowsHitTesting(false)
+                } else if contrast == .increased {
+                    Capsule().strokeBorder(.primary.opacity(0.5)).allowsHitTesting(false)
+                }
+            }
     }
 }

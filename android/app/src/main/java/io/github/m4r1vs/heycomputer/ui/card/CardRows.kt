@@ -237,8 +237,10 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
     val facts = if (state == null) row.facts else emptyList()
     // In a high row they stand beside the title, and what is below it has the whole width.
     val isBesideTitle = row.facts.isNotEmpty() || row.body.isNotEmpty() || row.buttons.isNotEmpty()
-    // Where the checkbox took the place of what shows the tone, and no badge says it.
-    val isToneAtEnd = isTickable && item.tone.icon != null && row.facts.none { it.tone == item.tone }
+    // Where the checkbox took the place of what shows the tone, or the icon of the row that of a warning, which has the
+    // color of an accent. And no badge says it.
+    val isToneHidden = isTickable || (item.tone == Tone.WARN && icon != null && icon != item.tone.icon)
+    val isToneAtEnd = isToneHidden && item.tone.icon != null && row.facts.none { it.tone == item.tone }
     val metaInTrailing = isMetaAtEnd && !isBesideTitle
     val trailing: (@Composable () -> Unit)? = if (!isToneAtEnd && !metaInTrailing && !canOpen) {
         null
@@ -345,12 +347,14 @@ private fun Point(item: CardNode.Item, facts: List<CardNode.Badge>) {
         } else {
             Text("•", style = style)
         }
-        Column {
+        Column(Modifier.weight(1f, fill = false)) {
             Text(item.title, color = MaterialTheme.colorScheme.onSurface, style = style)
             val more = listOfNotNull(item.subtitle, item.meta).filter(String::isNotEmpty)
             if (more.isNotEmpty()) Text(more.joinToString(" · "), style = style)
             if (facts.isNotEmpty()) CardFacts(facts)
         }
+        // As in a row of its own: the icon of a warning is not there to say it.
+        if (item.tone == Tone.WARN && icon != item.tone.icon && facts.none { it.tone == Tone.WARN }) ToneIcon(item.tone)
     }
 }
 

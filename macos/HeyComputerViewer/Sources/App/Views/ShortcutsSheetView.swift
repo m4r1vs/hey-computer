@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 
 public struct ShortcutsSheetView: View {
     public let accentColor: Color
@@ -8,7 +9,7 @@ public struct ShortcutsSheetView: View {
     @State private var filterQuery: String = ""
 
     public init(
-        accentColor: Color = .accentColor,
+        accentColor: Color,
         onClose: @escaping () -> Void
     ) {
         self.accentColor = accentColor
@@ -31,7 +32,8 @@ public struct ShortcutsSheetView: View {
             HStack(spacing: 10) {
                 Image(systemName: "keyboard")
                     .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(accentColor)
+                    .foregroundStyle(.accentText)
+                    .environment(\.isOnTint, true)
                     .frame(width: 34, height: 34)
                     .background(accentColor.opacity(isDark ? 0.18 : 0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -152,7 +154,7 @@ public struct ShortcutsSheetView: View {
                     onClose()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(accentColor)
+                .prominentTint()
                 .controlSize(.small)
                 .keyboardShortcut(.cancelAction)
             }
@@ -160,6 +162,7 @@ public struct ShortcutsSheetView: View {
         .padding(20)
         .frame(width: 640)
         .glassEffect(.regular, in: .rect(cornerRadius: 18))
+        .themeColor(accentColor)
     }
 
     private var escapePrecedenceBanner: some View {
@@ -179,7 +182,8 @@ public struct ShortcutsSheetView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text("\(idx + 1)")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(.accentText)
+                            .environment(\.isOnTint, true)
                             .frame(width: 16, height: 16)
                             .background(accentColor.opacity(isDark ? 0.18 : 0.12))
                             .clipShape(Circle())

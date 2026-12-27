@@ -66,7 +66,11 @@ final class CardPlanTests: XCTestCase {
     /// The accent comes from the wallpaper and can be any color.
     @MainActor
     func testWordsInTheAccentCanBeRead() throws {
-        for accent in [Color.yellow, .blue, .black, Color(red: 0.263, green: 0.522, blue: 0.745)] {
+        // An olive, a dark red and a gray of wallpapers are among them.
+        let wallpapers = [0x81913F, 0x6B1F1F, 0x808080].map { rgb in
+            Color(red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+        }
+        for accent in [Color.yellow, .blue, .black, Color(red: 0.263, green: 0.522, blue: 0.745)] + wallpapers {
             for isDark in [false, true] {
                 for isOnTint in [false, true] {
                     var environment = EnvironmentValues()
@@ -81,6 +85,41 @@ final class CardPlanTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// Red is for what failed and green for what went well. A warning has its symbol.
+    func testOnlyFailureAndSuccessHaveAColorOfTheirOwn() {
+        XCTAssertEqual([Tone.neutral, .accent, .warn, .good, .bad].map(\.color), [nil, nil, nil, .success, .failure])
+        XCTAssertNotNil(Tone.warn.symbol)
+    }
+
+    /// Whatever the accent is.
+    @MainActor
+    func testWhiteWordsOnTheAccentCanBeRead() {
+        for accent in [Color.yellow, .white, .blue, .black, .green] {
+            for scheme in [ColorScheme.light, .dark] {
+                var environment = EnvironmentValues()
+                environment.colorScheme = scheme
+                environment.cardAccent = accent
+                let ground = ProminentTint.color(in: environment).resolve(in: environment).luminance
+                XCTAssertGreaterThanOrEqual(1.05 / (ground + 0.05), 5.19, "\(accent) \(scheme)")
+            }
+        }
+    }
+
+    /// Black, white and loud covers end up as dark or as light as the words need it.
+    func testTheLightOfAPictureIsMadeForTheWords() {
+        let red = SIMD4<Float>(1, 0, 0, 1), black = SIMD4<Float>(0, 0, 0, 1), white = SIMD4<Float>(1, 1, 1, 1)
+        for pixels in [[black], [white], [red], [black, white], [red, white, black, black]] {
+            for isDark in [true, false] {
+                let far = CardLight.toned(pixels, isDark: isDark).flatMap { [$0.x, $0.y, $0.z] }.map { isDark ? $0 : 1 - $0 }
+                XCTAssertLessThanOrEqual(far.reduce(0, +) / Float(far.count), 0.2, "\(pixels) \(isDark)")
+                XCTAssertLessThanOrEqual(far.max() ?? 1, 0.51, "\(pixels) \(isDark)")
+            }
+        }
+        XCTAssertLessThan(CardLight.toned([white], isDark: false)[0].x, 0.9, "a light card can be seen on a white page")
+        let shown = CardLight.toned([red], isDark: false)[0]
+        XCTAssertGreaterThan(shown.x, shown.y + 0.1, "a light card keeps the color")
     }
 
     func testOneThingWithANameIsTheHeadline() {

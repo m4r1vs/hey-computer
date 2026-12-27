@@ -87,20 +87,14 @@ final class PromptController {
         }
     }
 
-    /// Where the picker of DarwinShims is (`SessionManager.updatePanelGeometry`), which opens with the
-    /// neighboring keys. Below that is room for the answer.
+    /// All the height there is. The prompt has its place in it, and what is clear lets clicks through.
     private static func frame() -> NSRect? {
         let pointer = NSEvent.mouseLocation
         let screens = NSScreen.screens
         guard let room = (screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main)?.visibleFrame
         else { return nil }
-        let picker = NSSize(width: 640, height: 420)
-        let top = room.minY + (room.height - picker.height) * 0.65 + picker.height
-        let margin = PromptView.margin
-        return NSRect(
-            x: room.midX - picker.width / 2 - margin, y: room.minY,
-            width: picker.width + 2 * margin, height: top + margin - room.minY
-        )
+        let width = PromptView.width + 2 * PromptView.margin
+        return NSRect(x: (room.midX - width / 2).rounded(), y: room.minY, width: width, height: room.height)
     }
 
     private func makePanel() {
@@ -119,9 +113,14 @@ final class PromptController {
         self.panel = panel
     }
 
+    /// Itself, or by what it has opened: a picture of a card is a sheet, and to choose a file is modal.
+    static func hasFocus(_ panel: NSWindow) -> Bool {
+        panel.isKeyWindow || panel.attachedSheet != nil || NSApp.modalWindow != nil
+    }
+
     /// Whatever else gets the keyboard closes it, so that two overlays are never open together.
     private func closeUnlessFocused() {
-        guard let panel, presentation.isOpen, !panel.isKeyWindow, NSApp.modalWindow == nil else { return }
+        guard let panel, presentation.isOpen, !Self.hasFocus(panel) else { return }
         // An overlay that closes for this one gives the focus back to its app, and that can come after.
         if !tookFocusBack, Date.now.timeIntervalSince(openedAt) < 0.6 {
             tookFocusBack = true

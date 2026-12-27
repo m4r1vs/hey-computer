@@ -3287,7 +3287,7 @@ async fn handle_export_answer(state: Arc<BridgeState>, args: ExportArgs) -> Resu
 
     tokio::task::spawn_blocking(move || -> Result<Value> {
         if format == ExportFormat::Pdf {
-            let html = render_export_html(&doc, None);
+            let html = render_export_html(&doc, actions::with_theme_color(None).as_deref());
             let path = actions::allocate_unique_export_path(&dir, &today, &doc.title, "pdf")?;
             let filename = path
                 .file_name()

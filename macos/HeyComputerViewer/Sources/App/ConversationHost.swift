@@ -37,7 +37,7 @@ enum DetailPage: String {
 extension AppState {
     /// That of the window or the prompt, or one of its `DetailPage`s.
     func makeConversation(of page: DetailPage? = nil) -> ConversationModel {
-        let cards = CardContext(copy: copy.card, accent: Self.accent(of: themeManager.effectivePalette))
+        let cards = CardContext(copy: copy.card, accent: themeManager.accent)
         let model = ConversationModel(
             assets: MarkdownAssets(
                 file: { [weak self] name in
@@ -118,17 +118,13 @@ extension AppState {
     var pageLook: PageLook {
         let palette = themeManager.effectivePalette
         return PageLook(
-            // Links have the second color in the style sheet. Here they are beside the links of cards,
-            // which have the accent.
-            isDark: themeManager.isDark, primaryRgb: palette.primaryRgb, secondaryRgb: palette.primaryRgb,
+            // Links have the second color in the style sheet. Here that is the first one as well, moved
+            // until it can be read, as in the links of cards.
+            isDark: themeManager.isDark, primaryRgb: palette.primaryRgb,
+            secondaryRgb: AccentText.rgb(of: themeManager.accent, isDark: themeManager.isDark),
             onPrimaryHex: palette.onPrimaryHex, dropCap: bootFlags.dropCap, remarkable: bootFlags.remarkableAvailable,
             remarkableDir: bootFlags.remarkableDir, noOutput: copy.turn.noOutput
         )
-    }
-
-    static func accent(of palette: WallpaperPalette) -> Color {
-        guard let (red, green, blue) = WallpaperPalette.parseRgbTriplet(palette.primaryRgb) else { return .accentColor }
-        return Color(red: Double(red) / 255, green: Double(green) / 255, blue: Double(blue) / 255)
     }
 
     /// The bridge decides which files an answer may show.
@@ -187,4 +183,18 @@ struct ConversationHost: NSViewRepresentable {
         guard model.view.superview === holder else { return }
         model.view.setInsets(top: topInset, bottom: bottomInset)
     }
+}
+
+/// The shadows of what a conversation without a page lies on. See `SheetShadows`.
+struct ConversationShadows: NSViewRepresentable {
+    let model: ConversationModel
+
+    func makeNSView(context: Context) -> ConversationHost.Holder {
+        let holder = ConversationHost.Holder()
+        model.view.shadows.frame = holder.bounds
+        holder.addSubview(model.view.shadows)
+        return holder
+    }
+
+    func updateNSView(_ holder: ConversationHost.Holder, context: Context) {}
 }

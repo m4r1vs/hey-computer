@@ -147,27 +147,6 @@
     return "Journal/" + y + "-" + m + "-" + d + ".md";
   }
 
-  function hexToRgbTriplet(hex) {
-    const clean = String(hex || "").trim().replace(/^#/, "");
-    if (clean.length === 3) {
-      const r = parseInt(clean[0] + clean[0], 16);
-      const g = parseInt(clean[1] + clean[1], 16);
-      const b = parseInt(clean[2] + clean[2], 16);
-      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
-        return r + ", " + g + ", " + b;
-      }
-    }
-    if (clean.length === 6) {
-      const r = parseInt(clean.slice(0, 2), 16);
-      const g = parseInt(clean.slice(2, 4), 16);
-      const b = parseInt(clean.slice(4, 6), 16);
-      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
-        return r + ", " + g + ", " + b;
-      }
-    }
-    return null;
-  }
-
   function renderFallbackMarkdown(md) {
     const lines = String(md || "").split("\n");
     const out = [];
@@ -645,22 +624,12 @@
      ------------------------------------------------------------------------ */
   function normalizePalette(rawPalette) {
     if (!rawPalette || typeof rawPalette !== "object") return null;
-    const primaryHex = rawPalette.primaryHex || rawPalette.primary_hex || "";
-    const secondaryHex = rawPalette.secondaryHex || rawPalette.secondary_hex || "";
-    const primaryRgb =
-      rawPalette.primaryRgb || rawPalette.primary_rgb || hexToRgbTriplet(primaryHex) || "";
-    const secondaryRgb =
-      rawPalette.secondaryRgb || rawPalette.secondary_rgb || hexToRgbTriplet(secondaryHex) || "";
-    const onPrimaryHex =
-      rawPalette.onPrimaryHex || rawPalette.on_primary_hex || "#FFFCF0";
-    if (!primaryRgb && !secondaryRgb) return null;
-    return {
-      primaryHex: primaryHex,
-      secondaryHex: secondaryHex,
-      primaryRgb: primaryRgb,
-      secondaryRgb: secondaryRgb,
-      onPrimaryHex: onPrimaryHex
+    const palette = {
+      primaryHex: rawPalette.primaryHex || "",
+      primaryLight: rawPalette.primaryLight || "",
+      primaryDark: rawPalette.primaryDark || ""
     };
+    return palette.primaryLight && palette.primaryDark ? palette : null;
   }
 
   function normalizeProvenance(turn) {
@@ -2111,13 +2080,8 @@
     if (!p) return;
     state.palette = p;
     const rootStyle = document.documentElement.style;
-    if (p.primaryRgb) {
-      rootStyle.setProperty("--primary-color", p.primaryRgb);
-    }
-    if (p.secondaryRgb) {
-      rootStyle.setProperty("--secondary-color", p.secondaryRgb);
-    }
-    rootStyle.setProperty("--on-primary-color", p.onPrimaryHex || "#FFFCF0");
+    rootStyle.setProperty("--primary-light", p.primaryLight);
+    rootStyle.setProperty("--primary-dark", p.primaryDark);
     refreshMountedPaletteSwatches();
   }
 
@@ -2662,6 +2626,7 @@
     const denied = Boolean(ev.denied);
     const cancelled = Boolean(ev.cancelled);
     const ok = exitCode === 0 && !timedOut && !denied && !cancelled;
+    const stopped = cancelled && !denied && !timedOut;
     let badgeText = ok ? "✓ exit 0" : ("✗ exit " + exitCode);
     if (denied) badgeText = "⊘ denied";
     else if (timedOut) badgeText = "⊘ timed out";
@@ -2670,7 +2635,7 @@
     const head = el("div", "code-output-header");
     const status = el("div", "code-output-status");
     status.appendChild(
-      el("span", "exit-badge " + (ok ? "is-ok" : "is-err"), badgeText)
+      el("span", "exit-badge " + (ok ? "is-ok" : stopped ? "" : "is-err"), badgeText)
     );
     if (durationMs !== null) {
       status.appendChild(el("span", "duration-label", durationMs + " ms"));
@@ -2769,15 +2734,11 @@
     slotEl.appendChild(el("span", "info-kv-label", "palette:"));
     const p = state.palette;
 
-    const pDot = el("span", "palette-swatch-dot");
-    pDot.style.backgroundColor = "rgb(var(--primary-color))";
-    slotEl.appendChild(pDot);
-    slotEl.appendChild(el("span", "", p && p.primaryHex ? p.primaryHex : "primary"));
-
-    const sDot = el("span", "palette-swatch-dot");
-    sDot.style.backgroundColor = "rgb(var(--secondary-color))";
-    slotEl.appendChild(sDot);
-    slotEl.appendChild(el("span", "", p && p.secondaryHex ? p.secondaryHex : "secondary"));
+    const dot = el("span", "palette-swatch-dot");
+    // The wallpaper's color itself. The page has it as light or as dark as words need it.
+    dot.style.backgroundColor = p && p.primaryHex ? p.primaryHex : "rgb(var(--primary-color))";
+    slotEl.appendChild(dot);
+    slotEl.appendChild(el("span", "", p && p.primaryHex ? p.primaryHex : "default"));
   }
 
   function refreshMountedPaletteSwatches() {
@@ -2970,7 +2931,8 @@
       if (!note || !note.text) return;
       const li = el("li", "turn-activity-item");
       const kind = String(note.kind || "status").toLowerCase();
-      const badge = el("span", "turn-activity-badge", formatActivityTimestamp(note));
+      const time = formatActivityTimestamp(note);
+      const badge = el("span", "turn-activity-badge", kind === "error" ? "✗ " + time : time);
       badge.dataset.kind = kind;
       li.appendChild(badge);
 
@@ -4220,16 +4182,16 @@
 
       const chips = el("div", "project-chips-row");
       (s.linear_project || []).forEach(function (lp) {
-        chips.appendChild(el("span", "project-meta-chip is-linear", "Linear: " + lp));
+        chips.appendChild(el("span", "project-meta-chip", "Linear: " + lp));
       });
       (s.repos || []).slice(0, 2).forEach(function (r) {
-        chips.appendChild(el("span", "project-meta-chip is-repo", r));
+        chips.appendChild(el("span", "project-meta-chip", r));
       });
       (s.paths || []).slice(0, 2).forEach(function (p) {
         chips.appendChild(el("span", "project-meta-chip is-path", p));
       });
       (s.tags || []).slice(0, 4).forEach(function (tag) {
-        chips.appendChild(el("span", "project-meta-chip is-tag", "#" + tag));
+        chips.appendChild(el("span", "project-meta-chip", "#" + tag));
       });
       if (chips.childNodes.length > 0) {
         card.appendChild(chips);
@@ -4428,19 +4390,19 @@
 
     const chips = el("div", "project-chips-row");
     (s.linear_project || []).forEach(function (lp) {
-      chips.appendChild(el("span", "project-meta-chip is-linear", "Linear: " + lp));
+      chips.appendChild(el("span", "project-meta-chip", "Linear: " + lp));
     });
     (s.linear_issues || []).forEach(function (li) {
-      chips.appendChild(el("span", "project-meta-chip is-linear", li));
+      chips.appendChild(el("span", "project-meta-chip", li));
     });
     (s.repos || []).forEach(function (r) {
-      chips.appendChild(el("span", "project-meta-chip is-repo", r));
+      chips.appendChild(el("span", "project-meta-chip", r));
     });
     (s.paths || []).forEach(function (p) {
       chips.appendChild(el("span", "project-meta-chip is-path", p));
     });
     (s.tags || []).forEach(function (tag) {
-      chips.appendChild(el("span", "project-meta-chip is-tag", "#" + tag));
+      chips.appendChild(el("span", "project-meta-chip", "#" + tag));
     });
     if (chips.childNodes.length > 0) {
       headerCard.appendChild(chips);
@@ -4616,10 +4578,10 @@
       agentStrip.appendChild(el("span", "project-meta-chip is-path", "CWD: " + agent.default_cwd));
     }
     (agent.routing_tags || []).forEach(function (rt) {
-      agentStrip.appendChild(el("span", "project-meta-chip is-tag", "route:" + rt));
+      agentStrip.appendChild(el("span", "project-meta-chip", "route:" + rt));
     });
     docs.forEach(function (docName) {
-      agentStrip.appendChild(el("span", "project-meta-chip is-doc", "doc: " + docName));
+      agentStrip.appendChild(el("span", "project-meta-chip", "doc: " + docName));
     });
     memCard.appendChild(agentStrip);
 

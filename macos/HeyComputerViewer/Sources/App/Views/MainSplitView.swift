@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 // MARK: - Local Keyboard Shortcut Monitor
@@ -52,7 +53,7 @@ public struct MainSplitView: View {
     }
 
     private var accentColor: Color {
-        FlexokiPalette.primaryAccent(for: appState.themeManager)
+        appState.themeManager.accent
     }
 
     private var isThreadOrMarkdownActive: Bool {
@@ -192,6 +193,8 @@ public struct MainSplitView: View {
                 closeFindBar()
             }
         }
+        // Around the sheets too.
+        .themeColor(accentColor)
     }
 
     // MARK: - Detail Area
@@ -344,7 +347,7 @@ public struct MainSplitView: View {
                     HStack(spacing: 8) {
                         Image(systemName: toastIcon(toast.kind))
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(toastColor(toast.kind))
+                            .foregroundStyle(toastStyle(toast.kind))
 
                         Text(toast.message)
                             .font(.system(size: 12.5, weight: .medium))
@@ -355,7 +358,8 @@ public struct MainSplitView: View {
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                             }
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(.accentText)
+                            .environment(\.isOnTint, true)
                             .buttonStyle(.plain)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -976,12 +980,11 @@ public struct MainSplitView: View {
         }
     }
 
-    private func toastColor(_ kind: ToastItem.Kind) -> Color {
+    private func toastStyle(_ kind: ToastItem.Kind) -> AnyShapeStyle {
         switch kind {
-        case .info: return accentColor
-        case .success: return FlexokiPalette.semanticGreen(isDark: isDark)
-        case .warning: return FlexokiPalette.semanticOrange(isDark: isDark)
-        case .error: return FlexokiPalette.semanticRed(isDark: isDark)
+        case .info, .warning: return AnyShapeStyle(.accentText)
+        case .success: return AnyShapeStyle(Color.success)
+        case .error: return AnyShapeStyle(Color.failure)
         }
     }
 }

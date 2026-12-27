@@ -6,7 +6,6 @@
   --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.72);
   --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.84);
   --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.52);
-  --hc-surface-border: rgba(var(--primary-text-color), 0.11);
   --hc-surface-border-strong: rgba(var(--primary-text-color), 0.18);
   --hc-surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.52);
 }
@@ -16,7 +15,6 @@
   --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.72);
   --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.82);
   --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.52);
-  --hc-surface-border: rgba(var(--primary-text-color), 0.13);
   --hc-surface-border-strong: rgba(var(--primary-text-color), 0.22);
   --hc-surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
@@ -27,7 +25,6 @@
     --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.72);
     --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.82);
     --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.52);
-    --hc-surface-border: rgba(var(--primary-text-color), 0.13);
     --hc-surface-border-strong: rgba(var(--primary-text-color), 0.22);
     --hc-surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   }
@@ -38,25 +35,41 @@
     --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.9);
     --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.95);
     --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.78);
-    --hc-surface-border: rgba(var(--primary-text-color), 0.24);
     --hc-surface-border-strong: rgba(var(--primary-text-color), 0.36);
   }
 }
 
-.code-block {
-  background-color: var(--hc-surface-translucent-strong);
-  border-color: var(--card-border);
-  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
-}
-
-.code-body {
+/* Code, tables, formulas and quotes are text among text: a box would look like a card
+   that is not quite right. They start and end where the lines do. */
+.code-block,
+.code-body,
+.code-output,
+.code-output-body,
+.md-details,
+.math-display,
+.markdown-content > pre,
+.markdown-content blockquote,
+.markdown-content .table-scroll,
+.markdown-content thead th {
   background-color: transparent;
+  border-color: transparent;
+  border-width: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
 
+.code-gutter {
+  padding: 0 1.35rem 0 0;
+}
+
+.code-body pre.shiki-flexoki,
 .markdown-content > pre {
-  background-color: var(--hc-surface-translucent-strong);
-  border-color: var(--card-border);
-  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
+  padding: 0;
+}
+
+.code-toolbar {
+  top: 0;
+  right: 0;
 }
 
 .code-btn {
@@ -64,13 +77,26 @@
 }
 
 .code-output {
-  background-color: var(--hc-surface-subtle);
-  border-top-color: var(--hc-surface-border);
+  padding: 1rem 0 0;
 }
 
 .code-output-body {
-  background-color: var(--hc-surface-translucent-strong);
-  border-color: var(--hc-surface-border);
+  padding: 0;
+}
+
+.math-display,
+.md-details {
+  padding-inline: 0;
+}
+
+.math-display {
+  padding-block: 0.2rem;
+}
+
+/* What marks it is the line at its side. */
+.markdown-content blockquote {
+  padding-block: 0.1rem;
+  border-left: 3px solid rgb(var(--primary-color));
 }
 
 .callout {
@@ -79,30 +105,17 @@
   box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
 }
 
-.md-details {
-  background-color: var(--hc-surface-translucent);
-  box-shadow: var(--hc-surface-highlight);
+.markdown-content :is(th, td):first-child {
+  padding-left: 0;
 }
 
-.markdown-content blockquote {
-  background-color: var(--hc-surface-translucent);
-  box-shadow: var(--hc-surface-highlight);
+.markdown-content :is(th, td):last-child {
+  padding-right: 0;
 }
 
-.markdown-content .table-scroll {
-  background-color: var(--hc-surface-translucent-strong);
-  border-color: var(--card-border);
-  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
-}
-
+/* Between the rows only, as in a card. */
 .markdown-content thead th {
-  background-color: var(--hc-surface-subtle);
-}
-
-.math-display {
-  background-color: var(--hc-surface-translucent);
-  border-color: var(--card-border);
-  box-shadow: var(--hc-surface-highlight);
+  border-bottom: 1px solid var(--hairline-border);
 }
 
 .disarmed-image,
@@ -125,9 +138,55 @@
   line-height: 1.4;
 }
 
-.code-btn:focus-visible {
+/* The ring of the system has the accent of the system, which is another color. */
+:focus-visible {
   outline: 2px solid rgb(var(--primary-color));
   outline-offset: 2px;
+}
+
+::selection {
+  background-color: rgba(var(--secondary-color), 0.3);
+}
+
+/* One red and one green, those of the window and of the cards (`ThemeColor.swift`):
+   those of the system, moved until words in them can be read. */
+html[data-theme] {
+  --error-color: 134, 24, 27;
+  --success-color: 22, 103, 43;
+}
+
+/* As exact as the rules of `viewer.css` for a dark Mac, which would win over less. */
+html:root[data-theme="dark"][data-system-dark="true"] {
+  --error-color: 255, 149, 141;
+  --success-color: 146, 228, 155;
+}
+
+/* All else has the theme color. The app sends it twice: as it is, and as the second
+   color for words, moved until it can be read. */
+.code-btn-run,
+.remarkable-send-btn[data-state="sending"],
+.exit-badge.is-running {
+  color: rgb(var(--secondary-color));
+}
+
+.exit-badge.is-running {
+  background-color: rgba(var(--primary-color), 0.14);
+}
+
+.callout {
+  border-left-color: rgb(var(--primary-color));
+}
+
+.callout .callout-title {
+  color: rgb(var(--secondary-color));
+}
+
+.callout.callout-caution {
+  border-left-color: rgb(var(--error-color));
+}
+
+.callout.callout-caution .callout-title {
+  color: rgb(var(--error-color));
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -202,7 +261,14 @@ body {
 }
 
 .hc-note {
-  color: var(--fx-red);
+  color: rgb(var(--error-color));
+}
+
+/* The app sends the theme color a second time, as words need it. */
+a,
+.disarmed-image,
+.markdown-content a.disarmed-image {
+  color: rgb(var(--secondary-color));
 }
 
 .code-output .hc-ask {

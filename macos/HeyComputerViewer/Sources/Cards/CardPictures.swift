@@ -35,15 +35,15 @@ struct PictureSize: Hashable, Sendable {
 private enum Known {
     /// Only while somebody else has them.
     static let images = NSMapTable<NSString, NSImage>.strongToWeakObjects()
-    static let colors: NSCache<NSString, Colors> = {
-        let cache = NSCache<NSString, Colors>()
+    static let colors: NSCache<NSString, Color> = {
+        let cache = NSCache<NSString, Color>()
         cache.countLimit = 500
         return cache
     }()
 
-    final class Colors {
-        let nine: [HueAndSaturation]
-        init(_ nine: [HueAndSaturation]) { self.nine = nine }
+    final class Color {
+        let value: HueAndSaturation
+        init(_ value: HueAndSaturation) { self.value = value }
     }
 }
 
@@ -60,48 +60,49 @@ extension CardScope {
     }
 }
 
-/// A picture that gives its colors to the card. They can be there before it is.
+/// A picture that gives its color to the card. That can be there before it is.
 struct CardPicture {
+    let url: String
     let image: NSImage?
-    /// Nine, line by line from the top.
-    let colors: [HueAndSaturation]?
+    /// The mean of all of it.
+    let color: HueAndSaturation?
 
     @MainActor
     init?(known url: String, _ size: PictureSize) {
+        self.url = url
         image = CardScope.known(url, size)
-        colors = Known.colors.object(forKey: url as NSString)?.nine
-        if image == nil, colors == nil { return nil }
+        color = Known.colors.object(forKey: url as NSString)?.value
+        if image == nil, color == nil { return nil }
     }
 
     @MainActor
     init(_ image: NSImage, of url: String) async {
+        self.url = url
         self.image = image
         if let known = Known.colors.object(forKey: url as NSString) {
-            colors = known.nine
+            color = known.value
         } else if let whole = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            colors = await Self.colors(of: whole)
-            if let colors { Known.colors.setObject(Known.Colors(colors), forKey: url as NSString) }
+            color = await Self.color(of: whole)
+            if let color { Known.colors.setObject(Known.Color(color), forKey: url as NSString) }
         } else {
-            colors = nil
+            color = nil
         }
     }
 
     /// Goes through all of the picture, so not on the main thread.
-    nonisolated private static func colors(of whole: CGImage) async -> [HueAndSaturation]? {
-        var bytes = [UInt8](repeating: 0, count: 36)
+    nonisolated private static func color(of whole: CGImage) async -> HueAndSaturation? {
+        var bytes = [UInt8](repeating: 0, count: 4)
         let isDrawn = bytes.withUnsafeMutableBytes { bytes in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB), let context = CGContext(
-                data: bytes.baseAddress, width: 3, height: 3, bitsPerComponent: 8, bytesPerRow: 12, space: space,
+                data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
             ) else { return false }
             context.interpolationQuality = .high
-            context.draw(whole, in: CGRect(x: 0, y: 0, width: 3, height: 3))
+            context.draw(whole, in: CGRect(x: 0, y: 0, width: 1, height: 1))
             return true
         }
         guard isDrawn else { return nil }
-        return stride(from: 0, to: bytes.count, by: 4).map {
-            HueAndSaturation(red: Double(bytes[$0]) / 255, green: Double(bytes[$0 + 1]) / 255, blue: Double(bytes[$0 + 2]) / 255)
-        }
+        return HueAndSaturation(red: Double(bytes[0]) / 255, green: Double(bytes[1]) / 255, blue: Double(bytes[2]) / 255)
     }
 }
 

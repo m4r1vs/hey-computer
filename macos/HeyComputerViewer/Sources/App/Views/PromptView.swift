@@ -1,11 +1,18 @@
 import SwiftUI
+import ViewerCards
+import ViewerConversation
 import ViewerShared
 
 /// The composer and the answer that comes out of it.
 struct PromptView: View {
     /// Room for the shadows.
     static let margin: CGFloat = 40
-    private static let gap: CGFloat = 10
+    private static let gap = ConversationView.composerGap
+    private static let answerWidth: CGFloat = 640
+    /// Of the composer, which sticks out on both sides of the answer.
+    static let width = (answerWidth * ConversationView.composerShare).rounded()
+    /// What the answer reaches below the composer, which is always higher.
+    static let underlap: CGFloat = 64
 
     @Bindable var appState: AppState
     let presentation: PromptPresentation
@@ -21,12 +28,12 @@ struct PromptView: View {
 
     var body: some View {
         GeometryReader { space in
-            // At first the page knows only that there will be a few lines.
+            // At first the page knows only that there will be a question and a line below it.
             let limit = space.size.height - 2 * Self.margin - Self.gap - composerHeight
-            let page = min(max(appState.pageHeight, 110), limit)
+            let page = min(appState.pageHeight > 0 ? appState.pageHeight : 96, limit)
+            let top = Self.top(of: composerHeight + (showsAnswer ? page + Self.gap : 0), in: space.size.height)
             VStack(spacing: Self.gap) {
-                // The upper edge stays where it is. The answer takes the place of the composer and
-                // pushes it down.
+                // The answer takes the place of the composer and pushes it down.
                 FloatingComposerView(appState: appState) { composerHeight = $0 }
                     .background {
                         if let waveMotion {
@@ -45,14 +52,19 @@ struct PromptView: View {
                             .allowsHitTesting(showsAnswer)
                             .accessibilityHidden(!showsAnswer)
                     }
+                    .padding(.top, top)
                     .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12), value: showsAnswer)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: page)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: top)
                 notice
                 Spacer(minLength: 0)
             }
-            .padding(Self.margin)
+            .padding([.horizontal, .bottom], Self.margin)
+            .scaleEffect(
+                presentation.isOpen || reduceMotion ? 1 : 0.95,
+                anchor: UnitPoint(x: 0.5, y: top / max(1, space.size.height))
+            )
         }
-        .scaleEffect(presentation.isOpen || reduceMotion ? 1 : 0.95, anchor: .top)
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(.smooth(duration: PromptPresentation.fade), value: presentation.isOpen)
         .task {
@@ -62,27 +74,38 @@ struct PromptView: View {
         .onChange(of: colorScheme) { _, scheme in
             appState.themeManager.syncSystemColorScheme(scheme)
         }
+        .themeColor(appState.themeManager.accent)
+    }
+
+    /// Where it begins: as high as the picker of DarwinShims, which opens with the neighboring keys
+    /// (`SessionManager.updatePanelGeometry`). What is too high for that is in the middle of the screen,
+    /// and grows up as well as down.
+    static func top(of height: CGFloat, in space: CGFloat) -> CGFloat {
+        let picker: CGFloat = 420
+        return max(margin, min((space - picker) * 0.35, (space - height) / 2))
     }
 
     /// Always there, because a page takes longer to load than an answer may take to begin.
     ///
-    /// The page has all the height there is, and the card uncovers it. A page that grew with the card
+    /// It has no surface of its own: the text lies on sheets of glass, with the cards between them. The
+    /// page has all the height there is, and the composer uncovers it. A page that grew with the answer
     /// would scroll with each new line and back again.
     private func answer(height: CGFloat, limit: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 24)
-        return ConversationHost(model: appState.conversation, topInset: 18, bottomInset: 14)
-            .frame(height: limit)
-            .frame(height: height, alignment: .top)
+        ConversationHost(model: appState.conversation, topInset: 18, bottomInset: 14)
+            .frame(height: limit + Self.underlap)
+            .frame(height: height + Self.underlap, alignment: .top)
+            .clipped()
+            .background(alignment: .top) {
+                ConversationShadows(model: appState.conversation)
+                    .frame(height: limit + Self.underlap + 2 * SheetShadows.margin)
+                    .padding(-SheetShadows.margin)
+                    .allowsHitTesting(false)
+            }
             // A long thread scrolls below it.
             .overlay(alignment: .topLeading) { openInWindow.padding(12).opacity(isPointedAt ? 1 : 0) }
             .onHover { isPointedAt = $0 }
             .animation(.easeOut(duration: 0.15), value: isPointedAt)
-            .frame(maxWidth: 740)
-            .clipShape(shape)
-            .background(.black.opacity(isDark ? 0.3 : 0), in: shape)
-            .glassEffect(.regular, in: shape)
-            .background(paper)
-            .shadow(color: .black.opacity(isDark ? 0.34 : 0.10), radius: 20, y: 8)
+            .frame(maxWidth: Self.answerWidth)
     }
 
     /// Keeps text readable over an app of the other appearance, and lets its colors through.
@@ -111,11 +134,34 @@ struct PromptView: View {
         if let toast = appState.toasts.last {
             Text(toast.message)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(toast.kind == .error ? FlexokiPalette.semanticRed(isDark: isDark) : .secondary)
+                .foregroundStyle(toast.kind == .error ? Color.failure.forWords : .secondary)
                 .lineLimit(2)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(FlexokiPalette.cardSurface(isDark: isDark).opacity(0.92), in: .capsule)
+        }
+    }
+}
+
+/// What the text of an answer lies on, as the composer does.
+struct AnswerSheet: View {
+    /// That of the cards, which are between the sheets.
+    static let radius = SheetStack.radius
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var isOpaque
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.radius)
+        let isDark = colorScheme == .dark
+        let paper = FlexokiPalette.paperBackground(isDark: isDark)
+        if isOpaque || contrast == .increased {
+            shape.fill(paper).strokeBorder(.primary.opacity(contrast == .increased ? 0.6 : 0.15))
+        } else {
+            Color.clear
+                .background(.black.opacity(isDark ? 0.3 : 0), in: shape)
+                .glassEffect(.regular, in: shape)
+                .background(paper.opacity(0.35), in: shape)
         }
     }
 }

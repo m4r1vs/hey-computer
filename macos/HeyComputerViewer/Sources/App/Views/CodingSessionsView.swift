@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 public struct CodingSessionsView: View {
@@ -18,7 +19,7 @@ public struct CodingSessionsView: View {
     }
 
     private var isDark: Bool { colorScheme == .dark }
-    private var accentColor: Color { FlexokiPalette.primaryAccent(for: appState.themeManager) }
+    private var accentColor: Color { appState.themeManager.accent }
 
     private var filteredSessions: [CodingSessionItem] {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -148,12 +149,21 @@ public struct CodingSessionsView: View {
                 Label("Refresh", systemImage: "arrow.clockwise")
                     .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(.bordered)
+            .quietButton()
             .controlSize(.small)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
     }
+}
+
+// MARK: - Status
+
+extension CodingSessionItem {
+    var isRunning: Bool { status.lowercased() == "running" }
+    var asksForInput: Bool { status.lowercased() == "needs_attention" }
+    var hasFailed: Bool { ["failed", "error"].contains(status.lowercased()) }
+    var statusWord: String { asksForInput ? "Needs Input" : status.capitalized }
 }
 
 // MARK: - Reusable CodingSessionCard
@@ -179,23 +189,6 @@ struct CodingSessionCard: View {
         normalizedStatus == "stopped" || normalizedStatus == "completed" || normalizedStatus == "exited"
     }
 
-    private var statusColor: Color {
-        switch normalizedStatus {
-        case "running": return FlexokiPalette.semanticGreen(isDark: isDark)
-        case "needs_attention": return FlexokiPalette.semanticOrange(isDark: isDark)
-        case "idle": return FlexokiPalette.semanticCyan(isDark: isDark)
-        case "failed", "error": return FlexokiPalette.semanticRed(isDark: isDark)
-        default: return .secondary
-        }
-    }
-
-    private var statusDisplay: String {
-        switch normalizedStatus {
-        case "needs_attention": return "Needs Input"
-        default: return session.status.capitalized
-        }
-    }
-
     private var displayTitle: String {
         if !session.title.isEmpty { return session.title }
         if !session.cwd.isEmpty { return URL(fileURLWithPath: session.cwd).lastPathComponent }
@@ -207,20 +200,24 @@ struct CodingSessionCard: View {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 7) {
-                        statusBadge
+                        Pill(
+                            text: session.statusWord,
+                            tone: session.hasFailed ? .bad : session.isRunning || session.asksForInput ? .accent : .plain,
+                            hasDot: true
+                        )
 
                         if !session.cli.isEmpty {
-                            metaBadge(session.cli, color: accentColor, monospaced: true)
+                            Pill(text: session.cli, monospaced: true)
                         }
 
                         if let sandbox = session.sandboxId, !sandbox.isEmpty {
-                            metaBadge("sandbox:\(sandbox)", color: FlexokiPalette.semanticPurple(isDark: isDark), monospaced: true)
+                            Pill(text: "sandbox:\(sandbox)", monospaced: true)
                         } else {
-                            metaBadge("@\(session.targetHost)", color: FlexokiPalette.semanticCyan(isDark: isDark), monospaced: true)
+                            Pill(text: "@\(session.targetHost)", monospaced: true)
                         }
 
                         if let slug = session.projectSlug, !slug.isEmpty {
-                            metaBadge("[\(slug)]", color: FlexokiPalette.semanticBlue(isDark: isDark), monospaced: true)
+                            Pill(text: "[\(slug)]", monospaced: true)
                         }
 
                         if !session.model.isEmpty {
@@ -286,11 +283,11 @@ struct CodingSessionCard: View {
                         .font(.system(size: 12))
                         .lineLimit(2)
                 }
-                .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark))
+                .foregroundStyle(Color.failure.forWords)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FlexokiPalette.semanticRed(isDark: isDark).opacity(isDark ? 0.14 : 0.08))
+                .background(Color.failure.opacity(isDark ? 0.14 : 0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
@@ -302,7 +299,7 @@ struct CodingSessionCard: View {
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(accentColor)
+                .prominentTint()
                 .controlSize(.small)
                 .disabled(isStopped)
 
@@ -312,7 +309,7 @@ struct CodingSessionCard: View {
                     Label("Handback", systemImage: "arrow.uturn.left")
                         .font(.system(size: 12, weight: .medium))
                 }
-                .buttonStyle(.bordered)
+                .quietButton()
                 .controlSize(.small)
                 .disabled(isStopped)
                 .popover(isPresented: $showHandbackPopover, arrowEdge: .bottom) {
@@ -320,13 +317,14 @@ struct CodingSessionCard: View {
                         Text("Hand Session Back to Computer")
                             .font(.system(size: 13, weight: .semibold))
                         TextField("Optional follow-up instruction…", text: $handbackPrompt)
-                            .textFieldStyle(.roundedBorder)
+                            .themeField()
                             .font(.system(size: 12.5))
                         HStack {
                             Spacer()
                             Button("Cancel") {
                                 showHandbackPopover = false
                             }
+                            .quietButton()
                             Button("Handback") {
                                 let prompt = handbackPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                                 showHandbackPopover = false
@@ -334,19 +332,21 @@ struct CodingSessionCard: View {
                                 onHandback(prompt.isEmpty ? nil : prompt)
                             }
                             .buttonStyle(.borderedProminent)
+                            .prominentTint()
                         }
                     }
                     .padding(12)
                     .frame(width: 280)
+                    .themeColor(accentColor)
                 }
 
-                Button(role: .destructive) {
+                Button {
                     onStop()
                 } label: {
                     Label("Stop", systemImage: "stop.fill")
                         .font(.system(size: 12, weight: .medium))
                 }
-                .buttonStyle(.bordered)
+                .quietButton()
                 .controlSize(.small)
                 .disabled(isStopped)
 
@@ -374,31 +374,6 @@ struct CodingSessionCard: View {
                     lineWidth: isHighlighted ? 1.5 : 1
                 )
         )
-    }
-
-    private var statusBadge: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-            Text(statusDisplay)
-                .font(.system(size: 10.5, weight: .semibold))
-        }
-        .foregroundStyle(statusColor)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2.5)
-        .background(statusColor.opacity(isDark ? 0.18 : 0.11))
-        .clipShape(Capsule())
-    }
-
-    private func metaBadge(_ label: String, color: Color, monospaced: Bool = false) -> some View {
-        Text(label)
-            .font(.system(size: 10.5, weight: .medium, design: monospaced ? .monospaced : .default))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(color.opacity(isDark ? 0.15 : 0.10))
-            .clipShape(Capsule())
     }
 
     private func relativeTimestamp(ms: Int64) -> String {

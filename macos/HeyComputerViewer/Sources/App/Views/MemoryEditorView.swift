@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 public struct MemoryEditorView: View {
@@ -12,7 +13,6 @@ public struct MemoryEditorView: View {
     }
 
     private var isDark: Bool { colorScheme == .dark }
-    private var accentColor: Color { FlexokiPalette.primaryAccent(for: appState.themeManager) }
 
     private var snapshot: MemorySnapshot? {
         appState.memorySnapshot
@@ -52,11 +52,11 @@ public struct MemoryEditorView: View {
                             Text("Read-only mode: no writable memory file is configured.")
                                 .font(.system(size: 12.5))
                         }
-                        .foregroundStyle(FlexokiPalette.semanticOrange(isDark: isDark))
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(FlexokiPalette.semanticOrange(isDark: isDark).opacity(isDark ? 0.14 : 0.08))
+                        .background(Color.primary.opacity(isDark ? 0.08 : 0.05))
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
 
@@ -142,13 +142,7 @@ public struct MemoryEditorView: View {
                     Text(appState.copy.sections.memory)
                         .font(.system(size: 20, weight: .bold))
                     if appState.memoryDirty {
-                        Text("Unsaved")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(FlexokiPalette.semanticOrange(isDark: isDark))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(FlexokiPalette.semanticOrange(isDark: isDark).opacity(isDark ? 0.16 : 0.11))
-                            .clipShape(Capsule())
+                        Pill(text: "Unsaved", tone: .accent)
                     }
                 }
                 if let target = snapshot?.targetFile, !target.isEmpty {
@@ -168,7 +162,7 @@ public struct MemoryEditorView: View {
                 Label("Refresh", systemImage: "arrow.clockwise")
                     .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(.bordered)
+            .quietButton()
             .controlSize(.small)
 
             Button {
@@ -178,7 +172,7 @@ public struct MemoryEditorView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
             .buttonStyle(.borderedProminent)
-            .tint(accentColor)
+            .prominentTint()
             .controlSize(.small)
             .disabled(isReadOnlyMode || !appState.memoryDirty)
             .keyboardShortcut("s", modifiers: .command)
@@ -188,32 +182,12 @@ public struct MemoryEditorView: View {
     }
 
     private func budgetBar(_ snap: MemorySnapshot) -> some View {
-        let maxCombined = max(1, snap.maxChars)
-        let combinedFraction = min(1.0, Double(liveCombinedChars) / Double(maxCombined))
-        let combinedOver = liveCombinedChars > snap.maxChars && snap.maxChars > 0
-
-        let maxTarget = max(1, snap.targetMaxChars > 0 ? snap.targetMaxChars : snap.maxChars)
-        let targetFraction = min(1.0, Double(liveTargetChars) / Double(maxTarget))
-        let targetOver = liveTargetChars > snap.targetMaxChars && snap.targetMaxChars > 0
-
-        return HStack(spacing: 18) {
-            budgetMeter(
-                label: "Combined Budget",
-                used: liveCombinedChars,
-                maxVal: snap.maxChars,
-                fraction: combinedFraction,
-                isOver: combinedOver
-            )
+        HStack(spacing: 18) {
+            budgetMeter("Combined Budget", Budget(used: liveCombinedChars, limit: snap.maxChars))
 
             if snap.targetMaxChars > 0 {
                 Divider().frame(height: 28)
-                budgetMeter(
-                    label: "Target File",
-                    used: liveTargetChars,
-                    maxVal: snap.targetMaxChars,
-                    fraction: targetFraction,
-                    isOver: targetOver
-                )
+                budgetMeter("Target File", Budget(used: liveTargetChars, limit: snap.targetMaxChars))
             }
         }
         .padding(12)
@@ -225,26 +199,17 @@ public struct MemoryEditorView: View {
         )
     }
 
-    private func budgetMeter(
-        label: String,
-        used: Int,
-        maxVal: Int,
-        fraction: Double,
-        isOver: Bool
-    ) -> some View {
-        let color: Color = isOver || fraction > 0.95
-            ? FlexokiPalette.semanticRed(isDark: isDark)
-            : (fraction > 0.80 ? FlexokiPalette.semanticOrange(isDark: isDark) : accentColor)
-
-        return VStack(alignment: .leading, spacing: 5) {
+    private func budgetMeter(_ label: String, _ budget: Budget) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(label)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(used.formatted()) / \(maxVal.formatted()) chars")
+                budget.sign
+                Text("\(budget.used.formatted()) / \(budget.limit.formatted()) chars")
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(isOver ? color : .primary)
+                    .foregroundStyle(budget.isOver ? Color.failure.forWords : .primary)
             }
 
             GeometryReader { geo in
@@ -252,8 +217,8 @@ public struct MemoryEditorView: View {
                     Capsule()
                         .fill(Color.primary.opacity(isDark ? 0.12 : 0.08))
                     Capsule()
-                        .fill(color)
-                        .frame(width: max(4, geo.size.width * fraction))
+                        .fill(budget.fill)
+                        .frame(width: max(4, geo.size.width * budget.fraction))
                 }
             }
             .frame(height: 6)

@@ -137,7 +137,7 @@ internal fun CardFacts(badges: List<CardNode.Badge>) {
         for (badge in marked) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 val color = badge.tone.color() ?: aside
-                badge.icon?.let { Icon(it.image, null, Modifier.height(16.dp), tint = color) }
+                (badge.icon?.image ?: badge.tone.icon)?.let { Icon(it, null, Modifier.height(16.dp), tint = color) }
                 Text(badge.text, color = color, style = style)
             }
         }

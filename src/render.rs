@@ -655,7 +655,8 @@ pub fn render_export_html(doc: &ExportDocument, extra_css: Option<&str>) -> Stri
 
 /// Self-contained Flexoki Warm Paper editorial CSS for standalone HTML exports,
 /// including Flexoki `.tk-*` syntax highlighting, MathML styling, callouts,
-/// tables, and light-mode `@media print` pagination rules.
+/// tables, and light-mode `@media print` pagination rules. The theme color is
+/// `--primary-light`, if the caller's CSS has it (`viewer_core::palette`).
 pub const STANDALONE_EXPORT_CSS: &str = r#"
 :root,
 [data-theme="light"] {
@@ -666,17 +667,8 @@ pub const STANDALONE_EXPORT_CSS: &str = r#"
   --primary-text-color: 16, 15, 15;
   --secondary-text-color: 92, 96, 102;
   --muted-text-color: 111, 110, 105;
-  --primary-color: 115, 132, 50;
-  --secondary-color: 32, 94, 166;
-  --on-primary-color: #FFFCF0;
-  --fx-red: #AF3029;
-  --fx-orange: #BC5215;
-  --fx-yellow: #AD8301;
-  --fx-green: #66800B;
-  --fx-cyan: #24837B;
-  --fx-blue: #205EA6;
-  --fx-purple: #5E409D;
-  --fx-magenta: #A02F6F;
+  --primary-color: var(--primary-light, 85, 101, 9);
+  --error-color: 185, 28, 30;
   --tk-fg: #100F0F;
   --tk-comment: #6F6E69;
   --tk-doc: #878580;
@@ -690,7 +682,7 @@ pub const STANDALONE_EXPORT_CSS: &str = r#"
   --tk-num: #5E409D;
   --tk-meta: #A02F6F;
   --hairline-border: rgba(16, 15, 15, 0.12);
-  --card-border: rgba(115, 132, 50, 0.22);
+  --card-border: rgba(var(--primary-color), 0.22);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -780,7 +772,7 @@ html, body.hc-export-doc {
 .markdown-content li { margin: 0.24em 0; }
 
 .markdown-content a {
-  color: #205EA6;
+  color: rgb(var(--primary-color));
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -900,7 +892,7 @@ html, body.hc-export-doc {
   padding: 0.72rem 0.95rem;
   border-radius: 8px;
   border: 1px solid var(--hairline-border);
-  border-left: 3px solid var(--fx-blue);
+  border-left: 3px solid rgb(var(--primary-color));
   background-color: #F7F5EB;
 }
 
@@ -914,10 +906,7 @@ html, body.hc-export-doc {
 .markdown-content .md-details > summary { font-weight: 600; }
 .markdown-content .details-body > :last-child { margin-bottom: 0; }
 
-.markdown-content .callout-tip { border-left-color: var(--fx-green); }
-.markdown-content .callout-important { border-left-color: var(--fx-purple); }
-.markdown-content .callout-warning { border-left-color: var(--fx-orange); }
-.markdown-content .callout-caution { border-left-color: var(--fx-red); }
+.markdown-content .callout-caution { border-left-color: rgb(var(--error-color)); }
 
 .markdown-content .callout-title {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

@@ -31,8 +31,8 @@ extension Icon {
 }
 
 extension Tone {
-    /// A color alone says little, so each that means something has a shape too. An
-    /// accent only stands out.
+    /// A color alone says little, so each that means something has a shape too, and a
+    /// warning has nothing else. An accent only stands out.
     var symbol: String? {
         switch self {
         case .neutral, .accent: nil
@@ -42,21 +42,18 @@ extension Tone {
         }
     }
 
-    /// For words. The colors of the system are made for symbols, and on a light card
-    /// a small text in orange cannot be read.
-    var textColor: Color? { color?.mix(with: .primary, by: 0.42) }
+    var textColor: Color? { color?.forWords }
 
     var symbolStyle: AnyShapeStyle {
         if let color { return AnyShapeStyle(color) }
-        return self == .accent ? AnyShapeStyle(.accentText) : AnyShapeStyle(.smallPrint)
+        return self == .neutral ? AnyShapeStyle(.smallPrint) : AnyShapeStyle(.accentText)
     }
 
     var color: Color? {
         switch self {
-        case .neutral, .accent: nil
-        case .good: .green
-        case .warn: .orange
-        case .bad: .red
+        case .neutral, .accent, .warn: nil
+        case .good: .success
+        case .bad: .failure
         }
     }
 }

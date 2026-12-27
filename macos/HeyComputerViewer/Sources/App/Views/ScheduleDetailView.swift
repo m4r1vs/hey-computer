@@ -1,4 +1,5 @@
 import SwiftUI
+import ViewerCards
 import ViewerShared
 
 public struct ScheduleDetailView: View {
@@ -21,7 +22,7 @@ public struct ScheduleDetailView: View {
     }
 
     private var isDark: Bool { colorScheme == .dark }
-    private var accentColor: Color { FlexokiPalette.primaryAccent(for: appState.themeManager) }
+    private var accentColor: Color { appState.themeManager.accent }
 
     public var body: some View {
         Group {
@@ -142,13 +143,13 @@ public struct ScheduleDetailView: View {
                             .font(.system(size: 20, weight: .bold))
                         scheduleBadge(s)
                         if s.managed {
-                            metaPill("Config", color: FlexokiPalette.semanticBlue(isDark: isDark))
+                            Pill(text: "Config")
                         }
                         if !s.mode.isEmpty {
-                            metaPill(s.mode, color: FlexokiPalette.semanticPurple(isDark: isDark), monospaced: true)
+                            Pill(text: s.mode, monospaced: true)
                         }
                         if !s.profile.isEmpty && s.profile.lowercased() != "default" {
-                            metaPill(s.profile, color: accentColor)
+                            Pill(text: s.profile, tone: .accent)
                         }
                     }
 
@@ -167,7 +168,7 @@ public struct ScheduleDetailView: View {
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(accentColor)
+                    .prominentTint()
                     .controlSize(.small)
 
                     Button {
@@ -177,7 +178,7 @@ public struct ScheduleDetailView: View {
                         Label(s.enabled ? appState.copy.schedules.pause : appState.copy.schedules.resume, systemImage: s.enabled ? "pause.fill" : "play.circle")
                             .font(.system(size: 12, weight: .medium))
                     }
-                    .buttonStyle(.bordered)
+                    .quietButton()
                     .controlSize(.small)
 
                     Button(role: .destructive) {
@@ -187,6 +188,8 @@ public struct ScheduleDetailView: View {
                             .font(.system(size: 12))
                     }
                     .buttonStyle(.bordered)
+                    // The theme color would take the place of the system's red.
+                    .tint(Color.failure)
                     .controlSize(.small)
                     .disabled(s.managed)
                     .help(s.managed ? appState.copy.schedules.managedPauseHint : "Delete schedule")
@@ -197,7 +200,7 @@ public struct ScheduleDetailView: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12))
                     }
-                    .buttonStyle(.bordered)
+                    .quietButton()
                     .controlSize(.small)
                     .help("Refresh schedule")
                 }
@@ -245,11 +248,11 @@ public struct ScheduleDetailView: View {
                         .font(.system(size: 12))
                         .lineLimit(2)
                 }
-                .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark))
+                .foregroundStyle(Color.failure.forWords)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FlexokiPalette.semanticRed(isDark: isDark).opacity(isDark ? 0.14 : 0.08))
+                .background(Color.failure.opacity(isDark ? 0.14 : 0.08))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
@@ -307,6 +310,7 @@ public struct ScheduleDetailView: View {
                 Text("Recent Runs (\(detail.recentRuns.count))").tag(ScheduleTab.recentRuns)
             }
             .pickerStyle(.segmented)
+            .prominentTint()
             .labelsHidden()
         }
         .padding(.horizontal, 20)
@@ -358,11 +362,15 @@ public struct ScheduleDetailView: View {
                                             .font(.system(size: 13.5, weight: .semibold))
                                             .lineLimit(1)
                                         if let token = run.suppressedToken, !token.isEmpty {
-                                            metaPill("suppressed: \(token)", color: .secondary, monospaced: true)
+                                            Pill(text: "suppressed: \(token)", monospaced: true)
                                         }
                                     }
 
                                     HStack(spacing: 8) {
+                                        if !Self.isDone(run.status) {
+                                            Text(run.status.capitalized)
+                                            Text("·")
+                                        }
                                         Text(run.createdAt)
                                         Text("·")
                                         Text("#\(run.turnId)")
@@ -383,7 +391,7 @@ public struct ScheduleDetailView: View {
                                     if let err = run.errorMessage, !err.isEmpty {
                                         Text(err)
                                             .font(.system(size: 11.5))
-                                            .foregroundStyle(FlexokiPalette.semanticRed(isDark: isDark))
+                                            .foregroundStyle(Color.failure.forWords)
                                             .lineLimit(2)
                                     }
                                 }
@@ -431,38 +439,22 @@ public struct ScheduleDetailView: View {
         }
     }
 
-    private func scheduleBadge(_ sched: ViewerScheduleSummary) -> some View {
-        let label: String
-        let color: Color
+    @ViewBuilder private func scheduleBadge(_ sched: ViewerScheduleSummary) -> some View {
         if sched.running {
-            label = "Running"
-            color = FlexokiPalette.semanticGreen(isDark: isDark)
-        } else if sched.enabled {
-            label = "Enabled"
-            color = FlexokiPalette.semanticCyan(isDark: isDark)
+            Pill(text: "Running", tone: .accent, hasDot: true)
         } else {
-            label = "Paused"
-            color = .secondary
+            Pill(text: sched.enabled ? "Enabled" : "Paused", tone: sched.enabled ? .accent : .plain)
         }
-        return metaPill(label, color: color)
     }
 
-    private func metaPill(_ label: String, color: Color, monospaced: Bool = false) -> some View {
-        Text(label)
-            .font(.system(size: 10.5, weight: .semibold, design: monospaced ? .monospaced : .default))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(color.opacity(isDark ? 0.16 : 0.11))
-            .clipShape(Capsule())
-    }
+    private static func isDone(_ status: String) -> Bool { ["completed", "ok", "success"].contains(status.lowercased()) }
 
     private func runStatusColor(_ status: String) -> Color {
         switch status.lowercased() {
-        case "completed", "ok", "success": return FlexokiPalette.semanticGreen(isDark: isDark)
-        case "failed", "error": return FlexokiPalette.semanticRed(isDark: isDark)
-        case "cancelled": return FlexokiPalette.semanticOrange(isDark: isDark)
-        default: return FlexokiPalette.semanticBlue(isDark: isDark)
+        case _ where Self.isDone(status): .success
+        case "failed", "error": .failure
+        case "cancelled": .secondary
+        default: AccentText.color(of: accentColor, isDark: isDark)
         }
     }
 
