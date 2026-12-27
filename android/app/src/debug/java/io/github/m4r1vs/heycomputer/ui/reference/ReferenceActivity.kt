@@ -51,6 +51,7 @@ class ReferenceActivity : ComponentActivity() {
             finish()
             return
         }
+        questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
         val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
@@ -70,7 +71,7 @@ class ReferenceActivity : ComponentActivity() {
 /**
  * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
  * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
- * floating conversation picker.
+ * floating conversation picker, and `"overlay-question-demo"` for a turn that asks (see [QuestionScript]).
  */
 class OverlayReferenceActivity : ComponentActivity() {
     private var demoController: AssistantOverlayController? = null
@@ -81,8 +82,8 @@ class OverlayReferenceActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
-        if (name == ORB_DEMO_VIEW) {
-            setupOrbDemo()
+        if (name == ORB_DEMO_VIEW || name == QUESTION_DEMO_VIEW) {
+            setupOrbDemo(script = intent.getStringExtra("script").orEmpty().takeIf { name == QUESTION_DEMO_VIEW })
             prepare()
             return
         }
@@ -125,8 +126,10 @@ class OverlayReferenceActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun setupOrbDemo() {
+    /** With a [script], it opens on a turn that will ask; see [QuestionScript]. */
+    private fun setupOrbDemo(script: String?) {
         val backend = OrbDemoBackend(lifecycleScope)
+        if (script != null) backend.ask("And if I take the bike instead, when do I have to leave?", script)
         val speech = CalmDemoSpeech(lifecycleScope)
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(
@@ -221,6 +224,7 @@ class OverlayReferenceActivity : ComponentActivity() {
 
     private companion object {
         const val ORB_DEMO_VIEW = "overlay-orb-demo"
+        const val QUESTION_DEMO_VIEW = "overlay-question-demo"
         const val SEAMLESS_FINISH_DELAY_MS = 210L
     }
 }

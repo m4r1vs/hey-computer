@@ -41,6 +41,7 @@ import java.io.IOException
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -90,6 +91,7 @@ internal class ReferenceBackend(
     private val history: List<HistoryItem> = HISTORY,
     private val feed: Loading = Loading.DONE,
     private val thread: Loading = Loading.DONE,
+    script: String? = null,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow(enrollment)
     override val connectionState = MutableStateFlow(connection)
@@ -102,6 +104,10 @@ internal class ReferenceBackend(
         },
     )
     private var feedsFetched = 0
+    private val question = script?.let { QuestionScript(activeTurn, MainScope(), it).apply { start(RUNNING) } }
+
+    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
+        question?.answer() ?: failure()
 
     override fun cachedConversation(conversationId: Long): LoadedTurns? =
         if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
@@ -476,6 +482,14 @@ internal fun mainViews(): Map<String, MainReference> {
                 pendingQuestion = question(QuestionKind.OPEN),
             ),
         ),
+        "thread-question-demo" to thread(
+            // Only made when it is asked for: it runs from then on.
+            ReferenceBackend(
+                turns = ANSWERED.take(1),
+                active = emptyList(),
+                script = questionScript.takeIf(String::isNotEmpty),
+            ),
+        ),
         "thread-stopped" to live(
             RUNNING.copy(isStreaming = false, errorMessage = "The live view ended. Refresh to see the answer."),
         ),
@@ -657,6 +671,14 @@ internal class OrbDemoBackend(
     private val prefetched = HashSet<Long>()
     private var liveJob: Job? = null
     private var nextTurnId = 900L
+    private var question: QuestionScript? = null
+
+    /** [script] as in [QuestionScript]. A request that names a ride is one as well. */
+    fun ask(prompt: String, script: String) {
+        liveJob?.cancel()
+        val turn = ActiveTurnSnapshot(turnId = nextTurnId++, conversationId = THREAD, promptText = prompt)
+        question = QuestionScript(activeTurn, scope, script).apply { start(turn) }
+    }
 
     private val turnsByConversation: Map<Long, List<TurnRecord>> = mapOf(
         THREAD to ANSWERED,
@@ -828,6 +850,7 @@ internal class OrbDemoBackend(
     }
 
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
+        question?.let { return it.answer() }
         liveJob?.cancel()
         val current = activeTurn.value ?: return Result.success(Unit)
         val replyText = if (answer.equals("yes", ignoreCase = true)) {
@@ -860,6 +883,8 @@ internal class OrbDemoBackend(
         replyToTurnId: Long?,
         forceNew: Boolean,
     ) {
+        question = null
+        if ("ride" in text) return ask(text, script = text)
         liveJob?.cancel()
         val turnId = nextTurnId++
         val start = ActiveTurnSnapshot(
