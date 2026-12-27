@@ -1,6 +1,5 @@
 package io.github.m4r1vs.heycomputer.ui.components
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.layout.Box
@@ -13,7 +12,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -108,7 +106,6 @@ fun ThinkingWave(
     val colors = MaterialTheme.colorScheme
     val outline = remember { Path() }
     val wave = remember { Path() }
-    var cardHeight by remember { mutableIntStateOf(0) }
     val card = stage.card
 
     Box(
@@ -141,7 +138,7 @@ fun ThinkingWave(
                     left = lerp(x - body, 0f, wide.coerceAtLeast(0f)),
                     right = lerp(x + body, size.width, wide.coerceAtLeast(0f)),
                     top = lerp(y - body, 0f, tall.coerceAtLeast(0f)),
-                    bottom = lerp(y + body, cardHeight.toFloat(), tall.coerceAtLeast(0f)),
+                    bottom = lerp(y + body, stage.cardHeight.toFloat(), tall.coerceAtLeast(0f)),
                 )
 
                 // The card pushes the line aside: there is no moment at which it has to be hidden.
@@ -173,24 +170,24 @@ fun ThinkingWave(
             .layout { measurable, constraints ->
                 // The content is where it will be from the first frame on, so it can also be hit there.
                 val content = measurable.measure(constraints)
-                if (stage.card != null) cardHeight = content.height
+                if (stage.card != null) {
+                    stage.cardHeight = lerp(stage.heightBefore, content.height, stage.swap.value)
+                }
                 val flat = Look.height.dp.roundToPx()
-                val height = lerp(flat.toFloat(), cardHeight.toFloat(), stage.height.value).toInt()
+                val height = lerp(flat.toFloat(), stage.cardHeight.toFloat(), stage.height.value).toInt()
                 layout(content.width, height.coerceAtLeast(flat).coerceAtMost(constraints.maxHeight)) {
                     content.place(0, 0)
                 }
             },
     ) {
         if (card != null) {
-            Box(Modifier.animateContentSize(motion.defaultSpatialSpec())) {
-                // What was typed is kept under this key, also by an activity that is created anew.
-                key(card.question.askedAtMs, card.question.question) {
-                    QuestionContent(
-                        card = card,
-                        isEnabled = card.takesAnswer && !stage.isSubmitting,
-                        onAnswer = stage::answer,
-                    )
-                }
+            // What was typed is kept under this key, also by an activity that is created anew.
+            key(card.question.askedAtMs, card.question.question) {
+                QuestionContent(
+                    card = card,
+                    isEnabled = card.takesAnswer && !stage.isSubmitting,
+                    onAnswer = stage::answer,
+                )
             }
         }
     }

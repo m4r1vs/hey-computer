@@ -7,6 +7,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -38,6 +39,7 @@ internal class QuestionCard(val question: PendingQuestion, isThere: Boolean = fa
 
     /** Why the answer came back. */
     var problem by mutableStateOf<String?>(null)
+    val trouble: Sprung = Animatable(0f)
 
     /** Not before it can be read, so that a tap meant for what was there before is no answer. */
     val takesAnswer by derivedStateOf { answer == null && actions.alpha.value > 0.5f }
@@ -69,6 +71,12 @@ internal class QuestionStage(
     val height: Sprung = Animatable(if (question == null) 0f else 1f)
     val tint: Sprung = Animatable(if (question == null) 0f else 1f)
     val hop: Sprung = Animatable(0f)
+
+    /** From the height of the card before to that of the next one, which takes its place. */
+    val swap: Sprung = Animatable(1f)
+    var heightBefore = 0
+        private set
+    var cardHeight by mutableIntStateOf(0)
 
     var card by mutableStateOf(question?.let { QuestionCard(it, isThere = true) })
         private set
@@ -103,7 +111,7 @@ internal class QuestionStage(
         val card = card?.takeIf { it.takesAnswer && it.question == plan.shown } ?: return
         if (!plan.send()) return
         card.answer = text
-        card.problem = null
+        card.trouble.to(0f, motion.defaultSpatialSpec())
         inOrder {
             // It may be answered before all of it is there.
             card.arrive()
@@ -147,7 +155,10 @@ internal class QuestionStage(
         } else {
             old.fade()
             snapshotFlow { old.headline.alpha.value + old.actions.alpha.value }.first { it < 0.05f }
+            heightBefore = cardHeight
+            swap.snapTo(0f)
             card = new
+            swap.to(1f, motion.defaultSpatialSpec())
         }
         tint.to(1f, motion.defaultEffectsSpec())
         // The one large move of a turn: at the default speed it is over before the eye has followed it.
@@ -181,6 +192,7 @@ internal class QuestionStage(
     private fun giveBack() = inOrder {
         val card = card ?: return@inOrder
         card.problem = error?.takeIf(String::isNotBlank) ?: "Failed to submit answer"
+        card.trouble.to(1f, motion.defaultSpatialSpec())
         play(HapticCue.ERROR)
         card.wait.to(0f, motion.fastEffectsSpec())
         card.take.to(0f, motion.defaultSpatialSpec())

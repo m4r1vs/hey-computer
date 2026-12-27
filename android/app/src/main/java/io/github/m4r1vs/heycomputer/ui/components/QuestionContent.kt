@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.ui.components
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
@@ -7,7 +8,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -85,26 +85,37 @@ internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, onAnswer: (
     Layout(
         content = {
             Headline(card)
-            Column(Modifier.fillMaxWidth()) {
-                card.problem?.let { Problem(it, Modifier.arrives(card.actions).padding(bottom = 12.dp)) }
-                Box(Modifier.arrives(card.actions)) {
-                    when (card.question.kind) {
-                        QuestionKind.YES_NO -> YesOrNo(card, isEnabled, onAnswer)
-                        QuestionKind.OPEN -> OpenAnswer(card, isEnabled, onAnswer)
-                    }
+            Box(Modifier.arrives(card.actions)) {
+                when (card.question.kind) {
+                    QuestionKind.YES_NO -> YesOrNo(card, isEnabled, onAnswer)
+                    QuestionKind.OPEN -> OpenAnswer(card, isEnabled, onAnswer)
                 }
+            }
+            card.problem?.let { problem ->
+                Problem(
+                    text = problem,
+                    modifier = Modifier
+                        .graphicsLayer { alpha = (2f * card.trouble.value - 1f).coerceIn(0f, 1f) * card.actions.alpha.value }
+                        .padding(bottom = 12.dp),
+                )
             }
         },
         modifier = Modifier.fillMaxWidth().padding(PADDING),
-    ) { (question, actions), constraints ->
+    ) { parts, constraints ->
+        val (question, actions) = parts
         val loose = constraints.copy(minHeight = 0)
-        val below = actions.measure(loose)
+        val answer = actions.measure(loose)
+        val problem = parts.getOrNull(2)?.measure(loose)
+        // It pushes the buttons down as it comes, so that the edge of the card never cuts them.
+        val gap = ((problem?.height ?: 0) * card.trouble.value.coerceAtLeast(0f)).roundToInt()
+        val below = answer.height + gap
         // A scrolling text has to be told an end, which a list does not have.
-        val room = (loose.maxHeight - below.height).coerceIn(0, NO_LIMIT_PX)
+        val room = (loose.maxHeight - below).coerceIn(0, NO_LIMIT_PX)
         val above = question.measure(loose.copy(maxHeight = room))
-        layout(constraints.maxWidth, above.height + below.height) {
+        layout(constraints.maxWidth, above.height + below) {
             above.place(0, 0)
-            below.place(0, above.height)
+            problem?.place(0, above.height)
+            answer.place(0, above.height + gap)
         }
     }
 }
@@ -322,7 +333,11 @@ private fun OpenAnswer(card: QuestionCard, isEnabled: Boolean, onAnswer: (String
     Layout(
         content = {
             // The colors of the two buttons above: the field is the quiet one, sending the loud one.
-            Surface(shape = RoundedCornerShape(BUTTON / 2), color = ink.copy(alpha = QUIET)) {
+            Surface(
+                modifier = Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
+                shape = RoundedCornerShape(BUTTON / 2),
+                color = ink.copy(alpha = QUIET),
+            ) {
                 BasicTextField(
                     state = field,
                     enabled = card.answer == null,
