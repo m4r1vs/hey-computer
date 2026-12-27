@@ -474,7 +474,9 @@ internal fun EdgeMorph(
     pickerConversations: List<PickerConversation> = emptyList(),
     onSwipeDownThreshold: () -> Unit = {},
     onPushBackThreshold: () -> Unit = {},
+    /** At once, while the rest of it still goes back; [onRetreated] is when nothing of it is left. */
     onPushedBack: () -> Unit = {},
+    onRetreated: () -> Unit = {},
     onPickerEngaged: () -> Unit = {},
     onPickerHover: (Long?) -> Unit = {},
     onPickerHoverSearchConversations: () -> Unit = {},
@@ -497,6 +499,7 @@ internal fun EdgeMorph(
     val currentOnSwipeDownThreshold by rememberUpdatedState(onSwipeDownThreshold)
     val currentOnPushBackThreshold by rememberUpdatedState(onPushBackThreshold)
     val currentOnPushedBack by rememberUpdatedState(onPushedBack)
+    val currentOnRetreated by rememberUpdatedState(onRetreated)
     val currentOnPickerEngaged by rememberUpdatedState(onPickerEngaged)
     val currentOnPickerHover by rememberUpdatedState(onPickerHover)
     val currentOnPickerHoverSearch by rememberUpdatedState(onPickerHoverSearchConversations)
@@ -1034,9 +1037,11 @@ internal fun EdgeMorph(
                                 }
 
                                 OrbGestureResult.PushedBack -> {
+                                    // It stops listening first: a last word that is still recognized would be sent.
+                                    currentOnPushedBack()
                                     scope.launch {
                                         state.retreat()
-                                        currentOnPushedBack()
+                                        currentOnRetreated()
                                     }
                                 }
 

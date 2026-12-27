@@ -501,6 +501,9 @@ class AssistantOverlayController(
         haptics.play(HapticCue.PICKER_SELECT)
     }
 
+    /** The orb was pushed back into the edge: what was said until now is not a request. The overlay hides next. */
+    fun onPushedBack() = cancelSpeechAndDownload()
+
     fun onTapToEdit() {
         val current = _uiState.value as? OverlayUiState.Listening ?: return
         cancelPickerJobs()

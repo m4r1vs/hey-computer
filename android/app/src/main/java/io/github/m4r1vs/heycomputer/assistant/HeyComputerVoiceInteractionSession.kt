@@ -162,6 +162,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         onCancelAutoDismiss = { overlayController.cancelAutoDismiss() },
                         pickerConversations = pickerConversations,
                         isPickerLoading = isPickerLoading,
+                        onPushedBack = { overlayController.onPushedBack() },
                         onPickerEngaged = { overlayController.onPickerEngaged() },
                         onPickerHover = { conversationId -> overlayController.onPickerHover(conversationId) },
                         onPickerHoverSearchConversations = { overlayController.onPickerHoverSearchConversations() },

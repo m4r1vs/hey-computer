@@ -192,6 +192,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onCancelAutoDismiss = { controller.cancelAutoDismiss() },
                     pickerConversations = pickerConversations,
                     isPickerLoading = isPickerLoading,
+                    onPushedBack = { controller.onPushedBack() },
                     onPickerEngaged = { controller.onPickerEngaged() },
                     onPickerHover = { id -> controller.onPickerHover(id) },
                     onPickerHoverSearchConversations = { controller.onPickerHoverSearchConversations() },

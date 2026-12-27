@@ -177,6 +177,41 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun pushedBackOrbSendsNothingThatIsRecognizedLate() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            speech.emit(SpeechEvent.PartialResult("delete all"))
+            val before = controller.uiState.value
+
+            controller.onPushedBack()
+            assertEquals(1, speech.cancelListeningCalls)
+            assertEquals(0, speech.stopListeningCalls)
+
+            speech.emit(SpeechEvent.FinalResult("delete all my notes"))
+            advanceUntilIdle()
+
+            assertEquals(0, backend.askCalls.size)
+            assertEquals(before, controller.uiState.value)
+        }
+    }
+
+    @Test
+    fun pushedBackOrbDoesNotStartToListen() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            controller.onPushedBack()
+            advanceUntilIdle()
+
+            assertEquals(0, speech.startListeningCalls)
+        }
+    }
+
+    @Test
     fun noMatchTransitionsToEditingWithPartialText() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         val speech = FakeSpeechController()
