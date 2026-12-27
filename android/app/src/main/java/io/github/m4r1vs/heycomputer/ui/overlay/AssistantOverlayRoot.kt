@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
+import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
@@ -153,8 +154,10 @@ fun AssistantOverlayRoot(
     LaunchedEffect(mascot) {
         mascot.level = { (current as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f }
     }
+    // Its eyes close when it would go back into the edge.
+    val isPushedIn = isAtEdge && morph.rightCommitted
     SideEffect {
-        mascot.mood = state.mascotCue.mood
+        mascot.mood = if (isPushedIn) Mood.ASLEEP else state.mascotCue.mood
         perch.standOn(if (state.hasCard) state::class else InputBar)
     }
     // It opens its eyes for the first word, which says that it is heard, and for a touch.
@@ -217,6 +220,8 @@ fun AssistantOverlayRoot(
             onBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
             pickerConversations = pickerConversations,
             onSwipeDownThreshold = { haptics.play(HapticCue.SWIPE_COMMIT) },
+            onPushBackThreshold = { haptics.play(HapticCue.SWIPE_COMMIT) },
+            onPushedBack = onDismiss,
             onPickerEngaged = onPickerEngaged,
             onPickerHover = onPickerHover,
             onPickerHoverSearchConversations = onPickerHoverSearchConversations,

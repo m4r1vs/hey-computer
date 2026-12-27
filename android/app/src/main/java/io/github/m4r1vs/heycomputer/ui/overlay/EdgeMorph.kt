@@ -110,6 +110,7 @@ internal class EdgeMorphState {
     var downProgress by mutableFloatStateOf(0f)
     var downCommitted by mutableStateOf(false)
     var leftProgress by mutableFloatStateOf(0f)
+    var rightCommitted by mutableStateOf(false)
     var pickerEngaged by mutableStateOf(false)
     var pickerTarget by mutableStateOf<PickerTarget>(PickerTarget.None)
     var inCancelZone by mutableStateOf(false)
@@ -129,6 +130,11 @@ internal class EdgeMorphState {
 
     // Launch snapshot frozen right before invoking onOpen(), eliminating drag-end snap-back.
     var hasLaunched by mutableStateOf(false)
+
+    /** It was pushed back into the edge, and what is left is to go. */
+    var isRetreating by mutableStateOf(false)
+        private set
+
     var launchOffsetX by mutableFloatStateOf(0f)
     var launchOffsetY by mutableFloatStateOf(0f)
     var launchVelocityY by mutableFloatStateOf(0f)
@@ -220,6 +226,15 @@ internal class EdgeMorphState {
         } else {
             tearing.animateTo(1f, tween(TEAR_MS, easing = LinearOutSlowInEasing))
         }
+    }
+
+    /** Back into the edge, as quick as a thumb that is already on its way. */
+    suspend fun retreat() {
+        cancelSpringBack()
+        isTouching = false
+        isRetreating = true
+        // Stiffer than any spring of the scheme, and without a swing: whoever cancels does not wait.
+        leaving.animateTo(0f, spring(dampingRatio = 1f, stiffness = 1_600f, visibilityThreshold = 0.05f))
     }
 
     suspend fun leaveEdge() {
@@ -331,6 +346,7 @@ internal class EdgeMorphState {
         downProgress = snapshot.downProgress
         downCommitted = snapshot.downCommitted
         leftProgress = snapshot.leftProgress
+        rightCommitted = snapshot.rightCommitted
         pickerEngaged = snapshot.pickerEngaged
         pickerTarget = snapshot.pickerTarget
         inCancelZone = snapshot.inCancelZone
@@ -389,6 +405,7 @@ internal class EdgeMorphState {
         if (hasLaunched) return
         isTouching = false
         downCommitted = false
+        rightCommitted = false
         pickerEngaged = false
         inCancelZone = false
         springBackJob?.cancel()
@@ -456,6 +473,8 @@ internal fun EdgeMorph(
     onBeat: () -> Unit,
     pickerConversations: List<PickerConversation> = emptyList(),
     onSwipeDownThreshold: () -> Unit = {},
+    onPushBackThreshold: () -> Unit = {},
+    onPushedBack: () -> Unit = {},
     onPickerEngaged: () -> Unit = {},
     onPickerHover: (Long?) -> Unit = {},
     onPickerHoverSearchConversations: () -> Unit = {},
@@ -476,6 +495,8 @@ internal fun EdgeMorph(
     val currentConversations by rememberUpdatedState(pickerConversations)
     val currentOnOpen by rememberUpdatedState(onOpen)
     val currentOnSwipeDownThreshold by rememberUpdatedState(onSwipeDownThreshold)
+    val currentOnPushBackThreshold by rememberUpdatedState(onPushBackThreshold)
+    val currentOnPushedBack by rememberUpdatedState(onPushedBack)
     val currentOnPickerEngaged by rememberUpdatedState(onPickerEngaged)
     val currentOnPickerHover by rememberUpdatedState(onPickerHover)
     val currentOnPickerHoverSearch by rememberUpdatedState(onPickerHoverSearchConversations)
@@ -820,7 +841,8 @@ internal fun EdgeMorph(
                         val tracker = OrbGestureTracker()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            if (!currentIsListening || state.isFlickExpanding || state.hasLaunched) {
+                            val isLeaving = state.isFlickExpanding || state.hasLaunched || state.isRetreating
+                            if (!currentIsListening || isLeaving) {
                                 return@awaitEachGesture
                             }
 
@@ -840,6 +862,7 @@ internal fun EdgeMorph(
                             state.applyGestureSnapshot(downSnapshot)
 
                             var prevDownCommitted = false
+                            var prevRightCommitted = false
                             var prevPickerEngaged = false
                             var prevInCancelZone = false
                             var prevPickerTarget: PickerTarget = PickerTarget.None
@@ -878,6 +901,10 @@ internal fun EdgeMorph(
                                         currentOnSwipeDownThreshold()
                                     }
                                     prevDownCommitted = snapshot.downCommitted
+                                    if (snapshot.rightCommitted && !prevRightCommitted) {
+                                        currentOnPushBackThreshold()
+                                    }
+                                    prevRightCommitted = snapshot.rightCommitted
 
                                     if (snapshot.pickerEngaged && !prevPickerEngaged) {
                                         prevPickerEngaged = true
@@ -1004,6 +1031,13 @@ internal fun EdgeMorph(
                                 OrbGestureResult.PickerCancelled -> {
                                     state.endTouchAndSpringBack(scope)
                                     currentOnPickerCancelled()
+                                }
+
+                                OrbGestureResult.PushedBack -> {
+                                    scope.launch {
+                                        state.retreat()
+                                        currentOnPushedBack()
+                                    }
                                 }
 
                                 OrbGestureResult.None -> {

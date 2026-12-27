@@ -416,7 +416,7 @@ class OrbGestureMathTest {
     }
 
     @Test
-    fun swipeUpAndRightResolveToOtherAndNeverCommit() {
+    fun swipeUpResolvesToOtherAndNeverCommits() {
         val tracker = OrbGestureTracker()
 
         // Swipe up.
@@ -428,16 +428,58 @@ class OrbGestureMathTest {
         assertTrue(upSnap.dragOffset.y < 0f && abs(upSnap.dragOffset.y) < 60f)
         assertEquals(OrbGestureResult.None, upMoveRes)
         assertEquals(OrbGestureResult.None, tracker.onUp(startX, startY - 60f, timeMs = 60L, itemCount = 4))
+    }
 
-        // Swipe right.
-        tracker.onDown(startX, startY, timeMs = 500L, screenWidthPx = screenWidth, density = density)
-        val (rightSnap, rightMoveRes) = tracker.onMove(startX + 45f, startY, timeMs = 560L, itemCount = 4)
-        assertEquals(OrbGestureDirection.OTHER, rightSnap.direction)
-        assertFalse(rightSnap.downCommitted)
-        assertFalse(rightSnap.pickerEngaged)
-        assertTrue(rightSnap.dragOffset.x > 0f && rightSnap.dragOffset.x < 45f)
-        assertEquals(OrbGestureResult.None, rightMoveRes)
-        assertEquals(OrbGestureResult.None, tracker.onUp(startX + 45f, startY, timeMs = 560L, itemCount = 4))
+    @Test
+    fun swipeRightPushesItBackIntoTheEdge() {
+        val tracker = OrbGestureTracker()
+        tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+
+        val (early, _) = tracker.onMove(startX + 20f, startY, timeMs = 200L, itemCount = 4)
+        assertEquals(OrbGestureDirection.RIGHT, early.direction)
+        assertFalse(early.rightCommitted)
+        assertEquals(20f, early.dragOffset.x, 0.01f)
+
+        val (far, moveResult) = tracker.onMove(startX + 30f, startY, timeMs = 400L, itemCount = 4)
+        assertTrue(far.rightCommitted)
+        assertFalse(far.downCommitted)
+        assertFalse(far.pickerEngaged)
+        assertEquals(OrbGestureResult.None, moveResult)
+        assertEquals(OrbGestureResult.PushedBack, tracker.onUp(startX + 30f, startY, timeMs = 600L, itemCount = 4))
+    }
+
+    @Test
+    fun swipeRightCanBeTakenBack() {
+        val tracker = OrbGestureTracker()
+        tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+        assertTrue(tracker.onMove(startX + 30f, startY, timeMs = 300L, itemCount = 4).first.rightCommitted)
+        // A little less is still far enough, so that it does not flicker.
+        assertTrue(tracker.onMove(startX + 20f, startY, timeMs = 500L, itemCount = 4).first.rightCommitted)
+        assertFalse(tracker.onMove(startX + 8f, startY, timeMs = 700L, itemCount = 4).first.rightCommitted)
+        assertEquals(OrbGestureResult.None, tracker.onUp(startX + 8f, startY, timeMs = 900L, itemCount = 4))
+    }
+
+    @Test
+    fun aQuickFlickToTheRightIsEnough() {
+        val tracker = OrbGestureTracker()
+        tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+        tracker.onMove(startX + 10f, startY, timeMs = 10L, itemCount = 4)
+        assertEquals(OrbGestureResult.PushedBack, tracker.onUp(startX + 20f, startY, timeMs = 20L, itemCount = 4))
+    }
+
+    @Test
+    fun aSwipeDownThatDriftsToTheRightNeverCloses() {
+        val tracker = OrbGestureTracker()
+        tracker.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+        val (down, _) = tracker.onMove(startX + 38f, startY + 40f, timeMs = 60L, itemCount = 4)
+        assertEquals(OrbGestureDirection.DOWN, down.direction)
+        val other = OrbGestureTracker()
+        other.onDown(startX, startY, timeMs = 0L, screenWidthPx = screenWidth, density = density)
+        assertEquals(
+            OrbGestureDirection.OTHER,
+            other.onMove(startX + 44f, startY - 40f, timeMs = 60L, itemCount = 4).first.direction,
+        )
+        assertEquals(OrbGestureResult.None, other.onUp(startX + 44f, startY - 40f, timeMs = 80L, itemCount = 4))
     }
 
     @Test
