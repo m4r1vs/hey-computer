@@ -11,6 +11,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -101,6 +102,8 @@ internal fun HomeScreen(
     onOpenSettings: () -> Unit,
 ) {
     val copy = SharedCopy.shared
+    val listState = rememberTransformingLazyColumnState()
+    val transformationSpec = rememberTransformationSpec()
     val mascotLook = when (connectionState) {
         is WsConnectionState.Connected -> null
         WsConnectionState.Connecting -> Offset(0.45f, -0.45f)
@@ -108,72 +111,100 @@ internal fun HomeScreen(
         WsConnectionState.Disconnected -> Offset(-0.35f, 0.35f)
     }
 
-    ScreenScaffold { contentPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(start = 18.dp, end = 18.dp, top = 20.dp, bottom = 46.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            WearComputerEyes(
-                size = 54.dp,
-                look = mascotLook,
-            )
-
-            ConnectionStatusPill(connectionState)
-
-            Button(
-                onClick = onAskVoice,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp),
+    ScreenScaffold(scrollState = listState) { _ ->
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val pageHeight = maxHeight
+            TransformingLazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 0.dp,
+                    bottom = 48.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize(),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Mic,
-                    contentDescription = null,
-                    modifier = Modifier.size(22.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = copy.ask.action,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    maxLines = 1,
-                )
-            }
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(pageHeight)
+                            .padding(top = 24.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        WearComputerEyes(
+                            size = 64.dp,
+                            look = mascotLook,
+                        )
 
-            if (!hasNotificationPermission) {
-                FilledTonalButton(
-                    onClick = onRequestNotifications,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Notifications,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Allow notifications",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                    )
+                        if (connectionState !is WsConnectionState.Connected) {
+                            ConnectionStatusPill(connectionState)
+                        }
+
+                        Button(
+                            onClick = onAskVoice,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 58.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = copy.ask.action,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                            )
+                        }
+
+                        if (!hasNotificationPermission) {
+                            FilledTonalButton(
+                                onClick = onRequestNotifications,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Notifications,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Allow notifications",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    FilledTonalButton(
+                        onClick = onOpenSettings,
+                        transformation = SurfaceTransformation(transformationSpec),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Settings,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Settings",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
-        }
-
-        EdgeButton(
-            onClick = onOpenSettings,
-            modifier = Modifier.align(Alignment.BottomCenter),
-            buttonSize = EdgeButtonSize.ExtraSmall,
-            colors = ButtonDefaults.filledTonalButtonColors(),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Settings,
-                contentDescription = "Settings",
-                modifier = Modifier.size(18.dp),
-            )
         }
     }
 }
