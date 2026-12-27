@@ -10,6 +10,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.expressiveLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalConfiguration
@@ -19,6 +20,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import io.github.m4r1vs.heycomputer.R
+import io.github.m4r1vs.heycomputer.wear.PhoneThemeSyncPublisher
 
 val Reforma1969FontFamily =
     FontFamily(
@@ -44,11 +46,16 @@ fun HeyComputerTheme(
     content: @Composable () -> Unit,
 ) {
     // Re-read the system dynamic palette whenever Android pushes a configuration or theme overlay change.
-    LocalConfiguration.current
+    val configuration = LocalConfiguration.current
+    val context = LocalContext.current
+    LaunchedEffect(configuration, dynamicColor) {
+        if (dynamicColor) {
+            PhoneThemeSyncPublisher.publishCurrentDarkTheme(context)
+        }
+    }
     val colorScheme =
         when {
             dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-                val context = LocalContext.current
                 if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
             }
             darkTheme -> darkColorScheme()

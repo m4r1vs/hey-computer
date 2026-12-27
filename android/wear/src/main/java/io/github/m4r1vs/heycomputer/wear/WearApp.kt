@@ -4,10 +4,14 @@ import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.os.Build
+import com.google.android.gms.wearable.DataMapItem
+import com.google.android.gms.wearable.Wearable
 import io.github.m4r1vs.heycomputer.crypto.AndroidKeystoreMtlsManager
 import io.github.m4r1vs.heycomputer.data.DataStoreEnrollmentSettingsStore
 import io.github.m4r1vs.heycomputer.data.PairingLink
+import io.github.m4r1vs.heycomputer.data.WearThemeSyncProtocol
 import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.MtlsHttpClientProvider
@@ -133,6 +137,32 @@ class WearContainer(context: Context) {
             }.collect { shouldRun ->
                 WearConnectionService.sync(appContext, shouldRun)
             }
+        }
+
+        pullSyncedPhoneTheme()
+    }
+
+    fun pullSyncedPhoneTheme() {
+        runCatching {
+            val uri = Uri.parse("wear://*${WearThemeSyncProtocol.PATH_PHONE_THEME}")
+            Wearable.getDataClient(appContext)
+                .getDataItems(uri)
+                .addOnSuccessListener { buffer ->
+                    try {
+                        for (item in buffer) {
+                            val raw = runCatching {
+                                DataMapItem.fromDataItem(item).dataMap.getString(WearThemeSyncProtocol.KEY_PAYLOAD)
+                            }.getOrNull()
+                            val palette = WearThemeSyncProtocol.decode(raw) ?: continue
+                            applicationScope.launch {
+                                wearPrefs.saveSyncedPhonePalette(palette)
+                            }
+                            break
+                        }
+                    } finally {
+                        buffer.release()
+                    }
+                }
         }
     }
 }

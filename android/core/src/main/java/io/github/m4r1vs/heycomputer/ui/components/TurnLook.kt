@@ -8,8 +8,8 @@ import kotlinx.serialization.json.Json
  * as well (`assets/turn.js`). Lengths are in dp.
  */
 @Serializable
-internal data class TurnLook(val wave: Wave) {
-    /** See [ThinkingWave]. */
+data class TurnLook(val wave: Wave) {
+    /** See `ThinkingWave` in `:app` and `WearThinkingWave` in `:wear`. */
     @Serializable
     data class Wave(
         val height: Float,

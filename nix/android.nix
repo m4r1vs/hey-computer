@@ -230,9 +230,9 @@
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
       # In git links to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json core/src/main/resources/copy.json
+      rm app/src/main/assets/fonts/Euler-Math.otf core/src/main/resources/turn.json core/src/main/resources/copy.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
-      cp --no-preserve=mode ${turnLook} app/src/main/resources/turn.json
+      cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
       cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
     '';
 
@@ -301,7 +301,8 @@
       export ANDROID_USER_HOME="$TMPDIR/android-home"
       mkdir -p "$HOME" "$ANDROID_USER_HOME"
 
-      rm core/src/main/resources/copy.json
+      rm core/src/main/resources/turn.json core/src/main/resources/copy.json
+      cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
       cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
     '';
 

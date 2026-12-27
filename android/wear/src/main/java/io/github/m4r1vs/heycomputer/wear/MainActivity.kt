@@ -12,6 +12,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +46,7 @@ import io.github.m4r1vs.heycomputer.wear.ui.ConfirmPairingScreen
 import io.github.m4r1vs.heycomputer.wear.ui.HomeScreen
 import io.github.m4r1vs.heycomputer.wear.ui.ListeningScreen
 import io.github.m4r1vs.heycomputer.wear.ui.SetupScreen
+import io.github.m4r1vs.heycomputer.wear.ui.theme.HeyComputerWearTheme
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import kotlinx.coroutines.launch
 
@@ -73,7 +80,11 @@ class MainActivity : ComponentActivity() {
 
         val container = (application as WearApp).container
         setContent {
-            MaterialTheme {
+            val wearPrefs by container.wearPrefs.prefs.collectAsStateWithLifecycle()
+            HeyComputerWearTheme(
+                matchPhoneTheme = wearPrefs.matchPhoneTheme,
+                syncedPhonePalette = wearPrefs.syncedPhonePalette,
+            ) {
                 WearRoot(
                     activity = this,
                     container = container,
@@ -326,6 +337,7 @@ private fun WearRoot(
                         conversationId = activeTurn?.conversationId,
                     )
                     container.repository.publishPresenceNow()
+                    container.pullSyncedPhoneTheme()
                     WearConnectionService.sync(
                         context,
                         WearConnectionService.shouldKeepRunning(
@@ -426,130 +438,151 @@ private fun WearRoot(
         }
     }
 
+    val motion = MaterialTheme.motionScheme
     AppScaffold(timeText = { TimeText() }) {
-        when (val current = route) {
-            null -> Unit
-
-            is WearScreenRoute.ConfirmPairing -> ConfirmPairingScreen(
-                dashboardUrl = current.link.dashboardUrl,
-                isEnrolling = pairingInProgress,
-                errorMessage = pairingError,
-                onConfirm = {
-                    pairingInProgress = true
-                    pairingError = null
-                    scope.launch {
-                        val result = container.repository.enroll(
-                            dashboardUrl = current.link.dashboardUrl,
-                            apiUrl = "",
-                            token = current.link.token,
-                        )
-                        pairingInProgress = false
-                        result.onSuccess {
-                            container.haptics.doubleClick()
-                            route = WearScreenRoute.Home
-                        }.onFailure { err ->
-                            pairingError = err.message ?: "Enrollment failed"
-                        }
-                    }
-                },
-                onCancel = {
-                    route = if (enrollmentState.isEnrolled) WearScreenRoute.Home else WearScreenRoute.Setup
-                },
-            )
-
-            WearScreenRoute.Setup -> SetupScreen(
-                enrollmentState = enrollmentState,
-                connectionState = connectionState,
-                backgroundConnectionEnabled = wearPrefs.backgroundConnectionEnabled,
-                hasNotificationPermission = hasNotificationPermission,
-                onEnroll = { dashboardUrl, token ->
-                    container.repository.enroll(dashboardUrl, "", token).map {
-                        container.haptics.doubleClick()
-                    }
-                },
-                onPairViaPhone = {
-                    container.haptics.click()
-                    container.phoneHandoff.openWatchPairingOnPhone()
-                },
-                onToggleBackgroundConnection = { enabled ->
-                    scope.launch { container.wearPrefs.setBackgroundConnectionEnabled(enabled) }
-                },
-                onRequestNotifications = {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                },
-                onUnenroll = {
-                    scope.launch {
-                        container.repository.unenroll()
-                        route = WearScreenRoute.Setup
-                    }
-                },
-                onDone = {
-                    route = if (enrollmentState.isEnrolled) WearScreenRoute.Home else WearScreenRoute.Setup
-                },
-            )
-
-            WearScreenRoute.Home -> HomeScreen(
-                connectionState = connectionState,
-                hasNotificationPermission = hasNotificationPermission,
-                onAskVoice = { beginVoice(VoicePurpose.NEW_ASK) },
-                onRequestNotifications = {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                },
-                onOpenSettings = { route = WearScreenRoute.Setup },
-            )
-
-            WearScreenRoute.Listening -> ListeningScreen(
-                partialText = partialText,
-                rmsDb = rmsDb,
-                isFollowUp = voicePurpose != VoicePurpose.NEW_ASK,
-                onSendNow = {
-                    val captured = partialText.trim()
-                    container.speechController.cancelListening()
-                    if (captured.isNotEmpty()) {
-                        submitSpokenText(captured)
-                    } else {
-                        route = if (activeTurn != null) WearScreenRoute.ActiveTurn else WearScreenRoute.Home
-                    }
-                },
-                onCancel = {
-                    container.speechController.cancelListening()
-                    route = if (activeTurn != null) WearScreenRoute.ActiveTurn else WearScreenRoute.Home
-                },
-            )
-
-            WearScreenRoute.ActiveTurn -> {
-                val snapshot = activeTurn
-                if (snapshot == null) {
-                    route = WearScreenRoute.Home
-                } else {
-                    ActiveTurnScreen(
-                        snapshot = snapshot,
-                        onCancelTurn = {
-                            val tid = snapshot.turnId
-                            if (tid != null) {
-                                scope.launch { container.repository.cancelTurn(tid) }
-                            } else {
-                                container.repository.clearActiveTurn()
-                            }
-                            route = WearScreenRoute.Home
-                        },
-                        onAnswerYesNo = { answer ->
-                            val convId = snapshot.conversationId ?: return@ActiveTurnScreen
-                            container.haptics.tick()
-                            scope.launch { container.repository.answerQuestion(convId, answer) }
-                        },
-                        onAnswerByVoice = { beginVoice(VoicePurpose.ANSWER_QUESTION) },
-                        onFollowUpVoice = { beginVoice(VoicePurpose.FOLLOW_UP) },
-                        onOpenOnPhone = {
-                            container.haptics.click()
-                            container.phoneHandoff.openConversationOnPhone(snapshot.conversationId)
-                        },
-                        onNewAsk = {
-                            container.repository.clearActiveTurn()
-                            route = WearScreenRoute.Home
-                        },
-                        onOpenSettings = { route = WearScreenRoute.Setup },
+        AnimatedContent(
+            targetState = route,
+            transitionSpec = {
+                (fadeIn(motion.defaultEffectsSpec()) + scaleIn(motion.defaultSpatialSpec(), initialScale = 0.94f))
+                    .togetherWith(
+                        fadeOut(motion.fastEffectsSpec()) + scaleOut(motion.fastSpatialSpec(), targetScale = 1.04f),
                     )
+            },
+            contentKey = { it?.let { current -> current::class } },
+            label = "wearRouteTransition",
+        ) { current ->
+            when (current) {
+                null -> Unit
+
+                is WearScreenRoute.ConfirmPairing -> ConfirmPairingScreen(
+                    dashboardUrl = current.link.dashboardUrl,
+                    isEnrolling = pairingInProgress,
+                    errorMessage = pairingError,
+                    onConfirm = {
+                        pairingInProgress = true
+                        pairingError = null
+                        scope.launch {
+                            val result = container.repository.enroll(
+                                dashboardUrl = current.link.dashboardUrl,
+                                apiUrl = "",
+                                token = current.link.token,
+                            )
+                            pairingInProgress = false
+                            result.onSuccess {
+                                container.haptics.doubleClick()
+                                route = WearScreenRoute.Home
+                            }.onFailure { err ->
+                                pairingError = err.message ?: "Enrollment failed"
+                            }
+                        }
+                    },
+                    onCancel = {
+                        route = if (enrollmentState.isEnrolled) WearScreenRoute.Home else WearScreenRoute.Setup
+                    },
+                )
+
+                WearScreenRoute.Setup -> SetupScreen(
+                    enrollmentState = enrollmentState,
+                    connectionState = connectionState,
+                    backgroundConnectionEnabled = wearPrefs.backgroundConnectionEnabled,
+                    matchPhoneTheme = wearPrefs.matchPhoneTheme,
+                    hasSyncedPhoneTheme = wearPrefs.syncedPhonePalette != null,
+                    hasNotificationPermission = hasNotificationPermission,
+                    onEnroll = { dashboardUrl, token ->
+                        container.repository.enroll(dashboardUrl, "", token).map {
+                            container.haptics.doubleClick()
+                        }
+                    },
+                    onPairViaPhone = {
+                        container.haptics.click()
+                        container.phoneHandoff.openWatchPairingOnPhone()
+                    },
+                    onToggleBackgroundConnection = { enabled ->
+                        scope.launch { container.wearPrefs.setBackgroundConnectionEnabled(enabled) }
+                    },
+                    onToggleMatchPhoneTheme = { enabled ->
+                        scope.launch { container.wearPrefs.setMatchPhoneTheme(enabled) }
+                    },
+                    onRequestNotifications = {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                    onUnenroll = {
+                        scope.launch {
+                            container.repository.unenroll()
+                            route = WearScreenRoute.Setup
+                        }
+                    },
+                    onDone = {
+                        route = if (enrollmentState.isEnrolled) WearScreenRoute.Home else WearScreenRoute.Setup
+                    },
+                )
+
+                WearScreenRoute.Home -> HomeScreen(
+                    connectionState = connectionState,
+                    hasNotificationPermission = hasNotificationPermission,
+                    onAskVoice = { beginVoice(VoicePurpose.NEW_ASK) },
+                    onRequestNotifications = {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    },
+                    onOpenSettings = { route = WearScreenRoute.Setup },
+                )
+
+                WearScreenRoute.Listening -> ListeningScreen(
+                    partialText = partialText,
+                    rmsDb = rmsDb,
+                    isFollowUp = voicePurpose != VoicePurpose.NEW_ASK,
+                    onBeat = { container.haptics.tick() },
+                    onSendNow = {
+                        val captured = partialText.trim()
+                        container.speechController.cancelListening()
+                        if (captured.isNotEmpty()) {
+                            submitSpokenText(captured)
+                        } else {
+                            route = if (activeTurn != null) WearScreenRoute.ActiveTurn else WearScreenRoute.Home
+                        }
+                    },
+                    onCancel = {
+                        container.speechController.cancelListening()
+                        route = if (activeTurn != null) WearScreenRoute.ActiveTurn else WearScreenRoute.Home
+                    },
+                )
+
+                WearScreenRoute.ActiveTurn -> {
+                    val snapshot = activeTurn
+                    if (snapshot == null) {
+                        LaunchedEffect(Unit) { route = WearScreenRoute.Home }
+                    } else {
+                        ActiveTurnScreen(
+                            snapshot = snapshot,
+                            onThinkingBeat = { container.haptics.tick() },
+                            onThinkingStepJump = { container.haptics.click() },
+                            onCancelTurn = {
+                                val tid = snapshot.turnId
+                                if (tid != null) {
+                                    scope.launch { container.repository.cancelTurn(tid) }
+                                } else {
+                                    container.repository.clearActiveTurn()
+                                }
+                                route = WearScreenRoute.Home
+                            },
+                            onAnswerYesNo = { answer ->
+                                val convId = snapshot.conversationId ?: return@ActiveTurnScreen
+                                container.haptics.tick()
+                                scope.launch { container.repository.answerQuestion(convId, answer) }
+                            },
+                            onAnswerByVoice = { beginVoice(VoicePurpose.ANSWER_QUESTION) },
+                            onFollowUpVoice = { beginVoice(VoicePurpose.FOLLOW_UP) },
+                            onOpenOnPhone = {
+                                container.haptics.click()
+                                container.phoneHandoff.openConversationOnPhone(snapshot.conversationId)
+                            },
+                            onNewAsk = {
+                                container.repository.clearActiveTurn()
+                                route = WearScreenRoute.Home
+                            },
+                            onOpenSettings = { route = WearScreenRoute.Setup },
+                        )
+                    }
                 }
             }
         }
