@@ -595,7 +595,7 @@ fn ui_tool_schemas() -> Value {
     json!([
         {
             "name": "show_widget",
-            "description": "Render an interactive structured widget card or custom HTML/SVG surface inside hey-computer-viewer alongside Markdown prose.",
+            "description": "Render an interactive structured widget card or custom HTML/SVG surface inside hey-computer-viewer alongside Markdown prose. To place a widget inline at a specific spot in the prose, put `::widget[<kind-or-id>]` on its own line in your Markdown; any widget without a matching slot renders below the answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -892,8 +892,8 @@ body.show-turn-info .turn-info-strip {
 }
 
 /* Editorial Drop Cap (always on for Morning Brief; `d` toggles elsewhere) */
-body.drop-cap-enabled .turn-card .markdown-content > p:first-of-type::first-letter,
-.turn-card.always-drop-cap .markdown-content > p:first-of-type::first-letter {
+body.drop-cap-enabled .turn-card .markdown-content:not(.markdown-content-cont) > p:first-of-type::first-letter,
+.turn-card.always-drop-cap .markdown-content:not(.markdown-content-cont) > p:first-of-type::first-letter {
   float: left;
   font-size: 4.5rem;
   line-height: 0.72;
@@ -1605,6 +1605,24 @@ math * {
 /* ==========================================================================
    Calm, Low-Clutter Structured MCP & show_widget Cards (v2)
    ========================================================================== */
+
+.markdown-content:empty {
+  display: none;
+}
+
+.widget-slot {
+  width: 100%;
+  max-width: 720px;
+  margin: 1.35rem auto;
+}
+
+.widget-slot:empty {
+  display: none;
+}
+
+.widget-slot:empty + .markdown-content-cont {
+  margin-top: 1.2rem;
+}
 
 .turn-widgets {
   width: 100%;
@@ -2790,6 +2808,21 @@ math * {
 .dp-nudge-kind[data-kind="unanswered"] {
   background-color: rgba(var(--fx-cyan-rgb), 0.13);
   color: var(--fx-cyan);
+}
+
+.dp-nudge-kind[data-kind="follow_up"] {
+  background-color: rgba(var(--fx-blue-rgb), 0.13);
+  color: var(--fx-blue);
+}
+
+.dp-nudge-kind[data-kind="outreach"] {
+  background-color: rgba(var(--fx-green-rgb), 0.14);
+  color: var(--fx-green);
+}
+
+.dp-nudge-kind[data-kind="urgent"] {
+  background-color: rgba(var(--fx-red-rgb), 0.14);
+  color: var(--fx-red);
 }
 
 .dp-draft-btn {

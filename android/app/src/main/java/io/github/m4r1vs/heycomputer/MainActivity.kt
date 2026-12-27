@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import io.github.m4r1vs.heycomputer.assistant.HeyComputerVoiceInteractionService
+import io.github.m4r1vs.heycomputer.data.ConversationDeepLink
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
@@ -48,8 +49,12 @@ import io.github.m4r1vs.heycomputer.ui.main.PairingState
 import io.github.m4r1vs.heycomputer.ui.main.ListAnswers
 import io.github.m4r1vs.heycomputer.ui.main.PairingViewModel
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
+import io.github.m4r1vs.heycomputer.ui.main.WatchPairingDialog
+import io.github.m4r1vs.heycomputer.ui.main.WatchPairingViewModel
+import io.github.m4r1vs.heycomputer.ui.main.scanQrCode
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import io.github.m4r1vs.heycomputer.update.UpdateTrigger
+import io.github.m4r1vs.heycomputer.wear.WearPairingSender
 import kotlinx.coroutines.launch
 
 sealed interface MainRoute {
@@ -112,11 +117,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val watchPairing by viewModels<WatchPairingViewModel> {
+        viewModelFactory {
+            initializer {
+                val container = (application as HeyComputerApp).container
+                WatchPairingViewModel(
+                    transport = WearPairingSender(application),
+                    applicationScope = container.applicationScope,
+                )
+            }
+        }
+    }
+
     private var pendingConversationId by mutableLongStateOf(-1L)
     private var pendingRequestMic by mutableStateOf(false)
     private var pendingOpenActiveTurn by mutableStateOf(false)
     private var pendingOpenConversations by mutableStateOf(false)
     private var pendingFocusSearch by mutableStateOf(false)
+    private var pendingPairWatch by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -125,7 +143,7 @@ class MainActivity : ComponentActivity() {
         // A recreated activity and one opened from the recent apps get their first intent again.
         val isFirstDelivery = savedInstanceState == null &&
             intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
-        consumePairingLink(intent, open = isFirstDelivery)
+        consumeViewIntent(intent, open = isFirstDelivery)
 
         val container = (application as HeyComputerApp).container
         setContent {
@@ -134,6 +152,7 @@ class MainActivity : ComponentActivity() {
                     container = container,
                     pairing = pairing,
                     listAnswers = listAnswers,
+                    watchPairing = watchPairing,
                     pendingConversationId = pendingConversationId,
                     onConsumeConversationId = { pendingConversationId = -1L },
                     pendingRequestMic = pendingRequestMic,
@@ -144,6 +163,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeOpenConversations = { pendingOpenConversations = false },
                     pendingFocusSearch = pendingFocusSearch,
                     onConsumeFocusSearch = { pendingFocusSearch = false },
+                    pendingPairWatch = pendingPairWatch,
+                    onConsumePairWatch = { pendingPairWatch = false },
                 )
             }
         }
@@ -153,15 +174,21 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeIntentExtras(intent)
-        consumePairingLink(intent, open = true)
+        consumeViewIntent(intent, open = true)
     }
 
-    /** The link carries a token: it leaves the intent in any case, and is never logged. */
-    private fun consumePairingLink(intent: Intent, open: Boolean) {
+    /** The link can carry a pairing token: it leaves the intent in any case, and is never logged. */
+    private fun consumeViewIntent(intent: Intent, open: Boolean) {
         if (intent.action != Intent.ACTION_VIEW) return
         val link = intent.dataString
         intent.data = null
-        if (open && link != null) pairing.open(link)
+        if (!open || link == null) return
+        when (val deepLink = ConversationDeepLink.parse(link)) {
+            is ConversationDeepLink.Conversation -> pendingConversationId = deepLink.conversationId
+            ConversationDeepLink.Conversations -> pendingOpenConversations = true
+            ConversationDeepLink.PairWatch -> pendingPairWatch = true
+            null -> pairing.open(link)
+        }
     }
 
     private fun consumeIntentExtras(intent: Intent?) {
@@ -198,6 +225,7 @@ private fun HeyComputerRoot(
     container: AppContainer,
     pairing: PairingViewModel,
     listAnswers: ListAnswers,
+    watchPairing: WatchPairingViewModel,
     pendingConversationId: Long,
     onConsumeConversationId: () -> Unit,
     pendingRequestMic: Boolean,
@@ -208,6 +236,8 @@ private fun HeyComputerRoot(
     onConsumeOpenConversations: () -> Unit,
     pendingFocusSearch: Boolean,
     onConsumeFocusSearch: () -> Unit,
+    pendingPairWatch: Boolean,
+    onConsumePairWatch: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -216,6 +246,7 @@ private fun HeyComputerRoot(
     val enrollmentState by container.repository.enrollmentState.collectAsStateWithLifecycle()
     val connectionState by container.repository.connectionState.collectAsStateWithLifecycle()
     val pairingState by pairing.state.collectAsStateWithLifecycle()
+    val watchPairingState by watchPairing.state.collectAsStateWithLifecycle()
 
     var hasMicPermission by remember { mutableStateOf(hasRecordAudioPermission(context)) }
     var isDefaultAssistant by remember { mutableStateOf(isHeyComputerDefaultAssistant(context)) }
@@ -302,9 +333,18 @@ private fun HeyComputerRoot(
         pendingOpenActiveTurn,
         pendingOpenConversations,
         pendingFocusSearch,
+        pendingPairWatch,
     ) {
         if (!isLoaded) return@LaunchedEffect
-        if (pendingOpenActiveTurn) {
+        if (pendingPairWatch) {
+            route = MainRoute.Setup
+            onConsumePairWatch()
+            scanQrCode(
+                context = context,
+                onText = watchPairing::open,
+                onUnavailable = {},
+            )
+        } else if (pendingOpenActiveTurn) {
             val targetConversationId = if (pendingConversationId >= 0L) {
                 pendingConversationId
             } else {
@@ -417,6 +457,7 @@ private fun HeyComputerRoot(
                 },
                 onRefreshReadiness = refreshReadiness,
                 onPairingCode = pairing::open,
+                onWatchPairingCode = watchPairing::open,
                 updateStatus = container.appUpdater?.status?.collectAsStateWithLifecycle()?.value,
                 onUpdateNow = {
                     // Outlives this screen: Android may ask the user on top of it.
@@ -433,6 +474,12 @@ private fun HeyComputerRoot(
             enrollmentState = enrollmentState,
             onConfirm = pairing::enroll,
             onDismiss = pairing::dismiss,
+        )
+        WatchPairingDialog(
+            state = watchPairingState,
+            onSend = watchPairing::sendTo,
+            onRefresh = watchPairing::refreshWatches,
+            onDismiss = watchPairing::dismiss,
         )
     }
 }

@@ -155,7 +155,9 @@
         (lib.fileset.maybeMissing (root + "/android/.idea"))
         (lib.fileset.maybeMissing (root + "/android/.kotlin"))
         (lib.fileset.maybeMissing (root + "/android/build"))
+        (lib.fileset.maybeMissing (root + "/android/core/build"))
         (lib.fileset.maybeMissing (root + "/android/app/build"))
+        (lib.fileset.maybeMissing (root + "/android/wear/build"))
         (lib.fileset.maybeMissing (root + "/android/local.properties"))
         (lib.fileset.maybeMissing (root + "/android/deps.json"))
         # Built by `jniLibs`.
@@ -171,6 +173,28 @@
     inherit root;
     fileset = root + "/docs/openapi.json";
   };
+
+  gradleInitScript = pkgs.writeText "empty-init-script.gradle" "";
+
+  gradleEnv = {
+    JAVA_HOME = "${jdk}";
+    ANDROID_HOME = androidSdkBuildRoot;
+    ANDROID_SDK_ROOT = androidSdkBuildRoot;
+    NO_PROXY = "127.0.0.1,localhost";
+    no_proxy = "127.0.0.1,localhost";
+  };
+
+  gradleFlags = [
+    "-Dorg.gradle.java.home=${jdk}"
+    "-Dorg.gradle.java.installations.auto-detect=false"
+    "-Dorg.gradle.java.installations.auto-download=false"
+    "-Dorg.gradle.java.installations.paths=${jdk}"
+    "-Pandroid.aapt2FromMavenOverride=${aapt2BuildPath}"
+    "-Pandroid.builder.sdkDownload=false"
+    "-Pkotlin.compiler.execution.strategy=in-process"
+    "--no-configuration-cache"
+    "-Dhc.openapi.path=${openapiJson}/docs/openapi.json"
+  ];
 
   apk = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
     pname = "hey-computer-android";
@@ -189,32 +213,14 @@
       silent = false;
     };
 
-    gradleInitScript = pkgs.writeText "empty-init-script.gradle" "";
-    gradleBuildTask = "assembleDebug";
-    gradleCheckTask = "testDebugUnitTest";
+    inherit gradleInitScript gradleFlags;
+    gradleBuildTask = ":app:assembleDebug";
+    gradleCheckTask = ":core:testDebugUnitTest :app:testDebugUnitTest";
     doCheck = true;
-    # `deps.json` serves the release build as well.
-    gradleUpdateTask = "assembleDebug assembleRelease ${finalAttrs.gradleCheckTask}";
+    # `deps.json` serves the release and Wear builds as well.
+    gradleUpdateTask = ":core:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:testDebugUnitTest :wear:assembleDebug :wear:assembleRelease :wear:testDebugUnitTest";
 
-    env = {
-      JAVA_HOME = "${jdk}";
-      ANDROID_HOME = androidSdkBuildRoot;
-      ANDROID_SDK_ROOT = androidSdkBuildRoot;
-      NO_PROXY = "127.0.0.1,localhost";
-      no_proxy = "127.0.0.1,localhost";
-    };
-
-    gradleFlags = [
-      "-Dorg.gradle.java.home=${jdk}"
-      "-Dorg.gradle.java.installations.auto-detect=false"
-      "-Dorg.gradle.java.installations.auto-download=false"
-      "-Dorg.gradle.java.installations.paths=${jdk}"
-      "-Pandroid.aapt2FromMavenOverride=${aapt2BuildPath}"
-      "-Pandroid.builder.sdkDownload=false"
-      "-Pkotlin.compiler.execution.strategy=in-process"
-      "--no-configuration-cache"
-      "-Dhc.openapi.path=${openapiJson}/docs/openapi.json"
-    ];
+    env = gradleEnv;
 
     preConfigure = ''
       unset XDG_DATA_HOME HC_ANDROID_KEYSTORE HC_ANDROID_KEYSTORE_PASS_FILE
@@ -224,10 +230,10 @@
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
       # In git links to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/resources/turn.json app/src/main/resources/copy.json
+      rm app/src/main/assets/fonts/Euler-Math.otf core/src/main/resources/turn.json core/src/main/resources/copy.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
-      cp --no-preserve=mode ${turnLook} app/src/main/resources/turn.json
-      cp --no-preserve=mode ${sharedCopy} app/src/main/resources/copy.json
+      cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
+      cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
     '';
 
     installPhase = ''
@@ -258,7 +264,7 @@
     "mkAndroidRelease: appLinkHost must be a lower-case host name without scheme, port or path, not '${appLinkHost}'";
       apk.overrideAttrs (old: {
         pname = "hey-computer-android-release";
-        gradleBuildTask = "assembleRelease";
+        gradleBuildTask = ":app:assembleRelease";
         gradleFlags = old.gradleFlags ++ ["-PhcAppLinkHost=${appLinkHost}"];
         doCheck = false;
         installPhase = ''
@@ -269,6 +275,56 @@
         # A server that serves this APK must not receive the SDK with it.
         allowedReferences = [];
       });
+
+  wearApk = pkgs.stdenvNoCC.mkDerivation {
+    pname = "hey-computer-wear";
+    version = "0.1.0";
+    src = androidSrc;
+
+    nativeBuildInputs = [
+      gradle
+      jdk
+      androidSdkBuild
+    ];
+
+    inherit (apk) mitmCache;
+    inherit gradleInitScript gradleFlags;
+    gradleBuildTask = ":wear:assembleDebug";
+    gradleCheckTask = ":core:testDebugUnitTest :wear:testDebugUnitTest";
+    doCheck = true;
+
+    env = gradleEnv;
+
+    preConfigure = ''
+      unset XDG_DATA_HOME HC_ANDROID_KEYSTORE HC_ANDROID_KEYSTORE_PASS_FILE
+      export HOME="$TMPDIR/home"
+      export ANDROID_USER_HOME="$TMPDIR/android-home"
+      mkdir -p "$HOME" "$ANDROID_USER_HOME"
+
+      rm core/src/main/resources/turn.json core/src/main/resources/copy.json
+      cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
+      cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      install -Dm644 wear/build/outputs/apk/debug/wear-debug.apk "$out/hey-computer-wear-debug.apk"
+      runHook postInstall
+    '';
+
+    dontFixup = true;
+
+    meta = with lib; {
+      description = "Wear OS companion app prototype for Hey Computer";
+      homepage = "https://github.com/m4r1vs/hey-computer";
+      license = licenses.mit;
+      platforms = ["x86_64-linux" "aarch64-darwin"];
+      sourceProvenance = with sourceTypes; [
+        fromSource
+        binaryBytecode
+      ];
+    };
+  };
 
   normalizeAndroidHome = ''
     if [ -z "''${ANDROID_USER_HOME:-}" ]; then
@@ -464,91 +520,105 @@
     '';
   };
 
-  install = pkgs.writeShellApplication {
-    name = "android-install";
-    runtimeInputs = [
-      sign
-      androidSdkBuild
-      pkgs.coreutils
-      pkgs.gnugrep
-      pkgs.gawk
-    ];
-    text = ''
-      export PATH="${androidSdkBuildRoot}/platform-tools:$PATH"
+  mkInstall = {
+    name,
+    defaultApk,
+  }:
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        sign
+        androidSdkBuild
+        pkgs.coreutils
+        pkgs.gnugrep
+        pkgs.gawk
+      ];
+      text = ''
+        export PATH="${androidSdkBuildRoot}/platform-tools:$PATH"
 
-      SERIAL="''${ANDROID_SERIAL:-}"
-      REINSTALL=0
-      IN_APK=""
+        SERIAL="''${ANDROID_SERIAL:-}"
+        REINSTALL=0
+        IN_APK=""
 
-      while [ $# -gt 0 ]; do
-        case "$1" in
-          -s)
-            if [ $# -lt 2 ]; then
-              echo "Error: -s requires a device serial" >&2
-              exit 1
-            fi
-            SERIAL="$2"
-            shift 2
-            ;;
-          --reinstall)
-            REINSTALL=1
-            shift
-            ;;
-          -h|--help)
-            echo "Usage: android-install [-s <serial>] [--reinstall] [apk-path]"
-            exit 0
-            ;;
-          *)
-            IN_APK="$1"
-            shift
-            ;;
-        esac
-      done
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            -s)
+              if [ $# -lt 2 ]; then
+                echo "Error: -s requires a device serial" >&2
+                exit 1
+              fi
+              SERIAL="$2"
+              shift 2
+              ;;
+            --reinstall)
+              REINSTALL=1
+              shift
+              ;;
+            -h|--help)
+              echo "Usage: ${name} [-s <serial>] [--reinstall] [apk-path]"
+              exit 0
+              ;;
+            *)
+              IN_APK="$1"
+              shift
+              ;;
+          esac
+        done
 
-      if [ -z "$SERIAL" ]; then
-        DEVICES_OUTPUT="$(adb devices -l | awk 'NR > 1 && $2 == "device"')"
-        if [ -z "$DEVICES_OUTPUT" ]; then
-          echo "Error: no online ADB devices found." >&2
-          exit 1
-        fi
-        DEVICE_COUNT="$(printf '%s\n' "$DEVICES_OUTPUT" | wc -l)"
-        if [ "$DEVICE_COUNT" -eq 1 ]; then
-          SERIAL="$(printf '%s\n' "$DEVICES_OUTPUT" | awk '{print $1}')"
-        else
-          UNIQUE_MODELS="$(printf '%s\n' "$DEVICES_OUTPUT" | sed -n 's/.*\(model:[^ ]* device:[^ ]*\).*/\1/p' | sort -u | wc -l)"
-          if [ "$UNIQUE_MODELS" -eq 1 ]; then
-            IP_SERIAL="$(printf '%s\n' "$DEVICES_OUTPUT" | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ {print $1; exit}')"
-            if [ -n "$IP_SERIAL" ]; then
-              SERIAL="$IP_SERIAL"
-            else
-              SERIAL="$(printf '%s\n' "$DEVICES_OUTPUT" | awk 'NR==1 {print $1}')"
-            fi
-          else
-            echo "Error: multiple distinct ADB devices found; specify one with -s <serial>:" >&2
-            printf '%s\n' "$DEVICES_OUTPUT" >&2
+        if [ -z "$SERIAL" ]; then
+          DEVICES_OUTPUT="$(adb devices -l | awk 'NR > 1 && $2 == "device"')"
+          if [ -z "$DEVICES_OUTPUT" ]; then
+            echo "Error: no online ADB devices found." >&2
             exit 1
           fi
+          DEVICE_COUNT="$(printf '%s\n' "$DEVICES_OUTPUT" | wc -l)"
+          if [ "$DEVICE_COUNT" -eq 1 ]; then
+            SERIAL="$(printf '%s\n' "$DEVICES_OUTPUT" | awk '{print $1}')"
+          else
+            UNIQUE_MODELS="$(printf '%s\n' "$DEVICES_OUTPUT" | sed -n 's/.*\(model:[^ ]* device:[^ ]*\).*/\1/p' | sort -u | wc -l)"
+            if [ "$UNIQUE_MODELS" -eq 1 ]; then
+              IP_SERIAL="$(printf '%s\n' "$DEVICES_OUTPUT" | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ {print $1; exit}')"
+              if [ -n "$IP_SERIAL" ]; then
+                SERIAL="$IP_SERIAL"
+              else
+                SERIAL="$(printf '%s\n' "$DEVICES_OUTPUT" | awk 'NR==1 {print $1}')"
+              fi
+            else
+              echo "Error: multiple distinct ADB devices found; specify one with -s <serial>:" >&2
+              printf '%s\n' "$DEVICES_OUTPUT" >&2
+              exit 1
+            fi
+          fi
         fi
-      fi
 
-      TMP_DIR="$(mktemp -d)"
-      trap 'rm -rf "$TMP_DIR"' EXIT
-      SIGNED_APK="$TMP_DIR/hey-computer-signed.apk"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        SIGNED_APK="$TMP_DIR/hey-computer-signed.apk"
 
-      if [ -n "$IN_APK" ]; then
-        android-sign "$IN_APK" "$SIGNED_APK"
-      else
-        android-sign "${apk}/hey-computer-debug.apk" "$SIGNED_APK"
-      fi
+        if [ -n "$IN_APK" ]; then
+          android-sign "$IN_APK" "$SIGNED_APK"
+        else
+          android-sign "${defaultApk}" "$SIGNED_APK"
+        fi
 
-      echo "Target device: $SERIAL"
-      if [ "$REINSTALL" -eq 1 ]; then
-        adb -s "$SERIAL" uninstall io.github.m4r1vs.heycomputer || true
-      fi
-      # By default adb reports success while it still streams the APK. If the connection drops then,
-      # Android removes the app together with its data.
-      adb -s "$SERIAL" install --no-streaming -r "$SIGNED_APK"
-    '';
+        echo "Target device: $SERIAL"
+        if [ "$REINSTALL" -eq 1 ]; then
+          adb -s "$SERIAL" uninstall io.github.m4r1vs.heycomputer || true
+        fi
+        # By default adb reports success while it still streams the APK. If the connection drops then,
+        # Android removes the app together with its data.
+        adb -s "$SERIAL" install --no-streaming -r "$SIGNED_APK"
+      '';
+    };
+
+  install = mkInstall {
+    name = "android-install";
+    defaultApk = "${apk}/hey-computer-debug.apk";
+  };
+
+  wearInstall = mkInstall {
+    name = "wear-install";
+    defaultApk = "${wearApk}/hey-computer-wear-debug.apk";
   };
 
   devShell = pkgs.mkShell {
@@ -563,6 +633,7 @@
         keystoreInit
         sign
         install
+        wearInstall
       ]
       ++ lib.optionals (isx86_64 || isDarwin) [
         avdCreate
@@ -584,9 +655,9 @@
       echo "  JAVA_HOME:    $JAVA_HOME"
       echo "  ANDROID_HOME: $ANDROID_HOME"
       echo "  SDK API:      ${platformVersion} (build-tools ${buildToolsVersion}, ${systemImageType}/${abiVersion})"
-      echo "  Signing:      android-keystore-init, android-sign, android-install"
+      echo "  Signing:      android-keystore-init, android-sign, android-install, wear-install"
     '';
   };
 in {
-  inherit apk mkRelease jniLibs avdCreate emulator keystoreInit sign install devShell;
+  inherit apk wearApk mkRelease jniLibs avdCreate emulator keystoreInit sign install wearInstall devShell;
 }

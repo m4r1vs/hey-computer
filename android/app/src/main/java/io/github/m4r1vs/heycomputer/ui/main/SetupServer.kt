@@ -131,6 +131,7 @@ internal fun LookaheadScope.SetupServer(
     isExpanded: Boolean,
     onExpanded: (Boolean) -> Unit,
     onScan: () -> Unit,
+    onScanForWatch: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var asksToUnenroll by remember { mutableStateOf(false) }
@@ -182,6 +183,7 @@ internal fun LookaheadScope.SetupServer(
                 ActionButton("Test Connection", ServerActions.Action.TEST, actions, actions::test)
                 ActionButton("Renew Cert Now", ServerActions.Action.RENEW, actions, actions::renew)
                 FilledTonalButton(onClick = onScan, shapes = ButtonDefaults.shapes()) { Text("Scan QR code") }
+                FilledTonalButton(onClick = onScanForWatch, shapes = ButtonDefaults.shapes()) { Text("Pair Watch") }
             }
             actions.result?.let {
                 StatusBanner(it.text, it.isError, Modifier.semantics { liveRegion = LiveRegionMode.Polite })

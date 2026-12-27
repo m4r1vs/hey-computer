@@ -1410,30 +1410,35 @@
     stripEl.replaceChildren.apply(stripEl, nodes);
   }
 
-  function mountWidgetSafe(widgetsWrap, widget) {
-    if (!widgetsWrap || !widget || !window.HCWidgets) return;
-    if (typeof window.HCWidgets.renderWidget !== "function") return;
-    try {
-      const node = window.HCWidgets.renderWidget(widget);
-      if (node) widgetsWrap.appendChild(node);
-    } catch (err) {
-      const message = err && err.message ? String(err.message) : String(err);
-      widgetsWrap.appendChild(HCTurn.createNotice("failed", "Widget render error", message));
-      hostPost({
-        type: "widget_error",
-        kind: "render_error",
-        message: message,
-        widgetKind: String(widget.kind || widget.type || "")
-      });
+  function handleWidgetRenderError(widget, err, container) {
+    const message = err && err.message ? String(err.message) : String(err);
+    if (container) {
+      container.appendChild(HCTurn.createNotice("failed", "Widget render error", message));
     }
+    hostPost({
+      type: "widget_error",
+      kind: "render_error",
+      message: message,
+      widgetKind: String((widget && (widget.kind || widget.type)) || "")
+    });
   }
 
-  function renderWidgetsIntoWrap(widgetsWrap, widgets) {
+  function renderWidgetsIntoTurn(bodyEl, widgetsWrap, widgets) {
+    if (!window.HCWidgets) return;
+    if (typeof window.HCWidgets.mountTurnWidgets === "function") {
+      window.HCWidgets.mountTurnWidgets(bodyEl, widgetsWrap, widgets, handleWidgetRenderError);
+      return;
+    }
     if (!widgetsWrap) return;
     widgetsWrap.replaceChildren();
     if (!Array.isArray(widgets) || widgets.length === 0) return;
     widgets.forEach(function (w) {
-      mountWidgetSafe(widgetsWrap, w);
+      try {
+        const node = window.HCWidgets.renderWidget(w);
+        if (node) widgetsWrap.appendChild(node);
+      } catch (err) {
+        handleWidgetRenderError(w, err, widgetsWrap);
+      }
     });
   }
 
@@ -1538,9 +1543,9 @@
     renderTurnBanners(bannersSlot, turn, isStreaming);
     article.appendChild(bannersSlot);
 
-    // Widgets
+    // Widgets (inline `.widget-slot` markers first, unplaced cards below)
     const widgetsWrap = el("div", "turn-widgets");
-    renderWidgetsIntoWrap(widgetsWrap, turn.widgets);
+    renderWidgetsIntoTurn(body, widgetsWrap, turn.widgets);
     article.appendChild(widgetsWrap);
 
     // Queued Inbox Prompts
@@ -1953,7 +1958,7 @@
       }
 
       t.widgets = snapTurn.widgets;
-      renderWidgetsIntoWrap(activeStreamRef.refs.widgetsWrap, t.widgets);
+      renderWidgetsIntoTurn(activeStreamRef.refs.body, activeStreamRef.refs.widgetsWrap, t.widgets);
       activeStreamRef.refs.progress.setNotes(t.statusNotes);
       renderTurnQuestion(activeStreamRef.refs.questionWrap, t);
       renderTurnQueuedInbox(activeStreamRef.refs.queuedWrap, t.queuedMessages);
@@ -2288,6 +2293,13 @@
         const shouldFollow = isNearBottom(NEAR_BOTTOM_THRESHOLD_PX);
         setBodySanitizedHtml(ref.refs.body, ref.pendingHtml, ref.pendingMarkdown);
         hydrateTurnContent(ref.refs.body, ref.turn.id, ref.turn.turnId);
+        if (
+          Array.isArray(ref.turn.widgets) &&
+          ref.turn.widgets.length > 0 &&
+          ref.refs.body.querySelector(".widget-slot")
+        ) {
+          renderWidgetsIntoTurn(ref.refs.body, ref.refs.widgetsWrap, ref.turn.widgets);
+        }
         if (shouldFollow) {
           scrollToDocumentBottom("auto");
         }
@@ -2302,11 +2314,14 @@
     const shouldFollow = isNearBottom(NEAR_BOTTOM_THRESHOLD_PX);
     if (Array.isArray(ev.widgets)) {
       activeStreamRef.turn.widgets = ev.widgets.slice();
-      renderWidgetsIntoWrap(activeStreamRef.refs.widgetsWrap, activeStreamRef.turn.widgets);
     } else if (ev.widget) {
       activeStreamRef.turn.widgets.push(ev.widget);
-      mountWidgetSafe(activeStreamRef.refs.widgetsWrap, ev.widget);
     }
+    renderWidgetsIntoTurn(
+      activeStreamRef.refs.body,
+      activeStreamRef.refs.widgetsWrap,
+      activeStreamRef.turn.widgets
+    );
     updateActivatedDayPlanDates(null, false);
     if (shouldFollow) {
       scrollToDocumentBottom("auto");

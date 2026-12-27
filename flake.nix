@@ -544,6 +544,7 @@
         default = mkPackage pkgs;
         icons = mkIcons pkgs;
         android = android.apk;
+        wear = android.wearApk;
         android-jnilibs = android.jniLibs;
       }
       // pkgs.lib.optionalAttrs isLinux {
@@ -580,6 +581,11 @@
           type = "app";
           program = "${android.install}/bin/android-install";
           meta.description = "Sign and install the Android APK onto a connected ADB device";
+        };
+        wear-install = {
+          type = "app";
+          program = "${android.wearInstall}/bin/wear-install";
+          meta.description = "Sign and install the Wear OS APK onto a connected ADB device";
         };
       }
       // pkgs.lib.optionalAttrs (isDarwin || isx86_64) {

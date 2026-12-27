@@ -1012,9 +1012,19 @@ pub fn format_day_plan_draft_reply_prompt(payload: &Value) -> String {
     let summary = str_field("summary", "summary");
     let quote = str_field("quote", "quote");
 
-    let mut out = String::from(
-        "Draft a concise, ready-to-send reply for this open-loop nudge from today's Day Plan.\n\n",
-    );
+    let is_outreach = kind.eq_ignore_ascii_case("outreach")
+        || kind.eq_ignore_ascii_case("check_in")
+        || kind.eq_ignore_ascii_case("proactive");
+    let is_followup =
+        kind.eq_ignore_ascii_case("follow_up") || kind.eq_ignore_ascii_case("followup");
+
+    let mut out = String::from(if is_outreach {
+        "Draft a concise, ready-to-send message for this outreach nudge from today's Day Plan.\n\n"
+    } else if is_followup {
+        "Draft a concise, ready-to-send follow-up message for this thread from today's Day Plan.\n\n"
+    } else {
+        "Draft a concise, ready-to-send reply for this open-loop nudge from today's Day Plan.\n\n"
+    });
     out.push_str(&format!(
         "- **Sender:** {}\n",
         if sender.is_empty() {
@@ -1036,6 +1046,12 @@ pub fn format_day_plan_draft_reply_prompt(payload: &Value) -> String {
     if !kind.is_empty() {
         let label = if kind.eq_ignore_ascii_case("promised_followup") {
             "Promised follow-up"
+        } else if is_followup {
+            "Follow up"
+        } else if is_outreach {
+            "Reach out"
+        } else if kind.eq_ignore_ascii_case("urgent") {
+            "Urgent"
         } else {
             &kind
         };
@@ -1911,6 +1927,24 @@ mod tests {
         }));
         assert!(draft.contains("**Sender:** Robin"));
         assert!(loader::is_synthetic_system_prompt(&draft));
+
+        let outreach = format_day_plan_draft_reply_prompt(&json!({
+            "sender": "Markus",
+            "channel": "WhatsApp",
+            "kind": "outreach",
+            "summary": "Wish Merry Christmas"
+        }));
+        assert!(outreach.contains("outreach nudge"));
+        assert!(outreach.contains("**Status:** Reach out"));
+
+        let followup = format_day_plan_draft_reply_prompt(&json!({
+            "sender": "Raheel",
+            "channel": "Slack",
+            "kind": "follow_up",
+            "summary": "No answer yet on Jan demo slot"
+        }));
+        assert!(followup.contains("follow-up message"));
+        assert!(followup.contains("**Status:** Follow up"));
 
         let confirm = format_day_plan_confirm_prompt(
             &json!({

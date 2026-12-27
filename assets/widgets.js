@@ -1,6 +1,6 @@
 /* ==========================================================================
    Hey Computer — Calm, Low-Clutter Structured MCP & show_widget Renderers (v2)
-   Exports: window.HCWidgets = { renderWidget(widget) }
+   Exports: window.HCWidgets = { renderWidget(widget), mountTurnWidgets(...) }
    ========================================================================== */
 
 (function () {
@@ -1433,6 +1433,15 @@
     ) {
       return { key: "promised_followup", label: "Promised follow-up" };
     }
+    if (lower === "follow_up" || lower === "followup" || lower === "follow-up") {
+      return { key: "follow_up", label: "Follow up" };
+    }
+    if (lower === "outreach" || lower === "check_in" || lower === "check-in" || lower === "proactive") {
+      return { key: "outreach", label: "Reach out" };
+    }
+    if (lower === "urgent") {
+      return { key: "urgent", label: "Urgent" };
+    }
     return { key: "unanswered", label: "Unanswered" };
   }
 
@@ -1567,9 +1576,16 @@
       };
     });
 
+    const hasActivatablePlan =
+      tasks.length > 0 ||
+      calendarBlocks.length > 0 ||
+      Boolean(dailyNote) ||
+      Boolean(preDailySync) ||
+      checkins.length > 0;
+
     const shell = buildWidgetShell(widget, "");
     shell.card.dataset.widgetId = widgetId;
-    if (planDate) shell.card.dataset.dayPlanDate = planDate;
+    if (planDate && hasActivatablePlan) shell.card.dataset.dayPlanDate = planDate;
 
     /* Header left: title + mode pill */
     const titleWrap = el("div", "dp-header-left");
@@ -1632,8 +1648,12 @@
       headerCounter.textContent = text;
       footerSummary.textContent = text || "No items selected";
       if (sectionCounters.nudges) {
-        const c = replyNudges.filter(function (n) { return n.selected; }).length;
-        sectionCounters.nudges.textContent = c + "/" + replyNudges.length;
+        if (hasActivatablePlan) {
+          const c = replyNudges.filter(function (n) { return n.selected; }).length;
+          sectionCounters.nudges.textContent = c + "/" + replyNudges.length;
+        } else {
+          sectionCounters.nudges.textContent = String(replyNudges.length);
+        }
       }
       if (sectionCounters.tasks) {
         const c = tasks.filter(function (t) { return t.selected; }).length;
@@ -1662,18 +1682,22 @@
     if (replyNudges.length > 0) {
       const sec = makeSection("Reply Nudges", "nudges");
       replyNudges.forEach(function (nudge) {
-        const row = el("div", "w-row dp-row dp-nudge-row" + (nudge.selected ? "" : " is-skipped"));
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.className = "dp-checkbox";
-        cb.checked = nudge.selected;
-        cb.setAttribute("aria-label", "Include reply nudge for " + nudge.sender);
-        cb.addEventListener("change", function () {
-          nudge.selected = cb.checked;
-          row.classList.toggle("is-skipped", !nudge.selected);
-          refreshCounts();
-        });
-        allCheckboxes.push(cb);
+        const skipped = hasActivatablePlan && !nudge.selected;
+        const row = el("div", "w-row dp-row dp-nudge-row" + (skipped ? " is-skipped" : ""));
+        let cb = null;
+        if (hasActivatablePlan) {
+          cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "dp-checkbox";
+          cb.checked = nudge.selected;
+          cb.setAttribute("aria-label", "Include reply nudge for " + nudge.sender);
+          cb.addEventListener("change", function () {
+            nudge.selected = cb.checked;
+            row.classList.toggle("is-skipped", !nudge.selected);
+            refreshCounts();
+          });
+          allCheckboxes.push(cb);
+        }
 
         const content = el("div", "dp-row-main");
         const top = el("div", "dp-nudge-top");
@@ -1697,9 +1721,13 @@
         kindPill.dataset.kind = kindInfo.key;
         meta.appendChild(kindPill);
 
-        const draftBtn = el("button", "w-btn dp-draft-btn", "Draft Reply");
+        const draftLabel =
+          kindInfo.key === "outreach" || kindInfo.key === "follow_up"
+            ? "Draft Message"
+            : "Draft Reply";
+        const draftBtn = el("button", "w-btn dp-draft-btn", draftLabel);
         draftBtn.type = "button";
-        draftBtn.title = "Draft a read-only reply via fast profile (never auto-sends)";
+        draftBtn.title = "Draft a read-only message via fast profile (never auto-sends)";
         draftBtn.addEventListener("click", function () {
           const prevLabel = draftBtn.textContent;
           draftBtn.textContent = "Drafting…";
@@ -1734,7 +1762,7 @@
           content.appendChild(el("div", "dp-nudge-quote", "“" + nudge.quote + "”"));
         }
 
-        row.appendChild(cb);
+        if (cb) row.appendChild(cb);
         row.appendChild(content);
         sec.appendChild(row);
       });
@@ -1855,8 +1883,8 @@
       shell.body.appendChild(sec);
     }
 
-    /* Section 4: Daily Setup & Dynamic Check-ins */
-    if (dailyNote || preDailySync || checkins.length > 0 || isDayOff) {
+    /* Section 4: Daily Setup & Dynamic Check-ins (omitted when unused) */
+    if (dailyNote || preDailySync || checkins.length > 0) {
       const sec = makeSection("Daily Setup & Check-ins", null);
 
       if (dailyNote) {
@@ -1941,16 +1969,14 @@
         sec.appendChild(row);
       });
 
-      if (isDayOff && checkins.length === 0) {
-        sec.appendChild(
-          el("div", "dp-empty-note", "No reassessment check-ins scheduled by default on days off.")
-        );
-      }
-
       shell.body.appendChild(sec);
     }
 
     refreshCounts();
+
+    if (!hasActivatablePlan) {
+      return shell.card;
+    }
 
     /* Footer */
     const footer = el("footer", "widget-footer dp-footer");
@@ -2261,7 +2287,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     6c. album_of_the_day — Bandcamp Album of the Day + Instant Play/Spin
+     6c. album_of_the_day — Bandcamp Album of the Day + Instant Play
      ------------------------------------------------------------------------ */
   function aotdSafeHttpUrl(raw) {
     const s = raw ? String(raw).trim() : "";
@@ -2291,8 +2317,7 @@
     const footer = el("footer", "widget-footer aotd-footer");
     shell.card.appendChild(footer);
 
-    let currentData = Object.assign({}, data && typeof data === "object" ? data : {});
-    let isSpinning = false;
+    const currentData = Object.assign({}, data && typeof data === "object" ? data : {});
     let isPlaying = false;
     let playedRecently = false;
     let playResetTimer = null;
@@ -2310,7 +2335,6 @@
       const album = String(currentData.album || currentData.title || "Album of the Day");
       const genre = String(currentData.genre || "").trim();
       const location = String(currentData.location || "").trim();
-      const published = String(currentData.published || "").trim();
       const pitch = String(currentData.pitch || "").trim();
       const bandcampUrl = aotdSafeHttpUrl(currentData.bandcampUrl || currentData.bandcamp_url);
       const reviewUrl = aotdSafeHttpUrl(currentData.reviewUrl || currentData.review_url);
@@ -2326,9 +2350,6 @@
       if (genre) {
         shell.headerRight.appendChild(el("span", "w-pill", genre));
       }
-      shell.headerRight.appendChild(
-        el("span", "w-muted", published ? "Bandcamp Daily · " + published : "Bandcamp Daily")
-      );
 
       shell.body.textContent = "";
       const bodyGrid = el("div", "aotd-body");
@@ -2374,29 +2395,10 @@
       if (reviewUrl) addExternalLink(links, reviewUrl, "Review ↗");
       if (spotifyUrl && canPlaySpotify) {
         addExternalLink(links, spotifyUrl, "Spotify ↗");
-      } else {
-        links.appendChild(el("span", "w-pill", "Bandcamp-only"));
       }
       footer.appendChild(links);
 
       const actions = el("div", "aotd-actions");
-      const spinBtn = el(
-        "button",
-        "w-btn",
-        isSpinning ? "Spinning…" : "↻ Spin Another"
-      );
-      spinBtn.type = "button";
-      spinBtn.disabled = isSpinning || isPlaying;
-      spinBtn.addEventListener("click", function () {
-        if (isSpinning || isPlaying) return;
-        isSpinning = true;
-        playedRecently = false;
-        renderCardContent();
-        emitWidgetAction("album_of_the_day", "spin_another", {
-          widgetId: widgetId || null
-        });
-      });
-      actions.appendChild(spinBtn);
 
       if (canPlaySpotify) {
         const playLabel = isPlaying
@@ -2404,9 +2406,9 @@
           : (playedRecently ? "Playing ✓" : "▶ Play on Spotify");
         const playBtn = el("button", "w-btn w-btn-primary", playLabel);
         playBtn.type = "button";
-        playBtn.disabled = isSpinning || isPlaying;
+        playBtn.disabled = isPlaying;
         playBtn.addEventListener("click", function () {
-          if (isSpinning || isPlaying) return;
+          if (isPlaying) return;
           isPlaying = true;
           playedRecently = false;
           renderCardContent();
@@ -2451,13 +2453,6 @@
             if (shell.card.isConnected) renderCardContent();
           }, 2500);
         }
-      } else if (d.action === "spin_another") {
-        isSpinning = false;
-        if (d.ok !== false && d.album && typeof d.album === "object") {
-          currentData = Object.assign({}, d.album);
-          playedRecently = false;
-        }
-        renderCardContent();
       }
     });
 
@@ -3012,8 +3007,72 @@
     }
   }
 
+  function mountTurnWidgets(bodyEl, widgetsWrap, widgets, onError) {
+    const slots = bodyEl
+      ? Array.prototype.slice.call(bodyEl.querySelectorAll(".widget-slot[data-widget-slot]"))
+      : [];
+    slots.forEach(function (slot) {
+      slot.replaceChildren();
+      slot.classList.remove("is-filled");
+    });
+    if (widgetsWrap) {
+      widgetsWrap.replaceChildren();
+    }
+    if (!Array.isArray(widgets) || widgets.length === 0) return;
+
+    const claimed = new Set();
+    function claimSlotFor(widget) {
+      const wId = widget && widget.id ? String(widget.id).trim().toLowerCase() : "";
+      const wKind = widget && (widget.kind || widget.type)
+        ? String(widget.kind || widget.type).trim().toLowerCase()
+        : "";
+      if (wId) {
+        for (let i = 0; i < slots.length; i++) {
+          if (claimed.has(slots[i])) continue;
+          const ref = String(slots[i].getAttribute("data-widget-slot") || "").trim().toLowerCase();
+          if (ref === wId) {
+            claimed.add(slots[i]);
+            return slots[i];
+          }
+        }
+      }
+      if (wKind) {
+        for (let i = 0; i < slots.length; i++) {
+          if (claimed.has(slots[i])) continue;
+          const ref = String(slots[i].getAttribute("data-widget-slot") || "").trim().toLowerCase();
+          if (ref === wKind) {
+            claimed.add(slots[i]);
+            return slots[i];
+          }
+        }
+      }
+      return null;
+    }
+
+    widgets.forEach(function (w) {
+      if (!w) return;
+      const slot = claimSlotFor(w);
+      const container = slot || widgetsWrap;
+      if (!container) return;
+      try {
+        const node = renderWidget(w);
+        if (node) {
+          container.appendChild(node);
+          if (slot) slot.classList.add("is-filled");
+        }
+      } catch (err) {
+        if (typeof onError === "function") {
+          onError(w, err, container);
+        } else {
+          console.error("[hc-widgets] failed to render widget", err);
+        }
+      }
+    });
+  }
+
   window.HCWidgets = {
     renderWidget: renderWidget,
+    mountTurnWidgets: mountTurnWidgets,
     getActiveDayPlanDelta: getActiveDayPlanDelta,
     syncDayPlanStates: syncDayPlanStates
   };

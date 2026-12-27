@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hey Computer</string>
+    <string name="open_on_phone">Open on Phone</string>
+    <string name="opened_on_phone">Opened on phone</string>
+    <string name="phone_unreachable">Phone unreachable</string>
+    <string name="rich_answer_hint">Formatted answer</string>
+    <string name="notification_channel_connection_name">Background connection</string>
+    <string name="notification_channel_connection_desc">Keeps the watch connected to Computer for live notifications.</string>
+    <string name="notification_channel_live_name">Live Computer activity</string>
+    <string name="notification_channel_live_desc">Shows live progress while Computer works on a request.</string>
+    <string name="notification_channel_completed_name">Replies &amp; notifications</string>
+    <string name="notification_channel_completed_desc">Alerts for answers, questions, and scheduled briefs.</string>
+</resources>

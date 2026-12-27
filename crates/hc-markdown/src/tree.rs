@@ -207,6 +207,7 @@ impl<'a> Builder<'a> {
                         return None;
                     }
                 }
+                Piece::WidgetSlot { .. } => continue,
                 _ => return Some(piece),
             }
         }

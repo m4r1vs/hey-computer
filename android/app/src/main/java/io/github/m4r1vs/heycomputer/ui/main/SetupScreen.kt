@@ -104,6 +104,7 @@ fun SetupScreen(
     onRequestNotificationPermission: () -> Unit,
     onRefreshReadiness: () -> Unit,
     onPairingCode: (String) -> Unit,
+    onWatchPairingCode: (String) -> Unit = {},
     updateStatus: UpdateStatus?,
     onUpdateNow: () -> Unit,
 ) {
@@ -179,6 +180,11 @@ fun SetupScreen(
                 isManual = true
             },
         )
+    }
+
+    val scanForWatch: () -> Unit = {
+        isScannerUnavailable = false
+        scanQrCode(context, onText = onWatchPairingCode, onUnavailable = { isScannerUnavailable = true })
     }
 
     val actions = CheckActions(
@@ -316,6 +322,7 @@ fun SetupScreen(
                         if (it) scope.launch { scroll.followEnd() }
                     },
                     onScan = scan,
+                    onScanForWatch = scanForWatch,
                 )
                 Spacer(Modifier.height(24.dp).navigationBarsPadding())
             }

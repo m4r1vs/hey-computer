@@ -9,7 +9,7 @@ import kotlinx.serialization.json.Json
  * all Hey Computer apps.
  */
 @Serializable
-internal data class SharedCopy(
+data class SharedCopy(
     val brand: Brand,
     val ask: Ask,
     val sections: Sections,

@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer
 import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -33,6 +34,7 @@ import io.github.m4r1vs.heycomputer.update.AndroidUpdatePlatform
 import io.github.m4r1vs.heycomputer.update.AppUpdater
 import io.github.m4r1vs.heycomputer.update.UpdateJobService
 import io.github.m4r1vs.heycomputer.update.UpdateServer
+import io.github.m4r1vs.heycomputer.wear.PhoneThemeSyncPublisher
 import io.github.m4r1vs.heycomputer.wire.PushEvent
 import java.io.File
 import java.lang.ref.WeakReference
@@ -287,4 +289,14 @@ class AppContainer(context: Context) {
 
 class HeyComputerApp : Application() {
     val container: AppContainer by lazy { AppContainer(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        PhoneThemeSyncPublisher.publishCurrentDarkTheme(this)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        PhoneThemeSyncPublisher.publishCurrentDarkTheme(this)
+    }
 }

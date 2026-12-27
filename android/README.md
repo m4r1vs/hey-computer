@@ -12,10 +12,12 @@ Everything comes from [`nix/android.nix`](../nix/android.nix) via the root flake
 
 ```sh
 nix develop .#android               # SDK, JDK 21, Gradle 9, adb, emulator, signing scripts
-nix build .#android                 # offline APK + JVM unit tests -> result/hey-computer-debug.apk
-nix run .#android-install           # sign with the persistent keystore, adb install -r
+nix build .#android                 # offline phone APK + JVM unit tests -> result/hey-computer-debug.apk
+nix build .#wear                    # offline Wear OS APK + JVM unit tests -> result/hey-computer-wear-debug.apk
+nix run .#android-install           # sign with the persistent keystore, adb install -r (phone)
+nix run .#wear-install              # sign with the persistent keystore, adb install -r (watch)
 nix run .#android-sign [in] [out]   # sign only (default out: android/build/hey-computer-signed.apk)
-nix run .#android-update-deps       # regenerate android/deps.json
+nix run .#android-update-deps       # regenerate android/deps.json (covers :app and :wear)
 nix run .#android-emulator          # create (first run) and start the AVD
 ```
 
@@ -23,9 +25,10 @@ nix run .#android-emulator          # create (first run) and start the AVD
   dependencies pinned in `android/deps.json`. After changing
   `android/gradle/libs.versions.toml` or the dependencies in `android/app/build.gradle.kts`, run `android-update-deps` and commit the new
   `deps.json`. Flakes only see git-tracked files, so `git add -N` new files first.
-- **Fast inner loop.** Inside `nix develop .#android`: `cd android && gradle assembleDebug
-  testDebugUnitTest`. Install that build with
-  `nix run .#android-install -- android/app/build/outputs/apk/debug/app-debug.apk`.
+- **Fast inner loop.** Inside `nix develop .#android`: `cd android && gradle :app:assembleDebug
+  :app:testDebugUnitTest` (or `:wear:assembleDebug :wear:testDebugUnitTest` for the watch). Install
+  a local build with `nix run .#android-install -- android/app/build/outputs/apk/debug/app-debug.apk`
+  (or `nix run .#wear-install -- android/wear/build/outputs/apk/debug/wear-debug.apk`).
 - **Native library.** `libhc_markdown.so` (`android/native`, Rust) is built by Nix, never by Gradle.
   For the inner loop, run `nix build .#android-jnilibs -o android/app/src/main/jniLibs` from the
   repository root, and again after a change in `android/native` or `crates/`.

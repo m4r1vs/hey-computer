@@ -81,6 +81,21 @@
                     android:path="/pair"
                     android:scheme="https" />
             </intent-filter>
+            <!-- Opened by the Wear OS companion ("Open on Phone"). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="conversation"
+                    android:scheme="heycomputer" />
+                <data
+                    android:host="conversations"
+                    android:scheme="heycomputer" />
+                <data
+                    android:host="pair-watch"
+                    android:scheme="heycomputer" />
+            </intent-filter>
         </activity>
 
         <service
