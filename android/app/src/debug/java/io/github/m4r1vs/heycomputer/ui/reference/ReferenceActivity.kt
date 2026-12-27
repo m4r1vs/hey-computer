@@ -33,7 +33,6 @@ import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
-import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -249,6 +248,7 @@ private fun MainView(
     val enrollment by backend.enrollmentState.collectAsState()
     val connection by backend.connectionState.collectAsState()
     var route by remember { mutableStateOf(view.route) }
+    val phone = remember { view.phone() }
 
     MainScreens(
         route = route,
@@ -268,19 +268,19 @@ private fun MainView(
             speechController = view.speech,
             enrollmentState = enrollment,
             connectionState = connection,
-            hasMicPermission = view.isReady,
+            hasMicPermission = phone.hasMicrophone,
             isDefaultAssistant = view.isReady,
-            permissionsStatus = view.permissions,
-            speechSupport = view.speechSupport,
+            permissionsStatus = phone.permissions,
+            speechSupport = phone.speechSupport,
             isCheckingSpeech = false,
             canNavigateBack = enrollment.isEnrolled,
             onNavigateBack = { route = MainRoute.Conversations },
             onOpenConversations = { route = MainRoute.Conversations },
-            onRequestMicPermission = {},
-            onRequestNotificationPermission = {},
-            onRefreshReadiness = {},
+            onRequestMicPermission = phone::grantMicrophone,
+            onRequestNotificationPermission = phone::grantNotifications,
+            onRefreshReadiness = { phone.refresh(backend.enrollmentState.value.preferredLanguageTag) },
             onPairingCode = {},
-            updateStatus = UpdateStatus.UpToDate,
+            updateStatus = view.update,
             onUpdateNow = {},
         )
     }
