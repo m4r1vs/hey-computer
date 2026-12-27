@@ -25,20 +25,13 @@ import kotlinx.coroutines.launch
 internal data class BarGoal(val height: Int, val textTop: Int, val isWrapped: Boolean)
 
 /**
- * The first line begins where the only one was, so that the bar just grows when the text wraps. Its
- * [row] with the button stays below. A [notice], if it is higher than 0, is in that row then, and else
- * right below the text, which makes room for it.
+ * Text that [isWrapped] is [inset] below the top and has the [row] with the button below itself; else it
+ * is in the middle of that row.
  */
-internal fun barGoal(row: Int, line: Int, text: Int, notice: Int, gap: Int, isWrapped: Boolean): BarGoal {
-    val top = ((row - line) / 2).coerceAtLeast(0)
-    return when {
-        isWrapped -> BarGoal(top + text + maxOf(row, notice + 2 * gap), top, true)
-        notice > 0 -> {
-            val height = maxOf(row, text + notice + 6 * gap)
-            BarGoal(height, (height - text - notice) / 2, false)
-        }
-        else -> BarGoal(maxOf(row, text + 2 * gap), top, false)
-    }
+internal fun barGoal(row: Int, text: Int, inset: Int, isWrapped: Boolean): BarGoal {
+    if (isWrapped) return BarGoal(inset + text + row, inset, true)
+    val height = maxOf(row, text)
+    return BarGoal(height, (height - text) / 2, false)
 }
 
 /** What moves the bar as a whole. All of it only shows what has happened already. */

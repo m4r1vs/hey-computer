@@ -108,7 +108,7 @@ internal fun Transcript(
     Text(
         text = if (heard.isEmpty()) AnnotatedString("Listening…") else withNewestWord(heard),
         style = style,
-        color = if (heard.isEmpty()) colors.onPrimaryContainer.copy(alpha = 0.72f) else colors.onPrimaryContainer,
+        color = if (heard.isEmpty()) colors.onSurfaceVariant else colors.onSurface,
         onTextLayout = {
             layout = it
             written.layout = { it.takeIf { heard.isNotEmpty() } }

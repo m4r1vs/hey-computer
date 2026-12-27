@@ -23,7 +23,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -74,7 +73,6 @@ internal fun ComposerField(
     style: TextStyle,
     enabled: Boolean,
     focusRequester: FocusRequester,
-    onFocus: (Boolean) -> Unit,
     onCaret: ((Offset?) -> Unit)?,
     written: WrittenText,
     modifier: Modifier = Modifier,
@@ -105,13 +103,7 @@ internal fun ComposerField(
             }
         }.collect { caret?.invoke(it) }
     }
-    val focus by rememberUpdatedState(onFocus)
-    DisposableEffect(Unit) {
-        onDispose {
-            caret?.invoke(null)
-            focus(false)
-        }
-    }
+    DisposableEffect(Unit) { onDispose { caret?.invoke(null) } }
 
     val colors = MaterialTheme.colorScheme
     BasicTextField(
@@ -129,7 +121,6 @@ internal fun ComposerField(
         scrollState = scroll,
         modifier = modifier
             .fillMaxWidth()
-            .onFocusChanged { focus(it.isFocused) }
             .focusRequester(focusRequester),
         decorator = { content ->
             if (field.text.isEmpty()) {

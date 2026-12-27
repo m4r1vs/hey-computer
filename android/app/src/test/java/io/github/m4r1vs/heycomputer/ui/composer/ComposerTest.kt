@@ -15,32 +15,15 @@ class ComposerTest {
     }
 
     @Test
-    fun theFirstLineStaysWhereItWasWhenTheTextWraps() {
-        val one = goal(text = 24, isWrapped = false)
-        val wrapped = goal(text = 24, isWrapped = true)
-        assertEquals(80, one.height)
-        assertEquals(one.textTop, wrapped.textTop)
-        assertEquals(80 + 24 + one.textTop, wrapped.height)
-        assertEquals(wrapped.height + 24, goal(text = 48, isWrapped = true).height)
-    }
-
-    @Test
-    fun aNoticeOfOneLineDoesNotMakeTheBarHigher() {
-        val short = goal(text = 24, notice = 20, isWrapped = false)
-        assertEquals(80, short.height)
-        assertEquals(18, short.textTop)
-        assertEquals(goal(text = 24, isWrapped = true), goal(text = 24, notice = 20, isWrapped = true))
-        // Two lines of it do, with some room around them.
-        val long = goal(text = 24, notice = 48, isWrapped = false)
-        assertEquals(96, long.height)
-        assertEquals(12, long.textTop)
+    fun theBarIsAsHighAsItsButtonNeedsUntilTheTextWraps() {
+        assertEquals(BarGoal(80, 28, false), barGoal(row = 80, text = 24, inset = 24, isWrapped = false))
+        assertEquals(BarGoal(124, 24, true), barGoal(row = 80, text = 20, inset = 24, isWrapped = true))
+        assertEquals(BarGoal(144, 24, true), barGoal(row = 80, text = 40, inset = 24, isWrapped = true))
     }
 
     @Test
     fun largeTextStillFits() {
-        val goal = barGoal(row = 80, line = 90, text = 90, notice = 0, gap = 4, isWrapped = false)
-        assertTrue(goal.height >= 90)
-        assertEquals(0, goal.textTop)
+        assertEquals(BarGoal(90, 0, false), barGoal(row = 80, text = 90, inset = 24, isWrapped = false))
     }
 
     @Test
@@ -90,7 +73,4 @@ class ComposerTest {
         assertEquals("when", heard("", "when"))
         assertEquals("Tell me", heard("Tell me", ""))
     }
-
-    private fun goal(text: Int, isWrapped: Boolean, notice: Int = 0) =
-        barGoal(row = 80, line = 24, text = text, notice = notice, gap = 4, isWrapped = isWrapped)
 }
