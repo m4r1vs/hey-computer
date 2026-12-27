@@ -15,6 +15,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import io.github.m4r1vs.heycomputer.MainRoute
@@ -22,6 +25,7 @@ import io.github.m4r1vs.heycomputer.assistant.AssistantOverlayController
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
+import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
@@ -51,6 +55,7 @@ class ReferenceActivity : ComponentActivity() {
             finish()
             return
         }
+        setMotion()
         if (name in GREETINGS) {
             setContent {
                 HeyComputerTheme { Surface(Modifier.fillMaxSize()) { GreetingReference(GREETINGS[name]) } }
@@ -74,22 +79,31 @@ class ReferenceActivity : ComponentActivity() {
     }
 }
 
+/** 0 is a system without animations, and 5 shows each step of one on an emulator that is short of frames. */
+private fun ComponentActivity.setMotion() {
+    val factor = intent.getFloatExtra("motion", -1f).takeIf { it >= 0f } ?: return
+    val scale = object : MotionDurationScale {
+        override val scaleFactor = factor
+    }
+    window.decorView.compositionContext = window.decorView.createLifecycleAwareWindowRecomposer(scale, lifecycle)
+}
+
 /**
  * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
  * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
- * floating conversation picker.
- * For whole flows there, `--es say "one|two"` is what is heard each time, `--ei think 2500` how long an answer
- * takes, and `--ez asks true` lets it ask something first.
+ * floating conversation picker. For whole flows there, `--es say "…"` is what is spoken whenever it listens,
+ * `--ei think 2500` how long an answer takes, and `--ez asks true` lets it ask something first.
  */
 class OverlayReferenceActivity : ComponentActivity() {
     private var demoController: AssistantOverlayController? = null
-    private var demoSpeech: CalmDemoSpeech? = null
+    private var demoSpeech: SpeechController? = null
     private var pendingFinish: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
+        setMotion()
         if (name == ORB_DEMO_VIEW) {
             setupOrbDemo()
             prepare()
@@ -140,7 +154,8 @@ class OverlayReferenceActivity : ComponentActivity() {
             thinkMs = intent.getIntExtra("think", 220).toLong(),
             asks = intent.getBooleanExtra("asks", false),
         )
-        val speech = CalmDemoSpeech(lifecycleScope, intent.getStringExtra("say")?.split("|").orEmpty())
+        val speech = intent.getStringExtra("say")?.let { SpokenSpeech(lifecycleScope, it) }
+            ?: CalmDemoSpeech(lifecycleScope)
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(
             scope = lifecycleScope,
