@@ -581,7 +581,13 @@ private fun OverlayComposer(
                 onBeat = onListeningBeat,
             )
         },
-        cancel = streaming?.let { ComposerCancel(it.turnId != null && !it.isCancelling, onCancelTurn) },
+        cancel = streaming?.let {
+            ComposerCancel(
+                isReady = it.turnId != null && !it.isCancelling,
+                isWaiting = it.pendingQuestion != null && !it.isSubmittingAnswer && !it.isCancelling,
+                onCancel = onCancelTurn,
+            )
+        },
         notice = editing?.infoBanner?.takeIf { it.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
         focusRequester = focusRequester,
         onCaret = onCaret,

@@ -60,6 +60,8 @@ internal fun ComposerButton(
     action: ComposerAction,
     enabled: Boolean,
     label: String,
+    /** Whether it stands still where it would turn. */
+    isStill: Boolean,
     loudness: () -> Float,
     /** The burst of [ComposerAction.STOP] turned by one of its points. */
     onStopBeat: () -> Unit,
@@ -83,7 +85,7 @@ internal fun ComposerButton(
 
     // It turns while something is going on: a dictation, or a turn that can be cancelled.
     val clock = if (action.turns) {
-        rememberBeatClock(BEAT_MS, startMs = (morph.turned * TURN_MS).toLong()) {
+        rememberBeatClock(BEAT_MS, startMs = (morph.turned * TURN_MS).toLong(), isRunning = !isStill) {
             if (action == ComposerAction.STOP) onStopBeat()
         }
     } else {
