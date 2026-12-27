@@ -248,6 +248,8 @@ fun AssistantOverlayRoot(
                     perch = perch,
                     morph = morph,
                     wasAwake = wasAwake,
+                    hasInput = state.hasInput,
+                    notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
                     screenWidth = constraints.maxWidth.toFloat(),
                     caret = { caret },
                     // The same small tick as for a row of the picker.

@@ -57,6 +57,9 @@ internal object Reactions {
     val PerkUp = listOf(Beat(Mood.SURPRISED, 380))
     val Surprise = listOf(Beat(Mood.SURPRISED, 1_100))
 
+    /** It holds on, and wonders what that was about. */
+    val Rattled = listOf(Beat(Mood.BRACED, 380), Beat(Mood.PUZZLED, 1_000))
+
     /** It says what it thinks of that, and then leaves it at that. */
     val Offence = listOf(
         Beat(Mood.OFFENDED, 1_500),

@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.ui.overlay
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -24,6 +25,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -38,6 +40,7 @@ import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
 import io.github.m4r1vs.heycomputer.ui.components.MascotReadsAlong
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
+import io.github.m4r1vs.heycomputer.ui.components.Reactions
 import io.github.m4r1vs.heycomputer.ui.components.TurnLook
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -57,6 +60,9 @@ internal fun MascotLayer(
     morph: EdgeMorphState,
     /** Whether it already had its eyes open in the orb. */
     wasAwake: Boolean,
+    /** Whether the input bar is there, and what it shakes its head about. */
+    hasInput: Boolean,
+    notice: String?,
     screenWidth: Float,
     /** Null while there is no field to write in. */
     caret: () -> Offset?,
@@ -88,6 +94,19 @@ internal fun MascotLayer(
             delay(GLANCE_MS)
             isLeaving = true
         }
+    }
+
+    val sway = remember { Animatable(0f) }
+    var hasArrived by remember(hasInput) { mutableStateOf(false) }
+    LaunchedEffect(hasInput) {
+        delay(BAR_ARRIVAL_MS)
+        hasArrived = true
+    }
+    LaunchedEffect(mascot, notice, hasArrived) {
+        if (notice == null || !hasArrived) return@LaunchedEffect
+        mascot.react(Reactions.Rattled)
+        // The spring of the bar in `ComposerMotion.shakeHead`, so that both go to the same side.
+        sway.animateTo(0f, spring(dampingRatio = 0.3f, stiffness = 900f, visibilityThreshold = 0.1f), SHAKE)
     }
 
     val width = with(LocalDensity.current) { SIZE.toPx() }
@@ -137,7 +156,10 @@ internal fun MascotLayer(
                 .size(SIZE)
                 .graphicsLayer {
                     val at = middle()
-                    translationX = at.x - size.width / 2
+                    translationX = at.x - size.width / 2 + sway.value.dp.toPx()
+                    // It is only held at its lower end.
+                    rotationZ = sway.value * SWAY_DEGREES
+                    transformOrigin = TransformOrigin(0.5f, 1f)
                     translationY = at.y - size.height / 2
                     // As large as the shape in the orb at first, which it takes the place of.
                     val scale = lerp(ORB_FACE / SIZE, 1f, flown)
@@ -148,7 +170,7 @@ internal fun MascotLayer(
                 .drawWithContent {
                     // What is behind the edge stays hidden while the card is still half transparent. On its way
                     // there it is in front of the drop, as a whole, and so it is when the edge drops away below it.
-                    val edge = perch.edge ?: Float.MAX_VALUE
+                    val edge = maxOf(perch.edge ?: Float.MAX_VALUE, perch.top ?: Float.MAX_VALUE)
                     val below = edge + 2.dp.toPx() + size.height * (1f - flown.within(0.7f, 1f)) * 2f
                     val pad = size.width / 2
                     clipRect(-pad, -pad, size.width + pad, below - (middle().y - size.height / 2)) {
@@ -238,6 +260,13 @@ private val SIZE = 52.dp
 /** From the side: where the rounded edge of the input bar is already straight. */
 private val INSET = 68.dp
 private val TOUCH_HEIGHT = 48.dp
+
+/** How `Composer` shakes: in dp per second, and as late, as it is only then where it belongs. */
+private const val SHAKE = 330f
+private const val BAR_ARRIVAL_MS = 520L
+
+/** For each dp to the side. */
+private const val SWAY_DEGREES = 1.5f
 
 private val WAVE_INSET = 28.dp
 private val WAVE_DEPTH = 68.dp
