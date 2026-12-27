@@ -1,0 +1,248 @@
+{
+  "about": "Show this when the user asks what is playing at an indie cinema tonight; a wide film still, critic quote, and scannable showtime list let them judge the film and pick a screening in seconds.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "alt": "A lone ferry crossing a foggy twilight harbor from The Glass Ferry",
+          "aspect": "wide",
+          "type": "image",
+          "url": "https://img.example.org/glass_ferry_still.jpg"
+        },
+        {
+          "role": "lead",
+          "text": "A quiet maritime mystery about a night watchman piecing together a missing passenger manifest.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "icon": "clock",
+              "text": "114 min",
+              "type": "badge"
+            },
+            {
+              "icon": "video",
+              "text": "Screen 2",
+              "type": "badge"
+            },
+            {
+              "icon": "check",
+              "text": "Seats open",
+              "tone": "good",
+              "type": "badge"
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "play",
+                  "meta": "19:30",
+                  "subtitle": "14 seats left · Balcony open",
+                  "title": "Evening screening",
+                  "tone": "accent",
+                  "type": "item"
+                },
+                {
+                  "icon": "play",
+                  "meta": "21:45",
+                  "subtitle": "Plenty of seats · Standard hall",
+                  "title": "Late screening",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Showtimes tonight",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "role": "quote",
+              "text": "Unhurried, salt-aired cinema that turns a small harbor into a maze.",
+              "type": "text"
+            },
+            {
+              "role": "note",
+              "text": "Orpheum Cinema, Alder Street 14. Box office opens 30 minutes before doors; tickets are 12 EUR.",
+              "type": "text"
+            }
+          ],
+          "open": false,
+          "title": "Review and venue details",
+          "type": "disclosure"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Help me reserve two seats for The Glass Ferry at 19:30 at Orpheum Cinema.",
+                "type": "prompt"
+              },
+              "icon": "calendar",
+              "label": "Hold 19:30 seats",
+              "name": "book_1930",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Want to catch The Glass Ferry at Orpheum tonight at 19:30?",
+                "type": "compose"
+              },
+              "icon": "chat",
+              "label": "Invite a friend",
+              "name": "invite_friend",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://example.org/orpheum/the-glass-ferry"
+              },
+              "icon": "link",
+              "label": "Trailer",
+              "name": "watch_trailer",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Tonight · Original audio with English subtitles"
+    },
+    "kind": "card",
+    "title": "The Glass Ferry at Orpheum"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "alt": "A lone ferry crossing a foggy twilight harbor from The Glass Ferry",
+        "aspect": "wide",
+        "type": "image",
+        "url": "https://img.example.org/glass_ferry_still.jpg"
+      },
+      {
+        "role": "lead",
+        "text": "A quiet maritime mystery about a night watchman piecing together a missing passenger manifest.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "icon": "clock",
+            "text": "114 min",
+            "type": "badge"
+          },
+          {
+            "icon": "video",
+            "text": "Screen 2",
+            "type": "badge"
+          },
+          {
+            "icon": "check",
+            "text": "Seats open",
+            "tone": "good",
+            "type": "badge"
+          }
+        ],
+        "type": "row"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "play",
+                "meta": "19:30",
+                "subtitle": "14 seats left · Balcony open",
+                "title": "Evening screening",
+                "tone": "accent",
+                "type": "item"
+              },
+              {
+                "icon": "play",
+                "meta": "21:45",
+                "subtitle": "Plenty of seats · Standard hall",
+                "title": "Late screening",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Showtimes tonight",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "role": "quote",
+            "text": "Unhurried, salt-aired cinema that turns a small harbor into a maze.",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Orpheum Cinema, Alder Street 14. Box office opens 30 minutes before doors; tickets are 12 EUR.",
+            "type": "text"
+          }
+        ],
+        "title": "Review and venue details",
+        "type": "disclosure"
+      },
+      {
+        "type": "divider"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Help me reserve two seats for The Glass Ferry at 19:30 at Orpheum Cinema.",
+              "type": "prompt"
+            },
+            "icon": "calendar",
+            "label": "Hold 19:30 seats",
+            "name": "book_1930",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Want to catch The Glass Ferry at Orpheum tonight at 19:30?",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Invite a friend",
+            "name": "invite_friend",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://example.org/orpheum/the-glass-ferry"
+            },
+            "icon": "link",
+            "label": "Trailer",
+            "name": "watch_trailer",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Tonight · Original audio with English subtitles",
+    "title": "The Glass Ferry at Orpheum"
+  }
+}

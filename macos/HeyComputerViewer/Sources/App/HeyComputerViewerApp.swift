@@ -304,7 +304,7 @@ final class ControlSocketServer: @unchecked Sendable {
 // MARK: - AppDelegate (Lifecycle, Main Menu, URL Scheme & Main Window)
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private static let defaultWindowTitle = SharedCopy.fallback.brand.app
     private static let defaultContentSize = NSSize(width: 1120, height: 820)
     private static let frameAutosaveName = "HeyComputerViewerMainWindow"
@@ -471,18 +471,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // View menu
-        let viewMenuItem = NSMenuItem()
-        let viewMenu = NSMenu(title: "View")
-        let nativeItem = viewMenu.addItem(
-            withTitle: "Native Conversation View",
-            action: #selector(toggleNativeConversation(_:)),
-            keyEquivalent: ""
-        )
-        nativeItem.target = self
-        viewMenuItem.submenu = viewMenu
-        mainMenu.addItem(viewMenuItem)
-
         // Window menu
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
@@ -512,18 +500,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
-    }
-
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(toggleNativeConversation(_:)) {
-            item.state = NativeConversation.isOn ? .on : .off
-        }
-        return true
-    }
-
-    @objc private func toggleNativeConversation(_: Any?) {
-        let isOn = !NativeConversation.isOn
-        Task { await appState.chooseNativeConversation(isOn) }
     }
 
     private func wireCallbacks() {
@@ -561,11 +537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if isQuestion, let convId = conversationId ?? turnId {
                     await self.appState.answerQuestion(conversationId: convId, answer: text)
                 } else {
-                    await self.appState.sendPromptText(
-                        text,
-                        replyTo: turnId ?? conversationId,
-                        newConversation: (turnId == nil && conversationId == nil)
-                    )
+                    let turn = turnId ?? conversationId
+                    await self.appState.sendPromptText(text, to: turn.map { .turn($0) } ?? .new(project: nil))
                 }
             }
         }

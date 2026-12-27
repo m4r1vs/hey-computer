@@ -1,72 +1,87 @@
 import SwiftUI
 import ViewerShared
 
-/// Rows below each other. Inputs that follow each other share their columns.
+/// Rows below each other, with a line between them, and one fill for all of them.
 struct RowsView: View {
     let rows: [CardRow]
     @Environment(\.isInRow) private var isInRow
-
-    private enum Group {
-        case inputs([CardNode])
-        case row(CardRow)
-    }
-
-    private var groups: [Group] {
-        rows.reduce(into: []) { groups, row in
-            guard case .input(let input) = row else { return groups.append(.row(row)) }
-            if case .inputs(let before)? = groups.last {
-                groups[groups.count - 1] = .inputs(before + [input])
-            } else {
-                groups.append(.inputs([input]))
-            }
-        }
-    }
+    @Environment(\.isInGroup) private var isInGroup
 
     /// So that all titles begin in one line.
     private var hasIcons: Bool {
-        rows.contains { if case .entry(let item, _, _, _) = $0 { item.icon != nil } else { false } }
+        rows.contains { if case .entry(let item, _, _, _) = $0 { EntryView.icon(of: item) != nil } else { false } }
     }
 
     var body: some View {
-        let groups = groups
         // The steps of a row are a list too, but not one to look through.
-        VStack(alignment: .leading, spacing: isInRow ? 3 : 8) {
-            ForEach(groups.indices, id: \.self) { index in
-                if index > 0, !isInRow { Divider().padding(.leading, inset(groups[index])) }
-                switch groups[index] {
-                case .inputs(let inputs): InputsView(inputs: inputs)
-                case .row(.entry(let item, let facts, let body, let buttons)):
-                    EntryView(item: item, facts: facts, blocks: body, buttons: buttons, hasIconColumn: hasIcons)
-                case .row(.fold(let key, let title, let opensAtFirst, let blocks)):
-                    FoldView(key: key, title: title, opensAtFirst: opensAtFirst, blocks: blocks)
-                case .row(.input): EmptyView()
-                }
+        if isInRow {
+            VStack(alignment: .leading, spacing: 3) { all }
+        } else if isInGroup {
+            VStack(alignment: .leading, spacing: 0) { all }
+                // The group around has its own distance to its edge.
+                .padding(.vertical, -CardMetrics.rowInset.top)
+        } else {
+            VStack(alignment: .leading, spacing: 0) { all }.environment(\.isInGroup, true).groupFill()
+        }
+    }
+
+    private var all: some View {
+        ForEach(rows.indices, id: \.self) { index in
+            let row = rows[index]
+            if index > 0, !isInRow {
+                Divider()
+                    .padding(.leading, inset(row) + side)
+                    .padding(.trailing, side)
+            }
+            switch row {
+            case .input(let input): InputView(input: input).padding(insets)
+            case .entry(let item, let facts, let body, let buttons):
+                EntryView(item: item, facts: facts, blocks: body, buttons: buttons, hasIconColumn: hasIcons).padding(insets)
+            case .fold(let key, let title, let opensAtFirst, let blocks):
+                FoldView(key: key, title: title, opensAtFirst: opensAtFirst, blocks: blocks, insets: insets)
             }
         }
     }
 
-    private func inset(_ group: Group) -> CGFloat {
-        guard case .row(.entry(let item, _, _, _)) = group else { return 0 }
-        return (item.checked != nil ? EntryView.checkboxWidth + EntryView.spacing : 0)
-            + (hasIcons ? EntryView.iconWidth + EntryView.spacing : 0)
+    private var side: CGFloat { isInGroup || isInRow ? 0 : CardMetrics.rowInset.leading }
+
+    private var insets: EdgeInsets {
+        guard !isInRow else { return EdgeInsets() }
+        return EdgeInsets(top: CardMetrics.rowInset.top, leading: side, bottom: CardMetrics.rowInset.bottom, trailing: side)
+    }
+
+    private func inset(_ row: CardRow) -> CGFloat {
+        guard case .entry(let item, _, _, _) = row else { return 0 }
+        let width = EntryView.leadingWidth(of: item, hasIconColumn: hasIcons)
+        return width == 0 ? 0 : width + EntryView.spacing
     }
 }
 
 struct EntryView: View {
-    static let checkboxWidth: CGFloat = 16
-    static let iconWidth: CGFloat = 18
-    static let spacing: CGFloat = 8
+    static let spacing: CGFloat = 10
 
     let item: CardNode.Item
     let facts: [CardNode.Badge]
     let blocks: [CardBlock]
     let buttons: [CardNode.Button]
     let hasIconColumn: Bool
+    /// What a highlighted item says, as large as on the card itself.
+    var more: [CardBlock] = []
     @Environment(\.card) private var card
     @Environment(\.isInRow) private var isInRow
 
+    /// None beside a checkbox, as on the other hosts.
+    static func icon(of item: CardNode.Item) -> Icon? { hasCheckbox(item) ? nil : item.icon }
+
+    private static func hasCheckbox(_ item: CardNode.Item) -> Bool { item.name != nil && item.checked != nil }
+
+    /// Of the checkbox, or of the icon: they share one column.
+    static func leadingWidth(of item: CardNode.Item, hasIconColumn: Bool) -> CGFloat {
+        hasIconColumn ? 20 : hasCheckbox(item) ? 16 : 0
+    }
+
     private var isOn: Binding<Bool>? {
-        guard item.name != nil, item.checked != nil else { return nil }
+        guard Self.hasCheckbox(item) else { return nil }
         let control = CardNode.item(item)
         return Binding {
             card?.value(control) == .tick(true)
@@ -76,38 +91,37 @@ struct EntryView: View {
     }
 
     var body: some View {
+        let width = Self.leadingWidth(of: item, hasIconColumn: hasIconColumn)
         HStack(alignment: .firstTextBaseline, spacing: Self.spacing) {
             if let isOn {
                 Toggle(item.title, isOn: isOn)
                     .toggleStyle(.checkbox)
                     .labelsHidden()
                     .disabled(card?.canChange(.item(item)) != true)
-                    .frame(width: Self.checkboxWidth)
-            }
-            if hasIconColumn {
-                Image(systemName: item.icon?.symbol ?? "circle")
-                    .foregroundStyle(item.tone.color ?? .secondary)
-                    .opacity(item.icon == nil ? 0 : 1)
+                    .frame(width: width)
+            } else if hasIconColumn {
+                let icon = Self.icon(of: item)
+                Image(systemName: icon?.symbol ?? "circle")
+                    .foregroundStyle(item.tone.symbolStyle)
+                    .opacity(icon == nil ? 0 : 1)
                     .accessibilityHidden(true)
-                    .frame(width: Self.iconWidth)
+                    .frame(width: width)
             }
             VStack(alignment: .leading, spacing: 4) {
                 TitleAndMeta {
                     VStack(alignment: .leading, spacing: 2) {
                         title.font(isInRow ? .callout : .body)
                         if let subtitle = item.subtitle {
-                            Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                            Text(subtitle).font(.callout).foregroundStyle(.smallPrint)
                         }
                     }
-                    if item.meta != nil || facts.count == 1 {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            if let meta = item.meta { Text(meta).cardMeta() }
-                            if facts.count == 1 { StatusView(badge: facts[0]) }
-                        }
-                    }
+                    if let meta = item.meta { Text(meta).cardMeta() }
                 }
-                if facts.count > 1 { FactsView(badges: facts) }
-                BlocksView(blocks: blocks).environment(\.isInRow, true).controlSize(.small)
+                if !facts.isEmpty { FactsView(badges: facts) }
+                if !blocks.isEmpty {
+                    BlocksView(blocks: blocks, spacing: 6).environment(\.isInRow, true).controlSize(.small)
+                }
+                if !more.isEmpty { BlocksView(blocks: more).environment(\.isInGroup, true).padding(.top, 4) }
                 if !buttons.isEmpty { ButtonsView(buttons: buttons).controlSize(.small).padding(.top, 4) }
             }
         }
@@ -118,7 +132,7 @@ struct EntryView: View {
             Button {
                 card?.open(url)
             } label: {
-                Text("\(Text(item.title))\(mark) \(Text(Image(systemName: "arrow.up.forward")).font(.caption).foregroundStyle(.secondary))")
+                Text("\(Text(item.title))\(mark)\u{00A0}\(Text(Image(systemName: "arrow.up.forward")).font(.caption).foregroundStyle(.smallPrint))")
                     .multilineTextAlignment(.leading)
             }
             .buttonStyle(.plain)
@@ -133,17 +147,8 @@ struct EntryView: View {
 
     /// What the tone says, where no icon carries its color.
     private var mark: Text {
-        guard item.icon == nil, let symbol = item.tone.symbol else { return Text(verbatim: "") }
+        guard Self.icon(of: item) == nil, let symbol = item.tone.symbol else { return Text(verbatim: "") }
         return Text(" \(Text(Image(systemName: symbol)).foregroundStyle(item.tone.color ?? .secondary))")
-    }
-}
-
-/// The one state of a row, below what is at its end.
-struct StatusView: View {
-    let badge: CardNode.Badge
-
-    var body: some View {
-        Text(badge.text).font(.callout.weight(.medium)).foregroundStyle(badge.tone.textColor ?? .secondary)
     }
 }
 
@@ -156,19 +161,45 @@ struct FoldView: View {
     let title: String
     let opensAtFirst: Bool
     let blocks: [CardBlock]
+    let insets: EdgeInsets
     @Environment(\.card) private var card
 
     var body: some View {
-        DisclosureGroup(isExpanded: Binding {
+        let isOpen = Binding {
             card?.input.isOpen(key, atFirst: opensAtFirst) ?? opensAtFirst
         } set: {
             card?.input.setOpen(key, $0)
-        }) {
-            VStack(alignment: .leading, spacing: 8) { BlocksView(blocks: blocks) }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 6)
-        } label: {
-            Text(title)
+        }
+        DisclosureGroup(isExpanded: isOpen) { BlocksView(blocks: blocks) } label: { Text(title) }
+            .disclosureGroupStyle(FoldStyle(insets: insets))
+    }
+}
+
+/// A full row, with the chevron at its end. The group tells VoiceOver whether it is open.
+private struct FoldStyle: DisclosureGroupStyle {
+    let insets: EdgeInsets
+
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                configuration.isExpanded.toggle()
+            } label: {
+                HStack(spacing: 12) {
+                    configuration.label
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.smallPrint)
+                        .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                }
+                .padding(insets)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            if configuration.isExpanded {
+                configuration.content
+                    .padding(EdgeInsets(top: 4, leading: insets.leading, bottom: max(insets.bottom, 4) + 3, trailing: insets.trailing))
+            }
         }
     }
 }

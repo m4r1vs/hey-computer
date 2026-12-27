@@ -3,7 +3,6 @@ import ViewerShared
 
 public struct ScheduleDetailView: View {
     @Bindable var appState: AppState
-    let router: CanvasBridgeRouter
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var showDeleteConfirmation = false
@@ -17,9 +16,8 @@ public struct ScheduleDetailView: View {
         var id: String { rawValue }
     }
 
-    public init(appState: AppState, router: CanvasBridgeRouter) {
+    public init(appState: AppState) {
         self.appState = appState
-        self.router = router
     }
 
     private var isDark: Bool { colorScheme == .dark }
@@ -315,29 +313,12 @@ public struct ScheduleDetailView: View {
         .padding(.vertical, 14)
     }
 
-    // MARK: - Latest Output Canvas
+    // MARK: - Latest Output
 
     @ViewBuilder
     private func latestOutputView(_ detail: ViewerScheduleDetail) -> some View {
-        if let latest = detail.latestTurn {
-            let synthThread = ViewerThread(
-                id: "schedule-\(detail.summary.id)-\(latest.turnId ?? 0)",
-                title: detail.summary.title.isEmpty ? detail.summary.name : detail.summary.title,
-                badge: detail.summary.profile,
-                createdAt: latest.createdAt,
-                projectSlug: latest.projectSlug,
-                activeConversationId: nil,
-                dropCapHint: latest.dropCapHint,
-                turns: [latest]
-            )
-            CanvasWebView(
-                appState: appState,
-                router: router,
-                role: .embedded(id: "schedule-latest"),
-                document: .thread(synthThread),
-                topInset: 12,
-                bottomInset: 28
-            )
+        if detail.latestTurn != nil {
+            ConversationHost(model: appState.detail(.schedule), topInset: 12, bottomInset: 28)
         } else {
             ContentUnavailableView(
                 "No Output Recorded Yet",

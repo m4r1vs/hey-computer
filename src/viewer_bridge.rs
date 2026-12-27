@@ -11,9 +11,9 @@
 //! - Outgoing async event (bridge -> host UI on stdout):
 //!   `{"event": "<event_type>", "stream_id": <u64|null>, "data": <Value>}`
 //!
-//! With `HEY_COMPUTER_VIEWER_SEGMENTS=1` the turns of a thread and the events
-//! `stream_snapshot`, `stream_chunk`, `stream_widget` and `stream_done` also
-//! have `segments` ([`crate::viewer_core::segments`]).
+//! The turns of a thread and the events `stream_snapshot`, `stream_chunk`,
+//! `stream_widget` and `stream_done` have `segments` next to the whole HTML
+//! ([`crate::viewer_core::segments`]).
 //!
 //! What a host needs to bring the events of several streams to their turns:
 //! - Every event of the stream of an `ask` has the `localId` that the reply
@@ -38,8 +38,8 @@
 //!   `{"type":"stream_error","localId":"stream-4","id":58,"turnId":58,"message":"...","connectionLost":true}`
 //!   `{"type":"stream_attach_ended","conversationId":57,"message":"...","connectionLost":true}`
 //!   A stream that attached can end with either, and with no `localId`. The key
-//!   is left out if the turn itself failed, and if the daemon never accepted
-//!   the request.
+//!   is left out if the turn itself failed, and if the daemon refused the
+//!   request. With no `turnId`, nothing has said whether the daemon took it.
 //!
 //! All stdout writes pass through a single serialized writer task so replies
 //! and concurrent streaming events never interleave. On stdin EOF, all active
@@ -64,9 +64,7 @@ use crate::config::Config;
 use crate::ipc::{self, NotRunning};
 use crate::memory;
 use crate::projects::{self, FrontmatterValue, ProjectStatus};
-use crate::protocol::{
-    Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote, WidgetSpec,
-};
+use crate::protocol::{Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote};
 use crate::render::{
     ExportDocument, ExportFormat, ExportScope, ExportTurn, render_export_html, render_markdown,
 };
@@ -83,8 +81,7 @@ use crate::viewer_core::stream::{
 };
 use crate::viewer_core::{
     self, LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
-    build_live_stream_start_payload, build_profile_thinking_labels, format_day_plan_confirm_prompt,
-    format_day_plan_draft_reply_prompt, local_now_ymd_hm, memory_snapshot_payload,
+    build_live_stream_start_payload, build_profile_thinking_labels, memory_snapshot_payload,
     overlay_live_active_thread_statuses, parse_hc_local_image_uri, resolve_assets_dir,
     resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
     thread_run_state_as_str,
@@ -103,7 +100,7 @@ pub async fn run(
     explicit_socket: Option<&Path>,
     force_remote: bool,
 ) -> Result<()> {
-    segments::switch_on_if_asked();
+    segments::switch_on();
     let state = BridgeConfig::from_app_config(config, explicit_socket, force_remote);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
@@ -578,17 +575,6 @@ enum BridgeCommand {
         #[serde(default)]
         confirmed: bool,
     },
-    WidgetAction {
-        #[serde(alias = "widgetKind", alias = "widget", alias = "kind")]
-        widget_kind: String,
-        action: String,
-        #[serde(default)]
-        payload: Option<Value>,
-        #[serde(default, alias = "turnId")]
-        turn_id: Option<u64>,
-        #[serde(default, alias = "conversationId")]
-        conversation_id: Option<u64>,
-    },
     CardAction(CardPress),
     LoadProjects {},
     OpenProject {
@@ -687,16 +673,6 @@ enum BridgeCommand {
         mode: Option<String>,
         #[serde(default)]
         section: Option<String>,
-    },
-    SaveSkillTemplate {
-        #[serde(default)]
-        payload: Option<Value>,
-        #[serde(default, alias = "skillName", alias = "name")]
-        skill_name: Option<String>,
-        #[serde(default, alias = "skillMarkdown", alias = "markdown")]
-        skill_markdown: Option<String>,
-        #[serde(default, alias = "templateHtml")]
-        template_html: Option<String>,
     },
     OpenObsidianNote {
         #[serde(alias = "relPath", alias = "rel_path")]
@@ -844,23 +820,6 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             block_id,
             confirmed,
         } => handle_run_code(state, code, lang, code_index, turn_id, block_id, confirmed),
-        BridgeCommand::WidgetAction {
-            widget_kind,
-            action,
-            payload,
-            turn_id,
-            conversation_id,
-        } => {
-            handle_widget_action(
-                state,
-                widget_kind,
-                action,
-                payload,
-                turn_id,
-                conversation_id,
-            )
-            .await
-        }
         BridgeCommand::CardAction(press) => handle_card_action(state, press).await,
         BridgeCommand::LoadProjects {} => handle_load_projects(state).await,
         BridgeCommand::OpenProject { slug } => handle_open_project(state, slug).await,
@@ -937,15 +896,6 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             mode,
             section,
         } => handle_save_to_vault(state, content, heading, date, task_mode, mode, section).await,
-        BridgeCommand::SaveSkillTemplate {
-            payload,
-            skill_name,
-            skill_markdown,
-            template_html,
-        } => {
-            handle_save_skill_template(state, payload, skill_name, skill_markdown, template_html)
-                .await
-        }
         BridgeCommand::OpenObsidianNote { path } => handle_open_obsidian_note(state, path).await,
         BridgeCommand::OpenPath { path } => handle_open_path(path).await,
         BridgeCommand::ResolveLocalImage { uri } => handle_resolve_local_image(state, uri).await,
@@ -1081,7 +1031,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
     };
 
     let cfg_for_io = config.clone();
-    let sd_for_io = state_dir.clone();
     let sock_for_io = socket.clone();
     let transport_for_io = transport.clone();
     let recall_for_io = recall_query.clone();
@@ -1219,7 +1168,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
             initial_view = "thread";
         }
 
-        let activated_day_plan_dates = loader::load_activated_day_plan_dates(sd_for_io.as_deref());
         let remarkable_available = actions::is_remarkable_available(&cfg_for_io.present);
 
         Ok(BootLoadedData {
@@ -1231,7 +1179,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
             project_detail,
             schedules: schedules_list,
             schedule_detail,
-            activated_day_plan_dates,
             remarkable_available,
         })
     })
@@ -1243,7 +1190,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
 
     let available_profiles = build_available_profiles(&config);
     let profile_thinking_labels = build_profile_thinking_labels(&config);
-    let today_journal_path = format!("Journal/{}.md", store::local_today_ymd());
 
     Ok(json!({
         "availableProfiles": available_profiles,
@@ -1253,10 +1199,7 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
         "stateDirConfigured": state_dir_configured,
         "remarkableAvailable": loaded.remarkable_available,
         "remarkableDir": config.present.remarkable_dir,
-        "todayJournalPath": today_journal_path,
-        "activatedDayPlanDates": loaded.activated_day_plan_dates,
         "assetsDir": assets_dir,
-        "startBridgeJs": viewer_core::START_BRIDGE_JS,
         "resumeState": resume_state,
         "focusComposer": args.focus_composer,
         "initialView": loaded.initial_view,
@@ -1280,7 +1223,6 @@ struct BootLoadedData {
     project_detail: Option<loader::ViewerProjectDetail>,
     schedules: Vec<loader::ViewerScheduleSummary>,
     schedule_detail: Option<loader::ViewerScheduleDetail>,
-    activated_day_plan_dates: Vec<String>,
     remarkable_available: bool,
 }
 
@@ -1819,7 +1761,7 @@ async fn run_ask_stream_with_attachments(
             on_event(StreamUiEvent::Error {
                 id: None,
                 message: format!("{err:#}"),
-                connection_lost: false,
+                connection_lost: err.is::<crate::ipc::Unanswered>(),
             });
             return;
         }
@@ -2192,8 +2134,6 @@ fn make_stream_event_sink(
                         "as": by.how.as_str(),
                     }),
                 );
-                // The connection stays open: the card that confirmed a day
-                // plan with this ask still waits for its `widget_ack`.
                 if let Ok(mut c) = ctx.lock() {
                     c.taken = true;
                 }
@@ -2419,24 +2359,6 @@ fn make_stream_event_sink(
                 }
 
                 emit("stream_done", done_ev);
-
-                if raw_prompt
-                    .trim_start()
-                    .starts_with("Confirm and activate my Day Plan for **")
-                {
-                    let clean_ok = is_day_plan_confirm_clean(&markdown, &widgets, &denied);
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": clean_ok,
-                            "widgetKind": "day_plan",
-                            "action": "confirm_plan",
-                            "activatedDayPlanDates": activated_day_plan_dates,
-                        }),
-                    );
-                }
             }
             StreamUiEvent::Error {
                 id,
@@ -2444,24 +2366,6 @@ fn make_stream_event_sink(
                 connection_lost,
             } => {
                 state.unregister_stream(stream_id);
-                let is_day_plan = ctx.lock().is_ok_and(|c| {
-                    c.raw_prompt
-                        .trim_start()
-                        .starts_with("Confirm and activate my Day Plan for **")
-                });
-                if is_day_plan {
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "day_plan",
-                            "action": "confirm_plan",
-                            "error": message,
-                        }),
-                    );
-                }
                 let mut end = json!({
                     "type": "stream_error",
                     "id": id,
@@ -2681,7 +2585,7 @@ fn handle_run_code(
 }
 
 /* --------------------------------------------------------------------------
-12. Widget Action (Full Parity with Linux Viewer)
+12. Card Action
 -------------------------------------------------------------------------- */
 
 /// A control of a card that the daemon acts on. The reply is what became of
@@ -2745,658 +2649,6 @@ async fn handle_card_action(state: Arc<BridgeState>, press: CardPress) -> Result
             "createdAt": store::format_local_timestamp(store::unix_timestamp_ms()),
         },
     }))
-}
-
-async fn handle_widget_action(
-    state: Arc<BridgeState>,
-    widget_kind: String,
-    action: String,
-    payload: Option<Value>,
-    turn_id: Option<u64>,
-    _conversation_id: Option<u64>,
-) -> Result<Value> {
-    let empty = json!({});
-    let p = payload.as_ref().unwrap_or(&empty);
-    let widget_id = p
-        .get("widgetId")
-        .or_else(|| p.get("widget_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    match (widget_kind.as_str(), action.as_str()) {
-        ("distill_diff", "approve_changes") => {
-            let fallback_data =
-                find_widget_data(&state, turn_id, "distill_diff", widget_id.as_deref()).await;
-            let cfg = state.effective_config();
-            let state_dir = state.cfg.state_dir.clone();
-            let skills_dir = state.cfg.skills_dir.clone();
-            let transport = state.effective_transport();
-            let p_owned = p.clone();
-
-            let outcome = run_off_runtime(move || {
-                let out = actions::approve_distill_changes(
-                    &cfg,
-                    state_dir.as_deref(),
-                    skills_dir.as_deref(),
-                    &p_owned,
-                    fallback_data.as_ref(),
-                )?;
-                if out.applied_hunks > 0 {
-                    if out.project_slug.is_some() {
-                        stream::send_projects_reload_best_effort_with_transport(transport.as_ref());
-                    } else {
-                        stream::send_memory_reload_best_effort_with_transport(transport.as_ref());
-                    }
-                }
-                Ok::<_, anyhow::Error>(out)
-            })
-            .await?;
-
-            match outcome {
-                Ok(out) => {
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "distill_diff",
-                            "action": "approve_changes",
-                            "widgetId": widget_id,
-                            "targetFile": out.target_file,
-                            "skillSavedPath": out.skill_saved_path,
-                            "appliedHunks": out.applied_hunks,
-                            "combinedChars": out.combined_chars,
-                            "maxChars": out.max_chars,
-                            "projectSlug": out.project_slug,
-                            "message": out.message,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "message": out.message,
-                        "targetFile": out.target_file,
-                        "skillSavedPath": out.skill_saved_path,
-                        "appliedHunks": out.applied_hunks,
-                        "combinedChars": out.combined_chars,
-                        "maxChars": out.max_chars,
-                        "projectSlug": out.project_slug,
-                    }))
-                }
-                Err(err) => {
-                    let err_msg = format!("{err:#}");
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "distill_diff",
-                            "action": "approve_changes",
-                            "widgetId": widget_id,
-                            "error": err_msg,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": false,
-                        "message": err_msg,
-                    }))
-                }
-            }
-        }
-        ("hue_rooms", "activate_scene" | "toggle_room" | "set_brightness" | "set_temp") => {
-            let plan = match actions::plan_openhue_commands(&action, payload.as_ref()) {
-                Ok(plan) => plan,
-                Err(err) => {
-                    let msg = format!("Hue action error: {err:#}");
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "hue_rooms",
-                            "action": action,
-                            "widgetId": widget_id,
-                            "error": msg,
-                        }),
-                    );
-                    return Ok(json!({ "ok": false, "message": msg }));
-                }
-            };
-            let plan_run = plan.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                actions::run_openhue_plan(&plan_run, Duration::from_secs(8))
-            })
-            .await;
-
-            match res {
-                Ok(Ok(())) => {
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "hue_rooms",
-                            "action": action,
-                            "widgetId": widget_id,
-                            "message": plan.summary,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "message": plan.summary,
-                    }))
-                }
-                Ok(Err(_)) | Err(_) => {
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "hue_rooms",
-                            "action": action,
-                            "widgetId": widget_id,
-                            "fallback": true,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "followUpPrompt": plan.fallback_prompt,
-                        "followUpHidePrompt": true,
-                    }))
-                }
-            }
-        }
-        ("tasks_journal", "toggle_journal_task") => {
-            let text = p
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let done = p.get("done").and_then(Value::as_bool);
-            let vault = state.cfg.vault.clone();
-            let has_vault = vault.is_some();
-
-            let outcome = tokio::task::spawn_blocking(move || {
-                actions::toggle_vault_journal_task(vault.as_deref(), &text, done)
-            })
-            .await
-            .context("journal task worker panicked")?;
-
-            match outcome {
-                Ok((path, new_done)) => {
-                    let msg_text = format!(
-                        "{} task in {}",
-                        if new_done { "Completed" } else { "Reopened" },
-                        path.display()
-                    );
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "tasks_journal",
-                            "action": "toggle_journal_task",
-                            "widgetId": widget_id,
-                            "done": new_done,
-                            "message": msg_text,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "done": new_done,
-                        "message": msg_text,
-                    }))
-                }
-                Err(err) => {
-                    let msg_text = if !has_vault {
-                        "Preview only (configure a vault path to update Journal tasks)".to_string()
-                    } else {
-                        format!("Journal task update failed: {err:#}")
-                    };
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "tasks_journal",
-                            "action": "toggle_journal_task",
-                            "widgetId": widget_id,
-                            "error": msg_text,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": false,
-                        "message": msg_text,
-                    }))
-                }
-            }
-        }
-        ("tasks_journal", "toggle_dated_task") => {
-            let text = p.get("text").and_then(Value::as_str).unwrap_or("task");
-            let id = p.get("id").and_then(Value::as_str).unwrap_or("");
-            let done = p.get("done").and_then(Value::as_bool).unwrap_or(true);
-            let status_word = if done { "completed" } else { "incomplete" };
-            let id_clause = if id.is_empty() {
-                String::new()
-            } else {
-                format!(" (task id `{id}`)")
-            };
-            let prompt = format!("Mark Google Task \"{text}\"{id_clause} as {status_word}.");
-            state.emit_event(
-                "widget_ack",
-                None,
-                json!({
-                    "type": "widget_ack",
-                    "ok": true,
-                    "widgetKind": "tasks_journal",
-                    "action": "toggle_dated_task",
-                    "widgetId": widget_id,
-                }),
-            );
-            Ok(json!({
-                "ok": true,
-                "followUpPrompt": prompt,
-                "followUpHidePrompt": true,
-            }))
-        }
-        ("transit_board", "refresh") => {
-            let origin = p.get("origin").and_then(Value::as_str).unwrap_or("origin");
-            let destination = p
-                .get("destination")
-                .and_then(Value::as_str)
-                .unwrap_or("destination");
-            let prompt = format!(
-                "Refresh live transit departures from {origin} to {destination} and display an updated transit_board widget."
-            );
-            state.emit_event(
-                "widget_ack",
-                None,
-                json!({
-                    "type": "widget_ack",
-                    "ok": true,
-                    "widgetKind": "transit_board",
-                    "action": "refresh",
-                    "widgetId": widget_id,
-                }),
-            );
-            Ok(json!({
-                "ok": true,
-                "followUpPrompt": prompt,
-                "followUpHidePrompt": true,
-            }))
-        }
-        ("dev_triage", "move_issue_review") => {
-            let ident = p
-                .get("identifier")
-                .or_else(|| p.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("issue");
-            let prompt = format!("Move Linear issue {ident} to In Review and summarize readiness.");
-            state.emit_event(
-                "widget_ack",
-                None,
-                json!({
-                    "type": "widget_ack",
-                    "ok": true,
-                    "widgetKind": "dev_triage",
-                    "action": "move_issue_review",
-                    "widgetId": widget_id,
-                }),
-            );
-            Ok(json!({
-                "ok": true,
-                "followUpPrompt": prompt,
-                "followUpHidePrompt": true,
-            }))
-        }
-        ("day_plan", "draft_reply") => {
-            let prompt = format_day_plan_draft_reply_prompt(p);
-            let fast_profile = resolve_fast_profile(&state.cfg.config);
-            state.emit_event(
-                "widget_ack",
-                None,
-                json!({
-                    "type": "widget_ack",
-                    "ok": true,
-                    "widgetKind": "day_plan",
-                    "action": "draft_reply",
-                    "widgetId": widget_id,
-                }),
-            );
-            Ok(json!({
-                "ok": true,
-                "followUpPrompt": prompt,
-                "followUpProfile": fast_profile,
-                "followUpHidePrompt": true,
-            }))
-        }
-        ("day_plan", "confirm_plan") => {
-            let now = local_now_ymd_hm();
-            let prompt = format_day_plan_confirm_prompt(p, (&now.0, now.1, now.2));
-            let sd = state.cfg.state_dir.clone();
-            let activated_dates = tokio::task::spawn_blocking(move || {
-                loader::load_activated_day_plan_dates(sd.as_deref())
-            })
-            .await
-            .unwrap_or_default();
-            state.emit_event(
-                "widget_ack",
-                None,
-                json!({
-                    "type": "widget_ack",
-                    "ok": true,
-                    "widgetKind": "day_plan",
-                    "action": "confirm_plan",
-                    "widgetId": widget_id,
-                    "activatedDayPlanDates": activated_dates,
-                }),
-            );
-            Ok(json!({
-                "ok": true,
-                "activatedDayPlanDates": activated_dates,
-                "followUpPrompt": prompt,
-                "followUpHidePrompt": true,
-            }))
-        }
-        ("album_of_the_day", "play_spotify") => {
-            let spotify_id = p
-                .get("spotifyId")
-                .or_else(|| p.get("spotify_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let fallback_data = if spotify_id.is_none() {
-                find_widget_data(&state, turn_id, "album_of_the_day", widget_id.as_deref()).await
-            } else {
-                None
-            };
-            let resolved_spotify_id = spotify_id.or_else(|| {
-                fallback_data.as_ref().and_then(|d| {
-                    d.get("spotifyId")
-                        .or_else(|| d.get("spotify_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                })
-            });
-
-            let res = tokio::task::spawn_blocking(move || {
-                actions::run_album_play(resolved_spotify_id.as_deref(), Duration::from_secs(12))
-            })
-            .await
-            .context("album playback worker panicked")?;
-
-            match res {
-                Ok(summary) => {
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "album_of_the_day",
-                            "action": "play_spotify",
-                            "widgetId": widget_id,
-                            "message": summary,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "message": summary,
-                    }))
-                }
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "album_of_the_day",
-                            "action": "play_spotify",
-                            "widgetId": widget_id,
-                            "error": msg,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": false,
-                        "message": msg,
-                    }))
-                }
-            }
-        }
-        ("album_of_the_day", "spin_another") => {
-            let res = tokio::task::spawn_blocking(move || {
-                actions::run_album_spin(Duration::from_secs(15))
-            })
-            .await
-            .context("album spin worker panicked")?;
-
-            match res {
-                Ok(album_val) => {
-                    persist_updated_widget_data(
-                        &state,
-                        turn_id,
-                        "album_of_the_day",
-                        widget_id.as_deref(),
-                        &album_val,
-                    )
-                    .await;
-                    let artist = album_val
-                        .get("artist")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Artist");
-                    let album = album_val
-                        .get("album")
-                        .or_else(|| album_val.get("title"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("Album");
-                    let summary = format!("Album of the Day · {artist} — {album}");
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": true,
-                            "widgetKind": "album_of_the_day",
-                            "action": "spin_another",
-                            "widgetId": widget_id,
-                            "album": album_val,
-                            "message": summary,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": true,
-                        "album": album_val,
-                        "message": summary,
-                    }))
-                }
-                Err(err) => {
-                    let msg = format!("{err:#}");
-                    state.emit_event(
-                        "widget_ack",
-                        None,
-                        json!({
-                            "type": "widget_ack",
-                            "ok": false,
-                            "widgetKind": "album_of_the_day",
-                            "action": "spin_another",
-                            "widgetId": widget_id,
-                            "error": msg,
-                        }),
-                    );
-                    Ok(json!({
-                        "ok": false,
-                        "message": msg,
-                    }))
-                }
-            }
-        }
-        _ => {
-            state.emit_event(
-                "widget_ack",
-                None,
-                json!({
-                    "type": "widget_ack",
-                    "ok": true,
-                    "widgetKind": widget_kind,
-                    "action": action,
-                    "widgetId": widget_id,
-                }),
-            );
-            Ok(json!({ "ok": true }))
-        }
-    }
-}
-
-async fn find_widget_data(
-    state: &Arc<BridgeState>,
-    turn_id: Option<u64>,
-    widget_kind: &str,
-    target_id: Option<&str>,
-) -> Option<Value> {
-    if let Some(th) = state.clone_last_thread() {
-        for turn in th.turns.iter().rev() {
-            if let Some(wanted_tid) = turn_id
-                && turn.turn_id != Some(wanted_tid)
-            {
-                continue;
-            }
-            for w in turn.widgets.iter().rev() {
-                if w.kind == widget_kind
-                    && (target_id.is_none() || target_id == Some(w.id.as_str()))
-                {
-                    return Some(w.data.clone());
-                }
-            }
-        }
-    }
-    if let Some(tid) = turn_id {
-        let local_store_dir = state.local_store_dir();
-        let transport = state.effective_transport();
-        let loaded = run_off_runtime(move || {
-            loader::load_thread_for_turn_with_transport(
-                local_store_dir.as_deref(),
-                transport.as_ref(),
-                tid,
-                false,
-            )
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
-        if let Some((th, _)) = loaded {
-            for turn in th.turns.iter().rev() {
-                for w in turn.widgets.iter().rev() {
-                    if w.kind == widget_kind
-                        && (target_id.is_none() || target_id == Some(w.id.as_str()))
-                    {
-                        return Some(w.data.clone());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-async fn persist_updated_widget_data(
-    state: &Arc<BridgeState>,
-    turn_id: Option<u64>,
-    widget_kind: &str,
-    target_id: Option<&str>,
-    new_data: &Value,
-) {
-    let updated_turn = {
-        let mut guard = match state.last_thread.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        guard.as_mut().and_then(|th| {
-            for turn in th.turns.iter_mut().rev() {
-                if let Some(wanted_tid) = turn_id
-                    && turn.turn_id != Some(wanted_tid)
-                {
-                    continue;
-                }
-                if let Some(w) = turn.widgets.iter_mut().rev().find(|w| {
-                    w.kind == widget_kind
-                        && (target_id.is_none() || target_id == Some(w.id.as_str()))
-                }) {
-                    w.data = new_data.clone();
-                    // It shows the old data.
-                    w.view = None;
-                    w.rev = None;
-                    return Some((turn.turn_id, turn.widgets.clone()));
-                }
-            }
-            None
-        })
-    };
-
-    if let Some((Some(tid), widgets)) = updated_turn
-        && let Some(state_dir) = state.cfg.state_dir.clone()
-        && let Ok(tid_i64) = i64::try_from(tid)
-    {
-        let _ = tokio::task::spawn_blocking(move || {
-            if state_dir.join(store::DB_FILE).exists() {
-                let _ = store::update_turn_widgets(&state_dir, tid_i64, &widgets);
-            }
-        })
-        .await;
-    }
-}
-
-fn resolve_fast_profile(config: &Config) -> Option<String> {
-    let configured = config.routing.fast_profile.trim();
-    if !configured.is_empty() && configured != "default" && config.profiles.contains_key(configured)
-    {
-        return Some(configured.to_string());
-    }
-    if config.profiles.contains_key("fast") {
-        return Some("fast".to_string());
-    }
-    if config.routing.enabled && configured == "default" {
-        return Some("default".to_string());
-    }
-    None
-}
-
-fn is_day_plan_confirm_clean(markdown: &str, widgets: &[WidgetSpec], denied: &[String]) -> bool {
-    if !denied.is_empty() {
-        return false;
-    }
-    let mut saw_activated = false;
-    for w in widgets {
-        if w.kind == "day_plan" {
-            let status = w
-                .data
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if status == "error" || status == "failed" {
-                return false;
-            }
-            if status == "activated" {
-                saw_activated = true;
-            }
-        }
-    }
-    saw_activated || !markdown.trim().is_empty()
 }
 
 /* --------------------------------------------------------------------------
@@ -4440,60 +3692,6 @@ async fn handle_save_to_vault(
     }))
 }
 
-async fn handle_save_skill_template(
-    state: Arc<BridgeState>,
-    payload: Option<Value>,
-    skill_name: Option<String>,
-    skill_markdown: Option<String>,
-    template_html: Option<String>,
-) -> Result<Value> {
-    let p_obj = payload.as_ref().and_then(Value::as_object);
-    let get_str = |keys: &[&str]| -> Option<String> {
-        let obj = p_obj?;
-        for k in keys {
-            if let Some(s) = obj.get(*k).and_then(Value::as_str) {
-                return Some(s.to_string());
-            }
-        }
-        None
-    };
-
-    let raw_name = get_str(&["skillName", "skill_name", "name"])
-        .or(skill_name)
-        .unwrap_or_else(|| "widget-custom".to_string());
-    let skill_md = get_str(&["skillMarkdown", "skill_markdown", "markdown"])
-        .or(skill_markdown)
-        .unwrap_or_default();
-    let tpl_html = get_str(&["templateHtml", "template_html"])
-        .or(template_html)
-        .unwrap_or_default();
-
-    let skills_dir = state.cfg.skills_dir.clone();
-    let has_template = !tpl_html.trim().is_empty();
-    let out = tokio::task::spawn_blocking(move || {
-        actions::save_skill_files(skills_dir.as_deref(), &raw_name, &skill_md, &tpl_html, true)
-    })
-    .await
-    .context("skill template save worker panicked")??;
-
-    let mut paths = vec![out.path.clone()];
-    if out.saved
-        && has_template
-        && let Some(parent) = Path::new(&out.path).parent()
-    {
-        paths.push(parent.join("template.html").display().to_string());
-    }
-
-    Ok(json!({
-        "paths": paths,
-        "path": out.path,
-        "skillName": out.skill_name,
-        "saved": out.saved,
-        "previewOnly": out.preview_only,
-        "message": out.message,
-    }))
-}
-
 async fn handle_open_obsidian_note(state: Arc<BridgeState>, path: String) -> Result<Value> {
     let vault = state.cfg.vault.clone();
     let uri =
@@ -5166,12 +4364,6 @@ mod tests {
         assert_eq!(boot["data"]["vaultConfigured"], true);
         assert_eq!(boot["data"]["skillsDirConfigured"], true);
         assert_eq!(boot["data"]["stateDirConfigured"], true);
-        assert!(
-            boot["data"]["startBridgeJs"]
-                .as_str()
-                .unwrap()
-                .contains("window.heyComputer")
-        );
         assert_eq!(boot["data"]["thread"]["turns"][0]["turnId"], 7);
 
         // 2. load_history with FTS5 recall query
@@ -5242,25 +4434,7 @@ mod tests {
                 .contains("- [ ] Buy milk")
         );
 
-        // 6. save_skill_template
-        send_cmd(
-            &mut client_in,
-            7,
-            json!({
-                "type": "save_skill_template",
-                "payload": {
-                    "skillName": "Focus Timer",
-                    "skillMarkdown": "# Focus Timer\nUse for pomodoros.",
-                    "templateHtml": "<div>Timer</div>"
-                }
-            }),
-        )
-        .await;
-        let skill_res = read_json_line(&mut out).await;
-        assert_eq!(skill_res["ok"], true);
-        assert_eq!(skill_res["data"]["paths"].as_array().unwrap().len(), 2);
-
-        // 7. save_view_state persists mode 0600 viewer_last.json
+        // 6. save_view_state persists mode 0600 viewer_last.json
         send_cmd(
             &mut client_in,
             8,
@@ -5284,70 +4458,6 @@ mod tests {
                 & 0o777,
             0o600
         );
-
-        // 8. widget_action: tasks_journal toggle_journal_task emits widget_ack + updates file
-        send_cmd(
-            &mut client_in,
-            9,
-            json!({
-                "type": "widget_action",
-                "widget_kind": "tasks_journal",
-                "action": "toggle_journal_task",
-                "payload": { "text": "Buy coffee", "done": true }
-            }),
-        )
-        .await;
-        let mut saw_ack = false;
-        let mut saw_reply = false;
-        while !(saw_ack && saw_reply) {
-            let msg = read_json_line(&mut out).await;
-            if msg.get("event").and_then(Value::as_str) == Some("widget_ack") {
-                assert_eq!(msg["data"]["ok"], true);
-                assert_eq!(msg["data"]["widgetKind"], "tasks_journal");
-                saw_ack = true;
-            } else if msg.get("id").and_then(Value::as_u64) == Some(9) {
-                assert_eq!(msg["ok"], true);
-                assert_eq!(msg["data"]["ok"], true);
-                saw_reply = true;
-            }
-        }
-        assert!(
-            std::fs::read_to_string(&journal_file)
-                .unwrap()
-                .contains("- [x] Buy coffee")
-        );
-
-        // 9. widget_action: day_plan draft_reply returns followUpPrompt + emits widget_ack
-        send_cmd(
-            &mut client_in,
-            10,
-            json!({
-                "type": "widget_action",
-                "widget_kind": "day_plan",
-                "action": "draft_reply",
-                "payload": { "sender": "Robin", "channel": "Slack", "summary": "Review PR" }
-            }),
-        )
-        .await;
-        let mut saw_dp_ack = false;
-        let mut saw_dp_reply = false;
-        while !(saw_dp_ack && saw_dp_reply) {
-            let msg = read_json_line(&mut out).await;
-            if msg.get("event").and_then(Value::as_str) == Some("widget_ack") {
-                assert_eq!(msg["data"]["widgetKind"], "day_plan");
-                saw_dp_ack = true;
-            } else if msg.get("id").and_then(Value::as_u64) == Some(10) {
-                assert_eq!(msg["ok"], true);
-                assert_eq!(msg["data"]["followUpHidePrompt"], true);
-                assert!(
-                    msg["data"]["followUpPrompt"]
-                        .as_str()
-                        .unwrap()
-                        .contains("**Sender:** Robin")
-                );
-                saw_dp_reply = true;
-            }
-        }
 
         drop(client_in);
         bridge_task.await.unwrap().unwrap();
@@ -5745,8 +4855,19 @@ mod tests {
             )
             .await;
             assert_eq!(failed.get("connectionLost"), None);
-            // Never accepted: nothing goes on.
-            assert_eq!(last(Vec::new(), None).await.get("connectionLost"), None);
+            // The daemon may have it, and has not said so.
+            let error = |message: &str| {
+                Some(Reply::Error {
+                    message: message.to_string(),
+                })
+            };
+            for end in [None, error(crate::node::LOST_IN_FLIGHT)] {
+                let unheard = last(Vec::new(), end).await;
+                assert_eq!(unheard["connectionLost"], true);
+                assert_eq!(unheard["turnId"], Value::Null);
+            }
+            let refused = last(Vec::new(), error("no such project")).await;
+            assert_eq!(refused.get("connectionLost"), None);
         }
 
         let attach = json!({ "type": "attach", "conversation_id": 57 });

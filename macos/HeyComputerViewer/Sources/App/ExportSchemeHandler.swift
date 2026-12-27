@@ -1,22 +1,18 @@
 import Foundation
 @preconcurrency import WebKit
 
-// MARK: - Custom WKURLSchemeHandler (`hc://app/...` & `hc://local/...`)
-
+/// Answers a page that is made into a PDF with the font of its formulas (`hc://app/fonts/…`) and with
+/// local images (`hc://local/…`).
 @MainActor
-final class HCURLSchemeHandler: NSObject, WKURLSchemeHandler {
+final class ExportSchemeHandler: NSObject, WKURLSchemeHandler {
     private nonisolated static let maxLocalImageBytes = 50 * 1024 * 1024
 
     private weak var appState: AppState?
-    private let initialTopInset: Int
-    private let initialBottomInset: Int
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stoppedTasks: Set<ObjectIdentifier> = []
 
-    init(appState: AppState, initialTopInset: Int = 64, initialBottomInset: Int = 140) {
+    init(appState: AppState) {
         self.appState = appState
-        self.initialTopInset = initialTopInset
-        self.initialBottomInset = initialBottomInset
     }
 
     func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
@@ -52,37 +48,15 @@ final class HCURLSchemeHandler: NSObject, WKURLSchemeHandler {
         let rawPath = url.path
         let trimmed = rawPath.hasPrefix("/") ? String(rawPath.dropFirst()) : rawPath
 
-        if trimmed.isEmpty || trimmed == "index.html" {
-            guard let appState else {
-                respond(task, taskId: taskId, url: url, status: 503, mime: "text/plain", data: Data())
-                return
-            }
-            let html = CanvasAssetResolver.buildShellHTML(
-                appState: appState,
-                topInset: initialTopInset,
-                bottomInset: initialBottomInset
-            )
-            respond(
-                task,
-                taskId: taskId,
-                url: url,
-                status: 200,
-                mime: "text/html; charset=utf-8",
-                data: Data(html.utf8)
-            )
-            return
-        }
-
         let assetsDir = appState?.bootFlags.assetsDir
-        guard let assetURL = CanvasAssetResolver.resolveAsset(relativePath: trimmed, bootAssetsDir: assetsDir),
+        guard trimmed.hasPrefix("fonts/"), let assetURL = AssetResolver.resolveAsset(relativePath: trimmed, bootAssetsDir: assetsDir),
               let data = try? Data(contentsOf: assetURL)
         else {
             respond(task, taskId: taskId, url: url, status: 404, mime: "text/plain; charset=utf-8", data: Data())
             return
         }
 
-        let mime = CanvasAssetResolver.mimeType(forPath: assetURL.path)
-        respond(task, taskId: taskId, url: url, status: 200, mime: mime, data: data)
+        respond(task, taskId: taskId, url: url, status: 200, mime: "font/otf", data: data)
     }
 
     private func handleLocalImageRequest(url: URL, task: any WKURLSchemeTask, taskId: ObjectIdentifier) {

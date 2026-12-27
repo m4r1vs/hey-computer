@@ -331,15 +331,18 @@ public struct TurnFooter: View {
     /// with every word.
     private var hasWords: Bool { turn.wordCount > 0 || !turn.markdown.isEmpty }
     let openProject: ((String) -> Void)?
+    let openSchedule: ((String) -> Void)?
     let copy: SharedCopy
 
     public init(
-        turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, openProject: ((String) -> Void)?, copy: SharedCopy
+        turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, openProject: ((String) -> Void)?,
+        openSchedule: ((String) -> Void)?, copy: SharedCopy
     ) {
         self.turn = turn
         self.showsInfo = showsInfo
         self.copyAnswer = copyAnswer
         self.openProject = openProject
+        self.openSchedule = openSchedule
         self.copy = copy
     }
 
@@ -349,18 +352,9 @@ public struct TurnFooter: View {
                 if !turn.createdAt.isEmpty { Text(turn.createdAt) }
                 if let profile = Self.profile(of: turn) { Text(profile) }
                 if let schedule = turn.scheduleName, !schedule.isEmpty {
-                    Label(schedule, systemImage: "calendar.badge.clock")
+                    place(schedule, "calendar.badge.clock", openSchedule)
                 }
-                if let slug = turn.projectSlug, !slug.isEmpty {
-                    if let openProject {
-                        Button { openProject(slug) } label: { Label(slug, systemImage: "folder") }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.tint)
-                            .pointerStyle(.link)
-                    } else {
-                        Label(slug, systemImage: "folder")
-                    }
-                }
+                if let slug = turn.projectSlug, !slug.isEmpty { place(slug, "folder", openProject) }
                 if showsInfo {
                     if let duration = Self.duration(turn.durationMs) { Label(duration, systemImage: "stopwatch") }
                     if turn.wordCount > 0 { Label("\(turn.wordCount)", systemImage: "text.word.spacing") }
@@ -382,6 +376,17 @@ public struct TurnFooter: View {
         .monospacedDigit()
         .foregroundStyle(.secondary)
         .turnColumn()
+    }
+
+    @ViewBuilder private func place(_ name: String, _ symbol: String, _ open: ((String) -> Void)?) -> some View {
+        if let open {
+            Button { open(name) } label: { Label(name, systemImage: symbol) }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
+                .pointerStyle(.link)
+        } else {
+            Label(name, systemImage: symbol)
+        }
     }
 
     static func profile(of turn: ViewerTurn) -> String? {
@@ -412,6 +417,36 @@ public struct TurnNotice: View {
             ),
             copy: copy
         )
+    }
+}
+
+/// Above a conversation that belongs to a project: the way back to it.
+struct ConversationProject: View {
+    let slug: String
+    let open: (String) -> Void
+
+    var body: some View {
+        Button { open(slug) } label: { Label(slug, systemImage: "folder") }
+            .buttonStyle(.plain)
+            .labelIconToTitleSpacing(5)
+            .font(.callout)
+            .foregroundStyle(.tint)
+            .pointerStyle(.link)
+            .turnColumn()
+    }
+}
+
+struct DocumentHead: View {
+    let document: ConversationDocument
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(document.kind == .markdown ? "Markdown" : "Project Hub").font(.subheadline.weight(.semibold)).foregroundStyle(.tint)
+            Text(document.title).font(.system(.largeTitle, design: .serif, weight: .bold))
+            if !document.path.isEmpty { Text(document.path).font(.callout.monospaced()).foregroundStyle(.secondary) }
+        }
+        .textSelection(.enabled)
+        .turnColumn()
     }
 }
 

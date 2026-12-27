@@ -13,6 +13,8 @@ struct ConversationBlock: Equatable {
 
     enum Part: Hashable {
         case prompt, steps, question, banners, queue, footer, notice
+        /// Above the first turn.
+        case empty, project, document
         /// By the id of the segment.
         case segment(String)
 
@@ -32,6 +34,9 @@ struct ConversationBlock: Equatable {
         case queue([InboxMessage])
         case footer(ViewerTurn, showsInfo: Bool)
         case notice(ConversationNotice)
+        case empty(title: String)
+        case project(String)
+        case document(ConversationDocument)
     }
 
     let id: ID
@@ -54,7 +59,8 @@ struct ConversationBlock: Equatable {
         case .banners(let turn): turn.errorMessage ?? ""
         case .queue(let messages): messages.map(\.text).joined(separator: "\n")
         case .notice(let notice): notice.message
-        case .footer: ""
+        case .document(let document): [document.title, document.path].joined(separator: "\n")
+        case .footer, .empty, .project: ""
         }
     }
 
@@ -74,6 +80,8 @@ struct ConversationBlock: Equatable {
 struct ConversationPage {
     static let gapInTurn: CGFloat = 14
     static let gapBetweenTurns: CGFloat = 44
+    /// `ConversationBlock.ID.item` of what stands above the first turn.
+    static let head = -1
 
     var state = ConversationState()
     var blocks: [ConversationBlock] = []
@@ -86,27 +94,46 @@ struct ConversationPage {
         /// Whose steps are not as they are by themselves.
         var steps: [Int: Bool] = [:]
         var showsInfo = false
+        /// Whether morning briefs have a drop cap by themselves: until the reader switches them off.
+        var keepsDropCaps = true
     }
 
     /// The parts of an answer count through all of it, which takes a look at all of
     /// its HTML. So they are kept until the answer changes.
     @MainActor
     final class PartCache {
-        private var turns: [Int: (segments: [AnswerSegment], parts: [String: MarkdownPart])] = [:]
+        struct Answer {
+            fileprivate var source: Source
+            var segments: [AnswerSegment]
+            var parts: [String: MarkdownPart]
+        }
 
-        func parts(of turn: ConversationTurn) -> [String: MarkdownPart] {
-            guard let segments = turn.segments else { return [:] }
-            if let known = turns[turn.key], known.segments == segments { return known.parts }
+        fileprivate enum Source: Equatable {
+            case segments([AnswerSegment])
+            /// A document, or an answer from a bridge that is older than segments: its cards come last.
+            case html(String, cards: [String])
+        }
+
+        private var answers: [Int: Answer] = [:]
+
+        func answer(of turn: ConversationTurn) -> Answer {
+            let source = turn.segments.map(Source.segments) ?? .html(turn.turn.html, cards: turn.turn.widgets.map(\.id))
+            if let known = answers[turn.key], known.source == source { return known }
+            let segments: [AnswerSegment] = switch source {
+            case .segments(let segments): segments
+            case .html(let html, let cards): AnswerSegment.whole(html, text: MarkdownSource.text(in: html), widgets: cards)
+            }
             let markdown = segments.compactMap { if case .markdown(let part) = $0 { part } else { nil } }
             let parts = Dictionary(
                 zip(markdown.map(\.id), MarkdownPart.numbered(markdown.map(MarkdownPart.init))), uniquingKeysWith: { $1 }
             )
-            turns[turn.key] = (segments, parts)
-            return parts
+            let answer = Answer(source: source, segments: segments, parts: parts)
+            answers[turn.key] = answer
+            return answer
         }
 
         func keep(_ keys: Set<Int>) {
-            turns = turns.filter { keys.contains($0.key) }
+            answers = answers.filter { keys.contains($0.key) }
         }
     }
 
@@ -116,15 +143,31 @@ struct ConversationPage {
         isAnswering = isSending || state.items.contains { item in
             if case .turn(let turn) = item { turn.stream != nil } else { false }
         }
+        func addHead(_ part: ConversationBlock.Part, _ content: ConversationBlock.Content, gap: CGFloat = 0) {
+            blocks.append(.init(id: .init(item: Self.head, part: part), content: content, gap: gap, isLive: false))
+        }
+        if let document = state.document {
+            addHead(.document, .document(document))
+        } else if state.items.isEmpty {
+            // What was just sent comes in a moment.
+            if !isSending { addHead(.empty, .empty(title: state.thread?.title ?? ""), gap: 72) }
+        } else if let slug = state.thread?.projectSlug, !slug.isEmpty {
+            addHead(.project, .project(slug))
+        }
+        let isBelowHead = !blocks.isEmpty
         for item in state.items {
             let first = blocks.count
             switch item {
             case .notice(let notice):
                 blocks.append(.init(id: .init(item: notice.key, part: .notice), content: .notice(notice), gap: 0, isLive: false))
             case .turn(let turn):
-                blocks += Self.blocks(of: turn, reader: reader, label: labels(turn), parts: cache.parts(of: turn))
+                blocks += Self.blocks(
+                    of: turn, isDocument: state.document != nil, reader: reader, label: labels(turn), answer: cache.answer(of: turn)
+                )
             }
-            if first < blocks.count { blocks[first].gap = first == 0 ? 0 : Self.gapBetweenTurns }
+            if first < blocks.count {
+                blocks[first].gap = first == 0 ? 0 : isBelowHead && first == 1 ? 20 : Self.gapBetweenTurns
+            }
         }
         cache.keep(Set(state.items.map(\.key)))
     }
@@ -143,7 +186,7 @@ struct ConversationPage {
     }
 
     private static func blocks(
-        of turn: ConversationTurn, reader: Reader, label: String?, parts: [String: MarkdownPart]
+        of turn: ConversationTurn, isDocument: Bool, reader: Reader, label: String?, answer: PartCache.Answer
     ) -> [ConversationBlock] {
         let isLive = turn.stream != nil
         // What the small parts show of a turn is not its answer, which changes with
@@ -164,10 +207,11 @@ struct ConversationPage {
         let notes = turn.turn.statusNotes
         let steps = ConversationBlock.Content.steps(notes, label: isLive ? label : nil, isOpen: reader.steps[turn.key] ?? false)
         if !notes.isEmpty { add(.steps, steps) }
-        for segment in turn.segments ?? [] {
+        for segment in answer.segments {
             switch segment {
             case .markdown(let markdown):
-                guard let part = parts[markdown.id] else { continue }
+                guard var part = answer.parts[markdown.id] else { continue }
+                part.hasDropCap = reader.keepsDropCaps && (about.isMorningBrief || about.dropCapHint)
                 let state = reader.parts[turn.key] ?? PartState()
                 add(.segment(markdown.id), .markdown(part, state), gap: gap(above: part))
             case .card(let id, let widgetID):
@@ -180,7 +224,7 @@ struct ConversationPage {
         if let question = turn.turn.pendingQuestion { add(.question, .question(question)) }
         if !TurnBanners.isEmpty(about) { add(.banners, .banners(about)) }
         if !turn.queued.isEmpty { add(.queue, .queue(turn.queued)) }
-        if !isLive { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
+        if !isLive, !isDocument { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
         return blocks
     }
 }

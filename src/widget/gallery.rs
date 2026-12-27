@@ -37,8 +37,8 @@ pub struct Gallery {
     pub themes: Vec<String>,
     /// In CSS pixels. Empty: 720 and 340.
     pub widths: Vec<u32>,
-    /// Without the edge and the surface around a card.
-    pub bare: bool,
+    /// In glass mode, over a wallpaper from black to white.
+    pub glass: bool,
 }
 
 impl Gallery {
@@ -76,7 +76,7 @@ impl Gallery {
                     }
                     frames.push(json!({
                         "palette": name, "theme": theme, "width": width, "style": style,
-                        "bare": self.bare,
+                        "glass": self.glass,
                     }));
                 }
             }
@@ -259,7 +259,7 @@ mod tests {
             palettes: Vec::new(),
             themes: Vec::new(),
             widths: Vec::new(),
-            bare: false,
+            glass: false,
         }
     }
 

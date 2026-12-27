@@ -27,8 +27,8 @@ static TOKEN_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Maximum local image file size served over `hc://local/...` (50 MiB).
 pub const MAX_LOCAL_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Top-frame JavaScript bridge injected at document start into both WebKitGTK
-/// and macOS `WKWebView`. Call [`build_start_bridge_js`] to bind a per-session
+/// Top-frame JavaScript bridge injected at document start into the page of the
+/// Linux app. Call [`build_start_bridge_js`] to bind a per-session
 /// IPC token before injection.
 pub const START_BRIDGE_JS: &str = r#"
 (() => {

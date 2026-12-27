@@ -1,7 +1,6 @@
 {
-  "divergence": "canvas.js begins a turn without a prompt for text that has no turn here.",
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_chunk", "id": 80, "turnId": 80, "chunk": "Hello", "delta": "Hello", "html": "<p>Hello</p>"},
     {"type": "stream_chunk", "id": 81, "turnId": 81, "chunk": " there", "delta": " there", "html": "<p>there</p>"}
   ],

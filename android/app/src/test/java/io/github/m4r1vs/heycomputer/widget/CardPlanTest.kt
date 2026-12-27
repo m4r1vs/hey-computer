@@ -122,6 +122,16 @@ class CardPlanTest {
     }
 
     @Test
+    fun aHighlightIsAStatementOnlyWithLargeWords() {
+        fun highlight(vararg children: CardNode) =
+            planOf(card(CardNode.Item("Focus", tone = Tone.ACCENT, children = children.toList()))).blocks.single()
+                as CardBlock.Highlight
+        assertFalse(highlight().isStatement)
+        assertFalse(highlight(CardNode.Text("On the way", TextRole.BODY, Tone.NEUTRAL)).isStatement)
+        assertTrue(highlight(CardNode.Text("Finish the offer", TextRole.LEAD, Tone.NEUTRAL)).isStatement)
+    }
+
+    @Test
     fun aRowOfButtonsIsOneLine() {
         fun lines(vararg nodes: CardNode) = planOf(card(*nodes)).blocks.map { (it as CardBlock.Buttons).buttons.size }
         assertEquals(listOf(2), lines(button("a"), button("b")))
@@ -192,13 +202,23 @@ class CardPlanTest {
     }
 
     @Test
-    fun aChoiceIsButtonsOnlyIfTheyFit() {
-        assertEquals(ChoiceLook.BUTTONS, phone.lookOf(options("Cool", "Neutral", "Warm")))
-        assertEquals(ChoiceLook.LIST, phone.copy(fontScale = 2f).lookOf(options("Cool", "Neutral", "Warm")))
-        assertEquals(ChoiceLook.LIST, phone.lookOf(options("Only")))
-        assertEquals(ChoiceLook.LIST, phone.lookOf(options("On the way there", "On the way back")))
-        assertEquals(ChoiceLook.MENU, phone.lookOf(options("a", "b", "c", "d", "e", "f")))
-        assertEquals(ChoiceLook.LIST, phone.lookOf(emptyList()))
+    fun aChoiceIsOneLineOfButtonsOrTwoOrAMenu() {
+        fun CardRoom.sizes(vararg labels: String) = linesOf(options(*labels))?.map { it.size }
+        assertEquals(listOf(3), phone.sizes("Cool", "Neutral", "Warm"))
+        assertEquals(listOf(1), phone.sizes("Only"))
+        assertEquals(listOf(1, 1), phone.copy(fontScale = 1.2f).sizes("On the way there today", "On the way back today"))
+        assertEquals(listOf(2, 2), phone.sizes("Candlelight", "Evening film", "Bright day", "Reading corner"))
+        assertEquals(listOf(2, 1), phone.sizes("Vegetarian", "Vegetarian", "Everything else"))
+        assertNull(phone.sizes("One that is much too long for any line of a phone", "Other"))
+        assertNull(phone.sizes("a", "b", "c", "d", "e", "f"))
+        assertNull(phone.sizes())
+    }
+
+    @Test
+    fun theButtonsOfALineAreEquallyWideIfTheirWordsAllowIt() {
+        assertEquals(listOf(1f, 1f), phone.sharesOf(options("Window", "Aisle")))
+        val (short, long) = phone.sharesOf(options("Any", "Only by the window please"))
+        assertTrue(long > short)
     }
 
     @Test

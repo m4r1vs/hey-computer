@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import io.github.m4r1vs.heycomputer.markdown.CodeToken
 import io.github.m4r1vs.heycomputer.markdown.MarkdownTheme
 import io.github.m4r1vs.heycomputer.markdown.SidewaysScroll
+import io.github.m4r1vs.heycomputer.markdown.TabStops
 import io.github.m4r1vs.heycomputer.markdown.codeStyle
 import io.github.m4r1vs.heycomputer.markdown.rememberImage
 import io.github.m4r1vs.heycomputer.markdown.rememberMarkdownTheme
@@ -215,7 +216,8 @@ private fun CodeLines(lines: List<List<Run>>) {
                     buildAnnotatedString {
                         chunk.forEachIndexed { index, line ->
                             if (index > 0) append('\n')
-                            for (run in line) withStyle(codeStyle(run.token, theme)) { append(run.text) }
+                            val tabs = TabStops()
+                            for (run in line) withStyle(codeStyle(run.token, theme)) { append(tabs.expand(run.text)) }
                         }
                     }
                 }
@@ -256,7 +258,8 @@ private fun DiffLines(lines: List<DiffLine>) {
                     for (line in group) {
                         withStyle(hanging) {
                             append(sign)
-                            for (run in line.runs) withStyle(codeStyle(run.token, theme)) { append(run.text) }
+                            val tabs = TabStops()
+                            for (run in line.runs) withStyle(codeStyle(run.token, theme)) { append(tabs.expand(run.text)) }
                         }
                     }
                 }

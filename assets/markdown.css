@@ -1,16 +1,167 @@
 /* The page of the macOS app that shows one part of an answer. Loaded after
-   viewer.css and macos-canvas.css, which say how Markdown looks: only what a page
-   needs that is as high as its content and never scrolls itself. */
+   viewer.css, which says how Markdown looks. First its surfaces on glass, then what
+   a page needs that is as high as its content and never scrolls itself. */
+
+:root {
+  --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.72);
+  --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.84);
+  --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.52);
+  --hc-surface-border: rgba(var(--primary-text-color), 0.11);
+  --hc-surface-border-strong: rgba(var(--primary-text-color), 0.18);
+  --hc-surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.52);
+}
+
+[data-theme="dark"],
+[data-theme="auto"][data-system-dark="true"] {
+  --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.72);
+  --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.82);
+  --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.52);
+  --hc-surface-border: rgba(var(--primary-text-color), 0.13);
+  --hc-surface-border-strong: rgba(var(--primary-text-color), 0.22);
+  --hc-surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-system-dark="false"]),
+  [data-theme="auto"]:not([data-system-dark="false"]) {
+    --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.72);
+    --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.82);
+    --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.52);
+    --hc-surface-border: rgba(var(--primary-text-color), 0.13);
+    --hc-surface-border-strong: rgba(var(--primary-text-color), 0.22);
+    --hc-surface-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --hc-surface-translucent: rgba(var(--secondary-bg-color), 0.9);
+    --hc-surface-translucent-strong: rgba(var(--secondary-bg-color), 0.95);
+    --hc-surface-subtle: rgba(var(--tertiary-bg-color), 0.78);
+    --hc-surface-border: rgba(var(--primary-text-color), 0.24);
+    --hc-surface-border-strong: rgba(var(--primary-text-color), 0.36);
+  }
+}
+
+.code-block {
+  background-color: var(--hc-surface-translucent-strong);
+  border-color: var(--card-border);
+  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
+}
+
+.code-body {
+  background-color: transparent;
+}
+
+.markdown-content > pre {
+  background-color: var(--hc-surface-translucent-strong);
+  border-color: var(--card-border);
+  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
+}
+
+.code-btn {
+  background-color: var(--hc-surface-translucent-strong);
+}
+
+.code-output {
+  background-color: var(--hc-surface-subtle);
+  border-top-color: var(--hc-surface-border);
+}
+
+.code-output-body {
+  background-color: var(--hc-surface-translucent-strong);
+  border-color: var(--hc-surface-border);
+}
+
+.callout {
+  background-color: var(--hc-surface-translucent);
+  border-color: var(--card-border);
+  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
+}
+
+.md-details {
+  background-color: var(--hc-surface-translucent);
+  box-shadow: var(--hc-surface-highlight);
+}
+
+.markdown-content blockquote {
+  background-color: var(--hc-surface-translucent);
+  box-shadow: var(--hc-surface-highlight);
+}
+
+.markdown-content .table-scroll {
+  background-color: var(--hc-surface-translucent-strong);
+  border-color: var(--card-border);
+  box-shadow: var(--hc-surface-highlight), var(--shadow-soft);
+}
+
+.markdown-content thead th {
+  background-color: var(--hc-surface-subtle);
+}
+
+.math-display {
+  background-color: var(--hc-surface-translucent);
+  border-color: var(--card-border);
+  box-shadow: var(--hc-surface-highlight);
+}
+
+.disarmed-image,
+.markdown-content a.disarmed-image {
+  background-color: var(--hc-surface-translucent);
+}
+
+.hc-img-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.34rem 0.72rem;
+  margin: 0.85rem 0;
+  border-radius: 8px;
+  border: 1px dashed var(--hc-surface-border-strong);
+  background-color: var(--hc-surface-subtle);
+  color: rgb(var(--muted-text-color));
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.code-btn:focus-visible {
+  outline: 2px solid rgb(var(--primary-color));
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remarkable-send-btn[data-state="sending"] {
+    animation: none !important;
+  }
+}
+
+/* The page */
 
 html {
   overflow: hidden;
-  scroll-padding: 0;
+}
+
+/* The glass of the window shows through. */
+html,
+body {
+  background: transparent !important;
+  overscroll-behavior: none;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 body {
   min-height: 0;
+  /* The view is as wide as the column and its margins (`ConversationView.side`). */
+  padding: 0 20px;
   /* Every page is a view of its own, so this cannot be in step. */
   transition: none;
+}
+
+.turn-card,
+.turn-body {
+  min-width: 0;
 }
 
 .turn-card {

@@ -53,7 +53,7 @@ final class MarkdownPage: WKWebView {
         configuration.userContentController.addUserScript(WKUserScript(
             source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Self.world
         ))
-        // As the canvas does it: the glass of the window shows through.
+        // The glass of the window shows through.
         setValue(false, forKey: "drawsBackground")
         underPageBackgroundColor = .clear
         allowsBackForwardNavigationGestures = false
@@ -265,6 +265,7 @@ extension MarkdownPart {
         [
             "html": html,
             "isFirst": isFirst,
+            "hasDropCap": hasDropCap,
             "after": after?.rawValue ?? NSNull(),
             "headings": headings.map { ["level": $0.level, "text": $0.text] as [String: Any] },
             "detailsBefore": detailsBefore,

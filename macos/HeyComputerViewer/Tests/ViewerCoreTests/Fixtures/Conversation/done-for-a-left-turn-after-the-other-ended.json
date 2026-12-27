@@ -1,5 +1,4 @@
 {
-  "divergence": "canvas.js puts the answer in place of the card and forgets what the card knew: the ask it came from, and that it was typed.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": [
       {"id": "12", "turnId": 12, "conversationId": 12, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "badge": "default", "profile": "", "lane": "thread", "origin": "typed", "status": "completed", "createdAt": "2026-03-02 09:14", "wordCount": 3, "markdown": "Two before noon.", "html": "<p>Two before noon.</p>"},

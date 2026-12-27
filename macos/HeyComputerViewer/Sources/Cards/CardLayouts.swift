@@ -1,40 +1,135 @@
 import SwiftUI
 
-/// Columns of one width, as many as there is room for, and at most three.
-struct Columns: Layout {
-    let minWidth: CGFloat
+/// Tiles of one width, as many in a line as there is room for without cutting their
+/// words. One is not left alone in the last line if another number avoids that.
+struct Tiles: Layout {
     let spacing: CGFloat
-    let lineSpacing: CGFloat
+    private static let widths: ClosedRange<CGFloat> = 128...280
+    private static let most = 4
 
-    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (width: CGFloat, count: Int, heights: [CGFloat]) {
-        let most = max(1, min(3, subviews.count))
-        let count = width.isFinite ? max(1, min(most, Int((width + spacing) / (minWidth + spacing)))) : most
-        let each = width.isFinite ? max(0, (width - CGFloat(count - 1) * spacing) / CGFloat(count)) : minWidth
+    /// Of `count` tiles, if there is room for `most` in a line.
+    static func perLine(_ count: Int, most: Int) -> Int {
+        let most = max(1, min(count, most))
+        return (1...most).last { $0 == 1 || count % $0 != 1 } ?? 1
+    }
+
+    /// Each question about a view lays it out, and a card is asked often.
+    struct Cache {
+        var widest: CGFloat?
+        var last: (room: CGFloat, places: Places)?
+    }
+
+    struct Places {
+        var width: CGFloat
+        var count: Int
+        var heights: [CGFloat]
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) { cache = Cache() }
+
+    private func arrange(_ width: CGFloat, _ subviews: Subviews, _ cache: inout Cache) -> Places {
+        if let last = cache.last, last.room == width { return last.places }
+        let widest = cache.widest ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+        cache.widest = widest
+        let needed = min(max(widest.rounded(.up), Self.widths.lowerBound), Self.widths.upperBound)
+        let room = width.isFinite ? Int((width + spacing) / (needed + spacing)) : Self.most
+        let count = Self.perLine(subviews.count, most: min(room, Self.most))
+        let each = width.isFinite ? max(0, (width - CGFloat(count - 1) * spacing) / CGFloat(count)) : needed
         let heights = stride(from: 0, to: subviews.count, by: count).map { start in
             subviews[start..<min(start + count, subviews.count)]
                 .map { $0.sizeThatFits(ProposedViewSize(width: each, height: nil)).height }.max() ?? 0
         }
-        return (each, count, heights)
+        let places = Places(width: each, count: count, heights: heights)
+        cache.last = (width, places)
+        return places
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let (width, count, heights) = arrange(proposal.width ?? .infinity, subviews)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let places = arrange(proposal.width ?? .infinity, subviews, &cache)
         return CGSize(
-            width: proposal.width ?? CGFloat(count) * width + CGFloat(count - 1) * spacing,
-            height: heights.reduce(0, +) + CGFloat(max(0, heights.count - 1)) * lineSpacing
+            width: proposal.width ?? CGFloat(places.count) * places.width + CGFloat(places.count - 1) * spacing,
+            height: places.heights.reduce(0, +) + CGFloat(max(0, places.heights.count - 1)) * spacing
         )
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let (width, count, heights) = arrange(bounds.width, subviews)
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let places = arrange(bounds.width, subviews, &cache)
+        let width = places.width, count = places.count, heights = places.heights
         for (index, view) in subviews.enumerated() {
             let line = index / count
-            let y = heights[..<line].reduce(0, +) + CGFloat(line) * lineSpacing
+            let y = heights[..<line].reduce(0, +) + CGFloat(line) * spacing
             view.place(
                 at: CGPoint(x: bounds.minX + CGFloat(index % count) * (width + spacing), y: bounds.minY + y),
                 proposal: ProposedViewSize(width: width, height: heights[line])
             )
         }
+    }
+}
+
+/// A label, and at the end of its line what it is about. The controls of all rows
+/// begin in one line. Where the line is short, a control can go below its label, and
+/// it does so if the label would take many lines beside it.
+struct LabeledRow: Layout {
+    /// The least width of a line that holds both.
+    var minWidth: CGFloat = 0
+    private let spacing: CGFloat = 16
+    private let below: CGFloat = 6
+
+    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (label: CGRect, control: CGRect, height: CGFloat) {
+        func size(_ view: LayoutSubview, _ width: CGFloat) -> CGSize {
+            view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        }
+        let controlWidth = min(340, (width * 0.6).rounded())
+        let beside = size(subviews[0], width - controlWidth - spacing)
+        if width < minWidth || beside.height > subviews[0].sizeThatFits(.unspecified).height * 2.5 {
+            let label = size(subviews[0], width), control = size(subviews[1], width)
+            return (
+                CGRect(origin: .zero, size: label),
+                CGRect(x: 0, y: label.height + below, width: width, height: control.height),
+                label.height + below + control.height
+            )
+        }
+        let label = beside, control = size(subviews[1], controlWidth)
+        let height = max(label.height, control.height)
+        return (
+            CGRect(x: 0, y: (height - label.height) / 2, width: label.width, height: label.height),
+            CGRect(x: width - controlWidth, y: (height - control.height) / 2, width: controlWidth, height: control.height),
+            height
+        )
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let width = proposal.width.map { $0.isFinite ? $0 : 480 } ?? 480
+        return CGSize(width: width, height: arrange(width, subviews).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let places = arrange(bounds.width, subviews)
+        for (view, place) in [(subviews[0], places.label), (subviews[1], places.control)] {
+            view.place(
+                at: CGPoint(x: bounds.minX + place.minX, y: bounds.minY + place.minY), proposal: ProposedViewSize(place.size)
+            )
+        }
+    }
+}
+
+/// One view, as wide as it likes, or as there is room for. Asked what it likes, it says
+/// `ideal` at most.
+struct UpTo: Layout {
+    var ideal = CGFloat.infinity
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let width = min(view.sizeThatFits(.unspecified).width, proposal.width ?? ideal)
+        return CGSize(width: width, height: view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

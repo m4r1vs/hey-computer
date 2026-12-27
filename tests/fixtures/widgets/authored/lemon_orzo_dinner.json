@@ -1,0 +1,349 @@
+{
+  "about": "Show when picking or cooking a weeknight dinner so the photo and key stats confirm the meal at a glance while checkable ingredients feed directly into a shopping list and steps stay tucked away until needed.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "alt": "Bowl of creamy lemon orzo with wilted baby spinach and toasted pine nuts",
+          "aspect": "wide",
+          "type": "image",
+          "url": "https://img.example.org/lemon-orzo.jpg"
+        },
+        {
+          "role": "lead",
+          "text": "Toast the dry orzo in olive oil first, then simmer straight in broth so the starch makes the sauce.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "icon": "clock",
+              "subtitle": "Prep and cook",
+              "title": "25 min",
+              "type": "item"
+            },
+            {
+              "icon": "check",
+              "subtitle": "Easy cleanup",
+              "title": "One pot",
+              "tone": "good",
+              "type": "item"
+            },
+            {
+              "icon": "info",
+              "subtitle": "Per serving",
+              "title": "580 kcal",
+              "type": "item"
+            }
+          ],
+          "type": "grid"
+        },
+        {
+          "children": [
+            {
+              "label": "on hand",
+              "of": "ing",
+              "type": "count"
+            },
+            {
+              "children": [
+                {
+                  "checked": true,
+                  "meta": "180 g",
+                  "name": "ing.orzo",
+                  "title": "Dry orzo",
+                  "type": "item"
+                },
+                {
+                  "checked": true,
+                  "meta": "500 ml",
+                  "name": "ing.broth",
+                  "title": "Vegetable broth",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "meta": "80 g",
+                  "name": "ing.spinach",
+                  "title": "Baby spinach",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "meta": "1 whole",
+                  "name": "ing.lemon",
+                  "subtitle": "Zest and juice",
+                  "title": "Lemon",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "meta": "40 g",
+                  "name": "ing.parmesan",
+                  "title": "Grated parmesan",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "meta": "2 tbsp",
+                  "name": "ing.pine_nuts",
+                  "subtitle": "Optional crunch",
+                  "title": "Pine nuts",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Ingredients",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "meta": "3 min",
+                  "subtitle": "Warm olive oil with sliced garlic and stir dry orzo until lightly golden.",
+                  "title": "Toast the orzo",
+                  "type": "item"
+                },
+                {
+                  "meta": "10 min",
+                  "subtitle": "Pour in warm broth and stir occasionally until tender and glossy.",
+                  "title": "Simmer in broth",
+                  "type": "item"
+                },
+                {
+                  "meta": "2 min",
+                  "subtitle": "Fold in spinach, lemon zest, juice, and parmesan, then top with pine nuts.",
+                  "title": "Finish off the heat",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "open": false,
+          "title": "Cooking steps",
+          "type": "disclosure"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Add the unchecked lemon orzo ingredients to my shopping list.",
+                "type": "submit"
+              },
+              "icon": "task",
+              "label": "Add missing to list",
+              "name": "recipe.missing",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Start a 10-minute simmer timer for the orzo.",
+                "type": "prompt"
+              },
+              "icon": "clock",
+              "label": "Start 10 min timer",
+              "name": "recipe.timer",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://example.org/recipes/creamy-lemon-orzo"
+              },
+              "icon": "link",
+              "label": "Full recipe",
+              "name": "recipe.source",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Weeknight dinner · Serves 2"
+    },
+    "kind": "card",
+    "title": "Creamy lemon orzo"
+  },
+  "values": {
+    "ing.broth": true,
+    "ing.lemon": false,
+    "ing.orzo": true,
+    "ing.parmesan": false,
+    "ing.pine_nuts": false,
+    "ing.spinach": false
+  },
+  "view": {
+    "children": [
+      {
+        "alt": "Bowl of creamy lemon orzo with wilted baby spinach and toasted pine nuts",
+        "aspect": "wide",
+        "type": "image",
+        "url": "https://img.example.org/lemon-orzo.jpg"
+      },
+      {
+        "role": "lead",
+        "text": "Toast the dry orzo in olive oil first, then simmer straight in broth so the starch makes the sauce.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "icon": "clock",
+            "subtitle": "Prep and cook",
+            "title": "25 min",
+            "type": "item"
+          },
+          {
+            "icon": "check",
+            "subtitle": "Easy cleanup",
+            "title": "One pot",
+            "tone": "good",
+            "type": "item"
+          },
+          {
+            "icon": "info",
+            "subtitle": "Per serving",
+            "title": "580 kcal",
+            "type": "item"
+          }
+        ],
+        "type": "grid"
+      },
+      {
+        "children": [
+          {
+            "label": "on hand",
+            "of": "ing",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "meta": "180 g",
+                "name": "ing.orzo",
+                "title": "Dry orzo",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "meta": "500 ml",
+                "name": "ing.broth",
+                "title": "Vegetable broth",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "80 g",
+                "name": "ing.spinach",
+                "title": "Baby spinach",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "1 whole",
+                "name": "ing.lemon",
+                "subtitle": "Zest and juice",
+                "title": "Lemon",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "40 g",
+                "name": "ing.parmesan",
+                "title": "Grated parmesan",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "2 tbsp",
+                "name": "ing.pine_nuts",
+                "subtitle": "Optional crunch",
+                "title": "Pine nuts",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Ingredients",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "3 min",
+                "subtitle": "Warm olive oil with sliced garlic and stir dry orzo until lightly golden.",
+                "title": "Toast the orzo",
+                "type": "item"
+              },
+              {
+                "meta": "10 min",
+                "subtitle": "Pour in warm broth and stir occasionally until tender and glossy.",
+                "title": "Simmer in broth",
+                "type": "item"
+              },
+              {
+                "meta": "2 min",
+                "subtitle": "Fold in spinach, lemon zest, juice, and parmesan, then top with pine nuts.",
+                "title": "Finish off the heat",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Cooking steps",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Add the unchecked lemon orzo ingredients to my shopping list.",
+              "type": "submit"
+            },
+            "icon": "task",
+            "label": "Add missing to list",
+            "name": "recipe.missing",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Start a 10-minute simmer timer for the orzo.",
+              "type": "prompt"
+            },
+            "icon": "clock",
+            "label": "Start 10 min timer",
+            "name": "recipe.timer",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://example.org/recipes/creamy-lemon-orzo"
+            },
+            "icon": "link",
+            "label": "Full recipe",
+            "name": "recipe.source",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Weeknight dinner · Serves 2",
+    "title": "Creamy lemon orzo"
+  }
+}

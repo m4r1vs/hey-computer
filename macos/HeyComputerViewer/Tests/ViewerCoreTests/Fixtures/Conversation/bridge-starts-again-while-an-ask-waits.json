@@ -1,5 +1,4 @@
 {
-  "divergence": "canvas.js does not know of it, and the ask of the bridge before runs for good.",
   "note": "The new bridge counts its streams from the start, so the same local id is another ask.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": [

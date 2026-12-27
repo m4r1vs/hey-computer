@@ -1,0 +1,361 @@
+{
+  "about": "Show this during a weekly training check-in; stacked progress bars and a week-by-week volume log make long-term momentum clear while checkboxes capture remaining sessions.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "Consistent aerobic block so far; one easy long run remains before next week's cutback.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "label": "Plan timeline: week 6 of 10",
+              "max": 10,
+              "type": "progress",
+              "value": 6
+            },
+            {
+              "label": "Block distance: 206 of 340 km",
+              "max": 340,
+              "type": "progress",
+              "value": 206
+            },
+            {
+              "label": "This week: 34 of 48 km",
+              "max": 48,
+              "type": "progress",
+              "value": 34
+            }
+          ],
+          "title": "Progress over the block",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "check",
+                  "meta": "32 km",
+                  "subtitle": "4 runs · Longest 13 km",
+                  "title": "Week 3 · Base",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "check",
+                  "meta": "38 km",
+                  "subtitle": "4 runs · Longest 15 km",
+                  "title": "Week 4 · Build",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "check",
+                  "meta": "44 km",
+                  "subtitle": "5 runs · Longest 16 km",
+                  "title": "Week 5 · Threshold",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "clock",
+                  "meta": "34 / 48 km",
+                  "subtitle": "3 of 4 runs done · Long run ahead",
+                  "title": "Week 6 · Endurance",
+                  "tone": "accent",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Weekly distance trend",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "label": "completed",
+              "of": "session",
+              "type": "count"
+            },
+            {
+              "children": [
+                {
+                  "checked": true,
+                  "meta": "Tue",
+                  "name": "session.0",
+                  "subtitle": "10 km at 4:45/km average",
+                  "title": "Tuesday tempo intervals",
+                  "type": "item"
+                },
+                {
+                  "checked": true,
+                  "meta": "Thu",
+                  "name": "session.1",
+                  "subtitle": "12 km rolling park loop",
+                  "title": "Thursday hills and strides",
+                  "type": "item"
+                },
+                {
+                  "checked": true,
+                  "meta": "Fri",
+                  "name": "session.2",
+                  "subtitle": "12 km easy aerobic pace",
+                  "title": "Friday recovery jog",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "meta": "Sun 08:30",
+                  "name": "session.3",
+                  "subtitle": "14 km conversational pace",
+                  "title": "Sunday long run",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Week 6 sessions",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "role": "note",
+              "text": "Keep Sunday's 14 km easy enough to speak in full sentences so your legs are fresh for the week 7 deload.",
+              "type": "text"
+            }
+          ],
+          "open": false,
+          "title": "Pacing reminder",
+          "type": "disclosure"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Update my week 6 half-marathon training log with these completed sessions.",
+                "type": "submit"
+              },
+              "icon": "check",
+              "label": "Log checked runs",
+              "name": "plan.sync",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Move my 14 km long run from Sunday morning to Saturday afternoon.",
+                "type": "prompt"
+              },
+              "icon": "calendar",
+              "label": "Move long run",
+              "name": "plan.shift",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Log a note for week 6: legs felt ",
+                "type": "compose"
+              },
+              "icon": "note",
+              "label": "Add feeling note",
+              "name": "plan.note",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Week 6 of 10 · Race day November 15"
+    },
+    "kind": "card",
+    "title": "Autumn half-marathon build"
+  },
+  "values": {
+    "session.0": true,
+    "session.1": true,
+    "session.2": true,
+    "session.3": false
+  },
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "Consistent aerobic block so far; one easy long run remains before next week's cutback.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "label": "Plan timeline: week 6 of 10",
+            "max": 10,
+            "type": "progress",
+            "value": 6
+          },
+          {
+            "label": "Block distance: 206 of 340 km",
+            "max": 340,
+            "type": "progress",
+            "value": 206
+          },
+          {
+            "label": "This week: 34 of 48 km",
+            "max": 48,
+            "type": "progress",
+            "value": 34
+          }
+        ],
+        "title": "Progress over the block",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "check",
+                "meta": "32 km",
+                "subtitle": "4 runs · Longest 13 km",
+                "title": "Week 3 · Base",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "check",
+                "meta": "38 km",
+                "subtitle": "4 runs · Longest 15 km",
+                "title": "Week 4 · Build",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "check",
+                "meta": "44 km",
+                "subtitle": "5 runs · Longest 16 km",
+                "title": "Week 5 · Threshold",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "clock",
+                "meta": "34 / 48 km",
+                "subtitle": "3 of 4 runs done · Long run ahead",
+                "title": "Week 6 · Endurance",
+                "tone": "accent",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Weekly distance trend",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "completed",
+            "of": "session",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "meta": "Tue",
+                "name": "session.0",
+                "subtitle": "10 km at 4:45/km average",
+                "title": "Tuesday tempo intervals",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "meta": "Thu",
+                "name": "session.1",
+                "subtitle": "12 km rolling park loop",
+                "title": "Thursday hills and strides",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "meta": "Fri",
+                "name": "session.2",
+                "subtitle": "12 km easy aerobic pace",
+                "title": "Friday recovery jog",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "Sun 08:30",
+                "name": "session.3",
+                "subtitle": "14 km conversational pace",
+                "title": "Sunday long run",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Week 6 sessions",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "role": "note",
+            "text": "Keep Sunday's 14 km easy enough to speak in full sentences so your legs are fresh for the week 7 deload.",
+            "type": "text"
+          }
+        ],
+        "title": "Pacing reminder",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Update my week 6 half-marathon training log with these completed sessions.",
+              "type": "submit"
+            },
+            "icon": "check",
+            "label": "Log checked runs",
+            "name": "plan.sync",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Move my 14 km long run from Sunday morning to Saturday afternoon.",
+              "type": "prompt"
+            },
+            "icon": "calendar",
+            "label": "Move long run",
+            "name": "plan.shift",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Log a note for week 6: legs felt",
+              "type": "compose"
+            },
+            "icon": "note",
+            "label": "Add feeling note",
+            "name": "plan.note",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Week 6 of 10 · Race day November 15",
+    "title": "Autumn half-marathon build"
+  }
+}

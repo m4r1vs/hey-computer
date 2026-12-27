@@ -1,0 +1,332 @@
+{
+  "about": "Show this before a weekend getaway by train; a four-tile stop grid outlines the walking loop at a glance while a live packing count tracks the last items before departure.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "Clear afternoon along the cliffs with a direct regional train in 42 minutes.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "place",
+                  "meta": "1.8 km",
+                  "subtitle": "Cliffside lookout",
+                  "title": "Beacon Point",
+                  "type": "item"
+                },
+                {
+                  "icon": "clock",
+                  "meta": "11:30",
+                  "subtitle": "Rye rolls and coffee",
+                  "title": "Salt Mill Bakery",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "info",
+                  "meta": "14:15",
+                  "subtitle": "Safe crossing window",
+                  "title": "Low-tide arches",
+                  "tone": "accent",
+                  "type": "item"
+                },
+                {
+                  "icon": "bus",
+                  "meta": "17:20",
+                  "subtitle": "Harbor shortcut back",
+                  "title": "East Pier Ferry",
+                  "type": "item"
+                }
+              ],
+              "type": "grid"
+            }
+          ],
+          "title": "Loop highlights",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "train",
+                  "meta": "10:18",
+                  "subtitle": "Platform 5 · 48 min direct",
+                  "title": "Outbound RE 14",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "train",
+                  "meta": "18:10",
+                  "subtitle": "Platform 2 · Hourly until 21:10",
+                  "title": "Return RE 14",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Regional trains",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "label": "packed",
+              "of": "pack",
+              "type": "count"
+            },
+            {
+              "children": [
+                {
+                  "checked": true,
+                  "icon": "task",
+                  "name": "pack.0",
+                  "subtitle": "Gusts up to 35 km/h on the bluff",
+                  "title": "Windproof shell",
+                  "type": "item"
+                },
+                {
+                  "checked": true,
+                  "icon": "task",
+                  "name": "pack.1",
+                  "title": "Water bottle",
+                  "type": "item"
+                },
+                {
+                  "checked": true,
+                  "icon": "task",
+                  "name": "pack.2",
+                  "title": "Rail pass",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "icon": "task",
+                  "name": "pack.3",
+                  "title": "Sunglasses and cap",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Daypack",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Update my Brinehaven day-trip checklist with these ticked items.",
+                "type": "submit"
+              },
+              "icon": "check",
+              "label": "Save checklist",
+              "name": "trip.save",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Check the afternoon wind forecast for Brinehaven cliffs.",
+                "type": "prompt"
+              },
+              "icon": "warning",
+              "label": "Check bluff wind",
+              "name": "trip.weather",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://example.org/trails/brinehaven-loop"
+              },
+              "icon": "link",
+              "label": "Trail map",
+              "name": "trip.map",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Sunday coastal loop · 6.5 km easy walk"
+    },
+    "kind": "card",
+    "title": "Day trip to Brinehaven"
+  },
+  "values": {
+    "pack.0": true,
+    "pack.1": true,
+    "pack.2": true,
+    "pack.3": false
+  },
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "Clear afternoon along the cliffs with a direct regional train in 42 minutes.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "place",
+                "meta": "1.8 km",
+                "subtitle": "Cliffside lookout",
+                "title": "Beacon Point",
+                "type": "item"
+              },
+              {
+                "icon": "clock",
+                "meta": "11:30",
+                "subtitle": "Rye rolls and coffee",
+                "title": "Salt Mill Bakery",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "info",
+                "meta": "14:15",
+                "subtitle": "Safe crossing window",
+                "title": "Low-tide arches",
+                "tone": "accent",
+                "type": "item"
+              },
+              {
+                "icon": "bus",
+                "meta": "17:20",
+                "subtitle": "Harbor shortcut back",
+                "title": "East Pier Ferry",
+                "type": "item"
+              }
+            ],
+            "type": "grid"
+          }
+        ],
+        "title": "Loop highlights",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "train",
+                "meta": "10:18",
+                "subtitle": "Platform 5 · 48 min direct",
+                "title": "Outbound RE 14",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "train",
+                "meta": "18:10",
+                "subtitle": "Platform 2 · Hourly until 21:10",
+                "title": "Return RE 14",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Regional trains",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "packed",
+            "of": "pack",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "icon": "task",
+                "name": "pack.0",
+                "subtitle": "Gusts up to 35 km/h on the bluff",
+                "title": "Windproof shell",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "icon": "task",
+                "name": "pack.1",
+                "title": "Water bottle",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "icon": "task",
+                "name": "pack.2",
+                "title": "Rail pass",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "icon": "task",
+                "name": "pack.3",
+                "title": "Sunglasses and cap",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Daypack",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Update my Brinehaven day-trip checklist with these ticked items.",
+              "type": "submit"
+            },
+            "icon": "check",
+            "label": "Save checklist",
+            "name": "trip.save",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Check the afternoon wind forecast for Brinehaven cliffs.",
+              "type": "prompt"
+            },
+            "icon": "warning",
+            "label": "Check bluff wind",
+            "name": "trip.weather",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://example.org/trails/brinehaven-loop"
+            },
+            "icon": "link",
+            "label": "Trail map",
+            "name": "trip.map",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Sunday coastal loop · 6.5 km easy walk",
+    "title": "Day trip to Brinehaven"
+  }
+}

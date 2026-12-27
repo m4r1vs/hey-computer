@@ -61,7 +61,7 @@ const MS_PER_DAY: i64 = 86_400_000;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// What a local client reads whose request was with the server when the link
 /// ended.
-const LOST_IN_FLIGHT: &str = "lost the connection to the server; the request may have run, check \
+pub(crate) const LOST_IN_FLIGHT: &str = "lost the connection to the server; the request may have run, check \
                               before repeating";
 
 /// Observable state handle returned by [`serve_node_with_ready`] for tests.

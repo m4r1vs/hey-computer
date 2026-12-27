@@ -1,7 +1,6 @@
 import Foundation
 
-// What happens to a conversation, read from the events that `AppState.dispatchCanvasEvent` sends to
-// the web canvas. Only the keys that the producers write are read: the bridge
+// What happens to a conversation, read from the events of the bridge and of the app. Only the keys that the producers write are read: the bridge
 // (`make_stream_event_sink` in `src/viewer_bridge.rs`) and `AppState` itself. An id of 0 is no id.
 //
 // Which stream an event came on is not in it, but beside it (`BridgeEvent.streamId`). It goes to
@@ -9,8 +8,9 @@ import Foundation
 
 public enum ConversationEvent: Equatable, Sendable {
     case threadLoaded(ViewerThread)
-    /// The conversation left the screen: a new thread, a document, a project.
+    /// The conversation left the screen, for a new one.
     case cleared
+    case documentLoaded(ConversationDocument, html: String)
     case start(StreamStart)
     case snapshot(StreamSnapshot)
     case progress(turnId: UInt64?, status: String)
@@ -24,7 +24,8 @@ public enum ConversationEvent: Equatable, Sendable {
     case widgets(turnId: UInt64?, widgets: [WidgetSpec], segments: [AnswerSegment]? = nil)
     case reset(turnId: UInt64?)
     case done(StreamDone)
-    /// With `connectionLost` only the stream has ended, and the turn may go on.
+    /// With `connectionLost` only the stream has ended, and the turn may go on. Without a turn, nothing
+    /// says whether the daemon took the ask.
     case failed(localId: String?, turnId: UInt64?, message: String, connectionLost: Bool = false)
     /// Also when there was nothing to attach to.
     case attachEnded(conversationId: UInt64?)
@@ -45,7 +46,7 @@ public enum ConversationEvent: Equatable, Sendable {
         case "thread_loaded":
             guard let thread = payload.model("thread", ViewerThread.self) else { return nil }
             self = .threadLoaded(thread)
-        case "clear_canvas", "markdown_loaded", "project_hub_loaded":
+        case "cleared":
             self = .cleared
         case "stream_start":
             self = .start(StreamStart(

@@ -71,6 +71,7 @@
     "empty": "No answer",
     "unconfigured": "Automation is not set up",
     "networkError": "Network error",
+    "mayHaveArrived": "Connection lost. Your message may have arrived.",
     "unknown": "Request failed"
   },
   "status": {
@@ -101,6 +102,7 @@
     "changesChipOne": "1 change on the card",
     "changesChipMany": "{n} changes on the card",
     "changesRemove": "Send without them",
-    "cut": "The rest of this card is too large to show."
+    "cut": "The rest of this card is too large to show.",
+    "unavailable": "This card cannot be shown here."
   }
 }

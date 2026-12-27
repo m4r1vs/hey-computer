@@ -8,9 +8,16 @@ struct CardPlan: Equatable {
     /// What the card is about, if that is one thing with a name of its own, like an
     /// album: it is the headline then, and the card's title a small line above.
     var headline: Headline?
+    /// A wide picture that the card begins with.
+    var hero: (url: String, alt: String)?
     var blocks: [CardBlock]
     /// The name of the one button with the most weight, if there is one.
     var prominent: String?
+
+    static func == (a: CardPlan, b: CardPlan) -> Bool {
+        a.count == b.count && a.headline == b.headline && a.hero?.url == b.hero?.url && a.hero?.alt == b.hero?.alt
+            && a.blocks == b.blocks && a.prominent == b.prominent
+    }
 
     struct Headline: Equatable {
         var title: String
@@ -27,7 +34,12 @@ struct CardPlan: Equatable {
     init(_ card: Card) {
         var planner = Planner()
         var children = card.children
-        if let headline = Headline(taking: &children) { self.headline = headline }
+        if let headline = Headline(taking: &children) {
+            self.headline = headline
+        } else if case .image(let url, let alt, .wide)? = children.first {
+            hero = (url, alt)
+            children.removeFirst()
+        }
         count = children.firstCount
         blocks = planner.blocks(children, skipping: count, scope: "")
         prominent = blocks.firstAccent?.name
@@ -57,8 +69,8 @@ private extension CardPlan.Headline {
 indirect enum CardBlock: Equatable {
     /// The one thing that stands out: an item with the tone `accent` that is in no list.
     case highlight(CardNode.Item, [CardBlock])
-    /// With a heading of its own, and at its end a count and a switch for all of it.
-    case part(title: String?, count: CardNode.Count?, toggle: CardNode.Toggle?, [CardBlock])
+    /// With a heading of its own, and at its end a count.
+    case part(title: String?, count: CardNode.Count?, [CardBlock])
     /// Rows that belong together.
     case rows([CardRow])
     /// Beside each other where there is room.
@@ -73,7 +85,7 @@ indirect enum CardBlock: Equatable {
 indirect enum CardRow: Equatable {
     /// Badges and buttons of an item have places of their own in it, wherever they stood.
     case entry(CardNode.Item, facts: [CardNode.Badge], body: [CardBlock], buttons: [CardNode.Button])
-    /// A toggle, a slider or a choice.
+    /// A toggle, a slider, a choice or a field.
     case input(CardNode)
     /// `key` is its name in `CardInput`.
     case fold(key: String, title: String, opensAtFirst: Bool, [CardBlock])
@@ -83,14 +95,6 @@ private extension [CardNode] {
     var firstCount: CardNode.Count? {
         lazy.compactMap { if case .count(let count) = $0 { count } else { nil } }.first
     }
-
-    /// Its name is enough to say what it switches, if the heading says the rest.
-    var onlyToggle: CardNode.Toggle? {
-        let toggles = compactMap { node -> CardNode.Toggle? in
-            if case .toggle(let toggle) = node { toggle } else { nil }
-        }
-        return toggles.count == 1 ? toggles[0] : nil
-    }
 }
 
 private extension [CardBlock] {
@@ -98,7 +102,7 @@ private extension [CardBlock] {
         for block in self {
             let found: CardNode.Button? = switch block {
             case .buttons(let buttons): buttons.first { $0.tone == .accent && $0.action != nil }
-            case .part(_, _, _, let blocks), .highlight(_, let blocks): blocks.firstAccent
+            case .part(_, _, let blocks), .highlight(_, let blocks): blocks.firstAccent
             case .cells(let cells): cells.lazy.compactMap(\.firstAccent).first
             // A button of one row is about that row, not about the card.
             case .rows, .facts, .single: nil
@@ -113,11 +117,10 @@ private struct Planner {
     private var foldKeys: [String: Int] = [:]
 
     mutating func blocks(
-        _ nodes: [CardNode], skipping count: CardNode.Count? = nil, toggle: CardNode.Toggle? = nil, isList: Bool = false,
-        scope: String
+        _ nodes: [CardNode], skipping count: CardNode.Count? = nil, isList: Bool = false, scope: String
     ) -> [CardBlock] {
         var blocks: [CardBlock] = []
-        var skipped = (count: count, toggle: toggle)
+        var skipped = count
         // Rows of one parent join, two lists beside each other stay two.
         var open: [CardRow] = []
         func close() {
@@ -147,8 +150,7 @@ private struct Planner {
                 alone.children = []
                 blocks.append(.highlight(alone, planner.blocks(item.children, scope: "\(scope)\(item.title)/")))
             case .item(let item): open.append(planner.entry(item, scope: scope))
-            case .toggle(let toggle) where toggle == skipped.toggle: skipped.toggle = nil
-            case .toggle, .slider, .choice: open.append(.input(node))
+            case .toggle, .slider, .choice, .field: open.append(.input(node))
             case .disclosure(let title, let isOpen, let children):
                 let key = planner.foldKey(scope + title)
                 open.append(.fold(
@@ -169,9 +171,8 @@ private struct Planner {
             case .section(let title, let children):
                 close()
                 let count = children.firstCount
-                let toggle = title == nil ? nil : children.onlyToggle
-                let inner = planner.blocks(children, skipping: count, toggle: toggle, scope: "\(scope)\(title ?? "")/")
-                blocks.append(.part(title: title, count: count, toggle: toggle, inner))
+                let inner = planner.blocks(children, skipping: count, scope: "\(scope)\(title ?? "")/")
+                blocks.append(.part(title: title, count: count, inner))
             case .grid(let children):
                 close()
                 let cells = children.map { planner.blocks([$0], scope: scope) }.filter { !$0.isEmpty }
@@ -181,8 +182,8 @@ private struct Planner {
             case .unknown(let children): for child in children { add(child, &planner) }
             // Only a choice has options.
             case .option: break
-            case .count(let count) where count == skipped.count: skipped.count = nil
-            case .text, .code, .diff, .progress, .image, .count, .field, .divider:
+            case .count(let count) where count == skipped: skipped = nil
+            case .text, .code, .diff, .progress, .image, .count, .divider:
                 close()
                 blocks.append(.single(node))
             }

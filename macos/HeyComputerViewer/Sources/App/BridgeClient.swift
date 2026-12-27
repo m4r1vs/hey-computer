@@ -41,7 +41,6 @@ public actor BridgeClient {
     private let binaryOverride: String?
 
     private var process: Process?
-    private var hasSegments = false
     private var stdinWriteFd: Int32 = -1
     private var stdoutReaderTask: Task<Void, Never>?
     private var stderrReaderTask: Task<Void, Never>?
@@ -270,13 +269,6 @@ public actor BridgeClient {
 
     // MARK: - Child Process Lifecycle
 
-    /// Starts the child process again if it was started without what the native view needs, and says so.
-    func provideSegments() async -> Bool {
-        guard process != nil, !hasSegments, NativeConversation.isOn else { return false }
-        await restartNow()
-        return true
-    }
-
     private func restartNow() async {
         teardownProcess(failPendingWith: BridgeError.processExited(status: 0))
         guard !isShuttingDown else { return }
@@ -314,8 +306,7 @@ public actor BridgeClient {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
         proc.arguments = args
-        proc.environment = NativeConversation.environment(env)
-        hasSegments = NativeConversation.isOn
+        proc.environment = env
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe

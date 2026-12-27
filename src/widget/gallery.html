@@ -73,12 +73,10 @@
     frame.srcdoc =
       `<!doctype html><html lang="en" data-theme="${f.theme}" data-system-dark="${dark}"` +
       ` data-resolved-theme="${f.theme}" class="${dark ? "theme-dark dark" : "theme-light light"}"` +
-      ` style="${escaped(f.style)}"><head><meta charset="utf-8"><style>${data.css}</style><style>` +
+      `${f.glass ? " data-glass" : ""} style="${escaped(f.style)}"><head><meta charset="utf-8"><style>${data.css}</style><style>` +
       `body { min-height: 0; padding: 4px 16px 16px; background: rgb(var(--bg-color)); }` +
-      (f.bare ? ".hc-card { --pad: 0px; --inset: 0px; border: 0; border-radius: 0; background: none; }" +
-        // The page is paper, on which Material's containers hardly show in the light theme.
-        (dark ? "" : ".hc-item, .hc-grid > .hc-section:not(:has(> .hc-list)) { --here: var(--md-sys-color-surface-container-lowest); }")
-        : "") +
+      (f.glass ? "html { background: linear-gradient(rgba(var(--bg-color), var(--page-opacity)) 0 0)," +
+        " linear-gradient(90deg, #000, #fff, #2c5f9e) !important; } body { background: none !important; }" : "") +
       `.gallery-name { margin: 14px 0 4px; font-size: 11px; color: rgb(var(--muted-text-color)); }` +
       `</style></head><body><script type="application/json" id="hc-copy">${inScript(data.copy)}<\/script>` +
       `<script type="application/json" id="cards">${cards}<\/script>` +

@@ -640,11 +640,19 @@ impl Transport {
         }
     }
 
-    /// Submit `Request::Ask` and wait for `Reply::Accepted`.
+    /// Submit `Request::Ask` and wait for `Reply::Accepted`. An error is [`ipc::Unanswered`] if the
+    /// daemon may have the request all the same.
     pub async fn ask_request(&self, req: &Request) -> Result<(u64, TransportStream)> {
         let mut stream = self.send(req).await?;
-        match stream.next(Some(Duration::from_secs(10))).await? {
+        let reply = stream
+            .next(Some(Duration::from_secs(10)))
+            .await
+            .map_err(|err| ipc::Unanswered(format!("{err:#}")))?;
+        match reply {
             Reply::Accepted { id } => Ok((id, stream)),
+            Reply::Error { message } if message == crate::node::LOST_IN_FLIGHT => {
+                Err(ipc::Unanswered(message).into())
+            }
             Reply::Error { message } => bail!("{message}"),
             other => bail!("unexpected reply: {other:?}"),
         }

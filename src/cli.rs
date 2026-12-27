@@ -1292,9 +1292,9 @@ enum DebugCommand {
         /// The width of a card in pixels (repeatable).
         #[arg(long = "width", value_name = "PX")]
         widths: Vec<u32>,
-        /// Without the edge and the surface around a card, as part of the answer's text.
+        /// In glass mode, over a wallpaper from black to white.
         #[arg(long)]
-        bare: bool,
+        glass: bool,
     },
     /// Act as a scripted ACP agent, for tests.
     MockAgent {
@@ -1445,7 +1445,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 palettes,
                 themes,
                 widths,
-                bare,
+                glass,
             },
     } = &cli.command
     {
@@ -1455,7 +1455,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             palettes: palettes.clone(),
             themes: themes.clone(),
             widths: widths.clone(),
-            bare: *bare,
+            glass: *glass,
         };
         print!("{}", gallery.page()?);
         return Ok(ExitCode::SUCCESS);

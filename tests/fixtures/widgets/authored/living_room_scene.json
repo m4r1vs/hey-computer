@@ -1,0 +1,320 @@
+{
+  "about": "Show when settling in for the evening so lighting, room temperature, and background music can be tuned together and applied in one submit.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "children": [
+            {
+              "icon": "light",
+              "text": "Warm evening",
+              "tone": "accent",
+              "type": "badge"
+            },
+            {
+              "icon": "info",
+              "text": "Rain outside",
+              "type": "badge"
+            },
+            {
+              "icon": "music",
+              "text": "Speaker idle",
+              "type": "badge"
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "children": [
+            {
+              "label": "Reading",
+              "type": "option",
+              "value": "reading"
+            },
+            {
+              "label": "Dinner",
+              "type": "option",
+              "value": "dinner"
+            },
+            {
+              "label": "Movie night",
+              "type": "option",
+              "value": "movie"
+            },
+            {
+              "label": "Wind down",
+              "type": "option",
+              "value": "wind_down"
+            }
+          ],
+          "label": "Preset",
+          "name": "scene.preset",
+          "type": "choice",
+          "value": "reading"
+        },
+        {
+          "children": [
+            {
+              "label": "Brightness",
+              "max": 100,
+              "min": 0,
+              "name": "light.brightness",
+              "step": 5,
+              "type": "slider",
+              "unit": "%",
+              "value": 55
+            },
+            {
+              "label": "Color warmth",
+              "max": 4500,
+              "min": 2200,
+              "name": "light.warmth",
+              "step": 100,
+              "type": "slider",
+              "unit": "K",
+              "value": 2700
+            },
+            {
+              "checked": true,
+              "label": "Floor lamp by the sofa",
+              "name": "light.floor_lamp",
+              "type": "toggle"
+            },
+            {
+              "checked": false,
+              "label": "Kitchen counter strip",
+              "name": "light.kitchen_strip",
+              "type": "toggle"
+            }
+          ],
+          "title": "Lighting",
+          "type": "section"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "children": [
+            {
+              "label": "Target temperature",
+              "max": 24,
+              "min": 17,
+              "name": "climate.target",
+              "step": 1,
+              "type": "slider",
+              "unit": "°C",
+              "value": 20
+            },
+            {
+              "checked": true,
+              "label": "Night volume limit",
+              "name": "sound.night_mode",
+              "type": "toggle"
+            },
+            {
+              "label": "Album or playlist",
+              "name": "sound.playlist",
+              "type": "field",
+              "value": "Rainy Sunday Acoustic"
+            }
+          ],
+          "title": "Comfort and sound",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Apply these living room lighting, climate, and audio settings.",
+                "type": "submit"
+              },
+              "icon": "check",
+              "label": "Apply setup",
+              "name": "scene.apply",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Turn off all lights and audio in the living room.",
+                "type": "prompt"
+              },
+              "icon": "light",
+              "label": "Turn room off",
+              "name": "scene.all_off",
+              "tone": "warn",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "3 lights on · 21°C inside"
+    },
+    "kind": "card",
+    "title": "Living room atmosphere"
+  },
+  "values": {
+    "climate.target": 20,
+    "light.brightness": 55,
+    "light.floor_lamp": true,
+    "light.kitchen_strip": false,
+    "light.warmth": 2700,
+    "scene.preset": "reading",
+    "sound.night_mode": true,
+    "sound.playlist": "Rainy Sunday Acoustic"
+  },
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "icon": "light",
+            "text": "Warm evening",
+            "tone": "accent",
+            "type": "badge"
+          },
+          {
+            "icon": "info",
+            "text": "Rain outside",
+            "type": "badge"
+          },
+          {
+            "icon": "music",
+            "text": "Speaker idle",
+            "type": "badge"
+          }
+        ],
+        "type": "row"
+      },
+      {
+        "children": [
+          {
+            "label": "Reading",
+            "type": "option",
+            "value": "reading"
+          },
+          {
+            "label": "Dinner",
+            "type": "option",
+            "value": "dinner"
+          },
+          {
+            "label": "Movie night",
+            "type": "option",
+            "value": "movie"
+          },
+          {
+            "label": "Wind down",
+            "type": "option",
+            "value": "wind_down"
+          }
+        ],
+        "label": "Preset",
+        "name": "scene.preset",
+        "type": "choice",
+        "value": "reading"
+      },
+      {
+        "children": [
+          {
+            "label": "Brightness",
+            "max": 100,
+            "min": 0,
+            "name": "light.brightness",
+            "step": 5,
+            "type": "slider",
+            "unit": "%",
+            "value": 55
+          },
+          {
+            "label": "Color warmth",
+            "max": 4500,
+            "min": 2200,
+            "name": "light.warmth",
+            "step": 100,
+            "type": "slider",
+            "unit": "K",
+            "value": 2700
+          },
+          {
+            "checked": true,
+            "label": "Floor lamp by the sofa",
+            "name": "light.floor_lamp",
+            "type": "toggle"
+          },
+          {
+            "checked": false,
+            "label": "Kitchen counter strip",
+            "name": "light.kitchen_strip",
+            "type": "toggle"
+          }
+        ],
+        "title": "Lighting",
+        "type": "section"
+      },
+      {
+        "type": "divider"
+      },
+      {
+        "children": [
+          {
+            "label": "Target temperature",
+            "max": 24,
+            "min": 17,
+            "name": "climate.target",
+            "step": 1,
+            "type": "slider",
+            "unit": "°C",
+            "value": 20
+          },
+          {
+            "checked": true,
+            "label": "Night volume limit",
+            "name": "sound.night_mode",
+            "type": "toggle"
+          },
+          {
+            "label": "Album or playlist",
+            "name": "sound.playlist",
+            "type": "field",
+            "value": "Rainy Sunday Acoustic"
+          }
+        ],
+        "title": "Comfort and sound",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Apply these living room lighting, climate, and audio settings.",
+              "type": "submit"
+            },
+            "icon": "check",
+            "label": "Apply setup",
+            "name": "scene.apply",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Turn off all lights and audio in the living room.",
+              "type": "prompt"
+            },
+            "icon": "light",
+            "label": "Turn room off",
+            "name": "scene.all_off",
+            "tone": "warn",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "3 lights on · 21°C inside",
+    "title": "Living room atmosphere"
+  }
+}

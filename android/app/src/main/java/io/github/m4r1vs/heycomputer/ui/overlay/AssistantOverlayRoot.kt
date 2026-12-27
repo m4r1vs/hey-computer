@@ -44,7 +44,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ShapeDefaults
@@ -95,6 +94,7 @@ import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
+import io.github.m4r1vs.heycomputer.ui.components.WavyProgress
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
 import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
@@ -820,10 +820,7 @@ private fun ModelDownloadingCard(
         if (state.progressPercent != null) {
             Spacer(modifier = Modifier.height(12.dp))
             val fraction = (state.progressPercent.coerceIn(0, 100)) / 100f
-            LinearWavyProgressIndicator(
-                progress = { fraction },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            WavyProgress(fraction, Modifier.fillMaxWidth())
         }
 
         Spacer(modifier = Modifier.height(14.dp))

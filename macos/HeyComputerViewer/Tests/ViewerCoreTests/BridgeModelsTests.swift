@@ -415,10 +415,7 @@ final class BridgeModelsTests: XCTestCase {
           "stateDirConfigured": true,
           "remarkableAvailable": true,
           "remarkableDir": "/Reading/Morning Brief",
-          "todayJournalPath": "Journal/2026-12-21.md",
-          "activatedDayPlanDates": ["2026-12-21"],
           "assetsDir": "/opt/hey-computer/assets",
-          "startBridgeJs": "(() => {})();",
           "resumeState": {
             "view_mode": "thread",
             "turn_id": 42,

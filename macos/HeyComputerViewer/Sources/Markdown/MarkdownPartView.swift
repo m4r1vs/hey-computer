@@ -20,6 +20,9 @@ public final class MarkdownPartView: NSView {
     /// Shadows reach out of the first and the last block.
     static let bleed: CGFloat = 16
 
+    /// At the sides, as in `markdown.css`.
+    static let margin: CGFloat = 20
+
     /// WebKit paints the whole of a view, so a part with one very long block,
     /// which nothing can cut, is shown by several: each has all of the part and
     /// shows a stretch of it.
@@ -233,7 +236,7 @@ public final class MarkdownPartView: NSView {
 
     private func layoutPlain() {
         guard let plain else { return }
-        let width = min(bounds.width, 720)
+        let width = min(bounds.width - 2 * Self.margin, 720)
         plain.frame = NSRect(x: (bounds.width - width) / 2, y: 0, width: width, height: bounds.height)
         plain.preferredMaxLayoutWidth = width
     }

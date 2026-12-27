@@ -1,0 +1,263 @@
+{
+  "about": "Shown as a concise technical research brief when explaining a subtle system behavior, relying on clear prose hierarchy, a primary-source quote, and linked references so it reads cleanly at a glance.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "Long-lived read transactions pin the WAL end mark, preventing automatic checkpoints from truncating the journal even when write traffic is light.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "text": "In WAL mode, writers append frames to the write-ahead log while readers hold a snapshot at the frame index active when their transaction began. A passive checkpoint copies committed frames back into the main database file only up to the oldest active reader.",
+              "type": "text"
+            },
+            {
+              "text": "If a reporting query or leaked cursor stays open for minutes, the log grows continuously. Read latency climbs too, because every lookup must scan the expanding WAL index.",
+              "type": "text"
+            },
+            {
+              "role": "note",
+              "text": "Default auto-checkpoint triggers at 1,000 pages (~4 MB), but passive mode silently yields instead of blocking readers.",
+              "tone": "warn",
+              "type": "text"
+            }
+          ],
+          "title": "Mechanism",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "role": "quote",
+              "text": "A single idle read transaction left open in a connection pool is enough to grow a 20 MB database into a 4 GB WAL file overnight.",
+              "type": "text"
+            },
+            {
+              "role": "note",
+              "text": "Clara Bergstrom, Production SQLite Field Guide (2025)",
+              "type": "text"
+            }
+          ],
+          "title": "From the field",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "text": "Keep read transactions under a few hundred milliseconds and avoid holding cursors across network calls. Pair a short busy_timeout with a scheduled RESTART checkpoint during quiet windows.",
+              "type": "text"
+            },
+            {
+              "role": "note",
+              "text": "Alerting on WAL file size alongside oldest-reader age catches stalls hours before disk pressure hits.",
+              "tone": "good",
+              "type": "text"
+            }
+          ],
+          "title": "What works in practice",
+          "type": "section"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "link",
+                  "meta": "Docs",
+                  "subtitle": "Checkpoint modes and reader marks",
+                  "title": "Write-ahead logging architecture",
+                  "type": "item",
+                  "url": "https://example.org/docs/sqlite-wal"
+                },
+                {
+                  "icon": "link",
+                  "meta": "2025",
+                  "subtitle": "Clara Bergstrom · Chapter 4 on pool leaks",
+                  "title": "Production SQLite Field Guide",
+                  "type": "item",
+                  "url": "https://example.org/articles/sqlite-field-guide"
+                },
+                {
+                  "icon": "link",
+                  "meta": "2024",
+                  "subtitle": "Northwind Engineering postmortem",
+                  "title": "Debugging a 6 GB WAL file",
+                  "type": "item",
+                  "url": "https://example.org/blog/wal-growth-postmortem"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Sources",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Review our SQLite pragmas and connection pool settings for WAL checkpoint stalls.",
+                "type": "prompt"
+              },
+              "icon": "info",
+              "label": "Check our DB config",
+              "name": "act.audit",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Turn this WAL checkpoint summary into a short note for #backend: ",
+                "type": "compose"
+              },
+              "icon": "chat",
+              "label": "Draft team note",
+              "name": "act.share",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Research note · 3 sources"
+    },
+    "kind": "card",
+    "title": "Why SQLite WAL checkpoints stall"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "Long-lived read transactions pin the WAL end mark, preventing automatic checkpoints from truncating the journal even when write traffic is light.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "text": "In WAL mode, writers append frames to the write-ahead log while readers hold a snapshot at the frame index active when their transaction began. A passive checkpoint copies committed frames back into the main database file only up to the oldest active reader.",
+            "type": "text"
+          },
+          {
+            "text": "If a reporting query or leaked cursor stays open for minutes, the log grows continuously. Read latency climbs too, because every lookup must scan the expanding WAL index.",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Default auto-checkpoint triggers at 1,000 pages (~4 MB), but passive mode silently yields instead of blocking readers.",
+            "tone": "warn",
+            "type": "text"
+          }
+        ],
+        "title": "Mechanism",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "role": "quote",
+            "text": "A single idle read transaction left open in a connection pool is enough to grow a 20 MB database into a 4 GB WAL file overnight.",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Clara Bergstrom, Production SQLite Field Guide (2025)",
+            "type": "text"
+          }
+        ],
+        "title": "From the field",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "text": "Keep read transactions under a few hundred milliseconds and avoid holding cursors across network calls. Pair a short busy_timeout with a scheduled RESTART checkpoint during quiet windows.",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Alerting on WAL file size alongside oldest-reader age catches stalls hours before disk pressure hits.",
+            "tone": "good",
+            "type": "text"
+          }
+        ],
+        "title": "What works in practice",
+        "type": "section"
+      },
+      {
+        "type": "divider"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "link",
+                "meta": "Docs",
+                "subtitle": "Checkpoint modes and reader marks",
+                "title": "Write-ahead logging architecture",
+                "type": "item",
+                "url": "https://example.org/docs/sqlite-wal"
+              },
+              {
+                "icon": "link",
+                "meta": "2025",
+                "subtitle": "Clara Bergstrom · Chapter 4 on pool leaks",
+                "title": "Production SQLite Field Guide",
+                "type": "item",
+                "url": "https://example.org/articles/sqlite-field-guide"
+              },
+              {
+                "icon": "link",
+                "meta": "2024",
+                "subtitle": "Northwind Engineering postmortem",
+                "title": "Debugging a 6 GB WAL file",
+                "type": "item",
+                "url": "https://example.org/blog/wal-growth-postmortem"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Sources",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Review our SQLite pragmas and connection pool settings for WAL checkpoint stalls.",
+              "type": "prompt"
+            },
+            "icon": "info",
+            "label": "Check our DB config",
+            "name": "act.audit",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Turn this WAL checkpoint summary into a short note for #backend:",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Draft team note",
+            "name": "act.share",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Research note · 3 sources",
+    "title": "Why SQLite WAL checkpoints stall"
+  }
+}

@@ -13,8 +13,10 @@ import XCTest
 /// ```
 ///
 /// `HC_GALLERY_ONLY=<name>,<name>` draws only those. No image is loaded and nothing
-/// is done. The window's blur is not in the pictures, and neither is the accent of a
-/// switch that is on: AppKit draws that only in the app in front.
+/// is done. The window server puts the pictures together, as only it draws glass,
+/// from a window outside of all screens. The accent of a switch that is on is missing:
+/// AppKit draws that only in the app in front.
+/// `HC_GALLERY_PHOTO=<file>` stands in for the pictures of the cards.
 @MainActor
 final class Gallery: XCTestCase {
     /// Nobody sees it, but its controls are drawn as in the window in front.
@@ -51,8 +53,14 @@ final class Gallery: XCTestCase {
         Shot(name: "tasks", fixture: "expand/tasks_journal"),
         Shot(name: "triage", fixture: "expand/dev_triage"),
         Shot(name: "memory", fixture: "expand/distill_diff"),
-        Shot(name: "every-element", fixture: "authored/every_element"),
     ]
+
+    /// Those that Computer wrote, by the names of their files.
+    private static func authored(in repository: URL) throws -> [Shot] {
+        try FileManager.default.contentsOfDirectory(atPath: repository.appendingPathComponent("tests/fixtures/widgets/authored").path)
+            .filter { $0.hasSuffix(".json") }.sorted()
+            .map { Shot(name: String($0.dropLast(5)), fixture: "authored/\($0.dropLast(5))") }
+    }
 
     private static let accents: [(name: String, light: Color, dark: Color)] = [
         // Those of `FlexokiSurfacePalette`, without a wallpaper.
@@ -62,7 +70,7 @@ final class Gallery: XCTestCase {
 
     func testDrawTheCards() async throws {
         let repository = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../").standardizedFileURL
-        for shot in Self.shots {
+        for shot in try Self.shots + Self.authored(in: repository) {
             let file = repository.appendingPathComponent("tests/fixtures/widgets/\(shot.fixture).json")
             let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file))
             let card = try XCTUnwrap(Card(view: raw["view"]))
@@ -99,9 +107,9 @@ final class Gallery: XCTestCase {
                 TurnPrompt(turn: turn(), copy: copy)
                 TurnSteps(notes: notes, label: nil, isOpen: true, toggle: {}, copy: copy)
                 answer
-                TurnFooter(turn: turn(), showsInfo: true, copyAnswer: {}, openProject: { _ in }, copy: copy)
+                TurnFooter(turn: turn(), showsInfo: true, copyAnswer: {}, openProject: { _ in }, openSchedule: { _ in }, copy: copy)
                 TurnSteps(notes: notes, label: nil, isOpen: false, toggle: {}, copy: copy)
-                TurnFooter(turn: turn(), showsInfo: false, copyAnswer: {}, openProject: nil, copy: copy)
+                TurnFooter(turn: turn(), showsInfo: false, copyAnswer: {}, openProject: nil, openSchedule: nil, copy: copy)
             }
         }
         try await draw("turn-live") {
@@ -145,7 +153,7 @@ final class Gallery: XCTestCase {
                 }
                 .padding(24)
                 .background(isDark ? Color(red: 15 / 255, green: 10 / 255, blue: 9 / 255) : Color(red: 1, green: 252 / 255, blue: 240 / 255))
-                .tint(isDark ? accent.dark : accent.light)
+                .cardAccent(isDark ? accent.dark : accent.light)
                 .environment(\.controlActiveState, .key)
                 let png = try await picture(of: page, isDark: isDark)
                 try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(
@@ -156,7 +164,8 @@ final class Gallery: XCTestCase {
     }
 
     /// No fixture has a picture, and none is loaded.
-    private static let picture = NSImage(size: NSSize(width: 400, height: 400), flipped: false) { rect in
+    private static let picture = ProcessInfo.processInfo.environment["HC_GALLERY_PHOTO"].flatMap(NSImage.init(contentsOfFile:))
+        ?? NSImage(size: NSSize(width: 400, height: 400), flipped: false) { rect in
         NSGradient(colors: [.systemIndigo, .systemOrange])?.draw(in: rect, angle: 60)
         NSColor.white.withAlphaComponent(0.8).setFill()
         NSBezierPath(ovalIn: NSRect(x: 230, y: 220, width: 90, height: 90)).fill()
@@ -183,14 +192,19 @@ final class Gallery: XCTestCase {
         defer { window.close() }
         precondition(!NSScreen.screens.contains { $0.frame.intersects(window.frame) }, "the window could be seen")
         host.layoutSubtreeIfNeeded()
-        try await Task.sleep(for: .milliseconds(300))
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-            bytesPerRow: 0, bitsPerPixel: 0
-        ))
-        bitmap.size = size
-        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try await Task.sleep(for: .milliseconds(600))
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(Self.compose(window), "nothing from the window server"))
         return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+
+    /// `CGWindowListCreateImage`, which the headers no longer offer. For a window
+    /// of this process. Only tried where the terminal may record the screen.
+    private static func compose(_ window: NSWindow) -> CGImage? {
+        typealias Create = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
+        let onlyThisWindow: UInt32 = 1 << 3, withoutShadow: UInt32 = 1, atFullSize: UInt32 = 1 << 3
+        return unsafeBitCast(symbol, to: Create.self)(
+            .null, onlyThisWindow, UInt32(window.windowNumber), withoutShadow | atFullSize
+        )?.takeRetainedValue()
     }
 }

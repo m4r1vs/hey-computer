@@ -4,9 +4,8 @@ import XCTest
 
 /// A hand-written run of events from `Fixtures/Conversation`, with what is shown at its end.
 ///
-/// `events` are what `AppState.dispatchCanvasEvent` passes on, `type` included. `expect` is the
-/// conversation in the words of `ConversationSequence.shown`. A sequence that `assets/canvas.js`
-/// ends differently says so in `divergence`: what canvas.js shows, and why this is not copied.
+/// `events` are what the bridge and the app say, `type` included. `expect` is the
+/// conversation in the words of `ConversationSequence.shown`.
 /// A `note` is a remark for the reader.
 ///
 /// An event has the number of its stream as `stream`, `null` for one of the app. Without it, it is of
@@ -15,7 +14,6 @@ struct ConversationSequence {
     static let nowMs: Int64 = 1000
 
     let name: String
-    let divergence: String?
     let events: [[String: AnyCodable]]
     let expect: AnyCodable
 
@@ -38,7 +36,6 @@ struct ConversationSequence {
         let root = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file))
         return ConversationSequence(
             name: file.deletingPathExtension().lastPathComponent,
-            divergence: root["divergence"]?.stringValue,
             events: (root["events"]?.arrayValue ?? []).compactMap(\.objectValue),
             expect: root["expect"] ?? .null
         )

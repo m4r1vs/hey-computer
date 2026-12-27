@@ -1,8 +1,6 @@
 import Foundation
 
-// The rules by which events change a conversation. They are those of `assets/canvas.js`, which
-// shows the same events in the web canvas (its `handleStream…` functions), except where canvas.js
-// is wrong: each such place says `Not as canvas.js` and is pinned by a test.
+// The rules by which events change a conversation. `Fixtures/Conversation` pins them.
 //
 // Pure: the same state, event and time give the same state. The time comes with the call.
 //
@@ -67,9 +65,20 @@ public struct ConversationReducer: Sendable {
             if state.need == nil { state.follow.tries = 0 }
             return
         case .cleared:
-            state.thread = nil
-            state.items = []
-            state.follow = FollowUp()
+            clear(&state)
+            return
+        case .documentLoaded(let document, let html):
+            if state.document == document, case .turn(var turn)? = state.items.first {
+                // The same one again, and the reader stays where they are.
+                turn.turn.html = html
+                state.items = [.turn(turn)]
+                return
+            }
+            clear(&state)
+            state.document = document
+            state.items = [.turn(ConversationTurn(
+                key: state.takeKey(), turn: ViewerTurn(id: "document", html: html)
+            ))]
             return
         case .start(let start):
             begin(&state, start, stream: stream ?? Self.stream(of: start.localId), nowMs: nowMs)
@@ -102,7 +111,8 @@ public struct ConversationReducer: Sendable {
             complete(&state, done, stream: stream)
             lose(&state, stream)
         case .failed(let localId, let turnId, let message, let connectionLost):
-            if !connectionLost {
+            // An ask that nobody has answered is over for the page, and `fail` leaves it in doubt.
+            if !connectionLost || turnId == nil {
                 fail(&state, localId: localId, turnId: turnId, message: message, stream: stream)
             }
             lose(&state, stream)
@@ -135,6 +145,13 @@ public struct ConversationReducer: Sendable {
         state.thread?.activeConversationId = conversationId
     }
 
+    private func clear(_ state: inout ConversationState) {
+        state.thread = nil
+        state.document = nil
+        state.items = []
+        state.follow = FollowUp()
+    }
+
     private func replace(_ state: inout ConversationState, _ new: CardReply.Replacement) {
         guard let index = state.firstTurn(where: { $0.turn.turnId == new.turnID }) else { return }
         state.withTurn(at: index) { item in
@@ -165,9 +182,9 @@ public struct ConversationReducer: Sendable {
 
     /// Changes the turn that an event names, if the event comes on the stream that writes it.
     ///
-    /// Not as canvas.js: there the live turn takes every event that its ids do not send away, so an
-    /// ask that waits for its id takes the text, the end and the id of any other turn, and a second
-    /// stream of one turn doubles its text.
+    /// The live turn does not take whatever its ids do not send away: an ask that waits for its id
+    /// would take the text, the end and the id of any other turn, and a second stream of one turn
+    /// would double its text.
     private func change(
         _ state: inout ConversationState,
         _ turnId: UInt64?,
@@ -277,6 +294,7 @@ public struct ConversationReducer: Sendable {
         let isAgain = state.thread?.id == thread.id
         let before = state.items
         state.thread = thread
+        state.document = nil
         state.items = []
         for (index, loadedTurn) in loaded.turns.enumerated() {
             var turn = loadedTurn
@@ -320,8 +338,8 @@ public struct ConversationReducer: Sendable {
             tries: tries, loadsMissing: max(state.follow.loadsMissing - 1, isMissing ? 1 : 0), loaded: turns, breaks: breaks,
             loads: state.follow.loads + 1
         )
-        // Not as canvas.js, where only the last turn can be live: queued follow-ups, and an ask that
-        // was taken as an answer, stand after the turn that is being answered.
+        // Not always the last turn: queued follow-ups, and an ask that was taken as an answer, stand
+        // after the turn that is being answered.
         guard state.firstTurn(where: { $0.stream?.hasSpoken == true }) == nil,
               let running = state.firstTurn(where: { $0.stream == nil && $0.turn.turnId != nil && Self.isActive($0.turn.status) && $0.turn.status != "queued" })
             ?? state.firstTurn(where: { $0.stream == nil && $0.turn.turnId != nil && Self.isActive($0.turn.status) })
@@ -418,9 +436,9 @@ public struct ConversationReducer: Sendable {
             bind(&state, start, turnId: turnId, stream: stream, wasShown: ask.isShown, nowMs: nowMs)
         } else if !ask.isShown {
             ask.isShown = true
-            // Not as canvas.js: else the app's own start came after the daemon's, or after the end of
-            // the turn. It knows nothing new then, and canvas.js lets it take the profile and the
-            // conversation back, or begin a turn that never ends.
+            // Else the app's own start came after the daemon's, or after the end of the turn. It knows
+            // nothing new then, and would take the profile and the conversation back, or begin a turn
+            // that never ends.
             guard ask.turnId == nil, belongs(start, state) else { return }
             beginTurn(&state, start, stream: stream, nowMs: nowMs)
             if let error = ask.error, let index = owned(state, by: stream) {
@@ -487,6 +505,7 @@ public struct ConversationReducer: Sendable {
         // An ask can begin where no conversation is shown. It gets one.
         if state.thread == nil {
             state.items = []
+            state.document = nil
             state.thread = ConversationThread(
                 id: start.conversationId.map { "thread-\($0)" } ?? "stream-\(nowMs)",
                 title: String((start.prompt.isEmpty ? copy.brand.app : start.prompt).prefix(68)),
@@ -496,8 +515,8 @@ public struct ConversationReducer: Sendable {
             )
         }
         let profile = Self.nonEmpty(start.profile)
-        // Not as canvas.js: an ask that is no reply begins a conversation, which gets the number of its
-        // first turn. canvas.js takes it for one of the conversation on screen.
+        // An ask that is no reply begins a conversation, which gets the number of its first turn. It is
+        // not one of the conversation on screen.
         let conversationId = start.conversationId ?? start.turnId
         let turn = ViewerTurn(
             id: start.turnId.map(String.init) ?? start.localId ?? "stream-\(nowMs)",
@@ -532,8 +551,8 @@ public struct ConversationReducer: Sendable {
         if index == nil {
             // The app attaches only to a conversation that it shows, so any other one was left.
             guard shows(state, snapshot.conversationId) else { return }
-            // Not as canvas.js: a snapshot of another turn is not about the live one, also in the
-            // same conversation. canvas.js writes the newer turn over the live one, which is gone.
+            // A snapshot of another turn is not about the live one, also in the same conversation:
+            // written over the live one, it would remove that.
             let turn = ViewerTurn(
                 id: String(turnId),
                 turnId: turnId,
@@ -662,7 +681,7 @@ public struct ConversationReducer: Sendable {
 
     private func queue(_ state: inout ConversationState, _ message: InboxMessage, stream: UInt64?) {
         guard stream != nil else {
-            // Not as canvas.js: this is the app's own word for a follow-up that it queued. The daemon
+            // This is the app's own word for a follow-up that it queued. The daemon
             // tells the stream of the running turn, and showing both would show it twice. If none
             // hears it, the page lacks a turn.
             doubt(&state)
@@ -718,9 +737,8 @@ public struct ConversationReducer: Sendable {
         state.withTurn(at: index) { end(&$0, status) }
     }
 
-    /// Not as canvas.js: the answer goes to its turn, whatever has become of it, and an answer whose
-    /// turn is not shown is of a page that was left. canvas.js drops the first while another turn is
-    /// live, and shows the second on any page.
+    /// The answer goes to its turn, whatever has become of it, also while another turn is live. An
+    /// answer whose turn is not shown is of a page that was left.
     private func complete(_ state: inout ConversationState, _ done: StreamDone, stream: UInt64?) {
         guard let index = shown(state, done.turnId) else {
             // A turn of this conversation that the page does not show, or that of another page.
@@ -771,7 +789,7 @@ public struct ConversationReducer: Sendable {
         if !done.statusNotes.isEmpty { item.turn.statusNotes = done.statusNotes.compactMap(Self.normalized) }
         if !done.widgets.isEmpty { item.turn.widgets = done.widgets }
         setAnswer(&item, markdown: done.markdown ?? item.turn.markdown, html: done.html, segments: done.segments)
-        // Not as canvas.js, which keeps the 0 that the turn began with.
+        // The turn began with 0.
         item.turn.wordCount = done.wordCount ?? Self.countWords(item.turn.markdown)
         item.turn.dropCapHint = item.turn.dropCapHint || (thread?.dropCapHint ?? false)
     }
@@ -781,9 +799,9 @@ public struct ConversationReducer: Sendable {
         item.turn.errorMessage = message
     }
 
-    /// Not as canvas.js: an error ends the turn or the ask that it names, live or not. canvas.js drops
-    /// that of a turn which another one replaced, fails the live turn for an ask that the bridge
-    /// refused, and shows the error of a page that was left on the one after it.
+    /// An error ends the turn or the ask that it names, live or not. That of an ask that the bridge
+    /// refused does not fail the live turn, and that of a page that was left is not shown on the one
+    /// after it.
     private func fail(
         _ state: inout ConversationState,
         localId: String?,

@@ -1,0 +1,304 @@
+{
+  "about": "Show an hour before hosting family to surface the latest guest message, arrival snags, and the one unresolved pickup with an immediate reply button.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "quote",
+          "text": "We are bringing warm apple crumble and two folding chairs — aiming for 13:15 if the bridge traffic clears.",
+          "type": "text"
+        },
+        {
+          "role": "note",
+          "text": "Nora in Family Chat · 20 min ago",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "icon": "check",
+                      "text": "Apple crumble",
+                      "tone": "good",
+                      "type": "badge"
+                    },
+                    {
+                      "icon": "info",
+                      "text": "2 folding chairs",
+                      "type": "badge"
+                    }
+                  ],
+                  "icon": "person",
+                  "meta": "13:15",
+                  "subtitle": "Driving from Brookside",
+                  "title": "Nora and David",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "children": [
+                    {
+                      "icon": "warning",
+                      "text": "15 min delayed",
+                      "tone": "warn",
+                      "type": "badge"
+                    },
+                    {
+                      "icon": "info",
+                      "text": "Dairy-free",
+                      "type": "badge"
+                    }
+                  ],
+                  "icon": "train",
+                  "meta": "13:08",
+                  "subtitle": "Regional train from Westgate",
+                  "title": "Leo",
+                  "tone": "warn",
+                  "type": "item"
+                },
+                {
+                  "children": [
+                    {
+                      "role": "note",
+                      "text": "No driver confirmed yet.",
+                      "tone": "bad",
+                      "type": "text"
+                    }
+                  ],
+                  "icon": "place",
+                  "meta": "12:35",
+                  "subtitle": "Pickup from Cedar Street",
+                  "title": "Grandma Evelyn",
+                  "tone": "bad",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Arrivals",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "check",
+                  "subtitle": "Made with oat cream so Leo can have it",
+                  "title": "Roasted squash soup",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "clock",
+                  "meta": "30 min left",
+                  "subtitle": "Closes at 12:30 today",
+                  "title": "Sourdough from Oak Bakery",
+                  "tone": "warn",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "open": false,
+          "title": "Menu and errands",
+          "type": "disclosure"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Message Family Chat: I can pick up Grandma Evelyn at 12:35.",
+                "type": "compose"
+              },
+              "icon": "chat",
+              "label": "Offer to pick up Evelyn",
+              "name": "lunch.pickup",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Check the live status of Leo's regional train from Westgate.",
+                "type": "prompt"
+              },
+              "icon": "train",
+              "label": "Check Leo's train",
+              "name": "lunch.train",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://example.org/places/oak-bakery"
+              },
+              "icon": "place",
+              "label": "Bakery hours",
+              "name": "lunch.bakery",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Today · 13:00 · 5 people"
+    },
+    "kind": "card",
+    "title": "Sunday lunch with the Millers"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "role": "quote",
+        "text": "We are bringing warm apple crumble and two folding chairs — aiming for 13:15 if the bridge traffic clears.",
+        "type": "text"
+      },
+      {
+        "role": "note",
+        "text": "Nora in Family Chat · 20 min ago",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "icon": "check",
+                    "text": "Apple crumble",
+                    "tone": "good",
+                    "type": "badge"
+                  },
+                  {
+                    "icon": "info",
+                    "text": "2 folding chairs",
+                    "type": "badge"
+                  }
+                ],
+                "icon": "person",
+                "meta": "13:15",
+                "subtitle": "Driving from Brookside",
+                "title": "Nora and David",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "warning",
+                    "text": "15 min delayed",
+                    "tone": "warn",
+                    "type": "badge"
+                  },
+                  {
+                    "icon": "info",
+                    "text": "Dairy-free",
+                    "type": "badge"
+                  }
+                ],
+                "icon": "train",
+                "meta": "13:08",
+                "subtitle": "Regional train from Westgate",
+                "title": "Leo",
+                "tone": "warn",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "No driver confirmed yet.",
+                    "tone": "bad",
+                    "type": "text"
+                  }
+                ],
+                "icon": "place",
+                "meta": "12:35",
+                "subtitle": "Pickup from Cedar Street",
+                "title": "Grandma Evelyn",
+                "tone": "bad",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Arrivals",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "check",
+                "subtitle": "Made with oat cream so Leo can have it",
+                "title": "Roasted squash soup",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "clock",
+                "meta": "30 min left",
+                "subtitle": "Closes at 12:30 today",
+                "title": "Sourdough from Oak Bakery",
+                "tone": "warn",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Menu and errands",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Message Family Chat: I can pick up Grandma Evelyn at 12:35.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Offer to pick up Evelyn",
+            "name": "lunch.pickup",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Check the live status of Leo's regional train from Westgate.",
+              "type": "prompt"
+            },
+            "icon": "train",
+            "label": "Check Leo's train",
+            "name": "lunch.train",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://example.org/places/oak-bakery"
+            },
+            "icon": "place",
+            "label": "Bakery hours",
+            "name": "lunch.bakery",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Today · 13:00 · 5 people",
+    "title": "Sunday lunch with the Millers"
+  }
+}

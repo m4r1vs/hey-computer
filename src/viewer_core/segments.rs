@@ -3,10 +3,9 @@
 //! its own controls shows this list from the top to the bottom. The web views
 //! take the whole HTML and mount the cards into it themselves.
 //!
-//! Only the bridge of the macOS app makes segments, and only when it was
-//! started with [`SWITCH`]: they are sent next to the whole HTML, which costs
-//! time and twice the bytes for a host that does not draw them. Where they are
-//! off, no message has the field, which also tells the app of an older bridge.
+//! Only the bridge of the macOS app makes segments ([`switch_on`]): they are
+//! sent next to the whole HTML, which costs time and twice the bytes for a host
+//! that does not draw them. Where they are off, no message has the field.
 //!
 //! Every message has the full list, because a definition at the end of an
 //! answer changes text far above it, and a card moves when its line arrives.
@@ -21,17 +20,12 @@ use serde_json::{Value, json};
 use crate::protocol::WidgetSpec;
 use crate::render::{CodeHighlightCache, render_markdown_cached};
 
-/// The app sets this to `1` for the bridge that it starts.
-pub const SWITCH: &str = "HEY_COMPUTER_VIEWER_SEGMENTS";
-
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Read [`SWITCH`], for this process and before it renders anything. The Linux
-/// viewer never calls this.
-pub fn switch_on_if_asked() {
-    if std::env::var_os(SWITCH).is_some_and(|value| value == "1") {
-        ON.store(true, Ordering::Relaxed);
-    }
+/// For this process, before it renders anything. The Linux viewer never calls
+/// this.
+pub fn switch_on() {
+    ON.store(true, Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

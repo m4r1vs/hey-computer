@@ -38,8 +38,11 @@ function runCardTests(fixtures) {
   /* Does to an input what a person would. */
   function use(root, name, value) {
     const input = controls(root, name).find((n) => n.type !== "radio" || n.value === value);
-    if (input.disabled) return false;
-    if (input.type === "checkbox" || input.type === "radio") {
+    if (!input || input.disabled || input.has("hc-value")) return false;
+    if (input.tagName === "select") {
+      input.value = value;
+      input.fire("change");
+    } else if (input.type === "checkbox" || input.type === "radio") {
       input.checked = value === true || input.type === "radio";
       input.fire("change");
     } else {
@@ -65,9 +68,33 @@ function runCardTests(fixtures) {
     return lines;
   }
 
+  /* What a card says of its inputs once they cannot be used any more: a tick stays one. */
+  function inWords(view, values) {
+    const found = Object.assign({}, values);
+    (function go(nodes) {
+      for (const n of nodes || []) {
+        if (n.type !== "item" && n.name in values) {
+          const value = values[n.name];
+          const option = (n.children || []).find((o) => o.value === value);
+          if (typeof value === "boolean") found[n.name] = JSON.parse(COPY_JSON).turn[value ? "yes" : "no"];
+          else if (n.type === "slider") found[n.name] = `${value}${n.unit ? (n.unit === "%" ? "" : " ") + n.unit : ""}`;
+          else found[n.name] = (option ? option.label : value) || "\u2013";
+        } else if (n.type === "choice" || n.type === "field") {
+          found[n.name] = "\u2013";
+        }
+        go(n.children);
+      }
+    })(view.children);
+    return sorted(found);
+  }
+
   /* What the inputs show. */
   function shown(root) {
     const values = {};
+    for (const n of root.all((n) => n.has("hc-value"))) values[n.dataset.control] = n.textContent;
+    for (const n of root.all((n) => n.tagName === "select")) {
+      if (n.value !== undefined) values[n.dataset.control] = n.value;
+    }
     for (const n of root.all((n) => n.tagName === "input")) {
       if (n.type === "checkbox") values[n.dataset.control] = n.checked;
       else if (n.type === "range") values[n.dataset.control] = Number(n.value);
@@ -81,7 +108,7 @@ function runCardTests(fixtures) {
   function texts(root) {
     const found = [];
     (function go(node) {
-      if (["hc-spoken", "hc-count", "hc-code", "hc-card-state", "hc-slider-value"].some((c) => node.has(c))) {
+      if (["hc-spoken", "hc-count", "hc-code", "hc-card-state", "hc-slider-value", "hc-value", "hc-menu-value", "hc-field-send"].some((c) => node.has(c))) {
         return;
       }
       if (node.tagName === "img") found.push(node.alt);
@@ -113,7 +140,8 @@ function runCardTests(fixtures) {
     }
     if (fixture.values) {
       check(`${name}: values`, sorted(cards.initialValues(cards.read(view, ""))), fixture.values);
-      check(`${name}: shown`, shown(root), fixture.values);
+      const live = root.dataset.state === "active";
+      check(`${name}: shown`, shown(root), live ? fixture.values : inWords(view, fixture.values));
     }
     for (const [i, vector] of (fixture.vectors || []).entries()) {
       const at = `${name}: vector ${i}`;
@@ -310,7 +338,7 @@ function runCardTests(fixtures) {
   mount([], [plans(1), plans(2)]);
   cards.syncGroups();
   check("two of a group", states(), ["superseded", "active"]);
-  check("replaced is locked", control(inPage()[0], "iterate").disabled, true);
+  check("replaced has no buttons", controls(inPage()[0], "iterate"), []);
   mount([block("more")], [plans(1), plans(2)]);
   check("and stays so", states(), ["superseded", "active"]);
 
@@ -318,7 +346,7 @@ function runCardTests(fixtures) {
   const enacted = Object.assign(plans(1), { view: Object.assign({}, plan, { state: "done" }) });
   cards.replace("9", enacted);
   check("a replaced card is done", states(), ["done", "active"]);
-  check("and still cannot be used", control(inPage()[0], "iterate").disabled, true);
+  check("and still has none", controls(inPage()[0], "iterate"), []);
   const enactedCard = inPage()[0];
   cards.syncGroups();
   check("and is not drawn over and over", inPage()[0] === enactedCard, true);
@@ -724,6 +752,140 @@ function runCardTests(fixtures) {
   page.replaceChildren();
   chip2.sync();
 
+  // What follows each other is one group, whatever stands around it in the tree.
+  const item = (title, more) => Object.assign({ type: "item", title }, more);
+  const button = (name, more) =>
+    Object.assign({ type: "button", name, label: name, action: { type: "prompt", text: name } }, more);
+  const badge = (text) => ({ type: "badge", text });
+  const drawn = (children, more) => render(Object.assign({ title: "G", state: "active", children }, more));
+  const groups = (root) => root.all((n) => n.has("hc-card-body"))[0].childNodes
+    .map((n) => [n.className.split(" ")[0], n.childNodes.length]);
+  const slide = { type: "slider", name: "s", label: "S", min: 0, max: 4, step: 1, value: 2 };
+  check("groups", groups(drawn([
+    item("a"), { type: "toggle", name: "t", label: "T" }, slide, { type: "disclosure", title: "D", children: [] },
+    { type: "list", children: [item("b"), item("c")] }, item("d"), item("e", { tone: "accent" }), item("f"),
+    badge("x"), badge("y"), { type: "row", children: [badge("z"), button("p"), button("q")] }, button("r")
+  ])), [["hc-rows", 4], ["hc-rows", 2], ["hc-rows", 1], ["hc-rows", 1], ["hc-rows", 1], ["hc-facts", 2],
+    ["hc-facts", 1], ["hc-buttons", 2], ["hc-buttons", 1]]);
+  root = drawn([item("a", { tone: "accent" }), { type: "list", children: [item("b", { tone: "accent" })] }]);
+  check("one stands out", root.all((n) => n.has("hc-lit")).map((n) => n.tagName), ["div"]);
+  check("where it can stand", drawn([slide]).all((n) => n.has("hc-mark")).map((n) => [n.has("hc-mark-on"), n.hidden]),
+    [[true, false], [true, false], [false, true], [false, false]]);
+
+  // In a row: badges below its words, its buttons side by side, and short points in place of rows.
+  root = drawn([item("a", { subtitle: "s", meta: "m", children: [
+    badge("x"), { type: "row", children: [badge("y")] }, item("p", { meta: "n" }), button("one"), button("two")
+  ] })]);
+  check("in a row", ["hc-item-facts", "hc-more"].map((c) => root.all((n) => n.has(c))[0].childNodes.length), [2, 2]);
+  check("a point", root.all((n) => n.has("hc-point")).map((n) => n.textContent), ["pn"]);
+  const looks = (root) => root.all((n) => n.has("hc-btn")).map((n) => n.dataset.look);
+  check("one button of a row", looks(root), ["tonal", "text"]);
+  const url = { type: "url", url: "https://example.com/" };
+  root = drawn([button("a", { action: url, icon: "link" }), button("b", { tone: "accent", icon: "check" }), button("c", { tone: "accent" })]);
+  check("one main button", looks(root), ["text", "filled", "tonal"]);
+  check("a link is only words", root.all((n) => n.has("hc-btn")).map((n) => n.all((m) => m.tagName === "svg").length), [0, 1, 0]);
+
+  // One of a few is a line of buttons with a place to break it, one of many is a menu.
+  const choice = (...labels) => ({ type: "choice", name: "c", label: "C", value: labels[0],
+    children: labels.map((label) => ({ type: "option", value: label, label })) });
+  const line = (root) => root.all((n) => n.has("hc-options-line"))[0].childNodes.map((n) => n.textContent);
+  check("in the middle", line(drawn([choice("Reading", "Dinner", "Movie night", "Wind down")])),
+    ["Reading", "Dinner", "", "Movie night", "Wind down"]);
+  check("the fuller first", line(drawn([choice("a", "b", "c")])), ["a", "b", "", "c"]);
+  check("only one", line(drawn([choice("a")])), ["a"]);
+  calls = [];
+  root = drawn([Object.assign(choice("a", "b", "c", "d", "e", "f"), { action: { type: "prompt", text: "go" } })]);
+  use(root, "c", "e");
+  check("a menu", [control(root, "c").tagName, root.all((n) => n.has("hc-menu-value"))[0].textContent, calls],
+    ["select", "e", [["prompt", "go"]]]);
+
+  // Keys on a closed menu go through its choices. What it does waits for the one that is meant.
+  const says = (root) => root.all((n) => n.has("hc-menu-value"))[0].textContent;
+  const letters = ["a", "b", "c", "d", "e", "f"];
+  const goes = { action: { type: "prompt", text: "go" } };
+  const menuOf = (extra) => {
+    calls = [];
+    page.replaceChildren();
+    const card = page.appendChild(drawn([Object.assign(choice(...letters), extra)]));
+    return [card, control(card, "c")];
+  };
+  const step = (menu, key, value) => {
+    menu.fire("keydown", { key });
+    menu.value = value;
+    menu.fire("change");
+  };
+  for (const [how, end] of [["Enter", (menu) => menu.fire("keydown", { key: "Enter" })], ["leaving", (menu) => menu.fire("blur")]]) {
+    const [card, menu] = menuOf(goes);
+    step(menu, "ArrowDown", "b");
+    step(menu, "ArrowDown", "c");
+    check(`${how}: on the way`, [says(card), calls], ["c", []]);
+    end(menu);
+    end(menu);
+    check(`${how}: once`, [says(card), calls], ["c", [["prompt", "go"]]]);
+  }
+  let [menuCard, menu] = menuOf(goes);
+  step(menu, "ArrowDown", "b");
+  step(menu, "ArrowUp", "a");
+  menu.fire("blur");
+  check("there and back", [says(menuCard), calls], ["a", []]);
+  step(menu, "b", "b");
+  menu.fire("keydown", { key: "Escape" });
+  menu.fire("blur");
+  check("given up", [says(menuCard), menu.value, calls], ["a", "a", []]);
+  step(menu, "ArrowDown", "b");
+  menu.fire("keydown", { key: " " });
+  check("opened", [says(menuCard), menu.value, calls], ["a", "a", []]);
+  menu.value = "d";
+  menu.fire("change");
+  check("chosen in the open menu", [says(menuCard), calls], ["d", [["prompt", "go"]]]);
+
+  [menuCard, menu] = menuOf(goes);
+  step(menu, "ArrowDown", "b");
+  const focused = document.activeElement;
+  document.activeElement = menu;
+  menu.fire("blur");
+  check("another window in front", [says(menuCard), calls], ["b", []]);
+  document.activeElement = focused;
+  menu.fire("blur");
+  check("and left later", [says(menuCard), calls], ["b", [["prompt", "go"]]]);
+
+  // What cannot be sent is not shown: a menu can still be open, or a choice wait, when its row is locked.
+  const chosenLate = (menu, value) => {
+    menu.value = value;
+    for (const handler of menu.listeners.change) handler({ type: "change" });
+  };
+  [menuCard, menu] = menuOf(goes);
+  menu.fire("pointerdown");
+  cards.setBusy(true);
+  chosenLate(menu, "d");
+  check("locked while open", [says(menuCard), menu.value, calls], ["a", "a", []]);
+  cards.setBusy(false);
+  step(menu, "ArrowDown", "b");
+  cards.setBusy(true);
+  check("locked while waiting", [says(menuCard), menu.value], ["a", "a"]);
+  cards.setBusy(false);
+  menu.fire("blur");
+  check("nothing left to do", [says(menuCard), calls], ["a", []]);
+  [menuCard, menu] = menuOf({});
+  step(menu, "ArrowDown", "b");
+  check("no action, no waiting", says(menuCard), "b");
+  menu.disabled = true;
+  chosenLate(menu, "d");
+  check("locked without an action", [says(menuCard), menu.value], ["b", "b"]);
+
+  // A document shows what is chosen.
+  const marked = cards.staticCopy(menuCard).all((n) => n.tagName === "option" && n.getAttribute("selected") !== null);
+  check("in a document", marked.map((n) => n.textContent), ["b"]);
+  page.replaceChildren();
+
+  // Never one tile alone in the last line, if that can be helped.
+  const tiles = (count) => {
+    const style = drawn([{ type: "grid", children: Array.from({ length: count }, () => item("a")) }])
+      .all((n) => n.has("hc-cells"))[0].style.values;
+    return [style["--most"], style["--fewer"]].join();
+  };
+  check("tiles", [1, 2, 3, 4, 5, 6, 7, 8, 9].map(tiles), ["1,1", "2,2", "3,3", "4,2", "3,3", "4,3", "4,4", "4,3", "3,3"]);
+
   // Any value at all is a card.
   for (const view of [undefined, null, 1, "x", [], {}, { children: [[], null, { type: 3 }] },
     { title: 5, children: { type: "text" } },
@@ -737,9 +899,9 @@ function runCardTests(fixtures) {
     }
   }
   let deep = { type: "text", text: "bottom" };
-  for (let i = 0; i < 20000; i += 1) deep = { type: "row", children: [deep] };
+  for (let i = 0; i < 20000; i += 1) deep = { type: "section", children: [deep] };
   root = render({ title: "D", state: "active", children: [deep] });
-  check("too deep", [texts(root).length, root.all((n) => n.has("hc-row")).length], [2, 24]);
+  check("too deep", [texts(root).length, root.all((n) => n.has("hc-section")).length], [2, 24]);
   const wide = Array.from({ length: 9000 }, () => ({ type: "text", text: "t" }));
   check("too many", texts(render({ title: "W", state: "active", children: wide })).length, 3002);
   return wrong;

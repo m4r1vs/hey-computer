@@ -362,13 +362,7 @@ public struct FloatingComposerView: View {
     }
 
     private var activeProjectSlug: String? {
-        if let slug = appState.selectedProjectSlug, !slug.isEmpty {
-            return slug
-        }
-        if let slug = appState.activeThread?.projectSlug, !slug.isEmpty {
-            return slug
-        }
-        return nil
+        appState.selectedProjectSlug.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     private var placeholderText: String {

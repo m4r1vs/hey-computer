@@ -75,9 +75,8 @@ public final class ThemeManager {
     public private(set) var systemDark: Bool
     public private(set) var customPalette: WallpaperPalette?
 
-    /// Invoked whenever system appearance or palette changes so `AppState` dispatches
-    /// updated `theme_changed` and `palette_changed` payloads into `CanvasWebView`.
-    public var onThemeChanged: ((_ themePayload: [String: AnyCodable], _ palettePayload: [String: AnyCodable]) -> Void)?
+    /// Whenever the appearance of the system or the palette changes.
+    public var onThemeChanged: (() -> Void)?
 
     private var appearanceObservation: NSKeyValueObservation?
     private var distributedObserver: NSObjectProtocol?
@@ -114,8 +113,8 @@ public final class ThemeManager {
         refreshSystemAppearance()
     }
 
-    /// Sync directly from SwiftUI `@Environment(\.colorScheme)` updates so WebKit
-    /// canvas prose and Liquid Glass chrome flip together on the exact same frame.
+    /// Sync directly from SwiftUI `@Environment(\.colorScheme)` updates so the text of answers
+    /// and Liquid Glass chrome flip together on the exact same frame.
     public func syncSystemColorScheme(_ colorScheme: ColorScheme) {
         let nextDark = (colorScheme == .dark)
         let nextPalette = Self.loadLocalPaletteFile()
@@ -155,29 +154,6 @@ public final class ThemeManager {
             onPrimaryHex: WallpaperPalette.onPrimaryHex(forRgb: primaryRgb)
         )
         notifyThemeChanged()
-    }
-
-    /// Exact `theme_changed` payload consumed by `assets/canvas.js`.
-    public func themeChangedPayload() -> [String: AnyCodable] {
-        [
-            "type": .string("theme_changed"),
-            "theme": .string(ThemePreference.auto.rawValue),
-            "resolvedTheme": .string(resolvedTheme),
-            "systemDark": .bool(systemDark),
-        ]
-    }
-
-    /// Exact `palette_changed` payload consumed by `assets/canvas.js`.
-    public func paletteChangedPayload() -> [String: AnyCodable] {
-        let p = effectivePalette
-        return [
-            "type": .string("palette_changed"),
-            "primaryHex": .string(p.primaryHex),
-            "secondaryHex": .string(p.secondaryHex),
-            "primaryRgb": .string(p.primaryRgb),
-            "secondaryRgb": .string(p.secondaryRgb),
-            "onPrimaryHex": .string(p.onPrimaryHex),
-        ]
     }
 
     public func startObservingSystemAppearance() {
@@ -259,7 +235,7 @@ public final class ThemeManager {
     }
 
     private func notifyThemeChanged() {
-        onThemeChanged?(themeChangedPayload(), paletteChangedPayload())
+        onThemeChanged?()
     }
 
     public static func detectSystemDark(preferAppearance: Bool = true) -> Bool {

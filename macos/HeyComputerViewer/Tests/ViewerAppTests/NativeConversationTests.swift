@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 @testable import HeyComputerViewer
 @testable import ViewerCards
 @testable import ViewerConversation
@@ -7,7 +8,7 @@ import AppKit
 @preconcurrency import WebKit
 import XCTest
 
-/// The whole way with the native view switched on: a daemon, the real bridge, the
+/// The whole way: a daemon, the real bridge, the
 /// app's state and the view, in a window that nobody sees.
 @MainActor
 final class NativeConversationTests: XCTestCase {
@@ -23,7 +24,7 @@ final class NativeConversationTests: XCTestCase {
     private var daemon: ScratchDaemon!
     private var window: FarWindow?
     private var state: AppState!
-    private var model: ConversationModel { state.conversation! }
+    private var model: ConversationModel { state.conversation }
     private var view: ConversationView { model.view }
 
     // MARK: The agent
@@ -79,11 +80,10 @@ final class NativeConversationTests: XCTestCase {
     override func setUp() async throws {
         daemon = try ScratchDaemon(script: Self.script())
         try await daemon.start()
-        XCTAssertTrue(NativeConversation.isOn)
     }
 
     override func tearDown() async throws {
-        NativeConversation.forget()
+        UserDefaults.standard.removeObject(forKey: "nativeConversationPlace")
         await quit()
         if let daemon {
             await daemon.stop()
@@ -98,11 +98,11 @@ final class NativeConversationTests: XCTestCase {
         state = nil
     }
 
-    private func launch() async {
+    private func launch(isPrompt: Bool = false) async {
         NSApplication.shared.setActivationPolicy(.prohibited)
         state = AppState(bridge: BridgeClient(
             configPath: daemon.config, socketPath: daemon.socket, stateDir: daemon.state.path, binaryOverride: daemon.binary
-        ))
+        ), isPrompt: isPrompt)
         let size = NSSize(width: 900, height: 900)
         let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
         let window = FarWindow(
@@ -115,7 +115,7 @@ final class NativeConversationTests: XCTestCase {
         window.collectionBehavior = [.transient, .ignoresCycle, .fullScreenNone]
         window.contentView = NSView(frame: NSRect(origin: .zero, size: size))
         self.window = window
-        if state.conversation != nil { showView() }
+        showView()
         window.orderBack(nil)
         await state.boot()
         XCTAssertTrue(state.isBooted, state.toasts.map(\.message).joined(separator: "\n"))
@@ -145,10 +145,6 @@ final class NativeConversationTests: XCTestCase {
             if isTrue() { return }
             try? await Task.sleep(for: .milliseconds(5))
         }
-        guard state.conversation != nil else {
-            XCTFail("not in \(timeout) s: \(what)\n\(state.toasts.map(\.message))", file: file, line: line)
-            throw CancellationError()
-        }
         XCTFail("not in \(timeout) s: \(what)\n" + turns.map {
             "\($0.turn.turnId ?? 0) \($0.turn.status) stream \(String(describing: $0.stream?.owner)) \($0.turn.markdown.prefix(80))"
         }.joined(separator: "\n") + "\n\(String(describing: model.state.need)) \(state.toasts.map(\.message))", file: file, line: line)
@@ -160,10 +156,9 @@ final class NativeConversationTests: XCTestCase {
     private func untilDone(_ count: Int, file: StaticString = #filePath, line: UInt = #line) async throws {
         try await until("\(count) turns are done", file: file, line: line) {
             self.turns.count == count && self.turns.allSatisfy { $0.turn.status == "completed" && $0.stream == nil }
-                && !self.state.isStreaming && self.state.activeStreamId == nil && self.model.state.need == nil
+                && !self.state.isStreaming && self.state.page.stream == nil && self.model.state.need == nil
         }
         try await until("everything in sight has painted", file: file, line: line) { self.view.blank == 0 }
-        XCTAssertTrue(state.showsNativeConversation, file: file, line: line)
     }
 
     private func ask(_ text: String) async {
@@ -265,7 +260,7 @@ final class NativeConversationTests: XCTestCase {
     /// The conversation that the next message goes to.
     private func conversation(after text: String) async throws -> UInt64? {
         await ask(text)
-        try await until("\(text) has an answer") { !self.state.isStreaming && self.state.activeStreamId == nil }
+        try await until("\(text) has an answer") { !self.state.isStreaming && self.state.page.stream == nil }
         let turn = try XCTUnwrap(state.lastTurnId)
         let thread = try await state.bridge.send(command: "load_thread", fields: ["turn_id": .uint(turn)], as: ViewerThread.self)
         XCTAssertEqual(thread.turns.last?.prompt, text)
@@ -273,58 +268,54 @@ final class NativeConversationTests: XCTestCase {
     }
 
     func testAMessageGoesToTheThreadOnScreen() async throws {
-        for isNative in [true, false] {
-            NativeConversation.choose(isNative)
-            await launch()
-            await ask("my morning brief")
-            try await until("the first is there") { !self.state.isStreaming && self.state.lastTurnId != nil }
-            let first = try XCTUnwrap(state.lastTurnId)
-            state.startNewThread()
-            await ask("something else")
-            try await until("the second is there") { !self.state.isStreaming && self.state.lastTurnId != nil }
-            let second = try XCTUnwrap(state.lastTurnId)
-            XCTAssertNotEqual(first, second)
-            func begins(_ stream: String, _ turn: UInt64) {
-                state.handleBridgeEvent(BridgeEvent(event: "stream_start", streamId: stream, data: [
-                    "turnId": .uint(turn), "conversationId": .uint(first), "prompt": "Confirm", "localId": .string("stream-\(stream)"),
-                ]))
-            }
+        await launch()
+        await ask("my morning brief")
+        try await until("the first is there") { !self.state.isStreaming && self.state.lastTurnId != nil }
+        let first = try XCTUnwrap(state.lastTurnId)
+        state.startNewThread()
+        await ask("something else")
+        try await until("the second is there") { !self.state.isStreaming && self.state.lastTurnId != nil }
+        let second = try XCTUnwrap(state.lastTurnId)
+        XCTAssertNotEqual(first, second)
+        func begins(_ stream: String, _ turn: UInt64) {
+            state.handleBridgeEvent(BridgeEvent(event: "stream_start", streamId: stream, data: [
+                "turnId": .uint(turn), "conversationId": .uint(first), "prompt": "Confirm", "localId": .string("stream-\(stream)"),
+            ]))
+        }
 
-            // A turn of the first thread begins while the second one is loaded, and another one after.
+        // A turn of the first thread begins while the second one is loaded, and another one after.
+        await state.selectTurn(first)
+        let open = Task { await state.selectTurn(second) }
+        while !state.isLoading { await Task.yield() }
+        begins("998", 9_000)
+        await open.value
+        XCTAssertEqual(state.lastTurnId, second)
+        begins("999", 9_001)
+        XCTAssertEqual(state.lastTurnId, second)
+        XCTAssertFalse(state.isStreaming)
+        XCTAssertEqual(turns.map(\.turn.turnId), [second])
+
+        // A reply to the first one, from a notification.
+        await state.sendPromptText("and then", to: .turn(first))
+        try await untilDone(2)
+        XCTAssertEqual(turns.first?.turn.turnId, first)
+        XCTAssertTrue(turns[1].turn.markdown.contains("The follow-up is answered."))
+
+        // The same with the real order of things, whatever it is: asked there, and at once here.
+        for delay in [0, 2, 10, 40] {
             await state.selectTurn(first)
-            let open = Task { await state.selectTurn(second) }
-            while !state.isLoading { await Task.yield() }
-            begins("998", 9_000)
-            await open.value
-            XCTAssertEqual(state.lastTurnId, second)
-            begins("999", 9_001)
-            XCTAssertEqual(state.lastTurnId, second)
+            try await until("nothing runs") { !self.state.isStreaming }
+            let press = Task { await self.ask("take your time") }
+            while !state.isStreaming { await Task.yield() }
+            try await Task.sleep(for: .milliseconds(delay))
+            await state.selectTurn(second)
+            await press.value
+            let conversation = try await conversation(after: "and now \(delay)?")
+            XCTAssertEqual(conversation, second, "\(delay)")
+            try await Task.sleep(for: .milliseconds(3_000))
             XCTAssertFalse(state.isStreaming)
-            if isNative { XCTAssertEqual(turns.map(\.turn.turnId), [second]) }
-
-            // What a card of the first thread sends when its reply comes too late.
-            await state.sendPromptText("and then", replyTo: first, page: -1)
-            XCTAssertFalse(state.isStreaming)
-            XCTAssertNil(state.activeStreamId)
-            XCTAssertEqual(state.lastTurnId, second)
-
-            // The same with the real order of things, whatever it is: asked there, and at once here.
-            for delay in [0, 2, 10, 40] {
-                await state.selectTurn(first)
-                try await until("nothing runs") { !self.state.isStreaming }
-                let press = Task { await self.ask("take your time") }
-                while !state.isStreaming { await Task.yield() }
-                try await Task.sleep(for: .milliseconds(delay))
-                await state.selectTurn(second)
-                await press.value
-                let conversation = try await conversation(after: "and now \(delay)?")
-                XCTAssertEqual(conversation, second, "\(isNative) \(delay)")
-                try await Task.sleep(for: .milliseconds(3_000))
-                XCTAssertFalse(state.isStreaming)
-                let again = try await self.conversation(after: "and later \(delay)?")
-                XCTAssertEqual(again, second, "\(isNative) \(delay)")
-            }
-            await quit()
+            let again = try await self.conversation(after: "and later \(delay)?")
+            XCTAssertEqual(again, second, "\(delay)")
         }
     }
 
@@ -348,39 +339,6 @@ final class NativeConversationTests: XCTestCase {
         try await untilDone(40)
         XCTAssertEqual(view.readingPlace?.turn, 21)
         XCTAssertEqual(view.readingPlace?.offset ?? 0, place.offset, accuracy: 2)
-    }
-
-    func testTheMenuSwitchesBothWays() async throws {
-        NativeConversation.choose(false)
-        await launch()
-        XCTAssertNil(state.conversation)
-        await ask("take your time")
-        try await until("the canvas has the answer") { !self.state.isStreaming && self.state.lastTurnId == 1 }
-
-        // The bridge has to be another one, which knows of segments.
-        await state.chooseNativeConversation(true)
-        showView()
-        try await untilDone(1)
-        XCTAssertEqual(turns[0].turn.markdown, "First. " + Self.writing + "Second.")
-
-        // Back in the middle of an answer, which goes on.
-        await ask("take your time")
-        try await until("it streams") { self.turns.last?.turn.markdown.contains("First") == true }
-        await state.chooseNativeConversation(false)
-        XCTAssertNil(state.conversation)
-        XCTAssertFalse(state.showsNativeConversation)
-        XCTAssertFalse(NativeConversation.isOn)
-        try await until("the canvas follows it") { self.state.isStreaming && self.state.activeStreamId != nil }
-
-        // Not in the middle, but with the next thread.
-        await state.chooseNativeConversation(true)
-        XCTAssertNil(state.conversation)
-        try await until("the canvas has it") { !self.state.isStreaming }
-        await state.selectTurn(2)
-        showView()
-        try await untilDone(2)
-        XCTAssertEqual(turns[1].turn.markdown, "First. " + Self.writing + "Second.")
-        XCTAssertEqual(UserDefaults.standard.object(forKey: NativeConversation.key) as? Bool, true)
     }
 
     func testAFollowUpThatWaitsAndStop() async throws {
@@ -408,7 +366,7 @@ final class NativeConversationTests: XCTestCase {
         try await until("it streams") { self.turns.last?.turn.markdown.contains("First") == true }
         let turn = try XCTUnwrap(turns.last?.turn.turnId)
         state.startNewThread()
-        try await until("the page is empty") { !self.state.showsNativeConversation }
+        try await until("the page is empty") { self.turns.isEmpty }
         await state.selectTurn(turn)
         try await until("it is over") { self.turns.last?.turn.markdown == "First. " + Self.writing + "Second." && self.turns.last?.stream == nil && !self.state.isStreaming }
         // A thread has no cancelled turns, unless it is opened with one.
@@ -429,7 +387,6 @@ final class NativeConversationTests: XCTestCase {
                 self.turns.last?.stream == nil && self.turns.last?.turn.status != "running" && !self.state.isStreaming
                     && self.model.state.need == nil
             }
-            XCTAssertTrue(state.showsNativeConversation)
         }
         let count = turns.count
         await ask("tell me of the ferry")
@@ -437,6 +394,364 @@ final class NativeConversationTests: XCTestCase {
             self.turns.last?.turn.status == "completed" && self.turns.last?.turn.markdown.contains("Part 12") == true && !self.state.isStreaming
         }
         XCTAssertEqual(turns.count, count + 1)
+    }
+
+    private func killBridge() throws {
+        let bridges = daemon.children(of: ProcessInfo.processInfo.processIdentifier).filter { pid in
+            let ps = Process()
+            ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+            ps.arguments = ["-o", "command=", "-p", "\(pid)"]
+            let output = Pipe()
+            ps.standardOutput = output
+            guard (try? ps.run()) != nil else { return false }
+            let command = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            ps.waitUntilExit()
+            return command.contains(daemon.config) && command.contains("viewer-bridge")
+        }
+        XCTAssertEqual(bridges.count, 1)
+        for pid in bridges { Darwin.kill(pid, SIGKILL) }
+    }
+
+    func testTheBridgeDiesInTheMiddleAndTheReaderGoesOn() async throws {
+        await launch()
+        for _ in 0..<2 {
+            await ask("never end")
+            try await until("it streams") { self.turns.last?.turn.markdown.contains("It goes on") == true }
+            let running = try XCTUnwrap(state.runningTurn)
+            try killBridge()
+            try await Task.sleep(for: .milliseconds(900))
+            state.startNewThread()
+            for (index, text) in ["my morning brief", "tell me of the ferry"].enumerated() {
+                await ask(text)
+                try await untilDone(index + 1)
+            }
+            XCTAssertTrue(turns[1].turn.markdown.contains("Part 12"))
+            await state.cancelActiveStream(conversationId: running)
+        }
+    }
+
+    // MARK: The prompt
+
+    func testThePromptGrowsWithItsThreadAndForgetsIt() async throws {
+        await launch(isPrompt: true)
+        XCTAssertFalse(state.hasThread)
+        await ask("take your time")
+        try await untilDone(1)
+        XCTAssertTrue(state.hasThread)
+        XCTAssertEqual(state.pageHeight, view.contentHeight)
+        view.setInsets(top: 18, bottom: 14)
+        let own = state.pageHeight
+        XCTAssertGreaterThan(own, 200)
+        // In its own place, where the view is without a window and without a size for a moment.
+        for index in 0..<4 {
+            let presentation = PromptPresentation()
+            presentation.isOpen = true
+            show(PromptView(appState: state, presentation: presentation), isDark: index % 2 == 1)
+            try await untilPainted(model)
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertEqual(state.pageHeight, own, accuracy: 30)
+        }
+        showView()
+        await ask("tell me of the ferry")
+        try await untilDone(2)
+        XCTAssertGreaterThan(state.pageHeight, own + 500)
+        // What a turn belongs to is opened in the window.
+        var opened: [OpenRequest] = []
+        state.onOpenInWindow = { opened.append($0) }
+        view.actions.openProject("boat")
+        view.actions.openSchedule("morning")
+        XCTAssertEqual(opened.map(\.project), ["boat", nil])
+        XCTAssertEqual(opened.map(\.schedule), [nil, "morning"])
+
+        // Closed in the middle of an answer, and opened again.
+        await ask("never end")
+        try await until("it streams") { self.turns.last?.turn.markdown.contains("It goes on") == true }
+        let running = try XCTUnwrap(state.runningTurn)
+        state.leaveThread()
+        XCTAssertFalse(state.hasThread)
+        XCTAssertTrue(turns.isEmpty)
+        XCTAssertLessThan(state.pageHeight, own)
+        await ask("and then")
+        try await until("it has an answer") { self.turns.last?.turn.markdown.contains("The follow-up is answered.") == true && !self.state.isStreaming }
+        XCTAssertFalse(turns.contains { $0.turn.turnId == running })
+        await state.cancelActiveStream(conversationId: running)
+    }
+
+    /// `--ask --reply-to`, for a conversation that rests and for one with a turn that runs.
+    func testAPromptForAConversationShowsIt() async throws {
+        await launch()
+        await ask("my morning brief")
+        try await untilDone(1)
+        let first = try XCTUnwrap(state.lastTurnId)
+        await quit()
+
+        await launch(isPrompt: true)
+        state.setAskContext(AskContext(replyTo: first))
+        await ask("and then")
+        try await untilDone(2)
+        XCTAssertTrue(turns[1].turn.markdown.contains("The follow-up is answered."))
+
+        // Interrupted, and then not: the ask waits, or the turn takes it in.
+        await ask("never end")
+        try await until("it streams") { self.turns.last?.turn.markdown.contains("It goes on") == true }
+        state.leaveThread()
+        state.setAskContext(AskContext(replyTo: first, steer: true))
+        await ask("take your time")
+        try await until("it streams") { self.turns.last?.turn.markdown.contains("First.") == true }
+        XCTAssertEqual(turns.count, 4)
+        state.leaveThread()
+        state.setAskContext(AskContext(replyTo: first))
+        await ask("and then")
+        try await until("both are over") {
+            self.turns.last?.turn.prompt == "and then" && self.turns.allSatisfy { $0.stream == nil && $0.queued.isEmpty }
+                && !self.state.isStreaming && self.model.state.need == nil
+        }
+        // The store leaves out the one that was interrupted.
+        XCTAssertEqual(turns.map(\.turn.prompt), ["my morning brief", "and then", "take your time", "and then"])
+        XCTAssertTrue(turns[2].turn.markdown.hasSuffix("Second."))
+        XCTAssertEqual(turns.first?.turn.turnId, first)
+    }
+
+    // MARK: Documents
+
+    func testAFileIsReadAndAsksAreAConversation() async throws {
+        await launch()
+        await ask("my morning brief")
+        try await untilDone(1)
+        let file = daemon.folder.appendingPathComponent("knots.md")
+        try "# Knots\n\nA bowline holds.\n\n```sh\ntrue\n```\n".write(to: file, atomically: true, encoding: .utf8)
+        await state.openMarkdownFile(file.path)
+        XCTAssertEqual(model.state.document?.kind, .markdown)
+        XCTAssertEqual(model.state.document?.path.hasSuffix(file.path), true)
+        try await until("it has painted") { self.view.blank == 0 }
+        let isFound = await view.find("bowline")
+        XCTAssertTrue(isFound)
+        await ask("tell me of the ferry")
+        XCTAssertNil(model.state.document)
+        try await untilDone(1)
+    }
+
+    // MARK: Beside the conversation
+
+    /// The view as the window has it, in the window that nobody sees.
+    private func show(_ root: some View, isDark: Bool = false) {
+        window?.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        state.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
+        let host = NSHostingView(rootView: root.environment(\.colorScheme, isDark ? .dark : .light))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: window!.frame.size)
+        window?.contentView = host
+        host.layoutSubtreeIfNeeded()
+    }
+
+    private func segments(in view: NSView?) -> NSSegmentedControl? {
+        view as? NSSegmentedControl ?? view?.subviews.lazy.compactMap { self.segments(in: $0) }.first
+    }
+
+    private func untilPainted(_ model: ConversationModel, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await until("the page has painted", file: file, line: line) {
+            self.window?.contentView?.layoutSubtreeIfNeeded()
+            return model.view.window != nil && !model.view.blocks.isEmpty && model.view.blank == 0
+        }
+    }
+
+    /// Into the folder that `HC_NATIVE_PICTURES` names.
+    private func draw(_ name: String, _ model: ConversationModel) async throws {
+        guard let folder = ProcessInfo.processInfo.environment["HC_NATIVE_PICTURES"], let content = window?.contentView else { return }
+        try await Task.sleep(for: .milliseconds(400))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(content.bounds.width * 2), pixelsHigh: Int(content.bounds.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = content.bounds.size
+        content.cacheDisplay(in: content.bounds, to: bitmap)
+        let image = NSImage(size: content.bounds.size)
+        image.addRepresentation(bitmap)
+        let result = try XCTUnwrap(bitmap.copy() as? NSBitmapImageRep)
+        var pages: [(NSImage, NSRect)] = []
+        for page in model.view.pool.pages where page.alphaValue == 1 && page.superview is MarkdownPartView {
+            // As in the window: above the area of AppKit, whose first line is at the top or at the bottom.
+            var frame = page.convert(page.bounds, to: content)
+            if content.isFlipped { frame.origin.y = content.bounds.height - frame.maxY }
+            pages.append((try await page.takeSnapshot(configuration: nil), frame))
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: result)
+        let isDark = state.themeManager.isDark
+        (isDark ? NSColor(red: 15 / 255, green: 10 / 255, blue: 9 / 255, alpha: 1)
+            : NSColor(red: 1, green: 252 / 255, blue: 240 / 255, alpha: 1)).setFill()
+        content.bounds.fill()
+        image.draw(in: content.bounds)
+        for (page, frame) in pages { page.draw(in: frame) }
+        NSGraphicsContext.restoreGraphicsState()
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let file = URL(fileURLWithPath: folder).appendingPathComponent("\(name)-\(isDark ? "dark" : "light").png")
+        try XCTUnwrap(result.representation(using: .png, properties: [:])).write(to: file)
+    }
+
+    func testAProjectIsReadBesideTheConversation() async throws {
+        let boat = daemon.folder.appendingPathComponent("vault/Projects/Boat")
+        try FileManager.default.createDirectory(at: boat, withIntermediateDirectories: true)
+        try "---\ntype: project\nslug: boat\ntitle: Boat\nstatus: active\npinned: false\n---\n\n# Boat\n\nShe needs a new **brass heron** before the spring.\n\n- [x] sand the deck\n- [ ] paint it\n\n> [!note] The slip\n> It is ours until May.\n\n```sh\ntrue\n```\n"
+            .write(to: boat.appendingPathComponent("Boat.md"), atomically: true, encoding: .utf8)
+        try "# Sails\n\nThe old jib is good for \(String(repeating: "another year and ", count: 400)) no more. A copper gannet.\n"
+            .write(to: boat.appendingPathComponent("Sails.md"), atomically: true, encoding: .utf8)
+        await launch()
+        await ask("my morning brief")
+        try await untilDone(1)
+
+        await state.openProject("boat")
+        let detail = try XCTUnwrap(state.selectedProject)
+        for isDark in [false, true] {
+            show(ProjectDetailView(appState: state), isDark: isDark)
+            let hub = state.detail(.hub)
+            try await untilPainted(hub)
+            XCTAssertTrue(state.visibleConversation === hub)
+            XCTAssertEqual(hub.state.document?.title, "Boat")
+            try await draw("project", hub)
+        }
+        state.findQuery = "brass heron"
+        await state.find(backwards: false)
+        XCTAssertEqual(state.hasFindMatch, true)
+        state.findQuery = "copper gannet"
+        await state.find(backwards: false)
+        XCTAssertEqual(state.hasFindMatch, false)
+
+        // What code says is for the page with the code. This one has the same keys as the conversation.
+        let hub = state.detail(.hub)
+        let key = hub.state.items[0].key
+        hub.view.actions.part(key, .run(CodeBlock(number: 0, lang: "sh", source: "true")))
+        try await until("it is run, or asked about") { self.state.snippetConfirmRequest != nil || self.runs(hub) == 1 }
+        if state.snippetConfirmRequest != nil { state.cancelSnippetConfirm() }
+        XCTAssertEqual(runs(hub), 1)
+        XCTAssertEqual(runs(model), 0)
+
+        // Its other page.
+        let page = try XCTUnwrap(detail.subpages.first { $0.relPath.hasSuffix("Sails.md") })
+        await state.previewProjectPage(slug: "boat", relPath: page.relPath)
+        for isDark in [false, true] {
+            show(ProjectDetailView(appState: state), isDark: isDark)
+            let tabs = try XCTUnwrap(segments(in: window?.contentView))
+            tabs.selectedSegment = 1
+            tabs.sendAction(tabs.action, to: tabs.target)
+            let sails = state.detail(.subpage)
+            try await untilPainted(sails)
+            XCTAssertTrue(state.visibleConversation === sails)
+            try await draw("subpage", sails)
+        }
+        await state.find(backwards: false)
+        XCTAssertEqual(state.hasFindMatch, true)
+        let sails = state.detail(.subpage).view
+        sails.scroll(by: "bottom")
+        try await until("it is at the end") { sails.scrollView.contentView.bounds.minY > 300 }
+        state.endFind()
+        XCTAssertNil(state.hasFindMatch)
+
+        // The conversation has not noticed.
+        state.selectedTab = .threads
+        XCTAssertTrue(state.visibleConversation === model)
+        XCTAssertEqual(turns.count, 1)
+        XCTAssertNil(model.state.document)
+        await ask("and then")
+        showView()
+        try await untilDone(2)
+    }
+
+    private func runs(_ model: ConversationModel) -> Int {
+        model.view.blocks.reduce(0) { if case .markdown(_, let state) = $1.content { $0 + state.runs.count } else { $0 } }
+    }
+
+    /// A card there goes on in the conversation that it is of, not in the one that is open.
+    func testTheOutputOfAScheduleGoesOnInItsConversation() async throws {
+        await daemon.stop()
+        try store(2) { $0 == 2 ? try [Self.fixture("day_plan").merging(["id": "plan"]) { $1 }] : [] }
+        let now = Int(Date.now.timeIntervalSince1970 * 1000)
+        try daemon.store("""
+        INSERT INTO schedules (name, enabled, schedule_spec, prompt, created_at, updated_at)
+        VALUES ('harbour-check', 0, 'every 1h', 'Look at the harbour', \(now), \(now));
+        UPDATE turns SET schedule_id = (SELECT id FROM schedules WHERE name = 'harbour-check'), origin = 'schedule',
+            conversation_id = 2, project_slug = 'boat' WHERE id = 2;
+        """)
+        try await daemon.start()
+        await launch()
+        await state.selectTurn(1)
+        try await untilDone(1)
+
+        await state.openSchedule("harbour-check")
+        XCTAssertEqual(state.selectedTab, .schedules)
+        let page = state.detail(.schedule)
+        for isDark in [false, true] {
+            show(ScheduleDetailView(appState: state), isDark: isDark)
+            try await untilPainted(page)
+            XCTAssertTrue(state.visibleConversation === page)
+            try await draw("schedule", page)
+        }
+        XCTAssertEqual(page.view.blocks[0].content, .project("boat"))
+        guard case .turn(let shown)? = page.state.items.first else { return XCTFail("no turn") }
+        XCTAssertEqual(shown.turn.turnId, 2)
+        XCTAssertEqual(turns.map(\.turn.turnId), [1])
+
+        let plan = shown.turn.widgets[0]
+        var confirm: CardNode?
+        plan.card?.walk { if $0.name == "confirm" { confirm = $0 } }
+        let outcome = await page.cards.perform(
+            CardRequest(control: "confirm", action: try XCTUnwrap(confirm?.action), values: [:], rev: plan.rev), on: plan, turn: 2
+        )
+        XCTAssertEqual(outcome, .accepted)
+        try await until("its conversation is open") { self.state.selectedTab == .threads && self.turns.first?.turn.turnId == 2 }
+        showView()
+        try await untilDone(2)
+        XCTAssertEqual(turns[1].turn.markdown, Self.writing + "The plan is active.")
+        XCTAssertEqual(state.lastTurnId, turns[1].turn.turnId)
+        await ask("and then")
+        try await untilDone(3)
+
+        // The name in the foot of its turn leads back.
+        model.view.actions.openSchedule("harbour-check")
+        try await until("the schedule is open") { self.state.selectedTab == .schedules }
+    }
+
+    /// The rest of what the window and the prompt can show.
+    func testDrawTheOtherPages() async throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["HC_NATIVE_PICTURES"] == nil, "HC_NATIVE_PICTURES is not set")
+        await daemon.stop()
+        try store(2) { $0 == 2 ? try [Self.fixture("day_plan").merging(["id": "plan"]) { $1 }] : [] }
+        try await daemon.start()
+        let file = daemon.folder.appendingPathComponent("knots.md")
+        try "# Knots\n\n\(Self.answer.prefix(4).joined())\n```sh\ntrue\n```\n".write(to: file, atomically: true, encoding: .utf8)
+        await launch()
+        func pictures(_ name: String) async throws {
+            for isDark in [false, true] {
+                show(ConversationHost(model: model, topInset: 52, bottomInset: 146), isDark: isDark)
+                try await untilPainted(model)
+                try await draw(name, model)
+            }
+        }
+        try await pictures("empty")
+        await state.openMarkdownFile(file.path)
+        try await pictures("document")
+        await state.selectTurn(2)
+        try await pictures("thread")
+        // As from an older server.
+        let widget: AnyCodable = ["id": "map", "kind": "custom_html", "title": "A map of the coves"]
+        model.receive("thread_loaded", ["thread": ["id": "old", "title": "Coves", "projectSlug": "boat", "turns": [[
+            "id": "1", "turnId": 1, "prompt": "Where are the coves?", "status": "completed", "markdown": "Here.",
+            "html": "<p>There are three of them, and the map has all of them.</p>", "widgets": [widget], "createdAt": "Today",
+        ]]]], stream: nil)
+        try await pictures("card-without-view")
+
+        await quit()
+        await launch(isPrompt: true)
+        await ask("take your time")
+        try await untilDone(1)
+        for isDark in [false, true] {
+            let presentation = PromptPresentation()
+            presentation.isOpen = true
+            show(PromptView(appState: state, presentation: presentation), isDark: isDark)
+            try await untilPainted(model)
+            try await draw("prompt", model)
+        }
     }
 
     // MARK: Old and long conversations
@@ -476,6 +791,30 @@ final class NativeConversationTests: XCTestCase {
         }
     }
 
+    /// Its cards have no tree. They are not hidden, and the rest is as ever.
+    func testAnOlderServer() async throws {
+        guard let old = ProcessInfo.processInfo.environment["HC_OLD_DAEMON"] else { throw XCTSkip("HC_OLD_DAEMON is not set") }
+        await daemon.stop()
+        daemon.remove()
+        daemon = try ScratchDaemon(script: Self.script(), other: old)
+        try await daemon.start()
+        await launch()
+        await ask("my morning brief")
+        try await untilDone(1)
+        await quit()
+        await launch()
+        await state.selectTurn(1)
+        try await untilDone(1)
+        XCTAssertEqual(turns[0].turn.widgets.count, 2)
+        XCTAssertTrue(turns[0].turn.widgets.allSatisfy { $0.view == nil })
+        let cards = view.blocks.compactMap { view.view(of: $0.id) as? CardSegment }.map(\.host.model.card)
+        XCTAssertEqual(cards.count, 2)
+        XCTAssertTrue(cards.allSatisfy { $0?.children == [.text(state.copy.card.unavailable, role: .note, tone: .neutral)] }, "\(cards)")
+        await ask("tell me of the ferry")
+        try await untilDone(2)
+        XCTAssertTrue(turns[1].turn.markdown.contains("Part 12"))
+    }
+
     func testFiftyTurns() async throws {
         await daemon.stop()
         try store(50) { $0 % 5 == 0 ? try [Self.fixture("day_plan").merging(["id": "plan"]) { $1 }] : [] }
@@ -486,7 +825,7 @@ final class NativeConversationTests: XCTestCase {
         let start = clock.now
         await state.selectTurn(50)
         let loaded = clock.now
-        try await until("everything in sight has painted") { self.view.blank == 0 && self.state.showsNativeConversation }
+        try await until("everything in sight has painted") { self.view.blank == 0 && self.turns.count == 50 }
         let painted = clock.now
 
         let watch = StallWatch()

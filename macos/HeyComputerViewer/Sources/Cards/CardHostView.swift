@@ -57,7 +57,7 @@ public final class CardHostView: NSView {
                     card: card, input: input, isSuperseded: model.isSuperseded, abilities: model.abilities, copy: copy,
                     image: image, perform: perform
                 )
-                .tint(model.accent)
+                .cardAccent(model.accent)
                 .onGeometryChange(for: CGFloat.self, of: \.size.height) { model.onHeight?($0.rounded(.up)) }
                 .frame(maxHeight: .infinity, alignment: .top)
             }

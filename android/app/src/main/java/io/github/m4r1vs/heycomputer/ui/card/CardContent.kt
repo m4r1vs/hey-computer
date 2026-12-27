@@ -273,7 +273,7 @@ internal fun CardBlocks(blocks: List<CardBlock>, isInRow: Boolean = false) {
                 CardBlocks(block.blocks, isInRow)
             }
             is CardBlock.Cells -> CardCells(block.cells, isInRow)
-            is CardBlock.Highlight -> CardHighlight(block.row)
+            is CardBlock.Highlight -> if (block.isStatement) CardHighlight(block.row) else HighlightRow(block.row)
             is CardBlock.Rows -> CardRows(block.rows, isInRow)
             is CardBlock.Facts -> CardFacts(block.badges)
             is CardBlock.Buttons -> CardButtons(block.buttons, isSmall = isInRow)

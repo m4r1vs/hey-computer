@@ -1,0 +1,265 @@
+{
+  "about": "Show this when the user wants to book dinner and needs to dial in time, group size, seating, and dietary notes in one pass before submitting the request.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "Four tables remain for Friday dinner, including covered courtyard seating.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "icon": "place",
+              "text": "North Wharf",
+              "type": "badge"
+            },
+            {
+              "icon": "clock",
+              "text": "Kitchen until 22:30",
+              "type": "badge"
+            },
+            {
+              "icon": "light",
+              "text": "Courtyard heated",
+              "tone": "good",
+              "type": "badge"
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "label": "18:30",
+                  "type": "option",
+                  "value": "18:30"
+                },
+                {
+                  "label": "19:30",
+                  "type": "option",
+                  "value": "19:30"
+                },
+                {
+                  "label": "20:15",
+                  "type": "option",
+                  "value": "20:15"
+                },
+                {
+                  "label": "21:00",
+                  "type": "option",
+                  "value": "21:00"
+                }
+              ],
+              "label": "Seating time",
+              "name": "booking.time",
+              "type": "choice",
+              "value": "19:30"
+            },
+            {
+              "label": "Party size",
+              "max": 8,
+              "min": 2,
+              "name": "booking.guests",
+              "step": 1,
+              "type": "slider",
+              "unit": "guests",
+              "value": 4
+            },
+            {
+              "checked": true,
+              "label": "Request courtyard table",
+              "name": "booking.courtyard",
+              "type": "toggle"
+            },
+            {
+              "label": "Dietary or seating note",
+              "name": "booking.note",
+              "type": "field",
+              "value": "One vegetarian, away from the doorway"
+            }
+          ],
+          "title": "Reservation preferences",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "role": "note",
+              "text": "Free cancellation up to 4 hours ahead. Autumn tasting menu is 48 EUR per person; full a la carte is also served.",
+              "type": "text"
+            }
+          ],
+          "open": false,
+          "title": "House policy and menu notes",
+          "type": "disclosure"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Request a Friday dinner table at Osteria Verbena using these reservation preferences.",
+                "type": "submit"
+              },
+              "icon": "calendar",
+              "label": "Request table",
+              "name": "booking.submit",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://example.org/osteria-verbena/menu"
+              },
+              "icon": "link",
+              "label": "Read menu",
+              "name": "booking.menu",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Friday, October 16 · North Wharf"
+    },
+    "kind": "card",
+    "title": "Table at Osteria Verbena"
+  },
+  "values": {
+    "booking.courtyard": true,
+    "booking.guests": 4,
+    "booking.note": "One vegetarian, away from the doorway",
+    "booking.time": "19:30"
+  },
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "Four tables remain for Friday dinner, including covered courtyard seating.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "icon": "place",
+            "text": "North Wharf",
+            "type": "badge"
+          },
+          {
+            "icon": "clock",
+            "text": "Kitchen until 22:30",
+            "type": "badge"
+          },
+          {
+            "icon": "light",
+            "text": "Courtyard heated",
+            "tone": "good",
+            "type": "badge"
+          }
+        ],
+        "type": "row"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "label": "18:30",
+                "type": "option",
+                "value": "18:30"
+              },
+              {
+                "label": "19:30",
+                "type": "option",
+                "value": "19:30"
+              },
+              {
+                "label": "20:15",
+                "type": "option",
+                "value": "20:15"
+              },
+              {
+                "label": "21:00",
+                "type": "option",
+                "value": "21:00"
+              }
+            ],
+            "label": "Seating time",
+            "name": "booking.time",
+            "type": "choice",
+            "value": "19:30"
+          },
+          {
+            "label": "Party size",
+            "max": 8,
+            "min": 2,
+            "name": "booking.guests",
+            "step": 1,
+            "type": "slider",
+            "unit": "guests",
+            "value": 4
+          },
+          {
+            "checked": true,
+            "label": "Request courtyard table",
+            "name": "booking.courtyard",
+            "type": "toggle"
+          },
+          {
+            "label": "Dietary or seating note",
+            "name": "booking.note",
+            "type": "field",
+            "value": "One vegetarian, away from the doorway"
+          }
+        ],
+        "title": "Reservation preferences",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "role": "note",
+            "text": "Free cancellation up to 4 hours ahead. Autumn tasting menu is 48 EUR per person; full a la carte is also served.",
+            "type": "text"
+          }
+        ],
+        "title": "House policy and menu notes",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Request a Friday dinner table at Osteria Verbena using these reservation preferences.",
+              "type": "submit"
+            },
+            "icon": "calendar",
+            "label": "Request table",
+            "name": "booking.submit",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://example.org/osteria-verbena/menu"
+            },
+            "icon": "link",
+            "label": "Read menu",
+            "name": "booking.menu",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Friday, October 16 · North Wharf",
+    "title": "Table at Osteria Verbena"
+  }
+}

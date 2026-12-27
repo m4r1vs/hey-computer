@@ -1,0 +1,383 @@
+{
+  "about": "Shown when weighing three concrete architecture options, placing them side by side in equal tiles with benchmark details folded below and decision inputs ready to generate an ADR.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "Postgres tsvector covers current traffic with zero extra ops, while Meilisearch buys instant typo tolerance if search becomes a headline feature.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "check",
+                  "text": "Recommended",
+                  "tone": "good",
+                  "type": "badge"
+                },
+                {
+                  "role": "note",
+                  "text": "No sync pipeline or extra service. Fuzzy matching slows past 1M rows.",
+                  "type": "text"
+                }
+              ],
+              "icon": "memory",
+              "meta": "$0/mo",
+              "subtitle": "tsvector + pg_trgm",
+              "title": "Postgres FTS",
+              "tone": "good",
+              "type": "item"
+            },
+            {
+              "children": [
+                {
+                  "text": "Best UX",
+                  "tone": "accent",
+                  "type": "badge"
+                },
+                {
+                  "role": "note",
+                  "text": "Sub-20ms typo-tolerant search out of the box, but needs an index sync worker.",
+                  "type": "text"
+                }
+              ],
+              "icon": "light",
+              "meta": "$45/mo",
+              "subtitle": "Single node or cloud",
+              "title": "Meilisearch",
+              "type": "item"
+            },
+            {
+              "children": [
+                {
+                  "icon": "warning",
+                  "text": "High RAM",
+                  "tone": "warn",
+                  "type": "badge"
+                },
+                {
+                  "role": "note",
+                  "text": "Fastest faceted filtering and hybrid vector search, with higher memory cost.",
+                  "type": "text"
+                }
+              ],
+              "icon": "code",
+              "meta": "$75/mo",
+              "subtitle": "In-memory cluster",
+              "title": "Typesense",
+              "type": "item"
+            }
+          ],
+          "type": "grid"
+        },
+        {
+          "children": [
+            {
+              "alt": "Bar chart comparing p95 query latency across Postgres FTS, Meilisearch, and Typesense at 350k items",
+              "aspect": "wide",
+              "type": "image",
+              "url": "https://img.example.org/catalog-search-p95.jpg"
+            },
+            {
+              "children": [
+                {
+                  "meta": "68 ms p95",
+                  "subtitle": "GIN index, 2-word fuzzy query",
+                  "title": "Postgres FTS",
+                  "type": "item"
+                },
+                {
+                  "meta": "14 ms p95",
+                  "subtitle": "Default typo rules, 4 facets",
+                  "title": "Meilisearch",
+                  "type": "item"
+                },
+                {
+                  "meta": "9 ms p95",
+                  "subtitle": "In-memory index, 4 facets",
+                  "title": "Typesense",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "open": false,
+          "title": "Benchmark summary (350k items)",
+          "type": "disclosure"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "label": "Postgres FTS",
+                  "type": "option",
+                  "value": "postgres"
+                },
+                {
+                  "label": "Meilisearch",
+                  "type": "option",
+                  "value": "meilisearch"
+                },
+                {
+                  "label": "Typesense",
+                  "type": "option",
+                  "value": "typesense"
+                }
+              ],
+              "label": "Chosen option",
+              "name": "dec.backend",
+              "type": "choice",
+              "value": "postgres"
+            },
+            {
+              "label": "Target catalog size",
+              "max": 2000,
+              "min": 100,
+              "name": "dec.horizon",
+              "step": 100,
+              "type": "slider",
+              "unit": "k rows",
+              "value": 500
+            },
+            {
+              "label": "Key tie-breaker",
+              "name": "dec.rationale",
+              "type": "field",
+              "value": ""
+            }
+          ],
+          "title": "Record decision",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Draft an architecture decision record for the selected search backend, target catalog size, and tie-breaker.",
+                "type": "submit"
+              },
+              "icon": "note",
+              "label": "Draft ADR",
+              "name": "act.adr",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Outline what an outbox sync worker would take if we adopt Meilisearch or Typesense later.",
+                "type": "prompt"
+              },
+              "icon": "clock",
+              "label": "Estimate sync effort",
+              "name": "act.sync_plan",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "3 options for ~350k products"
+    },
+    "kind": "card",
+    "title": "Search backend for catalog v2"
+  },
+  "values": {
+    "dec.backend": "postgres",
+    "dec.horizon": 500,
+    "dec.rationale": ""
+  },
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "Postgres tsvector covers current traffic with zero extra ops, while Meilisearch buys instant typo tolerance if search becomes a headline feature.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "check",
+                "text": "Recommended",
+                "tone": "good",
+                "type": "badge"
+              },
+              {
+                "role": "note",
+                "text": "No sync pipeline or extra service. Fuzzy matching slows past 1M rows.",
+                "type": "text"
+              }
+            ],
+            "icon": "memory",
+            "meta": "$0/mo",
+            "subtitle": "tsvector + pg_trgm",
+            "title": "Postgres FTS",
+            "tone": "good",
+            "type": "item"
+          },
+          {
+            "children": [
+              {
+                "text": "Best UX",
+                "tone": "accent",
+                "type": "badge"
+              },
+              {
+                "role": "note",
+                "text": "Sub-20ms typo-tolerant search out of the box, but needs an index sync worker.",
+                "type": "text"
+              }
+            ],
+            "icon": "light",
+            "meta": "$45/mo",
+            "subtitle": "Single node or cloud",
+            "title": "Meilisearch",
+            "type": "item"
+          },
+          {
+            "children": [
+              {
+                "icon": "warning",
+                "text": "High RAM",
+                "tone": "warn",
+                "type": "badge"
+              },
+              {
+                "role": "note",
+                "text": "Fastest faceted filtering and hybrid vector search, with higher memory cost.",
+                "type": "text"
+              }
+            ],
+            "icon": "code",
+            "meta": "$75/mo",
+            "subtitle": "In-memory cluster",
+            "title": "Typesense",
+            "type": "item"
+          }
+        ],
+        "type": "grid"
+      },
+      {
+        "children": [
+          {
+            "alt": "Bar chart comparing p95 query latency across Postgres FTS, Meilisearch, and Typesense at 350k items",
+            "aspect": "wide",
+            "type": "image",
+            "url": "https://img.example.org/catalog-search-p95.jpg"
+          },
+          {
+            "children": [
+              {
+                "meta": "68 ms p95",
+                "subtitle": "GIN index, 2-word fuzzy query",
+                "title": "Postgres FTS",
+                "type": "item"
+              },
+              {
+                "meta": "14 ms p95",
+                "subtitle": "Default typo rules, 4 facets",
+                "title": "Meilisearch",
+                "type": "item"
+              },
+              {
+                "meta": "9 ms p95",
+                "subtitle": "In-memory index, 4 facets",
+                "title": "Typesense",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Benchmark summary (350k items)",
+        "type": "disclosure"
+      },
+      {
+        "type": "divider"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "label": "Postgres FTS",
+                "type": "option",
+                "value": "postgres"
+              },
+              {
+                "label": "Meilisearch",
+                "type": "option",
+                "value": "meilisearch"
+              },
+              {
+                "label": "Typesense",
+                "type": "option",
+                "value": "typesense"
+              }
+            ],
+            "label": "Chosen option",
+            "name": "dec.backend",
+            "type": "choice",
+            "value": "postgres"
+          },
+          {
+            "label": "Target catalog size",
+            "max": 2000,
+            "min": 100,
+            "name": "dec.horizon",
+            "step": 100,
+            "type": "slider",
+            "unit": "k rows",
+            "value": 500
+          },
+          {
+            "label": "Key tie-breaker",
+            "name": "dec.rationale",
+            "type": "field"
+          }
+        ],
+        "title": "Record decision",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Draft an architecture decision record for the selected search backend, target catalog size, and tie-breaker.",
+              "type": "submit"
+            },
+            "icon": "note",
+            "label": "Draft ADR",
+            "name": "act.adr",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Outline what an outbox sync worker would take if we adopt Meilisearch or Typesense later.",
+              "type": "prompt"
+            },
+            "icon": "clock",
+            "label": "Estimate sync effort",
+            "name": "act.sync_plan",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "3 options for ~350k products",
+    "title": "Search backend for catalog v2"
+  }
+}

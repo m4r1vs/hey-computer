@@ -60,7 +60,6 @@ enum PageShell {
     /// All that a page may load from the app.
     static let files = [
         "viewer.css": "text/css; charset=utf-8",
-        "macos-canvas.css": "text/css; charset=utf-8",
         "markdown.css": "text/css; charset=utf-8",
         "fonts/Euler-Math.otf": "font/otf",
     ]
@@ -90,7 +89,6 @@ enum PageShell {
           <meta charset="utf-8">
           <meta http-equiv="Content-Security-Policy" content="\(policy)">
           <link rel="stylesheet" href="hc://app/viewer.css">
-          <link rel="stylesheet" href="hc://app/macos-canvas.css">
           <link rel="stylesheet" href="hc://app/markdown.css">
         </head>
         <body></body>

@@ -46,8 +46,9 @@ final class ScratchDaemon {
         setenv("PATH", path, 1)
         setenv("HOME", home.path, 1)
         setenv("HEY_COMPUTER_SOCKET", socket, 1)
-        setenv("HEY_COMPUTER_NATIVE_CONVERSATION", "1", 1)
 
+        let vault = folder.appendingPathComponent("vault")
+        try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         let scriptPath = folder.appendingPathComponent("script.json").path
         try JSONSerialization.data(withJSONObject: script).write(to: URL(fileURLWithPath: scriptPath))
         try """
@@ -55,6 +56,8 @@ final class ScratchDaemon {
         [agent]
         command = ["\(daemonBinary)", "debug", "mock-agent", "\(scriptPath)", "--log", "\(folder.path)/agent.log", "--gemini-dir", "{agent_dir}"]
         restart_delay_secs = 0.1
+        [instructions]
+        vault = "\(vault.path)"
         [automation]
         auth = "api_key"
         base_url = "http://127.0.0.1:9"
@@ -83,7 +86,8 @@ final class ScratchDaemon {
         try process.run()
         self.process = process
         for _ in 0..<500 {
-            if FileManager.default.fileExists(atPath: socket) { return }
+            // The socket can be there before the tables are.
+            if FileManager.default.fileExists(atPath: socket), (try? sqlite("SELECT 1 FROM turns LIMIT 1;")) != nil { return }
             guard process.isRunning else { break }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -122,7 +126,9 @@ final class ScratchDaemon {
     func remove() { try? FileManager.default.removeItem(at: folder) }
 
     /// Turns as an earlier daemon has stored them. Call it while none runs.
-    func store(_ sql: String) throws {
+    func store(_ sql: String) throws { try sqlite(sql) }
+
+    private func sqlite(_ sql: String) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
         process.arguments = ["-bail", state.appendingPathComponent("history.db").path]

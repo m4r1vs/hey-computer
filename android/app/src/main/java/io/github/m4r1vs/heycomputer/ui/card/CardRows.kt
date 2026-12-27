@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -27,7 +28,6 @@ import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderState
@@ -61,27 +61,30 @@ import io.github.m4r1vs.heycomputer.widget.CardBlock
 import io.github.m4r1vs.heycomputer.widget.CardNode
 import io.github.m4r1vs.heycomputer.widget.CardRow
 import io.github.m4r1vs.heycomputer.widget.CardState
-import io.github.m4r1vs.heycomputer.widget.ChoiceLook
 import io.github.m4r1vs.heycomputer.widget.InputValue
 import io.github.m4r1vs.heycomputer.widget.ROW_PADDING
 import io.github.m4r1vs.heycomputer.widget.Tone
 import io.github.m4r1vs.heycomputer.widget.hasButton
 import io.github.m4r1vs.heycomputer.widget.hasMetaAtEnd
 import io.github.m4r1vs.heycomputer.widget.hasStateAtEnd
-import io.github.m4r1vs.heycomputer.widget.lookOf
+import io.github.m4r1vs.heycomputer.widget.linesOf
 import io.github.m4r1vs.heycomputer.widget.marks
 import io.github.m4r1vs.heycomputer.widget.nearest
+import io.github.m4r1vs.heycomputer.widget.sharesOf
 import io.github.m4r1vs.heycomputer.widget.textOf
 
 /** Where a row stands among those it shares an outline with. A row in a row has no outline. */
-private data class Place(val isFirst: Boolean, val isLast: Boolean, val isInRow: Boolean)
+private data class Place(
+    val isFirst: Boolean,
+    val isLast: Boolean,
+    val isInRow: Boolean,
+    val isLit: Boolean = false,
+)
 
 /** One container on the screen. A row of the plan can be several. */
 private sealed interface Segment {
     data class Entry(val row: CardRow.Entry) : Segment
     data class Input(val control: CardNode.Control) : Segment
-    data class ChoiceTitle(val choice: CardNode.Choice) : Segment
-    data class ChoiceOption(val choice: CardNode.Choice, val option: CardNode.Option) : Segment
     data class FoldTitle(val row: CardRow.Fold, val isOpen: Boolean) : Segment
     data class FoldBody(val blocks: List<CardBlock>) : Segment
 }
@@ -89,7 +92,6 @@ private sealed interface Segment {
 @Composable
 internal fun CardRows(rows: List<CardRow>, isInRow: Boolean) {
     val card = LocalCard.current
-    val room = LocalCardRoom.current
     val segments = rows.flatMap { row ->
         when (row) {
             is CardRow.Entry -> listOf(Segment.Entry(row))
@@ -97,14 +99,7 @@ internal fun CardRows(rows: List<CardRow>, isInRow: Boolean) {
                 val isOpen = card.isOpen(row.key, row.opensAtFirst)
                 listOf(Segment.FoldTitle(row, isOpen)) + listOfNotNull(Segment.FoldBody(row.body).takeIf { isOpen })
             }
-            is CardRow.Input -> {
-                val choice = row.control as? CardNode.Choice
-                if (choice == null || card.state != CardState.LIVE || room.lookOf(choice.options) != ChoiceLook.LIST) {
-                    listOf(Segment.Input(row.control))
-                } else {
-                    listOf(Segment.ChoiceTitle(choice)) + choice.options.map { Segment.ChoiceOption(choice, it) }
-                }
-            }
+            is CardRow.Input -> listOf(Segment.Input(row.control))
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
@@ -118,13 +113,22 @@ internal fun CardRows(rows: List<CardRow>, isInRow: Boolean) {
                     is CardNode.Choice -> ChoiceRow(control, place)
                     else -> Unit
                 }
-                is Segment.ChoiceTitle -> PlainRow(place) { Text(segment.choice.label) }
-                is Segment.ChoiceOption -> OptionRow(segment.choice, segment.option, place)
                 is Segment.FoldTitle -> FoldRow(segment.row, segment.isOpen, place)
                 is Segment.FoldBody -> FoldBodyRow(segment.blocks, place)
             }
         }
     }
+}
+
+/** The one row that stands out. It keeps its icon and its meta where all rows have them. */
+@Composable
+internal fun HighlightRow(row: CardRow.Entry) {
+    val colors = MaterialTheme.colorScheme
+    val lit = remember(colors) {
+        val on = colors.onPrimaryContainer
+        colors.copy(primary = on, onSurface = on, onSurfaceVariant = on)
+    }
+    MaterialTheme(lit) { EntryRow(row, Place(isFirst = true, isLast = true, isInRow = false, isLit = true)) }
 }
 
 private val OUTER = CornerSize(20.dp)
@@ -156,6 +160,7 @@ private fun colorsOf(place: Place, isMarked: Boolean, wasMarked: Boolean = false
     val colors = MaterialTheme.colorScheme
     val container = when {
         place.isInRow -> Color.Transparent
+        place.isLit -> colors.primaryContainer
         wasMarked -> colors.surfaceContainerHighest
         else -> LocalCard.current.container
     }
@@ -459,7 +464,7 @@ private fun SliderRow(slider: CardNode.Slider, place: Place) {
     }
 }
 
-/** As buttons beside each other or as a menu. The one that is a list has rows of its own. */
+/** As connected buttons, or as a menu if they have no room. */
 @Composable
 private fun ChoiceRow(choice: CardNode.Choice, place: Place) {
     val card = LocalCard.current
@@ -468,7 +473,9 @@ private fun ChoiceRow(choice: CardNode.Choice, place: Place) {
         ValueRow(choice.label, choice.options.firstOrNull { it.value == chosen }?.label ?: "–", place)
         return
     }
-    if (LocalCardRoom.current.lookOf(choice.options) == ChoiceLook.MENU) {
+    val room = LocalCardRoom.current
+    val lines = room.linesOf(choice.options)
+    if (lines == null) {
         ChoiceMenu(choice, chosen, place)
         return
     }
@@ -476,19 +483,21 @@ private fun ChoiceRow(choice: CardNode.Choice, place: Place) {
     PlainRow(
         place,
         supporting = {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 4.dp).selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                choice.options.forEachIndexed { index, option ->
-                    ChoiceButton(
-                        isChosen = option.value == chosen,
-                        onChoose = { card.choose(choice, option, chosen) },
-                        index = index,
-                        count = choice.options.size,
-                        modifier = Modifier.weight(1f).semantics { role = Role.RadioButton },
-                        enabled = canChange,
-                    ) { Text(option.label, maxLines = 1) }
+            Column(Modifier.fillMaxWidth().padding(top = 4.dp).selectableGroup()) {
+                for (line in lines) {
+                    val shares = room.sharesOf(line)
+                    Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+                        line.forEachIndexed { index, option ->
+                            ChoiceButton(
+                                isChosen = option.value == chosen,
+                                onChoose = { card.choose(choice, option, chosen) },
+                                index = index,
+                                count = line.size,
+                                modifier = Modifier.weight(shares[index]).semantics { role = Role.RadioButton },
+                                enabled = canChange,
+                            ) { Text(option.label, maxLines = 1) }
+                        }
+                    }
                 }
             }
         },
@@ -497,26 +506,6 @@ private fun ChoiceRow(choice: CardNode.Choice, place: Place) {
 
 private fun CardSession.choose(choice: CardNode.Choice, option: CardNode.Option, chosen: String?) {
     if (option.value != chosen) change(choice, InputValue.Text(option.value))
-}
-
-@Composable
-private fun OptionRow(choice: CardNode.Choice, option: CardNode.Option, place: Place) {
-    val card = LocalCard.current
-    val chosen = (card.value(choice) as? InputValue.Text)?.text
-    val isChosen = option.value == chosen
-    if (!card.canChange(choice)) {
-        PlainRow(place, leading = { RadioButton(isChosen, onClick = null, enabled = false) }) { Text(option.label) }
-        return
-    }
-    SegmentedListItem(
-        selected = isChosen,
-        onClick = { card.choose(choice, option, chosen) },
-        shapes = shapesOf(place),
-        colors = colorsOf(place, isMarked = true),
-        contentPadding = paddingOf(place),
-        leadingContent = { RadioButton(isChosen, onClick = null) },
-        content = { Text(option.label) },
-    )
 }
 
 @Composable

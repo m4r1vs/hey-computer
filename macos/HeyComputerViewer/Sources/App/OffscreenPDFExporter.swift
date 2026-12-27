@@ -10,7 +10,7 @@ final class OffscreenPDFExporter: NSObject, WKNavigationDelegate {
         #"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' hc://local data:; font-src 'self' hc://app data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">"#
 
     private var webView: WKWebView?
-    private var schemeHandler: HCURLSchemeHandler?
+    private var schemeHandler: ExportSchemeHandler?
     private var loadContinuation: CheckedContinuation<Void, Error>?
     private var hasConsumedInitialNavigation = false
 
@@ -44,7 +44,7 @@ final class OffscreenPDFExporter: NSObject, WKNavigationDelegate {
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
-        let handler = HCURLSchemeHandler(appState: appState, initialTopInset: 0, initialBottomInset: 0)
+        let handler = ExportSchemeHandler(appState: appState)
         config.setURLSchemeHandler(handler, forURLScheme: "hc")
         self.schemeHandler = handler
 

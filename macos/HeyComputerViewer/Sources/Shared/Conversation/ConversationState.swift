@@ -21,6 +21,8 @@ import Foundation
 public struct ConversationState: Equatable, Sendable {
     /// `nil` while no conversation is shown: the empty page, a document, a project.
     public internal(set) var thread: ConversationThread?
+    /// What is read in place of a conversation. Its text is the one turn of the page.
+    public internal(set) var document: ConversationDocument?
     public internal(set) var items: [ConversationItem]
     var nextKey: Int
     /// The asks of this app by the number of their stream. It outlives the page, because the events of
@@ -31,6 +33,7 @@ public struct ConversationState: Equatable, Sendable {
 
     public init() {
         thread = nil
+        document = nil
         items = []
         nextKey = 1
         asks = [:]
@@ -57,6 +60,21 @@ struct BridgeAsk: Equatable, Sendable {
     var turnId: UInt64?
     /// The daemon never took it.
     var error: String?
+}
+
+/// A file of the vault, or a page of a project.
+public struct ConversationDocument: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case markdown, project }
+
+    public var kind: Kind
+    public var title: String
+    public var path: String
+
+    public init(kind: Kind, title: String, path: String) {
+        self.kind = kind
+        self.title = title
+        self.path = path
+    }
 }
 
 public struct ConversationThread: Equatable, Sendable {

@@ -1,0 +1,93 @@
+{
+  "about": "Show when the user checks how much food budget remains late in the month, pairing a single takeaway sentence with a progress bar and two quick follow-up actions in five elements.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "$118 left for the rest of the month, roughly $19 per day.",
+          "type": "text"
+        },
+        {
+          "label": "$482 of $600 spent",
+          "max": 600,
+          "type": "progress",
+          "value": 482
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Break down my October grocery spending by store.",
+                "type": "prompt"
+              },
+              "icon": "note",
+              "label": "Show store breakdown",
+              "name": "budget.breakdown",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Log grocery receipt: ",
+                "type": "compose"
+              },
+              "label": "Log a receipt",
+              "name": "budget.log",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "6 days left in October"
+    },
+    "kind": "card",
+    "title": "October grocery budget"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "$118 left for the rest of the month, roughly $19 per day.",
+        "type": "text"
+      },
+      {
+        "label": "$482 of $600 spent",
+        "max": 600,
+        "type": "progress",
+        "value": 482
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Break down my October grocery spending by store.",
+              "type": "prompt"
+            },
+            "icon": "note",
+            "label": "Show store breakdown",
+            "name": "budget.breakdown",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Log grocery receipt:",
+              "type": "compose"
+            },
+            "label": "Log a receipt",
+            "name": "budget.log",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "6 days left in October",
+    "title": "October grocery budget"
+  }
+}

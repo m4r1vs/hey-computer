@@ -1,6 +1,6 @@
 {
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_error", "localId": "local-1", "message": "Computer is not running"}
   ],
   "expect": {

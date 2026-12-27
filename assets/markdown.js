@@ -10,7 +10,7 @@
 (function () {
   "use strict";
 
-  /* As in canvas.js and viewer.js. */
+  /* As in viewer.js. */
   const READING_HEADING =
     /\b(news|headlines|reading|reads|articles|essays|digest|nachrichten|lekt[uü]re|leseliste|artikel)\b/i;
 
@@ -114,6 +114,7 @@
   function setContent() {
     content.className =
       "markdown-content" + (part.isFirst ? "" : " markdown-content-cont");
+    card.classList.toggle("always-drop-cap", Boolean(part.hasDropCap));
     content.innerHTML = part.html;
     const lead = part.after ? leadFor(part.after) : null;
     if (lead) content.prepend(lead);
@@ -206,7 +207,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     The button beside each link of a reading list, as in canvas.js
+     The button beside each link of a reading list, as in viewer.js
      ------------------------------------------------------------------------ */
   function addRemarkableButtons() {
     let open = (part.headings || []).map(function (heading) {
@@ -306,7 +307,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     The output of a code block, as in canvas.js
+     The output of a code block, as in viewer.js
      ------------------------------------------------------------------------ */
   function durationLabel(ms) {
     return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(1) + " s";
@@ -511,7 +512,11 @@
       reportHeight(false);
       requestAnimationFrame(function () {
         requestAnimationFrame(function () {
-          if (generation === next.generation) post("painted");
+          if (generation !== next.generation) return;
+          /* A view that has just come into its place can have had another width above. If this is the
+             width that was last painted, the observer below sees no change. */
+          reportHeight(false);
+          post("painted");
         });
       });
     },

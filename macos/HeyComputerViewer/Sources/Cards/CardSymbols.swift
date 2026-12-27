@@ -44,7 +44,12 @@ extension Tone {
 
     /// For words. The colors of the system are made for symbols, and on a light card
     /// a small text in orange cannot be read.
-    var textColor: Color? { color?.mix(with: .primary, by: 0.35) }
+    var textColor: Color? { color?.mix(with: .primary, by: 0.42) }
+
+    var symbolStyle: AnyShapeStyle {
+        if let color { return AnyShapeStyle(color) }
+        return self == .accent ? AnyShapeStyle(.accentText) : AnyShapeStyle(.smallPrint)
+    }
 
     var color: Color? {
         switch self {

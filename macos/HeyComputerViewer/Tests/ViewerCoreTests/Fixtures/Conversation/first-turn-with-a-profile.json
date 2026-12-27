@@ -1,6 +1,6 @@
 {
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_start", "optimistic": true, "id": "stream-1", "localId": "stream-1", "conversationId": null, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "profile": "deep", "badge": "deep", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
     {"type": "stream_start", "id": 70, "turnId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-1", "profile": "deep"},
     {"type": "stream_progress", "id": 70, "turnId": 70, "status": "Thinking…"}

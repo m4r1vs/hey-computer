@@ -2,7 +2,6 @@ import SwiftUI
 
 public struct FloatingFindBar: View {
     @Bindable var appState: AppState
-    let router: CanvasBridgeRouter
     let onClose: () -> Void
 
     @FocusState private var isSearchFocused: Bool
@@ -11,11 +10,9 @@ public struct FloatingFindBar: View {
 
     public init(
         appState: AppState,
-        router: CanvasBridgeRouter,
         onClose: @escaping () -> Void
     ) {
         self.appState = appState
-        self.router = router
         self.onClose = onClose
     }
 
@@ -51,7 +48,7 @@ public struct FloatingFindBar: View {
                     }
 
                 if !appState.findQuery.isEmpty {
-                    if router.lastFindMatched == false {
+                    if appState.hasFindMatch == false {
                         Text("0 matches")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(FlexokiPalette.semanticRed(isDark: colorScheme == .dark))
@@ -60,7 +57,7 @@ public struct FloatingFindBar: View {
 
                     Button {
                         appState.findQuery = ""
-                        router.clearFind(selectedTab: appState.selectedTab)
+                        appState.endFind()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
@@ -127,13 +124,13 @@ public struct FloatingFindBar: View {
         .onChange(of: appState.findQuery) { _, newValue in
             searchTask?.cancel()
             if newValue.isEmpty {
-                router.clearFind(selectedTab: appState.selectedTab)
+                appState.endFind()
                 return
             }
             searchTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(120))
                 guard !Task.isCancelled else { return }
-                _ = await router.find(query: newValue, backwards: false, selectedTab: appState.selectedTab)
+                await appState.find(backwards: false)
             }
         }
         .onDisappear {
@@ -143,16 +140,12 @@ public struct FloatingFindBar: View {
     }
 
     private func triggerFind(backwards: Bool) {
-        let query = appState.findQuery
-        guard !query.isEmpty else { return }
-        Task { @MainActor in
-            _ = await router.find(query: query, backwards: backwards, selectedTab: appState.selectedTab)
-        }
+        Task { await appState.find(backwards: backwards) }
     }
 
     private func closeFind() {
         searchTask?.cancel()
-        router.clearFind(selectedTab: appState.selectedTab)
+        appState.endFind()
         onClose()
     }
 }

@@ -11,7 +11,6 @@ final class PromptController {
     /// Not that of the window, which shows another thread at the same time.
     let appState: AppState
     private let presentation = PromptPresentation()
-    private let router = CanvasBridgeRouter()
     private var panel: PromptPanel?
     private var focusLoss: (any NSObjectProtocol)?
     private var openedAt = Date.distantPast
@@ -106,11 +105,8 @@ final class PromptController {
 
     private func makePanel() {
         appState.themeManager.startObservingSystemAppearance()
-        appState.onCanvasEvent = { [router] type, payload in
-            router.routeAppStateEvent(type: type, payload: payload, selectedTab: .threads)
-        }
         let panel = PromptPanel(onClose: { [weak self] in self?.close() })
-        let host = NSHostingView(rootView: PromptView(appState: appState, router: router, presentation: presentation))
+        let host = NSHostingView(rootView: PromptView(appState: appState, presentation: presentation))
         host.sizingOptions = []
         panel.contentView = host
         if let frame = Self.frame() { panel.setFrame(frame, display: false) }

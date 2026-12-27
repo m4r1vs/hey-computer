@@ -204,6 +204,129 @@ final class CardHostTests: XCTestCase {
         XCTAssertEqual(texts, ["", "Changes on the card:\n✗ Review the exporter fix\n✓ Run"])
     }
 
+    private func all<Kind: NSView>(_ kind: Kind.Type, in view: NSView) -> [Kind] {
+        ((view as? Kind).map { [$0] } ?? []) + view.subviews.flatMap { all(kind, in: $0) }
+    }
+
+    /// One of up to five is chosen in a segmented control, also on a narrow card.
+    func testAChoiceShowsAllThatCanBeChosen() async throws {
+        let card = try card("authored/living_room_scene")
+        let preset = control("scene.preset", in: card)
+        for width in [720, 340] as [CGFloat] {
+            let input = CardInput()
+            let view = host(card, input: input)
+            view.frame = NSRect(x: 0, y: 0, width: width, height: view.height(forWidth: width))
+            view.layoutSubtreeIfNeeded()
+            let found = all(NSSegmentedControl.self, in: view)
+            XCTAssertEqual(found.count, 1, "\(width)")
+            let control = try XCTUnwrap(found.first)
+            XCTAssertEqual((0..<control.segmentCount).map { control.label(forSegment: $0) }, ["Reading", "Dinner", "Movie night", "Wind down"])
+            XCTAssertGreaterThanOrEqual(control.frame.width, control.intrinsicContentSize.width)
+            XCTAssertTrue(view.bounds.insetBy(dx: 16, dy: 0).contains(control.convert(control.bounds, to: view)))
+            XCTAssertEqual(control.selectedSegment, 0)
+            control.selectedSegment = 2
+            control.sendAction(control.action, to: control.target)
+            XCTAssertEqual(input.value(of: preset, in: card), .text("movie"))
+            view.removeFromSuperview()
+        }
+    }
+
+    /// The segment that is chosen can be clicked again.
+    func testOnlyAChangeIsSent() async throws {
+        let card = try card("expand/hue_rooms")
+        let view = host(card)
+        view.frame = NSRect(x: 0, y: 0, width: 720, height: view.height(forWidth: 720))
+        view.layoutSubtreeIfNeeded()
+        let control = try XCTUnwrap(all(NSSegmentedControl.self, in: view).first)
+        let chosen = control.selectedSegment
+        control.sendAction(control.action, to: control.target)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(requests.count, 0)
+        control.selectedSegment = chosen == 0 ? 1 : 0
+        control.sendAction(control.action, to: control.target)
+        await until("it is sent") { requests.count == 1 }
+    }
+
+    /// Whatever the labels are, nothing is wider than the card.
+    func testLongTextsStayOnTheCard() async throws {
+        let label = String(repeating: "abcdefghi ", count: 12)
+        func choice(_ name: String, _ options: [String]) -> AnyCodable {
+            ["type": "choice", "name": .string(name), "label": .string(label), "value": "0", "children": .array(
+                options.indices.map { ["type": "option", "value": .string("\($0)"), "label": .string(options[$0])] }
+            )]
+        }
+        let longest = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            choice("two", [label, "b"]), choice("seven", [label] + (1...6).map { "\($0)" }), choice("short", ["Keep", "Replace"]),
+            ["type": "slider", "name": "s", "label": .string(label), "min": 0, "max": 9, "step": 1, "value": 5, "unit": .string(label)],
+        ]]))
+        for card in [longest, try card("authored/long_texts")] {
+            for width in [340, 464, 728] as [CGFloat] {
+                let view = host(card)
+                view.frame = NSRect(x: 0, y: 0, width: width, height: view.height(forWidth: width))
+                view.layoutSubtreeIfNeeded()
+                // The menus are no views of AppKit, but one that is too wide moves these too.
+                let controls = all(NSControl.self, in: view)
+                XCTAssertFalse(controls.isEmpty)
+                for control in controls {
+                    let place = control.convert(control.bounds, to: view)
+                    XCTAssertGreaterThanOrEqual(place.minX, 15, "\(type(of: control)) at \(width)")
+                    XCTAssertLessThanOrEqual(place.maxX, width - 15, "\(type(of: control)) at \(width)")
+                }
+                let labels = all(NSSegmentedControl.self, in: view).map { control in
+                    (0..<control.segmentCount).map { control.label(forSegment: $0) }
+                }
+                XCTAssertTrue(labels.contains(["Keep", "Replace"]), "\(width)")
+                view.removeFromSuperview()
+            }
+        }
+    }
+
+    /// Its buttons are gone then, and with them the cells that had nothing else.
+    func testNoEmptyCellIsLeftOnASupersededCard() throws {
+        func height(_ cells: [AnyCodable], isSuperseded: Bool) throws -> CGFloat {
+            let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [["type": "grid", "children": .array(cells)]]]))
+            let view = host(card)
+            view.show(card, isSuperseded: isSuperseded, abilities: CardAbilities(hasDaemonActions: true), accent: .blue)
+            defer { view.removeFromSuperview() }
+            // Too narrow for two beside each other.
+            return view.height(forWidth: 220)
+        }
+        let words: AnyCodable = ["type": "section", "title": "One", "children": [["type": "text", "text": "words"]]]
+        let button: AnyCodable = ["type": "button", "name": "b", "label": "b", "action": ["type": "prompt", "text": "b"]]
+        let buttons: AnyCodable = ["type": "section", "children": [button, ["type": "row", "children": [button]]]]
+        XCTAssertGreaterThan(try height([words, buttons], isSuperseded: false), try height([words], isSuperseded: false) + 20)
+        XCTAssertEqual(try height([words, buttons], isSuperseded: true), try height([words], isSuperseded: true))
+        XCTAssertLessThan(try height([buttons, buttons], isSuperseded: true), try height([words], isSuperseded: true))
+    }
+
+    func testAFoldSaysWhetherItIsOpen() async throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            ["type": "disclosure", "title": "More", "children": [["type": "text", "text": "words"]]],
+        ]]))
+        let view = host(card)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: 300)
+        view.layoutSubtreeIfNeeded()
+        // As for somebody who uses VoiceOver: without, SwiftUI gives no elements.
+        func useVoiceOver(_ isOn: Bool) {
+            NSApplication.shared.perform(
+                NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: isOn, with: "AXEnhancedUserInterface"
+            )
+        }
+        useVoiceOver(true)
+        defer { useVoiceOver(false) }
+        // They are of a class of SwiftUI's own, which has the methods but not the protocol.
+        func triangle(_ element: AnyObject) -> AnyObject? {
+            if element.accessibilityRole?() == .disclosureTriangle { return element }
+            return element.accessibilityChildren?()?.lazy.compactMap { triangle($0 as AnyObject) }.first
+        }
+        func value() -> Int? { (triangle(view) as? NSObject)?.value(forKey: "accessibilityValue") as? Int }
+        await until("it is there") { triangle(view) != nil }
+        XCTAssertEqual(value(), 0)
+        XCTAssertEqual(triangle(view)?.accessibilityLabel?(), "More")
+        XCTAssertEqual(triangle(view)?.accessibilityPerformPress?(), true)
+        await until("it is open") { value() == 1 }
+    }
+
     func testASentLineIsGone() async throws {
         let card = try card("expand/tasks_journal")
         let input = CardInput()
@@ -266,11 +389,86 @@ final class CardHostTests: XCTestCase {
             let image = await loader.image(at: URL(string: url)!)
             XCTAssertNil(image)
         }
-        XCTAssertNil(CardImageLoader.decode(Data("<svg/>".utf8)))
-        let big = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: 3_000, pixelsHigh: 1_500, bitsPerSample: 8, samplesPerPixel: 4,
+        XCTAssertNil(CardImageLoader.decode(Data("<svg/>".utf8), as: .hero))
+    }
+
+    nonisolated private static func png(_ width: Int, _ height: Int) -> Data {
+        NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
         )!.representation(using: .png, properties: [:])!
-        XCTAssertEqual(CardImageLoader.decode(big)?.width, 1_200)
+    }
+
+    func testAPictureIsAsLargeAsItIsShown() {
+        func size(_ width: Int, _ height: Int, _ size: PictureSize) -> [Int?] {
+            let picture = CardImageLoader.decode(Self.png(width, height), as: size)
+            return [picture?.width, picture?.height]
+        }
+        XCTAssertEqual(size(3_000, 1_500, .hero), [1_456, 728])
+        XCTAssertEqual(size(3_000, 1_500, .cover), [720, 360])
+        XCTAssertEqual(size(1_000, 1_000, .cover), [360, 360])
+        XCTAssertEqual(size(3_000, 1_500, .whole), [1_600, 800])
+        XCTAssertEqual(size(200, 100, .hero), [200, 100])
+    }
+
+    /// Gives a large picture, whatever is asked for.
+    private final class Server: URLProtocol {
+        nonisolated(unsafe) static var data = Data()
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Self.data)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    func testAPictureIsNotDecodedOnTheMainThread() async throws {
+        Server.data = Self.png(9_000, 7_000)
+        let clock = ContinuousClock()
+        let decoding = clock.measure { _ = CardImageLoader.decode(Server.data, as: .hero) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [Server.self]
+        let loader = CardImageLoader(configuration)
+        var longest = Duration.zero
+        let beat = Task {
+            var last = clock.now
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(2))
+                longest = max(longest, clock.now - last)
+                last = clock.now
+            }
+        }
+        let url = try XCTUnwrap(URL(string: "https://example.org/large.png"))
+        let image = await loader.image(at: url)
+        beat.cancel()
+        XCTAssertEqual(image?.size.width, 1_456)
+        XCTAssertLessThan(longest, decoding / 2, "it takes \(decoding)")
+        // It is there at once now, and in another size it is another one.
+        let again = await loader.image(at: url)
+        XCTAssertTrue(again === image)
+        let small = await PictureSize.$wanted.withValue(.cover) { await loader.image(at: url) }
+        XCTAssertEqual(small?.size.width, 463)
+    }
+
+    func testACardThatIsScrolledBackHasItsPictureAtOnce() async throws {
+        let url = "https://example.org/again.png"
+        let image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { NSColor.red.setFill(); $0.fill(); return true }
+        XCTAssertNil(CardPicture(known: url, .hero))
+        let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            ["type": "image", "url": .string(url), "alt": "a", "aspect": "wide"],
+        ]]))
+        let view = CardHostView(input: CardInput(), copy: copy, image: { _ in image }, perform: { _ in .accepted })
+        view.show(card, abilities: CardAbilities(), accent: .blue)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: 300)
+        outside.addSubview(view)
+        await until("it is known") { CardPicture(known: url, .hero)?.colors?.count == 9 }
+        view.removeFromSuperview()
+        XCTAssertTrue(CardPicture(known: url, .hero)?.image === image)
+        // The colors stay when nobody has the picture any more.
+        XCTAssertNil(CardPicture(known: url, .cover)?.image)
+        XCTAssertEqual(CardPicture(known: url, .cover)?.colors?.count, 9)
     }
 }

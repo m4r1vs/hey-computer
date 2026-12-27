@@ -4,80 +4,77 @@ import ViewerShared
 /// Blocks below each other.
 struct BlocksView: View {
     let blocks: [CardBlock]
-    /// Directly in a card.
-    var isTop = false
+    var spacing = CardMetrics.between
+    @Environment(\.card) private var card
+    @Environment(\.isInRow) private var isInRow
+    @Environment(\.isInGroup) private var isInGroup
 
-    /// A single input takes the buttons after it into its line, where they fit.
-    private enum Line {
-        case block(CardBlock)
-        case inputAndButtons(CardNode, [CardNode.Button])
-    }
-
-    private var lines: [Line] {
-        var lines: [Line] = []
-        for block in blocks {
-            if case .buttons(let buttons) = block, case .block(.rows(let rows))? = lines.last,
-               rows.count == 1, case .input(let input) = rows[0] {
-                lines[lines.count - 1] = .inputAndButtons(input, buttons)
-            } else {
-                lines.append(.block(block))
-            }
+    /// Without what has nothing to show, and without the lines that Computer drew
+    /// beside what stands apart as it is.
+    private var shown: [CardBlock] {
+        let blocks = blocks.compactMap { $0.shown(in: card) }
+        return blocks.indices.filter { index in
+            guard case .single(.divider) = blocks[index] else { return true }
+            return ![index - 1, index + 1].contains { blocks.indices.contains($0) && blocks[$0].standsApart }
         }
-        return lines
+        .map { blocks[$0] }
     }
 
     var body: some View {
-        let lines = lines
-        ForEach(lines.indices, id: \.self) { index in
-            switch lines[index] {
-            case .inputAndButtons(let input, let buttons):
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        InputsView(inputs: [input])
-                        Spacer(minLength: 16)
-                        ButtonsView(buttons: buttons, isWrapping: false)
-                    }
-                    VStack(alignment: .leading, spacing: 10) {
-                        InputsView(inputs: [input])
-                        ButtonsView(buttons: buttons)
-                    }
-                }
-            case .block(let block):
-                if case .part = block, index > 0, !isApart(lines[index - 1]) { Divider() }
-                view(block).padding(.top, index > 0 && isEnd(block, index, lines.count) ? 14 : 0)
+        let shown = shown
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(shown.indices, id: \.self) { index in
+                view(shown[index]).padding(.top, index == 0 ? 0 : space(shown[index - 1], shown[index]))
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Whether what comes after it needs no line to be told from it.
-    private func isApart(_ line: Line) -> Bool {
-        switch line {
-        case .block(.highlight), .block(.single(.divider)): true
-        default: false
-        }
-    }
-
-    /// The buttons of the whole card, which do not belong to the part above them.
-    private func isEnd(_ block: CardBlock, _ index: Int, _ count: Int) -> Bool {
-        if case .buttons = block { isTop && index == count - 1 } else { false }
+    private func space(_ above: CardBlock, _ below: CardBlock) -> CGFloat {
+        if above.isPart || below.isPart { return max(spacing, CardMetrics.betweenParts) }
+        if case .buttons = below { return isInGroup ? spacing : max(spacing, 16) }
+        return spacing
     }
 
     @ViewBuilder private func view(_ block: CardBlock) -> some View {
         switch block {
         case .highlight(let item, let blocks): HighlightView(item: item, blocks: blocks)
-        case .part(let title, let count, let toggle, let blocks):
-            PartView(title: title, count: count, toggle: toggle, blocks: blocks)
+        case .part(let title, let count, let blocks): PartView(title: title, count: count, blocks: blocks)
         case .rows(let rows): RowsView(rows: rows)
         case .cells(let cells):
-            Columns(minWidth: 260, spacing: 28, lineSpacing: 26) {
-                ForEach(cells.indices, id: \.self) { index in
-                    VStack(alignment: .leading, spacing: 10) { BlocksView(blocks: cells[index]) }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
+            Tiles(spacing: 8) {
+                ForEach(cells.indices, id: \.self) { index in TileView(blocks: cells[index]) }
             }
-        case .facts(let badges): FactsView(badges: badges)
-        case .buttons(let buttons): ButtonsView(buttons: buttons)
+        case .facts(let badges): BadgesView(badges: badges)
+        case .buttons(let buttons): ButtonsView(buttons: buttons).controlSize(isInRow ? .small : isInGroup ? .regular : .large)
         case .single(let node): SingleView(node: node)
+        }
+    }
+}
+
+private extension CardBlock {
+    /// A card that is over has no buttons any more. What had only those is gone too, or
+    /// it would be an empty box.
+    @MainActor
+    func shown(in card: CardScope?) -> CardBlock? {
+        switch self {
+        case .buttons(let buttons):
+            return buttons.contains { card?.access($0.action) != .hidden } ? self : nil
+        case .cells(let cells):
+            let shown = cells.filter { $0.contains { $0.shown(in: card) != nil } }
+            return shown.isEmpty ? nil : .cells(shown)
+        case .part(_, let count, let blocks):
+            return count != nil || blocks.isEmpty || blocks.contains { $0.shown(in: card) != nil } ? self : nil
+        case .highlight, .rows, .facts, .single: return self
+        }
+    }
+
+    var isPart: Bool { if case .part = self { true } else { false } }
+
+    var standsApart: Bool {
+        switch self {
+        case .part, .rows, .cells, .highlight, .buttons: true
+        case .facts, .single: false
         }
     }
 }
@@ -85,73 +82,105 @@ struct BlocksView: View {
 struct PartView: View {
     let title: String?
     let count: CardNode.Count?
-    let toggle: CardNode.Toggle?
     let blocks: [CardBlock]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: CardMetrics.belowHeading) {
             if title != nil || count != nil {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     if let title { Text(title).font(.headline) }
                     Spacer(minLength: 0)
                     if let count { CountView(count: count) }
-                    if let toggle { SwitchView(toggle: toggle, isInHeading: true) }
                 }
             }
-            VStack(alignment: .leading, spacing: 10) { BlocksView(blocks: blocks) }
+            BlocksView(blocks: blocks)
         }
     }
 }
 
+/// One cell of a grid.
+struct TileView: View {
+    let blocks: [CardBlock]
+
+    var body: some View {
+        if case .highlight(let item, let more)? = blocks.first, blocks.count == 1 {
+            HighlightView(item: item, blocks: more, isTile: true)
+        } else {
+            BlocksView(blocks: blocks)
+                .environment(\.isInGroup, true)
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .groupFill()
+        }
+    }
+}
+
+/// The one thing on the card that matters most.
 struct HighlightView: View {
     let item: CardNode.Item
     let blocks: [CardBlock]
-    @Environment(\.card) private var card
-
-    @ViewBuilder private var title: some View {
-        let words = item.icon.map { Text("\(Text(Image(systemName: $0.symbol))) \(item.title)") } ?? Text(item.title)
-        if let url = item.url, card?.access(.url(url)) == .ready {
-            Button { card?.open(url) } label: {
-                Text("\(words) \(Text(Image(systemName: "arrow.up.forward")).font(.caption))").multilineTextAlignment(.leading)
-            }
-            .buttonStyle(.plain)
-            .pointerStyle(.link)
-        } else {
-            words
-        }
-    }
+    /// As high as those beside it.
+    var isTile = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                title.font(.subheadline.weight(.semibold)).foregroundStyle(.tint)
-                Spacer(minLength: 0)
-                if let meta = item.meta { Text(meta).cardMeta() }
-            }
-            if let subtitle = item.subtitle { Text(subtitle).foregroundStyle(.secondary) }
-            BlocksView(blocks: blocks)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.tint.opacity(0.14), in: .rect(cornerRadius: 8))
+        EntryView(item: item, facts: [], blocks: [], buttons: [], hasIconColumn: item.icon != nil, more: blocks)
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: isTile ? .infinity : nil, alignment: .topLeading)
+            .groupFill(.tinted)
     }
 }
 
+/// The states of the card or of a part, each in a capsule.
+struct BadgesView: View {
+    let badges: [CardNode.Badge]
+
+    var body: some View {
+        Flow(spacing: 6) {
+            ForEach(badges.indices, id: \.self) { index in
+                badges[index].label
+                    .font(.callout)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background { fill(badges[index].tone) }
+            }
+        }
+    }
+
+    @ViewBuilder private func fill(_ tone: Tone) -> some View {
+        if let color = tone.color {
+            Capsule().fill(color.opacity(0.16))
+        } else if tone == .accent {
+            Capsule().fill(.tint.opacity(0.16))
+        } else {
+            Capsule().fill(.quaternary.opacity(0.6))
+        }
+    }
+}
+
+private extension CardNode.Badge {
+    var label: Text {
+        guard let symbol = icon?.symbol ?? tone.symbol else { return Text(text) }
+        return Text("\(Text(Image(systemName: symbol)).foregroundStyle(tone.symbolStyle))  \(text)")
+    }
+}
+
+/// The states of one row, in one line.
 struct FactsView: View {
     let badges: [CardNode.Badge]
 
     var body: some View {
         badges.dropFirst().reduce(badges.first.map(text) ?? Text(verbatim: "")) { line, badge in
-            Text("\(line)  ·  \(text(badge))")
+            Text("\(line)    \(text(badge))")
         }
         .font(.callout)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.smallPrint)
     }
 
     private func text(_ badge: CardNode.Badge) -> Text {
         guard let symbol = badge.icon?.symbol ?? badge.tone.symbol else { return Text(badge.text) }
-        let image = Text(Image(systemName: symbol)).foregroundStyle(badge.tone.color ?? .secondary)
-        return Text("\(image) \(badge.text)")
+        let image = Text(Image(systemName: symbol)).foregroundStyle(badge.tone.symbolStyle)
+        // Without a color of its own it has that of the line.
+        return Text("\(image) \(badge.tone.textColor.map { Text(badge.text).foregroundStyle($0) } ?? Text(badge.text))")
     }
 }
 
@@ -169,12 +198,10 @@ struct SingleView: View {
             }
         case .image(let url, let alt, let aspect):
             ImageView(url: url, alt: alt, aspect: aspect)
-                .frame(maxWidth: aspect == .wide ? .infinity : aspect == .tall ? 200 : 260)
         case .code(_, let lines): CodeView(lines: lines.map { DiffLine(op: .same, runs: $0) }, isDiff: false)
         case .diff(_, let lines): CodeView(lines: lines, isDiff: true)
-        case .field(let field): FieldView(field: field)
-        case .section, .row, .grid, .list, .item, .disclosure, .badge, .button, .toggle, .slider, .choice, .option,
-             .unknown:
+        case .section, .row, .grid, .list, .item, .disclosure, .badge, .button, .toggle, .slider, .choice, .field,
+             .option, .unknown:
             // `CardPlan` gives each of these a place of its own.
             EmptyView()
         }
@@ -188,11 +215,11 @@ struct SingleView: View {
             Text(text).textSelection(.enabled)
         }
         switch role {
-        case .lead: words.font(.title3.weight(.medium))
+        case .lead: words.font(.title3).lineSpacing(2)
         case .body: words
-        case .note: words.font(.callout).foregroundStyle(.secondary)
+        case .note: words.font(.callout).foregroundStyle(.smallPrint)
         case .quote:
-            words.foregroundStyle(.secondary)
+            words.foregroundStyle(.smallPrint)
                 .padding(.leading, 11)
                 .overlay(alignment: .leading) { Capsule().fill(.tertiary).frame(width: 3) }
         }

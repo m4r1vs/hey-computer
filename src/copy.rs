@@ -126,6 +126,8 @@ pub struct FailCopy {
     pub empty: String,
     pub unconfigured: String,
     pub network_error: String,
+    /// The connection broke off before anything said whether a message was taken.
+    pub may_have_arrived: String,
     pub unknown: String,
 }
 

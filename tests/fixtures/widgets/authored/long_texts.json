@@ -1,0 +1,381 @@
+{
+  "about": "Texts as long as they may be, in every place that is made for short ones.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "children": [
+            {
+              "text": "A state that needs quite a few more words than a state should need",
+              "tone": "warn",
+              "type": "badge"
+            },
+            {
+              "text": "Short",
+              "tone": "good",
+              "type": "badge"
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "label": "By the window in the quiet part of the last car, facing the way the train goes",
+                  "type": "option",
+                  "value": "o0"
+                },
+                {
+                  "label": "Aisle",
+                  "type": "option",
+                  "value": "o1"
+                }
+              ],
+              "label": "Which of the many seats on the early regional train do you want me to reserve for you and for the two people who join la",
+              "name": "seat",
+              "type": "choice",
+              "value": "o0"
+            },
+            {
+              "children": [
+                {
+                  "label": "Keep",
+                  "type": "option",
+                  "value": "o0"
+                },
+                {
+                  "label": "Replace",
+                  "type": "option",
+                  "value": "o1"
+                }
+              ],
+              "label": "Which of the many seats on the early regional train do you want me to reserve for you and for the two people who join la",
+              "name": "keep",
+              "type": "choice",
+              "value": "o0"
+            },
+            {
+              "children": [
+                {
+                  "label": "Quiet car near the front",
+                  "type": "option",
+                  "value": "o0"
+                },
+                {
+                  "label": "Family car in the middle",
+                  "type": "option",
+                  "value": "o1"
+                },
+                {
+                  "label": "Dining car",
+                  "type": "option",
+                  "value": "o2"
+                }
+              ],
+              "label": "Car",
+              "name": "car",
+              "type": "choice",
+              "value": "o1"
+            },
+            {
+              "children": [
+                {
+                  "label": "By the window in the quiet part of the last car, facing the way the train goes",
+                  "type": "option",
+                  "value": "o0"
+                },
+                {
+                  "label": "07:12",
+                  "type": "option",
+                  "value": "o1"
+                },
+                {
+                  "label": "08:12",
+                  "type": "option",
+                  "value": "o2"
+                },
+                {
+                  "label": "09:12",
+                  "type": "option",
+                  "value": "o3"
+                },
+                {
+                  "label": "10:12",
+                  "type": "option",
+                  "value": "o4"
+                },
+                {
+                  "label": "11:12",
+                  "type": "option",
+                  "value": "o5"
+                }
+              ],
+              "label": "Train",
+              "name": "more",
+              "type": "choice",
+              "value": "o0"
+            },
+            {
+              "checked": true,
+              "label": "Which of the many seats on the early regional train do you want me to reserve for you and for the two people who join la",
+              "name": "remind",
+              "type": "toggle"
+            },
+            {
+              "label": "How long before the train leaves you want to be at the station at the latest",
+              "max": 90,
+              "min": 0,
+              "name": "early",
+              "step": 5,
+              "type": "slider",
+              "unit": "min",
+              "value": 25
+            }
+          ],
+          "title": "A heading that somebody wrote as if it were the first sentence of the text below it",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "icon": "info",
+              "meta": "A remark that is no short one",
+              "subtitle": "One word, longer than the row",
+              "title": "Donaudampfschifffahrtsgesellschaftskapitänsmützenabzeichenverordnung",
+              "type": "item"
+            },
+            {
+              "checked": true,
+              "meta": "09:12",
+              "name": "tick",
+              "title": "An entry with a title that goes on for longer than one line, whatever the width of the card is",
+              "type": "item"
+            }
+          ],
+          "type": "list"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Reserve the seats",
+                "type": "prompt"
+              },
+              "label": "Reserve the seats and tell the two others when and where we meet",
+              "name": "go",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Not now",
+                "type": "prompt"
+              },
+              "label": "Not now",
+              "name": "no",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ]
+    },
+    "kind": "card",
+    "title": "A card with long texts"
+  },
+  "values": {
+    "car": "o1",
+    "early": 25,
+    "keep": "o0",
+    "more": "o0",
+    "remind": true,
+    "seat": "o0",
+    "tick": true
+  },
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "A state that needs quite a few more words than a state should need",
+            "tone": "warn",
+            "type": "badge"
+          },
+          {
+            "text": "Short",
+            "tone": "good",
+            "type": "badge"
+          }
+        ],
+        "type": "row"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "label": "By the window in the quiet part of the last car, facing the way the train goes",
+                "type": "option",
+                "value": "o0"
+              },
+              {
+                "label": "Aisle",
+                "type": "option",
+                "value": "o1"
+              }
+            ],
+            "label": "Which of the many seats on the early regional train do you want me to reserve for you and for the two people who join la",
+            "name": "seat",
+            "type": "choice",
+            "value": "o0"
+          },
+          {
+            "children": [
+              {
+                "label": "Keep",
+                "type": "option",
+                "value": "o0"
+              },
+              {
+                "label": "Replace",
+                "type": "option",
+                "value": "o1"
+              }
+            ],
+            "label": "Which of the many seats on the early regional train do you want me to reserve for you and for the two people who join la",
+            "name": "keep",
+            "type": "choice",
+            "value": "o0"
+          },
+          {
+            "children": [
+              {
+                "label": "Quiet car near the front",
+                "type": "option",
+                "value": "o0"
+              },
+              {
+                "label": "Family car in the middle",
+                "type": "option",
+                "value": "o1"
+              },
+              {
+                "label": "Dining car",
+                "type": "option",
+                "value": "o2"
+              }
+            ],
+            "label": "Car",
+            "name": "car",
+            "type": "choice",
+            "value": "o1"
+          },
+          {
+            "children": [
+              {
+                "label": "By the window in the quiet part of the last car, facing the way the train goes",
+                "type": "option",
+                "value": "o0"
+              },
+              {
+                "label": "07:12",
+                "type": "option",
+                "value": "o1"
+              },
+              {
+                "label": "08:12",
+                "type": "option",
+                "value": "o2"
+              },
+              {
+                "label": "09:12",
+                "type": "option",
+                "value": "o3"
+              },
+              {
+                "label": "10:12",
+                "type": "option",
+                "value": "o4"
+              },
+              {
+                "label": "11:12",
+                "type": "option",
+                "value": "o5"
+              }
+            ],
+            "label": "Train",
+            "name": "more",
+            "type": "choice",
+            "value": "o0"
+          },
+          {
+            "checked": true,
+            "label": "Which of the many seats on the early regional train do you want me to reserve for you and for the two people who join la",
+            "name": "remind",
+            "type": "toggle"
+          },
+          {
+            "label": "How long before the train leaves you want to be at the station at the latest",
+            "max": 90,
+            "min": 0,
+            "name": "early",
+            "step": 5,
+            "type": "slider",
+            "unit": "min",
+            "value": 25
+          }
+        ],
+        "title": "A heading that somebody wrote as if it were the first sentence of the text below it",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "icon": "info",
+            "meta": "A remark that is no short one",
+            "subtitle": "One word, longer than the row",
+            "title": "Donaudampfschifffahrtsgesellschaftskapitänsmützenabzeichenverordnung",
+            "type": "item"
+          },
+          {
+            "checked": true,
+            "meta": "09:12",
+            "name": "tick",
+            "title": "An entry with a title that goes on for longer than one line, whatever the width of the card is",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Reserve the seats",
+              "type": "prompt"
+            },
+            "label": "Reserve the seats and tell the two others when and where we meet",
+            "name": "go",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Not now",
+              "type": "prompt"
+            },
+            "label": "Not now",
+            "name": "no",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "title": "A card with long texts"
+  }
+}

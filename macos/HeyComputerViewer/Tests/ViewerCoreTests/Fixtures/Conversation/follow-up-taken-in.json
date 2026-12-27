@@ -1,5 +1,4 @@
 {
-  "divergence": "canvas.js does not know stream_taken, so the follow-up runs for good.",
   "note": "Only what was taken in leaves the queue.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": [

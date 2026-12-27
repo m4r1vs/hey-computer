@@ -57,8 +57,8 @@ nix flake check                           # the gate: every commit passes it
   Never call the app `"Viewer"` or the AI `"the assistant"` in user-facing copy or prompts.
   Canonical cross-host labels: **Conversations**, **Needs your input**, **Pause / Resume / Delete**.
   `assets/copy.json` is the single source of truth for shared user-facing copy across Rust
-  (`src/copy.rs`), Linux (`assets/viewer.js`), macOS (`SharedCopy.swift`, `assets/turn.js`,
-  `assets/canvas.js`), and Android (`SharedCopy.kt`); wave physics live in `assets/turn.json`.
+  (`src/copy.rs`), Linux (`assets/viewer.js`), macOS (`SharedCopy.swift`), and Android
+  (`SharedCopy.kt`); wave physics live in `assets/turn.json`.
   Update `assets/copy.json` first — never duplicate shared copy strings across hosts.
 
 ## Conventions

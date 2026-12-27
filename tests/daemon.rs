@@ -14950,7 +14950,7 @@ async fn a_card_has_the_same_tree_wherever_it_is_sent() {
 
 /// What the bridge of the macOS app writes to it, from its start to its end:
 /// for an ask, for the thread of the turn loaded again, and nothing else.
-async fn bridge_messages(h: &Harness, segments: Option<&str>) -> Vec<serde_json::Value> {
+async fn bridge_messages(h: &Harness) -> Vec<serde_json::Value> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let home = h.dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -14962,14 +14962,10 @@ async fn bridge_messages(h: &Harness, segments: Option<&str>) -> Vec<serde_json:
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("HEY_COMPUTER_STATE_DIR", home.join("state"))
-        .env_remove(SEGMENTS_SWITCH)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    if let Some(value) = segments {
-        command.env(SEGMENTS_SWITCH, value);
-    }
     let mut bridge = command.spawn().unwrap();
     let mut stdin = bridge.stdin.take().unwrap();
     let mut lines = tokio::io::BufReader::new(bridge.stdout.take().unwrap()).lines();
@@ -15004,8 +15000,6 @@ async fn bridge_messages(h: &Harness, segments: Option<&str>) -> Vec<serde_json:
         }
     }
 }
-
-const SEGMENTS_SWITCH: &str = hey_computer::viewer_core::segments::SWITCH;
 
 /// A follow-up that a running turn takes in hears so before any text of that
 /// turn, whether it answers the question of the turn or the turn reads it from
@@ -15060,7 +15054,6 @@ async fn a_follow_up_that_is_taken_in_says_so_before_any_text() {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("HEY_COMPUTER_STATE_DIR", home.join("state"))
-            .env_remove(SEGMENTS_SWITCH)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -15195,12 +15188,11 @@ async fn a_follow_up_that_is_taken_in_says_so_before_any_text() {
     h.stop().await;
 }
 
-/// With its switch the bridge sends the answer in segments: text and cards in
-/// the order in which they are read, next to the whole HTML, with every
-/// message that shows some of the answer, and the same for the thread that is
-/// loaded later. Without it, no message says anything of segments.
+/// The bridge sends the answer in segments: text and cards in the order in
+/// which they are read, next to the whole HTML, with every message that shows
+/// some of the answer, and the same for the thread that is loaded later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_bridge_sends_segments_only_when_asked() {
+async fn the_bridge_sends_the_answer_in_segments() {
     let script = serde_json::json!({
         "turns": [{
             "match": "two cards",
@@ -15217,15 +15209,7 @@ async fn the_bridge_sends_segments_only_when_asked() {
     let h = Harness::start(&script, |_| {}).await;
     h.wait_log("new mock-1").await;
 
-    for value in [None, Some("0")] {
-        let messages = bridge_messages(&h, value).await;
-        assert!(messages.iter().any(|m| m["event"] == "stream_widget"));
-        for message in &messages {
-            assert!(!message.to_string().contains("\"segments\""), "{message}");
-        }
-    }
-
-    let messages = bridge_messages(&h, Some("1")).await;
+    let messages = bridge_messages(&h).await;
     let ids = |value: &serde_json::Value| -> Vec<String> {
         value["segments"]
             .as_array()

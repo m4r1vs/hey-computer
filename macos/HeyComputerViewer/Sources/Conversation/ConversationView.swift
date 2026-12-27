@@ -34,6 +34,7 @@ public final class ConversationView: NSView {
         public var answer: (_ turn: Int, _ text: String) async -> String? = { _, _ in nil }
         public var copyAnswer: (_ turn: Int) -> Void = { _ in }
         public var openProject: (String) -> Void = { _ in }
+        public var openSchedule: (String) -> Void = { _ in }
         public var part: (_ turn: Int, PartAction) -> Void = { _, _ in }
 
         public init() {}
@@ -104,12 +105,15 @@ public final class ConversationView: NSView {
     static let maxWidth: CGFloat = 760
     /// The room beside the text, in which a page draws shadows.
     static let side: CGFloat = 20
-    /// How near the end counts as there, as `NEAR_BOTTOM_THRESHOLD_PX` in canvas.js.
+    /// How near the end counts as there.
     static let nearEnd: CGFloat = 160
 
     public var actions = Actions()
     /// The reader or the app has scrolled.
     public var onScroll: ((CGFloat) -> Void)?
+    /// How high all of it is, with the insets.
+    public var onContentHeight: ((CGFloat) -> Void)?
+    public private(set) var contentHeight: CGFloat = 0
     public let pool: MarkdownPool
 
     let scrollView = NSScrollView()
@@ -135,6 +139,12 @@ public final class ConversationView: NSView {
     private var found: (words: String, id: ConversationBlock.ID)?
     /// Only the last one that was asked for goes anywhere.
     private var finds = 0
+    /// Where `gg` and `G` were pressed, and which of them is shown.
+    private var jumps: [Jump] = []
+    private var jump = 0
+    private var gliding: (distance: CGFloat, done: CGFloat, start: TimeInterval)?
+    private var link: CADisplayLink?
+    private var isGliding = false
     private var observers: [any NSObjectProtocol] = []
 
     public init(assets: MarkdownAssets, look: PageLook, cards: CardContext, copy: SharedCopy) {
@@ -173,7 +183,14 @@ public final class ConversationView: NSView {
 
     override public func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        pool.isInUse = window != nil
         if let window { pool.follow(window) }
+        if window == nil { endGlide() }
+    }
+
+    public var hasScroller: Bool {
+        get { scrollView.hasVerticalScroller }
+        set { scrollView.hasVerticalScroller = newValue }
     }
 
     // MARK: Content
@@ -188,7 +205,9 @@ public final class ConversationView: NSView {
             followsEnd = place == nil || place == .end
             goal = place.map(Goal.place)
         }
-        if self.page.state.thread?.id != page.state.thread?.id {
+        if self.page.state.thread?.id != page.state.thread?.id || self.page.state.document != page.state.document {
+            jumps = []
+            jump = 0
             finds += 1
             found = nil
         }
@@ -246,6 +265,7 @@ public final class ConversationView: NSView {
         case .card: return 260
         case .question: return 140
         case .prompt: return 40
+        case .empty, .document: return 96
         default: return 24
         }
     }
@@ -353,7 +373,11 @@ public final class ConversationView: NSView {
             tops.append(y)
             y += slot.height
         }
-        let size = NSSize(width: scrollView.contentSize.width, height: max(y + bottomInset, visible.height))
+        if contentHeight != y + bottomInset {
+            contentHeight = y + bottomInset
+            onContentHeight?(contentHeight)
+        }
+        let size = NSSize(width: scrollView.contentSize.width, height: max(contentHeight, visible.height))
         if document.frame.size != size { document.setFrameSize(size) }
         for index in slots.indices {
             if let view = slots[index].view { place(view, at: index) }
@@ -514,8 +538,15 @@ public final class ConversationView: NSView {
         case .footer(let turn, let showsInfo):
             host(view, TurnFooter(
                 turn: turn, showsInfo: showsInfo, copyAnswer: { [weak self] in self?.actions.copyAnswer(key) },
-                openProject: { [weak self] in self?.actions.openProject($0) }, copy: copy
+                openProject: { [weak self] in self?.actions.openProject($0) },
+                openSchedule: { [weak self] in self?.actions.openSchedule($0) }, copy: copy
             ))
+        case .empty(let title):
+            host(view, ConversationEmpty(title: title, subtitle: "", copy: copy))
+        case .project(let slug):
+            host(view, ConversationProject(slug: slug) { [weak self] in self?.actions.openProject($0) })
+        case .document(let document):
+            host(view, DocumentHead(document: document))
         case .notice(let notice):
             host(view, TurnNotice(notice: notice, copy: copy))
         }
@@ -554,6 +585,7 @@ public final class ConversationView: NSView {
 
     private func scrolled() {
         guard !isChanging, abs(visible.minY - lastY) > 0.001 else { return }
+        if !isGliding { endGlide() }
         let y = visible.minY
         // Both can be true near the end; there the direction decides.
         if y < lastY - 0.5 { followsEnd = false } else if isAtEnd { followsEnd = true }
@@ -583,7 +615,9 @@ public final class ConversationView: NSView {
 
     private func y(of place: Place) -> CGFloat {
         func top(_ key: Int?) -> CGFloat {
-            guard let key, let index = slots.firstIndex(where: { $0.block.id.item == key }), index > 0 else { return 0 }
+            // The first turn also shows what stands above it.
+            guard let key, key != page.state.items.first?.key,
+                  let index = slots.firstIndex(where: { $0.block.id.item == key }) else { return 0 }
             return tops[index] - topInset
         }
         switch place {
@@ -616,14 +650,15 @@ public final class ConversationView: NSView {
     }
 
     public func scroll(to place: Place) {
+        endGlide()
         followsEnd = place == .end
         goal = .place(place)
         change {}
         onScroll?(visible.minY)
     }
 
-    /// By the names of the keys in `handleVimScroll` of canvas.js.
-    public func scroll(by action: String) {
+    /// With the keys of Vim. `isRepeat` is for a key that is held.
+    public func scroll(by action: String, isRepeat: Bool = false) {
         let page = max(120, (visible.height - topInset - bottomInset) / 2)
         let distance: CGFloat
         switch action {
@@ -633,13 +668,130 @@ public final class ConversationView: NSView {
         case "line_up": distance = -36
         case "half_down": distance = page
         case "half_up": distance = -page
-        case "top": return scroll(to: .y(0))
-        case "bottom": return scroll(to: .end)
+        case "top":
+            noteJump()
+            return scroll(to: .y(0))
+        case "bottom":
+            noteJump()
+            return scroll(to: .end)
+        case "jump_back": return goBack()
+        case "jump_forward": return goForward()
         default: return
         }
-        // As if by hand, so that going up lets go of the end.
-        scroll(toY: visible.minY + distance)
+        if action.hasPrefix("line") {
+            endGlide()
+            scroll(toY: visible.minY + distance)
+        } else {
+            glide(by: distance, isRepeat: isRepeat)
+        }
     }
+
+    // MARK: Gliding
+
+    static let glideTime: TimeInterval = 0.09
+
+    /// What is still to go, not where to: the text above can change its height on the way.
+    private func glide(by distance: CGFloat, isRepeat: Bool) {
+        let ahead = gliding.map { $0.distance * (1 - $0.done) } ?? 0
+        var distance = ahead + distance
+        // A key that is held repeats faster than this ends, and it has to stop when the key does.
+        if isRepeat {
+            let limit = abs(distance - ahead) * 2.5
+            distance = min(max(distance, -limit), limit)
+        }
+        distance = max(-visible.minY, min(distance, endY - visible.minY))
+        guard isSeen, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            return move(by: distance)
+        }
+        gliding = (distance, 0, CACurrentMediaTime())
+        if link == nil {
+            let link = displayLink(target: self, selector: #selector(step))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+    }
+
+    /// Nothing calls back in a window that is not on a screen.
+    private var isSeen: Bool { window.map { $0.isVisible && NSScreen.screens.contains { $0.frame.intersects(self.window!.frame) } } ?? false }
+
+    @objc private func step(_ link: CADisplayLink) {
+        guard let glide = gliding else { return endGlide() }
+        let time = min(1, max(0, (link.targetTimestamp - glide.start) / Self.glideTime))
+        let done = 1 - pow(1 - time, 3)
+        gliding?.done = done
+        move(by: glide.distance * (done - glide.done))
+        if time >= 1 { endGlide() }
+    }
+
+    /// As if by hand, so that going up lets go of the end.
+    private func move(by distance: CGFloat) {
+        isGliding = true
+        scroll(toY: visible.minY + distance)
+        isGliding = false
+    }
+
+    private func endGlide() {
+        link?.invalidate()
+        (link, gliding) = (nil, nil)
+    }
+
+    // MARK: Jumping
+
+    /// A place in what is read, as the heights above it are not all known.
+    private struct Jump {
+        var id: ConversationBlock.ID
+        var below: CGFloat
+    }
+
+    private var here: Jump? {
+        let index = min(first(below: visible.minY + topInset), slots.count - 1)
+        guard index >= 0, tops.count == slots.count else { return nil }
+        return Jump(id: slots[index].block.id, below: tops[index] - topInset - visible.minY)
+    }
+
+    private func isSame(_ a: Jump, _ b: Jump) -> Bool {
+        guard let a = y(of: .block(a.id, below: a.below)), let b = y(of: .block(b.id, below: b.below)) else { return false }
+        return abs(a - b) < 24
+    }
+
+    /// Where the reader is, before they go far away.
+    private func noteJump() {
+        guard let here else { return }
+        jumps.removeSubrange(min(jump, jumps.count)...)
+        if jumps.last.map({ !isSame($0, here) }) ?? true { jumps.append(here) }
+        if jumps.count > 100 { jumps.removeFirst() }
+        jump = jumps.count
+    }
+
+    private func goBack() {
+        if jump == jumps.count, let here, let last = jumps.last {
+            // To come back here.
+            if isSame(last, here) { jump -= 1 } else { jumps.append(here) }
+            if jumps.count > 100 {
+                jumps.removeFirst()
+                jump -= 1
+            }
+        }
+        guard jump > 0 else { return }
+        jump -= 1
+        go(to: jumps[jump])
+    }
+
+    private func goForward() {
+        guard jump < jumps.count - 1 else { return }
+        jump += 1
+        go(to: jumps[jump])
+    }
+
+    private func go(to jump: Jump) {
+        endGlide()
+        followsEnd = false
+        goal = .block(jump.id, below: jump.below)
+        change {}
+        onScroll?(visible.minY)
+    }
+
+    // MARK: Keys and finding
 
     /// The keys with which macOS scrolls. The pages do not: each is as high as what it shows. False if
     /// the key is not one of them, or is for what has the focus.

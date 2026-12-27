@@ -35,7 +35,6 @@ final class ConversationPicture: XCTestCase {
             let stage = ConversationStage(size: NSSize(width: 900, height: 2_100), isDark: isDark)
             defer { stage.close() }
             stage.load([brief, second], place: .y(0))
-            XCTAssertTrue(stage.model.isShownNatively)
             await stage.settle()
             let png = try await stage.picture(background: isDark ? NSColor(red: 15 / 255, green: 10 / 255, blue: 9 / 255, alpha: 1)
                 : NSColor(red: 1, green: 252 / 255, blue: 240 / 255, alpha: 1))

@@ -613,7 +613,8 @@ private fun CodeBlock(code: Block.Code, style: TextStyle) {
         buildAnnotatedString {
             code.lines.forEachIndexed { index, line ->
                 if (index > 0) append('\n')
-                for (run in line) withStyle(codeStyle(run.token, theme)) { append(run.text) }
+                val tabs = TabStops()
+                for (run in line) withStyle(codeStyle(run.token, theme)) { append(tabs.expand(run.text)) }
                 // As wide as the copy button, so that the line can be scrolled out from under it.
                 if (index == 0) append(PAD.toString().repeat(6))
             }

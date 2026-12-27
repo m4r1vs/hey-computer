@@ -26,6 +26,8 @@ public final class ConversationModel {
         public var sendToRemarkable: (_ url: URL, _ title: String, _ request: String) -> Void = { _, _, _ in }
         public var open: (URL) -> Void = { _ in }
         public var openProject: (String) -> Void = { _ in }
+        /// By its name.
+        public var openSchedule: (String) -> Void = { _ in }
         /// Put text into the composer.
         public var compose: (_ text: String) -> Void = { _ in }
 
@@ -36,10 +38,6 @@ public final class ConversationModel {
     public var commands = Commands()
     public let view: ConversationView
     public let cards: CardContext
-
-    /// What the native view cannot show belongs to the web canvas, all of it.
-    public private(set) var isShownNatively = false
-    public var onShownNatively: ((Bool) -> Void)?
 
     /// A message is on its way, which nothing of the state says yet.
     public var isSending = false {
@@ -55,14 +53,48 @@ public final class ConversationModel {
         }
     }
 
+    /// `false` when the reader has switched them off, also for those that have one by themselves.
+    public var keepsDropCaps: Bool {
+        get { reader.keepsDropCaps }
+        set {
+            guard newValue != reader.keepsDropCaps else { return }
+            reader.keepsDropCaps = newValue
+            show()
+        }
+    }
+
+    /// The last answer on the page.
+    public var lastAnswer: String? {
+        for case .turn(let turn) in state.items.reversed() where !turn.turn.markdown.isEmpty { return turn.turn.markdown }
+        return nil
+    }
+
+    /// Its number, if it has one.
+    public var lastTurn: UInt64? {
+        for case .turn(let turn) in state.items.reversed() { return turn.turn.turnId }
+        return nil
+    }
+
+    /// The highest number among the turns on screen.
+    public var newestTurn: UInt64? {
+        state.items.compactMap { if case .turn(let turn) = $0 { turn.turn.turnId } else { nil } }.max()
+    }
+
     /// Whether a turn on screen is written by this stream of the bridge.
     public func follows(_ stream: UInt64?) -> Bool {
         guard let stream else { return false }
         return state.items.contains { if case .turn(let turn) = $0 { turn.stream?.owner == stream } else { false } }
     }
 
-    /// The stream of the bridge that writes the last running turn.
-    public var liveStream: UInt64? { state.liveTurn?.stream?.owner }
+    /// The stream of the bridge that writes the last running turn. More than one can run.
+    public var liveStream: UInt64? { writtenTurns.last?.stream?.owner }
+
+    /// The numbers of those that a stream writes, as far as they have one.
+    public var runningTurns: [UInt64] { writtenTurns.compactMap(\.turn.turnId) }
+
+    private var writtenTurns: [ConversationTurn] {
+        state.items.compactMap { if case .turn(let turn) = $0, turn.stream?.owner != nil { turn } else { nil } }
+    }
 
     public func shows(turn id: UInt64) -> Bool { state.key(ofTurn: id) != nil }
 
@@ -71,15 +103,17 @@ public final class ConversationModel {
 
     private let reducer: ConversationReducer
     private let copy: SharedCopy
+    /// Of several models, only one knows a block or a link by it.
+    private let name: String
     private var reader = ConversationPage.Reader()
     private let parts = ConversationPage.PartCache()
     private var need: ConversationNeed?
     private var needed: Task<Void, Never>?
-    private var checked: [Int: (widgets: [WidgetSpec], isShown: Bool)] = [:]
     private var updating: Task<Void, Never>?
 
-    public init(assets: MarkdownAssets, look: PageLook, cards: CardContext, copy: SharedCopy) {
+    public init(assets: MarkdownAssets, look: PageLook, cards: CardContext, copy: SharedCopy, name: String = "") {
         self.copy = copy
+        self.name = name
         self.cards = cards
         reducer = ConversationReducer(copy: copy)
         view = ConversationView(assets: assets, look: look, cards: cards, copy: copy)
@@ -87,8 +121,10 @@ public final class ConversationModel {
         view.actions.answer = { [weak self] in await self?.answer($0, $1) }
         view.actions.copyAnswer = { [weak self] in self?.copyAnswer($0) }
         view.actions.openProject = { [weak self] in self?.commands.openProject($0) }
+        view.actions.openSchedule = { [weak self] in self?.commands.openSchedule($0) }
         view.actions.part = { [weak self] in self?.perform($1, turn: $0) }
         cards.apply = { [weak self] in self?.apply($0) }
+        show()
     }
 
     // MARK: Events
@@ -99,11 +135,8 @@ public final class ConversationModel {
         switch type {
         case "code_run_started", "code_run_finished": return codeRun(payload, isOver: type == "code_run_finished")
         case "remarkable_result": return sent(payload)
-        case "vim_scroll":
-            if isShownNatively, let action = payload["action"]?.stringValue { view.scroll(by: action) }
-            return
         case "scroll_to_turn":
-            if isShownNatively, let turn = payload["turnId"]?.uint64Value { view.scroll(to: .turn(turn)) }
+            if let turn = payload["turnId"]?.uint64Value { view.scroll(to: .turn(turn)) }
             return
         case "scroll_to_bottom": return view.scroll(to: .end)
         default: break
@@ -112,7 +145,7 @@ public final class ConversationModel {
     }
 
     public func receive(_ event: ConversationEvent, stream: UInt64?, place: ConversationView.Place? = nil) {
-        let thread = state.thread?.id
+        let (thread, document) = (state.thread?.id, state.document)
         let known = Set(state.items.map(\.key))
         reducer.reduce(&state, event, stream: stream, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
         for case .turn(let turn) in state.items {
@@ -121,13 +154,17 @@ public final class ConversationModel {
         let keys = Set(state.items.map(\.key))
         reader.parts = reader.parts.filter { keys.contains($0.key) }
         reader.steps = reader.steps.filter { keys.contains($0.key) }
-        checked = checked.filter { keys.contains($0.key) }
         follow()
 
-        if case .threadLoaded = event {
+        switch event {
+        case .threadLoaded:
             // A thread that is loaded again stays where it is.
             show(place: place ?? (state.thread?.id == thread ? nil : .lastTurn))
-        } else {
+        case .documentLoaded:
+            show(place: state.document == document ? nil : .y(0))
+        case .cleared:
+            show(place: .y(0))
+        default:
             // The words of an answer come faster than anyone sees them.
             if case .chunk = event { return showSoon() }
             // The bridge starts only what was asked for here. All else is attached to, or loaded.
@@ -172,37 +209,11 @@ public final class ConversationModel {
     private func show(place: ConversationView.Place? = nil, hasSent: Bool = false) {
         updating?.cancel()
         updating = nil
-        let isShown = canShowNatively
-        if isShown {
-            // Coming from the web canvas, the place is another one.
-            let place = place ?? (isShownNatively ? nil : .lastTurn)
-            view.show(ConversationPage(
-                state: state, reader: reader, isSending: isSending, labels: { [copy, thinkingLabels] in
-                    $0.stream?.label.text(copy: copy, profile: $0.turn.profile, thinkingLabels: thinkingLabels)
-                }, cache: parts
-            ), place: place, hasSent: hasSent)
-        } else {
-            view.show(ConversationPage())
-        }
-        view.pool.isInUse = isShown
-        guard isShown != isShownNatively else { return }
-        isShownNatively = isShown
-        onShownNatively?(isShown)
-    }
-
-    /// A hole would be worse than the old look. An answer without segments is from an
-    /// older bridge, a card without a tree from an older server.
-    private var canShowNatively: Bool {
-        !state.items.isEmpty && state.items.allSatisfy { item in
-            guard case .turn(let turn) = item else { return true }
-            let hasAnswer = !turn.turn.html.isEmpty || !turn.turn.markdown.isEmpty || !turn.turn.widgets.isEmpty
-            guard turn.segments != nil || !hasAnswer else { return false }
-            // Reading a tree takes time, and few events change one.
-            if let known = checked[turn.key], known.widgets == turn.turn.widgets { return known.isShown }
-            let isShown = turn.turn.widgets.allSatisfy(CardSegment.canShow)
-            checked[turn.key] = (turn.turn.widgets, isShown)
-            return isShown
-        }
+        view.show(ConversationPage(
+            state: state, reader: reader, isSending: isSending, labels: { [copy, thinkingLabels] in
+                $0.stream?.label.text(copy: copy, profile: $0.turn.profile, thinkingLabels: thinkingLabels)
+            }, cache: parts
+        ), place: place, hasSent: hasSent)
     }
 
     public func setLook(_ look: PageLook, accent: Color) {
@@ -247,7 +258,7 @@ public final class ConversationModel {
         guard let turn = turn(key) else { return }
         switch action {
         case .copy(let code): commands.copy(code.source)
-        case .run(let code): commands.run(code, turn.turn.turnId, "\(key)/\(code.number)")
+        case .run(let code): commands.run(code, turn.turn.turnId, "\(name)\(key)/\(code.number)")
         case .askAboutOutput(let code):
             guard case .finished(let result) = reader.parts[key]?.runs[code.number] else { return }
             commands.compose(Self.about(code, result))
@@ -257,7 +268,7 @@ public final class ConversationModel {
         case .sendToRemarkable(let url, let title):
             reader.parts[key, default: PartState()].remarkable[url.absoluteString] = .sending
             show()
-            commands.sendToRemarkable(url, title, "\(key)/\(url.absoluteString)")
+            commands.sendToRemarkable(url, title, "\(name)\(key)/\(url.absoluteString)")
         case .footnote(let label): showFootnote(label, of: turn)
         case .open(let url): commands.open(url)
         case .details(let number, let isOpen):
@@ -267,26 +278,28 @@ public final class ConversationModel {
     }
 
     private func showFootnote(_ label: String, of turn: ConversationTurn) {
-        for case .markdown(let part) in turn.segments ?? [] where MarkdownSource.defines(footnote: label, in: part.html) {
+        for case .markdown(let part) in parts.answer(of: turn).segments where MarkdownSource.defines(footnote: label, in: part.html) {
             view.showFootnote(label, in: .init(item: turn.key, part: .segment(part.id)))
             return
         }
     }
 
     /// `3/7` is code block 7 of the turn with key 3.
-    private static func split(_ id: String?) -> (key: Int, rest: String)? {
-        guard let id, let slash = id.firstIndex(of: "/"), let key = Int(id[..<slash]) else { return nil }
+    private func split(_ id: String?) -> (key: Int, rest: String)? {
+        guard let id, id.hasPrefix(name), let slash = id.firstIndex(of: "/"),
+              let key = Int(id[..<slash].dropFirst(name.count))
+        else { return nil }
         return (key, String(id[id.index(after: slash)...]))
     }
 
     private func codeRun(_ payload: [String: AnyCodable], isOver: Bool) {
-        guard let (key, rest) = Self.split(payload["blockId"]?.stringValue), let number = Int(rest), turn(key) != nil else { return }
+        guard let (key, rest) = split(payload["blockId"]?.stringValue), let number = Int(rest), turn(key) != nil else { return }
         reader.parts[key, default: PartState()].runs[number] = isOver ? .finished(.init(payload)) : .running
         show()
     }
 
     private func sent(_ payload: [String: AnyCodable]) {
-        guard let (key, url) = Self.split(payload["requestId"]?.stringValue), turn(key) != nil else { return }
+        guard let (key, url) = split(payload["requestId"]?.stringValue), turn(key) != nil else { return }
         let message = payload["message"]?.stringValue ?? payload["error"]?.stringValue ?? ""
         reader.parts[key, default: PartState()].remarkable[url] = payload["ok"]?.boolValue == true ? .sent(message) : .failed(message)
         show()

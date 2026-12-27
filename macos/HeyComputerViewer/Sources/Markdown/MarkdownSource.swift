@@ -80,6 +80,21 @@ public enum MarkdownSource {
         return links
     }
 
+    /// What a reader sees of `html`, each block on a line of its own.
+    public static func text(in html: String) -> String {
+        let inline: Set<String> = ["a", "b", "code", "del", "em", "i", "mark", "s", "span", "strong", "sub", "sup"]
+        var rest = Array(html.utf8)[...]
+        var out: [UInt8] = []
+        while let open = rest.firstIndex(of: UInt8(ascii: "<")) {
+            out += unescape(rest[..<open])
+            guard let close = rest[open...].firstIndex(of: UInt8(ascii: ">")) else { return string(out) }
+            let name = rest[(open + 1)..<close].drop { $0 == UInt8(ascii: "/") }.prefix { $0 > UInt8(ascii: " ") && $0 != UInt8(ascii: "/") }
+            if !inline.contains(string(Array(name))), out.last.map({ $0 != UInt8(ascii: "\n") }) ?? false { out.append(UInt8(ascii: "\n")) }
+            rest = rest[(close + 1)...]
+        }
+        return string(out + unescape(rest))
+    }
+
     /// Whether the footnote that a link names is defined in `html`.
     public static func defines(footnote label: String, in html: String) -> Bool {
         find("<div class=\"footnote-definition\" id=\"\(escape(label))\"", in: Array(html.utf8)[...]) != nil

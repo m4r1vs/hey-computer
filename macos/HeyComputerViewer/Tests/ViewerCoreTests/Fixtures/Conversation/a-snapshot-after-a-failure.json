@@ -1,5 +1,4 @@
 {
-  "divergence": "canvas.js shows the turn a second time below its failure.",
   "note": "An older bridge does not say that only the connection was lost.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": [

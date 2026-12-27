@@ -1,52 +1,45 @@
 import SwiftUI
 import ViewerShared
 
-/// Toggles, sliders and choices below each other, with their labels in one column.
-struct InputsView: View {
-    let inputs: [CardNode]
+/// One row: the label at its start, the control at its end.
+struct InputView: View {
+    let input: CardNode
 
     var body: some View {
-        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 10) {
-            ForEach(inputs.indices, id: \.self) { index in
-                GridRow {
-                    switch inputs[index] {
-                    case .toggle(let toggle):
-                        Text(toggle.label)
-                        SwitchView(toggle: toggle).frame(maxWidth: .infinity, alignment: .trailing)
-                    case .slider(let slider):
-                        Text(slider.label)
-                        SliderView(slider: slider)
-                    case .choice(let choice):
-                        Text(choice.label)
-                        ChoiceView(choice: choice)
-                    default: EmptyView()
-                    }
-                }
+        switch input {
+        case .toggle(let toggle):
+            HStack(spacing: 16) {
+                Text(toggle.label)
+                Spacer(minLength: 0)
+                SwitchView(toggle: toggle)
             }
+        case .slider(let slider):
+            LabeledRow {
+                Text(slider.label)
+                SliderView(slider: slider)
+            }
+        case .choice(let choice): ChoiceView(choice: choice)
+        case .field(let field): FieldView(field: field)
+        default: EmptyView()
         }
     }
 }
 
 struct SwitchView: View {
     let toggle: CardNode.Toggle
-    /// Beside the name of what it switches, so that "On" says nothing new.
-    var isInHeading = false
     @Environment(\.card) private var card
 
     var body: some View {
         let control = CardNode.toggle(toggle)
-        HStack(spacing: 8) {
-            if isInHeading, toggle.label != "On" { Text(toggle.label).cardMeta() }
-            Toggle(toggle.label, isOn: Binding {
-                card?.value(control) == .tick(true)
-            } set: {
-                card?.change(.tick($0), of: control)
-            })
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
-            .disabled(card?.canChange(control) != true)
-        }
+        Toggle(toggle.label, isOn: Binding {
+            card?.value(control) == .tick(true)
+        } set: {
+            card?.change(.tick($0), of: control)
+        })
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .labelsHidden()
+        .disabled(card?.canChange(control) != true)
     }
 }
 
@@ -79,7 +72,11 @@ struct SliderView: View {
                 Text(slider.text(level))
             }
             .cardMeta()
-            .fixedSize()
+            // A unit can be long too.
+            .lineLimit(1)
+            .layoutPriority(1)
+            // So that the sliders of a group end below each other, whatever their unit.
+            .frame(minWidth: 48, alignment: .trailing)
         }
     }
 }
@@ -88,36 +85,128 @@ struct ChoiceView: View {
     let choice: CardNode.Choice
     @Environment(\.card) private var card
 
-    var body: some View {
-        if (2...4).contains(choice.options.count) {
-            ViewThatFits(in: .horizontal) {
-                picker.pickerStyle(.segmented).fixedSize()
-                picker.pickerStyle(.menu).tint(nil)
-            }
-        } else {
-            picker.pickerStyle(.menu).tint(nil).fixedSize()
+    private var selection: Binding<String?> {
+        let control = CardNode.choice(choice)
+        return Binding {
+            if case .text(let value)? = card?.value(control) { value } else { nil }
+        } set: {
+            // The segment that is chosen can be clicked again, which changes nothing.
+            if let value = $0, card?.value(control) != .text(value) { card?.change(.text(value), of: control) }
         }
     }
 
-    private var picker: some View {
-        let control = CardNode.choice(choice)
-        return Picker(choice.label, selection: Binding<String?> {
-            if case .text(let value)? = card?.value(control) { value } else { nil }
-        } set: {
-            if let value = $0 { card?.change(.text(value), of: control) }
-        }) {
+    var body: some View {
+        if (2...5).contains(choice.options.count) {
+            ViewThatFits(in: .horizontal) {
+                beside(segments(.regular).fixedSize())
+                below(segments(.regular))
+                below(segments(.small))
+                beside(menu.fixedSize())
+                below(UpTo { menu })
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                beside(menu.fixedSize())
+                below(UpTo { menu })
+            }
+        }
+    }
+
+    private func segments(_ size: NSControl.ControlSize) -> some View {
+        Segments(options: choice.options, selection: selection, isEnabled: isEnabled, size: size)
+            .accessibilityLabel(choice.label)
+    }
+
+    private var menu: some View {
+        Picker(choice.label, selection: selection) {
             ForEach(choice.options.indices, id: \.self) { index in
                 Text(choice.options[index].label).tag(String?.some(choice.options[index].value))
             }
         }
+        .pickerStyle(.menu)
+        .tint(nil)
         .labelsHidden()
-        .disabled(card?.canChange(control) != true)
+        .disabled(!isEnabled)
+    }
+
+    private var isEnabled: Bool { card?.canChange(.choice(choice)) == true }
+
+    // `ViewThatFits` goes by the width that a view would like. A long label would like
+    // to be one line, but it can wrap, so only a part of that counts.
+
+    /// Over the whole line.
+    private func below(_ control: some View) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            UpTo(ideal: 0) { Text(choice.label) }
+            control
+        }
+    }
+
+    private func beside(_ control: some View) -> some View {
+        HStack(spacing: 16) {
+            UpTo(ideal: 200) { Text(choice.label) }.frame(maxWidth: .infinity, alignment: .leading)
+            control
+        }
+    }
+}
+
+/// The segmented control of AppKit. That of SwiftUI makes all segments as wide as the
+/// widest, and has no room for four words on a narrow card.
+private struct Segments: NSViewRepresentable {
+    let options: [CardNode.Option]
+    let selection: Binding<String?>
+    let isEnabled: Bool
+    let size: NSControl.ControlSize
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: Segments
+
+        init(_ parent: Segments) { self.parent = parent }
+
+        @objc func choose(_ control: NSSegmentedControl) {
+            guard parent.options.indices.contains(control.selectedSegment) else { return }
+            parent.selection.wrappedValue = parent.options[control.selectedSegment].value
+            // The card may not have taken it.
+            parent.show(in: control)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl()
+        control.trackingMode = .selectOne
+        control.segmentDistribution = .fillProportionally
+        control.target = context.coordinator
+        control.action = #selector(Coordinator.choose)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.parent = self
+        control.controlSize = size
+        control.font = .systemFont(ofSize: NSFont.systemFontSize(for: size))
+        if control.segmentCount != options.count { control.segmentCount = options.count }
+        for (index, option) in options.enumerated() where control.label(forSegment: index) != option.label {
+            control.setLabel(option.label, forSegment: index)
+        }
+        control.isEnabled = isEnabled
+        show(in: control)
+    }
+
+    private func show(in control: NSSegmentedControl) {
+        control.selectedSegment = options.firstIndex { $0.value == selection.wrappedValue } ?? -1
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        let own = nsView.intrinsicContentSize
+        return CGSize(width: max(own.width, proposal.width.map { $0.isFinite ? $0 : own.width } ?? own.width), height: own.height)
     }
 }
 
 struct ButtonsView: View {
     let buttons: [CardNode.Button]
-    var isWrapping = true
     @Environment(\.card) private var card
 
     private var shown: [CardNode.Button] {
@@ -126,11 +215,7 @@ struct ButtonsView: View {
 
     var body: some View {
         if !shown.isEmpty {
-            if isWrapping {
-                Flow(spacing: 8) { all }
-            } else {
-                HStack(spacing: 8) { all }
-            }
+            Flow(spacing: 10) { all }
         }
     }
 
@@ -140,7 +225,9 @@ struct ButtonsView: View {
                 view(button).buttonStyle(.borderedProminent)
             } else if case .url? = button.action {
                 // `.link` has the blue of the system, whatever the accent is.
-                view(button).buttonStyle(.plain).foregroundStyle(.tint).pointerStyle(.link).padding(.trailing, 8)
+                view(button).buttonStyle(.plain)
+                    .foregroundStyle(.accentText)
+                    .pointerStyle(.link).padding(.trailing, 6)
             } else {
                 // Without the accent, which would make each of them ask for attention.
                 view(button).buttonStyle(.bordered).tint(nil)
@@ -161,6 +248,8 @@ struct ButtonsView: View {
                 Text(button.label)
             }
         }
+        // A button has one line, and on a narrow card a long one is cut.
+        .help(button.label.count > 30 ? button.label : "")
         .disabled(card?.canRun(.button(button)) != true)
     }
 }
@@ -180,12 +269,24 @@ struct FieldView: View {
     var body: some View {
         let control = CardNode.field(field)
         let text = if case .text(let text)? = card?.value(control) { text } else { "" }
+        // A line to add things with is empty most of the time, and says itself what it takes.
+        if field.action == nil {
+            LabeledRow(minWidth: 460) {
+                Text(field.label)
+                input(control, text, prompt: Text(verbatim: ""))
+            }
+        } else {
+            input(control, text, prompt: Text(field.label))
+        }
+    }
+
+    private func input(_ control: CardNode, _ text: String, prompt: Text) -> some View {
         HStack(spacing: 8) {
             TextField(field.label, text: Binding {
                 text
             } set: {
                 card?.hold(.text(CardNode.Field.text(from: $0)), of: control)
-            }, prompt: Text(field.label))
+            }, prompt: prompt)
             .textFieldStyle(.roundedBorder)
             .labelsHidden()
             .focused($isFocused)

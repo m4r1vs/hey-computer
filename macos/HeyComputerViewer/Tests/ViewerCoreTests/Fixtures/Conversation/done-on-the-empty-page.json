@@ -1,7 +1,6 @@
 {
-  "divergence": "canvas.js shows the turn. A stream begins with a start or a snapshot, so the turn is of a page that was left.",
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_done", "id": 70, "turnId": 70, "conversationId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "markdown": "Two before noon.", "html": "<p>Two before noon.</p>", "widgets": [], "denied": [], "profile": "deep", "projectSlug": null, "statusNotes": [], "badge": "deep", "durationMs": 2400, "createdAt": "2026-03-02 09:32", "activatedDayPlanDates": []}
   ],
   "expect": {

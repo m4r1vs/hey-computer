@@ -7,12 +7,14 @@ import ImageIO
 @MainActor
 public final class CardImageLoader {
     nonisolated static let maxBytes = 8 * 1024 * 1024
-    /// More than any card shows, at two pixels a point.
-    nonisolated static let maxPixels = 1_200
+    /// A small file can hold a picture that no memory is large enough for.
+    nonisolated static let maxPixels = 250_000_000
+    /// Of all decoded pictures that are kept.
+    nonisolated static let maxCache = 96 * 1024 * 1024
 
     private let session: URLSession
-    private let cache = NSCache<NSURL, NSImage>()
-    private var loading: [URL: Task<NSImage?, Never>] = [:]
+    private let cache = NSCache<NSString, NSImage>()
+    private var loading: [NSString: Task<NSImage?, Never>] = [:]
 
     public convenience init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -24,25 +26,28 @@ public final class CardImageLoader {
 
     init(_ configuration: URLSessionConfiguration) {
         session = URLSession(configuration: configuration, delegate: OnlyHTTPS(), delegateQueue: nil)
-        cache.countLimit = 40
+        cache.totalCostLimit = Self.maxCache
     }
 
     public func image(at url: URL) async -> NSImage? {
         guard url.scheme?.lowercased() == "https" else { return nil }
-        if let image = cache.object(forKey: url as NSURL) { return image }
+        let size = PictureSize.wanted, key = size.key(url)
+        if let image = cache.object(forKey: key) { return image }
         // A card that is scrolled away and back asks again.
-        let task = loading[url] ?? Task { [session] in
-            guard let data = try? await Self.load(url, with: session), let picture = Self.decode(data) else { return nil }
-            return NSImage(cgImage: picture, size: .zero)
+        let task = loading[key] ?? Task { [session, cache] in
+            guard let picture = try? await Self.load(url, as: size, with: session) else { return nil }
+            let image = NSImage(cgImage: picture, size: .zero)
+            cache.setObject(image, forKey: key, cost: picture.bytesPerRow * picture.height)
+            return image
         }
-        loading[url] = task
+        loading[key] = task
         let image = await task.value
-        loading[url] = nil
-        if let image { cache.setObject(image, forKey: url as NSURL) }
+        loading[key] = nil
         return image
     }
 
-    nonisolated private static func load(_ url: URL, with session: URLSession) async throws -> Data? {
+    /// Decodes it too, which can take half a second, and so has no place on the main thread.
+    nonisolated private static func load(_ url: URL, as size: PictureSize, with session: URLSession) async throws -> CGImage? {
         let (bytes, response) = try await session.bytes(from: url)
         guard (response as? HTTPURLResponse)?.statusCode == 200, response.expectedContentLength <= Int64(maxBytes) else {
             return nil
@@ -52,16 +57,22 @@ public final class CardImageLoader {
             data.append(byte)
             if data.count > maxBytes { return nil }
         }
-        return data
+        return decode(data, as: size)
     }
 
-    nonisolated static func decode(_ data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    nonisolated static func decode(_ data: Data, as size: PictureSize) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = facts[kCGImagePropertyPixelWidth] as? Int, let height = facts[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= maxPixels / height
+        else { return nil }
+        // From the fifth on, a picture is turned by a quarter.
+        let isTurned = (facts[kCGImagePropertyOrientation] as? Int ?? 1) > 4
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            kCGImageSourceThumbnailMaxPixelSize: isTurned ? size.longerSide(of: height, width) : size.longerSide(of: width, height),
         ] as CFDictionary)
     }
 }

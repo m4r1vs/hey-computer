@@ -1,5 +1,4 @@
 {
-  "divergence": "canvas.js takes only the last turn for the live one, so the snapshot of turn 58 replaces turn 59, and turn 58 says that it is running for good.",
   "note": "Turn 59 runs now, and nothing here says so: the attach ended with turn 58. The page has to be loaded again.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "activeConversationId": 12, "turns": [

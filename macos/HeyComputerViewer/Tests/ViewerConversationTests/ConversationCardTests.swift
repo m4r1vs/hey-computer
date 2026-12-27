@@ -39,7 +39,7 @@ final class ConversationCardTests: XCTestCase {
         func find(_ blocks: [CardBlock]) -> (String, Bool)? {
             for block in blocks {
                 let found: (String, Bool)? = switch block {
-                case .part(_, _, _, let blocks), .highlight(_, let blocks): find(blocks)
+                case .part(_, _, let blocks), .highlight(_, let blocks): find(blocks)
                 case .cells(let cells): cells.lazy.compactMap(find).first
                 case .rows(let rows): rows.lazy.compactMap { row -> (String, Bool)? in
                         switch row {

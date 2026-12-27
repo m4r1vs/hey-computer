@@ -1,6 +1,6 @@
 {
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_start", "optimistic": true, "id": "stream-1", "localId": "stream-1", "conversationId": null, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"}
   ],
   "expect": {

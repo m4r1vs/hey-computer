@@ -25,6 +25,17 @@ public extension Card {
     }
 }
 
+public extension Card {
+    /// In the place of a card that came without a tree: from an older daemon, or of a
+    /// kind that is gone.
+    init(unavailable title: String, note: String) {
+        self.init(
+            title: title.isEmpty ? note : title, isActive: true,
+            children: title.isEmpty ? [] : [.text(note, role: .note, tone: .neutral)]
+        )
+    }
+}
+
 public extension WidgetSpec {
     /// `nil` from an older daemon.
     var card: Card? {

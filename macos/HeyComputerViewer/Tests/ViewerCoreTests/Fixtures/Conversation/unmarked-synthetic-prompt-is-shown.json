@@ -1,7 +1,6 @@
 {
-  "divergence": "canvas.js hides the prompt by its own list of prefixes. The bridge marks such a prompt (hidePrompt), and only the payload that AppState builds when the bridge sends no optimisticTurn does not.",
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_start", "optimistic": true, "localId": "local-1", "prompt": "Turn off all Hue room lights.", "hidePrompt": false, "profile": "default", "createdAt": "Just now"}
   ],
   "expect": {

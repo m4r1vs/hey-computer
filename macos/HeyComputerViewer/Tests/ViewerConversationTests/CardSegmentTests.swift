@@ -161,18 +161,22 @@ final class CardSegmentTests: XCTestCase {
         XCTAssertNotEqual(ids[3], ids[0])
     }
 
-    func testACardWithoutATreeTakesNoRoom() {
-        let old = WidgetSpec(id: "a", kind: "day_plan", title: "a")
-        XCTAssertFalse(CardSegment.canShow(old))
-        XCTAssertTrue(CardSegment.canShow(widget("a")))
+    /// From an older server, or of a kind that is gone. It is not hidden.
+    func testACardWithoutATreeSaysSo() {
+        let old = WidgetSpec(id: "a", kind: "custom_html", title: "A map")
         let (state, turns) = state([[old]])
         let segment = CardSegment(key: CardKey(turn: .id(1), card: "a"), context: context)
         segment.show(old, in: turns[0], of: state, isAnswering: false)
-        XCTAssertEqual(segment.height(forWidth: 720), 0)
+        XCTAssertEqual(segment.host.model.card?.title, "A map")
+        XCTAssertEqual(segment.host.model.card?.children, [.text(SharedCopy.fallback.card.unavailable, role: .note, tone: .neutral)])
+        XCTAssertGreaterThan(segment.height(forWidth: 720), 40)
         // The daemon is a new one after a while.
         segment.show(widget("a"), in: turns[0], of: state, isAnswering: false)
-        XCTAssertGreaterThan(segment.height(forWidth: 720), 40)
-        segment.show(old, in: turns[0], of: state, isAnswering: false)
-        XCTAssertEqual(segment.height(forWidth: 720), 0)
+        XCTAssertNotEqual(segment.host.model.card?.title, "A map")
+        var nameless = old
+        nameless.title = ""
+        segment.show(nameless, in: turns[0], of: state, isAnswering: false)
+        XCTAssertEqual(segment.host.model.card?.title, SharedCopy.fallback.card.unavailable)
+        XCTAssertEqual(segment.host.model.card?.children, [])
     }
 }

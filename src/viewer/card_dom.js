@@ -63,8 +63,9 @@ class FakeNode {
   closest(selector) {
     return this.matches(selector) ? this : this.parentNode && this.parentNode.closest(selector);
   }
-  /* `.class`, `[data-name]`, both, and one of these inside of another. */
+  /* `tag`, `.class`, `[data-name]`, the last two together, and one of these inside of another. */
   matches(selector) {
+    if (/^[a-z]/.test(selector)) return this.tagName === selector;
     const names = selector.match(/[.[][a-z-]+/g).map((part) => [part[0], part.slice(1)]);
     return names.every(([sign, name]) =>
       sign === "." ? this.has(name) : this.getAttribute(name) !== null);
@@ -100,6 +101,24 @@ class FakeNode {
     const key = name.replace(/^data-/, "").replace(/-(.)/g, (_, c) => c.toUpperCase());
     if (name.startsWith("data-") && key in this.dataset) return this.dataset[key];
     return name in this.attributes ? this.attributes[name] : null;
+  }
+  toggleAttribute(name, on) {
+    if (on) this.setAttribute(name, "");
+    else delete this.attributes[name];
+  }
+  /* As in a page, without what a person did to an input since it was made. */
+  cloneNode() {
+    const copy = this.tagName === "#text" ? document.createTextNode(this.data) : new FakeNode(this.tagName);
+    copy.className = this.className;
+    Object.assign(copy.attributes, this.attributes);
+    Object.assign(copy.dataset, this.dataset);
+    for (const child of this.childNodes) copy.appendChild(child.cloneNode());
+    return copy;
+  }
+  /* Of an option. */
+  get selected() {
+    const menu = this.closest("select");
+    return Boolean(menu) && menu.value === this.value;
   }
   addEventListener(type, handler) {
     (this.listeners[type] = this.listeners[type] || []).push(handler);

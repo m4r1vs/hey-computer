@@ -32,6 +32,10 @@ internal fun ChoiceButton(
         modifier = modifier,
         enabled = enabled,
         shapes = when (index) {
+            // Alone in its line.
+            0 if count == 1 -> ButtonGroupDefaults.connectedMiddleButtonShapes(
+                shape = ButtonGroupDefaults.connectedButtonCheckedShape,
+            )
             0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
             count - 1 -> ButtonGroupDefaults.connectedTrailingButtonShapes()
             else -> ButtonGroupDefaults.connectedMiddleButtonShapes()

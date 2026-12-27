@@ -3120,49 +3120,54 @@
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   const TONES = ["accent", "good", "warn", "bad"];
-  const TONE_ICONS = { good: "check", warn: "warning", bad: "error" };
   const TOKENS = [
     "comment", "doc", "kw", "op", "str", "fn", "entity", "type", "prop", "num", "meta"
   ];
 
-  /* Drawn for this file, as lines on a grid of 24. */
+  /* Material Icons, the rounded ones, as the Android app has them. From Google, under the Apache License 2.0. */
   const ICONS = {
-    calendar: "M5 6h14a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM4 10.5h16M8.5 3.5v4M15.5 3.5v4",
-    clock: "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v4.5l3 2",
-    place: "M12 21c4-4.4 6.5-7.6 6.5-11a6.5 6.5 0 1 0-13 0c0 3.4 2.5 6.6 6.5 11zM12 12.3a2.3 2.3 0 1 0 0-4.6a2.3 2.3 0 0 0 0 4.6z",
-    person: "M12 12a3.75 3.75 0 1 0 0-7.5a3.75 3.75 0 0 0 0 7.5zM4.75 20c.6-3.6 3.5-5.5 7.25-5.5s6.65 1.9 7.25 5.5",
-    chat: "M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4.5 4v-4H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 9h8M8 12.2h5",
-    mail: "M5 6h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM4.5 7.5l7.5 5.5l7.5-5.5",
-    video: "M4.5 7h9a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1zM14.5 11l5.5-3v8l-5.5-3",
-    train: "M8 4h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM6 11h12M12 4v7M9 14.2h.01M15 14.2h.01M9 17l-2 3M15 17l2 3",
-    bus: "M6.5 5h11A1.5 1.5 0 0 1 19 6.5V17H5V6.5A1.5 1.5 0 0 1 6.5 5zM5 12h14M7.5 17v2.5M16.5 17v2.5M8 14.6h.01M16 14.6h.01",
-    task: "M5.5 4.5h13a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM8.5 12.2l2.5 2.5l4.8-5.2",
-    check: "M5 12.5l4.5 4.5L19 7.5",
-    warning: "M12 4.5l8.5 15h-17zM12 10v4.2M12 17h.01",
-    error: "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v4.6M12 15.8h.01",
-    info: "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 11.4V16M12 8.2h.01",
-    light: "M9.2 17.5h5.6M10 20.5h4M9.2 17.5c0-2-3.2-3.4-3.2-7.2a6 6 0 1 1 12 0c0 3.8-3.2 5.2-3.2 7.2",
-    music: "M9 17.5V6l10-2v11.5M9 17.5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 0 1 5 0zM19 15.5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 0 1 5 0z",
-    play: "M8 5.5l10.5 6.5L8 18.5z",
-    link: "M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
-    code: "M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5l-3 14",
-    branch: "M7 8v8M7 8a2 2 0 1 0 0-4a2 2 0 0 0 0 4zM7 20a2 2 0 1 0 0-4a2 2 0 0 0 0 4zM17 10a2 2 0 1 0 0-4a2 2 0 0 0 0 4zM17 10c0 3.5-6 2.5-9.4 6",
-    memory: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM10 10h4v4h-4zM10 3v3M14 3v3M10 18v3M14 18v3M3 10h3M3 14h3M18 10h3M18 14h3",
-    note: "M6 4h8.5L19 8.5V19a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM14 4v5h5M8.5 13h7M8.5 16h5"
+    calendar: "M16 13h-3c-0.55 0-1 0.45-1 1v3c0 0.55 0.45 1 1 1h3c0.55 0 1-0.45 1-1v-3c0-0.55-0.45-1-1-1zM16 3v1L8 4L8 3c0-0.55-0.45-1-1-1s-1 0.45-1 1v1L5 4c-1.11 0-1.99 0.9-1.99 2L3 20c0 1.1 0.89 2 2 2h14c1.1 0 2-0.9 2-2L21 6c0-1.1-0.9-2-2-2h-1L18 3c0-0.55-0.45-1-1-1s-1 0.45-1 1zM18 20L6 20c-0.55 0-1-0.45-1-1L5 9h14v10c0 0.55-0.45 1-1 1z",
+    clock: "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8s8 3.58 8 8s-3.58 8-8 8zM11.78 7h-0.06c-0.4 0-0.72 0.32-0.72 0.72v4.72c0 0.35 0.18 0.68 0.49 0.86l4.15 2.49c0.34 0.2 0.78 0.1 0.98-0.24c0.21-0.34 0.1-0.79-0.25-0.99l-3.87-2.3L12.5 7.72c0-0.4-0.32-0.72-0.72-0.72z",
+    place: "M12 2c-4.2 0-8 3.22-8 8.2c0 3.18 2.45 6.92 7.34 11.23c0.38 0.33 0.95 0.33 1.33 0C17.55 17.12 20 13.38 20 10.2C20 5.22 16.2 2 12 2zM12 12c-1.1 0-2-0.9-2-2c0-1.1 0.9-2 2-2c1.1 0 2 0.9 2 2C14 11.1 13.1 12 12 12z",
+    person: "M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4s-4 1.79-4 4s1.79 4 4 4zM12 14c-2.67 0-8 1.34-8 4v1c0 0.55 0.45 1 1 1h14c0.55 0 1-0.45 1-1v-1c0-2.66-5.33-4-8-4z",
+    chat: "M20 2L4 2c-1.1 0-1.99 0.9-1.99 2L2 22l4-4h14c1.1 0 2-0.9 2-2L22 4c0-1.1-0.9-2-2-2zM7 9h10c0.55 0 1 0.45 1 1s-0.45 1-1 1L7 11c-0.55 0-1-0.45-1-1s0.45-1 1-1zM13 14L7 14c-0.55 0-1-0.45-1-1s0.45-1 1-1h6c0.55 0 1 0.45 1 1s-0.45 1-1 1zM17 8L7 8c-0.55 0-1-0.45-1-1s0.45-1 1-1h10c0.55 0 1 0.45 1 1s-0.45 1-1 1z",
+    mail: "M20 4L4 4c-1.1 0-2 0.9-2 2v12c0 1.1 0.9 2 2 2h16c1.1 0 2-0.9 2-2L22 6c0-1.1-0.9-2-2-2zM19.6 8.25l-6.54 4.09c-0.65 0.41-1.47 0.41-2.12 0L4.4 8.25c-0.25-0.16-0.4-0.43-0.4-0.72c0-0.67 0.73-1.07 1.3-0.72L12 11l6.7-4.19c0.57-0.35 1.3 0.05 1.3 0.72c0 0.29-0.15 0.56-0.4 0.72z",
+    video: "M17 10.5V7c0-0.55-0.45-1-1-1H4c-0.55 0-1 0.45-1 1v10c0 0.55 0.45 1 1 1h12c0.55 0 1-0.45 1-1v-3.5l2.29 2.29c0.63 0.63 1.71 0.18 1.71-0.71V8.91c0-0.89-1.08-1.34-1.71-0.71L17 10.5z",
+    train: "M12 2c-4 0-8 0.5-8 4v9.5C4 17.43 5.57 19 7.5 19l-1.15 1.15c-0.31 0.31-0.09 0.85 0.36 0.85L7.8 21c0.13 0 0.26-0.05 0.35-0.15L10 19h4l1.85 1.85c0.09 0.09 0.22 0.15 0.35 0.15h1.09c0.45 0 0.67-0.54 0.35-0.85L16.5 19c1.93 0 3.5-1.57 3.5-3.5L20 6c0-3.5-4-4-8-4zM7.5 17c-0.83 0-1.5-0.67-1.5-1.5S6.67 14 7.5 14s1.5 0.67 1.5 1.5S8.33 17 7.5 17zM11 10L6 10L6 6h5v4zM16.5 17c-0.83 0-1.5-0.67-1.5-1.5s0.67-1.5 1.5-1.5s1.5 0.67 1.5 1.5s-0.67 1.5-1.5 1.5zM18 10h-5L13 6h5v4z",
+    bus: "M4 16c0 0.88 0.39 1.67 1 2.22v1.28c0 0.83 0.67 1.5 1.5 1.5S8 20.33 8 19.5L8 19h8v0.5c0 0.82 0.67 1.5 1.5 1.5c0.82 0 1.5-0.67 1.5-1.5v-1.28c0.61-0.55 1-1.34 1-2.22L20 6c0-3.5-3.58-4-8-4s-8 0.5-8 4v10zM7.5 17c-0.83 0-1.5-0.67-1.5-1.5S6.67 14 7.5 14s1.5 0.67 1.5 1.5S8.33 17 7.5 17zM16.5 17c-0.83 0-1.5-0.67-1.5-1.5s0.67-1.5 1.5-1.5s1.5 0.67 1.5 1.5s-0.67 1.5-1.5 1.5zM18 11L6 11L6 6h12v5z",
+    task: "M21.29 5.89l-10 10c-0.39 0.39-1.02 0.39-1.41 0l-2.83-2.83c-0.39-0.39-0.39-1.02 0-1.41l0 0c0.39-0.39 1.02-0.39 1.41 0l2.12 2.12l9.29-9.29c0.39-0.39 1.02-0.39 1.41 0l0 0C21.68 4.87 21.68 5.5 21.29 5.89zM15.77 2.74c-1.69-0.69-3.61-0.93-5.61-0.57C6.09 2.9 2.84 6.18 2.15 10.25C1.01 17 6.63 22.78 13.34 21.91c3.96-0.51 7.28-3.46 8.32-7.31c0.4-1.47 0.44-2.89 0.21-4.22c-0.13-0.8-1.12-1.11-1.7-0.54v0c-0.23 0.23-0.33 0.57-0.27 0.89c0.22 1.33 0.12 2.75-0.52 4.26c-1.16 2.71-3.68 4.7-6.61 4.97c-5.1 0.47-9.33-3.85-8.7-8.98c0.43-3.54 3.28-6.42 6.81-6.91c1.73-0.24 3.37 0.09 4.77 0.81c0.39 0.2 0.86 0.13 1.17-0.18l0 0c0.48-0.48 0.36-1.29-0.24-1.6C16.31 2.98 16.04 2.85 15.77 2.74z",
+    check: "M9 16.17L5.53 12.7c-0.39-0.39-1.02-0.39-1.41 0c-0.39 0.39-0.39 1.02 0 1.41l4.18 4.18c0.39 0.39 1.02 0.39 1.41 0L20.29 7.71c0.39-0.39 0.39-1.02 0-1.41c-0.39-0.39-1.02-0.39-1.41 0L9 16.17z",
+    warning: "M4.47 21h15.06c1.54 0 2.5-1.67 1.73-3L13.73 4.99c-0.77-1.33-2.69-1.33-3.46 0L2.74 18c-0.77 1.33 0.19 3 1.73 3zM12 14c-0.55 0-1-0.45-1-1v-2c0-0.55 0.45-1 1-1s1 0.45 1 1v2c0 0.55-0.45 1-1 1zM13 18h-2v-2h2v2z",
+    error: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10s10-4.48 10-10S17.52 2 12 2zM12 13c-0.55 0-1-0.45-1-1L11 8c0-0.55 0.45-1 1-1s1 0.45 1 1v4c0 0.55-0.45 1-1 1zM13 17h-2v-2h2v2z",
+    info: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10s10-4.48 10-10S17.52 2 12 2zM12 17c-0.55 0-1-0.45-1-1v-4c0-0.55 0.45-1 1-1s1 0.45 1 1v4c0 0.55-0.45 1-1 1zM13 9h-2L11 7h2v2z",
+    light: "M12 22c1.1 0 2-0.9 2-2h-4C10 21.1 10.9 22 12 22zM9 19h6c0.55 0 1-0.45 1-1v0c0-0.55-0.45-1-1-1H9c-0.55 0-1 0.45-1 1v0C8 18.55 8.45 19 9 19zM12 2C7.86 2 4.5 5.36 4.5 9.5c0 3.82 2.66 5.86 3.77 6.5h7.46c1.11-0.64 3.77-2.68 3.77-6.5C19.5 5.36 16.14 2 12 2z",
+    music: "M12 5v8.55c-0.94-0.54-2.1-0.75-3.33-0.32c-1.34 0.48-2.37 1.67-2.61 3.07c-0.46 2.74 1.86 5.08 4.59 4.65c1.96-0.31 3.35-2.11 3.35-4.1V7h2c1.1 0 2-0.9 2-2s-0.9-2-2-2h-2c-1.1 0-2 0.9-2 2z",
+    play: "M8 6.82v10.36c0 0.79 0.87 1.27 1.54 0.84l8.14-5.18c0.62-0.39 0.62-1.29 0-1.69L9.54 5.98C8.87 5.55 8 6.03 8 6.82z",
+    link: "M17 7h-3c-0.55 0-1 0.45-1 1s0.45 1 1 1h3c1.65 0 3 1.35 3 3s-1.35 3-3 3h-3c-0.55 0-1 0.45-1 1c0 0.55 0.45 1 1 1h3c2.76 0 5-2.24 5-5S19.76 7 17 7zM8 12c0 0.55 0.45 1 1 1h6c0.55 0 1-0.45 1-1s-0.45-1-1-1H9C8.45 11 8 11.45 8 12zM10 15H7c-1.65 0-3-1.35-3-3s1.35-3 3-3h3c0.55 0 1-0.45 1-1s-0.45-1-1-1H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h3c0.55 0 1-0.45 1-1C11 15.45 10.55 15 10 15z",
+    code: "M8.7 15.9L4.8 12l3.9-3.9c0.39-0.39 0.39-1.01 0-1.4c-0.39-0.39-1.01-0.39-1.4 0l-4.59 4.59c-0.39 0.39-0.39 1.02 0 1.41l4.59 4.6c0.39 0.39 1.01 0.39 1.4 0c0.39-0.39 0.39-1.01 0-1.4zM15.3 15.9l3.9-3.9l-3.9-3.9c-0.39-0.39-0.39-1.01 0-1.4c0.39-0.39 1.01-0.39 1.4 0l4.59 4.59c0.39 0.39 0.39 1.02 0 1.41l-4.59 4.6c-0.39 0.39-1.01 0.39-1.4 0c-0.39-0.39-0.39-1.01 0-1.4z",
+    branch: "M17 11h3c1.11 0 2-0.9 2-2V5c0-1.11-0.9-2-2-2h-3c-1.11 0-2 0.9-2 2v1H9.01V5c0-1.11-0.9-2-2-2H4C2.9 3 2 3.9 2 5v4c0 1.11 0.9 2 2 2h3c1.11 0 2-0.9 2-2V8H11v7.01c0 1.65 1.34 2.99 2.99 2.99H15v1c0 1.11 0.9 2 2 2h3c1.11 0 2-0.9 2-2v-4c0-1.11-0.9-2-2-2h-3c-1.11 0-2 0.9-2 2v1h-1.01C13.45 16 13 15.55 13 15.01V8h2v1C15 10.1 15.9 11 17 11z",
+    memory: "M13 8.57c-0.79 0-1.43 0.64-1.43 1.43s0.64 1.43 1.43 1.43s1.43-0.64 1.43-1.43S13.79 8.57 13 8.57zM13.21 3c-3.84-0.11-7 2.87-7.19 6.64L4.1 12.2C3.85 12.53 4.09 13 4.5 13H6v3c0 1.1 0.9 2 2 2h1v2c0 0.55 0.45 1 1 1h5c0.55 0 1-0.45 1-1v-3.68c2.44-1.16 4.1-3.68 4-6.58C19.86 6.12 16.82 3.11 13.21 3zM16 10c0 0.13-0.01 0.26-0.02 0.39l0.83 0.66c0.08 0.06 0.1 0.16 0.05 0.25l-0.8 1.39c-0.05 0.09-0.16 0.12-0.24 0.09l-0.99-0.4c-0.21 0.16-0.43 0.29-0.67 0.39L14 13.83c-0.01 0.1-0.1 0.17-0.2 0.17h-1.6c-0.1 0-0.18-0.07-0.2-0.17l-0.15-1.06c-0.25-0.1-0.47-0.23-0.68-0.39l-0.99 0.4c-0.09 0.03-0.2 0-0.25-0.09l-0.8-1.39c-0.05-0.08-0.03-0.19 0.05-0.25l0.84-0.66C10.01 10.26 10 10.13 10 10c0-0.13 0.02-0.27 0.04-0.39L9.19 8.95c-0.08-0.06-0.1-0.16-0.05-0.26l0.8-1.38c0.05-0.09 0.15-0.12 0.24-0.09l1 0.4c0.2-0.15 0.43-0.29 0.67-0.39l0.15-1.06C12.02 6.07 12.1 6 12.2 6h1.6c0.1 0 0.18 0.07 0.2 0.17l0.15 1.06c0.24 0.1 0.46 0.23 0.67 0.39l1-0.4c0.09-0.03 0.2 0 0.24 0.09l0.8 1.38c0.05 0.09 0.03 0.2-0.05 0.26l-0.85 0.66C15.99 9.73 16 9.86 16 10z",
+    note: "M19 3H4.99C3.89 3 3 3.9 3 5l0.01 14c0 1.1 0.89 2 1.99 2h10l6-6V5C21 3.9 20.1 3 19 3zM8 8h8c0.55 0 1 0.45 1 1v0c0 0.55-0.45 1-1 1H8c-0.55 0-1-0.45-1-1v0C7 8.45 7.45 8 8 8zM11 14H8c-0.55 0-1-0.45-1-1v0c0-0.55 0.45-1 1-1h3c0.55 0 1 0.45 1 1v0C12 13.55 11.55 14 11 14zM14 19.5V15c0-0.55 0.45-1 1-1h4.5L14 19.5z"
   };
-  const CHEVRON = "M6.5 9.5l5.5 5.5l5.5-5.5";
-  const SEND = "M12 19V5.5M6 11.5l6-6l6 6";
-  const OPEN = "M7.5 16.5l9-9M9.5 7.5h7v7";
-  const CLOSE = "M7 7l10 10M17 7L7 17";
+  const CHECK_CIRCLE = "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10s10-4.48 10-10S17.52 2 12 2zM9.29 16.29L5.7 12.7c-0.39-0.39-0.39-1.02 0-1.41c0.39-0.39 1.02-0.39 1.41 0L10 14.17l6.88-6.88c0.39-0.39 1.02-0.39 1.41 0c0.39 0.39 0.39 1.02 0 1.41l-7.59 7.59c-0.38 0.39-1.02 0.39-1.41 0z";
+  const UNFOLD = "M12 5.83l2.46 2.46c0.39 0.39 1.02 0.39 1.41 0c0.39-0.39 0.39-1.02 0-1.41L12.7 3.7c-0.39-0.39-1.02-0.39-1.41 0L8.12 6.88c-0.39 0.39-0.39 1.02 0 1.41c0.39 0.39 1.02 0.39 1.41 0L12 5.83zM12 18.17l-2.46-2.46c-0.39-0.39-1.02-0.39-1.41 0c-0.39 0.39-0.39 1.02 0 1.41l3.17 3.18c0.39 0.39 1.02 0.39 1.41 0l3.17-3.17c0.39-0.39 0.39-1.02 0-1.41c-0.39-0.39-1.02-0.39-1.41 0L12 18.17z";
+  const HISTORY = "M13.26 3C8.17 2.86 4 6.95 4 12L2.21 12c-0.45 0-0.67 0.54-0.35 0.85l2.79 2.8c0.2 0.2 0.51 0.2 0.71 0l2.79-2.8c0.31-0.31 0.09-0.85-0.36-0.85L6 12c0-3.9 3.18-7.05 7.1-7c3.72 0.05 6.85 3.18 6.9 6.9c0.05 3.91-3.1 7.1-7 7.1c-1.61 0-3.1-0.55-4.28-1.48c-0.4-0.31-0.96-0.28-1.32 0.08c-0.42 0.42-0.39 1.13 0.08 1.49C9 20.29 10.91 21 13 21c5.05 0 9.14-4.17 9-9.26c-0.13-4.69-4.05-8.61-8.74-8.74zM12.75 8c-0.41 0-0.75 0.34-0.75 0.75v3.68c0 0.35 0.19 0.68 0.49 0.86l3.12 1.85c0.36 0.21 0.82 0.09 1.03-0.26c0.21-0.36 0.09-0.82-0.26-1.03l-2.88-1.71v-3.4c0-0.4-0.34-0.74-0.75-0.74z";
+  const CHEVRON = "M15.88 9.29L12 13.17L8.12 9.29c-0.39-0.39-1.02-0.39-1.41 0c-0.39 0.39-0.39 1.02 0 1.41l4.59 4.59c0.39 0.39 1.02 0.39 1.41 0l4.59-4.59c0.39-0.39 0.39-1.02 0-1.41c-0.39-0.38-1.03-0.39-1.42 0z";
+  const OPEN = "M18 19H6c-0.55 0-1-0.45-1-1V6c0-0.55 0.45-1 1-1h5c0.55 0 1-0.45 1-1s-0.45-1-1-1H5c-1.11 0-2 0.9-2 2v14c0 1.1 0.9 2 2 2h14c1.1 0 2-0.9 2-2v-6c0-0.55-0.45-1-1-1s-1 0.45-1 1v5c0 0.55-0.45 1-1 1zM14 4c0 0.55 0.45 1 1 1h2.59l-9.13 9.13c-0.39 0.39-0.39 1.02 0 1.41c0.39 0.39 1.02 0.39 1.41 0L19 6.41V9c0 0.55 0.45 1 1 1s1-0.45 1-1V4c0-0.55-0.45-1-1-1h-5c-0.55 0-1 0.45-1 1z";
+  const CLOSE = "M18.3 5.7a1 1 0 0 0-1.4 0L12 10.6 7.1 5.7a1 1 0 0 0-1.4 1.4l4.9 4.9-4.9 4.9a1 1 0 0 0 1.4 1.4l4.9-4.9 4.9 4.9a1 1 0 0 0 1.4-1.4L13.4 12l4.9-4.9a1 1 0 0 0 0-1.4z";
 
-  const COPY = (function readCopy() {
+  const TONE_ICONS = { good: CHECK_CIRCLE, warn: ICONS.warning, bad: ICONS.error };
+
+  const ALL_COPY = (function readCopy() {
     const node = document.getElementById("hc-copy");
     try {
-      return (node && JSON.parse(node.textContent).card) || {};
+      return (node && JSON.parse(node.textContent)) || {};
     } catch (_) {
       return {};
     }
   })();
+  const COPY = ALL_COPY.card || {};
+  const TURN_COPY = ALL_COPY.turn || {};
 
   /* ------------------------------------------------------------------------
      Reading a tree
@@ -3446,6 +3451,7 @@
       control.hcOff ||
       Boolean(control.hcAction && mustWait(control.hcAction, control.hcKey)) ||
       Boolean(control.hcCard && isTaken(control.hcCard));
+    if (control.disabled && control.hcPutBack) control.hcPutBack();
   };
 
   /* Whether a control of a card in the page is about to start a turn. */
@@ -3584,20 +3590,57 @@
     return svg;
   }
 
+  const spokenTone = (tone) => el("span", "hc-spoken", (COPY[tone] || "") + ": ");
+
   /* The icon of a tone, with its word for who cannot see it. An accent only stands out. */
   function toneMark(tone) {
     if (!TONE_ICONS[tone]) return null;
     const mark = el("span", "hc-tone-mark");
-    mark.appendChild(icon(ICONS[TONE_ICONS[tone]]));
-    mark.appendChild(el("span", "hc-spoken", (COPY[tone] || "") + ": "));
+    mark.appendChild(icon(TONE_ICONS[tone]));
+    mark.appendChild(spokenTone(tone));
     return mark;
   }
 
+  /* Its own icon only: the color says the tone already, and the words what it is about. */
   function addToneAndIcon(parent, node) {
-    // `check` on something good and `warning` on a warning say it already.
-    const mark = toneMark(node.tone);
-    if (mark) parent.appendChild(mark);
-    if (node.icon && node.icon !== TONE_ICONS[node.tone]) parent.appendChild(icon(ICONS[node.icon]));
+    if (TONE_ICONS[node.tone]) parent.appendChild(spokenTone(node.tone));
+    if (node.icon) parent.appendChild(icon(ICONS[node.icon]));
+  }
+
+  /* Those that follow each other share one outline. */
+  const isRow = (node) => ["item", "toggle", "slider", "choice", "disclosure"].includes(node.type);
+
+  /* How much room words take, in sp and on the safe side: a card is drawn before it is in the page,
+     and the stylesheet compares this with the width there is. */
+  const optionWidth = (option) => option.label.length * 8.5 + 20;
+  const lineWidth = (options) => options.reduce((sum, option) => sum + optionWidth(option), 0);
+
+  /* After how many options the second line begins if one is too narrow: where the wider of the two
+     lines is as narrow as it can be, and the first one the fuller. */
+  function splitOf(options) {
+    let best = options.length;
+    let least = Infinity;
+    for (let at = options.length - 1; at > 0; at -= 1) {
+      const widest = Math.max(lineWidth(options.slice(0, at)), lineWidth(options.slice(at)));
+      if (widest < least) [best, least] = [at, widest];
+    }
+    return best;
+  }
+
+  /* How many tiles may stand in a line, the most first: never so that the last line has only one. */
+  function tilesPerLine(count) {
+    const [most, fewer] = [4, 3, 2].filter((n) => n <= count && (n === count || count % n !== 1));
+    return [most || 1, fewer || most || 1];
+  }
+
+  /* How wide a tile has to be, in sp, so that none of its words is cut. */
+  function tileWidth(node) {
+    if (node.type !== "item" || node.children.some((child) => child.type !== "badge")) return 260;
+    const lead = node.icon || node.name !== null || TONE_ICONS[node.tone] ? 36 : 0;
+    const meta = node.meta ? node.meta.length * 7.5 + 12 : 0;
+    const badges = node.children.map((child) => child.text.length * 7.5 + 20);
+    const words = Math.max(node.title.length * 8.5 + meta, (node.subtitle || "").length * 7.5, ...badges);
+    return Math.min(260, Math.max(140, 32 + lead + words + (node.url ? 24 : 0)));
   }
 
   function runsInto(parent, runs) {
@@ -3654,6 +3697,10 @@
     const cardKey = turnId + "\n" + widgetId;
     const values = initialValues(card);
     const counts = [];
+    const countNodes = [];
+    walk(card.children, (node) => { if (node.type === "count") countNodes.push(node); });
+    // Above 0 while something is drawn that is in a row already, and so has no surface of its own.
+    let inRow = 0;
 
     const usable = (action) =>
       canRun(action) && (!superseded || action.type === "url");
@@ -3671,9 +3718,10 @@
     function showCounts() {
       if (counts.length === 0) return;
       const texts = countTexts(card, values);
-      counts.forEach(function (count, i) {
-        if (count.textContent !== texts[i]) count.textContent = texts[i];
-      });
+      for (const count of counts) {
+        const text = texts[countNodes.indexOf(count.node)];
+        if (count.shown.textContent !== text) count.shown.textContent = text;
+      }
     }
 
     function run(node) {
@@ -3786,12 +3834,86 @@
       return a;
     }
 
-    function drawItem(node, path, tag) {
-      const root = el(tag, "hc-item");
-      if (node.tone) root.dataset.tone = node.tone;
+    /* Nothing can be done with it any more. */
+    const isGone = (button) =>
+      (!button.action && locked) || (superseded && !(button.action && button.action.type === "url"));
+
+    /* The one button with the most weight. One in a row is about that row, not about the card. */
+    const filled = (function first(nodes) {
+      for (const node of nodes) {
+        const found = isRow(node) ? null
+          : node.type === "button" ? (node.tone === "accent" && node.action ? node : null)
+          : first(node.children);
+        if (found) return found;
+      }
+      return null;
+    })(card.children);
+
+    /* What stands at the end of a row, or below its words where it is too long for that. */
+    function metaOf(text) {
+      const meta = words("span", "hc-item-meta", text);
+      const fits = [11, 15, 24].findIndex((most) => text.length <= most);
+      meta.dataset.fits = ["always", "phone", "wide", "never"][fits === -1 ? 3 : fits];
+      return meta;
+    }
+
+    /* What an input held when its card was done with. */
+    function valueRow(row, node, text) {
+      const head = el("div", "hc-item-head");
+      head.appendChild(words("span", "hc-item-title", node.label));
+      const value = metaOf(text);
+      value.className += " hc-value";
+      value.dataset.control = node.name;
+      head.appendChild(value);
+      row.appendChild(head);
+    }
+
+    /* The badges that an item begins with stand below its subtitle. */
+    const isBadges = (node) =>
+      node.type === "badge" ||
+      (node.type === "row" && node.children.length > 0 && node.children.every((n) => n.type === "badge"));
+
+    function factsOf(node, className) {
+      const from = node.children.findIndex((child) => !isBadges(child));
+      const count = from === -1 ? node.children.length : from;
+      const badges = node.children.slice(0, count).flatMap((n) => (n.type === "badge" ? [n] : n.children));
+      if (badges.length === 0) return [0, null, badges];
+      const facts = el("span", "hc-facts" + (className || ""));
+      for (const badge of badges) facts.appendChild(drawBadge(badge));
+      return [count, facts, badges];
+    }
+
+    /* One of several short points in a row. A row in a row would be as tall as the one it is in. */
+    function drawPoint(row, node, facts) {
+      row.className += " hc-point";
+      if (node.tone) row.dataset.tone = node.tone;
+      const mark = node.icon ? ICONS[node.icon] : TONE_ICONS[node.tone];
+      if (mark) row.appendChild(icon(mark));
+      const main = el("div", "hc-point-main");
+      if (TONE_ICONS[node.tone]) main.appendChild(spokenTone(node.tone));
+      main.appendChild(words("span", "hc-point-title", node.title));
+      if (node.subtitle || node.meta) {
+        const more = el("span", "hc-point-more");
+        if (node.subtitle) more.appendChild(words("span", "", node.subtitle));
+        if (node.meta) more.appendChild(words("span", "", node.meta));
+        main.appendChild(more);
+      }
+      if (facts) main.appendChild(facts);
+      row.appendChild(main);
+    }
+
+    function drawItem(row, node, path, isLit) {
       const ticks = node.name !== null;
+      const [from, facts, badges] = factsOf(node, " hc-item-facts");
+      if (inRow > 0 && !ticks && !node.url && node.children.length === from) {
+        drawPoint(row, node, facts);
+        return;
+      }
+      row.className += isLit ? " hc-item hc-lit" : " hc-item";
+      if (node.tone) row.dataset.tone = node.tone;
       const head = el(ticks ? "label" : "div", "hc-item-head");
       const titleId = newId();
+      const mark = node.icon ? ICONS[node.icon] : TONE_ICONS[node.tone];
       if (ticks) {
         const box = el("input", "hc-check");
         box.type = "checkbox";
@@ -3804,18 +3926,17 @@
         });
         const target = el("span", "hc-target");
         target.appendChild(box);
-        head.appendChild(target);
-      }
-      // The box says it already.
-      if (node.icon && !(ticks && node.icon === "check")) {
         const lead = el("span", "hc-item-lead");
-        lead.appendChild(icon(ICONS[node.icon]));
+        lead.appendChild(target);
+        head.appendChild(lead);
+      } else if (mark) {
+        const lead = el("span", "hc-item-lead");
+        lead.appendChild(icon(mark));
         head.appendChild(lead);
       }
-      const main = el("span", "hc-item-main");
       const title = el("span", "hc-item-title");
       title.id = titleId;
-      if (TONE_ICONS[node.tone]) title.appendChild(el("span", "hc-spoken", (COPY[node.tone] || "") + ": "));
+      if (TONE_ICONS[node.tone]) title.appendChild(spokenTone(node.tone));
       if (node.url && !ticks) {
         const a = link("hc-item-link", node.url);
         a.dir = "auto";
@@ -3824,25 +3945,14 @@
       } else {
         title.appendChild(words("span", "", node.title));
       }
-      main.appendChild(title);
-      if (node.subtitle) main.appendChild(words("span", "hc-item-sub", node.subtitle));
-      head.appendChild(main);
-      // A short state that comes first stands at the end of the row, in every row at the same place.
-      const first = node.children[0];
-      const status = first && first.type === "badge" && first.text.length <= 24 ? first : null;
-      if (node.meta || status) {
-        const end = el("span", "hc-item-end");
-        if (node.meta) {
-          if (node.meta.length > 14) end.dataset.long = "";
-          end.appendChild(words("span", "hc-item-meta", node.meta));
-        }
-        if (status) end.appendChild(drawBadge(status));
-        head.appendChild(end);
+      head.appendChild(title);
+      if (node.subtitle) head.appendChild(words("span", "hc-item-sub", node.subtitle));
+      if (node.meta) head.appendChild(metaOf(node.meta));
+      if (facts) head.appendChild(facts);
+      // The box took the place of what shows the tone, and no badge says it.
+      if (ticks && TONE_ICONS[node.tone] && !badges.some((badge) => badge.tone === node.tone)) {
+        head.appendChild(icon(TONE_ICONS[node.tone], "hc-item-tone"));
       }
-      const from = status ? 1 : 0;
-      // Rows of three lines and more are aligned at the top. How many lines a text takes is not
-      // known here, and a row of two looks right either way.
-      if (node.children.length > from || (node.subtitle || "").length > 36) root.dataset.tall = "";
       if (node.url && ticks) {
         const a = link("hc-icon-btn", node.url);
         a.setAttribute("aria-labelledby", titleId);
@@ -3851,22 +3961,27 @@
       } else if (node.url) {
         head.appendChild(icon(OPEN, "hc-item-open"));
       }
-      root.appendChild(head);
-      if (node.children.length > from) {
-        const more = el("div", "hc-item-more");
-        drawInto(more, node.children, path, from);
-        root.appendChild(more);
+      row.appendChild(head);
+      const more = el("div", "hc-more");
+      inRow += 1;
+      drawInto(more, node.children, path, from);
+      inRow -= 1;
+      if (more.firstChild) {
+        row.dataset.more = "";
+        row.appendChild(more);
       }
-      return root;
     }
 
-    function drawButton(node) {
-      const isLink = node.action && node.action.type === "url";
+    /* `isAside` for all but the first button of a row. */
+    function drawButton(node, isAside) {
+      const isLink = Boolean(node.action) && node.action.type === "url";
       const button = isLink ? link("hc-btn", node.action.url) : el("button", "hc-btn");
       button.dataset.control = node.name;
-      if (node.tone) button.dataset.tone = node.tone;
-      if (isLink) button.dataset.link = "";
-      addToneAndIcon(button, node);
+      const isText = node !== filled && (isLink || isAside);
+      button.dataset.look = node === filled ? "filled" : isText ? "text" : "tonal";
+      if (node.tone === "bad") button.dataset.tone = "bad";
+      // Words alone are how a link looks in a card.
+      addToneAndIcon(button, isText && isLink ? Object.assign({}, node, { icon: null }) : node);
       button.appendChild(words("span", "hc-btn-label", node.label));
       if (isLink) return button;
       button.type = "button";
@@ -3881,7 +3996,11 @@
       return button;
     }
 
-    function drawToggle(node) {
+    function drawToggle(row, node) {
+      if (locked) {
+        valueRow(row, node, (values[node.name] ? TURN_COPY.yes : TURN_COPY.no) || "");
+        return;
+      }
       const root = el("label", "hc-toggle");
       root.appendChild(words("span", "hc-label", node.label));
       const box = el("input", "hc-switch");
@@ -3894,10 +4013,14 @@
         run(node);
       });
       root.appendChild(box);
-      return root;
+      row.appendChild(root);
     }
 
-    function drawSlider(node) {
+    function drawSlider(row, node) {
+      if (locked) {
+        valueRow(row, node, levelText(node, values[node.name]));
+        return;
+      }
       const root = el("div", "hc-slider");
       const id = newId();
       const label = words("label", "hc-label", node.label);
@@ -3914,11 +4037,24 @@
       input.step = String(node.step);
       input.value = String(values[node.name]);
       setUpInput(input, node);
+      // The places it can stand at, unless they are so many that they would be a pattern and no help.
+      const steps = (node.max - node.min) / node.step;
+      const marks = [];
+      for (let i = 0; Number.isInteger(steps) && steps >= 2 && steps <= 10 && i < steps; i += 1) {
+        const mark = el("span", "hc-mark");
+        mark.style.setProperty("--m", String(i / steps));
+        marks.push(mark);
+      }
       function show() {
         const at = Number(input.value);
         const share = node.max > node.min ? (at - node.min) / (node.max - node.min) : 0;
         const text = levelText(node, at);
         box.style.setProperty("--at", String(Math.min(1, Math.max(0, share))));
+        marks.forEach(function (mark, i) {
+          const place = node.min + i * node.step;
+          mark.hidden = place === at;
+          mark.className = "hc-mark" + (place < at ? " hc-mark-on" : "");
+        });
         output.textContent = text;
         input.setAttribute("aria-valuetext", text);
       }
@@ -3949,28 +4085,43 @@
       head.appendChild(output);
       box.appendChild(el("span", "hc-track hc-track-on"));
       box.appendChild(el("span", "hc-track hc-track-off"));
+      for (const mark of marks) box.appendChild(mark);
       box.appendChild(input);
       root.appendChild(head);
       root.appendChild(box);
       show();
-      return root;
+      row.appendChild(root);
     }
 
-    function drawChoice(node) {
+    function drawChoice(row, node) {
       const options = node.children.filter((child) => child.type === "option");
+      if (locked) {
+        const chosen = options.find((option) => option.value === values[node.name]);
+        valueRow(row, node, chosen ? chosen.label : "\u2013");
+        return;
+      }
+      const split = splitOf(options);
+      const widest = Math.max(lineWidth(options.slice(0, split)), lineWidth(options.slice(split)));
+      // Below this the words of a button take two lines in a narrow window.
+      if (options.length > 5 || widest > 560) {
+        drawMenu(row, node, options);
+        return;
+      }
       const root = el("div", "hc-choice");
       const label = words("div", "hc-label", node.label);
       label.id = newId();
       const group = el("div", "hc-options");
       group.setAttribute("role", "radiogroup");
       group.setAttribute("aria-labelledby", label.id);
-      // Buttons that are joined have to fit side by side in a narrow window too.
-      const width = options.reduce((sum, option) => sum + option.label.length * 9 + 34, 0);
-      group.dataset.look = options.length <= 4 && width <= 290 ? "joined" : "chips";
-      if (options.length > 24) group.dataset.long = "";
+      const line = el("div", "hc-options-line");
+      line.style.setProperty("--need", String(lineWidth(options)));
       const name = newId();
-      for (const option of options) {
+      options.forEach(function (option, i) {
+        // It takes a whole line if one line is too narrow for all, and no room at all otherwise.
+        if (i === split) line.appendChild(el("span", "hc-options-break"));
         const item = el("label", "hc-option");
+        item.style.setProperty("--w", String(optionWidth(option)));
+        item.style.setProperty("--line", String(lineWidth(i < split ? options.slice(0, split) : options.slice(split))));
         const radio = el("input", "hc-spoken");
         radio.type = "radio";
         radio.name = name;
@@ -3983,17 +4134,90 @@
           run(node);
         });
         item.appendChild(radio);
-        item.appendChild(icon(ICONS.check, "hc-option-check"));
         item.appendChild(words("span", "", option.label));
-        group.appendChild(item);
-      }
+        line.appendChild(item);
+      });
+      group.appendChild(line);
       root.appendChild(label);
       root.appendChild(group);
-      return root;
+      row.appendChild(root);
+    }
+
+    /* The row shows what is chosen, and the menu of the system lies over it unseen. */
+    function drawMenu(row, node, options) {
+      const root = el("label", "hc-menu");
+      root.appendChild(words("span", "hc-label", node.label));
+      const value = words("span", "hc-menu-value", "");
+      const select = el("select", "hc-select");
+      for (const option of options) {
+        const item = el("option", "", option.label);
+        item.value = option.value;
+        select.appendChild(item);
+      }
+      // Keys go through the choices of a closed menu, and each of them is a `change`. What the menu does
+      // waits until one of them is meant.
+      let byKey = false;
+      let isWaiting = false;
+      const show = function (held) {
+        const chosen = options.find((option) => option.value === held);
+        value.textContent = chosen ? chosen.label : "";
+      };
+      function putBack() {
+        isWaiting = false;
+        if (values[node.name] === undefined) select.selectedIndex = -1;
+        else select.value = values[node.name];
+        show(values[node.name]);
+      }
+      function settle() {
+        isWaiting = false;
+        if (select.value === values[node.name]) return;
+        changed(node, select.value);
+        run(node);
+      }
+      putBack();
+      select.hcPutBack = () => { if (isWaiting) putBack(); };
+      // An open menu says nothing about a choice that it holds already, so it begins with the last one made.
+      function opens() {
+        byKey = false;
+        select.hcPutBack();
+      }
+      setUpInput(select, node);
+      select.addEventListener("keydown", function (ev) {
+        if (isWaiting && ev.key === "Enter") {
+          ev.preventDefault();
+          settle();
+        } else if (ev.key === "Enter" || ev.key === " ") opens();
+        else {
+          byKey = true;
+          if (ev.key === "Escape") select.hcPutBack();
+        }
+      });
+      select.addEventListener("pointerdown", opens);
+      select.addEventListener("change", function () {
+        // The menu stays open when the row is locked, and what is chosen then cannot be done.
+        if (select.disabled) return putBack();
+        show(select.value);
+        if (byKey && node.action) isWaiting = true;
+        else settle();
+      });
+      // The menu keeps the focus of the page when another window is in front. That is no decision.
+      select.addEventListener("blur", () => { if (isWaiting && document.activeElement !== select) settle(); });
+      root.appendChild(value);
+      root.appendChild(icon(UNFOLD));
+      root.appendChild(select);
+      row.appendChild(root);
     }
 
     function drawField(node) {
       const root = el("div", "hc-field");
+      if (locked) {
+        root.dataset.locked = "";
+        root.appendChild(words("span", "hc-field-was", node.label));
+        const was = words("span", "hc-value", values[node.name] || "\u2013");
+        was.dataset.control = node.name;
+        root.appendChild(was);
+        return root;
+      }
       const id = newId();
       const input = el("input", "hc-input");
       input.id = id;
@@ -4011,6 +4235,13 @@
       if (node.label.length > 32) root.dataset.long = "";
       root.appendChild(input);
       root.appendChild(label);
+      // The line around it, open where the label stands: what is behind it can be anything.
+      const outline = el("fieldset", "hc-outline");
+      outline.setAttribute("aria-hidden", "true");
+      const gap = el("legend");
+      gap.dataset.label = node.label;
+      outline.appendChild(gap);
+      root.appendChild(outline);
       if (node.action) {
         const submit = function () {
           if (input.value.trim()) run(node);
@@ -4021,12 +4252,11 @@
           ev.preventDefault();
           submit();
         });
-        const send = el("button", "hc-icon-btn");
+        const send = el("button", "hc-btn hc-field-send", COPY.send || "");
         send.type = "button";
-        send.setAttribute("aria-label", COPY.send || "");
+        send.dataset.look = "text";
         send.disabled = input.disabled;
         setUpAction(send, node.action, keyOf(turnId, widgetId, node.name));
-        send.appendChild(icon(SEND));
         send.addEventListener("click", submit);
         root.appendChild(send);
       }
@@ -4036,6 +4266,7 @@
     function drawProgress(node) {
       const root = el("div", "hc-progress");
       const share = node.max > 0 ? Math.min(1, node.value / node.max) : 0;
+      if (share === 0) root.dataset.empty = "";
       const bar = el("div", "hc-progress-bar");
       bar.setAttribute("role", "progressbar");
       bar.setAttribute("aria-valuemin", "0");
@@ -4105,22 +4336,25 @@
       return root;
     }
 
-    function drawDisclosure(node, path) {
+    function drawDisclosure(row, node, path) {
+      row.className += " hc-fold";
       const root = el("details", "hc-disclosure");
       const kept = state.open.get(path);
       root.open = kept === undefined ? node.open : kept;
       const head = el("summary", "hc-summary");
+      head.appendChild(words("span", "hc-label", node.title));
       head.appendChild(icon(CHEVRON, "hc-chevron"));
-      head.appendChild(words("span", "", node.title));
-      const body = el("div", "hc-stack hc-disclosure-body");
+      const body = el("div", "hc-fold-body hc-more");
+      inRow += 1;
       drawInto(body, node.children, path);
+      inRow -= 1;
       root.appendChild(head);
       root.appendChild(body);
       root.addEventListener("toggle", function () {
         if (root.open === node.open) state.open.delete(path);
         else state.open.set(path, root.open);
       });
-      return root;
+      row.appendChild(root);
     }
 
     function drawText(node) {
@@ -4135,6 +4369,7 @@
     function drawBadge(node) {
       const root = el("span", "hc-badge");
       if (node.tone) root.dataset.tone = node.tone;
+      if (!node.tone && !node.icon) root.dataset.plain = "";
       addToneAndIcon(root, node);
       root.appendChild(words("span", "", node.text));
       return root;
@@ -4142,54 +4377,38 @@
 
     function drawSection(node, path) {
       const root = el("section", "hc-section hc-stack");
-      if (node.title) {
-        const title = words("h4", "hc-section-title", node.title);
+      // A count says something about the heading, so it stands beside it.
+      const count = node.children.findIndex((child) => child.type === "count");
+      if (node.title || count !== -1) {
+        const title = words("h4", "hc-section-title", node.title || "");
         title.id = newId();
         root.setAttribute("aria-labelledby", title.id);
         const head = el("div", "hc-section-head");
         head.appendChild(title);
+        if (count !== -1) head.appendChild(draw(node.children[count], ""));
         root.appendChild(head);
-        // A count that comes first says something about the heading, so it stands beside it.
-        if (node.children.length > 0 && node.children[0].type === "count") {
-          head.appendChild(draw(node.children[0], path + ".0"));
-          drawInto(root, node.children, path, 1);
-          return root;
-        }
       }
-      drawInto(root, node.children, path);
+      drawInto(root, node.children, path, 0, count);
       return root;
     }
 
-    /* Whether all that can be done with a row is one button, and nothing but what is folded away
-       stands beside it. */
-    function endsInButton(item) {
-      const rest = item.children.filter((child) => child.type !== "badge" && child.type !== "disclosure");
-      return rest.length === 1 && rest[0].type === "button";
-    }
-
-    function drawList(node, path) {
-      const root = el("ul", "hc-list");
-      // Where there is room the button stands at the end of the row: in every row that has one, or in none.
-      const acting = node.children.filter(
-        (child) => child.type === "item" && child.children.some((inner) => inner.type === "button")
-      );
-      if (acting.length > 0 && acting.every(endsInButton)) root.dataset.ends = "button";
+    function drawGrid(node, path) {
+      const root = el("div", "hc-grid");
+      const cells = el("div", "hc-cells");
+      // Below each other they are the rows of one list.
+      const joins = (child) => isRow(child) && !isLit(child);
       node.children.forEach(function (child, i) {
-        const at = path + "." + i;
-        if (child.type === "item") {
-          root.appendChild(drawItem(child, at, "li"));
-          return;
-        }
-        const li = el("li", "hc-list-other hc-stack");
-        drawInto(li, [child], at);
-        if (li.firstChild) root.appendChild(li);
+        const cell = el("div", "hc-cell hc-stack");
+        drawInto(cell, [child], path, 0, -1, i);
+        if (!cell.firstChild) return;
+        if (joins(child) && i > 0 && joins(node.children[i - 1])) cell.dataset.joins = "";
+        cells.appendChild(cell);
       });
-      return root;
-    }
-
-    function drawBox(className, node, path) {
-      const root = el("div", className);
-      drawInto(root, node.children, path);
+      const [most, fewer] = tilesPerLine(cells.childNodes.length);
+      cells.style.setProperty("--most", String(most));
+      cells.style.setProperty("--fewer", String(fewer));
+      cells.style.setProperty("--need", String(Math.max(140, ...node.children.map(tileWidth))));
+      root.appendChild(cells);
       return root;
     }
 
@@ -4197,20 +4416,10 @@
       switch (node.type) {
         case "section":
           return drawSection(node, path);
-        case "row":
-          return drawBox("hc-row", node, path);
         case "grid":
-          return drawBox("hc-grid", node, path);
-        case "list":
-          return drawList(node, path);
-        case "item":
-          return drawItem(node, path, "div");
-        case "disclosure":
-          return drawDisclosure(node, path);
+          return drawGrid(node, path);
         case "text":
           return drawText(node);
-        case "badge":
-          return drawBadge(node);
         case "code":
           return drawCode(node);
         case "diff":
@@ -4223,20 +4432,9 @@
           return el("hr", "hc-divider");
         case "count": {
           const count = words("span", "hc-count", "");
-          counts.push(count);
+          counts.push({ node: node, shown: count });
           return count;
         }
-        case "button":
-          return drawButton(node);
-        case "toggle":
-          return drawToggle(node);
-        case "slider":
-          return drawSlider(node);
-        case "choice":
-          return drawChoice(node);
-        case "option":
-          // Only a choice can offer it.
-          return words("span", "hc-badge", node.label);
         case "field":
           return drawField(node);
         default:
@@ -4244,14 +4442,69 @@
       }
     }
 
-    function drawInto(parent, nodes, path, from) {
-      nodes.forEach(function (node, i) {
-        if (i < (from || 0)) return;
-        const at = path + "." + i;
-        const drawn = draw(node, at);
-        if (drawn) parent.appendChild(drawn);
-        else drawInto(parent, node.children, at);
-      });
+    function drawRow(tag, node, path, lit) {
+      const row = el(tag, "hc-seg");
+      if (node.type === "item") drawItem(row, node, path, lit);
+      else if (node.type === "toggle") drawToggle(row, node);
+      else if (node.type === "slider") drawSlider(row, node);
+      else if (node.type === "choice") drawChoice(row, node);
+      else drawDisclosure(row, node, path);
+      return row;
+    }
+
+    /* The one thing to look at first has a surface in the color of the accent. In a list it is one of many. */
+    const isLit = (node) => node.type === "item" && node.tone === "accent" && node.name === null && inRow === 0;
+
+    /* Rows, buttons and badges that follow each other are one group. `skipped` is drawn elsewhere,
+       and `at` is where the first of `nodes` stands in its parent. */
+    function drawInto(parent, nodes, path, from, skipped, at) {
+      let group = null;
+      let kind = "";
+      const close = () => { kind = ""; };
+      function add(name, tag, className, make) {
+        if (kind !== name) {
+          group = parent.appendChild(el(tag, className));
+          kind = name;
+        }
+        group.appendChild(make(group.childNodes.length));
+      }
+      (function go(list, base, first, isList) {
+        list.forEach(function (node, i) {
+          if (i < first || (list === nodes && i === skipped)) return;
+          const here = base + "." + (list === nodes && at !== undefined ? at : i);
+          if (isRow(node)) {
+            const lit = !isList && isLit(node);
+            if (lit) close();
+            add("rows", isList ? "ul" : "div", "hc-rows", () => drawRow(isList ? "li" : "div", node, here, lit));
+            if (lit) close();
+          } else if (node.type === "button") {
+            if (!isGone(node)) add("buttons", "div", "hc-buttons", (n) => drawButton(node, inRow > 0 && n > 0));
+          } else if (node.type === "badge") {
+            add("facts", "div", "hc-facts", () => drawBadge(node));
+          } else if (node.type === "list") {
+            close();
+            go(node.children, here, 0, true);
+            close();
+          } else if (node.type === "row") {
+            // The buttons of a row are a line of their own.
+            if (kind !== "rows") close();
+            go(node.children, here, 0, isList);
+            if (kind !== "rows") close();
+          } else if (node.type === "option") {
+            // Only a choice can offer it.
+            close();
+            parent.appendChild(words("span", "hc-text hc-text-body", node.label));
+          } else {
+            const drawn = draw(node, here);
+            if (drawn) {
+              close();
+              parent.appendChild(drawn);
+            } else {
+              go(node.children, here, 0, isList);
+            }
+          }
+        });
+      })(nodes, path, from || 0, false);
     }
 
     if (locked) state.touched.clear();
@@ -4285,37 +4538,42 @@
     heading.appendChild(title);
     if (card.subtitle) heading.appendChild(words("p", "hc-card-sub", card.subtitle));
     header.appendChild(heading);
-    // A count that the card begins with says something about its title, like one of a section.
-    const counted = card.children.length > 0 && card.children[0].type === "count";
-    if (counted) header.appendChild(draw(card.children[0], ".0"));
+    // A count of the whole card stands beside its title, like one of a section.
+    const count = card.children.findIndex((child) => child.type === "count");
+    if (count !== -1) header.appendChild(draw(card.children[count], ""));
     if (superseded || isDone) {
-      const chip = el("span", "hc-badge hc-card-state");
-      chip.appendChild(icon(isDone ? ICONS.check : ICONS.clock));
+      const chip = el("span", "hc-card-state");
+      chip.appendChild(icon(isDone ? ICONS.check : HISTORY));
       chip.appendChild(el("span", "", (isDone ? COPY.done : COPY.superseded) || ""));
       header.appendChild(chip);
     }
-    root.appendChild(header);
 
     const body = el("div", "hc-card-body hc-stack");
-    const first = card.children[0];
-    // One section that is no list is what the card is about: its title is the headline then, and the
-    // card's own is the small line above, with a picture beside it or without.
-    const last = card.children[card.children.length - 1];
-    const hero = Boolean(last) && last.type === "section" && Boolean(last.title) &&
-      !last.children.some((child) => child.type === "list") &&
-      (card.children.length === 1 || (card.children.length === 2 && first.type === "image"));
+    // A card about one thing: a picture if there is one, and one part whose title is the larger one.
+    // The card's own title is the small line above that.
+    const pictures = card.children.findIndex((child) => child.type !== "image");
+    const part = pictures !== -1 && card.children.length === pictures + 1 ? card.children[pictures] : null;
+    const hero = Boolean(part) && part.type === "section" && Boolean(part.title) && !card.subtitle &&
+      part.children.every((child) => ["text", "row", "button", "badge"].includes(child.type));
     if (hero) root.dataset.look = "hero";
+    const first = card.children[0];
     if (card.children.length > 1 && first.type === "image" && first.url && first.aspect !== "wide") {
       // A picture that the card opens with stands beside the rest where there is room.
       const beside = el("div", "hc-beside");
       const rest = el("div", "hc-stack");
       if (hero) rest.appendChild(header);
+      else root.appendChild(header);
       beside.appendChild(draw(first, ".0"));
-      drawInto(rest, card.children, "", 1);
+      drawInto(rest, card.children, "", 1, count);
       beside.appendChild(rest);
       body.appendChild(beside);
+    } else if (hero) {
+      drawInto(body, card.children.slice(0, pictures), "");
+      body.appendChild(header);
+      drawInto(body, card.children, "", pictures);
     } else {
-      drawInto(body, card.children, "", counted ? 1 : 0);
+      root.appendChild(header);
+      drawInto(body, card.children, "", 0, count);
     }
     if (card.cut) body.appendChild(el("p", "hc-text hc-text-note", COPY.cut || ""));
     if (body.firstChild) root.appendChild(body);
@@ -4583,6 +4841,8 @@
       input.toggleAttribute("checked", inputs[i].checked);
       if (inputs[i].type !== "checkbox") input.setAttribute("value", inputs[i].value);
     });
+    const options = card.querySelectorAll("option");
+    copy.querySelectorAll("option").forEach((option, i) => option.toggleAttribute("selected", options[i].selected));
     return copy;
   }
 

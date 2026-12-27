@@ -1,5 +1,4 @@
 {
-  "divergence": "canvas.js fails the second ask, takes the start for a third card, and lets the first ask run for good.",
   "note": "The error does not say which ask it is about. The first of the two fails until its start shows that it was the other.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": [

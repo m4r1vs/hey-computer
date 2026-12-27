@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
@@ -26,8 +25,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.ui.main.SetupLoadingIndicator
 import io.github.m4r1vs.heycomputer.widget.Access
@@ -45,13 +47,8 @@ internal fun CardButtons(buttons: List<CardNode.Button>, isSmall: Boolean, isOnS
     val card = LocalCard.current
     val shown = buttons.filter { card.accessTo(it.action) != Access.GONE }
     if (shown.isEmpty()) return
-    val height = if (isSmall) 32.dp else 40.dp
-    val padding = ButtonDefaults.contentPaddingFor(height).calculateStartPadding(LocalLayoutDirection.current)
-    val startsWithWords = weightOf(shown.first(), false, card.filled) == ButtonWeight.TEXT
     // The touch targets are 48 dp high and keep the lines apart, unless large text fills them.
     FlowRow(
-        // Words without a container begin where the text above them does.
-        Modifier.offset(x = if (startsWithWords) -padding else 0.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(if (LocalCardRoom.current.fontScale > 1.3f) 8.dp else 0.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
@@ -59,6 +56,15 @@ internal fun CardButtons(buttons: List<CardNode.Button>, isSmall: Boolean, isOnS
         shown.forEachIndexed { index, button ->
             CardButton(button, isSmall, weightOf(button, isSmall && index > 0, card.filled), isOnSelected)
         }
+    }
+}
+
+/** Words without a container begin where the text above them does, in whichever line they are the first. */
+private fun Modifier.startingWithWords(padding: Dp) = layout { measurable, constraints ->
+    val button = measurable.measure(constraints)
+    layout(button.width, button.height) {
+        val isFirst = coordinates?.positionInParent()?.x == 0f
+        button.placeRelative(if (isFirst) -padding.roundToPx() else 0, 0)
     }
 }
 
@@ -85,10 +91,14 @@ private fun CardButton(button: CardNode.Button, isSmall: Boolean, weight: Button
         isLate = isWorking
     }
     val colors = colorsOf(weight, button.tone, isOnSelected)
+    val padding = ButtonDefaults.contentPaddingFor(height, hasStartIcon = icon != null || isLate)
+    val start = padding.calculateStartPadding(LocalLayoutDirection.current)
     Button(
         onClick = { card.run(button) },
         shapes = ButtonDefaults.shapesFor(height),
-        modifier = Modifier.heightIn(min = height),
+        modifier = Modifier
+            .then(if (weight == ButtonWeight.TEXT) Modifier.startingWithWords(start) else Modifier)
+            .heightIn(min = height),
         enabled = card.isReady(button),
         // It is not out of reach but at work.
         colors = if (isWorking) {
@@ -96,7 +106,7 @@ private fun CardButton(button: CardNode.Button, isSmall: Boolean, weight: Button
         } else {
             colors
         },
-        contentPadding = ButtonDefaults.contentPaddingFor(height, hasStartIcon = icon != null || isLate),
+        contentPadding = padding,
     ) {
         if (icon != null || isLate) {
             val size = Modifier.size(ButtonDefaults.iconSizeFor(height))

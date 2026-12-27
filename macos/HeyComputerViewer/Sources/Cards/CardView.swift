@@ -3,12 +3,14 @@ import SwiftUI
 import ViewerShared
 
 /// One card. It is as high as it needs to be for the width it is given, and takes
-/// its accent from `.tint`.
+/// its accent from `cardAccent`.
 public struct CardView: View {
     private let card: Card
     private let plan: CardPlan
     private let context: CardScope
     private let copy: SharedCopy.Card
+    /// What the card begins with, or its cover.
+    @State private var picture: CardPicture?
 
     /// `image` gives the picture at an address. Without one, a card shows a symbol in
     /// its place.
@@ -29,6 +31,7 @@ public struct CardView: View {
             standing: CardStanding(isActive: card.isActive, isSuperseded: isSuperseded),
             abilities: abilities, prominent: plan.prominent, image: image, perform: perform
         )
+        _picture = State(initialValue: plan.picture.flatMap { CardPicture(known: $0.url, $0.size) })
     }
 
     public var body: some View {
@@ -41,50 +44,66 @@ public struct CardView: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 14) { inside }
-            .padding(16)
+        VStack(alignment: .leading, spacing: 0) { inside }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quinary, in: .rect(cornerRadius: 12))
+            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil, seed: card.title) }
+            .task(id: plan.picture?.url) {
+                let wanted = plan.picture
+                picture = wanted.flatMap { CardPicture(known: $0.url, $0.size) }
+                guard let wanted, let image = await context.picture(wanted.url, wanted.size) else { return }
+                let loaded = await CardPicture(image, of: wanted.url)
+                if !Task.isCancelled { picture = loaded }
+            }
     }
 
     @ViewBuilder private var inside: some View {
-        if let headline = plan.headline {
-            HeadlineLayout {
-                if let image = headline.image {
-                    ImageView(url: image.url, alt: image.alt).layoutValue(key: IsCover.self, value: true)
+        if let hero = plan.hero {
+            PictureButton(url: hero.url, alt: hero.alt, image: picture?.image) {
+                HeroSpace {
+                    if picture?.image == nil { Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary) }
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Text(card.title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        standing
-                    }
-                    Text(headline.title).font(.title2.weight(.semibold))
-                    if let note = headline.note { Text(note).foregroundStyle(.secondary) }
-                    if let subtitle = card.subtitle { Text(subtitle).font(.callout).foregroundStyle(.secondary) }
-                }
-                VStack(alignment: .leading, spacing: 12) { BlocksView(blocks: plan.blocks) }
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else {
-            header
-            BlocksView(blocks: plan.blocks, isTop: true)
         }
-        if let problem = context.input.problem {
-            Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tone.bad.textColor ?? .red).font(.callout)
+        VStack(alignment: .leading, spacing: 16) {
+            if let headline = plan.headline {
+                HeadlineLayout {
+                    if let image = headline.image {
+                        ImageView(url: image.url, alt: image.alt, isCover: true).layoutValue(key: IsCover.self, value: true)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(card.title).font(.subheadline.weight(.medium)).foregroundStyle(.smallPrint)
+                            Spacer(minLength: 0)
+                            standing
+                        }
+                        Text(headline.title).font(.title.weight(.semibold))
+                        if let note = headline.note { Text(note).font(.title3).foregroundStyle(.smallPrint) }
+                        if let subtitle = card.subtitle { Text(subtitle).font(.callout).foregroundStyle(.smallPrint) }
+                    }
+                    BlocksView(blocks: plan.blocks)
+                }
+            } else {
+                header
+                if !plan.blocks.isEmpty { BlocksView(blocks: plan.blocks) }
+            }
+            if let problem = context.input.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tone.bad.textColor ?? .red).font(.callout)
+            }
         }
+        .padding(CardMetrics.padding)
+        .padding(.top, plan.hero == nil ? 2 : -CardMetrics.padding)
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(card.title).font(.title3.weight(.semibold))
+                Text(card.title).font(.title2.weight(.semibold))
                 Spacer(minLength: 0)
                 standing
                 if let count = plan.count { CountView(count: count) }
             }
             if let subtitle = card.subtitle {
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                Text(subtitle).foregroundStyle(.smallPrint)
             }
         }
     }
@@ -162,7 +181,14 @@ extension EnvironmentValues {
 extension View {
     /// Short and beside the point: a time, a count, a state.
     func cardMeta() -> some View {
-        font(.callout).monospacedDigit().foregroundStyle(.secondary)
+        font(.callout).monospacedDigit().foregroundStyle(.smallPrint)
+    }
+}
+
+private extension CardPlan {
+    /// The one that gives the card its colors.
+    var picture: (url: String, size: PictureSize)? {
+        hero.map { ($0.url, .hero) } ?? headline?.image.map { ($0.url, .cover) }
     }
 }
 

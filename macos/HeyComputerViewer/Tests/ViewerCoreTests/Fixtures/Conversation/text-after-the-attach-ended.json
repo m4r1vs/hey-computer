@@ -1,6 +1,5 @@
 {
-  "divergence": "canvas.js begins a second card for turn 58, without its prompt.",
-  "note": "A flaw that the reducer shares with canvas.js: text for a turn that is shown but not live begins another turn of that id.",
+  "note": "A flaw: text for a turn that is shown but not live begins another turn of that id.",
   "events": [
     {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "activeConversationId": 12, "turns": [
       {"id": "12", "turnId": 12, "conversationId": 12, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "badge": "default", "profile": "", "lane": "thread", "origin": "typed", "status": "completed", "createdAt": "2026-03-02 09:14", "wordCount": 3, "markdown": "Two before noon.", "html": "<p>Two before noon.</p>"},

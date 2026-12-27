@@ -79,6 +79,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let empty: String
         public let unconfigured: String
         public let networkError: String
+        /// The connection broke off before anything said whether a message was taken.
+        public let mayHaveArrived: String
         public let unknown: String
     }
 
@@ -115,6 +117,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         /// Above what the reader has changed, when that goes into the composer.
         public let changes: String
         public let cut: String
+        /// Below the title of a card that this app has nothing to draw of.
+        public let unavailable: String
     }
 
     public let brand: Brand
@@ -218,6 +222,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             empty: "No answer",
             unconfigured: "Automation is not set up",
             networkError: "Network error",
+            mayHaveArrived: "Connection lost. Your message may have arrived.",
             unknown: "Request failed"
         ),
         status: Status(
@@ -245,7 +250,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             bad: "Problem",
             send: "Send",
             changes: "Changes on the card:",
-            cut: "The rest of this card is too large to show."
+            cut: "The rest of this card is too large to show.",
+            unavailable: "This card cannot be shown here."
         )
     )
 }

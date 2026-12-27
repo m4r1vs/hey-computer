@@ -26,7 +26,11 @@ internal sealed interface CardBlock {
     data class Rows(val rows: List<CardRow>) : CardBlock
 
     /** The one thing to see first, on a surface of its own. */
-    data class Highlight(val row: CardRow.Entry) : CardBlock
+    data class Highlight(val row: CardRow.Entry) : CardBlock {
+        /** It says something in large words of its own. Otherwise it is a row like the others, in another color. */
+        val isStatement: Boolean
+            get() = row.body.any { ((it as? CardBlock.Single)?.node as? CardNode.Text)?.role == TextRole.LEAD }
+    }
 
     /** Beside each other where there is room, see [columnsFor]. */
     data class Cells(val cells: List<List<CardBlock>>) : CardBlock
@@ -272,15 +276,28 @@ private const val WIDE_ROW = 480f
 
 private fun CardRoom.fits(text: String, share: Float) = text.length * 7.5f * fontScale <= width * share
 
-internal enum class ChoiceLook { BUTTONS, LIST, MENU }
+/**
+ * The options of a choice as lines of connected buttons: one line, or two if the words need it. Null if it has to be
+ * a menu.
+ */
+internal fun CardRoom.linesOf(options: List<CardNode.Option>): List<List<CardNode.Option>>? {
+    if (options.size !in 1..5) return null
+    val room = inside(ROW_PADDING).width
+    val splits = listOf(listOf(options)) +
+        // The fuller line first, if it is the same otherwise.
+        (options.size - 1 downTo 1).map { listOf(options.take(it), options.drop(it)) }
+            .sortedBy { lines -> lines.maxOf { needOf(it) } }
+    return splits.firstOrNull { lines -> lines.all { needOf(it) <= room } }
+}
 
-internal fun CardRoom.lookOf(options: List<CardNode.Option>): ChoiceLook {
-    val each = inside(ROW_PADDING).width / options.size.coerceAtLeast(1)
-    return when {
-        options.size in 2..4 && options.all { it.label.length * 8.5f * fontScale + 20f <= each } -> ChoiceLook.BUTTONS
-        options.size <= 5 -> ChoiceLook.LIST
-        else -> ChoiceLook.MENU
-    }
+private fun CardRoom.needOf(line: List<CardNode.Option>) = line.sumOf { widthOf(it).toDouble() }
+
+private fun CardRoom.widthOf(option: CardNode.Option) = option.label.length * 8.5f * fontScale + 20f
+
+/** How a [line] shares the width: the same for each if the words allow it. */
+internal fun CardRoom.sharesOf(line: List<CardNode.Option>): List<Float> {
+    val each = inside(ROW_PADDING).width / line.size
+    return if (line.all { widthOf(it) <= each }) line.map { 1f } else line.map(::widthOf)
 }
 
 /** The nearest value the slider can have. */

@@ -1,0 +1,350 @@
+{
+  "about": "Shown right after a planning meeting ends, combining recorded decisions, live checkable action items with a counter, milestone progress, and a folded recap draft ready to send.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "children": [
+            {
+              "icon": "clock",
+              "text": "45 min",
+              "type": "badge"
+            },
+            {
+              "icon": "person",
+              "text": "3 attendees",
+              "type": "badge"
+            },
+            {
+              "icon": "check",
+              "text": "On track",
+              "tone": "good",
+              "type": "badge"
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "role": "lead",
+          "text": "Aligned on keeping proration on the server and pushing self-serve seat downgrades to milestone 6.",
+          "type": "text"
+        },
+        {
+          "label": "5 of 8 milestones complete",
+          "max": 8,
+          "type": "progress",
+          "value": 5
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "check",
+                  "subtitle": "Client renders preview only, avoiding rounding drift",
+                  "title": "Server-side proration stays authoritative",
+                  "tone": "good",
+                  "type": "item"
+                },
+                {
+                  "icon": "calendar",
+                  "subtitle": "Keeps Q3 invoice launch scope under two weeks",
+                  "title": "Defer seat downgrades to milestone 6",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Decisions",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "label": "Done",
+              "of": "todo",
+              "type": "count"
+            },
+            {
+              "children": [
+                {
+                  "checked": true,
+                  "icon": "task",
+                  "meta": "Today",
+                  "name": "todo.0",
+                  "subtitle": "Omar Haddad",
+                  "title": "Publish updated invoice webhook schema",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "icon": "task",
+                  "meta": "Tue",
+                  "name": "todo.1",
+                  "subtitle": "Priya Nair",
+                  "title": "Add proration preview endpoint",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "icon": "task",
+                  "meta": "Wed",
+                  "name": "todo.2",
+                  "subtitle": "Hannah Lind",
+                  "title": "Review VAT edge cases with finance",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "icon": "mail",
+                  "meta": "Thu",
+                  "name": "todo.3",
+                  "subtitle": "You",
+                  "title": "Send customer migration FAQ draft",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Action items",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "label": "Destination",
+              "name": "recap.channel",
+              "type": "field",
+              "value": "#billing-redesign"
+            },
+            {
+              "role": "quote",
+              "text": "Quick recap from today's sync: server-side proration remains the source of truth, and self-serve seat downgrades move to milestone 6. Omar's webhook schema is live; next up are Priya's preview endpoint (Tue), Hannah's VAT check (Wed), and the migration FAQ (Thu).",
+              "type": "text"
+            }
+          ],
+          "open": false,
+          "title": "Draft recap message",
+          "type": "disclosure"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Save the checked action items and post the recap message to the selected destination.",
+                "type": "submit"
+              },
+              "icon": "mail",
+              "label": "Save tasks and post recap",
+              "name": "act.send_recap",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Update the billing sync recap before posting: ",
+                "type": "compose"
+              },
+              "icon": "chat",
+              "label": "Revise recap",
+              "name": "act.edit_recap",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Propose a 30-minute follow-up slot next Thursday afternoon with Hannah Lind, Omar Haddad, and Priya Nair.",
+                "type": "prompt"
+              },
+              "icon": "calendar",
+              "label": "Book next sync",
+              "name": "act.book_next",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "Thu 14:00–14:45 · Hannah Lind, Omar Haddad, Priya Nair"
+    },
+    "kind": "card",
+    "title": "Q3 billing redesign sync"
+  },
+  "values": {
+    "recap.channel": "#billing-redesign",
+    "todo.0": true,
+    "todo.1": false,
+    "todo.2": false,
+    "todo.3": false
+  },
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "icon": "clock",
+            "text": "45 min",
+            "type": "badge"
+          },
+          {
+            "icon": "person",
+            "text": "3 attendees",
+            "type": "badge"
+          },
+          {
+            "icon": "check",
+            "text": "On track",
+            "tone": "good",
+            "type": "badge"
+          }
+        ],
+        "type": "row"
+      },
+      {
+        "role": "lead",
+        "text": "Aligned on keeping proration on the server and pushing self-serve seat downgrades to milestone 6.",
+        "type": "text"
+      },
+      {
+        "label": "5 of 8 milestones complete",
+        "max": 8,
+        "type": "progress",
+        "value": 5
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "check",
+                "subtitle": "Client renders preview only, avoiding rounding drift",
+                "title": "Server-side proration stays authoritative",
+                "tone": "good",
+                "type": "item"
+              },
+              {
+                "icon": "calendar",
+                "subtitle": "Keeps Q3 invoice launch scope under two weeks",
+                "title": "Defer seat downgrades to milestone 6",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Decisions",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "Done",
+            "of": "todo",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "icon": "task",
+                "meta": "Today",
+                "name": "todo.0",
+                "subtitle": "Omar Haddad",
+                "title": "Publish updated invoice webhook schema",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "icon": "task",
+                "meta": "Tue",
+                "name": "todo.1",
+                "subtitle": "Priya Nair",
+                "title": "Add proration preview endpoint",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "icon": "task",
+                "meta": "Wed",
+                "name": "todo.2",
+                "subtitle": "Hannah Lind",
+                "title": "Review VAT edge cases with finance",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "icon": "mail",
+                "meta": "Thu",
+                "name": "todo.3",
+                "subtitle": "You",
+                "title": "Send customer migration FAQ draft",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Action items",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "Destination",
+            "name": "recap.channel",
+            "type": "field",
+            "value": "#billing-redesign"
+          },
+          {
+            "role": "quote",
+            "text": "Quick recap from today's sync: server-side proration remains the source of truth, and self-serve seat downgrades move to milestone 6. Omar's webhook schema is live; next up are Priya's preview endpoint (Tue), Hannah's VAT check (Wed), and the migration FAQ (Thu).",
+            "type": "text"
+          }
+        ],
+        "title": "Draft recap message",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Save the checked action items and post the recap message to the selected destination.",
+              "type": "submit"
+            },
+            "icon": "mail",
+            "label": "Save tasks and post recap",
+            "name": "act.send_recap",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Update the billing sync recap before posting:",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Revise recap",
+            "name": "act.edit_recap",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Propose a 30-minute follow-up slot next Thursday afternoon with Hannah Lind, Omar Haddad, and Priya Nair.",
+              "type": "prompt"
+            },
+            "icon": "calendar",
+            "label": "Book next sync",
+            "name": "act.book_next",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Thu 14:00–14:45 · Hannah Lind, Omar Haddad, Priya Nair",
+    "title": "Q3 billing redesign sync"
+  }
+}

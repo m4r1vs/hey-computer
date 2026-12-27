@@ -4,7 +4,7 @@
       {"id": "12", "turnId": 12, "conversationId": 12, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "badge": "default", "profile": "", "lane": "thread", "origin": "typed", "status": "completed", "createdAt": "2026-03-02 09:14", "wordCount": 3, "markdown": "Two before noon.", "html": "<p>Two before noon.</p>"},
       {"id": "57", "turnId": 57, "conversationId": 12, "prompt": "And tomorrow?", "hidePrompt": false, "badge": "default", "profile": "", "lane": "thread", "origin": "typed", "status": "completed", "createdAt": "2026-03-02 09:20", "wordCount": 2, "markdown": "Three more.", "html": "<p>Three more.</p>"}
     ]}, "activatedDayPlanDates": [], "activeTurnId": 57},
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."}
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."}
   ],
   "expect": {
     "items": []

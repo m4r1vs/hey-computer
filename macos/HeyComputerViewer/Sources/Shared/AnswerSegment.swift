@@ -23,9 +23,15 @@ public enum AnswerSegment: Equatable, Sendable {
         public var headings: [Heading]
     }
 
+    /// For HTML that did not come in parts. `text` is what a reader sees of it.
+    public static func whole(_ html: String, text: String, widgets: [String]) -> [AnswerSegment] {
+        let cards = widgets.map { AnswerSegment.card(id: "c:\($0)", widgetID: $0) }
+        guard !html.isEmpty else { return cards }
+        return [.markdown(Markdown(id: "m0", html: html, text: text, isFirst: true, after: nil, headings: []))] + cards
+    }
+
     /// Those of a message whose answer has the widgets `widgets`. `nil` if it has
-    /// none, as from an older bridge or without the switch: then only the whole HTML
-    /// is there.
+    /// none, as from an older bridge: then only the whole HTML is there.
     ///
     /// A segment that cannot be read is left out, and a card that no segment names
     /// comes last, so that nothing newer than this app costs a card.

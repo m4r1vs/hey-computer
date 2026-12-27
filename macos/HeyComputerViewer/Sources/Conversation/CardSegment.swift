@@ -95,10 +95,6 @@ public final class CardSegment: NSView {
     let host: CardHostView
     private var card: Card?
 
-    /// Whether the daemon has sent the card as a tree. Without one, it needs the old
-    /// canvas.
-    public static func canShow(_ widget: WidgetSpec) -> Bool { widget.card != nil }
-
     public init(key: CardKey, context: CardContext) {
         self.context = context
         host = CardHostView(
@@ -127,11 +123,12 @@ public final class CardSegment: NSView {
     /// way, or its answer.
     public func show(_ widget: WidgetSpec, in turn: ConversationTurn, of state: ConversationState, isAnswering: Bool) {
         // Reading a tree costs more than comparing it, and most changes are elsewhere.
-        if shown.widget?.view != widget.view || shown.widget?.rev != widget.rev { card = widget.card }
+        if card == nil || shown.widget?.view != widget.view || shown.widget?.rev != widget.rev {
+            card = widget.card ?? Card(unavailable: widget.title, note: context.copy.unavailable)
+        }
         shown.widget = widget
         shown.turn = turn.turn.turnId
         context.inputs.isAnswering = isAnswering
-        host.isHidden = card == nil
         guard let card else { return }
         host.show(
             card, isSuperseded: Self.isSuperseded(widget, in: turn, of: state),
@@ -142,7 +139,7 @@ public final class CardSegment: NSView {
         )
     }
 
-    /// 0 if there is no card to show.
+    /// 0 until a card was shown.
     public func height(forWidth width: CGFloat) -> CGFloat {
         card == nil ? 0 : host.height(forWidth: width)
     }

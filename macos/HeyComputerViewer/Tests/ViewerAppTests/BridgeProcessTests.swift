@@ -1,5 +1,6 @@
 import Foundation
 @testable import HeyComputerViewer
+@testable import ViewerConversation
 @testable import ViewerShared
 import XCTest
 
@@ -8,6 +9,12 @@ import XCTest
 /// each order of things can be had.
 @MainActor
 final class BridgeProcessTests: XCTestCase {
+    /// As the app does when it starts: a process may be gone when it is written to.
+    override class func setUp() {
+        super.setUp()
+        signal(SIGPIPE, SIG_IGN)
+    }
+
     /// As the real one, it drops a request that it is told to let go of before the
     /// daemon has it. A prompt says how long the reply and the beginning take.
     private static let script = #"""
@@ -27,6 +34,9 @@ final class BridgeProcessTests: XCTestCase {
         return $n + 1;
     }
     sub running { open my $f, "<", "$dir/running" or return 0; return <$f> }
+    # The threads outlive a process: the turn, its conversation and its prompt.
+    sub turns { open my $f, "<", "$dir/turns" or return (); return map { chomp; [split / /, $_, 3] } <$f> }
+    sub conversation { my $id = $_[0]; for (turns()) { return $_->[1] if $_->[0] == $id } return $id }
     note("process $$");
     sub handle {
         my ($id, $cmd) = ($_[0]{id}, $_[0]{cmd});
@@ -35,20 +45,32 @@ final class BridgeProcessTests: XCTestCase {
         if ($type eq "ask") {
             my ($prompt, $sid) = ($cmd->{prompt}, ++$stream);
             my ($wait) = $prompt =~ /reply (\d+)/; my ($send) = $prompt =~ /send (\d+)/;
-            $wait = ($wait // 0) / 1000; $send = ($send // 20) / 1000;
+            my ($last) = $prompt =~ /last (\d+)/;
+            $wait = ($wait // 0) / 1000; $send = ($send // 20) / 1000; $last = ($last // ($prompt =~ /early/ ? 100 : 20)) / 1000;
             note("asked $prompt");
+            note("to " . ($cmd->{reply_to} // "none") . ($cmd->{interrupt} ? " at once" : "") . ($cmd->{project_slug} ? " of $cmd->{project_slug}" : ""));
+            return say_({id => $id, ok => JSON::PP::false, error => "refused"}) if $prompt =~ /refused/;
             later($wait, sub { $reply->({streamId => $sid, optimisticTurn => {
                 id => "stream-$sid", localId => "stream-$sid", conversationId => $cmd->{reply_to}, prompt => $prompt, status => "running",
             }}) });
             $waits{$sid} = $prompt;
-            later($wait + $send, sub {
+            # The daemon can be faster than the reply.
+            later($prompt =~ /early/ ? 0 : $wait + $send, sub {
                 return unless delete $waits{$sid};
+                return say_({event => "stream_error", stream_id => $sid, data => {localId => "stream-$sid", message => "not taken"}})
+                    if $prompt =~ /not taken/;
+                return say_({event => "stream_error", stream_id => $sid, data => {
+                    localId => "stream-$sid", message => "no answer within 10s", connectionLost => JSON::PP::true,
+                }}) if $prompt =~ /unheard/;
                 my $turn = number();
-                my %turn = (turnId => $turn, id => $turn, conversationId => $cmd->{reply_to} // $turn, prompt => $prompt, localId => "stream-$sid");
+                my $conversation = $cmd->{reply_to} ? conversation($cmd->{reply_to}) : $turn;
+                { open my $f, ">>", "$dir/turns"; print $f "$turn $conversation $prompt\n"; close $f }
+                my %turn = (turnId => $turn, id => $turn, conversationId => $conversation, prompt => $prompt, localId => "stream-$sid");
                 note("delivered $prompt");
-                say_({event => "stream_start", stream_id => $sid, data => {%turn}});
+                # It names the conversation only of a reply.
+                say_({event => "stream_start", stream_id => $sid, data => {%turn, ($cmd->{reply_to} ? () : (conversationId => undef))}});
                 if ($prompt =~ /hold/) { open my $f, ">", "$dir/running"; print $f $turn; close $f; return }
-                later(0.02, sub { say_({event => "stream_done", stream_id => $sid, data => {
+                later($last, sub { say_({event => "stream_done", stream_id => $sid, data => {
                     %turn, markdown => "Yes.", html => "<p>Yes.</p>", widgets => [], statusNotes => [],
                 }}) });
             });
@@ -56,18 +78,28 @@ final class BridgeProcessTests: XCTestCase {
             my $lost = delete $waits{$cmd->{stream_id}};
             note($lost ? "lost $lost" : "detached $cmd->{stream_id}");
             $reply->({});
+        } elsif ($type eq "cancel_thread") {
+            note("stopped $cmd->{conversation_id}");
+            $reply->({});
         } elsif ($type eq "load_thread") {
             my $turn = $cmd->{turn_id};
-            my $runs = running() == $turn;
-            $reply->({id => "thread-$turn", title => "T", primaryConversationId => $turn, ($runs ? (activeConversationId => $turn) : ()), turns => [{
-                id => "$turn", turnId => $turn, conversationId => $turn, prompt => "p",
-                ($runs ? (status => "running") : (status => "completed", html => "<p>a</p>", markdown => "a")),
-            }]});
+            return say_({id => $id, ok => JSON::PP::false, error => "no such turn"}) if $turn == 404;
+            return later(0.2, sub { handle({id => $id, cmd => {%$cmd, slow => 1}}) }) if $turn == 405 && !$cmd->{slow};
+            my ($runs, $conversation) = (running(), conversation($turn));
+            my @turns = grep { $_->[1] == $conversation } turns();
+            @turns = ([$turn, $turn, "p"]) unless @turns;
+            my $active = grep { $_->[0] == $runs } @turns;
+            $reply->({id => "thread-$conversation", title => "T", ($turn == 406 ? (projectSlug => "boats") : ()), primaryConversationId => $conversation, ($active ? (activeConversationId => $runs) : ()), turns => [map { {
+                id => "$_->[0]", turnId => $_->[0], conversationId => $conversation, prompt => $_->[2],
+                ($runs == $_->[0] ? (status => "running") : (status => "completed", html => "<p>Yes.</p>", markdown => "Yes.")),
+            } } @turns]});
+        } elsif ($type eq "render_markdown_file") {
+            $reply->({title => "Knots", filePath => $cmd->{path}, html => "<p>Knots</p>", markdown => "Knots"});
         } elsif ($type eq "attach") {
             my ($turn, $sid) = ($cmd->{conversation_id}, ++$stream);
             note("attached $turn");
             $reply->({streamId => $sid});
-            my %turn = (turnId => $turn, id => $turn, conversationId => $turn, prompt => "p");
+            my %turn = (turnId => $turn, id => $turn, conversationId => conversation($turn), prompt => "hold it");
             later(0.02, sub { say_({event => "stream_snapshot", stream_id => $sid, data => {%turn}}) });
             later(0.2, sub {
                 unlink "$dir/running";
@@ -90,7 +122,6 @@ final class BridgeProcessTests: XCTestCase {
 
     private var folder: URL!
     private var state: AppState!
-    private var shown: [(type: String, turn: UInt64?)] = []
 
     override func setUp() async throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("hc-fake-\(UUID().uuidString)")
@@ -99,29 +130,28 @@ final class BridgeProcessTests: XCTestCase {
         try Self.script.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         setenv("HC_FAKE_BRIDGE", folder.path, 1)
-        NativeConversation.choose(false)
     }
 
     override func tearDown() async throws {
         await quit()
-        NativeConversation.forget()
+        UserDefaults.standard.removeObject(forKey: "nativeConversationPlace")
         try? FileManager.default.removeItem(at: folder)
     }
 
-    private func launch() async {
+    private func launch(isPrompt: Bool = false) async {
         await quit()
-        state = AppState(bridge: BridgeClient(binaryOverride: folder.appendingPathComponent("bridge").path))
-        shown = []
-        state.onCanvasEvent = { [self] type, payload in
-            shown.append((type, (payload["turnId"] as? NSNumber)?.uint64Value))
-        }
-        state.markCanvasReady()
+        for file in ["turns", "log"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
+        state = AppState(bridge: BridgeClient(binaryOverride: folder.appendingPathComponent("bridge").path), isPrompt: isPrompt)
         await state.boot()
     }
 
     private func quit() async {
         await state?.bridge.stop()
         state = nil
+    }
+
+    private var turns: [ConversationTurn] {
+        state.conversation.state.items.compactMap { if case .turn(let turn) = $0 { turn } else { nil } }
     }
 
     private var log: [String] {
@@ -134,7 +164,8 @@ final class BridgeProcessTests: XCTestCase {
             if isTrue() { return }
             try? await Task.sleep(for: .milliseconds(4))
         }
-        XCTFail("not in \(timeout) s: \(what)\n\(log.joined(separator: "\n"))", line: line)
+        let page = turns.map { "\($0.turn.turnId ?? 0) \($0.turn.status) \($0.turn.prompt) \(String(describing: $0.stream?.owner))" }
+        XCTFail("not in \(timeout) s: \(what)\n\((log + page).joined(separator: "\n"))", line: line)
         throw CancellationError()
     }
 
@@ -145,10 +176,11 @@ final class BridgeProcessTests: XCTestCase {
 
     /// Asks and waits for the end of the answer.
     private func isAnswered(_ text: String, line: UInt = #line) async throws {
-        shown = []
         await ask(text)
-        try await until("\(text) is answered", line: line) { self.shown.contains { $0.type == "stream_done" } && !self.state.isStreaming }
-        XCTAssertNil(state.activeStreamId, line: line)
+        try await until("\(text) is answered", line: line) {
+            self.turns.contains { $0.turn.prompt == text && $0.turn.markdown == "Yes." && $0.stream == nil } && !self.state.isStreaming
+        }
+        XCTAssertNil(state.page.stream, line: line)
     }
 
     // MARK: Another process
@@ -162,97 +194,78 @@ final class BridgeProcessTests: XCTestCase {
     private var processes: Int { log.count { $0.hasPrefix("process ") } }
 
     func testAStreamOfTheProcessBeforeIsNotTakenForANewOne() async throws {
-        for isNative in [false, true] {
-            for way in ["left after", "left before", "asked before it is there", "another thread", "stays"] {
-                NativeConversation.choose(isNative)
-                await launch()
-                await ask("hold it")
-                try await until("it streams") { self.state.streamingTurnId != nil }
-                let count = processes
-                if way == "left before" || way == "asked before it is there" { state.startNewThread() }
-                state.status.daemonConnected = true
-                try kill()
-                if way == "asked before it is there" {
-                    // The app has not heard of it yet, or waits to start the next one.
-                    try await until("it is known") { !self.state.status.daemonConnected }
-                } else {
-                    try await until("another one runs") { self.processes > count }
-                    try await until("the number is forgotten") { self.state.activeStreamId == nil }
-                }
-                if way == "left after" { state.startNewThread() }
-                if way == "another thread" { await state.selectTurn(7) }
-                for index in 1...3 { try await isAnswered("\(way) \(index)") }
+        for way in ["left after", "left before", "asked before it is there", "another thread", "stays"] {
+            await launch()
+            await ask("hold it")
+            try await until("it streams") { self.state.runningTurn != nil }
+            let count = processes
+            if way == "left before" || way == "asked before it is there" { state.startNewThread() }
+            state.status.daemonConnected = true
+            try kill()
+            if way == "asked before it is there" {
+                // The app has not heard of it yet, or waits to start the next one.
+                try await until("it is known") { !self.state.status.daemonConnected }
+            } else {
+                try await until("another one runs") { self.processes > count }
+                try await until("the number is forgotten") { self.state.page.stream == nil }
             }
+            if way == "left after" { state.startNewThread() }
+            if way == "another thread" { await state.selectTurn(7) }
+            for index in 1...3 { try await isAnswered("\(way) \(index)") }
         }
     }
 
     /// The reader closes the prompt after its bridge has died under an answer.
     func testAQuestionAfterAClosedPromptIsNotTakenForTheOneBefore() async throws {
-        for isNative in [false, true] {
-            for way in ["at once", "before the next one", "after it"] {
-                NativeConversation.choose(isNative)
-                await launch()
-                await ask("hold it")
-                try await until("it streams") { self.state.streamingTurnId != nil }
-                let count = processes
-                state.status.daemonConnected = true
-                try kill()
-                if way == "before the next one" { try await until("it is known") { !self.state.status.daemonConnected } }
-                if way == "after it" {
-                    try await until("another one runs") { self.processes > count && self.state.activeStreamId == nil }
-                }
-                state.leaveThread()
-                if way == "at once" {
-                    // The dying one can have taken it. Then it is an error, and has an end too.
-                    await ask("\(isNative) into the void")
-                    try await until("it has an end") { !self.state.isStreaming }
-                    try await until("another one runs") { self.processes > count }
-                }
-                if way == "before the next one" {
-                    // The question is what starts it.
-                    await ask("\(isNative) starts it, send 200")
-                    XCTAssertTrue(state.isStreaming)
-                    try await until("it is answered") { !self.state.isStreaming }
-                }
-                for index in 1...2 { try await isAnswered("\(isNative) \(way) \(index)") }
+        for way in ["at once", "before the next one", "after it"] {
+            await launch()
+            await ask("hold it")
+            try await until("it streams") { self.state.runningTurn != nil }
+            let count = processes
+            state.status.daemonConnected = true
+            try kill()
+            if way == "before the next one" { try await until("it is known") { !self.state.status.daemonConnected } }
+            if way == "after it" {
+                try await until("another one runs") { self.processes > count && self.state.page.stream == nil }
             }
+            state.leaveThread()
+            if way == "at once" {
+                // The dying one can have taken it. Then it is an error, and has an end too.
+                await ask("into the void")
+                try await until("it has an end") { !self.state.isStreaming }
+                try await until("another one runs") { self.processes > count }
+            }
+            if way == "before the next one" {
+                // The question is what starts it.
+                await ask("starts it, send 200")
+                XCTAssertTrue(state.isStreaming)
+                try await until("it is answered") { !self.state.isStreaming }
+            }
+            for index in 1...2 { try await isAnswered("\(way) \(index)") }
         }
     }
 
     func testAnAnswerIsTakenUpAgainByAnotherProcess() async throws {
-        for isNative in [false, true] {
-            NativeConversation.choose(isNative)
-            await launch()
-            await ask("hold it")
-            try await until("it streams") { self.state.streamingTurnId != nil }
-            let turn = try XCTUnwrap(state.streamingTurnId)
-            var ends: [(type: String, isAttached: Bool)] = []
-            let note = state.onCanvasEvent
-            state.onCanvasEvent = { [self] type, payload in
-                note?(type, payload)
-                if ["stream_done", "stream_error", "stream_attach_ended", "stream_taken"].contains(type) {
-                    ends.append((type, log.contains("attached \(turn)")))
-                }
-            }
-            let count = processes
-            try kill()
-            try await until("another one runs") { self.processes > count && self.state.activeStreamId == nil }
-            if !isNative {
-                // The page still has the turn as it was, and the composer is free.
-                try await Task.sleep(for: .milliseconds(200))
-                XCTAssertFalse(state.isStreaming)
-                XCTAssertTrue(ends.isEmpty)
-                await state.selectTurn(turn)
-            }
-            // The native view does it by itself.
-            try await until("it streams again") { self.state.isStreaming && self.state.streamingTurnId == turn }
-            try await until("it is over") { !self.state.isStreaming && !ends.isEmpty }
-            XCTAssertEqual(ends.map(\.type), ["stream_done"])
-            XCTAssertTrue(ends.allSatisfy(\.isAttached))
-            XCTAssertEqual(log.count { $0 == "attached \(turn)" }, 1)
-            XCTAssertTrue(state.toasts.isEmpty)
-            try await isAnswered("\(isNative) after it")
+        await launch()
+        await ask("hold it")
+        try await until("it streams") { self.state.runningTurn != nil }
+        let turn = try XCTUnwrap(state.runningTurn)
+        let count = processes
+        try kill()
+        try await until("another one runs") { self.processes > count && self.state.page.stream == nil }
+        // By itself, and not before that is an end of it to be seen.
+        try await until("it is attached to") {
+            guard !self.log.contains("attached \(turn)") else { return true }
+            XCTAssertEqual(self.turns.map(\.turn.status), ["running"])
+            return false
         }
+        try await until("it streams again") { self.state.isStreaming && self.state.runningTurn == turn }
+        try await until("it is over") { !self.state.isStreaming }
+        XCTAssertEqual(turns.map(\.turn.status), ["completed"])
+        XCTAssertEqual(turns.map(\.turn.markdown), ["Yes."])
+        XCTAssertEqual(log.count { $0 == "attached \(turn)" }, 1)
+        XCTAssertTrue(state.toasts.isEmpty)
+        try await isAnswered("after it")
     }
 
     func testANewProcessIsAnnouncedBeforeItGetsACommand() async throws {
@@ -287,41 +300,452 @@ final class BridgeProcessTests: XCTestCase {
     // MARK: An ask that was left
 
     func testAnAskIsNotLostWhenItsPageIsLeft() async throws {
-        for isNative in [false, true] {
-            // Before the reply, and between that and the beginning.
-            for (index, times) in [(150, 100), (0, 200)].enumerated() {
-                for way in ["new thread", "another thread", "from a card"] {
-                    NativeConversation.choose(isNative)
-                    await launch()
-                    await state.selectTurn(7)
-                    let text = "\(isNative) \(way) reply \(times.0) send \(times.1)"
-                    let press: Task<Void, Never>
-                    if way == "from a card" {
-                        await state.selectTurn(8)
-                        press = Task { await state.sendPromptText(text, replyTo: 7, page: -1) }
-                    } else {
-                        press = Task { await self.ask(text) }
-                        try await until("it is asked") { self.log.contains("asked \(text)") }
-                        if index == 1 { await press.value }
-                        if way == "new thread" { state.startNewThread() } else { await state.selectTurn(8) }
-                    }
-                    await press.value
-                    try await until("the daemon has it") { self.log.contains("delivered \(text)") }
-                    XCTAssertFalse(log.contains("lost \(text)"))
-                    try await until("it is let go of") { self.log.last?.hasPrefix("detached") == true }
-                    XCTAssertFalse(state.isStreaming, text)
-                    XCTAssertEqual(state.lastTurnId, way == "new thread" ? nil : 8, text)
-                    XCTAssertFalse(shown.contains { $0.type == "stream_start" && $0.turn != nil }, text)
-                    try await isAnswered("and here")
-                }
+        // Before the reply, and between that and the beginning.
+        for (index, times) in [(150, 100), (0, 200)].enumerated() {
+            for way in ["new thread", "another thread"] {
+                await launch()
+                await state.selectTurn(7)
+                let text = "\(way) reply \(times.0) send \(times.1)"
+                let press = Task { await self.ask(text) }
+                try await until("it is asked") { self.log.contains("asked \(text)") }
+                if index == 1 { await press.value }
+                if way == "new thread" { state.startNewThread() } else { await state.selectTurn(8) }
+                await press.value
+                try await until("the daemon has it") { self.log.contains("delivered \(text)") }
+                XCTAssertFalse(log.contains("lost \(text)"))
+                try await until("it is let go of") { self.log.last?.hasPrefix("detached") == true }
+                XCTAssertFalse(state.isStreaming, text)
+                XCTAssertEqual(state.lastTurnId, way == "new thread" ? nil : 8, text)
+                XCTAssertFalse(turns.contains { $0.turn.prompt == text }, text)
+                try await isAnswered("and here")
             }
         }
+    }
+
+    // MARK: Only to the conversation on screen
+
+    private var sent: [String] { log.filter { $0.hasPrefix("to ") } }
+    private var numbers: [UInt64?] { turns.map(\.turn.turnId) }
+
+    /// `--ask --reply-to 7 --steer`, in both orders of the reply and the beginning.
+    func testAPromptForAConversationOpensItFirst() async throws {
+        for text in ["now", "early reply 60"] {
+            await launch(isPrompt: true)
+            state.setAskContext(AskContext(replyTo: 7, steer: true))
+            try await isAnswered(text)
+            XCTAssertEqual(turns.map(\.turn.prompt), ["p", text])
+            XCTAssertEqual(sent.last, "to 7 at once")
+            // And so does what is asked after it.
+            let turn = try XCTUnwrap(state.lastTurnId)
+            try await isAnswered("and here")
+            XCTAssertEqual(sent.last, "to \(turn)")
+            XCTAssertEqual(turns.count, 3)
+        }
+    }
+
+    /// From a notification, while the window shows another thread or none.
+    func testAReplyFromElsewhereOpensItsConversation() async throws {
+        for before in [nil, 8] as [UInt64?] {
+            for text in ["now", "early reply 60"] {
+                await launch()
+                if let before { await state.selectTurn(before) }
+                await state.sendPromptText(text, to: .turn(7))
+                try await until("it is answered") { self.turns.last?.turn.markdown == "Yes." && self.turns.count == 2 && !self.state.isStreaming }
+                XCTAssertEqual(turns.map(\.turn.prompt), ["p", text])
+                XCTAssertEqual(sent, ["to 7"])
+                XCTAssertEqual(state.selectedTurnId, state.lastTurnId)
+                try await isAnswered("and here")
+                XCTAssertEqual(turns.count, 3)
+            }
+        }
+    }
+
+    func testWhatCannotBeAskedThereStaysInTheComposer() async throws {
+        // The prompt still knows what it is for.
+        await launch(isPrompt: true)
+        let file = try XCTUnwrap(ComposerAttachment(fileURL: folder.appendingPathComponent("bridge")))
+        state.setAskContext(AskContext(replyTo: 404, steer: true, hint: "h"), attachments: [file])
+        await ask("lost")
+        XCTAssertEqual(state.composerText, "lost")
+        XCTAssertEqual(state.attachments.map(\.path), [file.path])
+        XCTAssertEqual(state.askContext?.replyTo, 404)
+        XCTAssertEqual(state.composerHint, "h")
+        XCTAssertFalse(state.isStreaming)
+        XCTAssertFalse(state.toasts.isEmpty)
+        XCTAssertEqual(sent, [])
+
+        // A notification, over another thread. What was typed there stays too.
+        await launch()
+        await state.selectTurn(8)
+        state.composerText = "typed"
+        await state.sendPromptText("lost", to: .turn(404))
+        XCTAssertEqual(state.composerText, "lost\n\ntyped")
+        XCTAssertEqual(numbers, [8])
+        XCTAssertEqual(state.lastTurnId, 8)
+        XCTAssertEqual(sent, [])
+
+        // A thread that is being opened when the reader sends something.
+        for way in ["shown", "left", "closed"] {
+            await launch(isPrompt: way == "closed")
+            let open = Task { await self.state.selectTurn(405) }
+            try await until("it is loading") { self.state.isLoading }
+            state.composerText = "meanwhile"
+            let press = Task { await self.state.sendPrompt() }
+            try await until("it was sent off") { self.state.composerText.isEmpty }
+            if way == "left" { await state.selectTurn(8) }
+            if way == "closed" { state.leaveThread() }
+            await press.value
+            await open.value
+            XCTAssertEqual(sent, way == "shown" ? ["to 405"] : [], way)
+            XCTAssertEqual(state.composerText, way == "shown" ? "" : "meanwhile", way)
+        }
+    }
+
+    /// The button of a card on the page of a schedule.
+    func testACardBesideTheConversationSendsToItsOwn() async throws {
+        for (turn, isThere) in [(7, true), (404, false)] as [(UInt64, Bool)] {
+            await launch()
+            await state.selectTurn(8)
+            let page = state.detail(.schedule)
+            page.receive(.threadLoaded(ViewerThread(id: "s", title: "S", turns: [ViewerTurn(id: "\(turn)", turnId: turn)])), stream: nil)
+            page.cards.send("from the card")
+            if isThere {
+                try await until("it is answered") { self.turns.last?.turn.prompt == "from the card" && !self.state.isStreaming }
+                XCTAssertEqual(sent, ["to 7"])
+            } else {
+                try await until("it is kept") { self.state.composerText == "from the card" }
+                XCTAssertEqual(sent, [])
+                XCTAssertEqual(numbers, [8])
+            }
+        }
+    }
+
+    /// It has no turn to go on from, and the thread that is open has nothing to do with it.
+    func testACardOfAProjectBeginsAConversationOfItsOwn() async throws {
+        for page in [DetailPage.hub, .subpage] {
+            for text in ["now", "early reply 60"] {
+                await launch()
+                await state.selectTurn(8)
+                try showProject("boats", on: page)
+                state.detail(page).cards.send(text)
+                try await until("it is answered") {
+                    self.turns.last?.turn.prompt == text && self.turns.last?.turn.markdown == "Yes." && !self.state.isStreaming
+                }
+                XCTAssertEqual(turns.map(\.turn.prompt), [text])
+                XCTAssertEqual(state.selectedTab, .threads)
+                XCTAssertEqual(sent, ["to none of boats"])
+                let turn = try XCTUnwrap(state.lastTurnId)
+                try await isAnswered("and here")
+                XCTAssertEqual(sent.last, "to \(turn) of boats")
+            }
+        }
+    }
+
+    func testWhatACardWritesIsForItsOwnConversation() async throws {
+        for (turn, last) in [(7, 7), (404, 8), (nil, nil)] as [(UInt64?, UInt64?)] {
+            await launch()
+            await state.selectTurn(8)
+            if let turn {
+                let thread = ViewerThread(id: "s", title: "S", turns: [ViewerTurn(id: "\(turn)", turnId: turn)])
+                state.detail(.schedule).receive(.threadLoaded(thread), stream: nil)
+                state.detail(.schedule).cards.compose("change it", nil)
+            } else {
+                try showProject("boats", on: .hub)
+                state.detail(.hub).cards.compose("change it", nil)
+            }
+            if turn == 404 {
+                try await until("it cannot be loaded") { !self.state.toasts.isEmpty && !self.state.isLoading }
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertEqual(state.composerText, "")
+            } else {
+                try await until("it is written") { self.state.composerText == "change it" }
+            }
+            XCTAssertEqual(state.lastTurnId, last)
+            XCTAssertEqual(state.selectedProjectSlug, turn == nil ? "boats" : nil)
+        }
+    }
+
+    private func showProject(_ slug: String, on page: DetailPage) throws {
+        state.selectedProject = try JSONDecoder().decode(ViewerProjectDetail.self, from: Data(#"{"summary": {"slug": "\#(slug)"}}"#.utf8))
+        state.selectedTab = .projects
+        state.detail(page).receive(
+            .documentLoaded(ConversationDocument(kind: .project, title: "P", path: "p.md"), html: "<p>P</p>"), stream: nil
+        )
+    }
+
+    func testMessagesKeepTheirOrder() async throws {
+        for _ in 1...4 {
+            await launch()
+            let open = Task { await self.state.selectTurn(405) }
+            try await until("it is loading") { self.state.isLoading }
+            var presses: [Task<Void, Never>] = []
+            for text in ["first reply 60", "second", "third"] {
+                state.composerText = text
+                presses.append(Task { await self.state.sendPrompt() })
+                try await until("it was sent off") { self.state.composerText.isEmpty }
+            }
+            for press in presses { await press.value }
+            await open.value
+            XCTAssertEqual(log.filter { $0.hasPrefix("asked") }, ["asked first reply 60", "asked second", "asked third"])
+            try await until("all are answered") { self.turns.filter { $0.turn.markdown == "Yes." }.count == 4 && !self.state.isStreaming }
+            XCTAssertEqual(turns.map(\.turn.prompt), ["p", "first reply 60", "second", "third"])
+        }
+    }
+
+    func testAnotherPromptHasNothingOfTheOneBefore() async throws {
+        await launch(isPrompt: true)
+        state.setAskContext(AskContext(replyTo: 406))
+        try await isAnswered("about boats")
+        XCTAssertEqual(sent, ["to 406 of boats"])
+        state.leaveThread()
+        try await isAnswered("something else")
+        XCTAssertEqual(sent.last, "to none")
+
+        // Nor of one whose thread is still loaded. This is what the controller goes by.
+        state.leaveThread()
+        XCTAssertFalse(state.hasThread)
+        let open = Task { await self.state.selectTurn(405) }
+        try await until("it is loading") { self.state.isLoading }
+        XCTAssertTrue(state.hasThread)
+        state.leaveThread()
+        try await isAnswered("yet another")
+        await open.value
+        XCTAssertEqual(sent.last, "to none")
+        XCTAssertEqual(turns.count, 1)
+    }
+
+    /// The answer goes on while a document is read, and what is asked there begins a conversation.
+    func testADocumentIsNotPartOfTheThreadBefore() async throws {
+        await launch()
+        await ask("slow send 150")
+        await state.openMarkdownFile("/tmp/knots.md")
+        XCTAssertFalse(state.isStreaming)
+        try await until("it has begun and ended") { self.log.contains("delivered slow send 150") }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNotNil(state.conversation.state.document)
+        XCTAssertNil(state.lastTurnId)
+        XCTAssertNil(state.selectedTurnId)
+        XCTAssertNil(state.runningTurn)
+        try await isAnswered("of the document")
+        XCTAssertEqual(sent, ["to none", "to none"])
+        XCTAssertEqual(turns.count, 1)
+
+        // While it streams.
+        await ask("hold it")
+        try await until("it streams") { self.state.runningTurn != nil }
+        await state.openMarkdownFile("/tmp/knots.md")
+        XCTAssertNil(state.runningTurn)
+        XCTAssertNil(state.page.conversation)
+        try await isAnswered("of the document again")
+        XCTAssertEqual(sent.last, "to none")
+    }
+
+    func testEventsOfATurnThatIsNotShownDoNotMoveTheComposer() async throws {
+        await launch()
+        await state.selectTurn(8)
+        // In doubt whose they are, as when an ask waits for its reply.
+        let press = Task { await self.ask("mine reply 150") }
+        try await until("it is asked") { self.log.contains("asked mine reply 150") }
+        for event in ["stream_start", "stream_snapshot", "stream_done"] {
+            state.handleBridgeEvent(BridgeEvent(event: event, streamId: "77", data: ["turnId": 900, "id": 900, "conversationId": 900]))
+            XCTAssertEqual(state.lastTurnId, 8, event)
+            XCTAssertEqual(state.selectedTurnId, 8, event)
+            XCTAssertNil(state.runningTurn, event)
+            XCTAssertTrue(state.isStreaming, event)
+        }
+        await press.value
+        try await until("mine is answered") { self.turns.last?.turn.markdown == "Yes." && !self.state.isStreaming }
+        XCTAssertEqual(turns.count, 2)
+
+        // One that is shown ends while the next one is written.
+        await ask("hold it")
+        try await until("it streams") { self.state.runningTurn != nil }
+        let running = state.runningTurn
+        state.handleBridgeEvent(BridgeEvent(event: "stream_done", streamId: "77", data: ["turnId": 8, "id": 8, "conversationId": 8]))
+        XCTAssertTrue(state.isStreaming)
+        XCTAssertEqual(state.runningTurn, running)
+    }
+
+    /// The daemon goes on with the last conversation, which the prompt does not show, and its turn runs.
+    func testAnAskThatARunningTurnTookOpensThatTurn() async throws {
+        await launch(isPrompt: true)
+        await ask("reply 0 send 5000")
+        let stream = try XCTUnwrap(state.page.stream)
+        state.handleBridgeEvent(BridgeEvent(event: "stream_taken", streamId: stream, data: [
+            "localId": .string("stream-\(stream)"), "id": 61, "turnId": 61, "takenBy": 7, "as": "absorbed",
+        ]))
+        try await until("the turn is there") { self.numbers == [7] }
+        XCTAssertEqual(state.lastTurnId, 7)
+        XCTAssertTrue(state.hasThread)
+    }
+
+    private func send(_ text: String, to turn: UInt64) -> Task<Void, Never> {
+        Task { await self.state.sendPromptText(text, to: .turn(turn)) }
+    }
+
+    private func press(_ text: String) async throws -> Task<Void, Never> {
+        state.composerText = text
+        let press = Task { await self.state.sendPrompt() }
+        try await until("it was sent off") { self.state.composerText.isEmpty }
+        return press
+    }
+
+    func testTheFirstOfTwoTurnsRunsOnWhenTheSecondEnds() async throws {
+        await launch()
+        await ask("first last 400")
+        await ask("second")
+        try await until("the second is answered") { self.turns.last?.turn.prompt == "second" && self.turns.last?.turn.markdown == "Yes." }
+        let first = try XCTUnwrap(turns.first?.turn.turnId)
+        XCTAssertEqual(turns.first?.turn.markdown, "")
+        XCTAssertTrue(state.isStreaming)
+        XCTAssertEqual(state.runningTurn, first)
+        // Nor does a stream that ends without its turn hide it.
+        state.handleBridgeEvent(BridgeEvent(event: "stream_attach_ended", streamId: "77", data: [:]))
+        XCTAssertTrue(state.isStreaming)
+        await state.cancelActiveStream()
+        XCTAssertTrue(log.contains("stopped \(first)"))
+        try await until("the first is too") { !self.state.isStreaming }
+        XCTAssertEqual(turns.map(\.turn.markdown), ["Yes.", "Yes."])
+    }
+
+    /// The bridge has both at once, and is slower with the first.
+    func testAMessageWaitsUntilTheDaemonHasTheOneBefore() async throws {
+        await launch()
+        await ask("one send 200")
+        await ask("two")
+        try await until("both are answered") { self.turns.filter { $0.turn.markdown == "Yes." }.count == 2 && !self.state.isStreaming }
+        XCTAssertEqual(log.filter { $0.hasPrefix("delivered") }, ["delivered one send 200", "delivered two"])
+        XCTAssertEqual(sent, try ["to none", "to \(XCTUnwrap(turns.first?.turn.turnId))"])
+    }
+
+    func testStopIsForAllThatWasSentBeforeIt() async throws {
+        // Also when the bridge has not named the first yet.
+        for (way, text) in ["stays", "opened again", "another"].flatMap({ way in ["one send 200", "one reply 150"].map { (way, $0) } }) {
+            await launch()
+            await state.selectTurn(8)
+            let first = try await press(text)
+            try await until("it is asked") { self.log.contains("asked \(text)") }
+            let second = try await press("two")
+            await state.cancelActiveStream()
+            if way != "stays" { await state.selectTurn(way == "another" ? 9 : 8) }
+            await first.value
+            await second.value
+            XCTAssertEqual(state.composerText, "two", way)
+            try await until("the first is stopped") { self.log.contains { $0.hasPrefix("stopped") } }
+            let begun = try String(contentsOf: folder.appendingPathComponent("turn"), encoding: .utf8)
+            XCTAssertEqual(log.filter { $0.hasPrefix("stopped") }, ["stopped \(begun)"], way)
+            XCTAssertEqual(sent, ["to 8"], way)
+            try await until("it is over") { !self.state.isStreaming }
+            // What comes after it is not.
+            try await isAnswered("three")
+        }
+    }
+
+    func testAWaitingMessageDoesNotTurnThePageBack() async throws {
+        for isPrompt in [true, false] {
+            await launch(isPrompt: isPrompt)
+            await ask("one send 200")
+            let reply = send("two", to: 7)
+            try await until("it is there") { self.state.lastTurnId == 7 && !self.state.isLoading }
+            if isPrompt { state.leaveThread() } else { await state.selectTurn(9) }
+            await reply.value
+            XCTAssertEqual(numbers, isPrompt ? [] : [9])
+            XCTAssertEqual(sent, ["to none"])
+            XCTAssertEqual(state.composerText, "two")
+        }
+    }
+
+    func testWhatTheDaemonDoesNotTakeIsThereToBeSentAgain() async throws {
+        for text in ["refused", "not taken", "lost send 3000"] {
+            for isLeft in [false, true] where text != "refused" || !isLeft {
+                await launch()
+                await state.selectTurn(8)
+                let file = try XCTUnwrap(ComposerAttachment(fileURL: folder.appendingPathComponent("bridge")))
+                state.attachments = [file]
+                await ask(text)
+                if isLeft { await state.selectTurn(9) }
+                if text.hasPrefix("lost") { try kill() }
+                try await until("\(text) is there again") { self.state.composerText == text }
+                XCTAssertEqual(state.attachments.map(\.path), [file.path], text)
+                XCTAssertFalse(state.isStreaming, text)
+                state.attachments = []
+                try await isAnswered("and here")
+            }
+        }
+    }
+
+    func testAStreamThatEndsBeforeItsReplyIsOver() async throws {
+        for text in ["early last 10 reply 150", "early not taken reply 150"] {
+            await launch()
+            await state.selectTurn(8)
+            await ask(text)
+            XCTAssertFalse(state.isStreaming, text)
+            XCTAssertEqual(turns.map(\.turn.status), ["completed", text.contains("not") ? "failed" : "completed"])
+            XCTAssertEqual(state.composerText, text.contains("not") ? text : "")
+            try await isAnswered("and here")
+        }
+    }
+
+    /// The daemon sends no notification of a turn that somebody still watches.
+    func testEveryTurnOfAPageIsLetGoOf() async throws {
+        for isPrompt in [true, false] {
+            await launch(isPrompt: isPrompt)
+            await ask("first last 3000")
+            await ask("second last 3000")
+            try await until("both run") { self.log.count { $0.hasPrefix("delivered") } == 2 && self.state.conversation.runningTurns.count == 2 }
+            if isPrompt { state.leaveThread() } else { await state.selectTurn(9) }
+            try await until("nobody watches") { ["detached 1", "detached 2"].allSatisfy(self.log.contains) }
+        }
+    }
+
+    func testAMessageThatMayHaveArrivedComesBackWithAWord() async throws {
+        let sentence = state?.copy.fail.mayHaveArrived ?? SharedCopy.fallback.fail.mayHaveArrived
+        for (text, isUnsure) in [("unheard", true), ("lost send 3000", true), ("not taken", false)] {
+            for isLeft in [false, true] {
+                await launch()
+                await state.selectTurn(8)
+                await ask(text)
+                if isLeft { await state.selectTurn(9) }
+                if text.hasPrefix("lost") { try kill() }
+                try await until("\(text) is there again") { self.state.composerText == text && !self.state.toasts.isEmpty }
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertEqual(state.toasts.contains { $0.message == sentence }, isUnsure, text)
+                if isUnsure { XCTAssertEqual(state.toasts.count, 1, text) }
+                XCTAssertFalse(state.isStreaming, text)
+                if !isLeft { XCTAssertEqual(turns.last?.turn.status, "failed", text) }
+            }
+        }
+    }
+
+    func testMessagesComeBackInTheirOrder() async throws {
+        await launch()
+        await ask("one send 200")
+        var files: [ComposerAttachment] = []
+        var presses: [Task<Void, Never>] = []
+        for name in ["two", "three", "four"] {
+            let url = folder.appendingPathComponent(name)
+            try Data(name.utf8).write(to: url)
+            try files.append(XCTUnwrap(ComposerAttachment(fileURL: url)))
+            state.attachments = [files.last!]
+            try await presses.append(press(name))
+        }
+        state.composerText = "typed"
+        await state.cancelActiveStream()
+        for press in presses { await press.value }
+        XCTAssertEqual(state.composerText, "two\n\nthree\n\nfour\n\ntyped")
+        XCTAssertEqual(state.attachments, files)
+        // What is sent and comes back again is not taken for what is still there.
+        try await until("the first is over") { !self.state.isStreaming }
+        await ask("not taken")
+        try await until("it is there again") { self.state.composerText == "not taken" }
     }
 
     func testTwoQuickAsksFromAnEmptyPageBothBegin() async throws {
         await launch()
         await ask("first send 120")
         await ask("second send 20")
-        try await until("both have begun") { self.shown.count { $0.type == "stream_start" && $0.turn != nil } == 2 }
+        try await until("both have begun") { self.log.count { $0.hasPrefix("delivered") } == 2 && !self.state.isStreaming }
+        XCTAssertEqual(turns.map(\.turn.prompt), ["first send 120", "second send 20"])
+        XCTAssertEqual(turns.map(\.turn.markdown), ["Yes.", "Yes."])
     }
 }

@@ -1,0 +1,632 @@
+{
+  "about": "Shown right after a CI run fails with a reproducible bug, pairing the exact diff with a collapsed test trace and commit controls so the user can verify and land the fix in one step.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "children": [
+            {
+              "icon": "error",
+              "text": "Failed",
+              "tone": "bad",
+              "type": "badge"
+            },
+            {
+              "icon": "branch",
+              "text": "feat/retry-queue",
+              "type": "badge"
+            },
+            {
+              "icon": "clock",
+              "text": "2m 14s",
+              "type": "badge"
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "role": "lead",
+          "text": "TestDrainQueue failed under -race because activeCount is read outside the pool mutex during shutdown.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "after": "func (p *Pool) Idle() bool {\n\tp.mu.Lock()\n\tdefer p.mu.Unlock()\n\treturn p.activeCount == 0 && len(p.pending) == 0\n}",
+              "before": "func (p *Pool) Idle() bool {\n\treturn p.activeCount == 0 && len(p.pending) == 0\n}",
+              "lang": "go",
+              "type": "diff"
+            }
+          ],
+          "title": "Proposed fix (pool.go:142)",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "lang": "text",
+              "text": "WARNING: DATA RACE\nRead at 0x00c00018a048 by goroutine 19:\n  internal/queue.(*Pool).Idle()\n      pool.go:143 +0x3c\nPrevious write at 0x00c00018a048 by goroutine 24:\n  internal/queue.(*Pool).finishJob()\n      pool.go:118 +0x84\nFAIL\tinternal/queue\t0.812s",
+              "type": "code"
+            }
+          ],
+          "open": false,
+          "title": "Failing test output",
+          "type": "disclosure"
+        },
+        {
+          "children": [
+            {
+              "checked": true,
+              "label": "Re-run tests with -race",
+              "name": "opt.race_check",
+              "type": "toggle"
+            },
+            {
+              "label": "Commit message",
+              "name": "opt.commit_msg",
+              "type": "field",
+              "value": "fix(queue): guard Pool.Idle with pool mutex"
+            }
+          ],
+          "title": "Before pushing",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Apply the pool mutex fix with my selected options and push to feat/retry-queue.",
+                "type": "submit"
+              },
+              "icon": "check",
+              "label": "Apply fix and push",
+              "name": "act.apply",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Audit other methods on Pool in pool.go for unlocked reads of activeCount or pending.",
+                "type": "prompt"
+              },
+              "icon": "code",
+              "label": "Check other callers",
+              "name": "act.explain",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://example.org/ci/ledger-service/builds/418"
+              },
+              "icon": "link",
+              "label": "Open CI log",
+              "name": "act.ci_log",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ],
+      "subtitle": "ledger-service · feat/retry-queue"
+    },
+    "kind": "card",
+    "title": "Build #418 failed: race in worker pool"
+  },
+  "values": {
+    "opt.commit_msg": "fix(queue): guard Pool.Idle with pool mutex",
+    "opt.race_check": true
+  },
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "icon": "error",
+            "text": "Failed",
+            "tone": "bad",
+            "type": "badge"
+          },
+          {
+            "icon": "branch",
+            "text": "feat/retry-queue",
+            "type": "badge"
+          },
+          {
+            "icon": "clock",
+            "text": "2m 14s",
+            "type": "badge"
+          }
+        ],
+        "type": "row"
+      },
+      {
+        "role": "lead",
+        "text": "TestDrainQueue failed under -race because activeCount is read outside the pool mutex during shutdown.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "lang": "go",
+            "lines": [
+              {
+                "op": "del",
+                "runs": [
+                  {
+                    "text": "func",
+                    "token": "kw"
+                  },
+                  {
+                    "text": " (",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "p",
+                    "token": "prop"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "*",
+                    "token": "op"
+                  },
+                  {
+                    "text": "Pool",
+                    "token": "kw"
+                  },
+                  {
+                    "text": ") ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "Idle",
+                    "token": "fn"
+                  },
+                  {
+                    "text": "() ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "bool",
+                    "token": "type"
+                  },
+                  {
+                    "text": " {",
+                    "token": "fg"
+                  }
+                ]
+              },
+              {
+                "op": "del",
+                "runs": [
+                  {
+                    "text": "\t",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "return",
+                    "token": "kw"
+                  },
+                  {
+                    "text": " p",
+                    "token": "fg"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "activeCount",
+                    "token": "prop"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "==",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "0",
+                    "token": "num"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "&&",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "len",
+                    "token": "fn"
+                  },
+                  {
+                    "text": "(p",
+                    "token": "fg"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "pending",
+                    "token": "prop"
+                  },
+                  {
+                    "text": ") ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "==",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "0",
+                    "token": "num"
+                  }
+                ]
+              },
+              {
+                "op": "del",
+                "runs": [
+                  {
+                    "text": "}",
+                    "token": "fg"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "func",
+                    "token": "kw"
+                  },
+                  {
+                    "text": " (",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "p",
+                    "token": "prop"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "*",
+                    "token": "op"
+                  },
+                  {
+                    "text": "Pool",
+                    "token": "kw"
+                  },
+                  {
+                    "text": ") ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "Idle",
+                    "token": "fn"
+                  },
+                  {
+                    "text": "() ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "bool",
+                    "token": "type"
+                  },
+                  {
+                    "text": " {",
+                    "token": "fg"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "\tp",
+                    "token": "fg"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "mu",
+                    "token": "prop"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "Lock",
+                    "token": "fn"
+                  },
+                  {
+                    "text": "()",
+                    "token": "fg"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "\t",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "defer",
+                    "token": "kw"
+                  },
+                  {
+                    "text": " p",
+                    "token": "fg"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "mu",
+                    "token": "prop"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "Unlock",
+                    "token": "fn"
+                  },
+                  {
+                    "text": "()",
+                    "token": "fg"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "\t",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "return",
+                    "token": "kw"
+                  },
+                  {
+                    "text": " p",
+                    "token": "fg"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "activeCount",
+                    "token": "prop"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "==",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "0",
+                    "token": "num"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "&&",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "len",
+                    "token": "fn"
+                  },
+                  {
+                    "text": "(p",
+                    "token": "fg"
+                  },
+                  {
+                    "text": ".",
+                    "token": "op"
+                  },
+                  {
+                    "text": "pending",
+                    "token": "prop"
+                  },
+                  {
+                    "text": ") ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "==",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "0",
+                    "token": "num"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "}",
+                    "token": "fg"
+                  }
+                ]
+              }
+            ],
+            "type": "diff"
+          }
+        ],
+        "title": "Proposed fix (pool.go:142)",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "lang": "text",
+            "lines": [
+              [
+                {
+                  "text": "WARNING: DATA RACE",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "Read at 0x00c00018a048 by goroutine 19:",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "  internal/queue.(*Pool).Idle()",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "      pool.go:143 +0x3c",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "Previous write at 0x00c00018a048 by goroutine 24:",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "  internal/queue.(*Pool).finishJob()",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "      pool.go:118 +0x84",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "FAIL\tinternal/queue\t0.812s",
+                  "token": "fg"
+                }
+              ]
+            ],
+            "type": "code"
+          }
+        ],
+        "title": "Failing test output",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "checked": true,
+            "label": "Re-run tests with -race",
+            "name": "opt.race_check",
+            "type": "toggle"
+          },
+          {
+            "label": "Commit message",
+            "name": "opt.commit_msg",
+            "type": "field",
+            "value": "fix(queue): guard Pool.Idle with pool mutex"
+          }
+        ],
+        "title": "Before pushing",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Apply the pool mutex fix with my selected options and push to feat/retry-queue.",
+              "type": "submit"
+            },
+            "icon": "check",
+            "label": "Apply fix and push",
+            "name": "act.apply",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Audit other methods on Pool in pool.go for unlocked reads of activeCount or pending.",
+              "type": "prompt"
+            },
+            "icon": "code",
+            "label": "Check other callers",
+            "name": "act.explain",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://example.org/ci/ledger-service/builds/418"
+            },
+            "icon": "link",
+            "label": "Open CI log",
+            "name": "act.ci_log",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "ledger-service · feat/retry-queue",
+    "title": "Build #418 failed: race in worker pool"
+  }
+}

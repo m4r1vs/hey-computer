@@ -4,8 +4,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /**
- * Shared motion parameters for the thinking wave: `assets/turn.json`, which the desktop apps read
- * as well (`assets/turn.js`). Lengths are in dp.
+ * Shared motion parameters for the thinking wave: `assets/turn.json`, which the macOS app reads
+ * as well (`WaveMotion.swift`). Lengths are in dp.
  */
 @Serializable
 data class TurnLook(val wave: Wave) {

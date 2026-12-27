@@ -11,6 +11,8 @@ public struct MarkdownPart: Equatable, Sendable {
     public var text: String
     /// The first Markdown of the answer, which alone may have a drop cap.
     public var isFirst: Bool
+    /// Whether it has one also where the reader has not asked for them, as a morning brief.
+    public var hasDropCap: Bool
     /// The last block of the part before, if nothing stands between the two.
     public var after: BlockKind?
     /// The headings above whose sections this goes on with, outermost first.
@@ -24,6 +26,7 @@ public struct MarkdownPart: Equatable, Sendable {
         html: String,
         text: String,
         isFirst: Bool = true,
+        hasDropCap: Bool = false,
         after: BlockKind? = nil,
         headings: [OpenHeading] = [],
         detailsBefore: Int = 0
@@ -31,6 +34,7 @@ public struct MarkdownPart: Equatable, Sendable {
         self.html = html
         self.text = text
         self.isFirst = isFirst
+        self.hasDropCap = hasDropCap
         self.after = after
         self.headings = headings
         self.detailsBefore = detailsBefore

@@ -323,13 +323,4 @@ final class ConversationModelTests: XCTestCase {
         let marked = await stage.view.pool.selectedText()
         XCTAssertNil(marked)
     }
-
-    func testAnEmptyPageAndADocumentAreTheCanvas() {
-        XCTAssertFalse(model.isShownNatively)
-        start(1, stream: 1)
-        XCTAssertTrue(model.isShownNatively)
-        model.receive("markdown_loaded", ["title": "a", "html": "<p>a</p>"], stream: nil)
-        XCTAssertFalse(model.isShownNatively)
-        XCTAssertTrue(stage.view.seen.isEmpty)
-    }
 }

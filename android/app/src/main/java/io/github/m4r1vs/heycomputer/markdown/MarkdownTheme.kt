@@ -25,7 +25,7 @@ import io.github.m4r1vs.heycomputer.R
 import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 
 /*
- * The look of an answer: `assets/viewer.css` as `assets/macos-canvas.css` changes it. Numbers in the
+ * The look of an answer: `assets/viewer.css` as `assets/markdown.css` changes it. Numbers in the
  * markdown package are the ones of those files, in their units. Only the accent is Android's.
  */
 

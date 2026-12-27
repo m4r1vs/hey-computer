@@ -8,7 +8,6 @@ struct PromptView: View {
     private static let gap: CGFloat = 10
 
     @Bindable var appState: AppState
-    let router: CanvasBridgeRouter
     let presentation: PromptPresentation
 
     @Environment(\.colorScheme) private var colorScheme
@@ -57,7 +56,7 @@ struct PromptView: View {
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(.smooth(duration: PromptPresentation.fade), value: presentation.isOpen)
         .task {
-            waveMotion = CanvasAssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
+            waveMotion = AssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
                 .flatMap { try? WaveMotion(turnLook: $0) }
         }
         .onChange(of: colorScheme) { _, scheme in
@@ -71,7 +70,7 @@ struct PromptView: View {
     /// would scroll with each new line and back again.
     private func answer(height: CGFloat, limit: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 24)
-        return CanvasWebView(appState: appState, router: router, topInset: 18, bottomInset: 14)
+        return ConversationHost(model: appState.conversation, topInset: 18, bottomInset: 14)
             .frame(height: limit)
             .frame(height: height, alignment: .top)
             // A long thread scrolls below it.
@@ -92,7 +91,7 @@ struct PromptView: View {
     }
 
     private var openInWindow: some View {
-        let turnId = appState.selectedTurnId ?? appState.streamingTurnId
+        let turnId = appState.selectedTurnId
         return Button {
             appState.onOpenInWindow?(OpenRequest(turnId: turnId))
         } label: {

@@ -3,7 +3,6 @@ import ViewerShared
 
 public struct ProjectDetailView: View {
     @Bindable var appState: AppState
-    let router: CanvasBridgeRouter
 
     private enum ProjectSubTab: String, CaseIterable, Identifiable {
         case hub = "Hub"
@@ -22,9 +21,8 @@ public struct ProjectDetailView: View {
     @State private var loadedMemorySlug: String?
     @State private var selectedSubpageRelPath: String?
 
-    public init(appState: AppState, router: CanvasBridgeRouter) {
+    public init(appState: AppState) {
         self.appState = appState
-        self.router = router
     }
 
     private var isDark: Bool { colorScheme == .dark }
@@ -134,18 +132,7 @@ public struct ProjectDetailView: View {
 
             switch selectedSubTab {
             case .hub:
-                CanvasWebView(
-                    appState: appState,
-                    router: router,
-                    role: .embedded(id: "project-hub"),
-                    document: .projectHub(
-                        title: detail.summary.title,
-                        relPath: detail.summary.hubRelPath,
-                        html: detail.hubHtml
-                    ),
-                    topInset: 12,
-                    bottomInset: 28
-                )
+                ConversationHost(model: appState.detail(.hub), topInset: 12, bottomInset: 28)
 
             case .subpages:
                 subpagesTab(detail)
@@ -278,19 +265,8 @@ public struct ProjectDetailView: View {
             .frame(minWidth: 220, idealWidth: 260, maxWidth: 340)
 
             Group {
-                if let preview = appState.selectedProjectPage {
-                    CanvasWebView(
-                        appState: appState,
-                        router: router,
-                        role: .embedded(id: "project-subpage"),
-                        document: .projectHub(
-                            title: preview.title,
-                            relPath: preview.relPath,
-                            html: preview.html
-                        ),
-                        topInset: 12,
-                        bottomInset: 24
-                    )
+                if appState.selectedProjectPage != nil {
+                    ConversationHost(model: appState.detail(.subpage), topInset: 12, bottomInset: 24)
                 } else if detail.subpages.isEmpty {
                     ContentUnavailableView(
                         "No Subpages",

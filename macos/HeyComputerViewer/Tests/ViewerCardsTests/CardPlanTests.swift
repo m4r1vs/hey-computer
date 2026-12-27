@@ -35,19 +35,51 @@ final class CardPlanTests: XCTestCase {
         XCTAssertEqual(body, [.single(.text("words", role: .body, tone: .neutral))])
     }
 
-    func testTheOnlySwitchOfAPartIsInItsHeading() {
+    /// On every host a switch is a row with its label, also when it is the only one.
+    func testInputsAreRowsOfOneGroup() {
         let on: AnyCodable = ["type": "toggle", "name": "on", "label": "On"]
-        let other: AnyCodable = ["type": "toggle", "name": "other", "label": "Other"]
-        guard case .part(_, _, let toggle, let blocks)? = CardPlan(card(
-            ["type": "section", "title": "Hall", "children": [on, ["type": "count", "of": "on", "label": "on"]]],
-            button("x")
-        )).blocks.first else { return XCTFail() }
-        XCTAssertEqual(toggle?.name, "on")
-        XCTAssertEqual(blocks, [])
-        for children in [["type": "section", "children": [on]], ["type": "section", "title": "a", "children": [on, other]]] as [AnyCodable] {
-            guard case .part(_, _, let toggle, let blocks)? = CardPlan(card(children, button("x"))).blocks.first else { return XCTFail() }
-            XCTAssertNil(toggle)
+        let note: AnyCodable = ["type": "field", "name": "note", "label": "Note"]
+        for children in [[on], [on, note]] as [[AnyCodable]] {
+            let section: AnyCodable = ["type": "section", "title": "Hall", "children": .array(children)]
+            guard case .part(_, _, let blocks)? = CardPlan(card(section, button("x"))).blocks.first,
+                  case .rows(let rows)? = blocks.first else { return XCTFail() }
             XCTAssertEqual(blocks.count, 1)
+            XCTAssertEqual(rows.count, children.count)
+        }
+    }
+
+    func testAWidePictureInFrontIsTheTopOfTheCard() {
+        let image: AnyCodable = ["type": "image", "url": "https://example.org/a", "alt": "a", "aspect": "wide"]
+        let text: AnyCodable = ["type": "text", "text": "b"]
+        XCTAssertEqual(CardPlan(card(image, text)).hero?.url, "https://example.org/a")
+        XCTAssertEqual(CardPlan(card(image, text)).blocks.count, 1)
+        XCTAssertNil(CardPlan(card(text, image)).hero)
+        XCTAssertEqual(CardPlan(card(text, image)).blocks.count, 2)
+    }
+
+    func testNoTileIsLeftAlone() {
+        for (count, most, expected) in [(1, 4, 1), (2, 4, 2), (3, 4, 3), (3, 2, 1), (4, 3, 2), (5, 4, 3), (7, 3, 1), (6, 4, 4)] {
+            XCTAssertEqual(Tiles.perLine(count, most: most), expected, "\(count) with room for \(most)")
+        }
+    }
+
+    /// The accent comes from the wallpaper and can be any color.
+    @MainActor
+    func testWordsInTheAccentCanBeRead() throws {
+        for accent in [Color.yellow, .blue, .black, Color(red: 0.263, green: 0.522, blue: 0.745)] {
+            for isDark in [false, true] {
+                for isOnTint in [false, true] {
+                    var environment = EnvironmentValues()
+                    environment.colorScheme = isDark ? .dark : .light
+                    environment.cardAccent = accent
+                    environment.isOnTint = isOnTint
+                    let words = try XCTUnwrap(AccentText().resolve(in: environment) as? Color).resolve(in: environment).luminance
+                    let ground = AccentText.ground(in: environment)
+                    XCTAssertGreaterThanOrEqual(
+                        (max(words, ground) + 0.05) / (min(words, ground) + 0.05), 4.49, "\(accent) \(isDark) \(isOnTint)"
+                    )
+                }
+            }
         }
     }
 
@@ -118,7 +150,8 @@ final class CardPlanTests: XCTestCase {
                     (headline.image.map { [.image(url: $0.url, alt: $0.alt, aspect: .square)] } ?? [])
                         + (headline.note.map { [.text($0, role: .note, tone: .neutral)] } ?? [])
                 } ?? []
-                let placed = headline + (plan.count.map { [.count($0)] } ?? []) + placed(plan.blocks)
+                let hero: [CardNode] = plan.hero.map { [.image(url: $0.url, alt: $0.alt, aspect: .wide)] } ?? []
+                let placed = hero + headline + (plan.count.map { [.count($0)] } ?? []) + placed(plan.blocks)
                 XCTAssertEqual(placed.map { "\($0)" }.sorted(), nodes.map { "\($0)" }.sorted(), file.lastPathComponent)
             }
         }
@@ -127,8 +160,7 @@ final class CardPlanTests: XCTestCase {
     private func placed(_ blocks: [CardBlock]) -> [CardNode] {
         blocks.flatMap { block -> [CardNode] in
             switch block {
-            case .part(_, let count, let toggle, let blocks):
-                (count.map { [.count($0)] } ?? []) + (toggle.map { [.toggle($0)] } ?? []) + placed(blocks)
+            case .part(_, let count, let blocks): (count.map { [.count($0)] } ?? []) + placed(blocks)
             case .rows(let rows):
                 rows.flatMap { row -> [CardNode] in
                     switch row {

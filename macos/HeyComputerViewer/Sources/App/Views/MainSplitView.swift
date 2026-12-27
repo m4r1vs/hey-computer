@@ -30,7 +30,6 @@ public struct MainSplitView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility
-    @State private var router = CanvasBridgeRouter()
     @State private var keyMonitor = ViewerKeyMonitor()
     @State private var recallFocusTrigger: Int = 0
     @State private var selectedCodingSessionId: String?
@@ -60,12 +59,8 @@ public struct MainSplitView: View {
         appState.selectedTab == .threads
     }
 
-    private var showsPrimaryCanvas: Bool {
-        isThreadOrMarkdownActive && !appState.showsNativeConversation
-    }
-
     private var computedBottomInset: CGFloat {
-        // Ensure canvas prose always clears the floating Liquid Glass composer dock.
+        // The end of the text always clears the floating Liquid Glass composer dock.
         max(120, composerHeight + 34)
     }
 
@@ -155,7 +150,6 @@ public struct MainSplitView: View {
             )
         }
         .onAppear {
-            wireCanvasRouter()
             appState.themeManager.syncSystemColorScheme(colorScheme)
             columnVisibility = appState.sidebarVisible ? .all : .detailOnly
             syncWindowTitle(nativeWindowTitle)
@@ -165,7 +159,7 @@ public struct MainSplitView: View {
             keyMonitor.stop()
         }
         .task(id: appState.bootFlags.assetsDir) {
-            waveMotion = CanvasAssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
+            waveMotion = AssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
                 .flatMap { try? WaveMotion(turnLook: $0) }
         }
         .onChange(of: nativeWindowTitle) { _, nextTitle in
@@ -204,44 +198,27 @@ public struct MainSplitView: View {
 
     private var detailContainer: some View {
         ZStack(alignment: .bottom) {
-            // Extends behind both the detail canvas and macOS 27's floating Liquid Glass
+            // Extends behind both the detail area and macOS 27's floating Liquid Glass
             // sidebar & toolbar chrome.
             WindowGlass(isDark: isDark)
                 .ignoresSafeArea()
 
-            // Primary editorial WKWebView canvas — kept mounted across tab switches
-            // so active streaming turns & scroll positions are never destroyed.
-            // Only ignore top & bottom safe areas so macOS 27's floating Liquid Glass
-            // sidebar never overlaps Markdown prose on the leading edge.
-            CanvasWebView(
-                appState: appState,
-                router: router,
-                role: .primary,
-                topInset: topChromeInset,
-                bottomInset: computedBottomInset,
-                isHidden: !showsPrimaryCanvas
-            )
-            .ignoresSafeArea(edges: [.top, .bottom])
-            .opacity(showsPrimaryCanvas ? 1 : 0)
-            .allowsHitTesting(showsPrimaryCanvas)
-            .accessibilityHidden(!showsPrimaryCanvas)
-
-            if let conversation = appState.conversation, appState.showsNativeConversation {
-                NativeConversationView(model: conversation, topInset: topChromeInset, bottomInset: computedBottomInset)
-                    .ignoresSafeArea(edges: [.top, .bottom])
-                    .opacity(isThreadOrMarkdownActive ? 1 : 0)
-                    .allowsHitTesting(isThreadOrMarkdownActive)
-                    .accessibilityHidden(!isThreadOrMarkdownActive)
-            }
+            // Stays when another tab is shown. Only the safe areas at the top and the bottom are
+            // ignored, so that the sidebar of macOS 27 never lies over the text.
+            ConversationHost(model: appState.conversation, topInset: topChromeInset, bottomInset: computedBottomInset)
+                .ignoresSafeArea(edges: [.top, .bottom])
+                .opacity(isThreadOrMarkdownActive ? 1 : 0)
+                .allowsHitTesting(isThreadOrMarkdownActive)
+                .accessibilityHidden(!isThreadOrMarkdownActive)
 
             // Section-specific native detail views
             switch appState.selectedTab {
             case .threads:
                 EmptyView()
             case .projects:
-                ProjectDetailView(appState: appState, router: router)
+                ProjectDetailView(appState: appState)
             case .schedules:
-                ScheduleDetailView(appState: appState, router: router)
+                ScheduleDetailView(appState: appState)
             case .memory:
                 MemoryEditorView(appState: appState)
             case .coding:
@@ -262,10 +239,7 @@ public struct MainSplitView: View {
             // Bottom floating Liquid Glass composer (Threads / Standalone Markdown mode)
             if isThreadOrMarkdownActive {
                 FloatingComposerView(appState: appState) { measured in
-                    if abs(composerHeight - measured) > 1 {
-                        composerHeight = measured
-                        router.setPrimaryInsets(top: topChromeInset, bottom: measured + 34)
-                    }
+                    if abs(composerHeight - measured) > 1 { composerHeight = measured }
                 }
                 .background {
                     if let waveMotion {
@@ -289,7 +263,6 @@ public struct MainSplitView: View {
                             Spacer()
                             FloatingFindBar(
                                 appState: appState,
-                                router: router,
                                 onClose: closeFindBar
                             )
                         }
@@ -420,21 +393,6 @@ public struct MainSplitView: View {
         appState.onWindowCommand?(.setTitle(title))
     }
 
-    // MARK: - Canvas Router Wiring
-
-    private func wireCanvasRouter() {
-        appState.onCanvasEvent = { [weak appState] type, payload in
-            guard let appState else { return }
-            router.routeAppStateEvent(type: type, payload: payload, selectedTab: appState.selectedTab)
-        }
-        router.native = { [weak appState] in
-            appState?.showsNativeConversation == true ? appState?.conversation?.view : nil
-        }
-        if appState.isCanvasReady {
-            appState.flushPendingCanvasEvents()
-        }
-    }
-
     // MARK: - Global Keyboard Shortcuts (Linux-Parity Vim Normal Mode + macOS Commands)
 
     private func installKeyMonitor() {
@@ -444,9 +402,6 @@ public struct MainSplitView: View {
     }
 
     private var isTextInputFocused: Bool {
-        if appState.isWebViewInputFocused {
-            return true
-        }
         guard let responder = NSApp.keyWindow?.firstResponder else { return false }
         return responder is NSTextView || responder is NSText || responder is NSTextField
     }
@@ -497,8 +452,6 @@ public struct MainSplitView: View {
                     closeFindBar()
                 } else {
                     NSApp.keyWindow?.makeFirstResponder(nil)
-                    appState.isWebViewInputFocused = false
-                    appState.dispatchCanvasEvent("blur_editable")
                 }
                 return nil
             }
@@ -803,11 +756,11 @@ public struct MainSplitView: View {
         }
 
         // The space goes on to the page, for what has the focus there.
-        if flags.subtracting([.shift, .numericPad, .function]).isEmpty, appState.showsNativeConversation,
-           let native = appState.conversation?.view, event.window === native.window,
-           native.scroll(byKey: event.keyCode, shift: flags.contains(.shift))
+        if let page = appState.visibleConversation?.view,
+           flags.subtracting([.shift, .numericPad, .function]).isEmpty, event.window === page.window,
+           page.scroll(byKey: event.keyCode, shift: flags.contains(.shift))
         {
-            return event.keyCode == 49 && native.pool.hasFocus ? event : nil
+            return event.keyCode == 49 && page.pool.hasFocus ? event : nil
         }
 
         switch typedChars {
@@ -838,14 +791,7 @@ public struct MainSplitView: View {
             return nil
 
         case "n", "N":
-            if !appState.findQuery.isEmpty {
-                let backwards = (typedChars == "N")
-                let query = appState.findQuery
-                let tab = appState.selectedTab
-                Task {
-                    _ = await router.find(query: query, backwards: backwards, selectedTab: tab)
-                }
-            }
+            if !appState.findQuery.isEmpty { Task { await appState.find(backwards: typedChars == "N") } }
             return nil
 
         case "i", "c":
@@ -907,11 +853,7 @@ public struct MainSplitView: View {
     }
 
     private func dispatchVimScroll(_ action: String, isRepeat: Bool = false) {
-        var payload: [String: AnyCodable] = ["action": .string(action)]
-        if isRepeat {
-            payload["repeat"] = .bool(true)
-        }
-        appState.dispatchCanvasEvent("vim_scroll", payload: payload)
+        appState.visibleConversation?.view.scroll(by: action, isRepeat: isRepeat)
     }
 
     private func hideWindow() {
@@ -945,15 +887,13 @@ public struct MainSplitView: View {
 
     private func closeFindBar() {
         appState.findVisible = false
-        router.clearFind(selectedTab: appState.selectedTab)
+        appState.endFind()
     }
 
     private func copySelectionOrAnswer(plain: Bool) {
-        let native = appState.showsNativeConversation ? appState.conversation : nil
         Task {
-            // The canvas has the same answers, but not what is selected in the native view.
-            if let selected = await native?.selectedText() { return appState.copyText(selected) }
-            appState.dispatchCanvasEvent("copy_selection_or_answer", payload: ["plain": .bool(plain)])
+            if let selected = await appState.visibleConversation?.selectedText() { return appState.copyText(selected) }
+            appState.copyLatestAnswer(plain: plain)
         }
     }
 

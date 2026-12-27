@@ -1,7 +1,6 @@
 {
-  "divergence": "canvas.js shows the turn. The app attaches only to a conversation that it shows, so the snapshot is of a page that was left.",
   "events": [
-    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "cleared", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
     {"type": "stream_snapshot", "conversationId": 12, "turnId": 58, "id": 58, "status": "running", "prompt": "And on Sunday?", "hidePrompt": false, "profile": null, "projectSlug": "travel", "markdown": "", "html": "", "progress": null, "statusNotes": [], "widgets": [], "pendingQuestion": null, "queuedMessages": []}
   ],
   "expect": {

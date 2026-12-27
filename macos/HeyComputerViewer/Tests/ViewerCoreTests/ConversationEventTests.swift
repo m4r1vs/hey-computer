@@ -148,7 +148,7 @@ final class ConversationEventTests: XCTestCase {
             {"type":"stream_done","id":58,"turnId":58,"conversationId":12,"prompt":"And on Sunday?","hidePrompt":false,
              "markdown":"One at 10:04.","html":"<p>One at 10:04.</p>","widgets":[],"denied":["curl example.org"],
              "profile":null,"projectSlug":"travel","statusNotes":[],"badge":"default","durationMs":2400,
-             "createdAt":"2026-03-02 09:32","activatedDayPlanDates":[]}
+             "createdAt":"2026-03-02 09:32"}
             """),
             .done(StreamDone(
                 turnId: 58,
@@ -236,16 +236,13 @@ final class ConversationEventTests: XCTestCase {
         let payload: [String: AnyCodable] = [
             "thread": try AnyCodable.fromEncodable(thread),
             "activeTurnId": .uint(12),
-            "activatedDayPlanDates": .array([]),
         ]
         XCTAssertEqual(ConversationEvent(type: "thread_loaded", payload: payload), .threadLoaded(thread))
         XCTAssertNil(ConversationEvent(type: "thread_loaded", payload: [:]))
     }
 
     func testAConversationLeavesTheScreen() throws {
-        XCTAssertEqual(try event(#"{"type":"clear_canvas","title":"Hey Computer","subtitle":""}"#), .cleared)
-        XCTAssertEqual(try event(#"{"type":"markdown_loaded","title":"Notes","filePath":"/tmp/notes.md","html":""}"#), .cleared)
-        XCTAssertEqual(try event(#"{"type":"project_hub_loaded","title":"Travel","relPath":"travel.md","html":""}"#), .cleared)
+        XCTAssertEqual(try event(#"{"type":"cleared"}"#), .cleared)
     }
 
     func testAnIdOfZeroIsNoId() throws {

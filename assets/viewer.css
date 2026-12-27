@@ -5411,10 +5411,7 @@ math * {
 .hc-changes-remove > svg {
   width: calc(18 * var(--sp));
   height: calc(18 * var(--sp));
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
+  fill: currentColor;
 }
 
 .hc-changes > button:hover {
@@ -5823,25 +5820,27 @@ math * {
 /* ==========================================================================
    Cards (`HCCards` in widgets.js): Material 3 Expressive.
 
-   Sizes, shapes, type and springs are Material's own. One `--sp` is one of its
-   sp or dp: a card scales with the page's font size, and body text is close to
-   the size of an answer's.
+   The Android app is the reference (`ui/card/*.kt`): its sizes, shapes, type and
+   distances are the ones here. One `--sp` is one of its sp or dp: a card scales
+   with the page's font size, and body text is close to the size of an answer's.
+   A card has no container. It is a part of the answer, and only its rows, code
+   and tiles have a surface.
    Colors are the roles above, and only in pairs that palette.rs lists as
    readable: a role like `primary` is text only up to `surface-container`.
-   `--here` is the surface that something stands on. Cards are opaque in glass
-   mode too, because none of that holds on a see-through surface.
-   `Mine:` marks what Material does not say.
+   What depends on the width and on how long the words are is not a query, as
+   none can ask for both: `clamp(<if it fits>, (<needs> - <has>) * 999, <if not>)`.
+   `Mine:` marks what neither Material nor the Android app says.
    ========================================================================== */
 
 .hc-card {
   --sp: 0.075rem;
-  --here: var(--md-sys-color-surface);
-  /* What is written on `--here`, and what is written there more quietly. */
+  /* What is written on the surface something stands on, and what is written there more quietly. */
   --fg: var(--md-sys-color-on-surface);
   --fg-quiet: var(--md-sys-color-on-surface-variant);
-  /* Mine: from the edge of the card to its lists, and from there to where every text begins. */
-  --pad: calc(12 * var(--sp));
-  --inset: calc(16 * var(--sp));
+  /* The page is paper, and lighter paper lies on it. Material's own container hardly shows there. */
+  --row: light-dark(var(--md-sys-color-surface-container-lowest), var(--md-sys-color-surface-container));
+  --outer: calc(20 * var(--sp));
+  --inner: calc(4 * var(--sp));
   /* The springs of the expressive scheme: damping 0.6 and 0.8 for what moves, 1 for colors. */
   --fast-spatial: 350ms linear(0, 0.018 2.0%, 0.082 4.5%, 0.212 7.8%, 0.663 17.2%, 0.829 21.5%, 0.947 25.5%, 1.026 29.5%, 1.076 34.0%, 1.095 39.5%, 1.072 48.0%, 1.007 64.5%, 0.991 80.0%, 1);
   --spatial: 420ms linear(0, 0.019 2.5%, 0.086 5.8%, 0.241 10.8%, 0.551 20.0%, 0.709 25.8%, 0.828 31.5%, 0.916 37.8%, 0.975 45.0%, 1.009 54.8%, 1.012 73.8%, 1);
@@ -5851,10 +5850,6 @@ math * {
   container-type: inline-size;
   position: relative;
   display: block;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  /* The corner of a list and the distance to it: inside = outside - padding. */
-  border-radius: calc(16 * var(--sp) + var(--pad));
-  background-color: var(--here);
   color: var(--fg);
   /* Not the viewer's: a card is controls and short texts, and only code in it is monospaced. */
   font-family: "Roboto Flex", Roboto, system-ui, sans-serif;
@@ -5863,6 +5858,15 @@ math * {
   letter-spacing: 0;
   text-align: start;
   overflow-wrap: anywhere;
+}
+
+/* Here the page is as light as what is behind the window. The edge shows over white too. */
+[data-glass] .hc-card :is(.hc-seg:not(.hc-fold), .hc-summary, .hc-fold-body, .hc-code) {
+  box-shadow: inset 0 0 0 1px light-dark(color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent), transparent);
+}
+
+[data-glass] .hc-card .hc-more :is(.hc-seg, .hc-summary, .hc-fold-body, .hc-code) {
+  box-shadow: none;
 }
 
 .hc-card *,
@@ -5875,6 +5879,7 @@ math * {
   margin: 0;
   padding: 0;
   border: 0;
+  list-style: none;
 }
 
 .hc-card :is(button, input) {
@@ -5905,27 +5910,28 @@ math * {
   flex: none;
   width: calc(20 * var(--sp));
   height: calc(20 * var(--sp));
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  fill: currentColor;
 }
 
 /* Mine: Material names no ring for the web. `secondary` keeps 3:1 on every surface of a card. */
 .hc-card :is(a, button, summary, .hc-check, .hc-switch, .hc-code):focus-visible,
-.hc-option:has(:focus-visible) {
+.hc-option:has(:focus-visible),
+.hc-menu:has(:focus-visible) {
   outline: 3px solid var(--md-sys-color-secondary);
   outline-offset: 2px;
 }
 
+.hc-card :is(summary:focus-visible, .hc-menu:has(:focus-visible)) {
+  outline-offset: -3px;
+}
+
 /* State layers: the color of the content over its background. */
-.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-target, .hc-item-head) {
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-target, .hc-item-head, .hc-menu) {
   position: relative;
 }
 
-.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-target)::before,
-.hc-item-head:has(> .hc-item-main .hc-item-link)::before {
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-target, .hc-menu)::before,
+.hc-item-head:has(> .hc-item-title > .hc-item-link)::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -5936,219 +5942,39 @@ math * {
   transition: opacity var(--fast-effects);
 }
 
-.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary):hover::before,
-.hc-item-head:hover > .hc-target::before,
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-menu):hover::before,
+.hc-item-head:hover > .hc-item-lead > .hc-target::before,
 .hc-item-head:has(.hc-item-link):hover::before {
   opacity: 0.08;
 }
 
-.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary):active::before,
-.hc-item-head:active > .hc-target::before,
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-menu):active::before,
+.hc-item-head:active > .hc-item-lead > .hc-target::before,
 .hc-item-head:has(.hc-item-link):active::before {
   opacity: 0.1;
 }
 
 .hc-card :is(.hc-btn, .hc-icon-btn):disabled::before,
-.hc-option:has(:disabled)::before,
-.hc-target:has(:disabled)::before {
+.hc-card :is(.hc-option, .hc-target, .hc-menu):has(:disabled)::before {
   display: none;
 }
 
-/* Header */
+/* Header: title large, and on the line of the title what is said about the whole card. */
 .hc-card-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: baseline;
   justify-content: space-between;
-  gap: calc(4 * var(--sp)) calc(16 * var(--sp));
-  padding: calc(20 * var(--sp)) calc(var(--pad) + var(--inset)) 0;
+  gap: 0 calc(16 * var(--sp));
 }
 
-/* A short state stays beside the headline, a long one goes below it. */
 .hc-card-heading {
   flex: 1 1 60%;
   min-width: 0;
 }
 
-/* Headline medium, emphasized. */
-.hc-card .hc-card-title {
-  font-family: inherit;
-  font-size: calc(28 * var(--sp));
-  line-height: calc(36 / 28);
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--fg);
-}
-
-.hc-card .hc-card-sub {
-  font-size: calc(14 * var(--sp));
-  line-height: calc(20 / 14);
-  color: var(--fg-quiet);
-}
-
-.hc-card-state {
-  min-height: calc(36 * var(--sp));
-}
-
-/* On the line of the title. */
-.hc-card-header > .hc-count {
-  padding-top: calc(11 * var(--sp));
-}
-
-.hc-card-body {
-  gap: calc(24 * var(--sp));
-  padding: calc(16 * var(--sp)) var(--pad) calc(20 * var(--sp));
-}
-
-/* A list goes from edge to edge, and whatever has no edge of its own stands where its text does. */
-.hc-card-body > :is(.hc-text, .hc-badge, .hc-count, .hc-btn, .hc-row, .hc-toggle, .hc-slider, .hc-choice,
-    .hc-field, .hc-progress, .hc-disclosure, .hc-divider),
-.hc-card-body > .hc-section > :is(.hc-section-head, .hc-text, .hc-badge, .hc-count, .hc-btn, .hc-row,
-    .hc-toggle, .hc-slider, .hc-choice, .hc-field, .hc-progress, .hc-disclosure, .hc-divider) {
-  margin-inline: var(--inset);
-}
-
-/* Its label begins where every text does. */
-:is(.hc-card-body, .hc-card-body > .hc-section) > .hc-row:has(> .hc-btn[data-link]:not([data-tone]):first-child) {
-  margin-inline-start: calc(var(--inset) - 12 * var(--sp));
-}
-
-/* Remarks on a meter, and on each other, are one group with it. */
-.hc-card-body > .hc-text-note + :is(.hc-text-note, .hc-progress),
-.hc-card-body > .hc-progress + .hc-text-note {
-  margin-top: calc(-16 * var(--sp));
-}
-
-.hc-card-body > .hc-divider {
-  width: auto;
-}
-
-.hc-card-body > :is(.hc-badge, .hc-btn, .hc-count),
-.hc-card-body > .hc-section > :is(.hc-badge, .hc-btn, .hc-count) {
-  max-width: calc(100% - 2 * var(--inset));
-}
-
-.hc-card-body > :last-child:is(.hc-list, .hc-grid, .hc-item, .hc-section:has(> .hc-list:last-child)) {
-  margin-bottom: calc(-8 * var(--sp));
-}
-
-@container (max-width: 480px) {
-  .hc-card .hc-card-title {
-    font-size: calc(24 * var(--sp));
-    line-height: calc(32 / 24);
-  }
-
-  .hc-card-header > .hc-count {
-    padding-top: calc(8 * var(--sp));
-  }
-}
-
-/* A picture, and beside it what the card is about. */
-.hc-card[data-look="hero"] .hc-card-body {
-  padding-top: calc(4 * var(--sp));
-}
-
-.hc-card[data-look="hero"] .hc-card-body:has(> .hc-beside) {
-  padding-block: var(--pad);
-}
-
-.hc-beside .hc-card-header {
-  padding: 0;
-}
-
-.hc-card[data-look="hero"] .hc-card-title {
-  font-size: calc(14 * var(--sp));
-  line-height: calc(20 / 14);
-  color: var(--fg-quiet);
-}
-
-.hc-card[data-look="hero"] .hc-card-state {
-  min-height: calc(20 * var(--sp));
-}
-
-.hc-card[data-look="hero"] .hc-beside > .hc-stack {
-  gap: calc(4 * var(--sp));
-  padding: calc(8 * var(--sp)) var(--inset);
-}
-
-.hc-card[data-look="hero"] .hc-section {
-  gap: calc(16 * var(--sp));
-}
-
-.hc-card[data-look="hero"] .hc-row + .hc-row {
-  margin-top: calc(-8 * var(--sp));
-}
-
-.hc-beside .hc-row:has(> .hc-btn[data-link]:not([data-tone]):first-child) {
-  margin-inline-start: calc(-12 * var(--sp));
-}
-
-.hc-card[data-look="hero"] .hc-section-head + .hc-text-note {
-  margin-top: calc(-12 * var(--sp));
-}
-
+.hc-card .hc-card-title,
 .hc-card[data-look="hero"] .hc-section-title {
-  font-size: calc(28 * var(--sp));
-  line-height: calc(36 / 28);
-}
-
-/* What a card that is locked holds is still there to be read, so nothing fades. Only the color
-   that says "this can be used" goes. */
-.hc-card:not([data-state="active"]) :is(.hc-check, .hc-switch):checked {
-  border-color: var(--md-sys-color-on-surface-variant);
-  background-color: var(--md-sys-color-on-surface-variant);
-}
-
-.hc-card:not([data-state="active"]) :is(.hc-check, .hc-switch):checked::before {
-  background-color: var(--md-sys-color-surface);
-}
-
-.hc-card:not([data-state="active"]) .hc-track-on {
-  background-color: var(--md-sys-color-on-surface-variant);
-}
-
-.hc-card:not([data-state="active"]) .hc-range::-webkit-slider-thumb {
-  background-color: var(--md-sys-color-on-surface-variant);
-}
-
-.hc-card:not([data-state="active"]) .hc-track-off {
-  background-color: var(--md-sys-color-surface-container-highest);
-}
-
-.hc-card:not([data-state="active"]) .hc-options[data-look="joined"] > .hc-option {
-  background-color: var(--md-sys-color-surface-container-highest);
-  color: var(--md-sys-color-on-surface);
-}
-
-.hc-card:not([data-state="active"]) .hc-options > .hc-option:has(:checked) {
-  background-color: var(--md-sys-color-on-surface-variant);
-  color: var(--md-sys-color-surface);
-}
-
-/* What was chosen keeps its shape and takes a color that asks for nothing. */
-.hc-card:not([data-state="active"]) .hc-item:has(> .hc-item-head .hc-check:checked) {
-  --here: var(--md-sys-color-surface-container-highest);
-  --fg: var(--md-sys-color-on-surface);
-  --fg-quiet: var(--md-sys-color-on-surface-variant);
-}
-
-/* What this app cannot do for a card that is still in use. */
-.hc-card :is(.hc-check, .hc-switch, .hc-range, .hc-input)[data-unsupported],
-.hc-slider-box:has([data-unsupported]) > .hc-track,
-.hc-option:has([data-unsupported]) {
-  opacity: 0.38;
-}
-
-.hc-card[data-state="superseded"] {
-  border-style: dashed;
-}
-
-.hc-card[data-state="superseded"] .hc-card-title {
-  color: var(--fg-quiet);
-}
-
-/* Containers */
-.hc-card .hc-section-title {
   font-family: inherit;
   font-size: calc(22 * var(--sp));
   line-height: calc(28 / 22);
@@ -6157,16 +5983,64 @@ math * {
   color: var(--fg);
 }
 
-@container (max-width: 480px) {
-  .hc-card .hc-section-title {
-    font-size: calc(16 * var(--sp));
-    line-height: 1.5;
-    font-weight: 700;
-  }
+.hc-card .hc-card-sub {
+  margin-top: calc(2 * var(--sp));
+  color: var(--fg-quiet);
 }
 
-.hc-section {
-  gap: calc(12 * var(--sp));
+.hc-card-state {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4 * var(--sp));
+  color: var(--fg-quiet);
+  font-weight: 500;
+}
+
+.hc-card-state .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+}
+
+/* This one is a sentence. */
+.hc-card[data-state="superseded"] .hc-card-state {
+  flex: 1 0 100%;
+  margin-top: calc(12 * var(--sp));
+}
+
+.hc-card-header + .hc-card-body {
+  margin-top: calc(12 * var(--sp));
+}
+
+/* Between a part and what stands above it. */
+.hc-stack > :not(:first-child):is(.hc-section) {
+  margin-top: calc(12 * var(--sp));
+}
+
+/* About one thing: what kind of card it is stands in a small line above. */
+.hc-card[data-look="hero"] .hc-card-title {
+  font-size: inherit;
+  line-height: inherit;
+  color: var(--fg-quiet);
+}
+
+.hc-card[data-look="hero"] .hc-card-header + .hc-section {
+  margin-top: calc(-10 * var(--sp));
+}
+
+/* Containers */
+.hc-card .hc-section-title {
+  font-family: inherit;
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+  font-weight: 700;
+  letter-spacing: 0;
+  color: var(--fg);
+}
+
+.hc-card .hc-more .hc-section-title {
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: 500;
 }
 
 .hc-section-head {
@@ -6177,26 +6051,10 @@ math * {
   gap: 0 calc(16 * var(--sp));
 }
 
-.hc-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: calc(8 * var(--sp));
-  min-width: 0;
-}
-
-.hc-row > * {
-  max-width: 100%;
-}
-
-.hc-row > :is(.hc-badge, .hc-btn, .hc-count) {
-  align-self: center;
-}
-
 .hc-beside {
   display: flex;
   flex-wrap: wrap;
-  gap: calc(16 * var(--sp));
+  gap: calc(12 * var(--sp)) calc(20 * var(--sp));
 }
 
 .hc-beside > .hc-image {
@@ -6209,39 +6067,63 @@ math * {
   justify-content: center;
 }
 
+/* Tiles. `--most` or else `--fewer` of them stand in a line if each has the room it needs, or one. */
 .hc-grid {
+  container-type: inline-size;
+}
+
+.hc-cells {
+  --gap: calc(12 * var(--sp));
+  --short-of-most: calc((var(--most) * var(--need) * var(--sp) + (var(--most) - 1) * var(--gap) - 100cqi) * 999);
+  --short-of-fewer: calc((var(--fewer) * var(--need) * var(--sp) + (var(--fewer) - 1) * var(--gap) - 100cqi) * 999);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(240 * var(--sp))), 1fr));
-  align-items: start;
-  gap: calc(8 * var(--sp));
+  /* A little less than its share, as shares do not always add up to the whole. */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(
+    (100cqi - (var(--most) - 1) * var(--gap)) / var(--most) - 0.5px,
+    var(--short-of-most),
+    clamp(
+      (100cqi - (var(--fewer) - 1) * var(--gap)) / var(--fewer) - 0.5px,
+      var(--short-of-fewer),
+      100cqi
+    )
+  )), 1fr));
+  gap: var(--gap);
 }
 
-.hc-grid > * {
-  min-width: 0;
+.hc-cell {
+  container-type: inline-size;
 }
 
-/* Sections that are lists have no box, so the distance has to part them. */
-.hc-grid:has(> .hc-section > .hc-list) {
-  gap: calc(16 * var(--sp));
+.hc-cell > .hc-rows:only-child,
+.hc-cell > .hc-rows:only-child > .hc-seg {
+  flex: 1 0 auto;
 }
 
-.hc-grid .hc-section-title {
-  font-size: calc(16 * var(--sp));
-  line-height: 1.5;
-  font-weight: 700;
+/* Below each other, rows are one list. The length has to be known here, where the width is that of the grid. */
+@property --hc-joined {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
 }
 
-.hc-grid > .hc-section:has(> .hc-list) > .hc-section-head {
-  margin-inline: var(--inset);
+.hc-cells {
+  --hc-joined: clamp(0px, min(var(--short-of-most), var(--short-of-fewer)), 100cqi);
 }
 
-/* Parts side by side need an edge of their own. A list already has one. */
-.hc-grid > .hc-section:not(:has(> .hc-list)) {
-  --here: var(--md-sys-color-surface-container);
-  height: 100%;
-  padding: calc(16 * var(--sp));
-  border-radius: calc(16 * var(--sp));
-  background-color: var(--here);
+.hc-cells:has(> .hc-cell > .hc-section) {
+  row-gap: calc(24 * var(--sp));
+}
+
+.hc-cell[data-joins] {
+  margin-top: max(calc(2 * var(--sp)) - var(--gap), -1 * var(--hc-joined));
+}
+
+.hc-cell[data-joins] > .hc-rows > .hc-seg {
+  --top: max(var(--inner), var(--outer) - var(--hc-joined));
+}
+
+.hc-cell:has(+ [data-joins]) > .hc-rows > .hc-seg {
+  --bottom: max(var(--inner), var(--outer) - var(--hc-joined));
 }
 
 .hc-divider {
@@ -6252,134 +6134,194 @@ math * {
   background-color: var(--md-sys-color-outline-variant);
 }
 
-/* Lists: the segmented one, round outside and nearly square between. */
-.hc-card .hc-list {
+/* Rows: segments of one shape, round outside and nearly square between. */
+.hc-rows {
   display: flex;
   flex-direction: column;
   gap: calc(2 * var(--sp));
-  list-style: none;
+  min-width: 0;
 }
 
-.hc-item {
-  --here: var(--md-sys-color-surface-container);
+.hc-seg {
+  --top: var(--inner);
+  --bottom: var(--inner);
   min-width: 0;
-  border-radius: calc(16 * var(--sp));
-  background-color: var(--here);
+  border-radius: var(--top) var(--top) var(--bottom) var(--bottom);
+  background-color: var(--row);
   color: var(--fg);
   transition: border-radius var(--fast-spatial), background-color var(--effects), color var(--effects);
 }
 
-.hc-list > .hc-item {
-  border-radius: calc(4 * var(--sp));
+.hc-rows > :first-child {
+  --top: var(--outer);
 }
 
-.hc-list > .hc-item:has(> .hc-item-head :is(.hc-check:enabled, .hc-item-link)):hover {
-  border-radius: calc(12 * var(--sp));
+.hc-rows > :last-child {
+  --bottom: var(--outer);
 }
 
-.hc-list > :first-child {
-  border-start-start-radius: calc(16 * var(--sp));
-  border-start-end-radius: calc(16 * var(--sp));
+.hc-seg:has(> :is(.hc-toggle, .hc-menu):active :enabled),
+.hc-seg:has(> .hc-item-head:active :is(.hc-check:enabled, .hc-item-link)) {
+  --top: var(--outer);
+  --bottom: var(--outer);
 }
 
-.hc-list > :last-child {
-  border-end-start-radius: calc(16 * var(--sp));
-  border-end-end-radius: calc(16 * var(--sp));
+/* A row in a row has no surface of its own. */
+.hc-more .hc-seg {
+  background-color: transparent;
 }
 
-/* The whole row is what is chosen: another color and another shape, not only a tick. */
-.hc-item:has(> .hc-item-head .hc-check:checked) {
-  --here: var(--md-sys-color-secondary-container);
-  --fg: var(--md-sys-color-on-secondary-container);
+/* What is chosen: the color says it. Loose shapes in a list of ticks would only be restless. */
+.hc-seg:has(> .hc-item-head .hc-check:checked) {
   --fg-quiet: var(--md-sys-color-on-secondary-container);
+  background-color: var(--md-sys-color-secondary-container);
 }
 
-.hc-list > .hc-item:has(> .hc-item-head .hc-check:checked),
-.hc-list > .hc-item:has(> .hc-item-head :is(.hc-check:enabled, .hc-item-link)):active {
-  border-radius: calc(16 * var(--sp));
-}
-
-.hc-list-other {
-  padding: calc(8 * var(--sp)) var(--inset);
-}
-
+/* The words of a row: its title, what stands below that, and what stands at its ends. */
 .hc-item-head {
-  display: flex;
-  align-items: center;
-  gap: calc(12 * var(--sp));
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  align-content: center;
+  align-items: start;
   min-height: calc(56 * var(--sp));
   padding: calc(10 * var(--sp)) calc(16 * var(--sp));
   border-radius: inherit;
 }
 
-.hc-item-head:has(.hc-item-sub) {
+.hc-item-head:has(> .hc-item-sub) {
   min-height: calc(72 * var(--sp));
 }
 
-/* From here on what leads and what ends the row belongs to its first line. */
-.hc-item[data-tall] > .hc-item-head {
-  align-items: flex-start;
+.hc-item[data-more] > .hc-item-head {
   min-height: 0;
-  padding-block: calc(12 * var(--sp));
-}
-
-.hc-item[data-tall] > .hc-item-head > :is(.hc-item-lead, .hc-item-open) {
-  height: calc(24 * var(--sp));
-  align-items: center;
-}
-
-.hc-item[data-tall] > .hc-item-head > .hc-target {
-  margin-block: calc(-8 * var(--sp));
+  padding-bottom: 0;
 }
 
 label.hc-item-head:not(:has(:disabled)) {
   cursor: pointer;
 }
 
-.hc-item-main {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 0;
-  min-width: 0;
+.hc-item-title,
+.hc-label {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+  letter-spacing: 0.01em;
 }
 
 .hc-item-title {
-  font-size: calc(16 * var(--sp));
-  line-height: 1.5;
+  grid-area: 1 / 2;
 }
 
 .hc-item-sub {
+  grid-area: 2 / 2;
+  letter-spacing: 0.01em;
   color: var(--fg-quiet);
 }
 
-.hc-item-end {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  flex: 0 1 auto;
-  max-width: 40%;
-  text-align: end;
+.hc-item-lead {
+  grid-area: 1 / 1 / 5 / 2;
+  align-self: stretch;
+  width: calc(36 * var(--sp));
+  color: var(--fg-quiet);
 }
 
-.hc-item[data-tall] > .hc-item-head > .hc-item-end {
-  padding-top: calc(2 * var(--sp));
-}
-
-.hc-item-end > .hc-badge {
-  align-self: flex-end;
-}
-
-/* Mine: Material has `label small` here. These are times and prices, which are read first. */
 .hc-item-meta {
+  grid-area: 1 / 3 / 5 / 4;
+  align-self: stretch;
+  padding-inline-start: calc(12 * var(--sp));
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--fg-quiet);
 }
 
-.hc-item-lead,
-.hc-item-open {
-  display: flex;
+.hc-item-head > :is(.hc-item-open, .hc-item-tone, .hc-icon-btn) {
+  grid-area: 1 / 5 / 5 / 6;
+  align-self: center;
+  margin-inline-start: calc(6 * var(--sp));
   color: var(--fg-quiet);
+}
+
+.hc-item-head > :is(.hc-item-open, .hc-item-tone) {
+  width: calc(18 * var(--sp));
+}
+
+.hc-item-head > .hc-item-tone {
+  grid-column: 4 / 5;
+}
+
+/* In the middle of a row of two lines, and beside the first line of a higher one. */
+.hc-item-lead > *,
+.hc-item-head > :is(.hc-item-open, .hc-item-tone) {
+  height: clamp(calc(24 * var(--sp)), (54 * var(--sp) - 100%) * 999, 100%);
+}
+
+.hc-item-meta {
+  display: flex;
+  align-items: center;
+  height: clamp(calc(24 * var(--sp)), (54 * var(--sp) - 100%) * 999, 100%);
+}
+
+.hc-item[data-more] > .hc-item-head > :is(.hc-item-open, .hc-item-tone),
+.hc-item[data-more] > .hc-item-head > .hc-item-lead > * {
+  height: calc(24 * var(--sp));
+}
+
+.hc-item-head > :is(.hc-item-open, .hc-item-tone) {
+  align-self: start;
+}
+
+.hc-item-lead > .hc-icon {
+  display: block;
+  width: calc(24 * var(--sp));
+}
+
+/* In a high row they stand beside the title, and what is below it has the whole width. */
+:where(.hc-item[data-more] > .hc-item-head, .hc-item-head:has(> .hc-item-facts)) > .hc-item-meta {
+  grid-row-end: 2;
+  height: calc(24 * var(--sp));
+}
+
+:where(.hc-item[data-more] > .hc-item-head, .hc-item-head:has(> .hc-item-facts)) > .hc-item-sub {
+  grid-column-end: 4;
+}
+
+.hc-item-facts {
+  grid-area: 4 / 2 / 5 / 4;
+  margin-top: calc(6 * var(--sp));
+}
+
+.hc-item-head:not(:has(> .hc-item-sub)) > .hc-item-facts {
+  margin-top: 0;
+}
+
+/* It would leave no room for the title. */
+.hc-card .hc-item-meta[data-fits="never"] {
+  grid-area: 3 / 2 / 4 / 4;
+  height: auto;
+  padding: 0;
+  font-weight: 400;
+  white-space: normal;
+}
+
+@container (max-width: 600px) {
+  .hc-card .hc-item-meta[data-fits="wide"] {
+    grid-area: 3 / 2 / 4 / 4;
+    height: auto;
+    padding: 0;
+    font-weight: 400;
+    white-space: normal;
+  }
+}
+
+@container (max-width: 360px) {
+  .hc-card .hc-item-meta[data-fits="phone"] {
+    grid-area: 3 / 2 / 4 / 4;
+    height: auto;
+    padding: 0;
+    font-weight: 400;
+    white-space: normal;
+  }
 }
 
 .hc-item-link {
@@ -6404,311 +6346,271 @@ label.hc-item-head:not(:has(:disabled)) {
   outline-offset: -3px;
 }
 
-.hc-item-more {
+/* What a row holds besides its words. Everything in it is a step smaller. */
+.hc-more {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  gap: calc(6 * var(--sp));
+  min-width: 0;
+  padding: calc(6 * var(--sp)) calc(16 * var(--sp)) calc(10 * var(--sp));
+}
+
+.hc-item-head:not(:has(> :is(.hc-item-sub, .hc-item-facts))) + .hc-more {
+  padding-top: 0;
+}
+
+/* Below the words, not below the box or the icon. */
+.hc-item-head:has(> .hc-item-lead) + .hc-more {
+  padding-inline-start: calc(52 * var(--sp));
+}
+
+.hc-more :is(.hc-item-head, .hc-toggle, .hc-slider, .hc-choice, .hc-menu, .hc-summary) {
+  padding: calc(4 * var(--sp)) 0;
+}
+
+.hc-more .hc-more {
+  padding: calc(6 * var(--sp)) 0;
+}
+
+/* One of several short points. */
+.hc-point {
+  display: flex;
   gap: calc(8 * var(--sp));
-  padding: 0 calc(16 * var(--sp)) calc(12 * var(--sp));
+  padding-block: calc(3 * var(--sp));
 }
 
-.hc-item-more > :not(.hc-btn, .hc-badge) {
-  width: 100%;
+.hc-card .hc-point {
+  border-radius: 0;
 }
 
-/* A supporting line goes on where the one above ended. */
-.hc-item-more > .hc-text-note:first-child {
-  margin-top: calc(-12 * var(--sp));
+.hc-rows:has(> .hc-point) {
+  gap: 0;
 }
 
-/* Below the text, not below the box or the icon. */
-.hc-item:has(> .hc-item-head > :is(.hc-target, .hc-item-lead)) > .hc-item-more {
-  padding-inline-start: calc(48 * var(--sp));
+.hc-point:not(:has(> .hc-icon))::before {
+  content: "\2022";
+  color: var(--fg-quiet);
 }
 
-.hc-item-more .hc-item {
-  background-color: transparent;
+.hc-point > .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+  margin-top: calc(1 * var(--sp));
+  color: var(--tone, var(--fg-quiet));
 }
 
-.hc-item-more .hc-item-head {
-  min-height: 0;
-  padding: calc(2 * var(--sp)) 0;
+.hc-point-main {
+  min-width: 0;
 }
 
-.hc-item-more .hc-item-title {
-  font-size: inherit;
-  line-height: inherit;
+.hc-point-main > span:not(.hc-spoken) {
+  display: block;
 }
 
-/* Where the only thing that can be done with a row stands at its end. The rest goes below both. */
-@container (min-width: 481px) {
-  .hc-list[data-ends="button"] > .hc-item:has(> .hc-item-more),
-  .hc-card-body > .hc-item:has(> .hc-item-more > .hc-btn:only-child) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-  }
-
-  .hc-list[data-ends="button"] > .hc-item > .hc-item-more,
-  .hc-card-body > .hc-item > .hc-item-more:has(> .hc-btn:only-child) {
-    display: contents;
-  }
-
-  .hc-list[data-ends="button"] > .hc-item > .hc-item-more > .hc-btn,
-  .hc-card-body > .hc-item > .hc-item-more > .hc-btn:only-child {
-    grid-area: 1 / 2;
-    align-self: center;
-    max-width: calc(240 * var(--sp));
-    margin-inline-end: calc(16 * var(--sp));
-  }
-
-  .hc-list[data-ends="button"] > .hc-item > .hc-item-more > :not(.hc-btn) {
-    grid-column: 1 / -1;
-    width: auto;
-    margin: calc(-8 * var(--sp)) calc(16 * var(--sp)) calc(8 * var(--sp));
-  }
-
-  .hc-list[data-ends="button"] > .hc-item:has(> .hc-item-head > :is(.hc-target, .hc-item-lead)) > .hc-item-more > :not(.hc-btn) {
-    margin-inline-start: calc(48 * var(--sp));
-  }
+.hc-point-main > .hc-facts:not(.hc-spoken) {
+  display: flex;
 }
 
-/* Buttons side by side have one height: the large one, or where that takes too much room, the usual one. */
-.hc-card-body .hc-row:has(> .hc-btn[data-tone="accent"]) > .hc-btn:not([data-link]) {
-  min-height: calc(56 * var(--sp));
-  padding-inline: calc(24 * var(--sp));
-  border-radius: calc(28 * var(--sp));
+.hc-point-more {
+  color: var(--fg-quiet);
+}
+
+.hc-point-more > * + *::before {
+  content: " \00b7  ";
+}
+
+/* Tones: only the icon and the state of a row have the color, its words are as readable as the others. */
+.hc-card :is(.hc-badge, .hc-text, .hc-seg):not([data-tone]) { --tone: initial; }
+.hc-card [data-tone="accent"] { --tone: var(--md-sys-color-primary); }
+.hc-card [data-tone="good"] { --tone: var(--md-sys-color-success); }
+.hc-card [data-tone="warn"] { --tone: var(--md-sys-color-warning); }
+.hc-card [data-tone="bad"] { --tone: var(--md-sys-color-error); }
+
+.hc-item[data-tone] > .hc-item-head > .hc-item-lead,
+.hc-item[data-tone] > .hc-item-head > .hc-item-tone {
+  color: var(--tone);
+}
+
+/* They are readable up to `surface-container`, so not on a row that is chosen or stands out. */
+.hc-item:has(> .hc-item-head .hc-check:checked) :is(.hc-badge[data-tone], .hc-item-tone, .hc-tone-mark) {
+  color: color-mix(in srgb, var(--tone) 45%, var(--fg));
+}
+
+.hc-card .hc-lit.hc-item :is(.hc-badge[data-tone], .hc-tone-mark) {
+  color: color-mix(in srgb, var(--tone) 70%, var(--fg));
+}
+
+.hc-tone-mark {
+  display: inline-flex;
+}
+
+/* The one thing to look at first. */
+.hc-card .hc-lit {
+  --row: var(--md-sys-color-primary-container);
+  --fg: var(--md-sys-color-on-primary-container);
+  --fg-quiet: var(--md-sys-color-on-primary-container);
+  --tone: var(--md-sys-color-on-primary-container);
+}
+
+.hc-lit .hc-text[data-tone="accent"] {
+  --tone: var(--fg);
+}
+
+.hc-card .hc-lit .hc-text:not(.hc-text-note) {
   font-size: calc(16 * var(--sp));
   line-height: 1.5;
 }
 
-@container (max-width: 480px) {
-  .hc-card-body .hc-row:has(> .hc-btn[data-tone="accent"]):has(> .hc-btn + .hc-btn) > .hc-btn {
-    min-height: calc(40 * var(--sp));
-    padding-inline: calc(16 * var(--sp));
-    border-radius: calc(20 * var(--sp));
-    font-size: inherit;
-    line-height: inherit;
-  }
-
-  /* Only the title shares its line with what ends the row. */
-  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) {
-    flex-wrap: wrap;
-    row-gap: 0;
-  }
-
-  /* So its state goes below, to the texts. */
-  .hc-item[data-tall] > .hc-item-head > .hc-item-end:not([data-long]) {
-    display: contents;
-  }
-
-  .hc-item[data-tall] > .hc-item-head > .hc-item-end:not([data-long]) > .hc-item-meta {
-    padding-top: calc(2 * var(--sp));
-    max-width: 60%;
-  }
-
-  .hc-item[data-tall] > .hc-item-head > .hc-item-end:not([data-long]) > .hc-badge {
-    order: 2;
-    flex: 1 0 100%;
-  }
-
-  .hc-item[data-tall] > .hc-item-head:has(> :is(.hc-target, .hc-item-lead)) > .hc-item-end:not([data-long]) > .hc-badge {
-    padding-inline-start: calc(32 * var(--sp));
-  }
-
-  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) > .hc-item-main {
-    display: contents;
-  }
-
-  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) .hc-item-title {
-    flex: 1 1 0;
-    min-width: 0;
-  }
-
-  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) .hc-item-sub {
-    order: 1;
-    flex: 1 0 100%;
-  }
-
-  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])):has(> :is(.hc-target, .hc-item-lead)) .hc-item-sub {
-    padding-inline-start: calc(32 * var(--sp));
-  }
-
-  .hc-item-head:has(> .hc-item-end[data-long]) {
-    flex-wrap: wrap;
-    row-gap: 0;
-  }
-
-  .hc-item-head > .hc-item-end[data-long] {
-    order: 1;
-    flex: 1 0 100%;
-    flex-direction: row;
-    flex-wrap: wrap;
-    column-gap: calc(12 * var(--sp));
-    max-width: 100%;
-    text-align: start;
-  }
-
-  .hc-item-head:has(> :is(.hc-target, .hc-item-lead)) > .hc-item-end[data-long] {
-    padding-inline-start: calc(32 * var(--sp));
-  }
-
-  .hc-item-head:has(> .hc-target):has(> .hc-item-lead) > .hc-item-end[data-long] {
-    padding-inline-start: calc(64 * var(--sp));
-  }
-}
-
-/* Tones */
-.hc-tone-mark {
-  display: inline-flex;
-  vertical-align: -0.2em;
-  margin-inline-end: calc(6 * var(--sp));
-}
-
-.hc-tone-mark .hc-icon {
-  width: calc(16 * var(--sp));
-  height: calc(16 * var(--sp));
-  stroke-width: 2.1;
-}
-
-/* Not inherited: a plain badge in a row that is a warning is a plain badge. */
-.hc-card :is(.hc-badge, .hc-btn, .hc-text, .hc-item):not([data-tone]) { --tone: initial; --box: initial; --on-box: initial; }
-.hc-card [data-tone="accent"] { --tone: var(--md-sys-color-primary); --box: var(--md-sys-color-primary-container); --on-box: var(--md-sys-color-on-primary-container); }
-.hc-card [data-tone="good"] { --tone: var(--md-sys-color-success); --box: var(--md-sys-color-success-container); --on-box: var(--md-sys-color-on-success-container); }
-.hc-card [data-tone="warn"] { --tone: var(--md-sys-color-warning); --box: var(--md-sys-color-warning-container); --on-box: var(--md-sys-color-on-warning-container); }
-.hc-card [data-tone="bad"] { --tone: var(--md-sys-color-error); --box: var(--md-sys-color-error-container); --on-box: var(--md-sys-color-on-error-container); }
-
-.hc-item[data-tone] > .hc-item-head > .hc-item-lead,
-.hc-item[data-tone] > .hc-item-head > .hc-item-main > .hc-item-title,
-.hc-text[data-tone] {
-  color: var(--tone);
-}
-
-.hc-item[data-tone]:has(> .hc-item-head .hc-check:checked) > .hc-item-head :is(.hc-item-lead, .hc-item-title) {
-  color: var(--fg);
-}
-
-.hc-item[data-tone="accent"] > .hc-item-head .hc-item-title {
-  font-weight: 700;
-}
-
-/* One that stands alone in the card, not in a list: the thing to look at first. */
-.hc-card-body > .hc-item[data-tone]:not(:has(> .hc-item-head > .hc-target)) {
-  --here: var(--box);
-  --fg: var(--on-box);
-  --fg-quiet: var(--on-box);
-  --tone: var(--on-box);
-}
-
-.hc-card-body > .hc-item[data-tone] > .hc-item-more .hc-text {
-  color: inherit;
-}
-
-.hc-card-body > .hc-item[data-tone] .hc-item-title {
-  font-weight: 700;
-}
-
-/* A sentence in it is what the block is for, and the title only names it. */
-.hc-card-body > .hc-item[data-tone]:has(> .hc-item-more > .hc-text-lead) .hc-item-title {
-  font-size: inherit;
-  line-height: inherit;
-}
-
-.hc-card-body > .hc-item[data-tone]:has(> .hc-item-more > .hc-text-lead) > .hc-item-head {
-  min-height: 0;
-  padding-block: calc(16 * var(--sp)) calc(4 * var(--sp));
-}
-
-.hc-card-body > .hc-item[data-tone]:has(> .hc-item-more > .hc-text-lead) > .hc-item-more {
-  padding-bottom: calc(16 * var(--sp));
-}
-
-.hc-card-body > .hc-item[data-tone] .hc-text-lead {
+/* Larger than anything below it, but no larger than the title of the card. */
+.hc-card .hc-lit .hc-text-lead {
   font-size: calc(22 * var(--sp));
   line-height: calc(28 / 22);
-}
-
-@container (max-width: 480px) {
-  .hc-card-body > .hc-item[data-tone] .hc-text-lead {
-    font-size: calc(16 * var(--sp));
-    line-height: 1.5;
-    font-weight: 700;
-  }
+  font-weight: 700;
 }
 
 /* Text */
 .hc-text {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+  letter-spacing: 0.01em;
   white-space: pre-line;
 }
 
-.hc-text-lead {
-  font-size: calc(16 * var(--sp));
-  line-height: 1.5;
-  font-weight: 500;
+.hc-card .hc-text-note,
+.hc-more .hc-text {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 / 14);
 }
 
-.hc-text-note:not([data-tone]) {
+.hc-text-lead {
+  font-weight: 600;
+}
+
+.hc-text-note {
   color: var(--fg-quiet);
 }
 
+.hc-text[data-tone="accent"]:not(.hc-text-quote) {
+  color: var(--tone);
+}
+
+.hc-text:has(> .hc-tone-mark) {
+  display: flex;
+  gap: calc(8 * var(--sp));
+}
+
+.hc-text > .hc-tone-mark {
+  color: var(--tone);
+}
+
+.hc-text > .hc-tone-mark > .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+  margin-top: calc(2 * var(--sp));
+}
+
 .hc-card .hc-text-quote {
-  padding-inline-start: calc(12 * var(--sp));
-  border-inline-start: 3px solid var(--tone, var(--md-sys-color-outline));
+  position: relative;
+  padding-inline-start: calc(15 * var(--sp));
+  color: var(--fg-quiet);
   font-style: italic;
 }
 
+.hc-text-quote::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: calc(3 * var(--sp));
+  border-radius: calc(1.5 * var(--sp));
+  background-color: var(--tone, color-mix(in srgb, var(--md-sys-color-on-surface-variant) 40%, transparent));
+}
+
+.hc-text-quote > .hc-tone-mark {
+  display: none;
+}
+
 .hc-count {
-  align-self: flex-start;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--fg-quiet);
 }
 
-.hc-section-head > .hc-count {
-  align-self: baseline;
+/* Badges are words in one line. Pills would look like something to press. */
+.hc-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(2 * var(--sp)) calc(12 * var(--sp));
+  min-width: 0;
 }
 
-/* A state in a word or two. Material's badge is a dot or a number on an icon, so this is a label. */
 .hc-badge {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
   gap: calc(4 * var(--sp));
   max-width: 100%;
   color: var(--tone, var(--fg-quiet));
   font-weight: 500;
 }
 
-/* The colors of the tones are readable up to `surface-container`, so not on a row that is chosen. */
-.hc-item:has(> .hc-item-head .hc-check:checked) .hc-badge[data-tone] {
-  color: color-mix(in srgb, var(--tone) 45%, var(--fg));
+.hc-badge[data-plain] + .hc-badge[data-plain] {
+  margin-inline-start: calc(-8 * var(--sp));
+}
+
+.hc-badge[data-plain] + .hc-badge[data-plain]::before {
+  content: "\00b7";
 }
 
 .hc-badge .hc-icon {
-  width: calc(18 * var(--sp));
-  height: calc(18 * var(--sp));
-}
-
-.hc-badge .hc-tone-mark {
-  display: none;
+  width: calc(16 * var(--sp));
+  height: calc(16 * var(--sp));
 }
 
 /* Buttons */
+.hc-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(8 * var(--sp));
+  min-width: 0;
+  /* Around each there is what a finger needs. */
+  margin-block: calc(4 * var(--sp));
+}
+
+.hc-more .hc-buttons {
+  margin-block: calc(8 * var(--sp));
+}
+
+/* Words without a container begin where the text above them does, in whichever line they are the first. On
+   the line of another button that one makes up for it. */
+.hc-buttons {
+  --indent: calc(16 * var(--sp));
+}
+
+.hc-more .hc-buttons {
+  --indent: calc(12 * var(--sp));
+}
+
+.hc-buttons > .hc-btn[data-look="text"] {
+  margin-inline-start: calc(-1 * var(--indent));
+}
+
+.hc-buttons > .hc-btn:has(+ .hc-btn[data-look="text"]) {
+  margin-inline-end: var(--indent);
+}
+
 .hc-btn {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
   justify-content: center;
   gap: calc(8 * var(--sp));
   max-width: 100%;
   min-height: calc(40 * var(--sp));
   padding: calc(6 * var(--sp)) calc(16 * var(--sp));
-  border: 1px solid transparent;
+  border: 0;
   border-radius: calc(20 * var(--sp));
-  background-color: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
+  background-color: transparent;
   font-weight: 500;
-  letter-spacing: 0.007em;
   text-align: center;
   text-decoration: none;
   cursor: pointer;
@@ -6718,42 +6620,26 @@ label.hc-item-head:not(:has(:disabled)) {
 }
 
 .hc-card .hc-btn {
+  color: var(--md-sys-color-primary);
+}
+
+.hc-card .hc-btn[data-look="tonal"] {
+  background-color: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
 }
 
-.hc-card .hc-btn[data-tone] {
-  background-color: var(--box);
-  color: var(--on-box);
-}
-
-.hc-card .hc-btn[data-tone="accent"] {
+.hc-card .hc-btn[data-look="filled"] {
   background-color: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
 }
 
-/* Another page is never what a card is for. */
-.hc-card .hc-btn[data-link]:not([data-tone]) {
-  padding-inline: calc(12 * var(--sp));
-  background-color: transparent;
-  color: var(--md-sys-color-primary);
+.hc-card .hc-btn[data-tone="bad"] {
+  color: var(--md-sys-color-error);
 }
 
-/* Medium: the one thing that the card asks for. */
-.hc-card :not(.hc-item-more, .hc-item-more *) > .hc-btn[data-tone="accent"] {
-  min-height: calc(56 * var(--sp));
-  padding-inline: calc(24 * var(--sp));
-  border-radius: calc(28 * var(--sp));
-  font-size: calc(16 * var(--sp));
-  line-height: 1.5;
-}
-
-.hc-card-body .hc-row:has(> .hc-btn[data-tone="accent"]) > .hc-btn:not([data-link]):active,
-.hc-card :not(.hc-item-more, .hc-item-more *) > .hc-btn[data-tone="accent"]:active {
-  border-radius: calc(12 * var(--sp));
-}
-
-.hc-btn .hc-tone-mark {
-  margin: 0;
+.hc-card .hc-btn[data-look="tonal"][data-tone="bad"] {
+  background-color: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
 }
 
 .hc-btn:active,
@@ -6761,37 +6647,20 @@ label.hc-item-head:not(:has(:disabled)) {
   border-radius: calc(8 * var(--sp));
 }
 
-/* Extra small, where a row has actions of its own. The first is the likely one, the rest is text. */
-.hc-item .hc-btn {
+/* Extra small, where a row has actions of its own. */
+.hc-more .hc-btn {
   min-height: calc(32 * var(--sp));
   padding: calc(4 * var(--sp)) calc(12 * var(--sp));
-  border-radius: calc(16 * var(--sp));
-}
-
-.hc-card .hc-item .hc-btn:not([data-tone], :disabled) {
-  background-color: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
-}
-
-.hc-card .hc-item .hc-btn ~ .hc-btn:not([data-tone], :disabled) {
-  background-color: transparent;
-  color: var(--fg);
+  gap: calc(4 * var(--sp));
 }
 
 /* On a surface that has a color already. */
-.hc-card :is(.hc-item:has(> .hc-item-head .hc-check:checked), .hc-card-body > .hc-item[data-tone])
-  .hc-btn:not([data-tone], :disabled, .hc-btn ~ *) {
-  background-color: color-mix(in srgb, var(--fg) 12%, transparent);
-  color: var(--fg);
+.hc-card :is(.hc-seg:has(> .hc-item-head .hc-check:checked), .hc-lit) .hc-btn:not([data-tone]) {
+  color: var(--fg-quiet);
 }
 
-.hc-item .hc-btn:active {
-  border-radius: calc(8 * var(--sp));
-}
-
-.hc-item .hc-btn .hc-icon {
-  width: calc(18 * var(--sp));
-  height: calc(18 * var(--sp));
+.hc-card :is(.hc-seg:has(> .hc-item-head .hc-check:checked), .hc-lit) .hc-btn[data-look="tonal"]:not([data-tone]) {
+  background-color: color-mix(in srgb, var(--fg-quiet) 12%, transparent);
 }
 
 .hc-icon-btn {
@@ -6801,61 +6670,67 @@ label.hc-item-head:not(:has(:disabled)) {
   flex: none;
   width: calc(40 * var(--sp));
   height: calc(40 * var(--sp));
+  margin: calc(-8 * var(--sp)) calc(-11 * var(--sp)) calc(-8 * var(--sp)) 0;
   padding: 0;
-  border: 0;
   border-radius: calc(20 * var(--sp));
-  background-color: transparent;
   cursor: pointer;
   transition: border-radius var(--fast-spatial);
 }
 
-.hc-card .hc-icon-btn {
-  color: var(--md-sys-color-on-surface-variant);
+.hc-icon-btn > .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
 }
 
 .hc-card .hc-btn:disabled {
-  border-color: transparent;
   background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
   color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent);
   cursor: default;
 }
 
-.hc-card .hc-icon-btn:disabled {
-  opacity: 0.38;
-  cursor: default;
+.hc-card .hc-btn[data-look="text"]:disabled {
+  background-color: transparent;
 }
 
 /* Checkbox */
 .hc-target {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  flex: none;
+  width: calc(24 * var(--sp));
+  border-radius: 50%;
+}
+
+/* The state layer is larger than what it takes up in the row. */
+.hc-card .hc-target::before {
+  inset: 50% auto auto 50%;
   width: calc(40 * var(--sp));
   height: calc(40 * var(--sp));
-  /* The target is larger than what it takes up in the row. */
-  margin: calc(-11 * var(--sp)) calc(-10 * var(--sp));
-  border-radius: 50%;
+  transform: translate(-50%, -50%);
 }
 
 .hc-check {
   appearance: none;
   position: relative;
-  width: calc(18 * var(--sp));
-  height: calc(18 * var(--sp));
-  border: 2px solid var(--md-sys-color-on-surface-variant);
+  flex: none;
+  width: calc(20 * var(--sp));
+  height: calc(20 * var(--sp));
+  border: calc(2 * var(--sp)) solid var(--md-sys-color-on-surface-variant);
   border-radius: calc(2 * var(--sp));
   background-color: transparent;
   cursor: inherit;
   transition: background-color var(--effects), border-color var(--effects);
 }
 
+.hc-card .hc-check {
+  margin: 0 calc(2 * var(--sp));
+}
+
 .hc-check::before {
   content: "";
   position: absolute;
-  inset: 0;
+  inset: calc(-2 * var(--sp));
   background-color: var(--md-sys-color-on-primary);
-  clip-path: polygon(8% 52%, 20% 40%, 40% 60%, 80% 18%, 92% 30%, 40% 84%);
+  clip-path: polygon(20% 43%, 40% 63%, 80% 23%, 87% 30%, 40% 77%, 13% 50%);
   transform: scale(0);
   transition: transform var(--fast-spatial);
 }
@@ -6869,13 +6744,41 @@ label.hc-item-head:not(:has(:disabled)) {
   transform: scale(1);
 }
 
+/* What a tick has become when it cannot be changed any more. */
+.hc-card:not([data-state="active"]) .hc-check {
+  border-color: var(--md-sys-color-on-surface-variant);
+  border-radius: 50%;
+}
+
+.hc-card:not([data-state="active"]) .hc-check:checked {
+  background-color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-card:not([data-state="active"]) .hc-check:checked::before {
+  background-color: var(--md-sys-color-surface-container-highest);
+}
+
+.hc-card:not([data-state="active"]) .hc-seg:has(> .hc-item-head .hc-check:checked) {
+  --fg-quiet: var(--md-sys-color-on-surface-variant);
+  background-color: var(--md-sys-color-surface-container-highest);
+}
+
+/* What this app cannot do for a card that is still in use. */
+.hc-card :is(.hc-check, .hc-switch, .hc-range, .hc-input)[data-unsupported],
+.hc-slider-box:has([data-unsupported]) > .hc-track,
+.hc-option:has([data-unsupported]),
+.hc-menu:has([data-unsupported]) > :not(.hc-label) {
+  opacity: 0.38;
+}
+
 /* Switch */
 .hc-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: calc(16 * var(--sp));
-  min-height: calc(40 * var(--sp));
+  min-height: calc(56 * var(--sp));
+  padding: calc(10 * var(--sp)) calc(16 * var(--sp));
 }
 
 .hc-toggle:not(:has(:disabled)) {
@@ -6888,7 +6791,7 @@ label.hc-item-head:not(:has(:disabled)) {
   flex: none;
   width: calc(52 * var(--sp));
   height: calc(32 * var(--sp));
-  border: 2px solid var(--md-sys-color-outline);
+  border: calc(2 * var(--sp)) solid var(--md-sys-color-outline);
   border-radius: calc(16 * var(--sp));
   background-color: var(--md-sys-color-surface-container-highest);
   cursor: inherit;
@@ -6897,11 +6800,11 @@ label.hc-item-head:not(:has(:disabled)) {
 
 .hc-switch::before {
   --size: 16;
-  --center: 16;
+  --center: 14;
   content: "";
   position: absolute;
   top: 50%;
-  inset-inline-start: calc((var(--center) - var(--size) / 2) * var(--sp) - 2px);
+  inset-inline-start: calc((var(--center) - var(--size) / 2) * var(--sp));
   width: calc(var(--size) * var(--sp));
   height: calc(var(--size) * var(--sp));
   border-radius: 50%;
@@ -6918,7 +6821,7 @@ label.hc-item-head:not(:has(:disabled)) {
 
 .hc-switch:checked::before {
   --size: 24;
-  --center: 36;
+  --center: 34;
   background-color: var(--md-sys-color-on-primary);
 }
 
@@ -6927,10 +6830,15 @@ label.hc-item-head:not(:has(:disabled)) {
 }
 
 /* Slider: two tracks, and between them the handle of the real input. */
+.hc-slider {
+  padding: calc(10 * var(--sp)) calc(16 * var(--sp));
+}
+
 .hc-slider-head {
   display: flex;
+  align-items: baseline;
   justify-content: space-between;
-  gap: calc(12 * var(--sp));
+  gap: calc(16 * var(--sp));
 }
 
 .hc-slider-value {
@@ -6939,19 +6847,19 @@ label.hc-item-head:not(:has(:disabled)) {
   text-align: end;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: var(--md-sys-color-on-surface-variant);
+  color: var(--fg-quiet);
 }
 
 .hc-slider-box {
   --handle: calc(4 * var(--sp));
   --from-start: calc(var(--at) * (100% - var(--handle)));
   position: relative;
-  height: calc(44 * var(--sp));
+  height: calc(48 * var(--sp));
 }
 
 .hc-track {
   position: absolute;
-  top: calc(14 * var(--sp));
+  top: calc(16 * var(--sp));
   height: calc(16 * var(--sp));
   pointer-events: none;
 }
@@ -6977,16 +6885,34 @@ label.hc-item-head:not(:has(:disabled)) {
   overflow: hidden;
 }
 
-/* The stop at the end of the track. */
-.hc-track-off::after {
-  content: "";
+/* The stop at the end of the track, and the places on the way there. */
+.hc-track-off::after,
+.hc-mark {
   position: absolute;
-  top: calc(6 * var(--sp));
-  inset-inline-end: calc(6 * var(--sp));
   width: calc(4 * var(--sp));
   height: calc(4 * var(--sp));
   border-radius: 50%;
-  background-color: var(--md-sys-color-on-secondary-container);
+  background-color: var(--md-sys-color-primary);
+  pointer-events: none;
+}
+
+.hc-track-off::after {
+  content: "";
+  top: calc(6 * var(--sp));
+  inset-inline-end: calc(6 * var(--sp));
+}
+
+.hc-mark {
+  top: calc(22 * var(--sp));
+  inset-inline-start: calc(6 * var(--sp) + var(--m) * (100% - 16 * var(--sp)));
+}
+
+.hc-mark[hidden] {
+  display: none;
+}
+
+.hc-mark-on {
+  background-color: var(--md-sys-color-secondary-container);
 }
 
 .hc-card .hc-range {
@@ -7010,6 +6936,7 @@ label.hc-item-head:not(:has(:disabled)) {
   appearance: none;
   width: var(--handle);
   height: calc(44 * var(--sp));
+  margin-top: calc(2 * var(--sp));
   border: 0;
   border-radius: calc(2 * var(--sp));
   background-color: var(--md-sys-color-primary);
@@ -7034,116 +6961,134 @@ label.hc-item-head:not(:has(:disabled)) {
   cursor: default;
 }
 
-/* Choice: joined buttons, or chips where they do not fit side by side. */
+/* Choice: connected buttons in one line, or in two if the words need them. */
 .hc-choice {
-  display: flex;
-  flex-direction: column;
-  gap: calc(8 * var(--sp));
-  min-width: 0;
+  padding: calc(10 * var(--sp)) calc(16 * var(--sp)) calc(14 * var(--sp));
 }
 
 .hc-options {
+  container-type: inline-size;
+  margin-top: calc(8 * var(--sp));
+}
+
+.hc-options-line {
+  --between: calc(2 * var(--sp));
+  --short: calc((var(--need) * var(--sp) - 100cqi) * 999);
+  /* Round where a line ends. In the middle of one line nothing ends. */
+  --at-break: clamp(calc(8 * var(--sp)), var(--short), calc(20 * var(--sp)));
   display: flex;
   flex-wrap: wrap;
-  gap: calc(8 * var(--sp));
-  min-width: 0;
+  gap: calc(4 * var(--sp)) var(--between);
 }
 
-.hc-options[data-long] {
-  max-height: calc(240 * var(--sp));
-  /* Room for a focus ring, without standing further in than the label above. */
-  margin-inline-start: calc(-6 * var(--sp));
-  padding: calc(6 * var(--sp));
-  overflow-y: auto;
+.hc-options-break {
+  flex: 0 0 clamp(0px, var(--short), 100cqi);
+  height: 0;
+  margin-inline-end: calc(-1 * var(--between));
 }
 
+/* As wide as the others if the words allow it. No line is wider than there is room. */
 .hc-option {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: calc(6 * var(--sp));
-  max-width: 100%;
-  min-height: calc(32 * var(--sp));
-  padding: calc(4 * var(--sp)) calc(14 * var(--sp));
-  border: 1px solid var(--md-sys-color-outline);
-  border-radius: calc(12 * var(--sp));
-  color: var(--md-sys-color-on-surface-variant);
+  flex: 1 1 0;
+  min-width: min(var(--w) * var(--sp), var(--w) / var(--line) * (100cqi - 10 * var(--sp)));
+  min-height: calc(40 * var(--sp));
+  padding: calc(4 * var(--sp)) calc(8 * var(--sp));
+  border-radius: calc(8 * var(--sp));
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
   font-weight: 500;
-  text-align: start;
+  text-align: center;
   user-select: none;
   -webkit-user-select: none;
-  transition: border-radius var(--fast-spatial), background-color var(--effects),
-    color var(--effects), border-color var(--effects);
+  transition: border-radius var(--fast-spatial), background-color var(--effects), color var(--effects);
+}
+
+.hc-option:has(+ .hc-options-break) {
+  border-start-end-radius: var(--at-break);
+  border-end-end-radius: var(--at-break);
+}
+
+.hc-options-break + .hc-option {
+  border-start-start-radius: var(--at-break);
+  border-end-start-radius: var(--at-break);
+}
+
+.hc-option:first-child {
+  border-start-start-radius: calc(20 * var(--sp));
+  border-end-start-radius: calc(20 * var(--sp));
+}
+
+.hc-option:last-child {
+  border-start-end-radius: calc(20 * var(--sp));
+  border-end-end-radius: calc(20 * var(--sp));
 }
 
 .hc-option:not(:has(:disabled)) {
   cursor: pointer;
 }
 
-.hc-option-check {
-  display: none;
-  width: calc(18 * var(--sp));
-  height: calc(18 * var(--sp));
-}
-
-.hc-option:has(:checked) > .hc-option-check {
-  display: block;
-}
-
-.hc-option:has(:checked) {
-  border-radius: calc(16 * var(--sp));
-  border-color: transparent;
-  background-color: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
-}
-
-.hc-options[data-look="joined"] {
-  flex-wrap: nowrap;
-  gap: calc(2 * var(--sp));
-}
-
-.hc-options[data-look="joined"] > .hc-option {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: calc(40 * var(--sp));
-  padding-inline: calc(8 * var(--sp));
-  border-color: transparent;
-  background-color: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container);
-}
-
-.hc-options[data-look="joined"] > .hc-option:first-child {
-  border-start-start-radius: calc(20 * var(--sp));
-  border-end-start-radius: calc(20 * var(--sp));
-}
-
-.hc-options[data-look="joined"] > .hc-option:last-child {
-  border-start-end-radius: calc(20 * var(--sp));
-  border-end-end-radius: calc(20 * var(--sp));
-}
-
-.hc-options[data-look="joined"] > .hc-option:has(:checked) {
+.hc-card .hc-option:has(:checked) {
   border-radius: calc(20 * var(--sp));
-  background-color: var(--md-sys-color-secondary);
-  color: var(--md-sys-color-on-secondary);
+  background-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+/* More than fit there: a menu. */
+.hc-menu {
+  display: flex;
+  align-items: center;
+  gap: calc(4 * var(--sp));
+  min-height: calc(56 * var(--sp));
+  padding: calc(10 * var(--sp)) calc(16 * var(--sp));
+  border-radius: inherit;
+  /* The menu that nobody sees is as wide as its longest option, and the page would scroll sideways. */
+  overflow: clip;
+}
+
+.hc-menu > .hc-label {
+  flex: 1 1 0;
+}
+
+.hc-menu > .hc-icon {
+  color: var(--fg-quiet);
+}
+
+.hc-menu-value {
+  max-width: 55%;
+  text-align: end;
+  color: var(--fg-quiet);
+}
+
+.hc-card .hc-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  font-size: calc(14 * var(--sp));
+  cursor: pointer;
 }
 
 /* Text field */
 .hc-field {
   position: relative;
   /* Half of its label stands above the line. */
-  margin-top: calc(6 * var(--sp));
+  margin-top: calc(8 * var(--sp));
 }
 
 .hc-card .hc-input {
   width: 100%;
   height: calc(56 * var(--sp));
   padding: 0 calc(16 * var(--sp));
-  border: 1px solid var(--md-sys-color-outline);
-  border-radius: calc(4 * var(--sp));
+  border: 0;
   outline: none;
   background-color: transparent;
   font-size: calc(16 * var(--sp));
+  letter-spacing: 0.01em;
   color: var(--md-sys-color-on-surface);
   caret-color: var(--md-sys-color-primary);
 }
@@ -7152,35 +7097,69 @@ label.hc-item-head:not(:has(:disabled)) {
   color: transparent;
 }
 
-.hc-field:has(> .hc-icon-btn) > .hc-input {
-  padding-inline-end: calc(56 * var(--sp));
+.hc-field:has(> .hc-field-send) > .hc-input {
+  padding-inline-end: calc(88 * var(--sp));
 }
 
-.hc-field > .hc-icon-btn {
+.hc-field > .hc-field-send {
   position: absolute;
   bottom: calc(8 * var(--sp));
   inset-inline-end: calc(8 * var(--sp));
 }
 
-.hc-input:enabled:hover {
+.hc-outline {
+  position: absolute;
+  /* The legend of a fieldset stands on its line, so the box begins half a legend higher. */
+  inset: calc(-6 * var(--sp)) 0 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0 calc(12 * var(--sp));
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: calc(16 * var(--sp));
+  pointer-events: none;
+  transition: border-color var(--effects);
+}
+
+.hc-outline > legend {
+  float: none;
+  width: auto;
+  max-width: 0;
+  height: calc(12 * var(--sp));
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-size: calc(12 * var(--sp));
+  line-height: 1;
+  white-space: nowrap;
+  visibility: hidden;
+}
+
+.hc-outline > legend::before {
+  content: attr(data-label);
+  padding-inline: calc(4 * var(--sp));
+}
+
+.hc-input:is(:focus, :not(:placeholder-shown)) ~ .hc-outline > legend {
+  max-width: 100%;
+}
+
+.hc-input:enabled:hover ~ .hc-outline {
   border-color: var(--md-sys-color-on-surface);
 }
 
-.hc-input:enabled:focus {
+.hc-input:enabled:focus ~ .hc-outline {
   border: 2px solid var(--md-sys-color-primary);
-  padding-inline-start: calc(16 * var(--sp) - 1px);
 }
 
 .hc-field-label {
   position: absolute;
   top: calc(28 * var(--sp));
-  inset-inline-start: calc(12 * var(--sp));
+  inset-inline-start: calc(16 * var(--sp));
   max-width: calc(100% - 72 * var(--sp));
-  padding: 0 calc(4 * var(--sp));
   overflow: hidden;
-  background-color: var(--here);
   color: var(--md-sys-color-on-surface-variant);
-  line-height: calc(20 / 14);
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
   text-overflow: ellipsis;
   white-space: nowrap;
   pointer-events: none;
@@ -7190,7 +7169,7 @@ label.hc-item-head:not(:has(:disabled)) {
 
 .hc-input:is(:focus, :not(:placeholder-shown)) + .hc-field-label {
   top: 0;
-  max-width: calc(100% - 24 * var(--sp));
+  max-width: calc(100% - 32 * var(--sp));
   font-size: calc(12 * var(--sp));
 }
 
@@ -7200,47 +7179,61 @@ label.hc-item-head:not(:has(:disabled)) {
 
 /* A label that does not fit on the line stands above the field, in full. */
 .hc-field[data-long] {
-  display: flex;
-  flex-direction: column-reverse;
+  display: grid;
   gap: calc(6 * var(--sp));
 }
 
 .hc-field[data-long] > .hc-field-label {
+  grid-row: 1;
   position: static;
   max-width: none;
-  padding: 0;
   font-size: inherit;
   white-space: normal;
   transform: none;
 }
 
-/* The colors of code were chosen for the page. On a changed line these three miss 4.5:1. */
-.hc-code .tk-op {
-  color: color-mix(in srgb, var(--tk-op) 86%, var(--md-sys-color-on-surface));
+.hc-field[data-long] > .hc-outline {
+  inset-block: auto 0;
+  height: calc(62 * var(--sp));
 }
 
-.hc-code .tk-entity {
-  color: color-mix(in srgb, var(--tk-entity) 86%, var(--md-sys-color-on-surface));
+.hc-field[data-long] > .hc-outline > legend {
+  max-width: 0;
 }
 
-.hc-code .tk-num {
-  color: color-mix(in srgb, var(--tk-num) 86%, var(--md-sys-color-on-surface));
+.hc-field[data-locked] {
+  display: flex;
+  flex-direction: column;
+  margin-top: 0;
+}
+
+.hc-field-was {
+  color: var(--fg-quiet);
+}
+
+.hc-field > .hc-value {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
 }
 
 /* Progress */
 .hc-progress {
   display: flex;
   flex-direction: column;
-  gap: calc(8 * var(--sp));
+  gap: calc(9 * var(--sp));
+  padding-bottom: calc(3 * var(--sp));
 }
 
 .hc-progress-label {
+  letter-spacing: 0.01em;
   color: var(--fg-quiet);
 }
 
 .hc-progress-bar {
+  /* What is left is at least as wide as it is high, so that its end can be seen. */
+  --on: min(var(--at) * 100%, 100% - 12 * var(--sp));
   position: relative;
-  height: calc(4 * var(--sp));
+  height: calc(8 * var(--sp));
 }
 
 .hc-progress-on,
@@ -7248,37 +7241,49 @@ label.hc-item-head:not(:has(:disabled)) {
   position: absolute;
   top: 0;
   height: 100%;
-  border-radius: calc(2 * var(--sp));
+  border-radius: calc(4 * var(--sp));
 }
 
 .hc-progress-on {
   inset-inline-start: 0;
-  width: calc(var(--at) * 100%);
+  width: max(calc(8 * var(--sp)), var(--on));
   background-color: var(--md-sys-color-primary);
   transition: width var(--spatial);
 }
 
 .hc-progress-off {
   inset-inline-end: 0;
-  width: max(0px, calc((1 - var(--at)) * 100% - 4 * var(--sp)));
+  width: calc(100% - 4 * var(--sp) - max(8 * var(--sp), var(--on)));
   background-color: var(--md-sys-color-secondary-container);
 }
 
+/* The end, with the same distance to all sides. */
 .hc-progress-off::after {
   content: "";
   position: absolute;
-  inset-inline-end: 0;
+  top: calc(2 * var(--sp));
+  inset-inline-end: calc(2 * var(--sp));
   width: calc(4 * var(--sp));
-  height: 100%;
+  height: calc(4 * var(--sp));
   border-radius: 50%;
   background-color: var(--md-sys-color-primary);
 }
 
+.hc-progress[data-empty] .hc-progress-on,
 .hc-progress-bar[data-full] > .hc-progress-off {
   display: none;
 }
 
-/* Disclosure */
+.hc-progress[data-empty] .hc-progress-off,
+.hc-progress-bar[data-full] > .hc-progress-on {
+  width: 100%;
+}
+
+/* Disclosure: a row, and what it opens is the next row of the same group. */
+.hc-card .hc-fold {
+  background-color: transparent;
+}
+
 .hc-disclosure {
   min-width: 0;
 }
@@ -7286,14 +7291,24 @@ label.hc-item-head:not(:has(:disabled)) {
 .hc-summary {
   display: flex;
   align-items: center;
-  gap: calc(8 * var(--sp));
-  min-height: calc(40 * var(--sp));
-  margin-inline: calc(-8 * var(--sp));
-  padding: calc(6 * var(--sp)) calc(8 * var(--sp));
-  border-radius: calc(12 * var(--sp));
-  font-weight: 500;
+  justify-content: space-between;
+  gap: calc(16 * var(--sp));
+  min-height: calc(56 * var(--sp));
+  padding: calc(10 * var(--sp)) calc(16 * var(--sp));
+  border-radius: var(--top) var(--top) var(--bottom) var(--bottom);
+  background-color: var(--row);
   list-style: none;
   cursor: pointer;
+  transition: border-radius var(--fast-spatial);
+}
+
+.hc-disclosure[open] > .hc-summary {
+  border-end-start-radius: var(--inner);
+  border-end-end-radius: var(--inner);
+}
+
+.hc-card .hc-summary:active {
+  border-radius: var(--outer);
 }
 
 .hc-summary::-webkit-details-marker {
@@ -7301,22 +7316,26 @@ label.hc-item-head:not(:has(:disabled)) {
 }
 
 .hc-chevron {
+  width: calc(24 * var(--sp));
+  height: calc(24 * var(--sp));
   color: var(--fg-quiet);
-  transform: rotate(-90deg);
   transition: transform var(--fast-spatial);
 }
 
-.hc-card:dir(rtl) .hc-disclosure:not([open]) > .hc-summary > .hc-chevron {
-  transform: rotate(90deg);
+.hc-disclosure[open] > .hc-summary > .hc-chevron {
+  transform: rotate(180deg);
 }
 
-.hc-card .hc-disclosure[open] > .hc-summary > .hc-chevron {
-  transform: none;
-}
-
-.hc-disclosure-body {
+.hc-fold-body {
   gap: calc(8 * var(--sp));
-  padding-block: calc(4 * var(--sp));
+  margin-top: calc(2 * var(--sp));
+  padding-top: calc(10 * var(--sp));
+  border-radius: var(--inner) var(--inner) var(--bottom) var(--bottom);
+  background-color: var(--row);
+}
+
+.hc-more :is(.hc-summary, .hc-fold-body) {
+  background-color: transparent;
 }
 
 /* A transition, not an animation: what is open when it is drawn has to be there at once. */
@@ -7333,10 +7352,10 @@ label.hc-item-head:not(:has(:disabled)) {
 .hc-image {
   overflow: hidden;
   width: 100%;
-  max-width: calc(240 * var(--sp));
+  max-width: calc(280 * var(--sp));
   aspect-ratio: 1;
-  border-radius: calc(16 * var(--sp));
-  background-color: var(--md-sys-color-surface-container-highest);
+  border-radius: var(--outer);
+  background-color: var(--row);
 }
 
 .hc-image[data-aspect="wide"] {
@@ -7357,97 +7376,98 @@ label.hc-item-head:not(:has(:disabled)) {
 }
 
 .hc-image[data-missing] {
-  display: flex;
-  max-width: none;
+  /* As high as its words. */
   aspect-ratio: auto;
-  padding: calc(12 * var(--sp)) calc(16 * var(--sp));
+  max-height: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(16 * var(--sp));
+  text-align: center;
 }
 
 .hc-image-alt {
-  color: var(--md-sys-color-on-surface);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
-@container (max-width: 480px) {
-  .hc-card[data-look="hero"] .hc-image {
+@container (max-width: 520px) {
+  .hc-image[data-aspect="square"] {
     width: 100%;
-    max-width: none;
-  }
-
-  .hc-card[data-look="hero"] .hc-section-title {
-    font-size: calc(24 * var(--sp));
-    line-height: calc(32 / 24);
-    font-weight: 500;
+    max-width: calc(420 * var(--sp));
   }
 }
 
-/* Code: the tokens are made for paper, so the background is the one closest to it. */
+/* Code */
 .hc-card .hc-code {
   max-height: calc(480 * var(--sp));
   margin: 0;
-  padding: calc(12 * var(--sp));
+  padding: calc(16 * var(--sp));
   overflow: auto;
-  border-radius: calc(16 * var(--sp));
-  background-color: var(--md-sys-color-surface-container-lowest);
-  color: var(--tk-fg);
+  border-radius: var(--outer);
+  background-color: var(--row);
+  color: var(--fg);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: calc(12 * var(--sp));
-  line-height: 1.5;
-  /* A line that runs out of sight could hide what is about to be approved. */
+  font-size: calc(13 * var(--sp));
+  line-height: calc(20 / 13);
+  letter-spacing: 0;
+  /* Mine: a line that runs out of sight could hide what is about to be approved. */
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 4;
 }
 
-/* Inside = outside - padding, which leaves the smallest corner. */
-.hc-card .hc-item .hc-code {
-  border-radius: calc(4 * var(--sp));
-}
-
-.hc-card .hc-diff {
-  padding-inline: 0;
-}
-
-.hc-card .hc-item .hc-diff {
-  padding-block: 0;
-}
-
-.hc-item .hc-diff-line {
-  padding-block: calc(4 * var(--sp));
+/* In a row it has a container already. */
+.hc-card .hc-more .hc-code {
+  padding: 0;
+  border-radius: 0;
+  background-color: transparent;
 }
 
 .hc-diff-line {
   display: block;
   position: relative;
-  min-height: 1.5em;
-  padding-inline: calc(28 * var(--sp)) calc(12 * var(--sp));
+  min-height: calc(20em / 13);
+  padding-inline: calc(24 * var(--sp)) calc(8 * var(--sp));
   text-decoration: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
 ins.hc-diff-line {
-  background-color: color-mix(in srgb, var(--md-sys-color-success-container) 40%, transparent);
+  background-color: color-mix(in srgb, var(--md-sys-color-success) 14%, transparent);
 }
 
 del.hc-diff-line {
-  background-color: color-mix(in srgb, var(--md-sys-color-error-container) 40%, transparent);
+  background-color: color-mix(in srgb, var(--md-sys-color-error) 12%, transparent);
 }
 
 .hc-diff-line::before {
   position: absolute;
-  inset-inline-start: calc(10 * var(--sp));
-  font-weight: 700;
+  inset-inline-start: calc(8 * var(--sp));
 }
 
 ins.hc-diff-line::before {
   content: "+";
-  color: var(--md-sys-color-on-success-container);
 }
 
 del.hc-diff-line::before {
   content: "\2212";
-  color: var(--md-sys-color-on-error-container);
 }
+
+/* The colors of code were chosen for the page. On a changed line they would miss 4.5:1. */
+.hc-code { --share: 72%; }
+.hc-code :is(ins, del) { --share: 45%; }
+
+.hc-code .tk-comment { color: color-mix(in srgb, var(--tk-comment) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-kw { color: color-mix(in srgb, var(--tk-kw) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-op { color: color-mix(in srgb, var(--tk-op) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-str { color: color-mix(in srgb, var(--tk-str) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-fn { color: color-mix(in srgb, var(--tk-fn) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-entity { color: color-mix(in srgb, var(--tk-entity) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-type { color: color-mix(in srgb, var(--tk-type) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-prop { color: color-mix(in srgb, var(--tk-prop) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-num { color: color-mix(in srgb, var(--tk-num) var(--share), var(--md-sys-color-on-surface)); }
+.hc-code .tk-meta { color: color-mix(in srgb, var(--tk-meta) var(--share), var(--md-sys-color-on-surface)); }
 
 @media (prefers-reduced-motion: reduce) {
   .hc-card,

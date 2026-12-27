@@ -135,8 +135,8 @@ pub enum StreamUiEvent {
         id: Option<u64>,
         message: String,
         /// The stream broke off before the daemon said how the turn ended, so
-        /// the turn may go on. Not known, and so `false`, for a request that
-        /// was never accepted.
+        /// the turn may go on. Without an `id`, nothing has said whether the
+        /// daemon took the request.
         connection_lost: bool,
     },
     AttachUnavailable {
@@ -491,7 +491,7 @@ pub fn spawn_ask_stream_with_sink(
                 on_event(StreamUiEvent::Error {
                     id: None,
                     message: format!("{err:#}"),
-                    connection_lost: false,
+                    connection_lost: err.is::<crate::ipc::Unanswered>(),
                 });
                 return;
             }
