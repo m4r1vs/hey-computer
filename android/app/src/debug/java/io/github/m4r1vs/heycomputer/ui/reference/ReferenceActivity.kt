@@ -35,7 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * One view of the app in one state, on made-up content, for `android/design-reference/capture.py`.
- * The names are the keys of [mainViews] and [NOTIFICATIONS]; for the other extras see [prepare].
+ * The names are the keys of [mainViews], [GREETINGS] and [NOTIFICATIONS]; for the other extras see [prepare].
  *
  *     adb root
  *     adb shell am start -S -n io.github.m4r1vs.heycomputer/.ui.reference.ReferenceActivity \
@@ -49,6 +49,13 @@ class ReferenceActivity : ComponentActivity() {
         NOTIFICATIONS[name]?.let { post ->
             post(TurnNotificationManager(applicationContext, MainScope(), notifiedTurn))
             finish()
+            return
+        }
+        if (name in GREETINGS) {
+            setContent {
+                HeyComputerTheme { Surface(Modifier.fillMaxSize()) { GreetingReference(GREETINGS[name]) } }
+            }
+            prepare()
             return
         }
         val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
@@ -71,6 +78,8 @@ class ReferenceActivity : ComponentActivity() {
  * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
  * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
  * floating conversation picker.
+ * For whole flows there, `--es say "one|two"` is what is heard each time, `--ei think 2500` how long an answer
+ * takes, and `--ez asks true` lets it ask something first.
  */
 class OverlayReferenceActivity : ComponentActivity() {
     private var demoController: AssistantOverlayController? = null
@@ -126,8 +135,12 @@ class OverlayReferenceActivity : ComponentActivity() {
     }
 
     private fun setupOrbDemo() {
-        val backend = OrbDemoBackend(lifecycleScope)
-        val speech = CalmDemoSpeech(lifecycleScope)
+        val backend = OrbDemoBackend(
+            scope = lifecycleScope,
+            thinkMs = intent.getIntExtra("think", 220).toLong(),
+            asks = intent.getBooleanExtra("asks", false),
+        )
+        val speech = CalmDemoSpeech(lifecycleScope, intent.getStringExtra("say")?.split("|").orEmpty())
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(
             scope = lifecycleScope,

@@ -59,6 +59,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
+import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
+import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -173,6 +175,13 @@ internal class EdgeMorphState {
     /** The drop has nearly arrived when the content appears on it; picker morph fades per-layer. */
     val contentAlpha: Float
         get() = if (leftViaPicker) 1f else flowed.within(0.70f, 0.90f)
+
+    /** The outline of the drop on its way to the content. */
+    val blob: Rect?
+        get() {
+            val from = orbBounds ?: return null
+            return blobOnTheWay(from, trackedTarget ?: return from, flowed)
+        }
 
     /** Smoothly spring-tracked target rect that absorbs abrupt IME inset jumps mid-flight. */
     val trackedTarget: Rect?
@@ -438,6 +447,9 @@ internal class EdgeMorphState {
 @Composable
 internal fun EdgeMorph(
     state: EdgeMorphState,
+    mascot: MascotState,
+    /** Whether the shape in the orb is a face, with its eyes open. */
+    isAwake: Boolean,
     level: () -> Float,
     isListening: Boolean,
     onOpen: () -> Unit,
@@ -491,6 +503,11 @@ internal fun EdgeMorph(
         spring(dampingRatio = 0.6f, stiffness = 420f),
         label = "assistantLoudness",
     )
+    val awake by animateFloatAsState(if (isAwake) 1f else 0f, motion.fastEffectsSpec(), label = "orbAwake")
+    LaunchedEffect(mascot, isListening) {
+        if (isListening) mascot.bounds = { state.orbBounds ?: Rect.Zero }
+    }
+    LaunchedEffect(mascot, isAwake) { if (isAwake) mascot.react(EyesOpen) }
     val isSheetOpen = state.pickerEngaged && !state.inCancelZone
     val capsuleAnim = remember { Animatable(0f) }
     LaunchedEffect(isSheetOpen, state.isPickerMorphing) {
@@ -709,7 +726,8 @@ internal fun EdgeMorph(
 
         if (state.flowed < 0.25f && !state.leftViaPicker) {
             val capsuleFade = 1f - capsuleT.within(0f, 0.28f)
-            val shapeFade = (1f - state.flowed.within(0f, 0.24f)) * capsuleFade
+            // The mascot takes its place there and goes on from it, so it must not stay behind.
+            val shapeFade = (1f - state.flowed.within(0f, 0.08f)) * capsuleFade
             if (shapeFade > 0.005f) {
                 Box(
                     modifier = Modifier
@@ -749,17 +767,30 @@ internal fun EdgeMorph(
                             alpha = state.out.within(0.45f, 0.9f) * shapeFade
                         },
                 ) {
-                    ListeningShape(
-                        color = primaryGlow,
-                        onBeat = { if (isListening && !state.pickerEngaged) onBeat() },
-                        modifier = Modifier
+                    Box(
+                        Modifier
                             .align(Alignment.Center)
-                            .size(44.dp)
                             .graphicsLayer {
                                 scaleX = 1f + 0.22f * loudness
                                 scaleY = scaleX
                             },
-                    )
+                        Alignment.Center,
+                    ) {
+                        ListeningShape(
+                            color = primaryGlow,
+                            onBeat = {
+                                if (isListening && !state.pickerEngaged) {
+                                    onBeat()
+                                    // The two change their shapes together, so that the tick belongs to both.
+                                    if (isAwake) mascot.beat()
+                                }
+                            },
+                            modifier = Modifier.size(44.dp).graphicsLayer { alpha = 1f - awake },
+                        )
+                        if (awake > 0f) {
+                            ComputerMascot(mascot, Modifier.size(ORB_FACE).graphicsLayer { alpha = awake })
+                        }
+                    }
                 }
             }
 
@@ -1022,6 +1053,9 @@ internal fun FlickExpandWash(state: EdgeMorphState, modifier: Modifier = Modifie
         )
     }
 }
+
+/** Of the mascot in the orb, about as large as the shape that it takes the place of. */
+internal val ORB_FACE = 36.dp
 
 /** Shared resting vertical center of the side-key orb for both [EdgeMorph] and [ConversationPicker]. */
 internal fun orbCenterDp(maxWidth: Dp, maxHeight: Dp): Dp =

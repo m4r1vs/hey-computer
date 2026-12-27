@@ -10,6 +10,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
@@ -24,6 +25,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
@@ -46,13 +48,9 @@ internal fun ComputerEyes(
     size: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val colors = MaterialTheme.colorScheme
-    // Pick the light dynamic primary tone in both light and dark modes (instead of `primaryFixedDim`,
-    // which falls back to AOSP's default blue on Samsung One UI) so the black eyes stay readable.
-    val shapeColor = if (colors.primary.luminance() > 0.35f) colors.primary else colors.inversePrimary
     Box(modifier.size(size), Alignment.Center) {
         SlowShape(
-            color = shapeColor,
+            color = MaterialTheme.colorScheme.computerBody,
             modifier = Modifier.fillMaxSize(),
         )
         Eyes(
@@ -99,9 +97,8 @@ private fun SlowShape(color: Color, modifier: Modifier) {
 
 @Composable
 private fun Eyes(look: Offset, modifier: Modifier) {
-    val pupils by animateOffsetAsState(look, spring(dampingRatio = 0.6f, stiffness = 300f), label = "eyesPupils")
-    // A little late and with more of a swing, as if the look pulled them along.
-    val brows by animateOffsetAsState(look, spring(dampingRatio = 0.42f, stiffness = 170f), label = "eyesBrows")
+    val pupils by animateOffsetAsState(look, PupilSpring, label = "eyesPupils")
+    val brows by animateOffsetAsState(look, BrowSpring, label = "eyesBrows")
     val open = remember { Animatable(1f) }
     LaunchedEffect(open) {
         while (true) {
@@ -110,31 +107,61 @@ private fun Eyes(look: Offset, modifier: Modifier) {
             open.animateTo(1f, tween(150))
         }
     }
-    val browPaths = remember { listOf(LEFT_BROW, RIGHT_BROW).map { PathParser().parsePathString(it).toPath() } }
+    val browPaths = remember { browPaths() }
 
     Canvas(modifier) {
         withTransform({
             scale(size.width / Glyph.width, size.width / Glyph.width, Offset.Zero)
             translate(-Glyph.left, -Glyph.top)
         }) {
-            for (eye in 0..1) {
-                val center = EyeCenters[eye]
-                val outwards = if (eye == 0) -1f else 1f
-                // The brow on the side it looks to goes higher.
-                val raised = (brows.x * outwards).coerceAtLeast(0f)
-                val lowered = brows.y.coerceAtLeast(0f)
-                withTransform({
-                    translate(brows.x * 24f, brows.y * 55f - raised * 50f)
-                    rotate(outwards * (raised * 7f - lowered * 5f), Offset(center.x, BROW_HEIGHT))
-                }) { drawPath(browPaths[eye], Ink) }
-
-                drawCircle(Ink, RING_RADIUS, center, style = Stroke(RING_WIDTH))
-                val pupil = center + pupils * PUPIL_REACH
-                scale(1f, open.value, pupil) { drawCircle(Ink, PUPIL_RADIUS, pupil) }
-            }
+            for (eye in 0..1) drawEye(eye, browPaths[eye], pupils, brows, open.value)
         }
     }
 }
+
+/**
+ * One eye of the glyph, in its units: the left one is 0. The [pupil] and the [brows] go where it looks, by 1
+ * at most. The expression comes from the brow, which goes up by [lift] and turns its inner end down by [frown]
+ * degrees, and from how far the eye is [open].
+ */
+internal fun DrawScope.drawEye(
+    eye: Int,
+    brow: Path,
+    pupil: Offset,
+    brows: Offset,
+    open: Float,
+    lift: Float = 0f,
+    frown: Float = 0f,
+) {
+    val center = EyeCenters[eye]
+    val outwards = if (eye == 0) -1f else 1f
+    // The brow on the side it looks to goes higher.
+    val raised = (brows.x * outwards).coerceAtLeast(0f)
+    val lowered = brows.y.coerceAtLeast(0f)
+    withTransform({
+        translate(brows.x * 24f, brows.y * 55f - raised * 50f - lift)
+        rotate(outwards * (raised * 7f - lowered * 5f - frown), Offset(center.x, BROW_HEIGHT))
+    }) { drawPath(brow, Ink) }
+
+    drawCircle(Ink, RING_RADIUS, center, style = Stroke(RING_WIDTH))
+    val at = center + pupil * PUPIL_REACH
+    scale(1f, open, at) { drawCircle(Ink, PUPIL_RADIUS, at) }
+}
+
+/** The brows of both eyes, for [drawEye]. */
+internal fun browPaths(): List<Path> = listOf(LEFT_BROW, RIGHT_BROW).map { PathParser().parsePathString(it).toPath() }
+
+/**
+ * What Computer is made of: the light one of the two tones in both modes, which the black eyes are readable
+ * on. Not `primaryFixedDim`, which falls back to AOSP's default blue on Samsung One UI.
+ */
+internal val ColorScheme.computerBody: Color
+    get() = if (primary.luminance() > 0.35f) primary else inversePrimary
+
+internal val PupilSpring = spring<Offset>(dampingRatio = 0.6f, stiffness = 300f)
+
+/** A little late and with more of a swing, as if the look pulled them along. */
+internal val BrowSpring = spring<Offset>(dampingRatio = 0.42f, stiffness = 170f)
 
 private val Ink = Color(0xFF0E0E10)
 
@@ -150,11 +177,11 @@ private val Change = TargetBasedAnimation(
 )
 
 /** Of the shape's width. */
-private const val EYES_WIDTH = 0.68f
+internal const val EYES_WIDTH = 0.68f
 
 // The glyph of `icons/menubar.svg`, in its units. Only the pupils and the brows move in it.
-private val Glyph = Rect(80f, 230f, 1720f, 1570f)
-private val EyeCenters = listOf(Offset(500f, 1150f), Offset(1300f, 1150f))
+internal val Glyph = Rect(80f, 230f, 1720f, 1570f)
+internal val EyeCenters = listOf(Offset(500f, 1150f), Offset(1300f, 1150f))
 private const val RING_RADIUS = 330f
 private const val RING_WIDTH = 150f
 private const val PUPIL_RADIUS = 120f

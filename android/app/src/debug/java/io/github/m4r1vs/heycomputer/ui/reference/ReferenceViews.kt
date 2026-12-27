@@ -640,10 +640,13 @@ internal val NOTIFICATIONS: Map<String, (TurnNotificationManager) -> Unit> = map
 /**
  * Interactive debug backend for `overlay-orb-demo`: pre-populates the picker with [ACTIVE] and
  * [HISTORY], serves tailored Markdown per conversation (instant after hover prefetch), and streams
- * live progress or questions when attaching to active threads.
+ * live progress or questions when attaching to active threads. A new request takes [thinkMs], and [asks]
+ * something before its answer.
  */
 internal class OrbDemoBackend(
     private val scope: CoroutineScope,
+    private val thinkMs: Long = 220L,
+    private val asks: Boolean = false,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow(ENROLLED)
     override val connectionState = MutableStateFlow<WsConnectionState>(
@@ -842,7 +845,7 @@ internal class OrbDemoBackend(
             isStreaming = true,
         )
         liveJob = scope.launch {
-            delay(280L)
+            delay(maxOf(280L, thinkMs))
             activeTurn.value = current.copy(
                 progressStatus = null,
                 pendingQuestion = null,
@@ -872,7 +875,14 @@ internal class OrbDemoBackend(
         activeTurn.value = start
         liveJob = scope.launch {
             val full = "Got it — **$text**.\n\nEverything is lined up and ready whenever you want to continue."
-            delay(220L)
+            delay(thinkMs)
+            if (asks) {
+                activeTurn.value = start.copy(
+                    progressStatus = "Waiting for your answer",
+                    pendingQuestion = question(QuestionKind.YES_NO),
+                )
+                return@launch
+            }
             for (len in 10..full.length step 12) {
                 activeTurn.value = start.copy(
                     progressStatus = "Writing answer",
@@ -927,10 +937,15 @@ internal class OrbDemoBackend(
 
 /**
  * Calm mock speech controller for `overlay-orb-demo`: stays gently listening with low ambient RMS
- * wobble and never auto-submits synthetic transcripts while the user tests orb gestures.
+ * wobble and never auto-submits synthetic transcripts while the user tests orb gestures. Except for what it
+ * gets [heard], one of them each time it listens.
  */
-internal class CalmDemoSpeech(private val scope: CoroutineScope) : SpeechController {
+internal class CalmDemoSpeech(
+    private val scope: CoroutineScope,
+    heard: List<String> = emptyList(),
+) : SpeechController {
     private var ambientJob: Job? = null
+    private val toHear = ArrayDeque(heard)
 
     override suspend fun checkSupport(preferredLanguageTag: String?) = SpeechSupportStatus(
         available = true,
@@ -950,7 +965,21 @@ internal class CalmDemoSpeech(private val scope: CoroutineScope) : SpeechControl
     ) {
         ambientJob?.cancel()
         onEvent(SpeechEvent.Ready)
+        val words = toHear.removeFirstOrNull()?.split(" ").orEmpty()
         ambientJob = scope.launch {
+            if (words.isNotEmpty()) {
+                delay(900L)
+                for (count in 1..words.size) {
+                    onEvent(SpeechEvent.PartialResult(words.take(count).joinToString(" ")))
+                    onEvent(SpeechEvent.RmsChanged(9f))
+                    delay(130L)
+                    onEvent(SpeechEvent.RmsChanged(2f))
+                    delay(130L)
+                }
+                delay(400L)
+                onEvent(SpeechEvent.FinalResult(words.joinToString(" ")))
+                return@launch
+            }
             var tick = 0
             while (isActive) {
                 val rms = 1.2f + 1.8f * sin(tick * 0.45f)
