@@ -1,6 +1,8 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
+import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
+import io.github.m4r1vs.heycomputer.ui.composer.NO_CONNECTION
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import org.junit.Assert.assertEquals
@@ -9,8 +11,12 @@ import org.junit.Test
 class ThreadMessageTest {
     private val running = ActiveTurnSnapshot(turnId = 9L, conversationId = 5L, promptText = "plan a trip")
 
-    private fun message(live: ActiveTurnSnapshot?, isCancelling: Boolean = false, last: Long? = 8L) =
-        threadMessage(live, isCancelling, last)
+    private fun message(
+        live: ActiveTurnSnapshot?,
+        isCancelling: Boolean = false,
+        isConnected: Boolean = true,
+        last: Long? = 8L,
+    ) = threadMessage(live, isCancelling, isConnected, last)
 
     @Test
     fun aRunningTurnIsNudged() = assertEquals(ThreadMessage.Nudge(running, 9L), message(running))
@@ -23,16 +29,22 @@ class ThreadMessageTest {
 
     @Test
     fun nothingGoesBeforeTheServerKnowsTheTurnOrWhileItEnds() {
-        assertEquals(ThreadMessage.NotYet, message(running.copy(turnId = null)))
-        assertEquals(ThreadMessage.NotYet, message(running, isCancelling = true))
+        assertEquals(ThreadMessage.NotYet(), message(running.copy(turnId = null)))
+        assertEquals(ThreadMessage.NotYet(), message(running, isCancelling = true))
     }
 
     @Test
-    fun aQuestionIsAnswered() {
+    fun aNudgeStaysWhileThereIsNoConnectionButAnOrdinaryMessageWaitsForIt() {
+        assertEquals(ThreadMessage.NotYet(NO_CONNECTION), message(running, isConnected = false))
+        assertEquals(ThreadMessage.Ask(8L), message(null, isConnected = false))
+    }
+
+    @Test
+    fun whatIsWrittenIsNeverTheAnswerToAQuestionThatCameMeanwhile() {
         val asking = running.copy(pendingQuestion = PendingQuestion("Now?", QuestionKind.YES_NO, 1L))
-        assertEquals(ThreadMessage.Answer(5L), message(asking))
+        assertEquals(ThreadMessage.NotYet(ANSWER_FIRST), message(asking))
         // The live view broke off, but the question is still there.
-        assertEquals(ThreadMessage.Answer(5L), message(asking.copy(isStreaming = false, errorMessage = "ended")))
+        assertEquals(ThreadMessage.NotYet(ANSWER_FIRST), message(asking.copy(isStreaming = false, errorMessage = "ended")))
     }
 
     @Test

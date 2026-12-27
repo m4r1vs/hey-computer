@@ -109,6 +109,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                 AssistantOverlayRoot(
                     state = state,
                     sessionEpoch = 1L,
+                    isConnected = !intent.getBooleanExtra("offline", false),
                     onDismiss = ::finish,
                     onTapToEdit = { state = OverlayUiState.Editing() },
                     onStopListening = {},

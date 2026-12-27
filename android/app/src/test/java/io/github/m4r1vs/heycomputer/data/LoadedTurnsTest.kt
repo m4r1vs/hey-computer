@@ -78,4 +78,10 @@ class LoadedTurnsTest {
         val queued = loaded(7L..7L, hasMore = false).turns.single().copy(status = TurnStatus.QUEUED)
         assertEquals("A stew with", LoadedTurns(listOf(queued)).withInterrupted(cutShort).shown.single().answer)
     }
+
+    @Test
+    fun aTurnThatGoesOnAfterAllIsNotInterrupted() {
+        val before = loaded(1L..6L, hasMore = false)
+        assertEquals(before, before.withInterrupted(cutShort).withoutInterrupted(7L))
+    }
 }

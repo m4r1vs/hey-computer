@@ -34,6 +34,9 @@ data class LoadedTurns(
         return copy(interrupted = interrupted.filterNot { it.id == id } + record)
     }
 
+    fun withoutInterrupted(turnId: Long): LoadedTurns =
+        if (interrupted.any { it.id == turnId }) copy(interrupted = interrupted.filterNot { it.id == turnId }) else this
+
     /** After the newest [page] was fetched again. Older turns that were loaded before it stay. */
     fun withNewest(page: LoadedTurns): LoadedTurns {
         val fresh = page.copy(interrupted = interrupted)

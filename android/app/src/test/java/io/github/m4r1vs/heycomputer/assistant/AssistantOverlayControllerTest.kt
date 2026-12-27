@@ -395,8 +395,25 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun withoutAConnectionTheTurnIsNotGivenUpForANudge() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = WsConnectionState.Connecting
+        backend.activeTurnFlow.value = ActiveTurnSnapshot(turnId = 9L, conversationId = 15L, promptText = "plan a trip")
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSubmitTyped("by train")
+            advanceUntilIdle()
+
+            assertEquals(0, backend.askCalls.size)
+            assertEquals(9L, (controller.uiState.value as OverlayUiState.Streaming).turnId)
+        }
+    }
+
+    @Test
     fun whatIsTypedWhileATurnRunsSteersIt() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
         backend.activeTurnFlow.value = ActiveTurnSnapshot(turnId = 9L, conversationId = 15L, promptText = "plan a trip")
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
             controller.onSessionShown()
@@ -419,6 +436,7 @@ class AssistantOverlayControllerTest {
     @Test
     fun aNudgeIsNeverTheAnswerToAQuestion() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
         backend.activeTurnFlow.value = asking("Delete all of it?", askedAtMs = 1L)
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
             controller.onSessionShown()
@@ -1196,6 +1214,7 @@ class AssistantOverlayControllerTest {
     @Test
     fun onSelectPickedActiveThreadAttachesAndClearsOnHideUnlessFollowUpStarted() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
         val speech = FakeSpeechController()
         val runningItem = PickerConversation(
             conversationId = 202L,

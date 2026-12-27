@@ -63,6 +63,10 @@ class ComposerCancel(val isReady: Boolean, val isWaiting: Boolean = false, val o
 /** While Computer works: what is sent then steers it at once. */
 internal val NUDGE_PLACEHOLDER get() = "Nudge ${SharedCopy.shared.brand.ai}…"
 
+/** Why a nudge that is written already cannot go. It is never the answer to a question that came meanwhile. */
+internal const val ANSWER_FIRST = "Answer above first"
+internal const val NO_CONNECTION = "No connection"
+
 class ComposerNotice(val text: String, val isError: Boolean)
 
 /**

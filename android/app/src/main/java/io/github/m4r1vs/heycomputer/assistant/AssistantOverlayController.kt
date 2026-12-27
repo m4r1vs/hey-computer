@@ -6,6 +6,8 @@ import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.answerNow
+import io.github.m4r1vs.heycomputer.data.isConnected
+import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
@@ -156,6 +158,8 @@ class AssistantOverlayController(
 
     private val _sessionEpoch = MutableStateFlow(0L)
     val sessionEpoch: StateFlow<Long> = _sessionEpoch.asStateFlow()
+
+    val connectionState: StateFlow<WsConnectionState> get() = backend.connectionState
 
     private val _autoDismissEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val autoDismissEvents: SharedFlow<Unit> = _autoDismissEvents.asSharedFlow()
@@ -556,7 +560,7 @@ class AssistantOverlayController(
     /** Computer drops what it does right now, and goes on in the same conversation with [text] in mind. */
     private fun nudge(running: OverlayUiState.Streaming, text: String) {
         val turnId = running.turnId ?: return
-        if (!running.canBeNudged) return
+        if (!running.canBeNudged || !backend.isConnected) return
         // It is a turn of this phone from here on, also if it was only looked at.
         attachedForOverlayView = false
         cancelPickerJobs()

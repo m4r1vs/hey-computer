@@ -549,6 +549,14 @@ internal fun mainViews(): Map<String, MainReference> {
         "thread-older" to thread(ReferenceBackend(active = emptyList(), thread = Loading.OLDER_NEVER)),
         "thread-older-failed" to thread(ReferenceBackend(active = emptyList(), thread = Loading.OLDER_FAILS)),
         "thread-running" to live(RUNNING),
+        "thread-running-offline" to thread(
+            ReferenceBackend(
+                connection = WsConnectionState.Connecting,
+                live = RUNNING,
+                turns = ANSWERED.take(1),
+                active = emptyList(),
+            ),
+        ),
         "thread-thinking" to live(ActiveTurnSnapshot(turnId = THREAD + 1, conversationId = THREAD, promptText = PROMPT)),
         "thread-question" to live(
             RUNNING.copy(

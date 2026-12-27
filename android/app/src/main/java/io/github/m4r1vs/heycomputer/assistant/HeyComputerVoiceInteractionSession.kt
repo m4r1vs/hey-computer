@@ -40,6 +40,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import io.github.m4r1vs.heycomputer.HeyComputerApp
 import io.github.m4r1vs.heycomputer.MainActivity
 import io.github.m4r1vs.heycomputer.R
+import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 
@@ -128,6 +129,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val state by overlayController.uiState.collectAsStateWithLifecycle()
+                val connection by overlayController.connectionState.collectAsStateWithLifecycle()
                 val sessionEpoch by overlayController.sessionEpoch.collectAsStateWithLifecycle()
                 val pickerConversations by overlayController.pickerConversations.collectAsStateWithLifecycle()
                 val isPickerLoading by overlayController.isPickerLoading.collectAsStateWithLifecycle()
@@ -140,6 +142,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                     AssistantOverlayRoot(
                         state = state,
                         sessionEpoch = sessionEpoch,
+                        isConnected = connection is WsConnectionState.Connected,
                         onDismiss = { hide() },
                         onTapToEdit = { overlayController.onTapToEdit() },
                         onStopListening = { overlayController.onStopListening() },

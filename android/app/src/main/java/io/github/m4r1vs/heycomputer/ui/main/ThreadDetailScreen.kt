@@ -360,28 +360,22 @@ internal fun ThreadDetailScreen(
         }.collect { isDue -> if (isDue) loadOlder() }
     }
 
-    fun answer(conversationId: Long, answer: String, onFailed: () -> Unit = {}) {
-        isSubmittingQuestion = true
-        questionActionError = null
-        scope.launch {
-            repository.answerNow(conversationId, answer).onFailure { err ->
-                questionActionError = err.message ?: "Failed to submit answer"
-                onFailed()
-            }
-            isSubmittingQuestion = false
-        }
-    }
-
     val cancellable = matchingActiveTurn?.takeIf { it.isStreaming }
-    val message = threadMessage(matchingActiveTurn, isCancelling, turns.lastOrNull()?.id ?: effectiveConversationId)
+    val message = threadMessage(
+        live = matchingActiveTurn,
+        isCancelling = isCancelling,
+        isConnected = connectionState is WsConnectionState.Connected,
+        lastTurnId = turns.lastOrNull()?.id ?: effectiveConversationId,
+    )
     val input = ThreadInput(
         placeholder = when {
             isCancelling -> "Cancelling…"
-            message is ThreadMessage.Answer -> SharedCopy.shared.turn.answerHint
+            matchingActiveTurn?.openQuestion != null -> "Answer above"
             cancellable != null -> NUDGE_PLACEHOLDER
             else -> SharedCopy.shared.ask.placeholder
         },
-        canSend = message != ThreadMessage.NotYet && !(message is ThreadMessage.Answer && isSubmittingQuestion),
+        canSend = message !is ThreadMessage.NotYet,
+        hint = (message as? ThreadMessage.NotYet)?.reason,
         cancel = cancellable?.let { running ->
             ComposerCancel(
                 isReady = running.turnId != null && !isCancelling,
@@ -395,14 +389,9 @@ internal fun ThreadDetailScreen(
                 }
             }
         },
-        onSend = send@{ prompt, source, onFailed ->
+        onSend = send@{ prompt, source ->
             val replyToId = when (message) {
-                ThreadMessage.NotYet -> return@send onFailed()
-
-                is ThreadMessage.Answer -> {
-                    haptics.play(HapticCue.MESSAGE_SENT)
-                    return@send answer(message.conversationId, prompt, onFailed)
-                }
+                is ThreadMessage.NotYet -> return@send
 
                 is ThreadMessage.Nudge -> {
                     loaded = loaded.withInterrupted(message.turn)
@@ -427,6 +416,8 @@ internal fun ThreadDetailScreen(
         },
     )
     SideEffect { dock.thread = input }
+    // The nudge did not get through, and the turn is seen to go on.
+    LaunchedEffect(matchingActiveTurn?.turnId) { matchingActiveTurn?.turnId?.let { loaded = loaded.withoutInterrupted(it) } }
     DisposableEffect(dock) { onDispose { dock.thread = null } }
 
     // The text moves with the input bar, when the keyboard opens or a request gets longer, and makes room
@@ -572,7 +563,17 @@ internal fun ThreadDetailScreen(
                                 isSubmittingQuestion = isSubmittingQuestion,
                                 questionActionError = questionActionError,
                                 onCopy = { copyTextToClipboard(context, it) },
-                                onAnswerQuestion = { convId, text -> answer(convId, text) },
+                                onAnswerQuestion = { convId, answer ->
+                                    isSubmittingQuestion = true
+                                    questionActionError = null
+                                    scope.launch {
+                                        repository.answerNow(convId, answer)
+                                            .onFailure { err ->
+                                                questionActionError = err.message ?: "Failed to submit answer"
+                                            }
+                                        isSubmittingQuestion = false
+                                    }
+                                },
                                 onOpenSetup = onOpenSetup,
                                 haptics = haptics,
                             )

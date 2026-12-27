@@ -230,8 +230,9 @@ internal class ThreadInput(
     val placeholder: String,
     val canSend: Boolean,
     val cancel: ComposerCancel?,
-    /** It calls [onFailed] if the text did not get anywhere, and so is still to be sent. */
-    val onSend: (text: String, source: InputSource, onFailed: () -> Unit) -> Unit,
+    /** Why text cannot go now. */
+    val hint: String?,
+    val onSend: (text: String, source: InputSource) -> Unit,
 )
 
 /** Lets a list scroll behind the input bar, but end above it. Read while measuring, as it follows the keyboard. */
@@ -323,13 +324,10 @@ private fun DockedComposer(
             onSend = {
                 val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
                 val prompt = draft.text.trim()
-                if (openThread == null) {
+                val send = if (openThread != null) thread?.onSend else onNewThread
+                if (send != null) {
                     setDraft(Draft())
-                    onNewThread(prompt, source)
-                } else if (thread != null) {
-                    val sent = draft
-                    setDraft(Draft())
-                    thread.onSend(prompt, source) { if (threadDraft.text.isBlank()) threadDraft = sent }
+                    send(prompt, source)
                 }
             },
             onDictate = {
@@ -351,7 +349,8 @@ private fun DockedComposer(
                 null
             },
             cancel = thread?.cancel,
-            notice = dictation.error?.let { ComposerNotice(it, isError = true) },
+            notice = dictation.error?.let { ComposerNotice(it, isError = true) }
+                ?: thread?.hint?.takeIf { draft.text.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
             onCaret = { dock.caret = it },
         )
     }

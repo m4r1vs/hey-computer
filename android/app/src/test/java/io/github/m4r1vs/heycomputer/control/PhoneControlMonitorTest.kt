@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.control
 
 import androidx.compose.ui.geometry.Offset
 import io.github.m4r1vs.heycomputer.ui.overlay.PillPlace
+import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.Actor
 import io.github.m4r1vs.heycomputer.wire.GesturePoint
 import io.github.m4r1vs.heycomputer.wire.GestureStroke
@@ -187,6 +188,27 @@ class PhoneControlMonitorTest {
         assertNull(monitor.control.value)
         assertTrue(monitor.isStopped(7L))
         assertTrue(finished.isEmpty())
+    }
+
+    @Test
+    fun aTurnThatANudgeCutShortDoesNotTakeThePlaceOfTheNudge() = runTest {
+        suspend fun finishedAfter(reason: FailReason): List<FinishedTurnSummary> {
+            val replies = Channel<Reply>(Channel.UNLIMITED)
+            val finished = mutableListOf<FinishedTurnSummary>()
+            val monitor = PhoneControlMonitor(
+                scope = backgroundScope,
+                follow = { replies.consumeAsFlow() },
+                cancelTurn = { Result.success(Unit) },
+                onControlFinished = { finished += it },
+            )
+            monitor.during(auth, PhoneUiAction.CaptureTree()) {}
+            replies.send(Reply.Failed(id = 7L, reason = reason, message = "stopped"))
+            runCurrent()
+            assertNull(monitor.control.value)
+            return finished
+        }
+        assertEquals(0, finishedAfter(FailReason.CANCELLED).size)
+        assertEquals(1, finishedAfter(FailReason.TIMEOUT).size)
     }
 
     @Test

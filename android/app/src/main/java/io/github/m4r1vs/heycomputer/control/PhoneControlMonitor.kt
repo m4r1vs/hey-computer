@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.control
 
 import io.github.m4r1vs.heycomputer.accessibility.GesturePathMath
 import io.github.m4r1vs.heycomputer.accessibility.PathPt
+import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.GestureStroke
 import io.github.m4r1vs.heycomputer.wire.NodeExecAuth
 import io.github.m4r1vs.heycomputer.wire.PhoneClockAction
@@ -321,7 +322,8 @@ class PhoneControlMonitor(
                         )
                     }
 
-                    is Reply.Failed -> {
+                    // Whoever cancelled it knows, and a nudge goes on in a turn of its own.
+                    is Reply.Failed -> if (reply.reason != FailReason.CANCELLED) {
                         finishedSummary = FinishedTurnSummary(
                             turnId = auth.turnId,
                             conversationId = auth.conversationId,

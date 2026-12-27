@@ -93,10 +93,12 @@ import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
+import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
+import io.github.m4r1vs.heycomputer.ui.composer.NO_CONNECTION
 import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
@@ -126,6 +128,7 @@ fun AssistantOverlayRoot(
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
+    isConnected: Boolean = true,
     onSendLocalPromptToAssistant: () -> Unit = {},
     onCancelAutoDismiss: () -> Unit = {},
     pickerConversations: List<PickerConversation> = emptyList(),
@@ -381,6 +384,7 @@ fun AssistantOverlayRoot(
                                 onStopListening = onStopListening,
                                 onDraftChanged = onDraftChanged,
                                 onSubmitTyped = onSubmitTyped,
+                                isConnected = isConnected,
                                 onStartFollowUpVoice = onStartFollowUpVoice,
                                 onStartVoiceFromEditing = onStartVoiceFromEditing,
                                 onCancelTurn = onCancelTurn,
@@ -551,6 +555,7 @@ private fun OverlayComposer(
     onStopListening: () -> Unit,
     onDraftChanged: (String) -> Unit,
     onSubmitTyped: (String) -> Unit,
+    isConnected: Boolean,
     onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
     onStartVoiceFromEditing: () -> Unit,
     onCancelTurn: () -> Unit,
@@ -596,6 +601,8 @@ private fun OverlayComposer(
         // Taps beside the text do not close the assistant.
         modifier = Modifier.pointerInput(Unit) { detectTapGestures { } },
         enabled = streaming == null || streaming.canBeNudged,
+        // A nudge that waits for the connection would look as if the turn had stopped.
+        canSend = streaming == null || isConnected,
         listening = listening?.let {
             ComposerListening(
                 transcript = it.partialText,
@@ -613,7 +620,13 @@ private fun OverlayComposer(
                 onCancel = onCancelTurn,
             )
         },
-        notice = editing?.infoBanner?.takeIf { it.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
+        notice = when {
+            streaming == null -> editing?.infoBanner?.takeIf { it.isNotBlank() }
+            text.isBlank() || streaming.isCancelling -> null
+            streaming.pendingQuestion != null -> ANSWER_FIRST
+            !isConnected -> NO_CONNECTION
+            else -> null
+        }?.let { ComposerNotice(it, isError = false) },
         focusRequester = focusRequester,
         onCaret = onCaret,
     )
