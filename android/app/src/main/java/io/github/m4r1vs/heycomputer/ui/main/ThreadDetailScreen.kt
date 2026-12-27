@@ -3,11 +3,19 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,36 +27,42 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.ButtonGroup
-import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,8 +73,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -72,17 +89,21 @@ import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
+import io.github.m4r1vs.heycomputer.ui.components.SettledQuestions
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
+import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
-import io.github.m4r1vs.heycomputer.wire.QuestionKind
+import io.github.m4r1vs.heycomputer.wire.StatusNote
+import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(
@@ -299,6 +320,7 @@ internal fun ThreadDetailScreen(
             val qKey = snap.turnId to pending.askedAtMs
             if (qKey != lastQuestionKey) {
                 lastQuestionKey = qKey
+                questionActionError = null
                 haptics.play(HapticCue.QUESTION_ASKED)
             }
         }
@@ -389,6 +411,10 @@ internal fun ThreadDetailScreen(
         }
     }
 
+    val titleStyle = MaterialTheme.typography.headlineSmall
+    // Two lines have to fit, also in large type.
+    val titleHeight = with(LocalDensity.current) { titleStyle.lineHeight.toDp() * 2 + 8.dp }
+        .coerceAtLeast(TopAppBarDefaults.TopAppBarExpandedHeight)
     Scaffold(
         topBar = {
             Column {
@@ -396,11 +422,12 @@ internal fun ThreadDetailScreen(
                     title = {
                         Text(
                             text = title ?: if (effectiveConversationId == null) "New conversation" else "Conversation",
-                            style = MaterialTheme.typography.titleMedium,
+                            style = titleStyle,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     },
+                    expandedHeight = titleHeight,
                     navigationIcon = {
                         IconButton(onClick = onNavigateBack) {
                             Icon(
@@ -445,32 +472,14 @@ internal fun ThreadDetailScreen(
             }
 
             loadError != null && turns.isEmpty() -> {
-                Box(
+                NotLoaded(
+                    reason = loadError!!,
+                    onRetry = effectiveConversationId?.let { id -> { loadConversation(id) } },
+                    onOpenSetup = onOpenSetup.takeIf { enrollmentState.revoked },
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        StatusBanner(text = loadError!!, isError = true)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (effectiveConversationId != null) {
-                                FilledTonalButton(onClick = { loadConversation(effectiveConversationId!!) }) {
-                                    Text("Retry")
-                                }
-                            }
-                            if (enrollmentState.revoked) {
-                                FilledTonalButton(onClick = onOpenSetup) {
-                                    Text("Open Setup")
-                                }
-                            }
-                        }
-                    }
-                }
+                        .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height),
+                )
             }
 
             turns.isEmpty() && !showLiveSnapshot -> {
@@ -483,8 +492,10 @@ internal fun ThreadDetailScreen(
                 ) {
                     Text(
                         text = SharedCopy.shared.ask.emptySubtitle,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.widthIn(max = 280.dp),
                     )
                 }
             }
@@ -546,6 +557,53 @@ internal fun ThreadDetailScreen(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
+private fun NotLoaded(
+    reason: String,
+    onRetry: (() -> Unit)?,
+    onOpenSetup: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(24.dp).widthIn(max = 360.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Surface(Modifier.size(96.dp), MaterialShapes.SoftBurst.toShape(), colors.errorContainer) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudOff,
+                    contentDescription = null,
+                    modifier = Modifier.padding(30.dp),
+                    tint = colors.onErrorContainer,
+                )
+            }
+            Text(
+                text = "This conversation did not load",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 20.dp).semantics { heading() },
+            )
+            Text(
+                text = reason,
+                style = MaterialTheme.typography.bodyLarge,
+                color = colors.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 8.dp, bottom = 24.dp),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onRetry != null) {
+                    Button(onClick = onRetry, shapes = ButtonDefaults.shapes()) { Text("Retry") }
+                }
+                if (onOpenSetup != null) {
+                    FilledTonalButton(onClick = onOpenSetup, shapes = ButtonDefaults.shapes()) { Text("Open Setup") }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
 private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
     // The same height in both states, so that nothing moves.
     Box(modifier = Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
@@ -570,7 +628,7 @@ private fun TurnItem(
             UserPromptBubble(text = turn.request)
         }
 
-        TurnSteps(notes = turn.statusNotes)
+        Steps(notes = turn.statusNotes)
 
         if (turn.answer.isNotBlank()) {
             AssistantMarkdown(
@@ -580,11 +638,7 @@ private fun TurnItem(
                 selectable = true,
             )
         } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
-            Text(
-                text = "${turn.status.label}…",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            MetaPill(text = "${turn.status.label}…")
         }
 
         val errText = turn.errorMessage?.takeIf { it.isNotBlank() }
@@ -599,27 +653,69 @@ private fun TurnItem(
     }
 }
 
+/** What the turn did, and below it what it asked. */
+@Composable
+private fun Steps(
+    notes: List<StatusNote>,
+    isRunning: Boolean = false,
+    current: String? = null,
+    answeredHere: List<StatusNote> = emptyList(),
+) {
+    if (notes.isEmpty() && !isRunning && answeredHere.isEmpty()) return
+    Column {
+        TurnSteps(notes = notes.filterNot(StatusNote::isSettledQuestion), isRunning = isRunning, current = current)
+        SettledQuestions(notes, answeredHere = answeredHere)
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val motion = MaterialTheme.motionScheme
+    var copies by remember { mutableIntStateOf(0) }
+    var isCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(copies) {
+        isCopied = copies > 0
+        delay(COPIED_MS)
+        isCopied = false
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (answer.isNotBlank()) {
             // The icon, not its larger button, stands at the edge of the text.
-            IconButton(onClick = { onCopy(answer) }, modifier = Modifier.offset(x = (-11).dp)) {
-                Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = SharedCopy.shared.turn.copyAnswer,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            IconButton(
+                onClick = {
+                    onCopy(answer)
+                    copies++
+                },
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier.offset(x = (-11).dp),
+            ) {
+                AnimatedContent(
+                    targetState = isCopied,
+                    transitionSpec = {
+                        (scaleIn(motion.fastSpatialSpec(), 0.4f) + fadeIn(motion.fastEffectsSpec()))
+                            .togetherWith(scaleOut(motion.fastSpatialSpec(), 0.4f) + fadeOut(motion.fastEffectsSpec()))
+                    },
+                    label = "copied",
+                ) { isDone ->
+                    Icon(
+                        imageVector = if (isDone) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = SharedCopy.shared.turn.copyAnswer,
+                        modifier = Modifier.size(20.dp),
+                        tint = if (isDone) colors.primary else colors.onSurfaceVariant,
+                    )
+                }
             }
         }
         if (widgets > 0) {
             MetaPill(
                 text = if (widgets == 1) "1 widget, not shown here" else "$widgets widgets, not shown here",
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                containerColor = colors.secondaryContainer,
+                contentColor = colors.onSecondaryContainer,
             )
         }
     }
@@ -636,175 +732,86 @@ private fun ActiveTurnItem(
     onOpenSetup: () -> Unit,
     haptics: HapticsPlayer,
 ) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    val motion = MaterialTheme.motionScheme
+    val question = snapshot.openQuestion
+    val answeredHere = remember(snapshot.turnId) { mutableStateListOf<StatusNote>() }
+    // The assistant may be open on top of this, with a wave of its own for the same turn.
+    val isInFront = LocalWindowInfo.current.isWindowFocused
+
+    Column(modifier = Modifier.fillMaxWidth()) {
         if (!hidePromptBubble && snapshot.promptText.isNotBlank()) {
             UserPromptBubble(text = snapshot.promptText)
+            Spacer(Modifier.height(12.dp))
         }
 
-        if (snapshot.isStreaming) {
-            ThinkingWave(
-                step = snapshot.progressStatus,
-                // The assistant may be open on top of this, with a wave of its own for the same turn.
-                isThinking = snapshot.streamedMarkdown.isEmpty() && snapshot.pendingQuestion == null &&
-                    LocalWindowInfo.current.isWindowFocused,
-                haptics = haptics,
-            )
-        } else if (!snapshot.isCompleted) {
+        if (!snapshot.isStreaming && !snapshot.isCompleted) {
             Text(
                 text = "Turn stopped",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 12.dp),
             )
         }
 
-        TurnSteps(
-            notes = snapshot.statusNotes,
-            isRunning = snapshot.isStreaming,
-            current = snapshot.progressStatus,
-        )
-
-        if (snapshot.streamedMarkdown.isNotBlank()) {
-            AssistantMarkdown(
-                markdown = snapshot.streamedMarkdown,
-                streaming = snapshot.isStreaming,
-                modifier = Modifier.fillMaxWidth(),
-                selectable = true,
-            )
-        }
-
-        val pending = snapshot.pendingQuestion
-        val convId = snapshot.conversationId
-        if (pending != null && convId != null) {
-            PendingQuestionCard(
-                question = pending,
-                isSubmitting = isSubmittingQuestion,
-                errorMessage = questionActionError,
-                onAnswer = { answer -> onAnswerQuestion(convId, answer) },
-            )
-        }
-
-        if (snapshot.errorMessage != null || snapshot.isRevoked) {
-            StatusBanner(
-                text = snapshot.errorMessage ?: "Device certificate was revoked.",
-                isError = true,
-            )
-            if (snapshot.isRevoked) {
-                FilledTonalButton(onClick = onOpenSetup) {
-                    Text("Open Setup")
-                }
-            }
-        }
-
-        if (!snapshot.isStreaming && snapshot.streamedMarkdown.isNotBlank()) {
-            AnswerFooter(answer = snapshot.streamedMarkdown, widgets = 0, onCopy = onCopy)
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun PendingQuestionCard(
-    question: PendingQuestion,
-    isSubmitting: Boolean,
-    errorMessage: String?,
-    onAnswer: (String) -> Unit,
-) {
-    val words = SharedCopy.shared.turn
-    var openAnswer by remember(question.askedAtMs) { mutableStateOf("") }
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeDefaults.Large,
-        color = MaterialTheme.colorScheme.tertiaryContainer,
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        // The view of a turn can end while its question is still open, and it can be answered then too.
+        AnimatedVisibility(
+            visible = snapshot.isStreaming || question != null,
+            exit = shrinkVertically(motion.defaultSpatialSpec()) + fadeOut(motion.fastEffectsSpec()),
         ) {
-            Text(
-                text = words.question,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
+            ThinkingWave(
+                step = snapshot.progressStatus,
+                isThinking = snapshot.streamedMarkdown.isEmpty() && question == null && isInFront,
+                haptics = if (isInFront) haptics else NoOpHapticsPlayer,
+                modifier = Modifier.padding(bottom = 8.dp),
+                question = question,
+                isSubmitting = isSubmittingQuestion,
+                error = questionActionError,
+                onAnswer = { answer -> snapshot.conversationId?.let { onAnswerQuestion(it, answer) } },
+                onAnswered = { asked, answer ->
+                    answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer)
+                },
             )
-            Text(
-                text = question.question,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onTertiaryContainer,
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Steps(
+                notes = snapshot.statusNotes,
+                isRunning = snapshot.isStreaming,
+                current = snapshot.progressStatus,
+                answeredHere = answeredHere,
             )
 
-            if (errorMessage != null) {
-                StatusBanner(text = errorMessage, isError = true)
+            if (snapshot.streamedMarkdown.isNotBlank()) {
+                AssistantMarkdown(
+                    markdown = snapshot.streamedMarkdown,
+                    streaming = snapshot.isStreaming,
+                    modifier = Modifier.fillMaxWidth(),
+                    selectable = true,
+                )
             }
 
-            when (question.kind) {
-                QuestionKind.YES_NO -> {
-                    ButtonGroup(
-                        overflowIndicator = { menuState ->
-                            ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        clickableItem(
-                            onClick = { onAnswer("yes") },
-                            label = words.yes,
-                            weight = 1f,
-                            enabled = !isSubmitting,
-                        )
-                        clickableItem(
-                            onClick = { onAnswer("no") },
-                            label = words.no,
-                            weight = 1f,
-                            enabled = !isSubmitting,
-                        )
+            if (snapshot.errorMessage != null || snapshot.isRevoked) {
+                StatusBanner(
+                    text = snapshot.errorMessage ?: "Device certificate was revoked.",
+                    isError = true,
+                )
+                if (snapshot.isRevoked) {
+                    FilledTonalButton(onClick = onOpenSetup) {
+                        Text("Open Setup")
                     }
                 }
+            }
 
-                QuestionKind.OPEN -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        TextField(
-                            value = openAnswer,
-                            onValueChange = { openAnswer = it },
-                            placeholder = { Text(words.answerHint) },
-                            shape = ShapeDefaults.ExtraLarge,
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                focusedIndicatorColor = Color.Transparent,
-                                unfocusedIndicatorColor = Color.Transparent,
-                                disabledIndicatorColor = Color.Transparent,
-                            ),
-                            singleLine = false,
-                            maxLines = 4,
-                            modifier = Modifier.weight(1f),
-                        )
-                        FilledIconButton(
-                            onClick = {
-                                val trimmed = openAnswer.trim()
-                                if (trimmed.isNotEmpty()) {
-                                    onAnswer(trimmed)
-                                }
-                            },
-                            enabled = !isSubmitting && openAnswer.isNotBlank(),
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = words.sendAnswer,
-                            )
-                        }
-                    }
-                }
+            if (!snapshot.isStreaming && snapshot.streamedMarkdown.isNotBlank()) {
+                AnswerFooter(answer = snapshot.streamedMarkdown, widgets = 0, onCopy = onCopy)
             }
         }
     }
 }
+
+/** The question that can be answered here. A turn that was cancelled or failed keeps its last one. */
+internal val ActiveTurnSnapshot.openQuestion: PendingQuestion?
+    get() = pendingQuestion.takeIf { conversationId != null && failReason == null && !isRevoked }
 
 @Composable
 private fun UserPromptBubble(text: String) {
@@ -814,15 +821,15 @@ private fun UserPromptBubble(text: String) {
     ) {
         Surface(
             modifier = Modifier.widthIn(max = 320.dp),
-            shape = ShapeDefaults.Large,
+            shape = PROMPT_SHAPE,
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
         ) {
             SelectionContainer {
                 Text(
                     text = text,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                 )
             }
         }
@@ -833,6 +840,7 @@ private fun UserPromptBubble(text: String) {
 private fun MetaPill(
     text: String,
     containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
 ) {
     Surface(
         shape = CircleShape,
@@ -840,9 +848,9 @@ private fun MetaPill(
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelMedium,
+            color = contentColor,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
         )
     }
 }
@@ -863,3 +871,8 @@ private const val LOAD_OLDER_WITHIN = 5
 
 /** Stands for a turn that has no id yet. */
 private const val PENDING_TURN = -1L
+
+/** Its tail points to the one who said it. */
+private val PROMPT_SHAPE = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = 6.dp, bottomStart = 22.dp)
+
+private const val COPIED_MS = 1500L

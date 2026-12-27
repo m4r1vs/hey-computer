@@ -1,140 +1,252 @@
 package io.github.m4r1vs.heycomputer.ui.components
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.progressSemantics
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.toPath
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.graphics.shapes.Morph
+import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * Shows that a turn is running: a shape rolls to and fro on a wave, which is highest around it, and
  * keeps changing into other shapes. It jumps at each new [step].
  *
  * Both can be felt while it [isThinking], and not while there is an answer to read or to give.
+ *
+ * When Computer has a [question], the water calms down and the shape grows into its card. The card holds
+ * on to an answer until the server took it, so [isSubmitting] has to follow [onAnswer] at once, and the
+ * question has to go once it is answered. Where neither happens the answer comes back, with the [error].
+ * [onAnswered] is for an answer that was given here and has been confirmed.
  */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ThinkingWave(
     step: Any?,
     isThinking: Boolean,
     haptics: HapticsPlayer,
     modifier: Modifier = Modifier,
+    question: PendingQuestion? = null,
+    isSubmitting: Boolean = false,
+    error: String? = null,
+    onAnswer: (String) -> Unit = {},
+    onAnswered: (question: String, answer: String) -> Unit = { _, _ -> },
+    cardCorner: Dp = 40.dp,
+    /** How much further in than the card the wave starts and ends. */
+    waveInset: Dp = 0.dp,
 ) {
-    val millis by rememberBeatClock(Look.shapeMs, Look.startMs) {
-        if (isThinking) haptics.play(HapticCue.THINKING_BEAT)
+    val scope = rememberCoroutineScope()
+    val motion = MaterialTheme.motionScheme
+    val stage = remember { QuestionStage(scope, motion, question, error.takeUnless { isSubmitting }) }
+    SideEffect {
+        stage.onAnswer = onAnswer
+        stage.onAnswered = onAnswered
+        stage.play = haptics::play
+        stage.error = error
     }
+    LaunchedEffect(stage, question, isSubmitting) { stage.see(question, isSubmitting) }
 
-    val jump = remember { Animatable(0f) }
+    val clock = remember { WaveClock() }
+    val onBeat by rememberUpdatedState { if (isThinking) haptics.play(HapticCue.THINKING_BEAT) }
+    LaunchedEffect(stage) {
+        // It stands still for those who switched animations off.
+        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+        // No frames while there is only a question to read.
+        snapshotFlow { stage.pace.value != 0f || stage.swell.value != 0f }.collectLatest { isAwake ->
+            if (!isAwake) return@collectLatest
+            var last = withInfiniteAnimationFrameMillis { it }
+            while (true) {
+                withInfiniteAnimationFrameMillis {
+                    if (clock.advance((it - last).toFloat(), stage.pace.value.coerceAtLeast(0f))) onBeat()
+                    last = it
+                }
+            }
+        }
+    }
     LaunchedEffect(step) {
         if (step == null) return@LaunchedEffect
         val isMoving = currentCoroutineContext()[MotionDurationScale]?.scaleFactor != 0f
         if (isThinking && isMoving) haptics.play(HapticCue.THINKING_STEP)
-        jump.animateTo(0f, spring(Look.jump.damping, Look.jump.stiffness), initialVelocity = Look.jump.velocity)
+        stage.hop()
     }
 
-    val morphs = remember { SHAPES.indices.map { Morph(SHAPES[it], SHAPES[(it + 1) % SHAPES.size]) } }
-    val shape = remember { Path() }
+    val colors = MaterialTheme.colorScheme
+    val outline = remember { Path() }
     val wave = remember { Path() }
-    val roller = MaterialTheme.colorScheme.primary
-    val crest = MaterialTheme.colorScheme.primary
-    val calm = MaterialTheme.colorScheme.secondaryContainer
+    val card = stage.card
 
-    Canvas(
+    Box(
         modifier
             .fillMaxWidth()
-            .height(Look.height.dp)
-            .progressSemantics(),
+            .then(if (card == null) Modifier.progressSemantics() else Modifier)
+            .drawWithContent {
+                val tint = stage.tint.value.coerceIn(0f, 1f)
+                val radius = Look.radius.dp.toPx()
+                val inset = waveInset.toPx()
+                val x = inset + radius + (size.width - 2 * (inset + radius)) * clock.place
+                val water = Water(
+                    start = inset,
+                    end = size.width - inset,
+                    middle = Look.height.dp.toPx() * Look.middle,
+                    center = x,
+                    amplitude = Look.amplitude.dp.toPx() * stage.swell.value.coerceAtLeast(0f),
+                    length = Look.length.dp.toPx(),
+                    reach = Look.reach.dp.toPx(),
+                    phase = clock.phase,
+                    step = 3.dp.toPx(),
+                )
+
+                val wide = stage.width.value
+                val tall = stage.height.value
+                // On its way back the spring goes a little beyond the shape: it is squeezed and comes back.
+                val body = radius * (1f + 4f * minOf(wide, tall, 0f))
+                val y = water.height(x) - stage.hop.value * Look.jump.height.dp.toPx()
+                val bounds = Rect(
+                    left = lerp(x - body, 0f, wide.coerceAtLeast(0f)),
+                    right = lerp(x + body, size.width, wide.coerceAtLeast(0f)),
+                    top = lerp(y - body, 0f, tall.coerceAtLeast(0f)),
+                    bottom = lerp(y + body, stage.cardHeight.toFloat(), tall.coerceAtLeast(0f)),
+                )
+
+                // The card pushes the line aside: there is no moment at which it has to be hidden.
+                val gap = Look.gap.dp.toPx()
+                val line = Look.line.dp.toPx()
+                val calm = colors.secondaryContainer
+                val crest = lerp(colors.primary, calm, 1f - stage.swell.value.coerceIn(0f, 1f))
+                wave.rewind()
+                water.trace(wave, inset + line / 2, bounds.left - gap)
+                water.trace(wave, bounds.right + gap, size.width - inset - line / 2)
+                val fade = (size.width - 2 * inset) * Look.fade
+                drawPath(
+                    path = wave,
+                    brush = Brush.horizontalGradient(listOf(calm, crest, calm), startX = x - fade, endX = x + fade),
+                    style = Stroke(line, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+
+                bounds.traceBody(
+                    path = outline,
+                    corner = cardCorner.toPx(),
+                    grown = minOf(wide, tall).coerceIn(0f, 1f),
+                    lobes = clock.lobes,
+                    // As far as a wheel turns on that way.
+                    turn = x / radius,
+                )
+                drawPath(outline, lerp(colors.primary, colors.tertiaryContainer, tint))
+                if (stage.card != null) clipPath(outline) { this@drawWithContent.drawContent() }
+            }
+            .layout { measurable, constraints ->
+                // The content is where it will be from the first frame on, so it can also be hit there.
+                val content = measurable.measure(constraints)
+                if (stage.card != null) {
+                    stage.cardHeight = lerp(stage.heightBefore, content.height, stage.swap.value)
+                }
+                val flat = Look.height.dp.roundToPx()
+                val height = lerp(flat.toFloat(), stage.cardHeight.toFloat(), stage.height.value).toInt()
+                layout(content.width, height.coerceAtLeast(flat).coerceAtMost(constraints.maxHeight)) {
+                    content.place(0, 0)
+                }
+            },
     ) {
-        val time = millis
-        val radius = Look.radius.dp.toPx()
-        val way = size.width - 2 * radius
-        // Slower at the ends, where it turns around.
-        val x = radius + way * (1f - cos(PI.toFloat() * time / Look.crossingMs)) / 2f
-        val surface = Surface(size.width, size.height * Look.middle, x, time, this)
-
-        val gap = radius + Look.gap.dp.toPx()
-        val line = Stroke(width = Look.line.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val brush = Brush.horizontalGradient(
-            listOf(calm, crest, calm),
-            startX = x - size.width * Look.fade,
-            endX = x + size.width * Look.fade,
-        )
-        wave.rewind()
-        surface.trace(wave, line.width / 2, x - gap)
-        surface.trace(wave, x + gap, size.width - line.width / 2)
-        drawPath(wave, brush, style = line)
-
-        val lift = jump.value * Look.jump.height.dp.toPx()
-        val beat = time / Look.shapeMs
-        val change = FastOutSlowInEasing.transform(((time % Look.shapeMs) / Look.changeMs.toFloat()).coerceAtMost(1f))
-        morphs[(beat % morphs.size).toInt()].toPath(change, shape)
-        translate(x - radius, surface.height(x) - radius - lift) {
-            // As far as a wheel turns on that way.
-            rotate(Math.toDegrees((x / radius).toDouble()).toFloat(), pivot = Offset(radius, radius)) {
-                scale(2 * radius, 2 * radius, pivot = Offset.Zero) { drawPath(shape, roller) }
+        if (card != null) {
+            // What was typed is kept under this key, also by an activity that is created anew.
+            key(card.question.askedAtMs, card.question.question) {
+                QuestionContent(
+                    card = card,
+                    isEnabled = card.takesAnswer && !stage.isSubmitting,
+                    onAnswer = stage::answer,
+                )
             }
         }
     }
 }
 
+/** Where the wave and its shape are. It can slow down and speed up without a jump, unlike a function of the time. */
+private class WaveClock {
+    private val lobe = Lobes()
+    private var crossing by mutableFloatStateOf(Look.startMs.toFloat() / Look.crossingMs)
+    private var beat by mutableFloatStateOf(Look.startMs.toFloat() / Look.shapeMs)
+    var phase by mutableFloatStateOf(Look.startMs.toFloat() / Look.waveMs)
+        private set
+
+    /** From one end to the other, slower at the ends, where it turns around. */
+    val place: Float get() = (1f - cos(PI.toFloat() * crossing)) / 2f
+
+    val lobes: (turn: Float) -> Float
+        get() {
+            val change = (beat % 1f * Look.shapeMs / Look.changeMs).coerceAtMost(1f)
+            return lobe.at(beat.toInt(), FastOutSlowInEasing.transform(change))
+        }
+
+    /** Whether this is the first frame of the next shape. */
+    fun advance(millis: Float, pace: Float): Boolean {
+        val before = beat.toInt()
+        crossing += millis * pace / Look.crossingMs
+        beat += millis * pace / Look.shapeMs
+        // The water goes on while it calms down.
+        phase += millis / Look.waveMs
+        return beat.toInt() == before + 1
+    }
+}
+
 /** The water at one moment: its height at each place, highest around [center]. */
-private class Surface(
-    private val width: Float,
+private class Water(
+    private val start: Float,
+    private val end: Float,
     private val middle: Float,
     private val center: Float,
-    private val time: Long,
-    scope: DrawScope,
+    private val amplitude: Float,
+    private val length: Float,
+    private val reach: Float,
+    private val phase: Float,
+    private val step: Float,
 ) {
-    private val amplitude = with(scope) { Look.amplitude.dp.toPx() }
-    private val length = with(scope) { Look.length.dp.toPx() }
-    private val reach = with(scope) { Look.reach.dp.toPx() }
-    private val point = with(scope) { 3.dp.toPx() }
-
     fun height(x: Float): Float {
         val near = (x - center) / reach
         // It is calm at both ends, where the line stops.
-        val shore = (minOf(x, width - x) / length).coerceIn(0f, 1f)
+        val shore = (minOf(x - start, end - x) / length).coerceIn(0f, 1f)
         val swell = amplitude * shore * (Look.calm + (1f - Look.calm) * exp(-near * near))
-        return middle + swell * sin(2 * PI.toFloat() * (x / length - time / Look.waveMs))
+        return middle + swell * sin(2 * PI.toFloat() * ((x - start) / length - phase))
     }
 
     fun trace(path: Path, from: Float, to: Float) {
         if (to <= from) return
         path.moveTo(from, height(from))
         var x = from
-        while (to - x > point) {
-            x += point
+        while (to - x > step) {
+            x += step
             path.lineTo(x, height(x))
         }
         path.lineTo(to, height(to))
@@ -142,14 +254,3 @@ private class Surface(
 }
 
 private val Look get() = TurnLook.shared.wave
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-private val SHAPES = listOf(
-    MaterialShapes.Cookie9Sided,
-    MaterialShapes.Clover4Leaf,
-    MaterialShapes.Sunny,
-    MaterialShapes.Pentagon,
-    MaterialShapes.SoftBurst,
-    MaterialShapes.Flower,
-    MaterialShapes.Cookie4Sided,
-)
