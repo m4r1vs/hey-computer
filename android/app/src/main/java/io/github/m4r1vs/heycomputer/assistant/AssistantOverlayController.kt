@@ -3,7 +3,9 @@ package io.github.m4r1vs.heycomputer.assistant
 import io.github.m4r1vs.heycomputer.control.LocalAction
 import io.github.m4r1vs.heycomputer.control.LocalPhraseRouter
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
+import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
@@ -74,8 +76,12 @@ sealed interface OverlayUiState {
         val isSubmittingAnswer: Boolean = false,
         /** Why the last answer to [pendingQuestion] did not get through. */
         val answerError: String? = null,
+        val clearedQuestion: ClearedQuestion? = null,
         val isCancelling: Boolean = false,
-    ) : OverlayUiState
+    ) : OverlayUiState {
+        /** Not while there is a question: the server would take whatever is said for its answer. */
+        val canBeNudged: Boolean get() = turnId != null && pendingQuestion == null && !isCancelling
+    }
 
     data class Completed(
         val turnId: Long,
@@ -109,6 +115,22 @@ sealed interface OverlayUiState {
         val conversationId: Long? = null,
     ) : OverlayUiState
 }
+
+/** Whether what is being written since [before] is still meant for the same conversation. */
+internal fun OverlayUiState.goesOnFrom(before: OverlayUiState?): Boolean {
+    val (turn, conversation) = before?.thread ?: return false
+    val (turnNow, conversationNow) = thread ?: return false
+    // A new conversation has no number yet.
+    val isJustAccepted = before is OverlayUiState.Streaming && this is OverlayUiState.Streaming && turn == null
+    return isJustAccepted || turn != null && turn == turnNow || conversation != null && conversation == conversationNow
+}
+
+private val OverlayUiState.thread: Pair<Long?, Long?>?
+    get() = when (this) {
+        is OverlayUiState.Streaming -> turnId to conversationId
+        is OverlayUiState.Completed -> turnId to conversationId
+        else -> null
+    }
 
 @OptIn(ExperimentalContracts::class)
 private fun OverlayUiState.asks(question: PendingQuestion, conversationId: Long): Boolean {
@@ -168,6 +190,9 @@ class AssistantOverlayController(
     private var lastQuestionHapticKey: Pair<Long?, Long>? = null
     private var lastErrorHapticKey: String? = null
 
+    /** The start of the turn whose prompt was given back after it was cancelled. */
+    private var givenBackTurn: Long? = null
+
     init {
         scope.launch {
             backend.enrollmentState.collect { enrollment ->
@@ -183,8 +208,7 @@ class AssistantOverlayController(
                 if (snapshot == null) return@collect
                 if (
                     suppressTerminalSnapshot &&
-                    !snapshot.isStreaming &&
-                    snapshot.pendingQuestion == null &&
+                    !snapshot.isLive &&
                     !snapshot.isRevoked
                 ) {
                     return@collect
@@ -205,6 +229,7 @@ class AssistantOverlayController(
     }
 
     fun prepareForShow(showCompletedTurn: Boolean = false) {
+        givenBackTurn = null
         cancelSpeechAndDownload()
         cancelAutoDismiss()
         cancelPickerJobs()
@@ -228,8 +253,7 @@ class AssistantOverlayController(
 
         val active = backend.activeTurn.value
         val shouldShowActive = active != null && (
-            active.isStreaming ||
-                active.pendingQuestion != null ||
+            active.isLive ||
                 (showCompletedTurn && (active.isCompleted || active.errorMessage != null))
             )
         if (shouldShowActive && active != null) {
@@ -269,8 +293,7 @@ class AssistantOverlayController(
         val active = backend.activeTurn.value
         if (
             active != null && (
-                active.isStreaming ||
-                    active.pendingQuestion != null ||
+                active.isLive ||
                     (showCompletedTurn && (active.isCompleted || active.errorMessage != null))
                 )
         ) {
@@ -299,7 +322,7 @@ class AssistantOverlayController(
         }
 
         val active = backend.activeTurn.value
-        if (active == null || (!active.isStreaming && active.pendingQuestion == null)) {
+        if (active == null || !active.isLive) {
             val enrollment = backend.enrollmentState.value
             suppressTerminalSnapshot = true
             pendingConversationId = null
@@ -530,11 +553,29 @@ class AssistantOverlayController(
         }
     }
 
+    /** Computer drops what it does right now, and goes on in the same conversation with [text] in mind. */
+    private fun nudge(running: OverlayUiState.Streaming, text: String) {
+        val turnId = running.turnId ?: return
+        if (!running.canBeNudged) return
+        // It is a turn of this phone from here on, also if it was only looked at.
+        attachedForOverlayView = false
+        cancelPickerJobs()
+        suppressTerminalSnapshot = false
+        pendingReplyToTurnId = turnId
+        pendingConversationId = running.conversationId
+        lastReceivedHapticTurnId = -1L
+        lastErrorHapticKey = null
+        _uiState.value = OverlayUiState.Streaming(promptText = text, conversationId = running.conversationId)
+        haptics.play(HapticCue.MESSAGE_SENT)
+        backend.startAsk(text = text, source = InputSource.TYPED, replyToTurnId = turnId, isNudge = true)
+    }
+
     fun onSubmitTyped(text: String) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
         val current = _uiState.value
+        if (current is OverlayUiState.Streaming) return nudge(current, trimmed)
         val replyToTurnId = when (current) {
             is OverlayUiState.Completed -> current.turnId
             is OverlayUiState.Editing -> current.replyToTurnId
@@ -638,7 +679,11 @@ class AssistantOverlayController(
     fun onSwitchToTyping() {
         val current = _uiState.value
         val wasEditing = current is OverlayUiState.Editing
-        val draftText = (current as? OverlayUiState.Listening)?.partialText.orEmpty()
+        val draftText = when (current) {
+            is OverlayUiState.Listening -> current.partialText
+            is OverlayUiState.Error -> current.retryPrompt.orEmpty()
+            else -> ""
+        }
         val conversationId = when (current) {
             is OverlayUiState.Listening -> current.conversationId
             is OverlayUiState.Error -> current.conversationId
@@ -732,7 +777,7 @@ class AssistantOverlayController(
             }
         }
         scope.launch {
-            val result = backend.answerQuestion(conversationId, trimmed)
+            val result = backend.answerNow(conversationId, trimmed)
             result.fold(
                 onSuccess = {
                     _uiState.update { state ->
@@ -1062,6 +1107,9 @@ class AssistantOverlayController(
             }
 
             snapshot.failReason == FailReason.CANCELLED -> {
+                // The turn itself ends seconds later, when the prompt may already be another one.
+                if (givenBackTurn == snapshot.startedAtMs) return
+                givenBackTurn = snapshot.startedAtMs
                 cancelSpeechAndDownload()
                 _uiState.value = OverlayUiState.Editing(
                     draftText = snapshot.promptText,
@@ -1146,6 +1194,7 @@ class AssistantOverlayController(
                     pendingQuestion = snapshot.pendingQuestion,
                     isSubmittingAnswer = isSameQuestion && previous?.isSubmittingAnswer == true,
                     answerError = previous?.answerError.takeIf { isSameQuestion },
+                    clearedQuestion = snapshot.clearedQuestion,
                     isCancelling = keepCancelling,
                 )
                 val pending = snapshot.pendingQuestion

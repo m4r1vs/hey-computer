@@ -232,6 +232,7 @@ class AssistantOverlayControllerTest {
     @Test
     fun questionAnsweredThroughBackend() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
         val speech = FakeSpeechController()
         val question = PendingQuestion(
             question = "Send the email?",
@@ -265,6 +266,7 @@ class AssistantOverlayControllerTest {
     @Test
     fun failedAnswerKeepsTheQuestionAndTheStep() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
         val asking = asking("Buy milk?", askedAtMs = 1L)
         backend.activeTurnFlow.value = asking
         backend.answerResult = Result.failure(IllegalStateException("Cannot reach the server"))
@@ -296,6 +298,7 @@ class AssistantOverlayControllerTest {
     fun resultOfAnAnswerDoesNotTouchTheNextQuestion() = runTest {
         for (result in listOf(Result.success(Unit), Result.failure(IllegalStateException("Too late")))) {
             val backend = FakeBackend(initialEnrollment = enrolledState())
+            backend.connectionFlow.value = CONNECTED
             val next = asking("Oat milk?", askedAtMs = 2L)
             backend.activeTurnFlow.value = asking("Buy milk?", askedAtMs = 1L)
             withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
@@ -315,6 +318,130 @@ class AssistantOverlayControllerTest {
                 assertFalse(streaming.isSubmittingAnswer)
             }
         }
+    }
+
+    @Test
+    fun answerWithoutAConnectionIsNotKeptForLater() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.activeTurnFlow.value = asking("Buy milk?", askedAtMs = 1L)
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onAnswerQuestion("yes")
+            advanceUntilIdle()
+            backend.connectionFlow.value = CONNECTED
+            advanceUntilIdle()
+
+            assertEquals(0, backend.answerCalls.size)
+            val streaming = controller.uiState.value as OverlayUiState.Streaming
+            assertFalse(streaming.isSubmittingAnswer)
+            assertTrue(streaming.answerError != null)
+        }
+    }
+
+    @Test
+    fun aQuestionWhoseViewBrokeOffDoesNotKeepTheMicrophoneOff() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val open = asking("Buy milk?", askedAtMs = 1L)
+        backend.activeTurnFlow.value = open
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            backend.activeTurnFlow.value = open.copy(isStreaming = false, errorMessage = "Connection lost")
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Error)
+
+            controller.onSessionHidden()
+            controller.onSessionShown()
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+        }
+    }
+
+    @Test
+    fun theEndOfACancelledTurnDoesNotTakeBackWhatWasTyped() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val turn = ActiveTurnSnapshot(turnId = 5L, conversationId = 6L, promptText = "book a tabel", startedAtMs = 1L)
+        backend.activeTurnFlow.value = turn
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            val cancelled = turn.copy(isStreaming = false, failReason = FailReason.CANCELLED)
+            backend.activeTurnFlow.value = cancelled
+            advanceUntilIdle()
+            controller.onDraftChanged("book a table")
+            backend.activeTurnFlow.value = cancelled.copy(errorMessage = "The request was cancelled.")
+            advanceUntilIdle()
+
+            assertEquals("book a table", (controller.uiState.value as OverlayUiState.Editing).draftText)
+        }
+    }
+
+    @Test
+    fun whatFailedCanBeTypedInstead() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val turn = ActiveTurnSnapshot(turnId = 5L, conversationId = 6L, promptText = "a long request")
+        backend.activeTurnFlow.value = turn
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            backend.activeTurnFlow.value = turn.copy(isStreaming = false, errorMessage = "Connection lost")
+            advanceUntilIdle()
+            controller.onSwitchToTyping()
+
+            assertEquals("a long request", (controller.uiState.value as OverlayUiState.Editing).draftText)
+        }
+    }
+
+    @Test
+    fun whatIsTypedWhileATurnRunsSteersIt() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.activeTurnFlow.value = ActiveTurnSnapshot(turnId = 9L, conversationId = 15L, promptText = "plan a trip")
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSubmitTyped(" by train ")
+            advanceUntilIdle()
+
+            val call = backend.askCalls.single()
+            assertEquals(AskCall("by train", InputSource.TYPED, 9L, forceNew = false, isNudge = true), call)
+            val streaming = controller.uiState.value as OverlayUiState.Streaming
+            assertEquals("by train", streaming.promptText)
+            assertEquals(15L, streaming.conversationId)
+            assertNull(streaming.turnId)
+            // Not before the server knows of it.
+            controller.onSubmitTyped("no, by bike")
+            assertEquals(1, backend.askCalls.size)
+        }
+    }
+
+    @Test
+    fun aNudgeIsNeverTheAnswerToAQuestion() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.activeTurnFlow.value = asking("Delete all of it?", askedAtMs = 1L)
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onSubmitTyped("and hurry")
+            advanceUntilIdle()
+
+            assertEquals(0, backend.askCalls.size)
+            assertEquals(0, backend.answerCalls.size)
+        }
+    }
+
+    @Test
+    fun whatIsBeingWrittenOutlivesTheTurnButNotTheConversation() {
+        val running = OverlayUiState.Streaming(promptText = "a", turnId = null)
+        val accepted = running.copy(turnId = 9L)
+        val done = OverlayUiState.Completed(turnId = 9L, conversationId = 15L, promptText = "a", answerMarkdown = "b")
+        assertTrue(accepted.goesOnFrom(running))
+        assertTrue(done.goesOnFrom(accepted))
+        assertTrue(done.copy(turnId = 12L).goesOnFrom(done))
+        assertFalse(done.copy(turnId = 12L, conversationId = 16L).goesOnFrom(done))
+        assertFalse(OverlayUiState.Listening().goesOnFrom(done))
+        assertFalse(done.goesOnFrom(null))
     }
 
     private fun asking(question: String, askedAtMs: Long) = ActiveTurnSnapshot(
@@ -1285,6 +1412,7 @@ class AssistantOverlayControllerTest {
         val source: InputSource,
         val replyToTurnId: Long?,
         val forceNew: Boolean,
+        val isNudge: Boolean = false,
     )
 
     private class FakeSpeechController(
@@ -1380,8 +1508,9 @@ class AssistantOverlayControllerTest {
             source: InputSource,
             replyToTurnId: Long?,
             forceNew: Boolean,
+            isNudge: Boolean,
         ) {
-            askCalls += AskCall(text, source, replyToTurnId, forceNew)
+            askCalls += AskCall(text, source, replyToTurnId, forceNew, isNudge)
         }
 
         override fun attachToConversation(conversationId: Long) {
@@ -1467,5 +1596,9 @@ class AssistantOverlayControllerTest {
         override suspend fun setAutoUpdateEnabled(enabled: Boolean) {
             enrollmentFlow.value = enrollmentFlow.value.copy(autoUpdateEnabled = enabled)
         }
+    }
+
+    private companion object {
+        val CONNECTED = WsConnectionState.Connected(deviceId = "phone", role = null)
     }
 }

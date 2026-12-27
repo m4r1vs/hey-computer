@@ -27,6 +27,12 @@ class ListNoticeTest {
     }
 
     @Test
+    fun `a search has an answer although the list was never read`() {
+        assertEquals(ListNotice.NOTHING_FOUND, notice(isSearch = true, hasLoaded = false))
+        assertNull(notice(isSearch = true, isSearching = true, hasLoaded = false))
+    }
+
+    @Test
     fun `it stays while the next letter is searched for`() {
         val last = ListNotice.NOTHING_FOUND
         assertEquals(last, notice(all = 3, isSearch = true, isSearching = true, last = last))

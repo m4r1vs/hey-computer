@@ -49,6 +49,17 @@ class ConversationListModelTest {
     }
 
     @Test
+    fun oneThatIsFoundByItsPastStillAsks() {
+        val rows = foundConversations(
+            query = "answer",
+            active = listOf(asking(turn = 50, conversation = 7), turn(51, 8, TurnStatus.RUNNING)),
+            history = listOf(done(turn = 40, conversation = 7), done(turn = 41, conversation = 9)),
+        )
+        assertEquals(listOf(7L, 9L), rows.map { it.id })
+        assertEquals(listOf(ConversationPhase.ASKS, ConversationPhase.DONE), rows.map { it.phase })
+    }
+
+    @Test
     fun whatAsksIsFirstAndTheHistoryKeepsItsOrder() {
         val rows = listConversations(
             active = listOf(turn(1, 1, TurnStatus.QUEUED), turn(2, 2, TurnStatus.RUNNING), asking(3, 3)),

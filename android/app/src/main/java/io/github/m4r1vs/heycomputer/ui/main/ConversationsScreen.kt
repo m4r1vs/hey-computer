@@ -74,6 +74,7 @@ internal fun ConversationsScreen(
     enrollmentState: EnrollmentState,
     connectionState: WsConnectionState,
     search: ConversationsBarState,
+    answers: ListAnswers,
     isVisible: Boolean,
     dock: ComposerDock,
     /** What is written in the input bar. */
@@ -94,11 +95,10 @@ internal fun ConversationsScreen(
     }
     var activeThreads by remember { mutableStateOf(cachedFeed?.activeThreads.orEmpty()) }
     var historyItems by remember { mutableStateOf(cachedFeed?.items.orEmpty()) }
-    // When each turn started, and what was answered here that the feed does not know of yet.
+    // When each turn started.
     var starts by remember {
         mutableStateOf(settleStarts(emptyMap(), activeThreads, SystemClock.elapsedRealtime()))
     }
-    var answers by remember { mutableStateOf(emptyMap<QuestionKey, GivenAnswer>()) }
     var hasLoadedOnce by remember { mutableStateOf(cachedFeed != null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -136,7 +136,7 @@ internal fun ConversationsScreen(
         repository.fetchHistoryFeed(limit = 50)
             .onSuccess { feed ->
                 starts = settleStarts(starts, feed.activeThreads, SystemClock.elapsedRealtime())
-                answers = answers.stillOpenIn(feed.activeThreads)
+                answers.settle(feed.activeThreads)
                 activeThreads = feed.activeThreads
                 historyItems = feed.items
                 errorMessage = null
@@ -165,30 +165,10 @@ internal fun ConversationsScreen(
     }
 
     fun answer(question: QuestionKey, isYes: Boolean) {
-        val given = answers[question]
-        if (given != null && given !is GivenAnswer.Failed) return
-        if (enrollmentState.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
-        answers += question to GivenAnswer.Sending(isYes)
-        // Not in the row: that is gone when it is scrolled away.
-        scope.launch {
-            val result = repository.answerQuestion(question.conversationId, if (isYes) "yes" else "no")
-            if (result.isSuccess) {
-                answers += question to GivenAnswer.Accepted(isYes)
-                load(isAsked = false)
-                return@launch
-            }
-            // It may have failed because the question was answered on another device.
-            load(isAsked = false)
-            if (activeThreads.any { it.questionKey() == question }) {
-                val message = result.exceptionOrNull()?.message ?: "Failed to submit answer"
-                answers += question to GivenAnswer.Failed(isYes, message)
-            } else {
-                answers += question to GivenAnswer.TooLate
-                delay(NOTE_MS)
-                answers -= question
-            }
-        }
+        val isSent = answers.give(question, isYes)
+        if (isSent && enrollmentState.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
     }
+    LaunchedEffect(answers.outcomes) { if (answers.outcomes > 0) load(isAsked = false) }
 
     // The server does not say when a list changes. This starts anew when the screen comes back, from
     // another app as well, when the connection does, and when a turn of this phone starts or ends.
@@ -229,9 +209,16 @@ internal fun ConversationsScreen(
         }
 
         delay(SEARCH_DEBOUNCE_MS)
+        if (!isConnected) {
+            // The request would wait for the connection, and the screen with it. This starts anew when it is back.
+            delay(OFFLINE_AFTER_MS)
+            searchError = "No connection, so only this phone was searched"
+            settledQuery = query
+            return@LaunchedEffect
+        }
         repository.fetchHistoryFeed(limit = 50, query = query)
             .onSuccess { feed ->
-                searchActiveThreads = filterActiveThreads(feed.activeThreads, query)
+                searchActiveThreads = feed.activeThreads
                 searchHistoryItems = feed.items
                 foundQuery = query
             }
@@ -248,20 +235,21 @@ internal fun ConversationsScreen(
         settledQuery = query
     }
 
-    val conversations = remember(activeThreads, historyItems, answers, starts) {
-        listConversations(activeThreads, historyItems, answers, starts)
+    val conversations = remember(activeThreads, historyItems, answers.given, starts) {
+        listConversations(activeThreads, historyItems, answers.given, starts)
     }
     val hasAnswer = isActiveSearch && foundQuery == query
     val matches = remember(conversations, query, hasAnswer, searchActiveThreads, searchHistoryItems) {
         when {
             !isActiveSearch -> conversations
-            hasAnswer -> listConversations(searchActiveThreads, searchHistoryItems, answers, starts)
+            hasAnswer -> foundConversations(query, searchActiveThreads, searchHistoryItems, answers.given, starts)
             // What the phone knows is there at once, with what the server found for the letters before: such a row
             // would otherwise go and come back with each letter.
-            else -> listConversations(
-                filterActiveThreads(activeThreads, query),
+            else -> foundConversations(
+                query,
+                activeThreads,
                 filterHistoryItems(historyItems + searchHistoryItems, query),
-                answers,
+                answers.given,
                 starts,
             )
         }
@@ -474,6 +462,6 @@ private const val ACTIVE_REFRESH_MS = 4_000L
 private const val IDLE_REFRESH_MS = 30_000L
 private const val SEARCH_DEBOUNCE_MS = 220L
 
-/** How long a row says that its question was already answered. */
-private const val NOTE_MS = 4_000L
+/** A connection that only blinks is not worth an error. */
+private const val OFFLINE_AFTER_MS = 2_000L
 

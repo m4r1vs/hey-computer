@@ -45,6 +45,7 @@ import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
 import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
+import io.github.m4r1vs.heycomputer.ui.main.ListAnswers
 import io.github.m4r1vs.heycomputer.ui.main.PairingViewModel
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
@@ -102,6 +103,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val listAnswers by viewModels<ListAnswers> {
+        viewModelFactory {
+            initializer {
+                val container = (application as HeyComputerApp).container
+                ListAnswers(container.repository, container.applicationScope)
+            }
+        }
+    }
+
     private var pendingConversationId by mutableLongStateOf(-1L)
     private var pendingRequestMic by mutableStateOf(false)
     private var pendingOpenActiveTurn by mutableStateOf(false)
@@ -123,6 +133,7 @@ class MainActivity : ComponentActivity() {
                 HeyComputerRoot(
                     container = container,
                     pairing = pairing,
+                    listAnswers = listAnswers,
                     pendingConversationId = pendingConversationId,
                     onConsumeConversationId = { pendingConversationId = -1L },
                     pendingRequestMic = pendingRequestMic,
@@ -186,6 +197,7 @@ class MainActivity : ComponentActivity() {
 private fun HeyComputerRoot(
     container: AppContainer,
     pairing: PairingViewModel,
+    listAnswers: ListAnswers,
     pendingConversationId: Long,
     onConsumeConversationId: () -> Unit,
     pendingRequestMic: Boolean,
@@ -384,6 +396,7 @@ private fun HeyComputerRoot(
             onRequestMicPermission = requestMicPermission,
             haptics = container.hapticController,
             searchRequestToken = searchRequestToken,
+            answers = listAnswers,
         ) {
             SetupScreen(
                 repository = container.repository,

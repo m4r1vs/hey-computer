@@ -43,6 +43,19 @@ class QuestionPlanTest {
     }
 
     @Test
+    fun `an answer that came too late is not confirmed`() {
+        plan.see(first, isSubmitting = false)
+        plan.send()
+        plan.see(first, isSubmitting = true)
+        assertEquals(LEAVE, plan.see(null, isSubmitting = false, isLost = true))
+
+        plan.see(first, isSubmitting = false)
+        assertTrue(plan.send())
+        assertEquals(ASK, plan.see(second, isSubmitting = false, isLost = true))
+        assertEquals(second, plan.shown)
+    }
+
+    @Test
     fun `a failed answer comes back, and can be sent again`() {
         plan.see(first, isSubmitting = false)
         plan.send()

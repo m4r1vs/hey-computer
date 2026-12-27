@@ -28,7 +28,8 @@ internal class QuestionPlan(shown: PendingQuestion? = null) {
     /** Sent, but the host is not sending and the question stays: it was refused, or never left the phone. */
     val isUnheard: Boolean get() = phase == Phase.SENT && !isSubmitting
 
-    fun see(question: PendingQuestion?, isSubmitting: Boolean): QuestionMove? {
+    /** @param isLost the answer from here came too late: another one counts, or none. */
+    fun see(question: PendingQuestion?, isSubmitting: Boolean, isLost: Boolean = false): QuestionMove? {
         this.isSubmitting = isSubmitting
         return when {
             phase == Phase.TAKEN -> {
@@ -38,7 +39,7 @@ internal class QuestionPlan(shown: PendingQuestion? = null) {
 
             question == shown -> null
 
-            phase == Phase.SENT -> {
+            phase == Phase.SENT && !isLost -> {
                 phase = Phase.TAKEN
                 next = question
                 QuestionMove.CONFIRM

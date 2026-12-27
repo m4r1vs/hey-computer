@@ -200,7 +200,7 @@ internal object GalleryBackend : HeyComputerBackend {
     override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> =
         Result.success(threads.values.flatten().firstOrNull { it.id == turnId })
 
-    override fun startAsk(text: String, source: InputSource, replyToTurnId: Long?, forceNew: Boolean) {
+    override fun startAsk(text: String, source: InputSource, replyToTurnId: Long?, forceNew: Boolean, isNudge: Boolean) {
         val turnId = nextTurnId++
         val conversationId = threads.entries.firstOrNull { (_, turns) -> turns.any { it.id == replyToTurnId } }?.key
         answer(turnId, conversationId ?: turnId, text, ActiveTurnSnapshot(turnId = turnId, promptText = text))

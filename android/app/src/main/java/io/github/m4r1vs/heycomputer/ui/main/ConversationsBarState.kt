@@ -6,8 +6,8 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
@@ -151,18 +151,23 @@ internal class ConversationsBarState(
  * that is not possible any more closes.
  */
 @Composable
-internal fun rememberConversationsBarState(searchRequestToken: Int, canSearch: Boolean): ConversationsBarState {
-    val startsOpen = searchRequestToken > 0 && canSearch
-    var answered by rememberSaveable { mutableIntStateOf(if (startsOpen) searchRequestToken else 0) }
+internal fun rememberConversationsBarState(
+    searchRequestToken: Int,
+    canSearch: Boolean,
+    /** The last token that was heard. It is kept outside: the search is another one for each server. */
+    answered: MutableIntState,
+): ConversationsBarState {
+    val startsOpen = searchRequestToken > answered.intValue && canSearch
     val state = rememberSaveable(saver = ConversationsBarState.Saver) {
         ConversationsBarState(isSearching = startsOpen).apply { isRequested = startsOpen }
     }
     LaunchedEffect(searchRequestToken, canSearch) {
         if (!canSearch) {
             state.close()
-        } else if (searchRequestToken > answered) {
-            answered = searchRequestToken
-            state.openGrown()
+        } else if (searchRequestToken > answered.intValue) {
+            answered.intValue = searchRequestToken
+            // One that began open is already on its way.
+            if (!state.isRequested) state.openGrown()
         }
     }
     return state

@@ -64,6 +64,7 @@ internal fun StreamingCard(
             question = state.pendingQuestion,
             isSubmitting = state.isSubmittingAnswer,
             error = state.answerError,
+            cleared = state.clearedQuestion,
             onAnswer = onAnswerQuestion,
             onAnswered = { question, answer ->
                 answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, question, answer)

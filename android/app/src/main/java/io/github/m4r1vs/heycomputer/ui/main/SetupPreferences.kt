@@ -53,10 +53,10 @@ import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
 import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
 import io.github.m4r1vs.heycomputer.update.UpdateStatus
 
-/** The kill switch. Off, it is the one inverted block of the page: a decision, not an error. */
+/** The kill switch, also before there is a server: it holds from the first moment of the next one. Off, it is the one inverted block of the page: a decision, not an error. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun LookaheadScope.SetupRemoteControl(isAllowed: Boolean, isShown: Boolean, onChange: (Boolean) -> Unit) {
+internal fun LookaheadScope.SetupRemoteControl(isAllowed: Boolean, onChange: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     val content by animateColorAsState(
@@ -66,11 +66,11 @@ internal fun LookaheadScope.SetupRemoteControl(isAllowed: Boolean, isShown: Bool
     )
     SetupSegment(
         gap = SetupSpace.GROUP,
-        isShown = isShown,
+        isShown = true,
         top = SetupCorner.LARGE,
         bottom = SetupCorner.LARGE,
         color = if (isAllowed) colors.surfaceContainerHigh else colors.inverseSurface,
-        modifier = Modifier.toggleable(isAllowed, enabled = isShown, role = Role.Switch, onValueChange = onChange),
+        modifier = Modifier.toggleable(isAllowed, role = Role.Switch, onValueChange = onChange),
     ) {
         Row(
             Modifier.fillMaxWidth().padding(20.dp),
