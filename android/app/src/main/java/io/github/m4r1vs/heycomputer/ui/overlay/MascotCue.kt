@@ -77,9 +77,7 @@ internal fun staysFor(cue: MascotCue, before: OverlayUiState?): Boolean =
 internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotReaction? = when {
     before == null -> null
 
-    // Another request in the middle of one, which has no turn of its own yet.
-    now is OverlayUiState.Streaming && now.turnId == null && before is OverlayUiState.Streaming &&
-        before.turnId != null && now.promptText != before.promptText -> MascotReaction.NUDGED
+    before is OverlayUiState.Streaming && now is OverlayUiState.Streaming && now.nudges(before) -> MascotReaction.NUDGED
 
     // The question is still there, but the answer got lost.
     now is OverlayUiState.Streaming && now.isAsking && now.answerError != null && !before.isAsking ->
@@ -99,6 +97,11 @@ internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotRea
 
     else -> null
 }
+
+/** Another request in the middle of one. It has no turn of its own yet, unless that came within the same frame. */
+private fun OverlayUiState.Streaming.nudges(running: OverlayUiState.Streaming): Boolean =
+    running.turnId != null && turnId != running.turnId && promptText != running.promptText &&
+        (turnId == null || conversationId == running.conversationId)
 
 internal enum class MascotReaction(val beats: List<Beat>, val isBig: Boolean) {
     NOD(Reactions.Nod, isBig = false),

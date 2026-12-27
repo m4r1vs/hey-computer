@@ -85,6 +85,10 @@ class MascotCueTest {
         val accepted = nudged.copy(turnId = 8L)
         assertNull(reactionTo(accepted, before = nudged))
         assertEquals(MascotReaction.NUDGED, reactionTo(nudged.copy(promptText = "By train"), before = accepted))
+        // The server can be quicker than the next frame.
+        val here = working.copy(conversationId = 3L)
+        assertEquals(MascotReaction.NUDGED, reactionTo(accepted.copy(conversationId = 3L), before = here))
+        assertNull(reactionTo(accepted.copy(conversationId = 4L), before = here))
         // The first request of all was not in the middle of anything.
         assertNull(reactionTo(working, before = working.copy(turnId = null)))
         assertEquals(MascotReaction.NOD, reactionTo(nudged, before = OverlayUiState.Editing("Hi")))
