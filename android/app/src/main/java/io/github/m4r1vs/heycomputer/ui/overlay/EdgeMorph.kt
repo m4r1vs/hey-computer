@@ -3,13 +3,9 @@ package io.github.m4r1vs.heycomputer.ui.overlay
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -26,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -61,6 +58,7 @@ import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
+import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -585,13 +583,10 @@ internal fun EdgeMorph(
         }
     }
 
-    val floating = rememberInfiniteTransition(label = "assistantFloating")
-    val phase by floating.animateFloat(
-        initialValue = 0f,
-        targetValue = 2 * PI.toFloat(),
-        animationSpec = infiniteRepeatable(tween(FLOAT_MS, easing = LinearEasing)),
-        label = "assistantFloating",
-    )
+    // Only while there is something that floats: it would wake the screen in every frame.
+    val isAfloat by remember(state) { derivedStateOf { state.flowed < LANDED } }
+    val floating = rememberBeatClock(FLOAT_MS, isRunning = isAfloat) {}
+    fun phase() = floating.longValue % FLOAT_MS * 2 * PI.toFloat() / FLOAT_MS
     val path = remember { Path() }
     val density = LocalDensity.current
     val currentDensity by rememberUpdatedState(density.density)
@@ -620,7 +615,7 @@ internal fun EdgeMorph(
 
         Canvas(Modifier.fillMaxSize()) {
             if (state.leftViaPicker && (!state.isPickerMorphing || state.flowed >= 0.30f)) return@Canvas
-            val flightAlpha = 1f - state.flowed.within(0.76f, 0.94f)
+            val flightAlpha = 1f - state.flowed.within(0.76f, LANDED)
             if (flightAlpha <= 0.001f) return@Canvas
 
             val effOffsetX = if (state.hasLaunched) state.launchOffsetX else state.dragOffsetX
@@ -631,7 +626,7 @@ internal fun EdgeMorph(
                 state.downProgress
             }
             val effLeftProgress = if (state.hasLaunched) 0f else state.leftProgress * (1f - capsuleT)
-            val bob = sin(phase) * BOB.toPx() * state.torn *
+            val bob = sin(phase()) * BOB.toPx() * state.torn *
                 (1f - state.flowed.within(0f, 0.15f)) * (1f - capsuleT)
 
             val drop = Drop(
@@ -644,7 +639,7 @@ internal fun EdgeMorph(
                 torn = state.torn,
                 fastTear = state.isFastTearing,
                 loudness = loudness,
-                phase = phase,
+                phase = phase(),
                 downProgress = effDownProgress,
                 leftProgress = effLeftProgress,
             )
@@ -761,7 +756,7 @@ internal fun EdgeMorph(
                         .graphicsLayer {
                             val effOffsetX = if (state.hasLaunched) state.launchOffsetX else state.dragOffsetX
                             val effOffsetY = if (state.hasLaunched) state.launchOffsetY else state.dragOffsetY
-                            val bob = sin(phase) * BOB.toPx() * state.torn *
+                            val bob = sin(phase()) * BOB.toPx() * state.torn *
                                 (1f - state.flowed.within(0f, 0.15f)) * (1f - capsuleT)
                             val dropDepth = depthOf(
                                 if (state.torn == 0f && !state.isFastTearing) {
@@ -1315,7 +1310,10 @@ private const val ARC_POINTS = 40
 private const val POINTS = 320
 private const val TEAR_MS = 280
 private const val FAST_TEAR_MS = 110
-private const val FLOAT_MS = 3_200
+private const val FLOAT_MS = 3_200L
+
+/** So far on its way to the content nothing is left of the drop. */
+private const val LANDED = 0.94f
 private const val FLICK_EXPAND_MS = 155
 private const val CANCEL_ORB_REFORM_DELAY_MS = 95L
 private const val MIN_FLIGHT_DISTANCE_PX = 180f

@@ -7,6 +7,7 @@ import androidx.compose.animation.core.TwoWayConverter
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -14,16 +15,19 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
@@ -48,7 +52,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+
+/**
+ * A [delay] that does not end while the window is hidden, for what goes on without an end. There are no frames
+ * then, and so nobody to do it for, but time alone would wake the phone up again and again.
+ */
+internal suspend fun pause(millis: Long) {
+    delay(millis)
+    withFrameNanos { }
+}
 
 /** What the eyes do while nothing asks for their attention. */
 internal enum class Pastime {
@@ -88,6 +102,16 @@ internal class MascotState(
     private var isPressed by mutableStateOf(false)
     private var reaction by mutableStateOf<Beat?>(null)
     private var glance by mutableStateOf(Offset.Zero)
+
+    /** Goes up with everything that happens. */
+    private var news by mutableIntStateOf(0)
+
+    /**
+     * Nothing happened for a while. It still blinks and has a look now and then, but in between it is as still as
+     * the screen, which would otherwise be drawn anew in every frame for as long as it is there.
+     */
+    var isResting by mutableStateOf(false)
+        private set
 
     var shape by mutableStateOf(CalmShapes.first())
         private set
@@ -154,6 +178,21 @@ internal class MascotState(
         }
     }
 
+    /** Something happened around it, which it may not show. */
+    fun wake() {
+        news++
+        isResting = false
+    }
+
+    /** Lets it rest when nothing happened for [REST_AFTER_MS]. */
+    suspend fun restWhenQuiet() {
+        snapshotFlow { listOf(news, face, finger) }.collectLatest {
+            isResting = false
+            delay(REST_AFTER_MS)
+            isResting = true
+        }
+    }
+
     /** The next shape, along with a beat of something else. */
     fun beat() = changeShape(CalmShapes)
 
@@ -184,8 +223,8 @@ internal class MascotState(
 
     suspend fun drift() {
         while (true) {
-            delay(5_200)
-            if (reaction == null && !isPressed) changeShape(CalmShapes, isUrgent = false)
+            pause(DRIFT_MS)
+            if (!isResting && reaction == null && !isPressed) changeShape(CalmShapes, isUrgent = false)
         }
     }
 
@@ -195,9 +234,9 @@ internal class MascotState(
             Pastime.NONE -> Unit
 
             Pastime.GLANCE_AROUND -> while (true) {
-                delay(Random.nextLong(1_500, 3_400))
+                pause(Random.nextLong(1_500, 3_400) * if (isResting) RARELY else 1)
                 glance = Glances.random()
-                delay(Random.nextLong(700, 1_300))
+                pause(Random.nextLong(700, 1_300))
                 glance = Offset.Zero
             }
 
@@ -205,11 +244,11 @@ internal class MascotState(
                 for (line in 0..1) {
                     for (word in -3..3 step 2) {
                         glance = Offset(word * 0.3f, 0.05f + line * 0.4f)
-                        delay(260)
+                        pause(260)
                     }
                 }
                 glance = Offset.Zero
-                delay(1_100)
+                pause(if (isResting) RARE_LOOK_MS else 1_100L)
             }
         }
     }
@@ -225,6 +264,14 @@ internal class MascotState(
 
         /** Of its size. */
         const val TOUCH_RADIUS = 0.5f
+
+        const val DRIFT_MS = 5_200L
+
+        /** Long enough for one change of the shape. */
+        const val REST_AFTER_MS = 6_000L
+
+        /** So many times longer than usual it waits for its next glance while it rests. */
+        const val RARELY = 4
     }
 }
 
@@ -260,6 +307,7 @@ internal fun Modifier.watchedBy(mascot: MascotState, canPoke: Boolean = true): M
 internal fun MascotReadsAlong(mascot: MascotState, text: String, isWriting: Boolean, caret: () -> Offset?) {
     val known = remember(mascot) { text }
     LaunchedEffect(mascot, text, isWriting) {
+        mascot.wake()
         mascot.attention = null
         if (!isWriting && (text.isBlank() || text == known)) return@LaunchedEffect
         mascot.attention = caret
@@ -268,9 +316,9 @@ internal fun MascotReadsAlong(mascot: MascotState, text: String, isWriting: Bool
         // Without animations, it only looks at what happens.
         if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         while (isWriting) {
-            delay(1_600)
+            pause(if (mascot.isResting) RARE_LOOK_MS else 1_600L)
             mascot.attention = caret
-            delay(1_800)
+            pause(1_800)
             mascot.attention = null
         }
     }
@@ -321,19 +369,20 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, i
         if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         launch { state.drift() }
         while (true) {
-            delay(Random.nextLong(2_600, 4_800))
+            pause(Random.nextLong(2_600, 4_800))
             repeat(if (Random.nextInt(5) == 0) 2 else 1) {
                 blink.animateTo(0.06f, tween(80))
                 blink.animateTo(1f, tween(150))
             }
         }
     }
+    LaunchedEffect(state) { state.restWhenQuiet() }
     LaunchedEffect(state, state.pastime, isAwake) {
         if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         state.passTime()
     }
 
-    val millis = rememberBeatClock(TURN_MS, isRunning = isAwake) {}
+    val turned = rememberTurn(isTurning = isAwake && !state.isResting)
     val color = MaterialTheme.colorScheme.computerBody
     val path = remember { Path() }
     val browPaths = remember { browPaths() }
@@ -355,7 +404,7 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, i
             scale(1f - 0.13f * press.value, 1f + 0.07f * press.value)
             rotate(-pushedDegrees)
         }) {
-            val spin = millis.longValue % TURN_MS * 360f / TURN_MS
+            val spin = turned.floatValue * 360f
             val dent = 0.09f * press.value * (state.pressPoint.getDistance() * 2f).coerceIn(0f, 1f)
             rotate(spin) {
                 body.toPath(path, center, unit, dent, (pushedDegrees - spin) / DEGREES)
@@ -391,6 +440,28 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, i
             }
         }
     }
+}
+
+/** Its slow turn, in whole turns. It comes to a stop and gets going again so slowly that neither catches the eye. */
+@Composable
+private fun rememberTurn(isTurning: Boolean): FloatState {
+    val turned = remember { mutableFloatStateOf(0f) }
+    val speed = remember { mutableFloatStateOf(if (isTurning) 1f else 0f) }
+    LaunchedEffect(isTurning) {
+        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+        var last = withInfiniteAnimationFrameMillis { it }
+        while (isTurning || speed.floatValue > 0.02f) {
+            withInfiniteAnimationFrameMillis { now ->
+                // Not further for a time without frames.
+                val passed = (now - last).coerceAtMost(50L).toFloat()
+                last = now
+                val wanted = if (isTurning) 1f else 0f
+                speed.floatValue += (wanted - speed.floatValue) * (1f - exp(-passed / TURN_EASE_MS))
+                turned.floatValue = (turned.floatValue + speed.floatValue * passed / TURN_MS) % 1f
+            }
+        }
+    }
+    return turned
 }
 
 /** The direction to [point], 1 long at most: it gets there slowly, so that near things still make a difference. */
@@ -495,5 +566,8 @@ private const val STEPS = 240
 private const val TURN = (2 * PI).toFloat()
 private const val STEP = TURN / STEPS
 private const val DEGREES = (180 / PI).toFloat()
-private const val TURN_MS = 40_000L
+/** How long it is between two looks at the same thing while it rests. */
+private const val RARE_LOOK_MS = 14_000L
+private const val TURN_MS = 40_000f
+private const val TURN_EASE_MS = 350f
 private const val MEAN_RADIUS = 0.46f

@@ -42,6 +42,7 @@ import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.Reactions
 import io.github.m4r1vs.heycomputer.ui.components.TurnLook
+import io.github.m4r1vs.heycomputer.ui.components.pause
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 
@@ -84,6 +85,7 @@ internal fun MascotLayer(
     LaunchedEffect(mascot) {
         if (launchedAt != null && !wasAwake) mascot.react(EyesOpen)
     }
+    LaunchedEffect(mascot, state, notice) { mascot.wake() }
     val question = (state as? OverlayUiState.Streaming)?.pendingQuestion
     LaunchedEffect(mascot, cue, state::class, question) {
         val last = before
@@ -244,7 +246,8 @@ private fun Looks(
                 if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
                 while (true) {
                     // As eyes do it, in small steps: the springs make one movement of them.
-                    delay(WAVE_STEP_MS)
+                    pause(WAVE_STEP_MS)
+                    mascot.wake()
                     part = waveAt((System.nanoTime() - waveSince) / 1_000_000, wave.startMs, wave.crossingMs)
                 }
             }
