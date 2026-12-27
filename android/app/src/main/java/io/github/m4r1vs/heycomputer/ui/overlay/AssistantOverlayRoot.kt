@@ -71,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -154,6 +155,7 @@ fun AssistantOverlayRoot(
     val perchSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     val perch = remember(sessionEpoch) { MascotPerch(scope, perchSpec) }
     var caret by remember(sessionEpoch) { mutableStateOf<Offset?>(null) }
+    var isWriting by remember(sessionEpoch) { mutableStateOf(false) }
     val current by rememberUpdatedState(state)
     LaunchedEffect(mascot) {
         mascot.level = { (current as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f }
@@ -161,7 +163,7 @@ fun AssistantOverlayRoot(
     // Its eyes close when it would go back into the edge.
     val isPushedIn = isAtEdge && morph.rightCommitted
     SideEffect {
-        mascot.mood = if (isPushedIn) Mood.ASLEEP else state.mascotCue.mood
+        mascot.mood = if (isPushedIn) Mood.ASLEEP else state.mascotCue(isWriting).mood
         perch.standOn(if (state.hasCard) state::class else InputBar)
     }
     // It opens its eyes for the first word, which says that it is heard, and for a touch.
@@ -265,6 +267,7 @@ fun AssistantOverlayRoot(
                     hasInput = state.hasInput,
                     notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
                     screenWidth = constraints.maxWidth.toFloat(),
+                    isWriting = isWriting,
                     caret = { caret },
                     // The same small tick as for a row of the picker.
                     onPoke = { haptics.play(HapticCue.PICKER_TICK) },
@@ -360,6 +363,7 @@ fun AssistantOverlayRoot(
                         }
                         Box(
                             modifier = composerModifier
+                                .onFocusChanged { isWriting = it.hasFocus }
                                 .onGloballyPositioned { perch.place(InputBar, it.boundsInRoot().top) },
                         ) {
                             OverlayComposer(

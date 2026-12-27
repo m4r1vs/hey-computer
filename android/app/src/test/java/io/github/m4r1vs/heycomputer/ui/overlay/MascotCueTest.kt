@@ -76,6 +76,32 @@ class MascotCueTest {
     }
 
     @Test
+    fun isNudgedByAnotherRequestWhileItWorks() {
+        val working = thinking.copy(turnId = 7L, promptText = "Plan my ride")
+        val nudged = OverlayUiState.Streaming(promptText = "By bike, please")
+        assertEquals(MascotReaction.NUDGED, reactionTo(nudged, before = working))
+        assertEquals(MascotReaction.NUDGED, reactionTo(nudged, before = working.copy(streamedMarkdown = "Leave")))
+        // Then the server takes it, and it can be nudged again.
+        val accepted = nudged.copy(turnId = 8L)
+        assertNull(reactionTo(accepted, before = nudged))
+        assertEquals(MascotReaction.NUDGED, reactionTo(nudged.copy(promptText = "By train"), before = accepted))
+        // The first request of all was not in the middle of anything.
+        assertNull(reactionTo(working, before = working.copy(turnId = null)))
+        assertEquals(MascotReaction.NOD, reactionTo(nudged, before = OverlayUiState.Editing("Hi")))
+    }
+
+    @Test
+    fun watchesTheCaretWhileItIsBeingNudged() {
+        assertEquals(LooksAt.CARET, thinking.mascotCue(isWriting = true).looksAt)
+        assertEquals(LooksAt.CARET, thinking.copy(streamedMarkdown = "Hel").mascotCue(isWriting = true).looksAt)
+        assertEquals(thinking.mascotCue, thinking.mascotCue(isWriting = false))
+        // A question, a follow-up below an answer and an error have a cue of their own.
+        for (state in listOf(asking, answered, OverlayUiState.Error("Network error", "Offline"))) {
+            assertEquals(state.mascotCue, state.mascotCue(isWriting = true))
+        }
+    }
+
+    @Test
     fun isHappyAboutAFinishedLocalActionOnly() {
         val done = OverlayUiState.LocalActionConfirmed("Timer", "10-minute timer set")
         assertEquals(MascotReaction.CHEER, reactionTo(done, before = OverlayUiState.Listening()))

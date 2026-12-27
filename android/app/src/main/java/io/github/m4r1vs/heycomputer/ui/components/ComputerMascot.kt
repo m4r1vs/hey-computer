@@ -100,6 +100,7 @@ internal class MascotState(
     var finger by mutableStateOf<Offset?>(null)
         private set
     private var isPressed by mutableStateOf(false)
+    private var isBumped by mutableStateOf(false)
     private var reaction by mutableStateOf<Beat?>(null)
     private var glance by mutableStateOf(Offset.Zero)
 
@@ -123,10 +124,11 @@ internal class MascotState(
     /** Where it was touched last, in units of its size. */
     var pressPoint by mutableStateOf(Offset.Zero)
         private set
-    val press: Float get() = if (isPressed) 1f else 0f
+    val press: Float get() = if (isPressed || isBumped) 1f else 0f
 
     private val patience = Patience()
     private var reacting: Job? = null
+    private var bumping: Job? = null
     private var forgetting: Job? = null
 
     val face: Mood get() = if (isPressed) Mood.BRACED else reaction?.mood ?: mood
@@ -205,6 +207,19 @@ internal class MascotState(
         react(beats)
     }
 
+    /** Pushed from below, where the input bar is. Unlike a poke it is no offence, however often it happens. */
+    fun nudge(beats: List<Beat> = Reactions.Nudged) {
+        pressPoint = Offset(0f, TOUCH_RADIUS)
+        changeShape(PokedShapes)
+        react(beats)
+        bumping?.cancel()
+        isBumped = true
+        bumping = scope.launch {
+            delay(BUMP_MS)
+            isBumped = false
+        }
+    }
+
     fun react(beats: List<Beat>) {
         reacting?.cancel()
         reacting = scope.launch {
@@ -266,6 +281,7 @@ internal class MascotState(
         const val TOUCH_RADIUS = 0.5f
 
         const val DRIFT_MS = 5_200L
+        const val BUMP_MS = 130L
 
         /** Long enough for one change of the shape. */
         const val REST_AFTER_MS = 6_000L

@@ -65,6 +65,8 @@ internal fun MascotLayer(
     hasInput: Boolean,
     notice: String?,
     screenWidth: Float,
+    /** Whether the input bar has the focus. */
+    isWriting: Boolean,
     /** Null while there is no field to write in. */
     caret: () -> Offset?,
     onPoke: () -> Unit,
@@ -72,7 +74,7 @@ internal fun MascotLayer(
     val motion = MaterialTheme.motionScheme
     val current by rememberUpdatedState(state)
     val poked by rememberUpdatedState(onPoke)
-    val cue = state.mascotCue
+    val cue = state.mascotCue(isWriting)
 
     // Only out of an orb that he saw, and not out of the picker, which has a way of its own to the card.
     val launchedAt = remember {
@@ -80,17 +82,27 @@ internal fun MascotLayer(
     }
     val flown by remember { derivedStateOf { if (launchedAt == null) 1f else morph.flowed.within(0f, 0.9f) } }
 
+    var seen by remember { mutableStateOf<OverlayUiState?>(null) }
+    // When what it is about was another thing.
     var before by remember { mutableStateOf<OverlayUiState?>(null) }
     var isLeaving by remember { mutableStateOf(!staysFor(cue, before = null)) }
     LaunchedEffect(mascot) {
         if (launchedAt != null && !wasAwake) mascot.react(EyesOpen)
     }
-    LaunchedEffect(mascot, state, notice) { mascot.wake() }
-    val question = (state as? OverlayUiState.Streaming)?.pendingQuestion
-    LaunchedEffect(mascot, cue, state::class, question) {
+    LaunchedEffect(mascot, state, notice) {
+        val last = seen
+        seen = state
+        mascot.wake()
+        val reaction = reactionTo(state, last) ?: return@LaunchedEffect
+        when {
+            reaction == MascotReaction.NUDGED -> mascot.nudge(reaction.beats)
+            reaction.isBig -> mascot.cheer(reaction.beats)
+            else -> mascot.react(reaction.beats)
+        }
+    }
+    LaunchedEffect(mascot, cue, state::class) {
         val last = before
         before = current
-        reactionTo(current, last)?.let { if (it.isBig) mascot.cheer(it.beats) else mascot.react(it.beats) }
         isLeaving = !staysFor(cue, last)
         if (cue.stance == Stance.LEAVING) {
             delay(GLANCE_MS)
@@ -217,12 +229,14 @@ private fun Looks(
     middle: () -> Offset,
     screenWidth: Float,
 ) {
+    // The wave goes on below a question and next to the writing, and it is there again afterwards.
+    val waveSince = remember(state::class) { System.nanoTime() }
     if (at == LooksAt.CARET) {
-        MascotReadsAlong(mascot, (state as? OverlayUiState.Editing)?.draftText.orEmpty(), isWriting = true, caret)
+        // Only the input bar knows what is written next to a running turn, but it moves the caret.
+        val text = (state as? OverlayUiState.Editing)?.draftText ?: caret().toString()
+        MascotReadsAlong(mascot, text, isWriting = true, caret)
         return
     }
-    // The wave goes on below a question, and it is there again afterwards.
-    val waveSince = remember(state::class) { System.nanoTime() }
     val density = LocalDensity.current
     LaunchedEffect(mascot, at, middle, screenWidth) {
         when (at) {

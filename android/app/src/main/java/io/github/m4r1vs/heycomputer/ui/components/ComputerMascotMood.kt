@@ -53,6 +53,10 @@ internal object Reactions {
 
     /** For what goes on at once. */
     val Nod = listOf(Beat(Mood.BEAMING, 420))
+
+    /** A bump from the side of whoever wants something else, which it takes kindly: go on, then. */
+    val Nudged = listOf(Beat(Mood.SURPRISED, 480)) + Nod
+
     /** Short, because the question itself is what matters. */
     val PerkUp = listOf(Beat(Mood.SURPRISED, 380))
     val Surprise = listOf(Beat(Mood.SURPRISED, 1_100))

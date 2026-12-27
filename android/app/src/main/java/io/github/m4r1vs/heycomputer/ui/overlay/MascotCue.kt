@@ -63,6 +63,12 @@ internal val OverlayUiState.mascotCue: MascotCue
         is OverlayUiState.Error -> MascotCue(Mood.RUEFUL, LooksAt.YOU, Stance.UP)
     }
 
+/** The same, but while Computer works and someone [isWriting] in the input bar, its eyes are on that. */
+internal fun OverlayUiState.mascotCue(isWriting: Boolean): MascotCue {
+    val isNudging = isWriting && this is OverlayUiState.Streaming && !isAsking && !isCancelling
+    return if (isNudging) MascotCue(Mood.READING, LooksAt.CARET, Stance.UP) else mascotCue
+}
+
 /** It does not come to an answer that it was not there for, such as one of an older conversation. */
 internal fun staysFor(cue: MascotCue, before: OverlayUiState?): Boolean =
     cue.stance != Stance.LEAVING || before is OverlayUiState.Streaming
@@ -70,6 +76,10 @@ internal fun staysFor(cue: MascotCue, before: OverlayUiState?): Boolean =
 /** How it takes the news that [now] is, or null if it just goes on. */
 internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotReaction? = when {
     before == null -> null
+
+    // Another request in the middle of one, which has no turn of its own yet.
+    now is OverlayUiState.Streaming && now.turnId == null && before is OverlayUiState.Streaming &&
+        before.turnId != null && now.promptText != before.promptText -> MascotReaction.NUDGED
 
     // The question is still there, but the answer got lost.
     now is OverlayUiState.Streaming && now.isAsking && now.answerError != null && !before.isAsking ->
@@ -92,6 +102,7 @@ internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotRea
 
 internal enum class MascotReaction(val beats: List<Beat>, val isBig: Boolean) {
     NOD(Reactions.Nod, isBig = false),
+    NUDGED(Reactions.Nudged, isBig = false),
     SORRY(Reactions.Sorry, isBig = false),
     PERK_UP(Reactions.PerkUp, isBig = true),
     CHEER(Reactions.Cheer, isBig = true),
