@@ -18,6 +18,7 @@ import io.github.m4r1vs.heycomputer.ui.GalleryBackend
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
 import io.github.m4r1vs.heycomputer.ui.main.filterActiveThreads
 import io.github.m4r1vs.heycomputer.ui.main.filterHistoryItems
+import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.DeviceRole
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -44,6 +45,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -53,6 +55,10 @@ internal class MainReference(
     val isReady: Boolean = true,
     val pairing: PairingState = PairingState.None,
     val speech: SpeechController = ReferenceSpeech(),
+    private val speechError: String? = null,
+    val update: UpdateStatus = UpdateStatus.UpToDate,
+    /** Whether what is missing can be granted, for a recording. */
+    private val isChanging: Boolean = false,
 ) {
     val permissions = PhonePermissionsStatus(
         clockReady = isReady,
@@ -65,7 +71,7 @@ internal class MainReference(
         promotedNotificationsAllowed = isReady,
         packageInstallsAllowed = isReady,
     )
-    val speechSupport = SpeechSupportStatus(
+    val speechSupport = (speech as? ChangingSpeech)?.support(listOf("en-US", "de-DE")) ?: SpeechSupportStatus(
         available = true,
         installedLanguages = if (isReady) listOf("en-US", "de-DE") else listOf("en-US"),
         supportedLanguages = listOf("en-US", "de-DE"),
@@ -75,7 +81,10 @@ internal class MainReference(
         configuredLanguages = listOf("en-US", "de-DE"),
         readyLanguages = if (isReady) listOf("en-US", "de-DE") else listOf("en-US"),
         missingLanguages = if (isReady) emptyList() else listOf("de-DE"),
+        errorMessage = speechError,
     )
+
+    fun phone() = ReferencePhone(this, isChanging)
 }
 
 /** What a list or a thread does when it is loaded. */
@@ -138,6 +147,40 @@ internal class ReferenceBackend(
 
     override suspend fun verifyConnection(): Result<DeviceRecord> =
         Result.failure(IOException("Timed out after 10 s"))
+
+    override suspend fun enroll(dashboardUrl: String, apiUrl: String, token: String): Result<DeviceRecord> {
+        delay(1_200)
+        if (token == "used") return Result.failure(IOException("The token was already used."))
+        enrollmentState.value = ENROLLED
+        connectionState.value = WsConnectionState.Connected("reference", DeviceRole.MOBILE)
+        return Result.success(
+            DeviceRecord(
+                id = ENROLLED.deviceId,
+                name = ENROLLED.deviceName,
+                role = DeviceRole.MOBILE,
+                online = true,
+                locked = false,
+                createdAt = 0L,
+            ),
+        )
+    }
+
+    override suspend fun unenroll() {
+        enrollmentState.value = EnrollmentState()
+        connectionState.value = WsConnectionState.Disconnected
+    }
+
+    override suspend fun setPreferredLanguageTag(tag: String) =
+        enrollmentState.update { it.copy(preferredLanguageTag = tag) }
+
+    override suspend fun setRemoteControlEnabled(enabled: Boolean) =
+        enrollmentState.update { it.copy(remoteControlEnabled = enabled) }
+
+    override suspend fun setHapticsEnabled(enabled: Boolean) =
+        enrollmentState.update { it.copy(hapticsEnabled = enabled) }
+
+    override suspend fun setAutoUpdateEnabled(enabled: Boolean) =
+        enrollmentState.update { it.copy(autoUpdateEnabled = enabled) }
 
     override suspend fun renewCertificateIfNeeded(force: Boolean): Result<Unit> = Result.success(Unit)
 
@@ -520,6 +563,17 @@ internal fun mainViews(): Map<String, MainReference> {
             isReady = false,
         ),
         "setup" to MainReference(MainRoute.Setup),
+        "setup-open" to MainReference(MainRoute.Setup, speech = ChangingSpeech(), isChanging = true),
+        "setup-trouble" to MainReference(
+            MainRoute.Setup,
+            ReferenceBackend(
+                ENROLLED.copy(expiresAtMs = System.currentTimeMillis() + 3L * 86_400_000L, remoteControlEnabled = false),
+                WsConnectionState.Error("Cannot reach api.hc.example.com"),
+            ),
+            isReady = false,
+            update = UpdateStatus.Failed("Not enough storage for the download"),
+            speechError = "The recognizer does not answer.",
+        ),
         "setup-connecting" to MainReference(
             MainRoute.Setup,
             ReferenceBackend(connection = WsConnectionState.Connecting),
