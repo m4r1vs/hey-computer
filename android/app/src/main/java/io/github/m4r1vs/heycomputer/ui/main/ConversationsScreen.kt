@@ -273,16 +273,16 @@ internal fun ConversationsScreen(
     val isRevoked = isRevokedError || enrollmentState.revoked || connectionState is WsConnectionState.Revoked
     val error = if (isActiveSearch) searchError else errorMessage
     val lastNotice = remember { arrayOf<ListNotice?>(null) }
-    val notice = when {
-        shown.isNotEmpty() -> null
-        isActiveSearch && searchError != null -> ListNotice.SEARCH_FAILED
-        // The edge of the bar says that there may be more. Nobody goes and comes back for each letter.
-        isSearchLoading -> lastNotice[0]?.takeIf { it == ListNotice.NOTHING_FOUND }
-        !hasLoadedOnce -> ListNotice.LOADING
-        conversations.isEmpty() && !isActiveSearch -> if (error != null) ListNotice.FAILED else ListNotice.EMPTY
-        matches.isNotEmpty() -> ListNotice.FILTERED_OUT
-        else -> ListNotice.NOTHING_FOUND
-    }
+    val notice = listNotice(
+        all = conversations.size,
+        matching = matches.size,
+        shown = shown.size,
+        isSearch = isActiveSearch,
+        isSearching = isSearchLoading,
+        hasLoaded = hasLoadedOnce,
+        hasFailed = error != null,
+        last = lastNotice[0],
+    )
     SideEffect { lastNotice[0] = notice }
 
     fun showQuestion() {

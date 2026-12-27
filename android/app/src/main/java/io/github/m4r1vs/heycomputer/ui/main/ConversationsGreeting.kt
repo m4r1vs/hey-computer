@@ -57,6 +57,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.Hyphens
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -157,7 +158,8 @@ internal fun ConversationsGreeting(
             ) {
                 Text(
                     text = if (it) "No matching conversations" else "Hi, I’m ${SharedCopy.shared.brand.ai}",
-                    style = MaterialTheme.typography.headlineMedium,
+                    // There is room for a second line, so no word of these three has to be cut.
+                    style = MaterialTheme.typography.headlineMedium.copy(hyphens = Hyphens.None),
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 24.dp).semantics {
                         heading()

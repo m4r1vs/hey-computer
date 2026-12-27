@@ -40,6 +40,30 @@ internal enum class ListNotice {
     val isGreeting: Boolean get() = this == EMPTY || this == NOTHING_FOUND
 }
 
+/**
+ * What to say in place of the list, if anything, for the number of [all] conversations, of those [matching] the
+ * search and of those [shown] with the filter. [last] is what was said until now.
+ */
+internal fun listNotice(
+    all: Int,
+    matching: Int,
+    shown: Int,
+    isSearch: Boolean,
+    isSearching: Boolean,
+    hasLoaded: Boolean,
+    hasFailed: Boolean,
+    last: ListNotice?,
+): ListNotice? = when {
+    shown > 0 -> null
+    isSearch && hasFailed -> ListNotice.SEARCH_FAILED
+    // The edge of the bar says that there may be more. Nobody goes and comes back for each letter.
+    isSearching -> last?.takeIf { it == ListNotice.NOTHING_FOUND }
+    !hasLoaded -> ListNotice.LOADING
+    all == 0 && !isSearch -> if (hasFailed) ListNotice.FAILED else ListNotice.EMPTY
+    matching > 0 -> ListNotice.FILTERED_OUT
+    else -> ListNotice.NOTHING_FOUND
+}
+
 @Composable
 internal fun LoadingFailed(
     message: String,
