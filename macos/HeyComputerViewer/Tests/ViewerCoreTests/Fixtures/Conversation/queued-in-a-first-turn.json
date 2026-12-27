@@ -1,0 +1,42 @@
+{
+  "divergence": "canvas.js shows the follow-up twice: the echo of AppState.queuePrompt and the daemon's own.",
+  "events": [
+    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "stream_start", "optimistic": true, "id": "stream-1", "localId": "stream-1", "conversationId": null, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
+    {"type": "stream_start", "id": 70, "turnId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-1"},
+    {"type": "stream_inbox_queued", "conversationId": 70, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices."}, "stream": null},
+    {"type": "stream_inbox_queued", "conversationId": 70, "message": {"at_ms": 1700000003007, "from": "user", "text": "Also show the prices."}}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "createdAt": "2026-03-02 09:31",
+          "id": "70",
+          "localId": "stream-1",
+          "origin": "typed",
+          "prompt": "Which trains leave for Hamburg today?",
+          "queued": [
+            {
+              "atMs": 1700000003007,
+              "from": "user",
+              "text": "Also show the prices."
+            }
+          ],
+          "status": "running",
+          "turnId": 70
+        }
+      }
+    ],
+    "live": {
+      "item": 0,
+      "label": "Thinking…"
+    },
+    "thread": {
+      "createdAt": "Just now",
+      "id": "stream-1000",
+      "title": "Which trains leave for Hamburg today?"
+    }
+  }
+}

@@ -3,7 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.main
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -22,15 +21,12 @@ import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ToggleButton
-import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -51,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.stt.defaultSpeechLanguages
 import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
+import io.github.m4r1vs.heycomputer.ui.components.ChoiceButton
+import io.github.m4r1vs.heycomputer.ui.components.WavyProgress
 import io.github.m4r1vs.heycomputer.update.UpdateStatus
 
 /** The kill switch, also before there is a server: it holds from the first moment of the next one. Off, it is the one inverted block of the page: a decision, not an error. */
@@ -218,11 +216,6 @@ internal fun LookaheadScope.SetupSpeechLanguages(
     var isOther by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf(chosen) }
     LaunchedEffect(chosen) { typed = chosen }
-    // The default for a button that is not chosen is the color of the row it lies on.
-    val buttonColors = ToggleButtonDefaults.colors(
-        containerColor = colors.secondaryContainer,
-        contentColor = colors.onSecondaryContainer,
-    )
     val current = parseConfiguredLanguages(chosen.ifBlank { null })
     SetupSegment(
         gap = 0.dp,
@@ -253,29 +246,24 @@ internal fun LookaheadScope.SetupSpeechLanguages(
             horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
         ) {
             SPEECH_PRESETS.forEachIndexed { index, preset ->
-                ToggleButton(
-                    checked = !isOther && current.isSameAs(preset),
-                    onCheckedChange = {
+                ChoiceButton(
+                    isChosen = !isOther && current.isSameAs(preset),
+                    onChoose = {
                         isOther = false
                         onChoose(preset.joinToString(", "))
                     },
-                    shapes = if (index == 0) {
-                        ButtonGroupDefaults.connectedLeadingButtonShapes()
-                    } else {
-                        ButtonGroupDefaults.connectedMiddleButtonShapes()
-                    },
-                    colors = buttonColors,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    index = index,
+                    count = SPEECH_PRESETS.size + 1,
                     modifier = Modifier.weight(1f).semantics { role = Role.RadioButton },
                 ) { Text(preset.joinToString(" + ").uppercase(), maxLines = 1) }
             }
-            ToggleButton(
-                checked = isOther || SPEECH_PRESETS.none { current.isSameAs(it) },
-                onCheckedChange = { isOther = !isOther },
-                shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
-                colors = buttonColors,
+            ChoiceButton(
+                isChosen = isOther || SPEECH_PRESETS.none { current.isSameAs(it) },
+                onChoose = { isOther = !isOther },
+                index = SPEECH_PRESETS.size,
+                count = SPEECH_PRESETS.size + 1,
                 modifier = Modifier.width(56.dp),
-                contentPadding = PaddingValues(0.dp),
+                padding = 0.dp,
             ) { Icon(Icons.Rounded.Edit, "Other speech languages", Modifier.size(20.dp)) }
         }
         if (isOther) {
@@ -313,17 +301,11 @@ internal fun LookaheadScope.SetupSpeechLanguages(
 }
 
 /** [percent] is null while nobody knows. */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun SetupProgress(percent: Int?) {
-    val modifier = Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 16.dp)
-    when {
-        percent == null -> LinearWavyProgressIndicator(modifier)
-        // Its waves would go on.
-        isMotionOff() -> LinearWavyProgressIndicator({ percent / 100f }, modifier, amplitude = { 0f }, waveSpeed = 0.dp)
-        else -> LinearWavyProgressIndicator(progress = { percent / 100f }, modifier = modifier)
-    }
-}
+private fun SetupProgress(percent: Int?) = WavyProgress(
+    percent?.let { it / 100f },
+    Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 16.dp),
+)
 
 private fun List<String>.isSameAs(other: List<String>): Boolean =
     size == other.size && zip(other).all { (one, two) -> one.equals(two, ignoreCase = true) }

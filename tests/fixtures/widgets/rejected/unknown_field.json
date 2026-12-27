@@ -1,0 +1,28 @@
+{
+  "about": "A field that the element does not have.",
+  "tree": {
+    "children": [
+      {
+        "type": "text",
+        "text": "Hello",
+        "color": "#ff0000"
+      },
+      {
+        "type": "divider",
+        "style": "dashed"
+      },
+      {
+        "type": "button",
+        "name": "go",
+        "label": "Go",
+        "onclick": "go()",
+        "action": {
+          "type": "prompt",
+          "text": "Go"
+        }
+      }
+    ],
+    "theme": "dark"
+  },
+  "reason": "unknown field \"theme\"; a card takes subtitle, group, children\nchildren[0]: unknown field \"color\"; \"text\" takes text, role, tone\nchildren[1]: unknown field \"style\"; \"divider\" takes no fields\nchildren[2]: unknown field \"onclick\"; \"button\" takes name, label, tone, icon, action"
+}

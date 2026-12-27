@@ -36,6 +36,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use crate::attachments;
+use crate::card_tools::Tools;
 use crate::config::Config;
 use crate::daemon;
 use crate::ipc;
@@ -45,7 +46,9 @@ use crate::node::agent::NodeAgentPool;
 use crate::node::coding::NodeCodingPool;
 use crate::node::handlers::{NodePlatform, SystemNodePlatform, dispatch_node_rpc_with_pools};
 use crate::policy::Policy;
-use crate::protocol::{MAX_REQUEST_LINE, Reply, Request, WsClientFrame, WsServerFrame};
+use crate::protocol::{
+    MAX_REQUEST_LINE, NodeCapabilities, Reply, Request, WsClientFrame, WsServerFrame,
+};
 use crate::store;
 use crate::transport::{self, EnrolledCredentials, RemoteClient};
 
@@ -617,6 +620,7 @@ async fn run_ws_session(
         .collect_presence(&config.node, &config.client)
         .await;
     initial_presence.capabilities.agent = agent_pool.available();
+    without_missing_tools(&mut initial_presence.capabilities, &config.card_tools);
     server
         .send_frame(&WsClientFrame::NodePresence {
             presence: initial_presence,
@@ -636,6 +640,7 @@ async fn run_ws_session(
             _ = heartbeat.tick() => {
                 let mut presence = platform.collect_presence(&config.node, &config.client).await;
                 presence.capabilities.agent = agent_pool.available();
+                without_missing_tools(&mut presence.capabilities, &config.card_tools);
                 server
                     .send_frame(&WsClientFrame::NodePresence { presence })
                     .await?;
@@ -799,6 +804,12 @@ async fn run_ws_session(
     }
 
     Err(server.lost(LostReason::Broken))
+}
+
+/// Looked up each time, because a program can be installed while the node runs.
+fn without_missing_tools(capabilities: &mut NodeCapabilities, tools: &Tools) {
+    capabilities.play_album &= tools.can_play_album();
+    capabilities.lights &= tools.can_set_lights();
 }
 
 async fn accept_loop(

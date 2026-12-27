@@ -1,0 +1,14 @@
+{
+  "events": [
+    {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Hey Computer", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": []}, "activatedDayPlanDates": []}
+  ],
+  "expect": {
+    "items": [],
+    "thread": {
+      "badge": "default",
+      "createdAt": "2026-03-02 09:14",
+      "id": "thread-12",
+      "title": "Hey Computer"
+    }
+  }
+}

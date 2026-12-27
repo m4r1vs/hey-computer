@@ -21,7 +21,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
-import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
+import io.github.m4r1vs.heycomputer.markdown.hasNoText
+import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
+import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
@@ -29,10 +31,12 @@ import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 
 @Composable
 internal fun StreamingCard(
     state: OverlayUiState.Streaming,
+    cards: CardHost,
     maxContentHeight: Dp,
     onAnswerQuestion: (String) -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
@@ -57,7 +61,8 @@ internal fun StreamingCard(
 
         ThinkingWave(
             step = state.progressStatus,
-            isThinking = state.streamedMarkdown.isEmpty() && state.pendingQuestion == null && !state.isCancelling,
+            isThinking = hasNoText(state.streamedMarkdown, isGrowing = true) && state.widgets.isEmpty() &&
+                state.pendingQuestion == null && !state.isCancelling,
             haptics = haptics,
             // The card of a question is wider than the rest: it has large type and stands in another card.
             modifier = Modifier.padding(horizontal = SIDE - WIDER),
@@ -82,11 +87,14 @@ internal fun StreamingCard(
             )
         }
 
-        if (state.streamedMarkdown.isNotEmpty()) {
+        if (!hasNoText(state.streamedMarkdown, isGrowing = true) || state.widgets.isNotEmpty()) {
             Spacer(modifier = Modifier.height(10.dp))
-            MarkdownContainer(
+            AnswerContainer(
+                turnId = state.turnId,
                 markdown = state.streamedMarkdown,
+                widgets = state.widgets,
                 streaming = true,
+                cards = cards,
                 maxHeight = maxContentHeight,
                 onOpenLink = onOpenLink,
                 onClick = state.conversationId?.let { id -> { onOpenInApp(id) } },
@@ -96,38 +104,40 @@ internal fun StreamingCard(
     }
 }
 
+/** An answer in a surface of its own, which scrolls. */
 @Composable
-internal fun MarkdownContainer(
+internal fun AnswerContainer(
+    turnId: Long?,
     markdown: String,
+    widgets: List<WidgetSpec>,
     streaming: Boolean,
+    cards: CardHost,
     maxHeight: Dp,
     onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
+    /** With cards it is only for the text. Beside their buttons it would be too easy to touch. */
     onClick: (() -> Unit)? = null,
 ) {
     val scrollState = rememberScrollState()
+    val whole = if (onClick != null && widgets.isEmpty()) Modifier.clickable(onClick = onClick) else Modifier
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(max = maxHeight)
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable(onClick = onClick)
-                } else {
-                    Modifier
-                },
-            ),
+        modifier = modifier.fillMaxWidth().heightIn(max = maxHeight).then(whole),
         shape = ShapeDefaults.Large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        AssistantMarkdown(
+        AnswerContent(
+            turnId = turnId,
             markdown = markdown,
+            widgets = widgets,
             streaming = streaming,
+            host = cards,
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(scrollState)
                 .padding(14.dp),
             onLinkClick = onOpenLink,
+            onTextClick = onClick.takeIf { widgets.isNotEmpty() },
+            container = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
     }
 }

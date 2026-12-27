@@ -93,6 +93,12 @@ sealed interface Block {
     @Serializable
     @SerialName("footnote")
     data class Footnote(val label: String, val number: Int, val blocks: List<Block>) : Block
+
+    /** The place for the widget whose id or kind is [target]. Only among the outermost blocks. */
+    @Immutable
+    @Serializable
+    @SerialName("widget_slot")
+    data class WidgetSlot(val target: String) : Block
 }
 
 @Immutable
@@ -168,22 +174,6 @@ data class ListItem(val checked: Boolean? = null, val blocks: List<Block>)
 @Immutable
 @Serializable
 data class CodeRun(val token: CodeToken, val text: String)
-
-@Serializable
-enum class CodeToken {
-    @SerialName("fg") FOREGROUND,
-    @SerialName("comment") COMMENT,
-    @SerialName("doc") DOC,
-    @SerialName("kw") KEYWORD,
-    @SerialName("op") OPERATOR,
-    @SerialName("str") STRING,
-    @SerialName("fn") FUNCTION,
-    @SerialName("entity") ENTITY,
-    @SerialName("type") TYPE,
-    @SerialName("prop") PROPERTY,
-    @SerialName("num") NUMBER,
-    @SerialName("meta") META,
-}
 
 @Serializable
 enum class CalloutKind {

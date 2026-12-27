@@ -234,9 +234,26 @@ data class OriginContext(
 @Serializable
 data class WidgetSpec(
     val id: String,
+    /** The name in the answer's `::widget[...]` line, where it is not the [id]. */
+    val slot: String? = null,
     val kind: String,
     val title: String,
     val data: JsonElement = JsonNull,
+    /**
+     * The card as a tree of elements (`Card` in `docs/openapi.json`), or null from an older daemon.
+     * Raw, so that a tree this app cannot read costs one card and not the reply.
+     */
+    val view: JsonElement? = null,
+    /** Which version of the card [view] shows. A [Request.WidgetAction] sends it back. */
+    val rev: String? = null,
+)
+
+/** A card and the turn that shows it. */
+@Serializable
+data class TurnWidget(
+    @SerialName("turn_id")
+    val turnId: Long,
+    val widget: WidgetSpec,
 )
 
 @Serializable
@@ -422,6 +439,8 @@ data class TurnRecord(
     val originPlatform: String? = null,
     @SerialName("origin_location")
     val originLocation: String? = null,
+    @SerialName("started_by_action")
+    val startedByAction: String? = null,
 )
 
 /**
@@ -485,6 +504,24 @@ sealed interface Request {
         val id: Long,
     ) : Request
 
+    /**
+     * The reader used the [control] of a card that the daemon acts on. The reply is one [Reply.WidgetActionResult]
+     * or, if a turn starts with it, [Reply.Accepted] and the stream of that turn.
+     */
+    data class WidgetAction(
+        val turnId: Long,
+        val widgetId: String,
+        val rev: String,
+        val control: String,
+        /** What all inputs of the card hold. */
+        val values: Map<String, JsonPrimitive>,
+        /** New for each press. The same one again only repeats a press whose answer was lost. */
+        val actionId: String,
+    ) : Request {
+        // A field holds typed text, which must not get into a log.
+        override fun toString() = "WidgetAction($turnId, $widgetId, $control, $actionId)"
+    }
+
     data object Status : Request
 }
 
@@ -534,6 +571,16 @@ object RequestSerializer : KSerializer<Request> {
                 put("type", "answer_question")
                 put("conversation_id", value.conversationId)
                 put("answer", value.answer)
+            }
+
+            is Request.WidgetAction -> buildJsonObject {
+                put("type", "widget_action")
+                put("turn_id", value.turnId)
+                put("widget_id", value.widgetId)
+                put("rev", value.rev)
+                put("control", value.control)
+                if (value.values.isNotEmpty()) put("values", JsonObject(value.values))
+                put("action_id", value.actionId)
             }
 
             is Request.Cancel -> buildJsonObject {
@@ -732,6 +779,26 @@ sealed interface Reply {
         val mcpOAuthWarnings: List<McpOAuthWarning> = emptyList(),
     ) : Reply
 
+    /** What became of a [Request.WidgetAction]. */
+    @Serializable
+    data class WidgetActionResult(
+        @SerialName("action_id")
+        val actionId: String = "",
+        /** `done`, `refused`, `unavailable` or `failed`. One this app does not know is a failure too. */
+        val outcome: String = "",
+        val reason: String? = null,
+        /** For the reader. */
+        val message: String = "",
+        @SerialName("started_turn")
+        val startedTurn: Long? = null,
+        /** The daemon had this press before, and did nothing again. */
+        val repeated: Boolean = false,
+        /** Cards in the place of those with the same turn and id. */
+        val widgets: List<TurnWidget> = emptyList(),
+    ) : Reply {
+        val isDone: Boolean get() = outcome == "done"
+    }
+
     @Serializable
     data class Ok(val message: String) : Reply
 
@@ -772,6 +839,7 @@ object ReplySerializer : KSerializer<Reply> {
             "conversation" -> InboundJson.decodeFromJsonElement(Reply.Conversation.serializer(), obj)
             "turn" -> InboundJson.decodeFromJsonElement(Reply.Turn.serializer(), obj)
             "status" -> InboundJson.decodeFromJsonElement(Reply.Status.serializer(), obj)
+            "widget_action_result" -> InboundJson.decodeFromJsonElement(Reply.WidgetActionResult.serializer(), obj)
             "ok" -> InboundJson.decodeFromJsonElement(Reply.Ok.serializer(), obj)
             "cancelled" -> InboundJson.decodeFromJsonElement(Reply.Cancelled.serializer(), obj)
             "error" -> InboundJson.decodeFromJsonElement(Reply.Error.serializer(), obj)
@@ -799,6 +867,11 @@ object ReplySerializer : KSerializer<Reply> {
             is Reply.Conversation -> withType("conversation", OutboundJson.encodeToJsonElement(Reply.Conversation.serializer(), value).jsonObject)
             is Reply.Turn -> withType("turn", OutboundJson.encodeToJsonElement(Reply.Turn.serializer(), value).jsonObject)
             is Reply.Status -> withType("status", OutboundJson.encodeToJsonElement(Reply.Status.serializer(), value).jsonObject)
+            is Reply.WidgetActionResult ->
+                withType(
+                    "widget_action_result",
+                    OutboundJson.encodeToJsonElement(Reply.WidgetActionResult.serializer(), value).jsonObject,
+                )
             is Reply.Ok -> withType("ok", OutboundJson.encodeToJsonElement(Reply.Ok.serializer(), value).jsonObject)
             is Reply.Cancelled -> withType("cancelled", OutboundJson.encodeToJsonElement(Reply.Cancelled.serializer(), value).jsonObject)
             is Reply.Error -> withType("error", OutboundJson.encodeToJsonElement(Reply.Error.serializer(), value).jsonObject)

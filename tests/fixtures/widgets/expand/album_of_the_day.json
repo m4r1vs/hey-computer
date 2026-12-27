@@ -1,0 +1,111 @@
+{
+  "about": "An album that can be played. The play button is the daemon's own action, the others open pages.",
+  "host": {
+    "play": "spotify.play"
+  },
+  "input": {
+    "data": {
+      "album": "Harbour Lights",
+      "artUrl": "https://img.example.org/harbour-lights.jpg",
+      "artist": "Mira Solveig Trio",
+      "bandcampUrl": "https://mirasolveig.example.org/album/harbour-lights",
+      "genre": "Nordic jazz",
+      "location": "Bergen",
+      "pitch": "Brushed drums and a piano that takes its time.\nGood for the first coffee.",
+      "reviewUrl": "https://daily.example.org/harbour-lights",
+      "spotifyId": "4hT9mQ2xLr7VbNc81KdZyW",
+      "spotifyStatus": "available",
+      "spotifyUrl": "https://open.spotify.example.org/album/4hT9mQ2xLr7VbNc81KdZyW"
+    },
+    "kind": "album_of_the_day",
+    "title": "Album of the Day"
+  },
+  "input_snake": {
+    "album": "Harbour Lights",
+    "art_url": "https://img.example.org/harbour-lights.jpg",
+    "artist": "Mira Solveig Trio",
+    "bandcamp_url": "https://mirasolveig.example.org/album/harbour-lights",
+    "genre": "Nordic jazz",
+    "location": "Bergen",
+    "pitch": "Brushed drums and a piano that takes its time.\nGood for the first coffee.",
+    "review_url": "https://daily.example.org/harbour-lights",
+    "spotify_id": "4hT9mQ2xLr7VbNc81KdZyW",
+    "spotify_status": "available",
+    "spotify_url": "https://open.spotify.example.org/album/4hT9mQ2xLr7VbNc81KdZyW"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "alt": "Mira Solveig Trio — Harbour Lights",
+        "type": "image",
+        "url": "https://img.example.org/harbour-lights.jpg"
+      },
+      {
+        "children": [
+          {
+            "role": "note",
+            "text": "Mira Solveig Trio · Bergen · Nordic jazz",
+            "type": "text"
+          },
+          {
+            "text": "Brushed drums and a piano that takes its time.\nGood for the first coffee.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "action": {
+                  "id": "spotify.play",
+                  "type": "host"
+                },
+                "icon": "play",
+                "label": "Play on Spotify",
+                "name": "play",
+                "tone": "accent",
+                "type": "button"
+              }
+            ],
+            "type": "row"
+          },
+          {
+            "children": [
+              {
+                "action": {
+                  "type": "url",
+                  "url": "https://mirasolveig.example.org/album/harbour-lights"
+                },
+                "label": "Bandcamp",
+                "name": "bandcamp",
+                "type": "button"
+              },
+              {
+                "action": {
+                  "type": "url",
+                  "url": "https://daily.example.org/harbour-lights"
+                },
+                "label": "Review",
+                "name": "review",
+                "type": "button"
+              },
+              {
+                "action": {
+                  "type": "url",
+                  "url": "https://open.spotify.example.org/album/4hT9mQ2xLr7VbNc81KdZyW"
+                },
+                "label": "Spotify",
+                "name": "spotify",
+                "type": "button"
+              }
+            ],
+            "type": "row"
+          }
+        ],
+        "title": "Harbour Lights",
+        "type": "section"
+      }
+    ],
+    "state": "active",
+    "title": "Album of the Day"
+  }
+}

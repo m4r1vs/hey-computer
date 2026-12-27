@@ -7,10 +7,23 @@ use crate::tree::{Block, Inline, build};
 pub fn plain_text(markdown: &str) -> String {
     // The colours of a code block are not worth loading the grammars for.
     let document = build(markdown, |_, _| Vec::new());
-    block_lines(&document.blocks).join("\n")
+    block_lines(&document.blocks, Folded::Hidden).join("\n")
 }
 
-fn block_lines(blocks: &[Block]) -> Vec<String> {
+/// The same text of `blocks`, with every details block unfolded: what a reader
+/// can find in them.
+pub(crate) fn unfolded_text(blocks: &[Block]) -> String {
+    block_lines(blocks, Folded::Shown).join("\n")
+}
+
+/// What becomes of the inside of a details block that starts folded.
+#[derive(Clone, Copy, PartialEq)]
+enum Folded {
+    Hidden,
+    Shown,
+}
+
+fn block_lines(blocks: &[Block], folded: Folded) -> Vec<String> {
     let mut out = Vec::new();
     for block in blocks {
         match block {
@@ -26,22 +39,23 @@ fn block_lines(blocks: &[Block]) -> Vec<String> {
                         (None, Some(first)) => format!("{}. ", first + i as u64),
                         (None, None) => "• ".to_string(),
                     };
-                    out.extend(prefixed(&marker, "  ", &item.blocks));
+                    out.extend(prefixed(&marker, "  ", &item.blocks, folded));
                 }
             }
-            Block::Quote { blocks } => out.extend(block_lines(blocks)),
+            Block::Quote { blocks } => out.extend(block_lines(blocks, folded)),
             Block::Callout { title, blocks, .. } => {
-                out.extend(prefixed(&format!("{title}: "), "", blocks));
+                out.extend(prefixed(&format!("{title}: "), "", blocks, folded));
             }
             Block::Details {
                 open,
                 summary,
                 blocks,
             } => {
-                let marker = if *open { "▾" } else { "▸" };
+                let open = *open || folded == Folded::Shown;
+                let marker = if open { "▾" } else { "▸" };
                 push_lines(&mut out, &format!("{marker} {}", inline_text(summary)));
-                if *open {
-                    out.extend(block_lines(blocks));
+                if open {
+                    out.extend(block_lines(blocks, folded));
                 }
             }
             Block::Code { raw, .. } => push_lines(&mut out, raw),
@@ -57,8 +71,9 @@ fn block_lines(blocks: &[Block]) -> Vec<String> {
             }
             Block::Math { tex } => push_lines(&mut out, tex),
             Block::Footnote { number, blocks, .. } => {
-                out.extend(prefixed(&format!("[{number}] "), "", blocks));
+                out.extend(prefixed(&format!("[{number}] "), "", blocks, folded));
             }
+            Block::WidgetSlot { .. } => {}
         }
     }
     out
@@ -75,8 +90,8 @@ fn push_lines(out: &mut Vec<String>, text: &str) {
 
 /// The lines of `blocks` with `first` before the first one and `rest` before
 /// the others.
-fn prefixed(first: &str, rest: &str, blocks: &[Block]) -> Vec<String> {
-    let mut lines = block_lines(blocks);
+fn prefixed(first: &str, rest: &str, blocks: &[Block], folded: Folded) -> Vec<String> {
+    let mut lines = block_lines(blocks, folded);
     if lines.is_empty() {
         lines.push(String::new());
     }

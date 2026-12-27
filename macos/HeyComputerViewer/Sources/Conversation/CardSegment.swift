@@ -1,0 +1,163 @@
+import AppKit
+import SwiftUI
+import ViewerCards
+import ViewerShared
+
+/// What the cards of all conversations have in common, and the way from their
+/// controls to the app.
+@MainActor
+public final class CardContext {
+    public let inputs: CardInputs
+    public let images: CardImageLoader
+    public let copy: SharedCopy.Card
+    /// Call `show` of the cards on screen after a change.
+    public var accent: Color
+    private var presses = CardPresses()
+    /// How many controls have been used that start a turn, and have no answer yet.
+    private var starting = 0 {
+        didSet { if (starting > 0) != (oldValue > 0) { isStarting(starting > 0) } }
+    }
+
+    /// Ask Computer this in the conversation that is shown.
+    public var send: (_ prompt: String) -> Void = { _ in }
+    /// Put this into the composer, and send nothing.
+    public var compose: (_ text: String, _ hint: String?) -> Void = { _, _ in }
+    public var open: (URL) -> Void = { _ in }
+    /// A command of the bridge.
+    public var command: (_ name: String, _ fields: [String: AnyCodable]) async throws -> AnyCodable? = { _, _ in nil }
+    /// Show the cards that a reply brings.
+    public var apply: (CardReply) -> Void = { _ in }
+    /// A control has started a turn. This is what the bridge says, as after `ask`.
+    public var started: (AnyCodable) -> Void = { _ in }
+    /// Nothing else may be sent from the use of a control until its turn is there.
+    public var isStarting: (Bool) -> Void = { _ in }
+
+    public init(
+        inputs: CardInputs = CardInputs(), images: CardImageLoader = CardImageLoader(), copy: SharedCopy.Card, accent: Color
+    ) {
+        self.inputs = inputs
+        self.images = images
+        self.copy = copy
+        self.accent = accent
+    }
+
+    func perform(_ request: CardRequest, on widget: WidgetSpec, turn: UInt64?) async -> CardOutcome {
+        switch request.action {
+        case .prompt(let text):
+            send(text)
+            return .accepted
+        case .compose(let text, let hint):
+            compose(text, hint)
+            return .accepted
+        case .url(let url):
+            guard let link = CardLink(url) else { return .refused(copy.bad) }
+            open(link.url)
+            return .accepted
+        case .submit, .host:
+            guard let turn, var press = CardPress(request, on: widget, turn: turn) else { return .refused(copy.bad) }
+            presses.identify(&press)
+            if request.action.sends { starting += 1 }
+            defer { if request.action.sends { starting -= 1 } }
+            do {
+                let data = try await command(CardPress.command, press.fields)
+                let reply = CardReply(data)
+                if reply.isSettled { presses.settle(press) }
+                // Before the control is free again, so that nobody uses the old card.
+                if !reply.replacements.isEmpty { apply(reply) }
+                if reply.outcome == .started, let data { started(data) }
+                return reply.result(copy)
+            } catch {
+                return .refused(error.localizedDescription)
+            }
+        case .unknown:
+            return .refused(copy.bad)
+        }
+    }
+}
+
+/// One card of an answer, with the contract of `CardHostView`: the owner gives the
+/// frame, and changes its height when `onHeight` says so.
+@MainActor
+public final class CardSegment: NSView {
+    /// Outlives the view: a control may have been used just before its card was
+    /// scrolled away.
+    private final class Shown {
+        var widget: WidgetSpec?
+        var turn: UInt64?
+    }
+
+    public var onHeight: ((CGFloat) -> Void)? {
+        didSet { host.onHeight = onHeight }
+    }
+
+    private let context: CardContext
+    private let shown = Shown()
+    let host: CardHostView
+    private var card: Card?
+
+    /// Whether the daemon has sent the card as a tree. Without one, it needs the old
+    /// canvas.
+    public static func canShow(_ widget: WidgetSpec) -> Bool { widget.card != nil }
+
+    public init(key: CardKey, context: CardContext) {
+        self.context = context
+        host = CardHostView(
+            input: context.inputs.input(of: key), copy: context.copy,
+            image: { [images = context.images] in await images.image(at: $0) },
+            perform: { [context, shown] request in
+                guard let widget = shown.widget else { return .refused(context.copy.bad) }
+                return await context.perform(request, on: widget, turn: shown.turn)
+            }
+        )
+        super.init(frame: .zero)
+        addSubview(host)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("never in a nib") }
+
+    override public var isFlipped: Bool { true }
+
+    override public func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        host.frame = bounds
+    }
+
+    /// For every change. `isAnswering` is about the conversation: a message is on its
+    /// way, or its answer.
+    public func show(_ widget: WidgetSpec, in turn: ConversationTurn, of state: ConversationState, isAnswering: Bool) {
+        // Reading a tree costs more than comparing it, and most changes are elsewhere.
+        if shown.widget?.view != widget.view || shown.widget?.rev != widget.rev { card = widget.card }
+        shown.widget = widget
+        shown.turn = turn.turn.turnId
+        context.inputs.isAnswering = isAnswering
+        host.isHidden = card == nil
+        guard let card else { return }
+        host.show(
+            card, isSuperseded: Self.isSuperseded(widget, in: turn, of: state),
+            abilities: CardAbilities(
+                isAnswering: isAnswering, hasTurnID: shown.turn != nil, hasDaemonActions: widget.rev != nil
+            ),
+            accent: context.accent
+        )
+    }
+
+    /// 0 if there is no card to show.
+    public func height(forWidth width: CGFloat) -> CGFloat {
+        card == nil ? 0 : host.height(forWidth: width)
+    }
+
+    /// Whether the conversation has a card of the same group further down.
+    static func isSuperseded(_ widget: WidgetSpec, in turn: ConversationTurn, of state: ConversationState) -> Bool {
+        guard let group = widget.view?["group"]?.stringValue else { return false }
+        for item in state.items.reversed() {
+            guard case .turn(let other) = item else { continue }
+            for later in other.turn.widgets.reversed() {
+                if other.key == turn.key, later.id == widget.id { return false }
+                if later.view?["group"]?.stringValue == group { return true }
+            }
+            if other.key == turn.key { return false }
+        }
+        return false
+    }
+}

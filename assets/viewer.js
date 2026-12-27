@@ -1319,6 +1319,44 @@
     }
   };
 
+  if (window.HCCards) {
+    window.HCCards.host.prompt = (text) => window.sendPrompt(text);
+    // Goes behind a draft, never in its place.
+    window.HCCards.host.compose = function (text, hint) {
+      const input = dom.composerInput;
+      if (!input) return;
+      if (text && !input.value.includes(text)) {
+        input.setSelectionRange(input.value.length, input.value.length);
+        insertTextAtCursor(input, (input.value.trim() ? "\n\n" : "") + text);
+      }
+      window.HCViewer.focusComposer(hint);
+    };
+    window.HCCards.host.send = function (press) {
+      const turnId = parsePositiveTurnId(press.turnId);
+      const payload = Object.assign({}, press, { turnId: turnId });
+      if (turnId !== null && hostPost({ type: "card_action", payload: payload })) return true;
+      showToast(HOST_BRIDGE_UNAVAILABLE, "warn");
+      return false;
+    };
+  }
+
+  function handleCardAction(ev) {
+    window.HCCards.answered(ev);
+    showChangedCards(ev.widgets);
+    if (ev.message) showToast(ev.message, ev.outcome === "done" ? "ok" : "warn");
+  }
+
+  function showChangedCards(widgets) {
+    (widgets || []).forEach(function (changed) {
+      const turns = (state.thread && state.thread.turns) || [];
+      turns.concat(activeStreamRef ? [activeStreamRef.turn] : []).forEach(function (turn) {
+        if (parsePositiveTurnId(turn.turnId || turn.id) !== changed.turn_id) return;
+        turn.widgets = (turn.widgets || []).map((w) => (w.id === changed.widget.id ? changed.widget : w));
+      });
+      window.HCCards.replace(changed.turn_id, changed.widget);
+    });
+  }
+
   const codeBlocksById = new Map();
   let lastRunCodeBlock = null;
   let activeStreamRef = null;
@@ -1630,6 +1668,8 @@
 
   function syncComposerState() {
     const isRunning = Boolean(activeStreamRef);
+    if (window.HCCards) window.HCCards.setBusy(isRunning);
+    if (dom.changesChip) dom.changesChip.sync();
     const awaitingReply = hasActivePendingQuestion();
     if (dom.steerBtn) {
       dom.steerBtn.hidden = !isRunning || awaitingReply;
@@ -1734,6 +1774,56 @@
 
   function maxScrollY() {
     return Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  }
+
+  /* What is left of the window between the top bar and the composer, which lie over the page. */
+  const ROOM_AROUND_TURN = 24;
+  function freeArea() {
+    const bar = document.querySelector(".topbar");
+    const dock = dom.composerDock && dom.composerDock.getBoundingClientRect();
+    return {
+      top: (bar ? bar.getBoundingClientRect().bottom : 0) + ROOM_AROUND_TURN,
+      bottom: (dock && dock.height > 0 ? dock.top : window.innerHeight) - ROOM_AROUND_TURN
+    };
+  }
+
+  /* All of a turn, or its beginning if there is not enough room: an answer is read from there. */
+  function showTurn(refs) {
+    const area = freeArea();
+    const turn = refs.article.getBoundingClientRect();
+    let by = turn.bottom - area.bottom;
+    if (turn.height > area.bottom - area.top) {
+      // Behind a long prompt the answer would still be out of sight.
+      const answer = refs.body.getBoundingClientRect().top;
+      const promptIsLong = answer - turn.top > (area.bottom - area.top) / 2;
+      by = (promptIsLong ? answer : turn.top) - area.top;
+    }
+    cancelScrollAnim();
+    window.scrollTo({ top: Math.max(0, window.scrollY + by), behavior: "instant" });
+  }
+
+  /* Keeps a turn that grows in view, for as long as its end is. Someone who has scrolled up, or who
+     reads the beginning of a long answer, does not see the end. */
+  let followed = null;
+  function followTurn(refs) {
+    if (followed && followed.observer) followed.observer.disconnect();
+    followed = { refs: refs, height: refs.article.getBoundingClientRect().height, observer: null };
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(function () {
+      if (activeStreamRef && activeStreamRef.refs === refs) keepTurnInView(refs);
+      else observer.disconnect();
+    });
+    followed.observer = observer;
+    observer.observe(refs.article);
+  }
+
+  function keepTurnInView(refs) {
+    if (!followed || followed.refs !== refs) return;
+    const turn = refs.article.getBoundingClientRect();
+    const endWas = turn.top + followed.height;
+    const hasGrown = turn.height > followed.height;
+    followed.height = turn.height;
+    if (hasGrown && endWas <= freeArea().bottom + ROOM_AROUND_TURN) showTurn(refs);
   }
 
   function vimScrollBy(delta, isRepeat) {
@@ -2029,6 +2119,20 @@
     }
     rootStyle.setProperty("--on-primary-color", p.onPrimaryHex || "#FFFCF0");
     refreshMountedPaletteSwatches();
+  }
+
+  /* The page shell has these at boot. They are not in the boot palette, so only an event may
+     replace them. A role that the event leaves out falls back to viewer.css. */
+  function applyMaterialRoles(material) {
+    const prefix = "--md-sys-color-";
+    const roles = material && typeof material === "object" ? material : {};
+    const rootStyle = document.documentElement.style;
+    Array.from(rootStyle).forEach(function (name) {
+      if (name.startsWith(prefix) && !roles[name]) rootStyle.removeProperty(name);
+    });
+    Object.keys(roles).forEach(function (name) {
+      if (name.startsWith(prefix)) rootStyle.setProperty(name, String(roles[name]));
+    });
   }
 
   function syncDropCap(enabled) {
@@ -3001,7 +3105,13 @@
   /* The answer is replaced while it streams: what was unfolded stays so. */
   function replaceBodyHtml(bodyEl, html) {
     const open = Array.from(bodyEl.querySelectorAll("details.md-details"), (d) => d.open);
-    bodyEl.innerHTML = html;
+    if (window.HCCards) {
+      const next = document.createElement("template");
+      next.innerHTML = html;
+      window.HCCards.replaceAround(bodyEl, Array.from(next.content.childNodes));
+    } else {
+      bodyEl.innerHTML = html;
+    }
     bodyEl.querySelectorAll("details.md-details").forEach(function (d, i) {
       if (i < open.length) d.open = open[i];
     });
@@ -3254,7 +3364,7 @@
     const widgetsWrap = el("div", "turn-widgets");
     const widgets = Array.isArray(turn.widgets) ? turn.widgets : [];
     if (window.HCWidgets && typeof window.HCWidgets.mountTurnWidgets === "function") {
-      window.HCWidgets.mountTurnWidgets(body, widgetsWrap, widgets);
+      window.HCWidgets.mountTurnWidgets(body, widgetsWrap, widgets, null, turn.turnId || turn.id);
     } else if (window.HCWidgets && typeof window.HCWidgets.renderWidget === "function") {
       widgets.forEach(function (w) {
         widgetsWrap.appendChild(window.HCWidgets.renderWidget(w));
@@ -3393,6 +3503,7 @@
             thread.activeConversationId || turn.conversationId || turn.turnId || null,
           rawBuffer: turn.markdown || ""
         };
+        followTurn(rendered);
       }
       if (
         scrollTargetTurnId !== undefined &&
@@ -3522,7 +3633,7 @@
     state.activeProjectSlug = null;
     syncSchedulesBtnActive();
     syncProjectsBtnActive();
-    syncComposerPlaceholder();
+    syncComposerState();
     codeBlocksById.clear();
     dom.readingColumn.innerHTML = "";
 
@@ -3668,7 +3779,7 @@
     state.activeProjectSlug = null;
     syncSchedulesBtnActive();
     syncProjectsBtnActive();
-    syncComposerPlaceholder();
+    syncComposerState();
 
     codeBlocksById.clear();
     dom.readingColumn.innerHTML = "";
@@ -3977,7 +4088,7 @@
     state.activeProjectSlug = null;
     syncSchedulesBtnActive();
     syncProjectsBtnActive();
-    syncComposerPlaceholder();
+    syncComposerState();
 
     codeBlocksById.clear();
     dom.readingColumn.innerHTML = "";
@@ -4213,7 +4324,7 @@
     state.activeScheduleTarget = null;
     syncSchedulesBtnActive();
     syncProjectsBtnActive();
-    syncComposerPlaceholder();
+    syncComposerState();
 
     codeBlocksById.clear();
     dom.readingColumn.innerHTML = "";
@@ -4781,7 +4892,8 @@
       rawBuffer: ""
     };
     syncComposerState();
-    refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+    showTurn(refs);
+    followTurn(refs);
     return activeStreamRef;
   }
 
@@ -4880,6 +4992,14 @@
     }
   }
 
+  /* A card in this conversation was told to start a turn, and the daemon has not answered yet. A
+     message sent now would run into that turn. */
+  function cardStartsTurn() {
+    if (activeStreamRef || !window.HCCards || !window.HCCards.starting()) return false;
+    showToast("The card is starting an answer. Send this in a moment.", "warn");
+    return true;
+  }
+
   window.sendPrompt = function (text, opts) {
     const cleanText = String(text || "").trim();
     if (!cleanText) return;
@@ -4891,6 +5011,7 @@
 
     const profile = options.profile || "";
     const isNew = Boolean(options.new);
+    if (!isNew && cardStartsTurn()) return;
     const projectSlug =
       options.project || options.projectSlug || options.project_slug || null;
 
@@ -4924,19 +5045,6 @@
       options.hidePrompt || options.hide_prompt || isSyntheticSystemPrompt(cleanText)
     );
 
-    let promptToSend = cleanText;
-    if (
-      !options.skipDayPlanDelta &&
-      !isNew &&
-      window.HCWidgets &&
-      typeof window.HCWidgets.getActiveDayPlanDelta === "function"
-    ) {
-      const delta = window.HCWidgets.getActiveDayPlanDelta();
-      if (delta && delta.text) {
-        promptToSend = cleanText + "\n\n" + delta.text;
-      }
-    }
-
     clearEmptyPlaceholder();
 
     const effectiveProject =
@@ -4949,8 +5057,8 @@
     });
 
     const payload = {
-      prompt: promptToSend,
-      text: promptToSend,
+      prompt: cleanText,
+      text: cleanText,
       new: isNew || undefined,
       interrupt: options.interrupt ? true : undefined,
       project: projectSlug || undefined,
@@ -5108,7 +5216,9 @@
           window.HCWidgets.mountTurnWidgets(
             activeStreamRef.refs.body,
             activeStreamRef.refs.widgetsWrap,
-            ev.widgets
+            ev.widgets,
+            null,
+            t.turnId || t.id
           );
         } else {
           activeStreamRef.refs.widgetsWrap.innerHTML = "";
@@ -5153,7 +5263,8 @@
         conversationId: convId,
         rawBuffer: snapTurn.markdown || ""
       };
-      refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+      showTurn(refs);
+      followTurn(refs);
     }
 
     if (convId !== null && state.thread) {
@@ -5168,6 +5279,8 @@
     }
     syncActiveThreadDrawerStatus(activeStreamRef.turn, statusLabel);
     syncComposerState();
+    // Its cards can replace older ones.
+    updateActivatedDayPlanDates(null);
   }
 
   function handleStreamStatusNote(ev) {
@@ -5425,7 +5538,8 @@
         rawBuffer: ""
       };
       syncComposerState();
-      refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+      showTurn(refs);
+      followTurn(refs);
       return;
     }
 
@@ -5520,7 +5634,8 @@
       rawBuffer: ""
     };
     syncComposerState();
-    refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+    showTurn(refs);
+    followTurn(refs);
   }
 
   function handleStreamProgress(ev) {
@@ -5626,7 +5741,9 @@
             window.HCWidgets.mountTurnWidgets(
               ref.refs.body,
               ref.refs.widgetsWrap,
-              ref.turn.widgets
+              ref.turn.widgets,
+              null,
+              ref.turn.turnId || ref.turn.id
             );
           }
         }
@@ -5645,7 +5762,9 @@
       window.HCWidgets.mountTurnWidgets(
         activeStreamRef.refs.body,
         activeStreamRef.refs.widgetsWrap,
-        activeStreamRef.turn.widgets
+        activeStreamRef.turn.widgets,
+        null,
+        activeStreamRef.turn.turnId || activeStreamRef.turn.id
       );
     } else {
       activeStreamRef.refs.widgetsWrap.innerHTML = "";
@@ -5765,7 +5884,9 @@
         window.HCWidgets.mountTurnWidgets(
           activeStreamRef.refs.body,
           activeStreamRef.refs.widgetsWrap,
-          activeStreamRef.turn.widgets
+          activeStreamRef.turn.widgets,
+          null,
+          activeStreamRef.turn.turnId || activeStreamRef.turn.id
         );
       } else {
         activeStreamRef.refs.widgetsWrap.innerHTML = "";
@@ -5805,7 +5926,8 @@
       }
     }
 
-    activeStreamRef.refs.article.scrollIntoView({ behavior: "instant", block: "end" });
+    // The last text and the end can come at once, before the page was laid out with the text.
+    keepTurnInView(activeStreamRef.refs);
     lastSyncedThreadRef = state.thread;
     activeStreamRef = null;
     syncComposerState();
@@ -6970,18 +7092,16 @@
 
   function captureStaticWidgetHtml(cardEl) {
     if (!cardEl) return null;
-    const inlineWidgets = cardEl.querySelectorAll(".turn-body .widget-slot > .hc-widget");
+    const inlineWidgets = cardEl.querySelectorAll(".turn-body .widget-slot > :is(.hc-widget, .hc-card)");
     const bottomWrap = cardEl.querySelector(".turn-widgets");
-    const bottomWidgets = bottomWrap ? bottomWrap.querySelectorAll(":scope > .hc-widget") : [];
+    const bottomWidgets = bottomWrap ? bottomWrap.querySelectorAll(":scope > :is(.hc-widget, .hc-card)") : [];
     if (inlineWidgets.length === 0 && bottomWidgets.length === 0) return null;
 
     const bucket = document.createElement("div");
-    Array.prototype.forEach.call(inlineWidgets, function (w) {
-      bucket.appendChild(w.cloneNode(true));
-    });
-    Array.prototype.forEach.call(bottomWidgets, function (w) {
-      bucket.appendChild(w.cloneNode(true));
-    });
+    const copy = (w) =>
+      bucket.appendChild(w.matches(".hc-card") ? window.HCCards.staticCopy(w) : w.cloneNode(true));
+    Array.prototype.forEach.call(inlineWidgets, copy);
+    Array.prototype.forEach.call(bottomWidgets, copy);
     const forbidden = bucket.querySelectorAll("script, iframe, object, embed");
     Array.prototype.forEach.call(forbidden, function (n) {
       if (n.parentNode) n.parentNode.removeChild(n);
@@ -7364,6 +7484,7 @@
 
       case "palette_changed":
         applyPalette(ev.palette && typeof ev.palette === "object" ? ev.palette : ev);
+        applyMaterialRoles(ev.material);
         break;
 
       case "focus_composer":
@@ -7664,6 +7785,14 @@
         renderActiveThread(ev.turnId);
         break;
       }
+
+      case "card_action":
+        handleCardAction(ev);
+        break;
+
+      case "cards_changed":
+        showChangedCards(ev.widgets);
+        break;
 
       case "widget_ack": {
         if (Array.isArray(ev.activatedDayPlanDates || ev.activated_day_plan_dates)) {
@@ -8083,6 +8212,9 @@
         return;
       }
 
+      // Before the text is taken out of the field.
+      if (cardStartsTurn()) return;
+
       let resolvedProfile =
         state.selectedProfile && state.selectedProfile !== "auto"
           ? state.selectedProfile
@@ -8106,8 +8238,11 @@
         promptText = rest;
       }
 
+      const changes = dom.changesChip ? dom.changesChip.take() : "";
+      if (changes) promptText += "\n\n" + changes;
       textarea.value = "";
       autoResizeComposer();
+      if (dom.changesChip) dom.changesChip.sync();
 
       const sendOpts = {};
       if (resolvedProfile) {
@@ -8132,6 +8267,17 @@
     }
 
     textarea.addEventListener("input", autoResizeComposer);
+    if (window.HCCards) {
+      dom.changesChip = window.HCCards.changesChip({
+        text: () => textarea.value,
+        // An answer to a question of Computer is no message.
+        wanted: () => !(activeStreamRef && hasActivePendingQuestion()),
+        // Without scrolling, or the next row to tick would move away under the mouse.
+        resized: () => syncComposerDockClearance(false)
+      });
+      textarea.addEventListener("input", dom.changesChip.sync);
+      composerCard.appendChild(dom.changesChip.root);
+    }
     textarea.addEventListener("keydown", function (ev) {
       if (ev.isComposing) return;
 

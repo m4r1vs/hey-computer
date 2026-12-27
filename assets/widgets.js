@@ -2225,6 +2225,8 @@
   }
 
   function syncDayPlanStates(activatedDatesList) {
+    // Called whenever the turns of the page have changed.
+    if (window.HCCards) window.HCCards.syncGroups();
     const activatedDates = getKnownActivatedDayPlanDates();
     if (Array.isArray(activatedDatesList)) {
       activatedDatesList.forEach(function (d) {
@@ -3007,22 +3009,30 @@
     }
   }
 
-  function mountTurnWidgets(bodyEl, widgetsWrap, widgets, onError) {
+  /* A page that has said what a card may do gets the cards of `HCCards`. */
+  function isCard(widget) {
+    const cards = window.HCCards;
+    return Boolean(cards && cards.host.prompt && widget.view);
+  }
+
+  /*
+   * Puts the widgets of a turn into their slots, and those without one into `widgetsWrap`. This is
+   * done again with every piece of an answer that arrives, so a card that has not changed stays
+   * the same element, at its place.
+   */
+  function mountTurnWidgets(bodyEl, widgetsWrap, widgets, onError, turnId) {
     const slots = bodyEl
       ? Array.prototype.slice.call(bodyEl.querySelectorAll(".widget-slot[data-widget-slot]"))
       : [];
-    slots.forEach(function (slot) {
-      slot.replaceChildren();
-      slot.classList.remove("is-filled");
-    });
-    if (widgetsWrap) {
-      widgetsWrap.replaceChildren();
-    }
-    if (!Array.isArray(widgets) || widgets.length === 0) return;
+    const content = new Map(slots.map((slot) => [slot, []]));
+    if (widgetsWrap) content.set(widgetsWrap, []);
+    const failed = [];
 
     const claimed = new Set();
     function claimSlotFor(widget) {
-      const wId = widget && widget.id ? String(widget.id).trim().toLowerCase() : "";
+      // The name that Computer wrote, where the id had to be another one.
+      const wName = widget ? widget.slot || widget.id : "";
+      const wId = wName ? String(wName).trim().toLowerCase() : "";
       const wKind = widget && (widget.kind || widget.type)
         ? String(widget.kind || widget.type).trim().toLowerCase()
         : "";
@@ -3049,24 +3059,26 @@
       return null;
     }
 
-    widgets.forEach(function (w) {
+    (Array.isArray(widgets) ? widgets : []).forEach(function (w) {
       if (!w) return;
-      const slot = claimSlotFor(w);
-      const container = slot || widgetsWrap;
+      const container = claimSlotFor(w) || widgetsWrap;
       if (!container) return;
       try {
-        const node = renderWidget(w);
-        if (node) {
-          container.appendChild(node);
-          if (slot) slot.classList.add("is-filled");
-        }
+        const node = isCard(w) ? window.HCCards.keep(widgetsWrap, w, turnId) : renderWidget(w);
+        if (node) content.get(container).push(node);
       } catch (err) {
-        if (typeof onError === "function") {
-          onError(w, err, container);
-        } else {
-          console.error("[hc-widgets] failed to render widget", err);
-        }
+        failed.push([w, err, container]);
       }
+    });
+
+    content.forEach(function (nodes, container) {
+      if (window.HCCards) window.HCCards.fill(container, nodes);
+      else container.replaceChildren.apply(container, nodes);
+      if (container !== widgetsWrap) container.classList.toggle("is-filled", nodes.length > 0);
+    });
+    failed.forEach(function (failure) {
+      if (typeof onError === "function") onError(failure[0], failure[1], failure[2]);
+      else console.error("[hc-widgets] failed to render widget", failure[1]);
     });
   }
 
@@ -3075,5 +3087,1520 @@
     mountTurnWidgets: mountTurnWidgets,
     getActiveDayPlanDelta: getActiveDayPlanDelta,
     syncDayPlanStates: syncDayPlanStates
+  };
+})();
+
+/* ==========================================================================
+   Cards: draws `widget.view`, the tree of `src/widget/tree.rs`, in Material 3
+   Expressive. Exports: window.HCCards.
+
+   - The tree comes from a daemon that may be newer than this file, and its text
+     from Computer. So reading it (`readCard`) never fails: an unknown element
+     gives its children, an unknown tone or icon none, an unknown action a
+     control that is disabled. Text goes into the page only through
+     `textContent` and properties, never as markup.
+   - `src/widget/values.rs` is the reference for values and counts. The fixtures
+     in `tests/fixtures/widgets` hold this file to it.
+   - What a control does is up to the page (`HCCards.host`). A host that has no
+     `send` cannot carry out `submit` and host actions, so those are disabled.
+   - What a person changed or opened is kept by turn and card, because a page
+     that streams an answer draws its cards again and again.
+   The look is in viewer.css under "Cards".
+   ========================================================================== */
+
+(function () {
+  "use strict";
+
+  /* A tree of the daemon has at most 1,000 elements, 8 deep. This is only so
+     that a wrong one cannot hold up the page. */
+  const MAX_NODES = 3000;
+  const MAX_DEPTH = 24;
+  const MAX_FIELD_CHARS = 2000;
+  const MAX_KEPT_STATES = 200;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const TONES = ["accent", "good", "warn", "bad"];
+  const TONE_ICONS = { good: "check", warn: "warning", bad: "error" };
+  const TOKENS = [
+    "comment", "doc", "kw", "op", "str", "fn", "entity", "type", "prop", "num", "meta"
+  ];
+
+  /* Drawn for this file, as lines on a grid of 24. */
+  const ICONS = {
+    calendar: "M5 6h14a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM4 10.5h16M8.5 3.5v4M15.5 3.5v4",
+    clock: "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v4.5l3 2",
+    place: "M12 21c4-4.4 6.5-7.6 6.5-11a6.5 6.5 0 1 0-13 0c0 3.4 2.5 6.6 6.5 11zM12 12.3a2.3 2.3 0 1 0 0-4.6a2.3 2.3 0 0 0 0 4.6z",
+    person: "M12 12a3.75 3.75 0 1 0 0-7.5a3.75 3.75 0 0 0 0 7.5zM4.75 20c.6-3.6 3.5-5.5 7.25-5.5s6.65 1.9 7.25 5.5",
+    chat: "M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4.5 4v-4H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 9h8M8 12.2h5",
+    mail: "M5 6h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM4.5 7.5l7.5 5.5l7.5-5.5",
+    video: "M4.5 7h9a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1zM14.5 11l5.5-3v8l-5.5-3",
+    train: "M8 4h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM6 11h12M12 4v7M9 14.2h.01M15 14.2h.01M9 17l-2 3M15 17l2 3",
+    bus: "M6.5 5h11A1.5 1.5 0 0 1 19 6.5V17H5V6.5A1.5 1.5 0 0 1 6.5 5zM5 12h14M7.5 17v2.5M16.5 17v2.5M8 14.6h.01M16 14.6h.01",
+    task: "M5.5 4.5h13a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1zM8.5 12.2l2.5 2.5l4.8-5.2",
+    check: "M5 12.5l4.5 4.5L19 7.5",
+    warning: "M12 4.5l8.5 15h-17zM12 10v4.2M12 17h.01",
+    error: "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 8v4.6M12 15.8h.01",
+    info: "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16zM12 11.4V16M12 8.2h.01",
+    light: "M9.2 17.5h5.6M10 20.5h4M9.2 17.5c0-2-3.2-3.4-3.2-7.2a6 6 0 1 1 12 0c0 3.8-3.2 5.2-3.2 7.2",
+    music: "M9 17.5V6l10-2v11.5M9 17.5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 0 1 5 0zM19 15.5a2.5 2.5 0 1 1-5 0a2.5 2.5 0 0 1 5 0z",
+    play: "M8 5.5l10.5 6.5L8 18.5z",
+    link: "M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
+    code: "M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5l-3 14",
+    branch: "M7 8v8M7 8a2 2 0 1 0 0-4a2 2 0 0 0 0 4zM7 20a2 2 0 1 0 0-4a2 2 0 0 0 0 4zM17 10a2 2 0 1 0 0-4a2 2 0 0 0 0 4zM17 10c0 3.5-6 2.5-9.4 6",
+    memory: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM10 10h4v4h-4zM10 3v3M14 3v3M10 18v3M14 18v3M3 10h3M3 14h3M18 10h3M18 14h3",
+    note: "M6 4h8.5L19 8.5V19a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM14 4v5h5M8.5 13h7M8.5 16h5"
+  };
+  const CHEVRON = "M6.5 9.5l5.5 5.5l5.5-5.5";
+  const SEND = "M12 19V5.5M6 11.5l6-6l6 6";
+  const OPEN = "M7.5 16.5l9-9M9.5 7.5h7v7";
+  const CLOSE = "M7 7l10 10M17 7L7 17";
+
+  const COPY = (function readCopy() {
+    const node = document.getElementById("hc-copy");
+    try {
+      return (node && JSON.parse(node.textContent).card) || {};
+    } catch (_) {
+      return {};
+    }
+  })();
+
+  /* ------------------------------------------------------------------------
+     Reading a tree
+     ------------------------------------------------------------------------ */
+  const isText = (value) => typeof value === "string";
+  const isInt = (value) => Number.isInteger(value);
+  const optional = (value) => (isText(value) ? value : null);
+  const oneOf = (names, value) => (names.indexOf(value) === -1 ? null : value);
+  const known = (table, value) =>
+    isText(value) && Object.prototype.hasOwnProperty.call(table, value) ? value : null;
+
+  function httpsUrl(raw) {
+    if (!isText(raw)) return null;
+    try {
+      const url = new URL(raw);
+      return url.protocol === "https:" ? url.href : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function readAction(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "object") {
+      if (raw.type === "prompt" && isText(raw.text)) return { type: "prompt", text: raw.text };
+      if (raw.type === "submit" && isText(raw.text)) return { type: "submit", text: raw.text };
+      if (raw.type === "compose") {
+        return { type: "compose", text: optional(raw.text) || "", hint: optional(raw.hint) };
+      }
+      if (raw.type === "url" && httpsUrl(raw.url)) return { type: "url", url: httpsUrl(raw.url) };
+      if (raw.type === "host") return { type: "host", sends: raw.sends === true };
+    }
+    return { type: "unknown" };
+  }
+
+  function readRuns(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((run) => run && isText(run.text))
+      .map((run) => ({ token: oneOf(TOKENS, run.token), text: run.text }));
+  }
+
+  /* The value that a slider of the page shows for `value`, so that no other one is sent. */
+  function levelIn(min, max, step, value) {
+    if (max <= min) return min;
+    const steps = Math.min(Math.round((Math.max(value, min) - min) / step), Math.floor((max - min) / step));
+    return min + steps * step;
+  }
+
+  const offers = (choice, value) =>
+    choice.children.some((child) => child.type === "option" && child.value === value);
+
+  /* What each element has besides its children, or null if it lacks what it needs. Its children
+     are then drawn as if the element were unknown. */
+  const READERS = {
+    section: (n) => ({ title: optional(n.title) }),
+    row: () => ({}),
+    grid: () => ({}),
+    list: () => ({}),
+    item: (n) => isText(n.title) && {
+      title: n.title,
+      subtitle: optional(n.subtitle),
+      meta: optional(n.meta),
+      icon: known(ICONS, n.icon),
+      tone: oneOf(TONES, n.tone),
+      url: httpsUrl(n.url),
+      name: isText(n.name) && typeof n.checked === "boolean" ? n.name : null,
+      checked: n.checked === true,
+      action: readAction(n.action)
+    },
+    disclosure: (n) => isText(n.title) && { title: n.title, open: n.open === true },
+    text: (n) => isText(n.text) && {
+      text: n.text,
+      role: oneOf(["lead", "note", "quote"], n.role) || "body",
+      tone: oneOf(TONES, n.tone)
+    },
+    badge: (n) => isText(n.text) && {
+      text: n.text,
+      tone: oneOf(TONES, n.tone),
+      icon: known(ICONS, n.icon)
+    },
+    code: (n) => ({
+      lines: Array.isArray(n.lines) ? n.lines.map(readRuns) : [],
+      text: optional(n.text) || ""
+    }),
+    diff: (n) => ({
+      lines: (Array.isArray(n.lines) ? n.lines : [])
+        .filter((line) => line && typeof line === "object")
+        .map((line) => ({ op: oneOf(["add", "del"], line.op) || "same", runs: readRuns(line.runs) }))
+    }),
+    progress: (n) => isInt(n.value) && isInt(n.max) && n.value >= 0 && n.max >= 0 && {
+      value: n.value, max: n.max, label: optional(n.label)
+    },
+    image: (n) => isText(n.url) && {
+      url: httpsUrl(n.url),
+      alt: optional(n.alt) || "",
+      aspect: oneOf(["wide", "tall"], n.aspect) || "square"
+    },
+    divider: () => ({}),
+    count: (n) => isText(n.of) && isText(n.label) && { of: n.of, label: n.label },
+    button: (n) => isText(n.name) && isText(n.label) && {
+      name: n.name,
+      label: n.label,
+      tone: oneOf(TONES, n.tone),
+      icon: known(ICONS, n.icon),
+      action: readAction(n.action)
+    },
+    toggle: (n) => isText(n.name) && isText(n.label) && {
+      name: n.name, label: n.label, checked: n.checked === true, action: readAction(n.action)
+    },
+    slider: (n) => isText(n.name) && isText(n.label) &&
+      [n.min, n.max, n.step, n.value].every(isInt) && {
+      name: n.name,
+      label: n.label,
+      min: n.min,
+      max: n.max,
+      step: Math.max(1, n.step),
+      value: levelIn(n.min, n.max, Math.max(1, n.step), n.value),
+      unit: optional(n.unit),
+      action: readAction(n.action)
+    },
+    choice: (n) => isText(n.name) && isText(n.label) && {
+      name: n.name, label: n.label, value: optional(n.value), action: readAction(n.action)
+    },
+    option: (n) => isText(n.value) && isText(n.label) && { value: n.value, label: n.label },
+    field: (n) => isText(n.name) && isText(n.label) && {
+      name: n.name,
+      label: n.label,
+      value: optional(n.value) || "",
+      action: readAction(n.action)
+    }
+  };
+  const LEAVES = [
+    "text", "badge", "code", "diff", "progress", "image", "divider", "count", "button", "toggle",
+    "slider", "option", "field"
+  ];
+
+  function readNodes(raw, depth, card) {
+    const nodes = [];
+    if (!Array.isArray(raw)) return nodes;
+    for (const value of raw) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      if (card.size >= MAX_NODES || depth > MAX_DEPTH) {
+        card.cut = true;
+        break;
+      }
+      card.size += 1;
+      const type = known(READERS, value.type);
+      const fields = type ? READERS[type](value) : null;
+      const node = Object.assign({ type: fields ? type : "unknown" }, fields || {});
+      node.children =
+        fields && LEAVES.indexOf(type) !== -1 ? [] : readNodes(value.children, depth + 1, card);
+      nodes.push(node);
+    }
+    return nodes;
+  }
+
+  function readCard(view, title) {
+    const raw = view && typeof view === "object" ? view : {};
+    const card = {
+      title: optional(raw.title) || title || "",
+      subtitle: optional(raw.subtitle),
+      group: optional(raw.group),
+      // Whatever another word means, not letting the inputs be used is the safer reading.
+      state: raw.state === "active" ? "active" : "done",
+      size: 0,
+      cut: false
+    };
+    card.children = readNodes(raw.children, 1, card);
+    return card;
+  }
+
+  function walk(nodes, visit) {
+    for (const node of nodes) {
+      visit(node);
+      walk(node.children, visit);
+    }
+  }
+
+  /* What an input holds before it is touched. A choice with nothing chosen holds nothing. */
+  function initialValue(node) {
+    switch (node.type) {
+      case "item":
+        return node.name === null ? undefined : node.checked;
+      case "toggle":
+        return node.checked;
+      case "choice":
+        return node.value !== null && offers(node, node.value) ? node.value : undefined;
+      case "slider":
+      case "field":
+        return node.value;
+      default:
+        return undefined;
+    }
+  }
+
+  function initialValues(card) {
+    const values = Object.create(null);
+    walk(card.children, function (node) {
+      const value = initialValue(node);
+      if (value !== undefined) values[node.name] = value;
+    });
+    return values;
+  }
+
+  /* `<ticked>/<all> <label>` over what can be ticked and whose name starts with the segment `of`. */
+  function countTexts(card, values) {
+    const groups = new Map();
+    walk(card.children, function (node) {
+      if (node.type !== "toggle" && (node.type !== "item" || node.name === null)) return;
+      const of = node.name.split(".", 1)[0];
+      const group = groups.get(of) || { ticked: 0, all: 0 };
+      const now = typeof values[node.name] === "boolean" ? values[node.name] : node.checked;
+      group.all += 1;
+      if (now) group.ticked += 1;
+      groups.set(of, group);
+    });
+    const texts = [];
+    walk(card.children, function (node) {
+      if (node.type !== "count") return;
+      const group = groups.get(node.of) || { ticked: 0, all: 0 };
+      texts.push(group.ticked + "/" + group.all + " " + node.label);
+    });
+    return texts;
+  }
+
+  /* ------------------------------------------------------------------------
+     What the page does for a control, and what it keeps of a card
+     ------------------------------------------------------------------------ */
+  const host = {
+    /* Asks Computer. */
+    prompt: null,
+    /* (text, hint): fills the composer and sends nothing. */
+    compose: null,
+    /* ({turnId, widgetId, rev, control, values, actionId}): the daemon carries it out, and what it
+       says goes to `answered`. False if it cannot be sent. */
+    send: null,
+    /* What to load for a card's image. */
+    imageUrl: (url) => url
+  };
+
+  function canRun(action) {
+    if (!action) return false;
+    switch (action.type) {
+      case "url":
+        return true;
+      case "prompt":
+        return Boolean(host.prompt);
+      case "compose":
+        return Boolean(host.compose);
+      case "submit":
+      case "host":
+        return Boolean(host.send);
+      default:
+        return false;
+    }
+  }
+
+  /* What sends a message has to wait while the conversation is answering. */
+  const sends = (action) =>
+    Boolean(action) &&
+    (action.type === "prompt" || action.type === "submit" || (action.type === "host" && action.sends));
+
+  let busy = false;
+  /* The controls whose action the daemon has not answered yet. */
+  const running = new Set();
+  const keyOf = (turnId, widgetId, name) => [turnId, widgetId, name].join("\n");
+
+  /* The cards whose inputs went along with an action that is being carried out: by its control until
+     the daemon has answered, and then for as long as the turn runs that it started. What is shown is
+     what is carried out, so they cannot be changed. */
+  const taken = new Map();
+  const inTurn = new Set();
+  const isTaken = (card) => inTurn.has(card) || Array.from(taken.values()).includes(card);
+
+  const mustWait = (action, key) =>
+    running.has(key) || (sends(action) && (busy || running.size > 0));
+
+  const syncControl = (control) => {
+    control.disabled =
+      control.hcOff ||
+      Boolean(control.hcAction && mustWait(control.hcAction, control.hcKey)) ||
+      Boolean(control.hcCard && isTaken(control.hcCard));
+  };
+
+  /* Whether a control of a card in the page is about to start a turn. */
+  const starting = () =>
+    Array.from(document.querySelectorAll(".hc-card [data-acts]")).some(
+      (control) => sends(control.hcAction) && running.has(control.hcKey)
+    );
+
+  /* What to do when the daemon has answered, by the id of the action. */
+  const waitingFor = new Map();
+  /* The last press of each control, if it has no definite answer: the same again has the same id, so
+     that the daemon does not do it twice. Only the last one, because after "off" another "on" is
+     meant, also when nobody knows what became of the first. */
+  const unsettled = new Map();
+
+  function newActionId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function post(press, done) {
+    const key = keyOf(press.turnId, press.widgetId, press.control);
+    const same = JSON.stringify(press);
+    const last = unsettled.get(key);
+    const actionId = last && last.same === same ? last.actionId : newActionId();
+    unsettled.set(key, { same: same, actionId: actionId });
+    waitingFor.set(actionId, { key: key, done: done });
+    if (!host.send(Object.assign({ actionId: actionId }, press))) {
+      answered({ actionId: actionId, outcome: "failed" });
+    }
+  }
+
+  /* ev: { actionId, outcome, settled }, where `settled` says that the daemon is through with it. */
+  function answered(ev) {
+    const wait = waitingFor.get(ev.actionId);
+    if (!wait) return;
+    waitingFor.delete(ev.actionId);
+    if (ev.settled) unsettled.delete(wait.key);
+    wait.done(ev.outcome === "done" || ev.outcome === "started");
+  }
+
+  /* The control that had the focus when it was locked. Each step of a slider with the keyboard is an
+     action, so the next one needs the focus back. */
+  let lostFocus = null;
+
+  /* After `disabled` is set for what the conversation does not change. `card` is for an input. */
+  function setUpAction(control, action, key, card) {
+    if (!action && !card) return;
+    control.hcOff = control.disabled;
+    control.hcAction = action;
+    control.hcKey = key;
+    control.hcCard = card;
+    control.dataset.acts = "";
+    syncControl(control);
+  }
+
+  /* The cards that are there stay as they are, only their controls change. */
+  function syncControls() {
+    const focused = document.activeElement;
+    const controls = Array.from(document.querySelectorAll(".hc-card [data-acts]"));
+    controls.forEach(syncControl);
+    if (focused && focused.disabled && focused.hcKey) lostFocus = focused.hcKey;
+    const back = lostFocus && controls.find((control) => control.hcKey === lostFocus && !control.disabled);
+    if (!back) return;
+    lostFocus = null;
+    const now = document.activeElement;
+    if (!now || now === document.body) back.focus({ preventScroll: true });
+  }
+
+  function setBusy(answering) {
+    if (busy === answering) return;
+    busy = answering;
+    if (!busy) inTurn.clear();
+    syncControls();
+  }
+
+  const states = new Map();
+
+  /* `told` is what a message has said about an input, `left` what a person did not want to say, and
+     `worked` what the last action of an input that was done has set. */
+  function stateFor(turnId, widgetId) {
+    const fresh = () => ({ touched: new Map(), open: new Map(), told: new Map(), left: new Map(), worked: new Map() });
+    if (!turnId || !widgetId) return fresh();
+    const key = turnId + "\n" + widgetId;
+    const state = states.get(key) || fresh();
+    states.delete(key);
+    states.set(key, state);
+    if (states.size > MAX_KEPT_STATES) states.delete(states.keys().next().value);
+    return state;
+  }
+
+  /* All that an input says about what it is for. Names only count the rows of a card, so a newer card
+     can have the same name on another row. */
+  const saysOf = (node) =>
+    node.type === "item"
+      ? JSON.stringify([node.title, node.subtitle, node.meta, node.children])
+      : node.label;
+
+  /* A change by a person stays only as long as the card still says what it said when they made it,
+     and still offers what they chose. */
+  function stillFits(node, touched) {
+    if (touched.base !== initialValue(node) || touched.says !== saysOf(node)) return false;
+    if (node.type === "choice") return offers(node, touched.value);
+    if (node.type === "slider") return touched.value >= node.min && touched.value <= node.max;
+    return true;
+  }
+
+  /* ------------------------------------------------------------------------
+     Drawing
+     ------------------------------------------------------------------------ */
+  let lastId = 0;
+  const newId = () => "hc-card-" + (lastId += 1);
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  /* The text of a card may be in another direction than the page. */
+  function words(tag, className, text) {
+    const node = el(tag, className, text);
+    node.dir = "auto";
+    return node;
+  }
+
+  function icon(path, className) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "hc-icon" + (className ? " " + className : ""));
+    const line = document.createElementNS(SVG_NS, "path");
+    line.setAttribute("d", path);
+    svg.appendChild(line);
+    return svg;
+  }
+
+  /* The icon of a tone, with its word for who cannot see it. An accent only stands out. */
+  function toneMark(tone) {
+    if (!TONE_ICONS[tone]) return null;
+    const mark = el("span", "hc-tone-mark");
+    mark.appendChild(icon(ICONS[TONE_ICONS[tone]]));
+    mark.appendChild(el("span", "hc-spoken", (COPY[tone] || "") + ": "));
+    return mark;
+  }
+
+  function addToneAndIcon(parent, node) {
+    // `check` on something good and `warning` on a warning say it already.
+    const mark = toneMark(node.tone);
+    if (mark) parent.appendChild(mark);
+    if (node.icon && node.icon !== TONE_ICONS[node.tone]) parent.appendChild(icon(ICONS[node.icon]));
+  }
+
+  function runsInto(parent, runs) {
+    for (const run of runs) {
+      if (run.token) parent.appendChild(el("span", "tk-" + run.token, run.text));
+      else parent.appendChild(document.createTextNode(run.text));
+    }
+  }
+
+  /* An input that has an action has done it already, or has a button for it. */
+  const speaksForItself = (node) => !node.name || node.type === "button" || Boolean(node.action);
+
+  function lineOf(node, value) {
+    let line;
+    if (typeof value === "boolean") {
+      line = (value ? "\u2713 " : "\u2717 ") + (node.type === "item" ? node.title : node.label);
+    } else if (node.type === "choice") {
+      const option = node.children.find((n) => n.type === "option" && n.value === value);
+      line = node.label + ": " + (option ? option.label : value);
+    } else {
+      line = node.label + ": " + (node.type === "slider" ? levelText(node, value) : value);
+    }
+    return line.replace(/\s+/g, " ").trim();
+  }
+
+  const changesText = (lines) =>
+    lines.length > 0 ? [COPY.changes || ""].concat(lines).join("\n") : "";
+
+  const levelText = (slider, at) =>
+    String(at) + (slider.unit ? (slider.unit === "%" ? "" : " ") + slider.unit : "");
+
+  const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/;
+  const LETTER = /\p{L}/u;
+  function startsRightToLeft(text) {
+    const first = text.match(LETTER);
+    return Boolean(first && RTL.test(first[0]));
+  }
+
+  /*
+   * widget: { id, title, view }. options: `turnId` (with the widget's id it is what an action is for
+   * and what a change is kept under) and `superseded`, for a card whose group has a newer one. It
+   * cannot be used then. One that is done still says that.
+   */
+  function renderCard(widget, options) {
+    const opts = options || {};
+    const turnId = opts.turnId ? String(opts.turnId) : "";
+    const widgetId = widget && widget.id ? String(widget.id) : "";
+    const card = readCard(widget && widget.view, widget && optional(widget.title));
+    const superseded = Boolean(opts.superseded);
+    // A state that this page does not know only reads as done, so nothing says so.
+    const isDone = Boolean(widget && widget.view && widget.view.state === "done");
+    const locked = superseded || card.state === "done";
+    const state = stateFor(turnId, widgetId);
+    const cardKey = turnId + "\n" + widgetId;
+    const values = initialValues(card);
+    const counts = [];
+
+    const usable = (action) =>
+      canRun(action) && (!superseded || action.type === "url");
+
+    function changed(node, value) {
+      values[node.name] = value;
+      const base = initialValue(node);
+      if (base === value) state.touched.delete(node.name);
+      else state.touched.set(node.name, { base: base, value: value, says: saysOf(node) });
+      state.left.delete(node.name);
+      showCounts();
+      syncChip();
+    }
+
+    function showCounts() {
+      if (counts.length === 0) return;
+      const texts = countTexts(card, values);
+      counts.forEach(function (count, i) {
+        if (count.textContent !== texts[i]) count.textContent = texts[i];
+      });
+    }
+
+    function run(node) {
+      const action = node.action;
+      const key = keyOf(turnId, widgetId, node.name);
+      if (!usable(action) || mustWait(action, key)) return;
+      if (action.type === "prompt") host.prompt(action.text);
+      else if (action.type === "compose") {
+        host.compose([action.text, changes()].filter(Boolean).join("\n\n"), action.hint);
+      } else if (action.type !== "url") send(node, key);
+    }
+
+    function send(node, key) {
+      const sent = values[node.name];
+      const startsTurn = sends(node.action);
+      // An input that acts for itself says nothing about the others.
+      const withAll = startsTurn || node.type === "button";
+      const changes = startsTurn ? untold() : [];
+      running.add(key);
+      if (withAll) taken.set(key, cardKey);
+      syncControls();
+      const press = {
+        turnId: turnId,
+        widgetId: widgetId,
+        rev: optional(widget.rev) || "",
+        control: node.name,
+        values: Object.assign({}, values)
+      };
+      post(press, function (ok) {
+        running.delete(key);
+        taken.delete(key);
+        if (ok && startsTurn) {
+          if (busy) inTurn.add(cardKey);
+          for (const change of changes) change.tell();
+          syncChip();
+        }
+        if (node.type === "field") {
+          // What was sent does not stay in its field. A text that could not be sent does.
+          if (ok && shownIn(node) === sent) showAgain(node, null);
+        } else if (ok) {
+          state.worked.set(node.name, { base: initialValue(node), value: sent, says: saysOf(node) });
+        } else if (shownIn(node) === sent) {
+          // What was not done is not shown as done. The card need not know what was done before it.
+          showAgain(node, state.worked.get(node.name));
+        }
+        syncControls();
+      });
+    }
+
+    function shownIn(node) {
+      const touched = state.touched.get(node.name);
+      return touched ? touched.value : initialValue(node);
+    }
+
+    /* Draws the card with `kept` in an input, or with what the card says. */
+    function showAgain(node, kept) {
+      const before = shownIn(node);
+      if (kept && stillFits(node, kept) && kept.value !== kept.base) state.touched.set(node.name, kept);
+      else state.touched.delete(node.name);
+      if (shownIn(node) !== before) redraw(turnId, widgetId);
+    }
+
+    /* What a person has changed on this card, as lines that they can read, edit or delete. */
+    function changes() {
+      const lines = [];
+      walk(card.children, function (node) {
+        if (speaksForItself(node) || !state.touched.has(node.name)) return;
+        lines.push(lineOf(node, values[node.name]));
+      });
+      return changesText(lines);
+    }
+
+    /* The changes that no message has told Computer about. An input that was changed, told and changed
+       back is one of them. */
+    function untold() {
+      const found = [];
+      if (locked || state.touched.size + state.told.size === 0) return found;
+      walk(card.children, function (node) {
+        if (speaksForItself(node) || !(node.name in values)) return;
+        const value = values[node.name];
+        const told = state.told.get(node.name);
+        if (value === (told ? told.value : initialValue(node)) || state.left.get(node.name) === value) return;
+        found.push({
+          line: lineOf(node, value),
+          tell: () => state.told.set(node.name, { base: initialValue(node), value: value, says: saysOf(node) }),
+          leave: () => state.left.set(node.name, value)
+        });
+      });
+      return found;
+    }
+
+    /* An input is off in a card that is done, and if it has an action that cannot be run. */
+    function setUpInput(input, node) {
+      input.dataset.control = node.name;
+      if (locked) input.disabled = true;
+      else if (node.action && !canRun(node.action)) {
+        input.disabled = true;
+        input.dataset.unsupported = "";
+      }
+      // A text can be written while the conversation answers, and sent later.
+      const action = node.type === "field" ? null : node.action;
+      setUpAction(input, action, keyOf(turnId, widgetId, node.name), cardKey);
+    }
+
+    function link(className, url) {
+      const a = el("a", className);
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      return a;
+    }
+
+    function drawItem(node, path, tag) {
+      const root = el(tag, "hc-item");
+      if (node.tone) root.dataset.tone = node.tone;
+      const ticks = node.name !== null;
+      const head = el(ticks ? "label" : "div", "hc-item-head");
+      const titleId = newId();
+      if (ticks) {
+        const box = el("input", "hc-check");
+        box.type = "checkbox";
+        box.checked = values[node.name];
+        box.setAttribute("aria-labelledby", titleId);
+        setUpInput(box, node);
+        box.addEventListener("change", function () {
+          changed(node, box.checked);
+          run(node);
+        });
+        const target = el("span", "hc-target");
+        target.appendChild(box);
+        head.appendChild(target);
+      }
+      // The box says it already.
+      if (node.icon && !(ticks && node.icon === "check")) {
+        const lead = el("span", "hc-item-lead");
+        lead.appendChild(icon(ICONS[node.icon]));
+        head.appendChild(lead);
+      }
+      const main = el("span", "hc-item-main");
+      const title = el("span", "hc-item-title");
+      title.id = titleId;
+      if (TONE_ICONS[node.tone]) title.appendChild(el("span", "hc-spoken", (COPY[node.tone] || "") + ": "));
+      if (node.url && !ticks) {
+        const a = link("hc-item-link", node.url);
+        a.dir = "auto";
+        a.textContent = node.title;
+        title.appendChild(a);
+      } else {
+        title.appendChild(words("span", "", node.title));
+      }
+      main.appendChild(title);
+      if (node.subtitle) main.appendChild(words("span", "hc-item-sub", node.subtitle));
+      head.appendChild(main);
+      // A short state that comes first stands at the end of the row, in every row at the same place.
+      const first = node.children[0];
+      const status = first && first.type === "badge" && first.text.length <= 24 ? first : null;
+      if (node.meta || status) {
+        const end = el("span", "hc-item-end");
+        if (node.meta) {
+          if (node.meta.length > 14) end.dataset.long = "";
+          end.appendChild(words("span", "hc-item-meta", node.meta));
+        }
+        if (status) end.appendChild(drawBadge(status));
+        head.appendChild(end);
+      }
+      const from = status ? 1 : 0;
+      // Rows of three lines and more are aligned at the top. How many lines a text takes is not
+      // known here, and a row of two looks right either way.
+      if (node.children.length > from || (node.subtitle || "").length > 36) root.dataset.tall = "";
+      if (node.url && ticks) {
+        const a = link("hc-icon-btn", node.url);
+        a.setAttribute("aria-labelledby", titleId);
+        a.appendChild(icon(OPEN));
+        head.appendChild(a);
+      } else if (node.url) {
+        head.appendChild(icon(OPEN, "hc-item-open"));
+      }
+      root.appendChild(head);
+      if (node.children.length > from) {
+        const more = el("div", "hc-item-more");
+        drawInto(more, node.children, path, from);
+        root.appendChild(more);
+      }
+      return root;
+    }
+
+    function drawButton(node) {
+      const isLink = node.action && node.action.type === "url";
+      const button = isLink ? link("hc-btn", node.action.url) : el("button", "hc-btn");
+      button.dataset.control = node.name;
+      if (node.tone) button.dataset.tone = node.tone;
+      if (isLink) button.dataset.link = "";
+      addToneAndIcon(button, node);
+      button.appendChild(words("span", "hc-btn-label", node.label));
+      if (isLink) return button;
+      button.type = "button";
+      // What it will ask, before it is asked.
+      if (node.action && node.action.text) button.title = node.action.text;
+      if (!usable(node.action)) {
+        button.disabled = true;
+        if (node.action && !locked) button.dataset.unsupported = "";
+      }
+      setUpAction(button, node.action, keyOf(turnId, widgetId, node.name));
+      button.addEventListener("click", () => run(node));
+      return button;
+    }
+
+    function drawToggle(node) {
+      const root = el("label", "hc-toggle");
+      root.appendChild(words("span", "hc-label", node.label));
+      const box = el("input", "hc-switch");
+      box.type = "checkbox";
+      box.setAttribute("role", "switch");
+      box.checked = values[node.name];
+      setUpInput(box, node);
+      box.addEventListener("change", function () {
+        changed(node, box.checked);
+        run(node);
+      });
+      root.appendChild(box);
+      return root;
+    }
+
+    function drawSlider(node) {
+      const root = el("div", "hc-slider");
+      const id = newId();
+      const label = words("label", "hc-label", node.label);
+      label.setAttribute("for", id);
+      const output = el("span", "hc-slider-value");
+      output.dir = "auto"; // "20 min" keeps its order in a card that runs the other way
+      const box = el("div", "hc-slider-box");
+      const input = el("input", "hc-range");
+      input.id = id;
+      input.type = "range";
+      // In this order: the browser holds a value to the range it has at that moment.
+      input.min = String(node.min);
+      input.max = String(node.max);
+      input.step = String(node.step);
+      input.value = String(values[node.name]);
+      setUpInput(input, node);
+      function show() {
+        const at = Number(input.value);
+        const share = node.max > node.min ? (at - node.min) / (node.max - node.min) : 0;
+        const text = levelText(node, at);
+        box.style.setProperty("--at", String(Math.min(1, Math.max(0, share))));
+        output.textContent = text;
+        input.setAttribute("aria-valuetext", text);
+      }
+      input.addEventListener("input", function () {
+        changed(node, Number(input.value));
+        show();
+      });
+      input.addEventListener("pointerdown", () => { dragged = input; });
+      input.addEventListener("change", function () {
+        const late = root.closest(".hc-card");
+        const entry = late && late.hcEntry;
+        if (!entry || !entry.late) {
+          if (dragged === input) dragged = null;
+          return run(node);
+        }
+        // The card says something else by now. If it has this slider still, that one takes over, as
+        // the daemon does nothing for a card of before.
+        const next = find(readCard(entry.widget.view, "").children, node.name);
+        const goesOn = Boolean(next) && sameControl(next, node);
+        const value = values[node.name];
+        if (goesOn) state.touched.set(node.name, { base: initialValue(next), value: value, says: saysOf(next) });
+        letGo();
+        if (goesOn) entry.node.hcRun(node.name);
+        else run(node);
+      });
+      const head = el("div", "hc-slider-head");
+      head.appendChild(label);
+      head.appendChild(output);
+      box.appendChild(el("span", "hc-track hc-track-on"));
+      box.appendChild(el("span", "hc-track hc-track-off"));
+      box.appendChild(input);
+      root.appendChild(head);
+      root.appendChild(box);
+      show();
+      return root;
+    }
+
+    function drawChoice(node) {
+      const options = node.children.filter((child) => child.type === "option");
+      const root = el("div", "hc-choice");
+      const label = words("div", "hc-label", node.label);
+      label.id = newId();
+      const group = el("div", "hc-options");
+      group.setAttribute("role", "radiogroup");
+      group.setAttribute("aria-labelledby", label.id);
+      // Buttons that are joined have to fit side by side in a narrow window too.
+      const width = options.reduce((sum, option) => sum + option.label.length * 9 + 34, 0);
+      group.dataset.look = options.length <= 4 && width <= 290 ? "joined" : "chips";
+      if (options.length > 24) group.dataset.long = "";
+      const name = newId();
+      for (const option of options) {
+        const item = el("label", "hc-option");
+        const radio = el("input", "hc-spoken");
+        radio.type = "radio";
+        radio.name = name;
+        radio.value = option.value;
+        radio.checked = values[node.name] === option.value;
+        setUpInput(radio, node);
+        radio.addEventListener("change", function () {
+          if (!radio.checked) return;
+          changed(node, option.value);
+          run(node);
+        });
+        item.appendChild(radio);
+        item.appendChild(icon(ICONS.check, "hc-option-check"));
+        item.appendChild(words("span", "", option.label));
+        group.appendChild(item);
+      }
+      root.appendChild(label);
+      root.appendChild(group);
+      return root;
+    }
+
+    function drawField(node) {
+      const root = el("div", "hc-field");
+      const id = newId();
+      const input = el("input", "hc-input");
+      input.id = id;
+      input.type = "text";
+      input.dir = "auto";
+      input.maxLength = MAX_FIELD_CHARS;
+      input.placeholder = " ";
+      input.autocomplete = "off";
+      input.value = values[node.name];
+      setUpInput(input, node);
+      input.addEventListener("input", () => changed(node, input.value));
+      const label = words("label", "hc-field-label", node.label);
+      label.setAttribute("for", id);
+      // Too long to sit on the line of the field.
+      if (node.label.length > 32) root.dataset.long = "";
+      root.appendChild(input);
+      root.appendChild(label);
+      if (node.action) {
+        const submit = function () {
+          if (input.value.trim()) run(node);
+        };
+        // Enter also ends what an input method is composing.
+        input.addEventListener("keydown", function (ev) {
+          if (ev.key !== "Enter" || ev.isComposing || ev.keyCode === 229) return;
+          ev.preventDefault();
+          submit();
+        });
+        const send = el("button", "hc-icon-btn");
+        send.type = "button";
+        send.setAttribute("aria-label", COPY.send || "");
+        send.disabled = input.disabled;
+        setUpAction(send, node.action, keyOf(turnId, widgetId, node.name));
+        send.appendChild(icon(SEND));
+        send.addEventListener("click", submit);
+        root.appendChild(send);
+      }
+      return root;
+    }
+
+    function drawProgress(node) {
+      const root = el("div", "hc-progress");
+      const share = node.max > 0 ? Math.min(1, node.value / node.max) : 0;
+      const bar = el("div", "hc-progress-bar");
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", String(node.max));
+      bar.setAttribute("aria-valuenow", String(Math.min(node.value, node.max)));
+      bar.setAttribute("aria-valuetext", node.value + " / " + node.max);
+      bar.style.setProperty("--at", String(share));
+      if (share >= 1) bar.dataset.full = "";
+      bar.appendChild(el("span", "hc-progress-on"));
+      bar.appendChild(el("span", "hc-progress-off"));
+      if (node.label) {
+        const label = words("span", "hc-progress-label", node.label);
+        label.id = newId();
+        bar.setAttribute("aria-labelledby", label.id);
+        root.appendChild(label);
+      }
+      root.appendChild(bar);
+      return root;
+    }
+
+    function drawImage(node) {
+      const root = el("div", "hc-image");
+      root.dataset.aspect = node.aspect;
+      function missing() {
+        root.replaceChildren(words("span", "hc-image-alt", node.alt));
+        root.dataset.missing = "";
+      }
+      const url = node.url && host.imageUrl(node.url);
+      if (!url) {
+        missing();
+        return root;
+      }
+      const img = el("img");
+      img.alt = node.alt;
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", missing);
+      img.src = url;
+      root.appendChild(img);
+      return root;
+    }
+
+    function drawCode(node) {
+      const root = el("pre", "hc-code");
+      root.tabIndex = 0;
+      if (node.lines.length === 0) {
+        root.textContent = node.text;
+        return root;
+      }
+      node.lines.forEach(function (runs, i) {
+        if (i > 0) root.appendChild(document.createTextNode("\n"));
+        runsInto(root, runs);
+      });
+      return root;
+    }
+
+    function drawDiff(node) {
+      const root = el("div", "hc-code hc-diff");
+      root.tabIndex = 0;
+      for (const line of node.lines) {
+        // The elements say what goes and what comes, the signs are drawn by the stylesheet.
+        const row = el(line.op === "add" ? "ins" : line.op === "del" ? "del" : "div", "hc-diff-line");
+        runsInto(row, line.runs);
+        root.appendChild(row);
+      }
+      return root;
+    }
+
+    function drawDisclosure(node, path) {
+      const root = el("details", "hc-disclosure");
+      const kept = state.open.get(path);
+      root.open = kept === undefined ? node.open : kept;
+      const head = el("summary", "hc-summary");
+      head.appendChild(icon(CHEVRON, "hc-chevron"));
+      head.appendChild(words("span", "", node.title));
+      const body = el("div", "hc-stack hc-disclosure-body");
+      drawInto(body, node.children, path);
+      root.appendChild(head);
+      root.appendChild(body);
+      root.addEventListener("toggle", function () {
+        if (root.open === node.open) state.open.delete(path);
+        else state.open.set(path, root.open);
+      });
+      return root;
+    }
+
+    function drawText(node) {
+      const root = el(node.role === "quote" ? "blockquote" : "p", "hc-text hc-text-" + node.role);
+      if (node.tone) root.dataset.tone = node.tone;
+      const mark = toneMark(node.tone);
+      if (mark) root.appendChild(mark);
+      root.appendChild(words("span", "", node.text));
+      return root;
+    }
+
+    function drawBadge(node) {
+      const root = el("span", "hc-badge");
+      if (node.tone) root.dataset.tone = node.tone;
+      addToneAndIcon(root, node);
+      root.appendChild(words("span", "", node.text));
+      return root;
+    }
+
+    function drawSection(node, path) {
+      const root = el("section", "hc-section hc-stack");
+      if (node.title) {
+        const title = words("h4", "hc-section-title", node.title);
+        title.id = newId();
+        root.setAttribute("aria-labelledby", title.id);
+        const head = el("div", "hc-section-head");
+        head.appendChild(title);
+        root.appendChild(head);
+        // A count that comes first says something about the heading, so it stands beside it.
+        if (node.children.length > 0 && node.children[0].type === "count") {
+          head.appendChild(draw(node.children[0], path + ".0"));
+          drawInto(root, node.children, path, 1);
+          return root;
+        }
+      }
+      drawInto(root, node.children, path);
+      return root;
+    }
+
+    /* Whether all that can be done with a row is one button, and nothing but what is folded away
+       stands beside it. */
+    function endsInButton(item) {
+      const rest = item.children.filter((child) => child.type !== "badge" && child.type !== "disclosure");
+      return rest.length === 1 && rest[0].type === "button";
+    }
+
+    function drawList(node, path) {
+      const root = el("ul", "hc-list");
+      // Where there is room the button stands at the end of the row: in every row that has one, or in none.
+      const acting = node.children.filter(
+        (child) => child.type === "item" && child.children.some((inner) => inner.type === "button")
+      );
+      if (acting.length > 0 && acting.every(endsInButton)) root.dataset.ends = "button";
+      node.children.forEach(function (child, i) {
+        const at = path + "." + i;
+        if (child.type === "item") {
+          root.appendChild(drawItem(child, at, "li"));
+          return;
+        }
+        const li = el("li", "hc-list-other hc-stack");
+        drawInto(li, [child], at);
+        if (li.firstChild) root.appendChild(li);
+      });
+      return root;
+    }
+
+    function drawBox(className, node, path) {
+      const root = el("div", className);
+      drawInto(root, node.children, path);
+      return root;
+    }
+
+    function draw(node, path) {
+      switch (node.type) {
+        case "section":
+          return drawSection(node, path);
+        case "row":
+          return drawBox("hc-row", node, path);
+        case "grid":
+          return drawBox("hc-grid", node, path);
+        case "list":
+          return drawList(node, path);
+        case "item":
+          return drawItem(node, path, "div");
+        case "disclosure":
+          return drawDisclosure(node, path);
+        case "text":
+          return drawText(node);
+        case "badge":
+          return drawBadge(node);
+        case "code":
+          return drawCode(node);
+        case "diff":
+          return drawDiff(node);
+        case "progress":
+          return drawProgress(node);
+        case "image":
+          return drawImage(node);
+        case "divider":
+          return el("hr", "hc-divider");
+        case "count": {
+          const count = words("span", "hc-count", "");
+          counts.push(count);
+          return count;
+        }
+        case "button":
+          return drawButton(node);
+        case "toggle":
+          return drawToggle(node);
+        case "slider":
+          return drawSlider(node);
+        case "choice":
+          return drawChoice(node);
+        case "option":
+          // Only a choice can offer it.
+          return words("span", "hc-badge", node.label);
+        case "field":
+          return drawField(node);
+        default:
+          return null;
+      }
+    }
+
+    function drawInto(parent, nodes, path, from) {
+      nodes.forEach(function (node, i) {
+        if (i < (from || 0)) return;
+        const at = path + "." + i;
+        const drawn = draw(node, at);
+        if (drawn) parent.appendChild(drawn);
+        else drawInto(parent, node.children, at);
+      });
+    }
+
+    if (locked) state.touched.clear();
+    walk(card.children, function (node) {
+      const touched = state.touched.get(node.name);
+      if (!touched || (initialValue(node) === undefined && node.type !== "choice")) return;
+      if (stillFits(node, touched)) values[node.name] = touched.value;
+      else state.touched.delete(node.name);
+    });
+    walk(card.children, function (node) {
+      const told = state.told.get(node.name);
+      if (told && (told.base !== initialValue(node) || told.says !== saysOf(node))) state.told.delete(node.name);
+      const worked = state.worked.get(node.name);
+      if (worked && !stillFits(node, worked)) state.worked.delete(node.name);
+    });
+
+    const root = el("section", "hc-card");
+    root.hcUntold = untold;
+    root.hcRun = (name) => run(find(card.children, name));
+    if (turnId) root.dataset.turnId = turnId;
+    if (widgetId) root.dataset.widgetId = widgetId;
+    root.dataset.state = superseded && !isDone ? "superseded" : card.state;
+    if (card.group) root.dataset.group = card.group;
+    if (startsRightToLeft(card.title)) root.dir = "rtl";
+
+    const header = el("header", "hc-card-header");
+    const heading = el("div", "hc-card-heading");
+    const title = words("h3", "hc-card-title", card.title);
+    title.id = newId();
+    root.setAttribute("aria-labelledby", title.id);
+    heading.appendChild(title);
+    if (card.subtitle) heading.appendChild(words("p", "hc-card-sub", card.subtitle));
+    header.appendChild(heading);
+    // A count that the card begins with says something about its title, like one of a section.
+    const counted = card.children.length > 0 && card.children[0].type === "count";
+    if (counted) header.appendChild(draw(card.children[0], ".0"));
+    if (superseded || isDone) {
+      const chip = el("span", "hc-badge hc-card-state");
+      chip.appendChild(icon(isDone ? ICONS.check : ICONS.clock));
+      chip.appendChild(el("span", "", (isDone ? COPY.done : COPY.superseded) || ""));
+      header.appendChild(chip);
+    }
+    root.appendChild(header);
+
+    const body = el("div", "hc-card-body hc-stack");
+    const first = card.children[0];
+    // One section that is no list is what the card is about: its title is the headline then, and the
+    // card's own is the small line above, with a picture beside it or without.
+    const last = card.children[card.children.length - 1];
+    const hero = Boolean(last) && last.type === "section" && Boolean(last.title) &&
+      !last.children.some((child) => child.type === "list") &&
+      (card.children.length === 1 || (card.children.length === 2 && first.type === "image"));
+    if (hero) root.dataset.look = "hero";
+    if (card.children.length > 1 && first.type === "image" && first.url && first.aspect !== "wide") {
+      // A picture that the card opens with stands beside the rest where there is room.
+      const beside = el("div", "hc-beside");
+      const rest = el("div", "hc-stack");
+      if (hero) rest.appendChild(header);
+      beside.appendChild(draw(first, ".0"));
+      drawInto(rest, card.children, "", 1);
+      beside.appendChild(rest);
+      body.appendChild(beside);
+    } else {
+      drawInto(body, card.children, "", counted ? 1 : 0);
+    }
+    if (card.cut) body.appendChild(el("p", "hc-text hc-text-note", COPY.cut || ""));
+    if (body.firstChild) root.appendChild(body);
+    showCounts();
+    return root;
+  }
+
+  /* ------------------------------------------------------------------------
+     Cards in a page that changes
+     ------------------------------------------------------------------------ */
+
+  /* The slider that is being dragged. A card with one is drawn again only when it is let go. */
+  let dragged = null;
+  const isHeld = (card) => Boolean(dragged) && dragged.closest(".hc-card") === card;
+
+  function letGo() {
+    const card = dragged && dragged.closest(".hc-card");
+    dragged = null;
+    if (card && card.hcEntry && card.hcEntry.late) drawAgain(card, card.hcEntry.superseded);
+  }
+
+  for (const end of ["pointerup", "pointercancel"]) {
+    window.addEventListener(end, function () {
+      const input = dragged;
+      // `change` comes after this, if the slider was moved.
+      if (input) setTimeout(() => { if (dragged === input) letGo(); }, 0);
+    }, true);
+  }
+
+  function find(nodes, name) {
+    let found = null;
+    walk(nodes, (node) => { if (!found && node.name === name) found = node; });
+    return found;
+  }
+
+  const sameControl = (a, b) =>
+    JSON.stringify(Object.assign({}, a, { value: 0 })) === JSON.stringify(Object.assign({}, b, { value: 0 }));
+
+  const shownOf = (widget, turnId) =>
+    JSON.stringify([String(turnId), widget.title, widget.view, widget.rev]);
+
+  /* The card of a turn: the element that is there already, unless what it shows has changed. */
+  function keep(owner, widget, turnId) {
+    const kept = owner.hcCards || (owner.hcCards = new Map());
+    const shown = shownOf(widget, turnId);
+    const id = String(widget.id || "");
+    let entry = kept.get(id);
+    if (id && entry && entry.shown !== shown && isHeld(entry.node)) {
+      Object.assign(entry, { shown: shown, widget: widget, turnId: turnId, late: true });
+    } else if (!id || !entry || entry.shown !== shown) {
+      entry = { shown: shown, widget: widget, turnId: turnId, node: null };
+      entry.node = renderCard(widget, { turnId: turnId });
+      entry.node.hcEntry = entry;
+      kept.set(id, entry);
+    }
+    return entry.node;
+  }
+
+  /* What the reader sees stays where it is while `change` draws cards. A card is a query container:
+     WebKit lays out a new one once without what is in it, and a page that is too short for that
+     moment scrolls up. `card` is one that is drawn again, `next()` what is there in its place. */
+  function keepScroll(change, card, next) {
+    let y = window.scrollY;
+    const old = card ? card.getBoundingClientRect() : null;
+    change();
+    // Reading a size does that layout now.
+    if (old && old.bottom <= 0) y += next().getBoundingClientRect().height - old.height;
+    if (document.documentElement.scrollHeight > y && Math.abs(window.scrollY - y) >= 1) {
+      window.scrollTo({ top: y, behavior: "instant" });
+    }
+  }
+
+  /* Gives the focus and the cursor to the control that takes the place of the focused one. */
+  function keepFocus(change) {
+    const old = document.activeElement;
+    const card = old && old.dataset && old.dataset.control ? old.closest(".hc-card") : null;
+    const cursor = card && old.type === "text" ? [old.selectionStart, old.selectionEnd] : null;
+    change();
+    if (!card || old.isConnected) return;
+    for (const next of document.querySelectorAll(".hc-card [data-control]")) {
+      const its = next.closest(".hc-card").dataset;
+      if (next.dataset.control !== old.dataset.control || next.value !== old.value) continue;
+      if (its.widgetId !== card.dataset.widgetId || its.turnId !== card.dataset.turnId) continue;
+      next.focus({ preventScroll: true });
+      if (cursor) next.setSelectionRange(cursor[0], cursor[1]);
+      return;
+    }
+  }
+
+  /* A control that is dragged or typed in loses that as soon as it leaves the page, if only to be
+     put back. So what stays is not touched, here and in `replaceAround`. */
+  function fill(container, nodes) {
+    const put = () => keepFocus(function () {
+      for (const node of Array.from(container.childNodes)) {
+        if (nodes.indexOf(node) === -1) node.remove();
+      }
+      nodes.forEach(function (node, i) {
+        if (container.childNodes[i] !== node) container.insertBefore(node, container.childNodes[i] || null);
+      });
+    });
+    if (nodes.some((node) => node.parentNode !== container)) keepScroll(put);
+    else put();
+    syncChip();
+  }
+
+  /* Puts `nodes`, a newer version of an answer, in place of what `body` holds, around the slots
+     that both have. */
+  function replaceAround(body, nodes) {
+    const slotOf = (node) => (node.getAttribute ? node.getAttribute("data-widget-slot") : null);
+    const old = Array.from(body.childNodes);
+    const stays = new Map();
+    let from = 0;
+    for (const node of nodes) {
+      const name = slotOf(node);
+      if (name === null) continue;
+      const at = old.findIndex((other, i) => i >= from && slotOf(other) === name);
+      if (at === -1) continue;
+      stays.set(node, old[at]);
+      from = at + 1;
+    }
+    const staying = new Set(stays.values());
+    for (const node of old) if (!staying.has(node)) node.remove();
+    let next = body.firstChild;
+    for (const node of nodes) {
+      if (stays.has(node)) next = stays.get(node).nextSibling;
+      else body.insertBefore(node, next);
+    }
+  }
+
+  function drawAgain(card, superseded) {
+    const entry = card.hcEntry;
+    entry.superseded = superseded;
+    entry.late = isHeld(card);
+    if (entry.late) return;
+    entry.node = renderCard(entry.widget, { turnId: entry.turnId, superseded: superseded });
+    entry.node.hcEntry = entry;
+    keepScroll(() => keepFocus(() => card.replaceWith(entry.node)), card, () => entry.node);
+    syncChip();
+  }
+
+  function redraw(turnId, widgetId) {
+    for (const card of document.querySelectorAll(".hc-card[data-widget-id]")) {
+      if (!card.hcEntry || card.dataset.widgetId !== widgetId || card.dataset.turnId !== turnId) continue;
+      drawAgain(card, card.hcEntry.superseded);
+    }
+  }
+
+  /* Shows `widget` in the place of the card with the same id in the same turn. */
+  function replace(turnId, widget) {
+    for (const card of document.querySelectorAll(".hc-card[data-widget-id]")) {
+      const entry = card.hcEntry;
+      if (!entry || card.dataset.widgetId !== widget.id || card.dataset.turnId !== String(turnId)) continue;
+      entry.widget = widget;
+      entry.shown = shownOf(widget, turnId);
+      drawAgain(card, entry.superseded);
+    }
+    syncGroups();
+  }
+
+  /* Of the cards of a group only the last one can be used. */
+  function syncGroups() {
+    const last = new Map();
+    const cards = Array.from(document.querySelectorAll(".hc-card[data-group]"));
+    for (const card of cards) last.set(card.dataset.group, card);
+    for (const card of cards) {
+      const superseded = last.get(card.dataset.group) !== card;
+      if (!card.hcEntry || superseded === Boolean(card.hcEntry.superseded)) continue;
+      drawAgain(card, superseded);
+    }
+  }
+
+  /* ------------------------------------------------------------------------
+     Changes that go along with a message
+     ------------------------------------------------------------------------ */
+
+  /* Whether a line about a change stands in a text already, also with something written behind it. */
+  const standsIn = (text, line) =>
+    text.split("\n").some((other) => other.trim() === line || other.startsWith(line + " "));
+
+  let chip = null;
+  function syncChip() {
+    if (chip) chip.sync();
+  }
+
+  /*
+   * The chip above a message that says which changes go along with it: those on the newest card that
+   * can be used and has some. page: `text()` is the message so far, `wanted()` whether what is written
+   * now is a message, and `resized()` is called when the chip comes, goes or takes another height.
+   */
+  function changesChip(page) {
+    const root = el("div", "hc-changes");
+    root.hidden = true;
+    const label = el("button", "hc-changes-label");
+    label.type = "button";
+    label.setAttribute("aria-expanded", "false");
+    const words = el("span", "");
+    label.appendChild(words);
+    const remove = el("button", "hc-changes-remove");
+    remove.type = "button";
+    remove.title = COPY.changesRemove || "";
+    remove.setAttribute("aria-label", COPY.changesRemove || "");
+    remove.appendChild(icon(CLOSE));
+    const list = el("div", "hc-changes-lines");
+    for (const part of [label, remove, list]) root.appendChild(part);
+
+    const cards = () =>
+      Array.from(document.querySelectorAll(".hc-card")).filter((card) => card.hcUntold).reverse();
+
+    function waiting() {
+      const text = page.text();
+      for (const card of cards()) {
+        const changes = card.hcUntold().filter((change) => !standsIn(text, change.line));
+        if (changes.length > 0) return changes;
+      }
+      return [];
+    }
+
+    let shown = "";
+    function sync() {
+      const lines = page.wanted() ? waiting().map((change) => change.line) : [];
+      const now = lines.join("\n");
+      if (now === shown) return;
+      shown = now;
+      words.textContent = lines.length === 1
+        ? COPY.changesChipOne || ""
+        : (COPY.changesChipMany || "").replace("{n}", String(lines.length));
+      list.textContent = now;
+      root.hidden = lines.length === 0;
+      if (root.hidden) open(false);
+      page.resized();
+    }
+
+    function open(on) {
+      root.classList.toggle("is-open", on);
+      label.setAttribute("aria-expanded", String(on));
+    }
+
+    /* For the message that is sent now: the lines to put under it. */
+    function take() {
+      const changes = page.wanted() ? waiting() : [];
+      const text = page.text();
+      for (const card of cards()) {
+        for (const change of card.hcUntold()) if (standsIn(text, change.line)) change.tell();
+      }
+      for (const change of changes) change.tell();
+      return changesText(changes.map((change) => change.line));
+    }
+
+    // The message keeps the focus.
+    root.addEventListener("mousedown", (ev) => ev.preventDefault());
+    label.addEventListener("click", () => open(label.getAttribute("aria-expanded") !== "true"));
+    remove.addEventListener("click", function () {
+      for (const change of waiting()) change.leave();
+      sync();
+    });
+    chip = { root: root, sync: sync, take: take };
+    return chip;
+  }
+
+  /* A copy for a document, where the state of an input is only what its attributes say. */
+  function staticCopy(card) {
+    const copy = card.cloneNode(true);
+    const inputs = card.querySelectorAll("input");
+    copy.querySelectorAll("input").forEach(function (input, i) {
+      input.toggleAttribute("checked", inputs[i].checked);
+      if (inputs[i].type !== "checkbox") input.setAttribute("value", inputs[i].value);
+    });
+    return copy;
+  }
+
+  window.HCCards = {
+    host: host,
+    keep: keep,
+    fill: fill,
+    replaceAround: replaceAround,
+    replace: replace,
+    syncGroups: syncGroups,
+    setBusy: setBusy,
+    answered: answered,
+    starting: starting,
+    changesChip: changesChip,
+    staticCopy: staticCopy,
+    render: renderCard,
+    read: readCard,
+    initialValues: initialValues,
+    countTexts: countTexts
   };
 })();

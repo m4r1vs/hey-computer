@@ -37,6 +37,7 @@
     "streaming": "Streaming…",
     "queued": "Queued…",
     "resuming": "Resuming…",
+    "takenIn": "Added to the running answer",
     "retrying": "Retrying with deep profile…",
     "waitingForInput": "Waiting for your input",
     "waitingForCoding": "Waiting for coding session…",
@@ -88,5 +89,18 @@
   "coding": {
     "takeover": "Takeover from Computer",
     "handback": "Handback to Computer"
+  },
+  "card": {
+    "done": "Done",
+    "superseded": "Replaced by a newer card",
+    "good": "Good",
+    "warn": "Warning",
+    "bad": "Problem",
+    "send": "Send",
+    "changes": "Changes on the card:",
+    "changesChipOne": "1 change on the card",
+    "changesChipMany": "{n} changes on the card",
+    "changesRemove": "Send without them",
+    "cut": "The rest of this card is too large to show."
   }
 }

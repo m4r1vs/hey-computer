@@ -1,0 +1,13 @@
+{
+  "about": "The newest card of a group locks the older ones. A tree cannot join the group of a built-in kind and lock, say, the day plan.",
+  "tree": {
+    "group": "day_plan",
+    "children": [
+      {
+        "type": "text",
+        "text": "A newer plan"
+      }
+    ]
+  },
+  "reason": "group: \"day_plan\" is the group of cards that Hey Computer builds itself; use another name"
+}

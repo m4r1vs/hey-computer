@@ -66,6 +66,8 @@ where
                         id: chunk.id,
                         delta: chunk.delta,
                         html: chunk.html,
+                        // The bridge of the macOS app alone makes them.
+                        segments: None,
                     });
                 }
             });
@@ -86,7 +88,9 @@ where
 
     fn into_sink(self: Arc<Self>) -> Arc<dyn Fn(StreamUiEvent) + Send + Sync> {
         Arc::new(move |event| match event {
-            StreamUiEvent::Chunk { id, delta, html } => self.push_chunk(id, delta, html),
+            StreamUiEvent::Chunk {
+                id, delta, html, ..
+            } => self.push_chunk(id, delta, html),
             ev @ (StreamUiEvent::Reset { .. }
             | StreamUiEvent::Done { .. }
             | StreamUiEvent::Error { .. }
@@ -113,6 +117,31 @@ pub fn spawn_attach_stream(
 ) -> Option<tokio::task::AbortHandle> {
     let sink = GlibChunkCoalescer::new(deliver).into_sink();
     spawn_attach_stream_with_sink(params, sink)
+}
+
+/// Follow the turn that a control of a card started.
+pub fn follow_started_turn(
+    turn: StartedTurn,
+    state_dir: Option<PathBuf>,
+    deliver: impl Fn(StreamUiEvent) + Send + Sync + 'static,
+) -> Option<tokio::task::AbortHandle> {
+    turn.follow(state_dir, GlibChunkCoalescer::new(deliver).into_sink())
+}
+
+pub fn send_card_action(
+    transport: Transport,
+    press: CardPress,
+    deliver: impl FnOnce(CardActionReply) + 'static,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    send_card_action_with_callback(transport, press, move |reply| {
+        let _ = tx.send(reply);
+    });
+    glib::MainContext::default().spawn_local(async move {
+        if let Ok(reply) = rx.await {
+            deliver(reply);
+        }
+    });
 }
 
 pub fn send_cancel_thread_with_transport(

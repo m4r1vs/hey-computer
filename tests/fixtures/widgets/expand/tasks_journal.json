@@ -1,0 +1,228 @@
+{
+  "about": "Tasks of a journal note, which the daemon ticks itself, beside dated tasks, which take a turn. The field adds a task to the note that the card names.",
+  "host": {
+    "add": "journal.add",
+    "dated.0": "task.tick",
+    "dated.1": "task.tick",
+    "journal.0": "journal.tick",
+    "journal.1": "journal.tick",
+    "journal.2": "journal.tick"
+  },
+  "input": {
+    "data": {
+      "datedTasks": [
+        {
+          "done": false,
+          "due": "Mon",
+          "id": "gt-481",
+          "text": "Renew the library card"
+        },
+        {
+          "done": true,
+          "due": "today",
+          "text": "Call the landlord"
+        }
+      ],
+      "journalPath": "Journal/2026-03-14.md",
+      "journalTasks": [
+        {
+          "done": true,
+          "tag": "work",
+          "text": "Send the offer to Brandt & Co"
+        },
+        {
+          "done": false,
+          "text": "Water the plants"
+        },
+        {
+          "done": false,
+          "tag": "#travel",
+          "text": "Book the train to Lund"
+        }
+      ]
+    },
+    "kind": "tasks_journal",
+    "title": "Tasks"
+  },
+  "input_snake": {
+    "dated_tasks": [
+      {
+        "done": false,
+        "due": "Mon",
+        "id": "gt-481",
+        "text": "Renew the library card"
+      },
+      {
+        "done": true,
+        "due": "today",
+        "text": "Call the landlord"
+      }
+    ],
+    "journal_path": "Journal/2026-03-14.md",
+    "journal_tasks": [
+      {
+        "done": true,
+        "tag": "work",
+        "text": "Send the offer to Brandt & Co"
+      },
+      {
+        "done": false,
+        "text": "Water the plants"
+      },
+      {
+        "done": false,
+        "tag": "#travel",
+        "text": "Book the train to Lund"
+      }
+    ]
+  },
+  "values": {
+    "add": "",
+    "dated.0": false,
+    "dated.1": true,
+    "journal.0": true,
+    "journal.1": false,
+    "journal.2": false
+  },
+  "vectors": [
+    {
+      "counts": [
+        "1/3 done",
+        "1/2 done"
+      ],
+      "values": {}
+    },
+    {
+      "counts": [
+        "2/3 done",
+        "0/2 done"
+      ],
+      "values": {
+        "dated.1": false,
+        "journal.1": true
+      }
+    },
+    {
+      "counts": [
+        "2/3 done",
+        "2/2 done"
+      ],
+      "values": {
+        "add": "Buy stamps",
+        "dated.0": true,
+        "journal.0": false,
+        "journal.1": true,
+        "journal.2": true
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "label": "done",
+                "of": "journal",
+                "type": "count"
+              },
+              {
+                "children": [
+                  {
+                    "action": {
+                      "id": "journal.tick",
+                      "type": "host"
+                    },
+                    "checked": true,
+                    "meta": "#work",
+                    "name": "journal.0",
+                    "title": "Send the offer to Brandt & Co",
+                    "type": "item"
+                  },
+                  {
+                    "action": {
+                      "id": "journal.tick",
+                      "type": "host"
+                    },
+                    "checked": false,
+                    "name": "journal.1",
+                    "title": "Water the plants",
+                    "type": "item"
+                  },
+                  {
+                    "action": {
+                      "id": "journal.tick",
+                      "type": "host"
+                    },
+                    "checked": false,
+                    "meta": "#travel",
+                    "name": "journal.2",
+                    "title": "Book the train to Lund",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              },
+              {
+                "action": {
+                  "id": "journal.add",
+                  "type": "host"
+                },
+                "label": "Quick add to Journal",
+                "name": "add",
+                "type": "field"
+              }
+            ],
+            "title": "Vault Daily Note",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "label": "done",
+                "of": "dated",
+                "type": "count"
+              },
+              {
+                "children": [
+                  {
+                    "action": {
+                      "id": "task.tick",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "checked": false,
+                    "meta": "Mon",
+                    "name": "dated.0",
+                    "title": "Renew the library card",
+                    "type": "item"
+                  },
+                  {
+                    "action": {
+                      "id": "task.tick",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "checked": true,
+                    "meta": "today",
+                    "name": "dated.1",
+                    "title": "Call the landlord",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              }
+            ],
+            "title": "Google Tasks",
+            "type": "section"
+          }
+        ],
+        "type": "grid"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Journal/2026-03-14.md",
+    "title": "Tasks"
+  }
+}

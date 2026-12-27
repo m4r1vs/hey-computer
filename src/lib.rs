@@ -27,13 +27,17 @@
 //! `notify_filter` triage of other programs' notifications,
 //! `keyring` the Secret Service watcher, `icons` tool icons, `attachments`
 //! `--file`/`--image` loading, `lines` bounded line reading, `debug` the hidden
-//! check commands, `config` the TOML configuration, `mock` a scripted agent
-//! for the tests.
+//! check commands, `config` the TOML configuration, `widget` the tree of a
+//! card that every host draws natively, `card_actions` what a control of a
+//! card does, `card_tools` the music and the lights among that, `mock` a
+//! scripted agent for the tests.
 
 pub mod acp;
 pub mod attachments;
 pub mod bridge;
 pub mod browser;
+mod card_actions;
+pub mod card_tools;
 pub mod cli;
 pub mod coding;
 pub mod conductor;
@@ -68,5 +72,6 @@ pub mod store;
 pub mod transport;
 pub mod viewer_bridge;
 pub mod viewer_core;
+pub mod widget;
 
 pub use hc_markdown::highlight;

@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import Security
 import UniformTypeIdentifiers
+import ViewerConversation
 import ViewerShared
 
 // MARK: - Navigation & UI Models (Consumed by Wave 3A SwiftUI Views)
@@ -222,13 +223,34 @@ public final class AppState {
     /// Streams that the prompt closed. Each is let go once the daemon has taken the request: before
     /// that, the request would be lost with it.
     private var streamsLeft: Set<String> = []
+    /// Counts the pages that were opened. What was asked for on one must not act on the next one.
+    private var pageNumber = 0
+    /// The turn whose thread is being loaded.
+    private var opening: UInt64?
+    /// How many asks of this page wait for the bridge to name their stream.
+    private var asksUnderWay = 0
+    /// The numbers of streams are those of this process of the bridge.
+    private var bridgeNumber: UInt64 = 0
+    /// Of pages that were left. They still say when their turn has ended.
+    private var streamsElsewhere: Set<String> = []
+    /// Which a reply has named as those of this page.
+    private var streamsHere: Set<String> = []
+    /// The daemon has their request. Before that, the bridge would drop it with the stream.
+    private var streamsBegun: Set<String> = []
+    /// The native view has loaded something that the web canvas does not have.
+    private var isCanvasBehind = false
     private var leavesNextStream = false
 
     /// Per-session 64-hex random token bound into `START_BRIDGE_JS` for authenticating `WKWebView` messages.
     public let ipcToken: String
 
     // Navigation & primary view state
-    public var selectedTab: SidebarTab = .threads
+    public var selectedTab: SidebarTab = .threads {
+        didSet { if selectedTab == .threads, takenWhileAway != nil { showTaken() } }
+    }
+    /// The running turn that took a prompt in while the user looked at another tab. It is loaded
+    /// when they come back, unless they open something else.
+    private var takenWhileAway: UInt64?
     public var sidebarVisible: Bool = false
     public var sidebarSelectionIndex: Int = 0
     public var canvasMode: CanvasMode = .empty
@@ -258,7 +280,15 @@ public final class AppState {
     // Live streaming state
     public var activeStreamId: String?
     public var isStreaming: Bool = false {
-        didSet { if !isStreaming { isAwaitingAnswer = false } }
+        didSet {
+            if !isStreaming { isAwaitingAnswer = false }
+            conversation?.isSending = isStreaming || isCardStarting
+        }
+    }
+    /// A card was used, and the turn that it starts is not there yet. What the composer sent now would
+    /// go before it.
+    var isCardStarting = false {
+        didSet { conversation?.isSending = isStreaming || isCardStarting }
     }
     /// The running turn has asked something and goes on only after an answer.
     public private(set) var isAwaitingAnswer: Bool = false
@@ -308,6 +338,13 @@ public final class AppState {
     private var bootTask: Task<Void, Never>?
     private var localStreamSeq: UInt64 = 0
 
+    /// The native view of the conversation, if it is switched on. See `NativeConversation`.
+    @ObservationIgnored private(set) var conversation: ConversationModel?
+    /// Whether it is what the window shows, instead of the web canvas.
+    public private(set) var showsNativeConversation = false
+    /// An event of the bridge goes to it with its stream, and not again with what the canvas gets.
+    @ObservationIgnored private var isHandlingBridgeEvent = false
+
     public init(
         bridge: BridgeClient = BridgeClient(),
         themeManager: ThemeManager = ThemeManager(),
@@ -329,7 +366,61 @@ public final class AppState {
             guard let self else { return }
             self.dispatchCanvasEvent("theme_changed", payload: themePayload)
             self.dispatchCanvasEvent("palette_changed", payload: palettePayload)
+            self.syncNativeLook()
         }
+        if NativeConversation.isOn, !isPrompt { startNativeConversation() }
+    }
+
+    private func startNativeConversation() {
+        let conversation = makeConversation()
+        conversation.onShownNatively = { [weak self] in self?.showNatively($0) }
+        conversation.view.onScroll = { [weak self] in self?.noteScroll(to: $0) }
+        conversation.isSending = isStreaming
+        self.conversation = conversation
+        syncNativeLook()
+    }
+
+    private func showNatively(_ isShown: Bool) {
+        showsNativeConversation = isShown
+        guard !isShown, isCanvasBehind, opening == nil, canvasMode == .thread, let turn = lastTurnId else { return }
+        isCanvasBehind = false
+        Task { await self.selectTurn(turn) }
+    }
+
+    /// Back to the web canvas is at once. The native view needs another bridge, if this one was started
+    /// without it. An answer that is on its way would break off, so then it comes with the next thread
+    /// that is opened.
+    func chooseNativeConversation(_ isOn: Bool) async {
+        NativeConversation.choose(isOn)
+        guard !isOn || !isStreaming, followNativeChoice() else { return }
+        // Neither view has what only the other one was told.
+        if canvasMode == .thread, let turn = lastTurnId { await selectTurn(turn) }
+    }
+
+    /// Whether anything had to change.
+    @discardableResult
+    private func followNativeChoice() -> Bool {
+        guard !isPrompt, NativeConversation.isOn != (conversation != nil) else { return false }
+        if NativeConversation.isOn {
+            startNativeConversation()
+        } else {
+            conversation = nil
+            showsNativeConversation = false
+            isCardStarting = false
+        }
+        return true
+    }
+
+    private func syncNativeLook() {
+        guard let conversation else { return }
+        conversation.setLook(pageLook, accent: Self.accent(of: themeManager.effectivePalette))
+        conversation.thinkingLabels = profileThinkingLabels
+        conversation.showsInfo = bootFlags.showTurnInfo
+    }
+
+    private func noteScroll(to y: CGFloat) {
+        lastScrollY = max(0, y)
+        scheduleResumeStateSave()
     }
 
     // MARK: - Cryptographic Token & Bridge JS
@@ -611,7 +702,9 @@ public final class AppState {
             default:
                 selectedTab = .threads
                 if let tid = resume.turnId, tid > 0 {
-                    await selectTurn(tid, scrollY: resume.scrollY > 0 ? resume.scrollY : nil)
+                    await selectTurn(
+                        tid, scrollY: resume.scrollY > 0 ? resume.scrollY : nil, place: NativeConversation.place(openedBy: tid)
+                    )
                 } else if let file = resume.file, !file.isEmpty {
                     let expanded = (file as NSString).expandingTildeInPath
                     if FileManager.default.fileExists(atPath: expanded) {
@@ -667,18 +760,46 @@ public final class AppState {
     }
 
     public func selectTurn(_ turnId: UInt64, scrollY: Double? = nil) async {
+        await selectTurn(turnId, scrollY: scrollY, place: nil)
+    }
+
+    private func selectTurn(_ turnId: UInt64, scrollY: Double?, place: ConversationView.Place?) async {
+        let page = turnPage()
+        opening = turnId
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if page == pageNumber {
+                isLoading = false
+                opening = nil
+            }
+        }
+        takenWhileAway = nil
         selectedTab = .threads
+        let before = selectedTurnId
         selectedTurnId = turnId
         standaloneMarkdown = nil
+        followNativeChoice()
 
         do {
+            if conversation != nil, await bridge.provideSegments() {
+                // Its streams have ended with it. The turns go on, and are attached to again.
+                streamingTurnId = nil
+                isStreaming = false
+            }
             let thread = try await bridge.send(
                 command: "load_thread",
                 fields: ["turn_id": .uint(turnId)],
                 as: ViewerThread.self
             )
+            // Something else was opened since.
+            guard page == pageNumber else { return }
+            // A turn of the page before can have begun meanwhile, and named itself.
+            selectedTurnId = turnId
+            if activeStreamId == nil {
+                streamingTurnId = nil
+                isStreaming = false
+            }
+            isCanvasBehind = false
             activeThread = thread
             canvasMode = .thread
             selectedProjectSlug = thread.projectSlug
@@ -694,11 +815,14 @@ public final class AppState {
                 if let scrollY {
                     payload["scrollY"] = .double(scrollY)
                 }
-                dispatchCanvasEvent("thread_loaded", payload: payload)
+                dispatchCanvasEvent("thread_loaded", payload: payload, place: place)
             }
+            opening = nil
 
-            // If this thread is currently active in the daemon, attach live stream automatically.
-            if let activeCid = thread.activeConversationId, activeCid > 0 {
+            if let conversation {
+                // It attaches itself, unless it follows the turn already.
+                if !conversation.follows(activeStreamId.flatMap(UInt64.init)) { await detachActiveStream() }
+            } else if let activeCid = thread.activeConversationId, activeCid > 0 {
                 await attachToConversation(activeCid)
             } else {
                 // Else the composer keeps acting on the thread that was open before.
@@ -706,11 +830,41 @@ public final class AppState {
             }
             await notifications.dismiss(DismissNotificationRequest(conversationId: thread.primaryConversationId, turnId: turnId))
         } catch {
+            guard page == pageNumber else { return }
+            // The page is still the one before.
+            selectedTurnId = before
             showToast("Failed to load turn #\(turnId): \(error.localizedDescription)", kind: .error)
         }
     }
 
+    /// For the native view, which knows better than the window when something is missing. The canvas
+    /// would lose the reader's place.
+    func reloadThread(at turnId: UInt64) async throws {
+        let thread = try await bridge.send(
+            command: "load_thread",
+            fields: ["turn_id": .uint(turnId)],
+            as: ViewerThread.self
+        )
+        // Then something else is needed by now. Two threads could come in the wrong order.
+        try Task.checkCancellation()
+        // Something else may have been opened since.
+        guard let conversation, conversation.isShownNatively, conversation.shows(turn: turnId) else { return }
+        activeThread = thread
+        isCanvasBehind = true
+        updateWindowTitle(thread.title)
+        conversation.receive("thread_loaded", ["thread": try AnyCodable.fromEncodable(thread)], stream: nil)
+    }
+
+    /// What sets the tab may be about to open something else, which goes first.
+    private func showTaken() {
+        Task {
+            guard selectedTab == .threads, let turn = takenWhileAway else { return }
+            await selectTurn(turn)
+        }
+    }
+
     public func openMarkdownFile(_ path: String) async {
+        takenWhileAway = nil
         isLoading = true
         defer { isLoading = false }
         do {
@@ -740,6 +894,11 @@ public final class AppState {
     }
 
     public func startNewThread(projectSlug: String? = nil, focusComposer: Bool = true) {
+        _ = turnPage()
+        opening = nil
+        isLoading = false
+        if let activeStreamId { streamsElsewhere.insert(activeStreamId) }
+        takenWhileAway = nil
         selectedTab = .threads
         selectedTurnId = nil
         activeThread = nil
@@ -776,11 +935,37 @@ public final class AppState {
     /// The last turn of the thread on screen, also when it failed or is still running. The loaded
     /// thread does not know of what was asked since, and a reply to an older turn is a branch that
     /// leaves out the later ones.
-    private var lastTurnId: UInt64? {
-        [activeThread?.latestTurnId, selectedTurnId, streamingTurnId].compactMap(\.self).max()
+    var lastTurnId: UInt64? {
+        if let opening { return opening }
+        return [activeThread?.latestTurnId, selectedTurnId, streamingTurnId].compactMap(\.self).max()
+    }
+
+    /// Another page. Its number tells a reply that was asked for on this one that it comes too late.
+    private func turnPage() -> Int {
+        pageNumber += 1
+        asksUnderWay = 0
+        streamsHere = []
+        return pageNumber
+    }
+
+    /// Whether a turn is of the conversation on screen, by its number, that of the conversation, or that
+    /// of the turn it replies to.
+    private func isOnPage(_ ids: UInt64?...) -> Bool {
+        let ids = ids.compactMap(\.self)
+        // What comes while a thread is loaded is sorted out when it is there.
+        guard !ids.isEmpty, opening == nil, asksUnderWay == 0 else { return true }
+        let own = (activeThread?.turns.map(\.turnId) ?? [])
+            + [activeThread?.primaryConversationId, activeConversationId, selectedTurnId, streamingTurnId]
+        return ids.contains { id in own.contains(id) || conversation?.shows(turn: id) ?? false }
+    }
+
+    private static func streamId(in data: AnyCodable?) -> String? {
+        let id = data?["streamId"] ?? data?["stream_id"]
+        return id?.uint64Value.map(String.init) ?? id?.stringValue
     }
 
     public func sendPrompt(interrupt: Bool = false) async {
+        guard !isCardStarting else { return }
         var trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { trimmed = askContext?.defaultPrompt ?? "" }
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
@@ -817,17 +1002,24 @@ public final class AppState {
         interrupt: Bool = false,
         newConversation: Bool = false,
         hidePrompt: Bool = false,
-        attachments: [String] = []
+        attachments: [String] = [],
+        page: Int? = nil
     ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
         localStreamSeq &+= 1
         let fallbackLocalId = "local-\(localStreamSeq)"
-        isStreaming = true
-        streamingTurnId = nil
-        stopsNextTurn = false
-        canvasMode = .thread
+        // What a card sends can be for a page that was left while the card waited.
+        let page = page ?? pageNumber
+        if page == pageNumber {
+            isStreaming = true
+            takenWhileAway = nil
+            streamingTurnId = nil
+            stopsNextTurn = false
+            canvasMode = .thread
+            asksUnderWay += 1
+        }
 
         let effectiveProfile = (profile ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedProfile: String? =
@@ -864,6 +1056,7 @@ public final class AppState {
 
         do {
             let data = try await bridge.send(command: "ask", fields: fields)
+            if page == pageNumber { asksUnderWay = max(0, asksUnderWay - 1) }
             if let sid = data?["streamId"]?.uint64Value.map(String.init) {
                 if leavesNextStream {
                     leavesNextStream = false
@@ -871,24 +1064,18 @@ public final class AppState {
                 }
                 if streamsLeft.contains(sid) { return }
             }
-            if let sidNum = data?["streamId"]?.uint64Value ?? data?["stream_id"]?.uint64Value {
-                activeStreamId = String(sidNum)
-            } else if let sidStr = data?["streamId"]?.stringValue ?? data?["stream_id"]?.stringValue {
-                activeStreamId = sidStr
+            if page != pageNumber {
+                guard let replyTo, !newConversation, opening == nil, isOnPage(replyTo) else { return leave(streamOf: data) }
+                // The same thread was opened again.
+                isStreaming = true
             }
-            if let tid = data?["turn_id"]?.uint64Value ?? data?["turnId"]?.uint64Value {
-                streamingTurnId = tid
-                selectedTurnId = tid
-            }
-            if let cid = data?["conversation_id"]?.uint64Value ?? data?["conversationId"]?.uint64Value {
-                activeConversationId = cid
-            }
+            claim(streamOf: data)
+            if let data { askStarted(data, showsTurn: false) }
 
             // Show optimistic card using the bridge's exact localId ("stream-<id>") so subsequent
             // stream_start / stream_chunk / stream_done events bind onto this card seamlessly.
-            if var optimistic = data?["optimisticTurn"]?.objectValue {
-                optimistic["optimistic"] = .bool(true)
-                dispatchCanvasEvent("stream_start", payload: optimistic)
+            if let optimistic = data?["optimisticTurn"]?.objectValue {
+                showOptimistic(optimistic)
             } else {
                 var optimisticPayload: [String: AnyCodable] = [
                     "optimistic": .bool(true),
@@ -909,6 +1096,8 @@ public final class AppState {
                 reportLost(error.localizedDescription)
                 return
             }
+            guard page == pageNumber else { return showToast(error.localizedDescription, kind: .error) }
+            asksUnderWay = max(0, asksUnderWay - 1)
             isStreaming = false
             activeStreamId = nil
             dispatchCanvasEvent("stream_error", payload: [
@@ -919,7 +1108,77 @@ public final class AppState {
         }
     }
 
+    /// What the bridge says when a turn is on its way, to `ask` and to a control of a card.
+    func askStarted(_ data: AnyCodable, showsTurn: Bool = true) {
+        if showsTurn, let conversation {
+            // The page can be another by now, and it can follow another turn: the composer goes on
+            // acting on that one.
+            let card = data["optimisticTurn"]?["conversationId"]?.uint64Value ?? data["conversationId"]?.uint64Value
+            guard let card, opening == nil, conversation.shows(turn: card) else { return leave(streamOf: data) }
+            claim(streamOf: data)
+            if conversation.liveStream != nil {
+                if let optimistic = data["optimisticTurn"]?.objectValue { showOptimistic(optimistic) }
+                return
+            }
+        }
+        if let sidNum = data["streamId"]?.uint64Value ?? data["stream_id"]?.uint64Value {
+            activeStreamId = String(sidNum)
+        } else if let sidStr = data["streamId"]?.stringValue ?? data["stream_id"]?.stringValue {
+            activeStreamId = sidStr
+        }
+        if let tid = data["turn_id"]?.uint64Value ?? data["turnId"]?.uint64Value {
+            streamingTurnId = tid
+            selectedTurnId = tid
+        }
+        if let cid = data["conversation_id"]?.uint64Value ?? data["conversationId"]?.uint64Value {
+            activeConversationId = cid
+        }
+        guard showsTurn else { return }
+        isStreaming = true
+        if let optimistic = data["optimisticTurn"]?.objectValue { showOptimistic(optimistic) }
+    }
+
+    private func claim(streamOf data: AnyCodable?) {
+        guard let sid = Self.streamId(in: data) else { return }
+        streamsElsewhere.remove(sid)
+        streamsHere.insert(sid)
+    }
+
+    private func leave(streamOf data: AnyCodable?) {
+        if let sid = Self.streamId(in: data) { leave(stream: sid) }
+    }
+
+    /// The turn goes on in the daemon. One that it does not have yet is let go of when it begins.
+    private func leave(stream sid: String) {
+        streamsElsewhere.insert(sid)
+        if streamsBegun.contains(sid) { letGo(ofStream: sid) }
+    }
+
+    /// Another process of the bridge, whose streams count from 1 again. What was asked of the one before
+    /// has failed already, and nothing more comes on its streams.
+    private func bridgeStarted(_ number: UInt64) {
+        let isFirst = bridgeNumber == 0
+        bridgeNumber = number
+        guard !isFirst else { return }
+        activeStreamId = nil
+        // Nothing here follows that turn any more. An ask can be what has started this process.
+        if asksUnderWay == 0 { isStreaming = false }
+        streamsElsewhere = []
+        streamsHere = []
+        streamsBegun = []
+        streamsLeft = []
+        conversation?.receive(.bridgeStarted, stream: nil)
+        Task { await self.refreshStatus() }
+    }
+
+    private func showOptimistic(_ turn: [String: AnyCodable]) {
+        var turn = turn
+        turn["optimistic"] = .bool(true)
+        dispatchCanvasEvent("stream_start", payload: turn)
+    }
+
     public func queuePrompt() async {
+        guard !isCardStarting else { return }
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -953,21 +1212,25 @@ public final class AppState {
     }
 
     public func attachToConversation(_ conversationId: UInt64) async {
+        // Best effort: thread may have completed right before attach.
+        try? await attach(to: conversationId)
+    }
+
+    func attach(to conversationId: UInt64) async throws {
         await detachActiveStream()
-        do {
-            let data = try await bridge.send(command: "attach", fields: [
-                "conversation_id": .uint(conversationId),
-            ])
-            activeConversationId = conversationId
-            if let sidNum = data?["streamId"]?.uint64Value ?? data?["stream_id"]?.uint64Value {
-                activeStreamId = String(sidNum)
-                isStreaming = true
-            } else if let sidStr = data?["streamId"]?.stringValue ?? data?["stream_id"]?.stringValue {
-                activeStreamId = sidStr
-                isStreaming = true
-            }
-        } catch {
-            // Best effort: thread may have completed right before attach.
+        let page = pageNumber
+        let data = try await bridge.send(command: "attach", fields: [
+            "conversation_id": .uint(conversationId),
+        ])
+        guard page == pageNumber else { return leave(streamOf: data) }
+        claim(streamOf: data)
+        activeConversationId = conversationId
+        if let sidNum = data?["streamId"]?.uint64Value ?? data?["stream_id"]?.uint64Value {
+            activeStreamId = String(sidNum)
+            isStreaming = true
+        } else if let sidStr = data?["streamId"]?.stringValue ?? data?["stream_id"]?.stringValue {
+            activeStreamId = sidStr
+            isStreaming = true
         }
     }
 
@@ -977,7 +1240,9 @@ public final class AppState {
         guard let sidStr = activeStreamId, let sid = UInt64(sidStr) else { return }
         activeStreamId = nil
         isStreaming = false
-        _ = try? await bridge.send(command: "detach", fields: ["stream_id": .uint(sid)])
+        conversation?.receive(.detached, stream: sid)
+        streamsElsewhere.insert(sidStr)
+        if streamsBegun.contains(sidStr) { await bridge.detach(stream: sid, of: bridgeNumber) }
     }
 
     /// Close the prompt's thread, which goes on in the daemon and ends in a notification. What was
@@ -1024,7 +1289,8 @@ public final class AppState {
 
     private func letGo(ofStream sid: String) {
         guard let number = UInt64(sid) else { return }
-        Task { _ = try? await bridge.send(command: "detach", fields: ["stream_id": .uint(number)]) }
+        let bridgeNumber = bridgeNumber
+        Task { await bridge.detach(stream: number, of: bridgeNumber) }
     }
 
     /// Stop the turn on screen, or the given conversation.
@@ -1064,11 +1330,7 @@ public final class AppState {
         guard !trimmed.isEmpty else { return }
 
         do {
-            _ = try await bridge.send(command: "answer_question", fields: [
-                "conversation_id": .uint(conversationId),
-                "answer": .string(trimmed),
-            ])
-            await notifications.dismiss(DismissNotificationRequest(conversationId: conversationId, turnId: nil))
+            try await sendAnswer(conversationId: conversationId, answer: trimmed)
         } catch {
             dispatchCanvasEvent("question_answer_error", payload: [
                 "conversationId": .uint(conversationId),
@@ -1076,6 +1338,14 @@ public final class AppState {
             ])
             showToast("Failed to send answer: \(error.localizedDescription)", kind: .error)
         }
+    }
+
+    func sendAnswer(conversationId: UInt64, answer: String) async throws {
+        _ = try await bridge.send(command: "answer_question", fields: [
+            "conversation_id": .uint(conversationId),
+            "answer": .string(answer),
+        ])
+        await notifications.dismiss(DismissNotificationRequest(conversationId: conversationId, turnId: nil))
     }
 
     // MARK: - Code Snippets & Widgets
@@ -1205,6 +1475,8 @@ public final class AppState {
         if let turnId = selectedTurnId ?? activeThread?.latestTurnId {
             fields["turn_id"] = .uint(turnId)
         }
+        // Another thread can be on screen when the reply comes.
+        let (page, last) = (pageNumber, lastTurnId)
 
         do {
             let res = try await bridge.send(command: "widget_action", fields: fields)
@@ -1238,9 +1510,10 @@ public final class AppState {
                 await sendPromptText(
                     followUpPrompt,
                     profile: profile,
-                    replyTo: lastTurnId,
-                    newConversation: lastTurnId == nil,
-                    hidePrompt: hide
+                    replyTo: last,
+                    newConversation: last == nil,
+                    hidePrompt: hide,
+                    page: page
                 )
             }
         } catch {
@@ -1627,6 +1900,15 @@ public final class AppState {
     // MARK: - Canvas Bridge Dispatch & Incoming WebView Messages
 
     public func dispatchCanvasEvent(_ type: String, payload: [String: AnyCodable] = [:]) {
+        dispatchCanvasEvent(type, payload: payload, place: nil)
+    }
+
+    private func dispatchCanvasEvent(_ type: String, payload: [String: AnyCodable], place: ConversationView.Place?) {
+        // The rest goes to the embedded canvases, as `CanvasBridgeRouter` has it.
+        let isElsewhere = type == "project_hub_loaded" || (type == "thread_loaded" && selectedTab == .schedules)
+        if let conversation, !isHandlingBridgeEvent, !isElsewhere {
+            conversation.receive(type, payload, stream: nil, place: place ?? Self.place(of: type, payload))
+        }
         var merged = payload
         merged["type"] = .string(type)
 
@@ -1636,6 +1918,12 @@ public final class AppState {
         } else {
             pendingCanvasEvents.append((type: type, payload: merged))
         }
+    }
+
+    private static func place(of type: String, _ payload: [String: AnyCodable]) -> ConversationView.Place? {
+        guard type == "thread_loaded" else { return nil }
+        if let y = payload["scrollY"]?.doubleValue { return .y(y) }
+        return payload["activeTurnId"]?.uint64Value.map { .turn($0) }
     }
 
     public func markCanvasReady() {
@@ -1862,7 +2150,7 @@ public final class AppState {
             }
 
         case "scroll_changed":
-            if let y = anyPayload["scrollY"]?.doubleValue ?? anyPayload["scroll_y"]?.doubleValue {
+            if !showsNativeConversation, let y = anyPayload["scrollY"]?.doubleValue ?? anyPayload["scroll_y"]?.doubleValue {
                 lastScrollY = max(0, y)
                 scheduleResumeStateSave()
             }
@@ -2130,6 +2418,8 @@ public final class AppState {
         guard eventLoopTask == nil else { return }
         eventLoopTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            let number = await self.bridge.follow { [weak self] in self?.bridgeStarted($0) }
+            if self.bridgeNumber == 0 { self.bridgeNumber = number }
             let stream = await self.bridge.eventStream()
             for await event in stream {
                 if Task.isCancelled { break }
@@ -2158,9 +2448,12 @@ public final class AppState {
         }
     }
 
-    private func handleBridgeEvent(_ ev: BridgeEvent) {
+    func handleBridgeEvent(_ ev: BridgeEvent) {
         let payloadDict = ev.data?.objectValue ?? [:]
+        guard ev.bridge == 0 || ev.bridge >= bridgeNumber else { return }
         if let sid = ev.streamId {
+            let begins = ["stream_start", "stream_snapshot"].contains(ev.event)
+            if begins { streamsBegun.insert(sid) }
             // The first event can come before the reply that names the stream.
             if leavesNextStream, sid != activeStreamId {
                 leavesNextStream = false
@@ -2174,8 +2467,27 @@ public final class AppState {
                 }
                 return
             }
+            // A turn that was asked for on a page before this one, and begins only now.
+            if begins, sid != activeStreamId, !streamsHere.contains(sid), !isOnPage(
+                payloadDict["conversationId"]?.uint64Value ?? payloadDict["conversation_id"]?.uint64Value,
+                payloadDict["turnId"]?.uint64Value ?? payloadDict["turn_id"]?.uint64Value
+            ) {
+                streamsElsewhere.insert(sid)
+            }
+            if streamsElsewhere.contains(sid) {
+                if begins { letGo(ofStream: sid) }
+                guard ["stream_done", "stream_error", "stream_attach_ended", "stream_taken"].contains(ev.event) else { return }
+                Task {
+                    await self.refreshStatus()
+                    await self.loadHistory(query: self.recallQuery)
+                }
+                return
+            }
         }
         noteProgress(of: ev.event, payload: payloadDict)
+        isHandlingBridgeEvent = true
+        defer { isHandlingBridgeEvent = false }
+        conversation?.receive(ev.event, payloadDict, stream: ev.streamId.flatMap(UInt64.init))
 
         switch ev.event {
         case "stream_snapshot":
@@ -2278,6 +2590,23 @@ public final class AppState {
             }
             Task { await self.refreshStatus() }
 
+        case "stream_taken":
+            // A running turn took the prompt in, and answers it on its own stream.
+            guard let sid = ev.streamId, sid == activeStreamId,
+                  let turn = payloadDict["takenBy"]?.uint64Value
+            else { break }
+            activeStreamId = nil
+            isStreaming = false
+            if let conversation, conversation.isShownNatively {
+                // It has the turn's stream, or attaches to it. The page may be another by now.
+                activeStreamId = conversation.liveStream.map(String.init)
+                isStreaming = activeStreamId != nil
+            } else if selectedTab != .threads {
+                takenWhileAway = turn
+            } else if canvasMode != .markdown {
+                Task { await self.selectTurn(turn) }
+            }
+
         case "stream_attach_ended":
             isStreaming = false
             activeStreamId = nil
@@ -2289,9 +2618,6 @@ public final class AppState {
 
         case "bridge_disconnected":
             status.daemonConnected = false
-
-        case "bridge_reconnected":
-            Task { await self.refreshStatus() }
 
         default:
             break
@@ -2334,6 +2660,7 @@ public final class AppState {
     }
 
     private func syncBootFlagsToCanvas() {
+        syncNativeLook()
         dispatchCanvasEvent("set_boot_flags", payload: bootFlagsPayload())
     }
 
@@ -2361,9 +2688,12 @@ public final class AppState {
             default: mode = "thread"
             }
 
+            let native = mode == "thread" && self.showsNativeConversation ? self.conversation?.view.readingPlace : nil
+            if self.conversation != nil { NativeConversation.save(native, openedBy: self.selectedTurnId) }
             var fields: [String: AnyCodable] = [
                 "view_mode": .string(mode),
-                "scroll_y": .double(self.lastScrollY),
+                // The canvas has other heights.
+                "scroll_y": .double(native == nil ? self.lastScrollY : 0),
             ]
             if let tid = self.selectedTurnId {
                 fields["turn_id"] = .uint(tid)

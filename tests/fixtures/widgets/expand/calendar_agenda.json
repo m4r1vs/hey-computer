@@ -1,0 +1,238 @@
+{
+  "about": "Three events. The second has an http link to its call, which is dropped while the event stays. The third is tentative and on the personal calendar.",
+  "host": {},
+  "input": {
+    "data": {
+      "conflictNote": "Design review overlaps the dentist by 15 minutes",
+      "events": [
+        {
+          "attendees": [
+            "Ada Lindqvist",
+            {
+              "name": "Tomas Brandt"
+            },
+            {
+              "email": "noor@example.org"
+            }
+          ],
+          "calendar": "work",
+          "end": "11:00",
+          "location": "Room Linde",
+          "meetUrl": "https://meet.example.org/design-review",
+          "start": "10:00",
+          "status": "confirmed",
+          "title": "Design review"
+        },
+        {
+          "calendar": "work",
+          "end": "14:00",
+          "meetUrl": "http://calls.example.org/supplier",
+          "start": "13:30",
+          "title": "Supplier call"
+        },
+        {
+          "calendar": "personal",
+          "end": "11:30",
+          "location": "Praxis am Markt",
+          "start": "10:45",
+          "status": "tentative",
+          "title": "Dentist",
+          "travelNote": "Leave by 10:20, 18 minutes by bike"
+        }
+      ],
+      "timezone": "Europe/Berlin"
+    },
+    "kind": "calendar_agenda",
+    "title": "Today"
+  },
+  "input_snake": {
+    "conflict_note": "Design review overlaps the dentist by 15 minutes",
+    "events": [
+      {
+        "attendees": [
+          "Ada Lindqvist",
+          {
+            "name": "Tomas Brandt"
+          },
+          {
+            "email": "noor@example.org"
+          }
+        ],
+        "calendar": "work",
+        "end": "11:00",
+        "location": "Room Linde",
+        "meet_url": "https://meet.example.org/design-review",
+        "start": "10:00",
+        "status": "confirmed",
+        "title": "Design review"
+      },
+      {
+        "calendar": "work",
+        "end": "14:00",
+        "meet_url": "http://calls.example.org/supplier",
+        "start": "13:30",
+        "title": "Supplier call"
+      },
+      {
+        "calendar": "personal",
+        "end": "11:30",
+        "location": "Praxis am Markt",
+        "start": "10:45",
+        "status": "tentative",
+        "title": "Dentist",
+        "travel_note": "Leave by 10:20, 18 minutes by bike"
+      }
+    ],
+    "timezone": "Europe/Berlin"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Propose a schedule adjustment to resolve this calendar conflict: \"Design review overlaps the dentist by 15 minutes\"",
+              "type": "prompt"
+            },
+            "label": "Resolve",
+            "name": "resolve",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "icon": "warning",
+        "title": "Design review overlaps the dentist by 15 minutes",
+        "tone": "warn",
+        "type": "item"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "action": {
+                      "type": "url",
+                      "url": "https://meet.example.org/design-review"
+                    },
+                    "icon": "video",
+                    "label": "Join",
+                    "name": "event.0.meet",
+                    "type": "button"
+                  },
+                  {
+                    "action": {
+                      "text": "Prepare a concise briefing and talking points for \"Design review\" at \"10:00–11:00\".",
+                      "type": "prompt"
+                    },
+                    "icon": "note",
+                    "label": "Prep brief",
+                    "name": "event.0.prep",
+                    "type": "button"
+                  },
+                  {
+                    "action": {
+                      "text": "Add a 15-minute transition buffer after \"Design review\" at \"11:00\" and check for conflicts.",
+                      "type": "prompt"
+                    },
+                    "icon": "clock",
+                    "label": "Add buffer",
+                    "name": "event.0.buffer",
+                    "type": "button"
+                  }
+                ],
+                "type": "row"
+              }
+            ],
+            "meta": "10:00–11:00",
+            "subtitle": "Work · Room Linde · Ada Lindqvist, Tomas Brandt, noor@example.org",
+            "title": "Design review",
+            "type": "item"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "action": {
+                      "text": "Prepare a concise briefing and talking points for \"Supplier call\" at \"13:30–14:00\".",
+                      "type": "prompt"
+                    },
+                    "icon": "note",
+                    "label": "Prep brief",
+                    "name": "event.1.prep",
+                    "type": "button"
+                  },
+                  {
+                    "action": {
+                      "text": "Add a 15-minute transition buffer after \"Supplier call\" at \"14:00\" and check for conflicts.",
+                      "type": "prompt"
+                    },
+                    "icon": "clock",
+                    "label": "Add buffer",
+                    "name": "event.1.buffer",
+                    "type": "button"
+                  }
+                ],
+                "type": "row"
+              }
+            ],
+            "meta": "13:30–14:00",
+            "subtitle": "Work",
+            "title": "Supplier call",
+            "type": "item"
+          },
+          {
+            "children": [
+              {
+                "text": "Tentative",
+                "tone": "warn",
+                "type": "badge"
+              },
+              {
+                "role": "note",
+                "text": "Leave by 10:20, 18 minutes by bike",
+                "type": "text"
+              },
+              {
+                "children": [
+                  {
+                    "action": {
+                      "text": "Prepare a concise briefing and talking points for \"Dentist\" at \"10:45–11:30\".",
+                      "type": "prompt"
+                    },
+                    "icon": "note",
+                    "label": "Prep brief",
+                    "name": "event.2.prep",
+                    "type": "button"
+                  },
+                  {
+                    "action": {
+                      "text": "Add a 15-minute transition buffer after \"Dentist\" at \"11:30\" and check for conflicts.",
+                      "type": "prompt"
+                    },
+                    "icon": "clock",
+                    "label": "Add buffer",
+                    "name": "event.2.buffer",
+                    "type": "button"
+                  }
+                ],
+                "type": "row"
+              }
+            ],
+            "meta": "10:45–11:30",
+            "subtitle": "Personal · Praxis am Markt",
+            "title": "Dentist",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Europe/Berlin",
+    "title": "Today"
+  }
+}

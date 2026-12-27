@@ -1,0 +1,13 @@
+{
+  "about": "A button that does nothing is not written. One whose action no longer applies exists only in a card that is done.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "later",
+        "label": "Later"
+      }
+    ]
+  },
+  "reason": "children[0]: a button needs an \"action\": one of prompt, compose, url and submit"
+}

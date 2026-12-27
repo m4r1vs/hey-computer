@@ -31,6 +31,7 @@ WIDTH, HEIGHT, DENSITY = 1440, 3120, 3.5
 # taller than the screen is therefore taken with fewer pixels per dp.
 TALL_WIDTH = 900
 SAVED_WIDTH = 1080
+FONT_SCALE = 0.9
 
 # Options: tap, type and settle as in ReferenceElements.kt; pull for a pull to refresh; tall for a view
 # that scrolls: the height in dp that shows all of it.
@@ -62,6 +63,8 @@ MAIN = {
     "thread-failed": {},
     "thread-dictation": {"tap": "Start dictation"},
     "thread-mic-error": {"tap": "Start dictation"},
+    "thread-brief": {"tall": 2700, "settle": 1500},
+    "thread-brief-activated": {"tall": 2700, "settle": 1500},
     "thread-markdown": {"tall": 1760, "settle": 1500},
     "setup": {"tall": 3400, "tap": "Test Connection|Renew Cert Now"},
     "setup-connecting": {},
@@ -82,6 +85,11 @@ OVERLAYS = {
     "overlay-question": {},
     "overlay-question-open": {},
     "overlay-answer": {},
+    "overlay-brief": {"settle": 1200},
+    "overlay-brief-activated": {"settle": 1200},
+    "overlay-album": {"settle": 1200},
+    "overlay-plan": {"settle": 1200},
+    "overlay-plan-running": {"settle": 1200},
     "overlay-done": {},
     "overlay-done-failed": {},
     "overlay-error": {},
@@ -90,6 +98,33 @@ OVERLAYS = {
     "overlay-permission": {},
     "overlay-download": {},
     "overlay-download-waiting": {},
+}
+# Cards of tests/fixtures/widgets. Extra options: flags for the extras of CardReferenceActivity.kt, width in dp
+# for a tablet, font for a font scale.
+CARDS = {
+    "card-lights": {"view": "hue_rooms", "tall": 1500},
+    "card-lights-tablet": {"view": "hue_rooms", "tall": 1000, "width": 840},
+    "card-lights-landscape": {"view": "hue_rooms", "tall": 411, "width": 891},
+    "card-lights-later": {"view": "hue_rooms", "tall": 1500, "flags": {"actions": False}},
+    "card-day-plan": {"view": "day_plan", "tall": 1900},
+    "card-day-plan-activated": {"view": "day_plan_activated", "tall": 1900},
+    "card-day-plan-large": {"view": "day_plan", "tall": 3600, "font": 2.0},
+    "card-day-plan-replaced": {"view": "day_plan", "tall": 1700, "flags": {"replaced": True}},
+    "card-day-plan-tablet": {"view": "day_plan", "tall": 1700, "width": 840},
+    "card-tasks": {"view": "tasks_journal", "tall": 900},
+    "card-tasks-large": {"view": "tasks_journal", "tall": 1500, "font": 2.0},
+    "card-triage": {"view": "dev_triage", "tall": 1200},
+    "card-triage-busy": {"view": "dev_triage", "tall": 1200, "flags": {"answering": True}},
+    "card-memory": {"view": "distill_diff", "tall": 1300},
+    "card-memory-done": {"view": "distill_diff_done", "tall": 1300},
+    "card-agenda": {"view": "calendar_agenda", "tall": 1000},
+    "card-agenda-large": {"view": "calendar_agenda", "tall": 1900, "font": 2.0},
+    "card-transit": {"view": "transit_board", "tall": 900},
+    "card-album": {"view": "album_of_the_day", "tall": 900},
+    "card-every": {"view": "every_element", "tall": 2300},
+    "card-every-large": {"view": "every_element", "tall": 3900, "font": 2.0},
+    "card-every-tablet": {"view": "every_element", "tall": 2100, "width": 840},
+    "card-done": {"view": "done", "tall": 420},
 }
 NOTIFICATIONS = [
     "notification-live",
@@ -121,7 +156,7 @@ def prepare_emulator() -> None:
     adb("root")
     adb("wait-for-device")
     shell(
-        "settings put system font_scale 0.9; "
+        f"settings put system font_scale {FONT_SCALE}; "
         "cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural; "
         f"pm grant {APP} android.permission.POST_NOTIFICATIONS"
     )
@@ -140,6 +175,13 @@ def prepare_emulator() -> None:
             # New colors make Android restart what is on the screen, some seconds later.
             time.sleep(15)
     set_screen(WIDTH, HEIGHT, DENSITY)
+
+
+def screen_of(options: dict) -> tuple[int, int, float]:
+    if "tall" not in options:
+        return WIDTH, HEIGHT, DENSITY
+    density = TALL_WIDTH / options["width"] if "width" in options else DENSITY * TALL_WIDTH / WIDTH
+    return TALL_WIDTH, round(options["tall"] * density), density
 
 
 def screenshot(name: str, mode: str, pool: ThreadPoolExecutor, crop: tuple[int, int] | None = None) -> None:
@@ -171,6 +213,8 @@ def capture(activity: str, name: str, options: dict, mode: str, pool: ThreadPool
             extras += f" --es {key} '{options[key]}'"
     if "settle" in options:
         extras += f" --ei settle {options['settle']}"
+    for flag, value in options.get("flags", {}).items():
+        extras += f" --ez {flag} {str(value).lower()}"
     pull = "sleep 1; input swipe 700 1000 700 2000 300; " if "pull" in options else ""
     state = shell(
         f"F=/data/data/{APP}/files/reference.json; rm -f $F; "
@@ -184,7 +228,7 @@ def capture(activity: str, name: str, options: dict, mode: str, pool: ThreadPool
         raise SystemExit(f"{name} was not on the screen: take it again")
     if mode == "light":
         nodes = json.loads(state)
-        density = DENSITY * TALL_WIDTH / WIDTH if "tall" in options else DENSITY
+        density = screen_of(options)[2]
         for node in nodes:
             node["dp"] = [value / density for value in node.pop("rect")]
         (OUT / f"{name}.json").write_text(json.dumps(nodes))
@@ -284,9 +328,10 @@ def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     views = [("ReferenceActivity", *view) for view in MAIN.items()]
     views += [("OverlayReferenceActivity", *view) for view in OVERLAYS.items()]
+    views += [("CardReferenceActivity", *view) for view in CARDS.items()]
     views = [view for view in views if not wanted or view[1] in wanted]
     # Changing the size takes seconds, so the tall ones come together.
-    views.sort(key=lambda view: view[2].get("tall", 0))
+    views.sort(key=lambda view: (view[2].get("font", FONT_SCALE), view[2].get("tall", 0), view[2].get("width", 0)))
     others = [name for name in OTHERS if not wanted or name in wanted]
     prepare_emulator()
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -302,14 +347,18 @@ def main() -> None:
                     capture_launcher_icon(mode, pool)
                 else:
                     capture_notification(name, mode, pool)
-            height = None
+            screen, font = screen_of({}), FONT_SCALE
             for activity, name, options in views:
-                if options.get("tall") != height:
-                    height = options["tall"]
-                    density = DENSITY * TALL_WIDTH / WIDTH
-                    set_screen(TALL_WIDTH, round(height * density), density)
+                if screen_of(options) != screen:
+                    screen = screen_of(options)
+                    set_screen(*screen)
+                if options.get("font", FONT_SCALE) != font:
+                    font = options["font"]
+                    shell(f"settings put system font_scale {font}")
+                    time.sleep(2)
                 capture(activity, name, options, mode, pool)
             set_screen(WIDTH, HEIGHT, DENSITY)
+            shell(f"settings put system font_scale {FONT_SCALE}")
     print(f"{len(views) + len(others)} views in {OUT}")
 
 

@@ -1,0 +1,640 @@
+{
+  "about": "A tree that Computer wrote, with every element and every action it may use. The code and the diff come back as colored lines.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "role": "lead",
+          "text": "Two nights, one talk, and a free Sunday morning.",
+          "type": "text"
+        },
+        {
+          "children": [
+            {
+              "label": "packed",
+              "of": "pack",
+              "type": "count"
+            },
+            {
+              "label": "Bag",
+              "max": 3,
+              "type": "progress",
+              "value": 1
+            },
+            {
+              "children": [
+                {
+                  "checked": true,
+                  "icon": "check",
+                  "name": "pack.0",
+                  "title": "Passport",
+                  "type": "item"
+                },
+                {
+                  "checked": false,
+                  "name": "pack.1",
+                  "subtitle": "The short cable",
+                  "title": "Laptop charger",
+                  "type": "item"
+                },
+                {
+                  "action": {
+                    "text": "Remind me tonight to export the slides for Lund.",
+                    "type": "prompt"
+                  },
+                  "checked": false,
+                  "children": [
+                    {
+                      "icon": "warning",
+                      "text": "not exported",
+                      "tone": "warn",
+                      "type": "badge"
+                    }
+                  ],
+                  "meta": "v3",
+                  "name": "pack.2",
+                  "title": "Slides",
+                  "tone": "warn",
+                  "type": "item"
+                }
+              ],
+              "type": "list"
+            }
+          ],
+          "title": "Packing",
+          "type": "section"
+        },
+        {
+          "type": "divider"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "icon": "train",
+                  "meta": "09:12",
+                  "subtitle": "Copenhagen to Lund",
+                  "title": "Øresundståg 1042",
+                  "type": "item",
+                  "url": "https://rail.example.org/1042"
+                },
+                {
+                  "icon": "place",
+                  "subtitle": "Check-in from 15:00",
+                  "title": "Hotel Kungsgatan",
+                  "type": "item"
+                }
+              ],
+              "type": "grid"
+            },
+            {
+              "alt": "The station building in Lund",
+              "aspect": "wide",
+              "type": "image",
+              "url": "https://img.example.org/lund-station.jpg"
+            },
+            {
+              "children": [
+                {
+                  "role": "note",
+                  "text": "Bus 171 leaves from the same square every 20 minutes.",
+                  "type": "text"
+                },
+                {
+                  "role": "quote",
+                  "text": "Tickets are valid on both.",
+                  "tone": "accent",
+                  "type": "text"
+                }
+              ],
+              "open": true,
+              "title": "If the train is cancelled",
+              "type": "disclosure"
+            }
+          ],
+          "title": "Getting there",
+          "type": "section"
+        },
+        {
+          "children": [
+            {
+              "lang": "rust",
+              "text": "fn main() {\n    let rows = export(\"march\"); // 42\n    println!(\"{}\", rows.len());\n}",
+              "type": "code"
+            },
+            {
+              "after": "timeout = 45\nretries = 2",
+              "before": "timeout = 30",
+              "lang": "toml",
+              "type": "diff"
+            },
+            {
+              "checked": true,
+              "label": "Speaker notes",
+              "name": "notes",
+              "type": "toggle"
+            },
+            {
+              "label": "Length",
+              "max": 40,
+              "min": 10,
+              "name": "minutes",
+              "step": 5,
+              "type": "slider",
+              "unit": "min",
+              "value": 25
+            },
+            {
+              "children": [
+                {
+                  "label": "Window",
+                  "type": "option",
+                  "value": "window"
+                },
+                {
+                  "label": "Aisle",
+                  "type": "option",
+                  "value": "aisle"
+                }
+              ],
+              "label": "Seat",
+              "name": "seat",
+              "type": "choice",
+              "value": "window"
+            },
+            {
+              "label": "Anything else",
+              "name": "remark",
+              "type": "field",
+              "value": "Vegetarian"
+            },
+            {
+              "children": [
+                {
+                  "action": {
+                    "text": "Book the trip to Lund with these choices.",
+                    "type": "submit"
+                  },
+                  "icon": "check",
+                  "label": "Book it",
+                  "name": "book",
+                  "tone": "accent",
+                  "type": "button"
+                },
+                {
+                  "action": {
+                    "text": "What will the weather be in Lund this weekend?",
+                    "type": "prompt"
+                  },
+                  "label": "Weather",
+                  "name": "weather",
+                  "type": "button"
+                },
+                {
+                  "action": {
+                    "text": "For the Lund trip, change the hotel to",
+                    "type": "compose"
+                  },
+                  "label": "Change something",
+                  "name": "ask",
+                  "type": "button"
+                },
+                {
+                  "action": {
+                    "type": "url",
+                    "url": "https://maps.example.org/lund"
+                  },
+                  "icon": "link",
+                  "label": "Map",
+                  "name": "map",
+                  "type": "button"
+                }
+              ],
+              "type": "row"
+            }
+          ],
+          "title": "The talk",
+          "type": "section"
+        }
+      ],
+      "group": "trip_lund",
+      "subtitle": "14 to 16 March"
+    },
+    "kind": "card",
+    "title": "Trip to Lund"
+  },
+  "values": {
+    "minutes": 25,
+    "notes": true,
+    "pack.0": true,
+    "pack.1": false,
+    "pack.2": false,
+    "remark": "Vegetarian",
+    "seat": "window"
+  },
+  "vectors": [
+    {
+      "counts": [
+        "1/3 packed"
+      ],
+      "values": {}
+    },
+    {
+      "counts": [
+        "3/3 packed"
+      ],
+      "values": {
+        "minutes": 40,
+        "notes": false,
+        "pack.1": true,
+        "pack.2": true,
+        "remark": "",
+        "seat": "aisle"
+      }
+    },
+    {
+      "counts": [
+        "0/3 packed"
+      ],
+      "values": {
+        "pack.0": false
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "role": "lead",
+        "text": "Two nights, one talk, and a free Sunday morning.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "label": "packed",
+            "of": "pack",
+            "type": "count"
+          },
+          {
+            "label": "Bag",
+            "max": 3,
+            "type": "progress",
+            "value": 1
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "icon": "check",
+                "name": "pack.0",
+                "title": "Passport",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "name": "pack.1",
+                "subtitle": "The short cable",
+                "title": "Laptop charger",
+                "type": "item"
+              },
+              {
+                "action": {
+                  "text": "Remind me tonight to export the slides for Lund.",
+                  "type": "prompt"
+                },
+                "checked": false,
+                "children": [
+                  {
+                    "icon": "warning",
+                    "text": "not exported",
+                    "tone": "warn",
+                    "type": "badge"
+                  }
+                ],
+                "meta": "v3",
+                "name": "pack.2",
+                "title": "Slides",
+                "tone": "warn",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Packing",
+        "type": "section"
+      },
+      {
+        "type": "divider"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "train",
+                "meta": "09:12",
+                "subtitle": "Copenhagen to Lund",
+                "title": "Øresundståg 1042",
+                "type": "item",
+                "url": "https://rail.example.org/1042"
+              },
+              {
+                "icon": "place",
+                "subtitle": "Check-in from 15:00",
+                "title": "Hotel Kungsgatan",
+                "type": "item"
+              }
+            ],
+            "type": "grid"
+          },
+          {
+            "alt": "The station building in Lund",
+            "aspect": "wide",
+            "type": "image",
+            "url": "https://img.example.org/lund-station.jpg"
+          },
+          {
+            "children": [
+              {
+                "role": "note",
+                "text": "Bus 171 leaves from the same square every 20 minutes.",
+                "type": "text"
+              },
+              {
+                "role": "quote",
+                "text": "Tickets are valid on both.",
+                "tone": "accent",
+                "type": "text"
+              }
+            ],
+            "open": true,
+            "title": "If the train is cancelled",
+            "type": "disclosure"
+          }
+        ],
+        "title": "Getting there",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "lang": "rust",
+            "lines": [
+              [
+                {
+                  "text": "fn",
+                  "token": "kw"
+                },
+                {
+                  "text": " ",
+                  "token": "fg"
+                },
+                {
+                  "text": "main",
+                  "token": "fn"
+                },
+                {
+                  "text": "() {",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "    ",
+                  "token": "fg"
+                },
+                {
+                  "text": "let",
+                  "token": "kw"
+                },
+                {
+                  "text": " rows ",
+                  "token": "fg"
+                },
+                {
+                  "text": "=",
+                  "token": "op"
+                },
+                {
+                  "text": " ",
+                  "token": "fg"
+                },
+                {
+                  "text": "export",
+                  "token": "fn"
+                },
+                {
+                  "text": "(",
+                  "token": "fg"
+                },
+                {
+                  "text": "\"march\"",
+                  "token": "str"
+                },
+                {
+                  "text": "); ",
+                  "token": "fg"
+                },
+                {
+                  "text": "// 42",
+                  "token": "comment"
+                }
+              ],
+              [
+                {
+                  "text": "    ",
+                  "token": "fg"
+                },
+                {
+                  "text": "println!",
+                  "token": "meta"
+                },
+                {
+                  "text": "(",
+                  "token": "fg"
+                },
+                {
+                  "text": "\"{}\"",
+                  "token": "str"
+                },
+                {
+                  "text": ", rows",
+                  "token": "fg"
+                },
+                {
+                  "text": ".",
+                  "token": "op"
+                },
+                {
+                  "text": "len",
+                  "token": "fn"
+                },
+                {
+                  "text": "());",
+                  "token": "fg"
+                }
+              ],
+              [
+                {
+                  "text": "}",
+                  "token": "fg"
+                }
+              ]
+            ],
+            "type": "code"
+          },
+          {
+            "lang": "toml",
+            "lines": [
+              {
+                "op": "del",
+                "runs": [
+                  {
+                    "text": "timeout",
+                    "token": "entity"
+                  },
+                  {
+                    "text": " = ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "30",
+                    "token": "num"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "timeout",
+                    "token": "entity"
+                  },
+                  {
+                    "text": " = ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "45",
+                    "token": "num"
+                  }
+                ]
+              },
+              {
+                "op": "add",
+                "runs": [
+                  {
+                    "text": "retries",
+                    "token": "entity"
+                  },
+                  {
+                    "text": " = ",
+                    "token": "fg"
+                  },
+                  {
+                    "text": "2",
+                    "token": "num"
+                  }
+                ]
+              }
+            ],
+            "type": "diff"
+          },
+          {
+            "checked": true,
+            "label": "Speaker notes",
+            "name": "notes",
+            "type": "toggle"
+          },
+          {
+            "label": "Length",
+            "max": 40,
+            "min": 10,
+            "name": "minutes",
+            "step": 5,
+            "type": "slider",
+            "unit": "min",
+            "value": 25
+          },
+          {
+            "children": [
+              {
+                "label": "Window",
+                "type": "option",
+                "value": "window"
+              },
+              {
+                "label": "Aisle",
+                "type": "option",
+                "value": "aisle"
+              }
+            ],
+            "label": "Seat",
+            "name": "seat",
+            "type": "choice",
+            "value": "window"
+          },
+          {
+            "label": "Anything else",
+            "name": "remark",
+            "type": "field",
+            "value": "Vegetarian"
+          },
+          {
+            "children": [
+              {
+                "action": {
+                  "text": "Book the trip to Lund with these choices.",
+                  "type": "submit"
+                },
+                "icon": "check",
+                "label": "Book it",
+                "name": "book",
+                "tone": "accent",
+                "type": "button"
+              },
+              {
+                "action": {
+                  "text": "What will the weather be in Lund this weekend?",
+                  "type": "prompt"
+                },
+                "label": "Weather",
+                "name": "weather",
+                "type": "button"
+              },
+              {
+                "action": {
+                  "text": "For the Lund trip, change the hotel to",
+                  "type": "compose"
+                },
+                "label": "Change something",
+                "name": "ask",
+                "type": "button"
+              },
+              {
+                "action": {
+                  "type": "url",
+                  "url": "https://maps.example.org/lund"
+                },
+                "icon": "link",
+                "label": "Map",
+                "name": "map",
+                "type": "button"
+              }
+            ],
+            "type": "row"
+          }
+        ],
+        "title": "The talk",
+        "type": "section"
+      }
+    ],
+    "group": "trip_lund",
+    "state": "active",
+    "subtitle": "14 to 16 March",
+    "title": "Trip to Lund"
+  }
+}

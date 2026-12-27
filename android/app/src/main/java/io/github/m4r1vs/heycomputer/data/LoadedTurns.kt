@@ -3,6 +3,8 @@ package io.github.m4r1vs.heycomputer.data
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.TurnWidget
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 
 /** The last turns of a conversation, oldest first. [hasMore] means that the server has older ones. */
 data class LoadedTurns(
@@ -29,6 +31,7 @@ data class LoadedTurns(
             createdAtMs = turn.startedAtMs,
             request = turn.promptText,
             answer = turn.streamedMarkdown,
+            widgets = turn.widgets,
             statusNotes = turn.statusNotes,
         )
         return copy(interrupted = interrupted.filterNot { it.id == id } + record)
@@ -48,10 +51,24 @@ data class LoadedTurns(
         return if (older.isEmpty()) fresh else copy(turns = older + page.turns)
     }
 
+    /** After the daemon has changed cards of turns that are loaded already. */
+    fun withCards(changed: List<TurnWidget>): LoadedTurns {
+        fun List<TurnRecord>.changed() = map { it.copy(widgets = it.widgets.withCards(it.id, changed)) }
+        return copy(turns = turns.changed(), interrupted = interrupted.changed())
+    }
+
     /** [page] holds the turns before the first one of these. */
     fun withOlder(page: LoadedTurns): LoadedTurns = copy(turns = page.turns + turns, hasMore = page.hasMore)
 
     companion object {
         const val PAGE_SIZE = 20L
     }
+}
+
+/** The widgets of the turn [turnId], with those of [changed] in the place of the ones they replace. */
+internal fun List<WidgetSpec>.withCards(turnId: Long?, changed: List<TurnWidget>): List<WidgetSpec> = map { widget ->
+    changed.lastOrNull { it.turnId == turnId && it.widget.id == widget.id }?.widget
+        // The daemon names a slot only when it sends the turn.
+        ?.let { it.copy(slot = it.slot ?: widget.slot) }
+        ?: widget
 }

@@ -1,0 +1,21 @@
+{
+  "about": "The lines of code are computed, not supplied.",
+  "tree": {
+    "children": [
+      {
+        "type": "code",
+        "lang": "rust",
+        "text": "fn main() {}",
+        "lines": [
+          [
+            {
+              "token": "kw",
+              "text": "fn"
+            }
+          ]
+        ]
+      }
+    ]
+  },
+  "reason": "children[0]: \"lines\" is worked out for you; give the code as \"text\""
+}

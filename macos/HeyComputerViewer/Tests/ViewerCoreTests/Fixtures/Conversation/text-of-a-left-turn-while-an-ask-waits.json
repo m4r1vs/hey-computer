@@ -1,0 +1,87 @@
+{
+  "divergence": "canvas.js gives the text and the id of turn 58 to the ask that has no id yet.",
+  "events": [
+    {"type": "thread_loaded", "thread": {"id": "thread-12", "title": "Trains to Hamburg", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "turns": [
+      {"id": "12", "turnId": 12, "conversationId": 12, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "badge": "default", "profile": "", "lane": "thread", "origin": "typed", "status": "completed", "createdAt": "2026-03-02 09:14", "wordCount": 3, "markdown": "Two before noon.", "html": "<p>Two before noon.</p>"},
+      {"id": "57", "turnId": 57, "conversationId": 12, "prompt": "And tomorrow?", "hidePrompt": false, "badge": "default", "profile": "", "lane": "thread", "origin": "typed", "status": "completed", "createdAt": "2026-03-02 09:20", "wordCount": 2, "markdown": "Three more.", "html": "<p>Three more.</p>"}
+    ]}, "activatedDayPlanDates": [], "activeTurnId": 57},
+    {"type": "stream_start", "optimistic": true, "id": "stream-7", "localId": "stream-7", "conversationId": 57, "prompt": "And on Sunday?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
+    {"type": "stream_start", "id": 58, "turnId": 58, "prompt": "And on Sunday?", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-7", "conversationId": 57},
+    {"type": "stream_chunk", "id": 58, "turnId": 58, "chunk": "One at ", "delta": "One at ", "html": "<p>One at</p>"},
+    {"type": "stream_start", "optimistic": true, "id": "stream-8", "localId": "stream-8", "conversationId": 58, "prompt": "No, on Saturday.", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
+    {"type": "stream_chunk", "id": 58, "turnId": 58, "chunk": "10:04.", "delta": "10:04.", "html": "<p>One at 10:04.</p>"}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 12,
+          "createdAt": "2026-03-02 09:14",
+          "html": "<p>Two before noon.</p>",
+          "id": "12",
+          "markdown": "Two before noon.",
+          "origin": "typed",
+          "prompt": "Which trains leave for Hamburg today?",
+          "status": "completed",
+          "turnId": 12,
+          "wordCount": 3
+        }
+      },
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 12,
+          "createdAt": "2026-03-02 09:20",
+          "html": "<p>Three more.</p>",
+          "id": "57",
+          "markdown": "Three more.",
+          "origin": "typed",
+          "prompt": "And tomorrow?",
+          "status": "completed",
+          "turnId": 57,
+          "wordCount": 2
+        }
+      },
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 57,
+          "createdAt": "2026-03-02 09:31",
+          "html": "<p>One at 10:04.</p>",
+          "id": "58",
+          "localId": "stream-7",
+          "markdown": "One at 10:04.",
+          "origin": "typed",
+          "prompt": "And on Sunday?",
+          "status": "running",
+          "turnId": 58
+        }
+      },
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 58,
+          "createdAt": "2026-03-02 09:31",
+          "id": "stream-8",
+          "localId": "stream-8",
+          "origin": "typed",
+          "prompt": "No, on Saturday.",
+          "status": "running"
+        }
+      }
+    ],
+    "live": {
+      "conversationId": 58,
+      "item": 3,
+      "label": "Thinking…"
+    },
+    "thread": {
+      "activeConversationId": 58,
+      "badge": "default",
+      "createdAt": "2026-03-02 09:14",
+      "id": "thread-12",
+      "title": "Trains to Hamburg"
+    }
+  }
+}

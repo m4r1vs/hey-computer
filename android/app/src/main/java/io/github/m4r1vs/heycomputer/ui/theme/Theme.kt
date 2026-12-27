@@ -39,6 +39,11 @@ val successColor: Color
     @Composable get() =
         if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFF81C784) else Color(0xFF2E7D32)
 
+/** Nor one for "look at this". Fixed, so that it stays amber beside every wallpaper. */
+val warningColor: Color
+    @Composable get() =
+        if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFFFFB74D) else Color(0xFF8A5000)
+
 @Composable
 fun HeyComputerTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),

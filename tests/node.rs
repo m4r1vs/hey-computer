@@ -114,6 +114,8 @@ impl MockPlatform {
                     file_read: true,
                     file_write: true,
                     agent: true,
+                    play_album: true,
+                    lights: true,
                 },
             }),
             ambient: Mutex::new(ambient.map(str::to_string)),
@@ -2429,6 +2431,8 @@ async fn host_node_compat_proxy_never_reads_stale_local_history_db() {
                 origin_host: None,
                 origin_platform: None,
                 origin_location: None,
+                started_by_action: None,
+                asked_by_person: false,
             });
             local_store.mark_running(
                 id,
@@ -2631,6 +2635,8 @@ async fn mobile_ws_role_enforcement_and_desktop_isolation() {
                 file_read: true,
                 file_write: true,
                 agent: true,
+                play_album: true,
+                lights: true,
             },
         },
     };
@@ -6957,31 +6963,35 @@ async fn the_text_before_a_wait_is_the_answer_when_nothing_follows() {
 
 /// Lets a turn wait as often as a turn may, each time for a task that its
 /// last step started, and then lets the model want one wait more. The model
-/// says `first` before the first wait and `last` before the one that it does
-/// not get. Returns the rig, the turn and what its client saw of it.
+/// does `first` before the first wait and says `last` before the one that it
+/// does not get. Returns the rig, the turn and what its client saw of it.
 async fn waits_once_too_often(
-    first: Option<&str>,
+    first: Option<serde_json::Value>,
     last: Option<&str>,
 ) -> (HostAskRig, u64, TurnSeen) {
     let yield_now = serde_json::json!({ "max_wait_secs": 0 });
     let name = |n: usize| format!("c{n:02}");
-    // A step that says `said`, starts the task `n` and ends with the token.
-    let step = |n: usize, said: Option<&str>| {
+    // A step that does `before`, starts the task `n` and ends with the token.
+    let step = |n: usize, before: Option<serde_json::Value>| {
         let mut steps = vec![
             host_ask_step(&format!("task {}", name(n)), yield_now.clone(), false),
             serde_json::json!({"chunk": "WAIT_HOST"}),
         ];
-        if let Some(text) = said {
-            steps.insert(0, serde_json::json!({ "chunk": text }));
+        if let Some(before) = before {
+            steps.insert(0, before);
         }
         serde_json::json!(steps)
     };
+    let last = last.map(|text| serde_json::json!({ "chunk": text }));
     // The last task never ends, so it still runs when the turn does.
     let mut node_turns = gated_task(&name(17)).to_vec();
     let mut server_turns = Vec::new();
     for n in 1..=16 {
         node_turns.extend(gated_task(&name(n)));
-        server_turns.push(on_result(&name(n), step(n + 1, last.filter(|_| n == 16))));
+        server_turns.push(on_result(
+            &name(n),
+            step(n + 1, last.clone().filter(|_| n == 16)),
+        ));
     }
     server_turns.push(serde_json::json!({ "match": "wait often", "steps": step(1, first) }));
     let rig = HostAskRig::start(server_turns, node_turns).await;
@@ -7040,7 +7050,8 @@ async fn a_turn_that_may_not_wait_again_says_so_in_its_answer() {
 #[tokio::test]
 async fn a_turn_that_may_not_wait_again_answers_with_the_text_it_has() {
     let plan = long_text("my plan");
-    let (rig, turn_id, seen) = waits_once_too_often(Some(&plan), None).await;
+    let (rig, turn_id, seen) =
+        waits_once_too_often(Some(serde_json::json!({ "chunk": plan })), None).await;
     assert_eq!(
         seen.answer(),
         format!("{plan}\n\n{NO_MORE_WAITS}\n\n{TASK_CANCELLED}")
@@ -7049,6 +7060,67 @@ async fn a_turn_that_may_not_wait_again_answers_with_the_text_it_has() {
     let row = finished_row(&rig, turn_id).await;
     assert_eq!(row.status, store::TurnStatus::Completed);
     assert_eq!(row.answer, seen.answer());
+
+    rig.stop().await;
+}
+
+/// A step of the server's mock agent that shows a card.
+fn shows_card(id: &str) -> serde_json::Value {
+    serde_json::json!({"permission": {
+        "server": "mcp-ui",
+        "command": "show_widget",
+        "arguments": {
+            "id": id, "kind": "calendar_agenda", "title": "Today", "data": {"events": []}
+        }
+    }})
+}
+
+/// A card is as good as text: the turn that shows one, waits as often as it
+/// may and wants to once more answers with the card and does not fail.
+#[tokio::test]
+async fn a_turn_that_may_not_wait_again_answers_with_the_card_it_has() {
+    let (rig, turn_id, seen) = waits_once_too_often(Some(shows_card("agenda")), None).await;
+    assert_eq!(
+        seen.answer(),
+        format!("{NO_MORE_WAITS}\n\n{TASK_CANCELLED}")
+    );
+    let row = finished_row(&rig, turn_id).await;
+    assert_eq!(row.status, store::TurnStatus::Completed);
+    let cards: Vec<&str> = row.widgets.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(cards, ["agenda"]);
+
+    rig.stop().await;
+}
+
+/// A card before a wait for a host task: the turn waits, and the card is in
+/// the answer with what the model says about the result.
+#[tokio::test]
+async fn a_card_before_a_wait_for_a_host_task_is_in_the_answer() {
+    let rig = HostAskRig::start(
+        vec![
+            on_result("slow", serde_json::json!([{"chunk": "The host is done."}])),
+            serde_json::json!({
+                "match": "show first",
+                "steps": [
+                    shows_card("agenda"),
+                    host_ask_step("task slow", serde_json::json!({ "max_wait_secs": 0 }), false),
+                    {"chunk": "WAIT_HOST"}
+                ]
+            }),
+        ],
+        gated_task("slow").to_vec(),
+    )
+    .await;
+    let (turn_id, mut client) = rig.ask("show first").await;
+    rig.wait_parked(turn_id, "Waiting for node-a…").await;
+    rig.open("slow").await;
+    let seen = turn_end(&mut client).await;
+    assert_eq!(seen.answer(), "The host is done.");
+    let row = finished_row(&rig, turn_id).await;
+    let cards: Vec<&str> = row.widgets.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(cards, ["agenda"]);
+    let log = rig.server_log();
+    assert!(log.contains("Do not show them again"), "{log}");
 
     rig.stop().await;
 }
@@ -8870,4 +8942,141 @@ async fn a_host_result_survives_a_silent_link() {
     assert!(block.contains("status=\"completed\""), "{block}");
     assert!(block.contains("RESULT_CANARY slow"), "{block}");
     rig.stop().await;
+}
+
+/// The whole way of "Play on Spotify": the daemon looks the album up in the
+/// card that it stored, and the workstation runs the program.
+#[tokio::test]
+async fn the_button_of_an_album_card_plays_on_a_workstation() {
+    use hey_computer::protocol::WidgetActionOutcome as Outcome;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ALBUM: &str = "4aawyAB9vmqN3uQ7FjRGTy";
+    let script = serde_json::json!({"turns": [], "default": [
+        {"permission": {"server": "mcp-ui", "command": "show_widget", "arguments": {
+            "id": "album", "kind": "album_of_the_day", "title": "Album",
+            "data": {"artist": "A", "album": "B", "spotifyId": ALBUM}
+        }}},
+        {"chunk": "Listen to this."}
+    ]})
+    .to_string();
+    let srv = ServerHarness::start_with_script_and_config(&script, |_| {}).await;
+    let phone_cert = srv.dir.join("phone-pki");
+    srv.enroll("phone", DeviceRole::Mobile, &phone_cert).await;
+    let phone = RemoteClient::new(&srv.api_url, &phone_cert, Some(&srv.server_ca_cert)).unwrap();
+    let node_cert = srv.dir.join("node-pki");
+    let node_id = srv
+        .enroll("workstation-1", DeviceRole::HostNode, &node_cert)
+        .await;
+
+    let mut ask = ipc::Client::send(
+        &srv.socket,
+        &serde_json::from_value(serde_json::json!({
+            "type": "ask", "text": "the album", "wait": true, "new": true
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (turn_id, card) = loop {
+        match ask.next(Some(Duration::from_secs(20))).await.unwrap() {
+            Reply::Answer {
+                id, mut widgets, ..
+            } => break (id, widgets.remove(0)),
+            Reply::Accepted { .. } | Reply::Progress { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    let press = |action_id: &str| Request::WidgetAction {
+        turn_id,
+        widget_id: card.id.clone(),
+        rev: card.rev.clone().unwrap(),
+        control: "play".to_string(),
+        values: Default::default(),
+        action_id: action_id.to_string(),
+    };
+    let result = |reply: Reply| match reply {
+        Reply::WidgetActionResult {
+            outcome,
+            message,
+            repeated,
+            started_turn: None,
+            widgets,
+            ..
+        } => {
+            assert!(repeated || widgets.is_empty(), "{widgets:?}");
+            (outcome, message, repeated)
+        }
+        other => panic!("{other:?}"),
+    };
+
+    async fn used(client: &RemoteClient, request: Request) -> Reply {
+        let mut stream = client.send_stream(&request).await.unwrap();
+        stream.next(Some(Duration::from_secs(20))).await.unwrap()
+    }
+    let node_socket = srv.dir.join("node.sock");
+
+    // No workstation is connected.
+    let (outcome, message, _) = result(used(&phone, press("press-no-1")).await);
+    assert_eq!(outcome, Outcome::Unavailable);
+    assert_eq!(message, "No connected computer can play this on Spotify.");
+
+    let (tool, calls) = (srv.dir.join("album-tool"), srv.dir.join("calls"));
+    let program = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", calls.display());
+    std::fs::write(&tool, program).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = node_config(&srv, &node_cert, &node_socket);
+    cfg.card_tools.album = tool.display().to_string();
+    // It is no command.
+    cfg.node.allow_exec = false;
+    let (mut handle, stop, task) = start_node(
+        cfg,
+        Some(node_socket.clone()),
+        Arc::new(MockPlatform::new("desk", None)),
+    )
+    .await;
+    wait_connected(&mut handle, true).await;
+    let play = hey_computer::protocol::NodeRpc::PlayAlbum {
+        album_id: ALBUM.to_string(),
+    };
+    let nodes = srv.handles.node_registry();
+    eventually("the workstation can play", || async {
+        (!nodes.desktops_for(&play, None).is_empty()).then_some(())
+    })
+    .await;
+
+    let playing = || "Playing on your active Spotify player.".to_string();
+    assert_eq!(
+        result(used(&phone, press("press-no-2")).await),
+        (Outcome::Done, playing(), false)
+    );
+    // The same request again, as after a lost reply.
+    let (outcome, _, repeated) = result(used(&phone, press("press-no-2")).await);
+    assert_eq!((outcome, repeated), (Outcome::Done, true));
+    let here = ipc::Client::send(&node_socket, &press("press-no-3")).await;
+    let here = here.unwrap().next(Some(Duration::from_secs(20))).await;
+    assert_eq!(result(here.unwrap()), (Outcome::Done, playing(), false));
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        format!("--play-id {ALBUM}\n").repeat(2)
+    );
+
+    // What failed may have been done, so the same request does nothing more.
+    let program = std::fs::read_to_string(&tool).unwrap() + "echo 'NO_ACTIVE_DEVICE' >&2; exit 1\n";
+    std::fs::write(&tool, program).unwrap();
+    let (outcome, message, _) = result(used(&phone, press("press-no-4")).await);
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(message.contains("no Spotify player is open"), "{message}");
+    assert_eq!(
+        result(used(&phone, press("press-no-4")).await),
+        (Outcome::Failed, message, true)
+    );
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 3);
+    // The host list tells no client about it.
+    let host = nodes.resolve_host(&node_id).unwrap();
+    assert!(!host.capabilities.play_album && !host.capabilities.lights);
+
+    let _ = stop.send(());
+    let _ = task.await;
+    srv.stop().await;
 }

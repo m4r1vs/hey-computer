@@ -1,0 +1,98 @@
+{
+  "about": "From a scheduled turn, and with nothing to activate: a list of people to answer. Nothing is ticked or confirmed here. The draft stays the daemon's own action.",
+  "host": {
+    "nudge.0.draft": "plan.draft",
+    "nudge.1.draft": "plan.draft"
+  },
+  "input": {
+    "automated": true,
+    "data": {
+      "date": "2026-03-15",
+      "mode": "day_off",
+      "replyNudges": [
+        {
+          "age": "1d",
+          "channel": "whatsapp",
+          "kind": "follow_up",
+          "sender": "Jonas",
+          "summary": "Has not answered about the keys."
+        },
+        {
+          "channel": "email",
+          "kind": "urgent",
+          "sender": "Hausverwaltung Nord",
+          "summary": "Needs the meter reading by Monday."
+        }
+      ]
+    },
+    "kind": "day_plan",
+    "title": "Open replies"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Follow up",
+                    "type": "text"
+                  },
+                  {
+                    "action": {
+                      "id": "plan.draft",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "icon": "chat",
+                    "label": "Draft message",
+                    "name": "nudge.0.draft",
+                    "type": "button"
+                  }
+                ],
+                "meta": "WhatsApp · 1d",
+                "subtitle": "Has not answered about the keys.",
+                "title": "Jonas",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "text": "Urgent",
+                    "tone": "bad",
+                    "type": "badge"
+                  },
+                  {
+                    "action": {
+                      "id": "plan.draft",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "icon": "mail",
+                    "label": "Draft reply",
+                    "name": "nudge.1.draft",
+                    "type": "button"
+                  }
+                ],
+                "meta": "Mail",
+                "subtitle": "Needs the meter reading by Monday.",
+                "title": "Hausverwaltung Nord",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Replies",
+        "type": "section"
+      }
+    ],
+    "state": "active",
+    "subtitle": "2026-03-15 · Day Off",
+    "title": "Open replies"
+  }
+}

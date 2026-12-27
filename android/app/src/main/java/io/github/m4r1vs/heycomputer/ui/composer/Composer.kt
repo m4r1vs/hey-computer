@@ -65,7 +65,6 @@ internal val NUDGE_PLACEHOLDER get() = "Nudge ${SharedCopy.shared.brand.ai}…"
 
 /** Why a nudge that is written already cannot go. It is never the answer to a question that came meanwhile. */
 internal const val ANSWER_FIRST = "Answer above first"
-internal const val NO_CONNECTION = "No connection"
 
 /**
  * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.

@@ -18,9 +18,9 @@ pub use scan::{
 };
 pub use store::{
     AgentProjectConfig, CreateProjectOpts, ProjectDetail, ProjectSubpage, append_project_memory,
-    create_project, effective_project_memory_max_chars, find_projects_for_cwd,
-    inspect_project_memory, list_project_docs, list_project_subpages, load_agent_config,
-    load_project_detail, project_agent_config_path, project_docs_dir, project_memory_path,
-    project_state_dir, rename_project, render_active_projects_index, render_project_turn_context,
-    save_agent_config, update_project_meta, write_project_memory,
+    check_project_memory, create_project, effective_project_memory_max_chars,
+    find_projects_for_cwd, inspect_project_memory, list_project_docs, list_project_subpages,
+    load_agent_config, load_project_detail, project_agent_config_path, project_docs_dir,
+    project_memory_path, project_state_dir, rename_project, render_active_projects_index,
+    render_project_turn_context, save_agent_config, update_project_meta, write_project_memory,
 };

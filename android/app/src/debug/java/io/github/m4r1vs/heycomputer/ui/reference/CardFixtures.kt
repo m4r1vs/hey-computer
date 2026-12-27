@@ -1,0 +1,108 @@
+package io.github.m4r1vs.heycomputer.ui.reference
+
+import android.content.res.AssetManager
+import android.graphics.Bitmap
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import io.github.m4r1vs.heycomputer.MainRoute
+import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.markdown.LoadedImage
+import io.github.m4r1vs.heycomputer.markdown.MarkdownImages
+import io.github.m4r1vs.heycomputer.widget.Card
+import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardNode
+import io.github.m4r1vs.heycomputer.wire.Lane
+import io.github.m4r1vs.heycomputer.wire.Reply
+import io.github.m4r1vs.heycomputer.wire.TurnRecord
+import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+
+/** The widget of `tests/fixtures/widgets/<dir>/[name].json`. */
+internal fun fixture(assets: AssetManager, name: String, kind: String = name): WidgetSpec {
+    val dir = listOf("expand", "authored", "tolerant").first { "$name.json" in assets.list("widgets/$it").orEmpty() }
+    val text = assets.open("widgets/$dir/$name.json").bufferedReader().use { it.readText() }
+    val view = Json.parseToJsonElement(text).jsonObject["view"]
+    val card = checkNotNull(Card.of(view)) { "$name is no card" }
+    card.walk { if (it is CardNode.Image) MarkdownImages.put(it.url, picture()) }
+    return WidgetSpec(id = kind, kind = kind, title = card.title, view = view, rev = "reference")
+}
+
+/** The addresses of the fixtures lead nowhere. */
+private fun picture(): LoadedImage {
+    val size = 256
+    val pixels = IntArray(size * size) { at ->
+        val x = at % size
+        val y = at / size
+        (0xFF shl 24) or ((40 + x / 2) shl 16) or ((70 + y / 3) shl 8) or (150 - x / 4 + y / 4)
+    }
+    return LoadedImage(Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888), size)
+}
+
+private const val BRIEF = 7L
+private const val REQUEST = "Morning brief"
+private const val ANSWER = "Good morning. It stays dry until noon, and the first call is at 10:00.\n\n" +
+    "::widget[day_plan]\n\nAnd for the way to the office:\n\n::widget[album_of_the_day]\n"
+
+private fun brief(assets: AssetManager, plan: String) =
+    listOf(fixture(assets, plan, kind = "day_plan"), fixture(assets, "album_of_the_day"))
+
+/** The morning brief in the conversation, before and after its plan was activated. */
+internal fun briefView(assets: AssetManager, name: String): MainReference? {
+    val plan = when (name) {
+        "thread-brief" -> "day_plan"
+        "thread-brief-activated" -> "day_plan_activated"
+        else -> return null
+    }
+    val turn = TurnRecord(
+        id = BRIEF,
+        lane = Lane.THREAD,
+        status = TurnStatus.COMPLETED,
+        profile = "deep",
+        conversationId = BRIEF,
+        createdAtMs = BRIEF,
+        request = REQUEST,
+        answer = ANSWER,
+        widgets = brief(assets, plan),
+    )
+    return MainReference(MainRoute.ThreadDetail(BRIEF, REQUEST), ReferenceBackend(turns = listOf(turn)))
+}
+
+/** The same in the assistant, as a whole or as an answer that is only a card. */
+internal fun briefOverlay(assets: AssetManager, name: String): OverlayUiState? = when (name) {
+    "overlay-brief" -> completed(ANSWER, brief(assets, "day_plan"))
+    "overlay-brief-activated" -> completed(ANSWER, brief(assets, "day_plan_activated"))
+    "overlay-album" -> completed("::widget[album_of_the_day]", listOf(fixture(assets, "album_of_the_day")))
+    "overlay-plan" -> completed("", listOf(fixture(assets, "day_plan")))
+    "overlay-plan-running" -> OverlayUiState.Streaming(
+        promptText = REQUEST,
+        turnId = BRIEF,
+        conversationId = BRIEF,
+        progressStatus = "Looking for an album",
+        streamedMarkdown = "::widget[day_plan]\n\n::widget[alb",
+        widgets = listOf(fixture(assets, "day_plan")),
+    )
+    else -> null
+}
+
+private fun completed(answer: String, widgets: List<WidgetSpec>) = OverlayUiState.Completed(
+    turnId = BRIEF,
+    conversationId = BRIEF,
+    promptText = REQUEST,
+    answerMarkdown = answer,
+    widgets = widgets,
+)
+
+/** The daemon of the galleries refuses everything. */
+@Composable
+internal fun referenceActions(): CardActions {
+    val scope = rememberCoroutineScope()
+    return remember {
+        CardActions(scope, CardInputs()) {
+            Reply.WidgetActionResult(outcome = "refused", message = "This card has changed. Look at it again.")
+        }
+    }
+}

@@ -20,6 +20,8 @@ object MarkdownNative {
 
     private external fun plainText(utf8: ByteArray): ByteArray?
 
+    private external fun withoutSlots(utf8: ByteArray): ByteArray?
+
     private external fun layoutMath(texUtf8: ByteArray, display: Boolean): ByteArray?
 
     fun document(markdown: String): MarkdownDocument? =
@@ -28,6 +30,9 @@ object MarkdownNative {
 
     /** What a notification shows of [markdown]: its text without the markup. */
     fun textOf(markdown: String): String? = call { plainText(markdown.encodeToByteArray()) }
+
+    /** The source of [markdown] without the places of its widgets, for the clipboard. Empty if it has nothing else. */
+    fun sourceWithoutSlots(markdown: String): String? = call { withoutSlots(markdown.encodeToByteArray()) }
 
     fun formula(tex: String, display: Boolean): MathLayout? =
         call { layoutMath(tex.encodeToByteArray(), display) }
@@ -144,7 +149,7 @@ private fun MarkdownDocument.layOutFormulas() {
                 is Block.Footnote -> visitBlocks(block.blocks)
                 is Block.Table -> (block.rows + listOf(block.header)).flatten().forEach(::visit)
                 is Block.Math -> MathLayouts.of(block.tex, display = true)
-                is Block.Code, Block.Rule -> Unit
+                is Block.Code, is Block.WidgetSlot, Block.Rule -> Unit
             }
         }
     }

@@ -9,6 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, DEFAULT_REMARKABLE_DIR, Present};
@@ -51,65 +52,23 @@ pub fn check_snippet_denied(deny: &[String], code: &str, lang: &str) -> Option<S
     policy.denied_word(code)
 }
 
-/// Format the native GTK confirmation dialog title and bounded preview text for
-/// a `run_code` request so the user sees the language and exact snippet before
-/// execution.
+/// The title of the question before a snippet runs, and the snippet as the
+/// question shows it. It is never cut: what runs has to be there to read, so
+/// a host puts it where it can scroll.
 pub fn format_snippet_confirm_preview(code: &str, lang: &str) -> (String, String) {
-    const MAX_PREVIEW_LINES: usize = 20;
-    const MAX_PREVIEW_CHARS: usize = 1500;
-
     let display_lang = match lang.trim() {
         "" => "sh",
         other => other,
     };
     let heading = format!("Run {display_lang} snippet?");
-
-    let normalized = code.replace("\r\n", "\n");
-    let total_lines = normalized.lines().count();
-    let total_chars = normalized.chars().count();
-
-    let mut preview = String::new();
-    let mut shown_chars = 0usize;
-    let mut truncated = false;
-
-    for (shown_lines, line) in normalized.lines().enumerate() {
-        if shown_lines >= MAX_PREVIEW_LINES {
-            truncated = true;
-            break;
-        }
-        let sep_len = usize::from(shown_lines > 0);
-        let line_chars = line.chars().count();
-        if shown_chars + sep_len + line_chars > MAX_PREVIEW_CHARS {
-            let remaining = MAX_PREVIEW_CHARS.saturating_sub(shown_chars + sep_len);
-            if sep_len > 0 && remaining > 0 {
-                preview.push('\n');
-            }
-            if remaining > 0 {
-                let slice: String = line.chars().take(remaining).collect();
-                preview.push_str(&slice);
-            }
-            truncated = true;
-            break;
-        }
-        if sep_len > 0 {
-            preview.push('\n');
-            shown_chars += 1;
-        }
-        preview.push_str(line);
-        shown_chars += line_chars;
-    }
-
-    let mut detail = if preview.is_empty() {
+    // GTK shows nothing at all of a text with a NUL in it.
+    let code = code.replace("\r\n", "\n").replace('\0', "\u{2400}");
+    let preview = if code.is_empty() {
         "(empty snippet)".to_string()
     } else {
-        preview
+        code
     };
-    if truncated {
-        detail.push_str(&format!(
-            "\n\n… (truncated; {total_lines} lines, {total_chars} chars total)"
-        ));
-    }
-    (heading, detail)
+    (heading, preview)
 }
 
 /// Execute a runnable snippet (`bash`, `zsh`, `python`/`py`, or `sh`/`shell`)
@@ -235,6 +194,10 @@ fn read_bounded_pipe<R: Read>(pipe: Option<R>, cap: usize) -> String {
     };
     let mut buf = Vec::new();
     let _ = pipe.take((cap + 1) as u64).read_to_end(&mut buf);
+    bounded_text(buf, cap)
+}
+
+fn bounded_text(mut buf: Vec<u8>, cap: usize) -> String {
     let truncated = buf.len() > cap;
     if truncated {
         buf.truncate(cap);
@@ -464,25 +427,35 @@ pub fn insert_journal_task_prepend_in_section(
     task_line: &str,
     section: Option<&str>,
 ) -> String {
+    let updated = insert_task_line(&existing.replace("\r\n", "\n"), task_line, section);
+    if existing.contains("\r\n") {
+        updated.replace('\n', "\r\n")
+    } else {
+        updated
+    }
+}
+
+/// [`insert_journal_task_prepend_in_section`] for a note with the line ends
+/// `\n`.
+fn insert_task_line(normalized: &str, task_line: &str, section: Option<&str>) -> String {
     let clean = normalize_task_line(task_line);
-    let normalized = existing.replace("\r\n", "\n");
     if normalized.trim().is_empty() {
         return format!("{clean}\n");
     }
 
-    let fm_end = yaml_frontmatter_end(&normalized);
+    let fm_end = yaml_frontmatter_end(normalized);
     let body = &normalized[fm_end..];
 
     // 1. Caller-specified section (when present in the body).
     if let Some(target_sec) = section.map(str::trim).filter(|s| !s.is_empty())
         && let Some((h_end, s_end)) = find_markdown_section(body, target_sec)
     {
-        return insert_task_into_section(&normalized, fm_end + h_end, fm_end + s_end, &clean);
+        return insert_task_into_section(normalized, fm_end + h_end, fm_end + s_end, &clean);
     }
 
     // 2. Default to `## Personal` when the section-grouped TODO layout is present.
     if let Some((h_end, s_end)) = find_markdown_section(body, "## Personal") {
-        return insert_task_into_section(&normalized, fm_end + h_end, fm_end + s_end, &clean);
+        return insert_task_into_section(normalized, fm_end + h_end, fm_end + s_end, &clean);
     }
 
     // 3. Before the first `- [` task line in the body (after frontmatter).
@@ -846,58 +819,56 @@ pub struct DistillApproveOutcome {
 }
 
 /// Apply accepted distillation hunks (`add`, `update`, `remove`, `prune`) to an
-/// existing `memory.md` body.
+/// existing `memory.md` body: all of them, or none and an error.
+///
+/// Old text is whole lines of the section that the hunk names, and it has to
+/// stand there exactly once. A part of a line is another entry (`- Likes tea`
+/// in `- Likes teapots`), and so is the same line in another section. What no
+/// hunk names stays as it is. A hunk that would change nothing, because its
+/// text is there already or not there any more, is an error too: whoever
+/// approved it was shown a change.
+///
+/// The errors are shown and may be logged, so they say nothing of the memory.
 pub fn apply_distill_hunks(existing: &str, hunks: &[DistillHunk]) -> Result<String> {
+    let crlf = existing.contains("\r\n");
     let mut content = existing.replace("\r\n", "\n");
-
-    for hunk in hunks {
-        let kind = hunk.kind.trim().to_ascii_lowercase();
-        let before = hunk.before.as_deref().unwrap_or("").trim();
-        let after = hunk.after.as_deref().unwrap_or("").trim();
-
-        match kind.as_str() {
-            "add" => {
-                if after.is_empty() || content.contains(after) {
-                    continue;
-                }
-                content = append_under_section(&content, &hunk.section, after);
-            }
-            "update" => {
-                if before.is_empty() {
-                    if !after.is_empty() && !content.contains(after) {
-                        content = append_under_section(&content, &hunk.section, after);
-                    }
-                    continue;
-                }
-                if let Some(updated) = replace_block(&content, before, Some(after)) {
-                    content = updated;
-                } else if content.contains(after) && !after.is_empty() {
-                    // Already applied idempotently.
-                } else {
-                    bail!(
-                        "cannot apply update hunk `{}`: expected original text was not found",
-                        if hunk.id.is_empty() {
-                            "update"
-                        } else {
-                            &hunk.id
-                        }
-                    );
-                }
-            }
-            "remove" | "prune" => {
-                if before.is_empty() {
-                    continue;
-                }
-                let replacement = (!after.is_empty()).then_some(after);
-                if let Some(updated) = replace_block(&content, before, replacement) {
-                    content = updated;
-                }
-            }
-            other => bail!("unsupported distill hunk kind `{other}`"),
-        }
+    for (i, hunk) in hunks.iter().enumerate() {
+        content = apply_distill_hunk(&content, hunk).with_context(|| {
+            format!(
+                "change {} of the {} selected ones cannot be made, so none was",
+                i + 1,
+                hunks.len()
+            )
+        })?;
     }
+    Ok(if crlf {
+        content.replace('\n', "\r\n")
+    } else {
+        content
+    })
+}
 
-    Ok(collapse_excess_blank_lines(&content))
+/// The text of one side of a hunk, without empty lines around it.
+fn hunk_text(side: Option<&str>) -> String {
+    let side = side.unwrap_or("").replace("\r\n", "\n");
+    side.trim_end().trim_start_matches('\n').to_string()
+}
+
+fn apply_distill_hunk(content: &str, hunk: &DistillHunk) -> Result<String> {
+    let before = hunk_text(hunk.before.as_deref());
+    let after = hunk_text(hunk.after.as_deref());
+    match hunk.kind.trim().to_ascii_lowercase().as_str() {
+        "add" if !before.is_empty() => bail!("it adds something and also takes something away"),
+        "add" | "update" if before.is_empty() => {
+            if after.is_empty() {
+                bail!("it says nothing");
+            }
+            append_under_section(content, &hunk.section, &after)
+        }
+        "remove" | "prune" if before.is_empty() => bail!("it does not say what to take away"),
+        "update" | "remove" | "prune" => replace_lines(content, &hunk.section, &before, &after),
+        _ => bail!("it is of no kind that is known here"),
+    }
 }
 
 fn normalize_section_heading(section: &str) -> String {
@@ -911,129 +882,150 @@ fn normalize_section_heading(section: &str) -> String {
     }
 }
 
-fn append_under_section(content: &str, section: &str, entry: &str) -> String {
+/// The headings of `lines` that are not in a block of code: where, how deep,
+/// and what they say.
+fn markdown_headings<'a>(lines: &[&'a str]) -> Vec<(usize, usize, &'a str)> {
+    let mut fenced = false;
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        let title = line.trim_start_matches('#');
+        let level = line.len() - title.len();
+        if !fenced
+            && (1..=6).contains(&level)
+            && (title.is_empty() || title.starts_with([' ', '\t']))
+        {
+            found.push((i, level, title.trim()));
+        }
+    }
+    found
+}
+
+/// The lines of the section that `heading` names, its heading first, or `None`
+/// if there is none. One of the same level goes before one that only has the
+/// same title. A section ends where one begins that is not part of it.
+fn section_lines(lines: &[&str], heading: &str) -> Result<Option<std::ops::Range<usize>>> {
+    let title = heading.trim_start_matches('#');
+    let level = heading.len() - title.len();
+    let headings = markdown_headings(lines);
+    let mut named: Vec<_> = headings
+        .iter()
+        .filter(|(_, _, t)| t.eq_ignore_ascii_case(title.trim()))
+        .collect();
+    if named.iter().any(|(_, l, _)| *l == level) {
+        named.retain(|(_, l, _)| *l == level);
+    }
+    match named[..] {
+        [] => Ok(None),
+        [&(start, level, _)] => {
+            let end = headings
+                .iter()
+                .find(|(i, l, _)| *i > start && *l <= level.max(2))
+                .map_or(lines.len(), |(i, _, _)| *i);
+            Ok(Some(start..end))
+        }
+        _ => bail!("the memory file has more than one section of this name"),
+    }
+}
+
+fn append_under_section(content: &str, section: &str, entry: &str) -> Result<String> {
     let heading = normalize_section_heading(section);
-    let heading_title = heading.trim_start_matches('#').trim();
-    let heading_level = heading.chars().take_while(|&c| c == '#').count().max(2);
-
     if content.trim().is_empty() {
-        return format!("{heading}\n\n{entry}\n");
+        return Ok(format!("{heading}\n\n{entry}\n"));
     }
-
     let lines: Vec<&str> = content.lines().collect();
-    let mut found_section_idx: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            let line_title = trimmed.trim_start_matches('#').trim();
-            if trimmed.eq_ignore_ascii_case(&heading)
-                || (!heading_title.is_empty() && line_title.eq_ignore_ascii_case(heading_title))
-            {
-                found_section_idx = Some(idx);
-                break;
-            }
-        }
+    let Some(found) = section_lines(&lines, &heading)? else {
+        return Ok(format!("{}\n\n{heading}\n\n{entry}\n", content.trim_end()));
+    };
+    let new: Vec<&str> = entry.lines().collect();
+    if found
+        .clone()
+        .any(|at| stand_at(&new, &lines[..found.end], at))
+    {
+        bail!("what it adds is in that section already");
     }
-
-    if let Some(sec_idx) = found_section_idx {
-        let mut insert_at = lines.len();
-        for (idx, line) in lines.iter().enumerate().skip(sec_idx + 1) {
-            let trimmed = line.trim_start();
-            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-            if hashes > 0 && hashes <= heading_level && trimmed[hashes..].starts_with([' ', '\t']) {
-                insert_at = idx;
-                break;
-            }
-        }
-        // Trim trailing blank lines inside the section so the new bullet sits cleanly with its peers.
-        let mut before_part: Vec<&str> = lines[..insert_at].to_vec();
-        while before_part.last().is_some_and(|l| l.trim().is_empty()) {
-            before_part.pop();
-        }
-        let after_part = &lines[insert_at..];
-        let mut out = before_part.join("\n");
-        if before_part.len() == sec_idx + 1 {
-            out.push_str("\n\n");
-        } else {
-            out.push('\n');
-        }
-        out.push_str(entry);
+    // Trim trailing blank lines inside the section so the new bullet sits cleanly with its peers.
+    let mut before_part = lines[..found.end].to_vec();
+    while before_part.last().is_some_and(|l| l.trim().is_empty()) {
+        before_part.pop();
+    }
+    let after_part = &lines[found.end..];
+    let mut out = before_part.join("\n");
+    if before_part.len() == found.start + 1 {
+        out.push_str("\n\n");
+    } else {
         out.push('\n');
-        if !after_part.is_empty() {
-            out.push('\n');
-            out.push_str(&after_part.join("\n"));
-            out.push('\n');
-        }
-        return out;
     }
-
-    format!("{}\n\n{heading}\n\n{entry}\n", content.trim_end())
+    out.push_str(entry);
+    out.push('\n');
+    if !after_part.is_empty() {
+        out.push('\n');
+        out.push_str(&after_part.join("\n"));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
-fn replace_block(content: &str, before: &str, replacement: Option<&str>) -> Option<String> {
-    if let Some(pos) = content.find(before) {
-        let end = pos + before.len();
-        let mut out = String::with_capacity(content.len() + replacement.map_or(0, str::len));
-        out.push_str(&content[..pos]);
-        match replacement.filter(|s| !s.is_empty()) {
-            Some(rep) => {
-                out.push_str(rep);
-                out.push_str(&content[end..]);
-            }
-            None => {
-                let rest = content[end..].strip_prefix('\n').unwrap_or(&content[end..]);
-                out.push_str(rest);
-            }
-        }
-        return Some(out);
-    }
-
-    // Fallback: line-trimmed match for single-line entries with minor whitespace differences.
-    if !before.contains('\n') {
-        let needle = before.trim();
-        let lines: Vec<&str> = content.lines().collect();
-        if let Some(idx) = lines.iter().position(|l| l.trim() == needle) {
-            let mut updated: Vec<String> = Vec::with_capacity(lines.len());
-            for (i, line) in lines.into_iter().enumerate() {
-                if i == idx {
-                    if let Some(rep) = replacement.filter(|s| !s.is_empty()) {
-                        updated.push(rep.to_string());
-                    }
-                } else {
-                    updated.push(line.to_string());
-                }
-            }
-            let mut joined = updated.join("\n");
-            if !joined.is_empty() {
-                joined.push('\n');
-            }
-            return Some(joined);
-        }
-    }
-
-    None
-}
-
-fn collapse_excess_blank_lines(s: &str) -> String {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(trimmed.len() + 1);
-    let mut blank_run = 0usize;
-    for line in trimmed.lines() {
-        if line.trim().is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 {
-                out.push('\n');
-            }
+/// Whether the lines of an entry stand at `at`. How far it is indented is
+/// often left out where it begins, and nobody sees what is behind a line.
+fn stand_at(entry: &[&str], lines: &[&str], at: usize) -> bool {
+    let Some(there) = lines.get(at..at + entry.len()) else {
+        return false;
+    };
+    entry.iter().zip(there).enumerate().all(|(i, (a, b))| {
+        if i == 0 {
+            a.trim() == b.trim()
         } else {
-            blank_run = 0;
-            out.push_str(line.trim_end());
-            out.push('\n');
+            a.trim_end() == b.trim_end()
+        }
+    })
+}
+
+/// Puts `after`, or nothing, in the place of the lines `before` of `section`,
+/// or of the whole file if the hunk names no section.
+fn replace_lines(content: &str, section: &str, before: &str, after: &str) -> Result<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let within = if section.trim().is_empty() {
+        0..lines.len()
+    } else {
+        section_lines(&lines, &normalize_section_heading(section))?
+            .context("the memory file has no section of this name")?
+    };
+    let old: Vec<&str> = before.lines().collect();
+    let within_end = &lines[..within.end];
+    let mut found = within.filter(|at| stand_at(&old, within_end, *at));
+    let at = found
+        .next()
+        .context("the text it takes away is not in that section as whole lines")?;
+    if found.next().is_some() {
+        bail!("the text it takes away stands in that section more than once");
+    }
+    let mut end = at + old.len();
+    let mut new: Vec<String> = after.lines().map(str::to_string).collect();
+    if let Some(first) = new.first_mut() {
+        let indented = |text: &str| text.starts_with([' ', '\t']);
+        if !indented(first) && !indented(before) {
+            let indent = &lines[at][..lines[at].len() - lines[at].trim_start().len()];
+            first.insert_str(0, indent);
+        }
+    } else {
+        // Not two empty lines where the entry was, and none at the top.
+        let empty = |i: usize| lines.get(i).is_some_and(|line| line.trim().is_empty());
+        if empty(end) && (at == 0 || empty(at - 1)) {
+            end += 1;
         }
     }
-    out
+    let mut out = String::with_capacity(content.len() + after.len());
+    let kept = lines[..at].iter().copied();
+    let rest = lines[end..].iter().copied();
+    for line in kept.chain(new.iter().map(String::as_str)).chain(rest) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 pub fn normalize_lexical(path: &Path) -> PathBuf {
@@ -1277,6 +1269,80 @@ fn detect_project_memory_slug(
     );
 }
 
+/// The skill of an approval that can be saved.
+struct NewSkill {
+    root: PathBuf,
+    name: String,
+    markdown: String,
+    /// An earlier try has saved this very skill.
+    saved: bool,
+}
+
+impl NewSkill {
+    fn path(&self) -> PathBuf {
+        self.root.join(&self.name).join("SKILL.md")
+    }
+}
+
+/// The skill draft of an approval, if it has one. The card calls it new, so
+/// one that would take the place of another skill is refused.
+fn new_skill(
+    skills_dir: Option<&Path>,
+    payload: &Value,
+    fallback_widget_data: Option<&Value>,
+) -> Result<Option<NewSkill>> {
+    let Some(draft) = resolve_skill_draft(payload, fallback_widget_data)
+        .filter(|draft| !draft.preview_markdown.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let raw_name = if !draft.name.trim().is_empty() {
+        draft.name.as_str()
+    } else {
+        draft.path.as_str()
+    };
+    let Some(root) = skills_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("no user skills directory configured for saving distilled SKILL.md");
+    };
+    let mut skill = NewSkill {
+        root: root.to_path_buf(),
+        name: sanitize_skill_slug(raw_name, false),
+        markdown: ensure_trailing_newline(draft.preview_markdown.trim_end()),
+        saved: false,
+    };
+    match std::fs::read(skill.path()) {
+        Ok(there) if there == skill.markdown.as_bytes() => skill.saved = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) | Err(_) => bail!(
+            "there is a skill `{}` already, so nothing was approved: take the tick off the skill, or ask Computer to propose it under another name",
+            skill.name
+        ),
+    }
+    Ok(Some(skill))
+}
+
+fn read_global_memory(target: &Path) -> Result<String> {
+    match std::fs::read_to_string(target) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", target.display())),
+    }
+}
+
+fn write_global_memory(target: &Path, state_dir: Option<&Path>, content: &str) -> Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if state_dir.is_some_and(|sd| parent.starts_with(sd)) {
+            ensure_private_dir_0700(parent)?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    atomic_write_private_0600(target, content.as_bytes())
+}
+
 pub fn approve_distill_changes(
     config: &Config,
     state_dir: Option<&Path>,
@@ -1309,85 +1375,83 @@ pub fn approve_distill_changes(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let (target_file, combined_chars, max_chars) = if let (Some(slug), Some(sd)) =
-        (project_slug.as_deref(), state_dir)
-    {
-        let snapshot = crate::projects::inspect_project_memory(config, sd, slug)?;
-        let updated_memory = if accepted_hunks.is_empty() {
-            snapshot.target_content.clone()
-        } else {
-            apply_distill_hunks(&snapshot.target_content, &accepted_hunks)?
-        };
-        if !accepted_hunks.is_empty() {
-            let outcome =
-                crate::projects::write_project_memory(config, sd, slug, &updated_memory, true)?;
-            (
-                outcome.target_file,
-                outcome.combined_used_chars,
-                outcome.max_chars,
-            )
-        } else {
+    let skill = if include_skill {
+        new_skill(skills_dir, payload, fallback_widget_data)?
+    } else {
+        None
+    };
+
+    // Everything is checked before anything is written: an approval is carried
+    // out whole or not at all.
+    let project = project_slug.as_deref().zip(state_dir);
+    let updated_memory = match project {
+        _ if accepted_hunks.is_empty() => None,
+        Some((slug, sd)) => {
+            let snapshot = crate::projects::inspect_project_memory(config, sd, slug)?;
+            let updated = apply_distill_hunks(&snapshot.target_content, &accepted_hunks)?;
+            crate::projects::check_project_memory(config, sd, slug, &updated)?;
+            Some(updated)
+        }
+        None => Some(apply_distill_hunks(
+            &read_global_memory(&target_file)?,
+            &accepted_hunks,
+        )?),
+    };
+    let (mut target_file, mut combined_chars, mut max_chars) = match project {
+        Some((slug, sd)) => {
+            let snapshot = crate::projects::inspect_project_memory(config, sd, slug)?;
             (
                 snapshot.target_file,
                 snapshot.combined_used_chars,
                 snapshot.max_chars,
             )
         }
-    } else {
-        let existing_memory = match std::fs::read_to_string(&target_file) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(e).with_context(|| format!("reading {}", target_file.display()));
+        None => {
+            let max_chars = config.instructions.memory_max_chars;
+            let combined_chars = match &updated_memory {
+                Some(updated) => compute_combined_memory_chars(config, &target_file, updated),
+                None => compute_combined_memory_chars(
+                    config,
+                    &target_file,
+                    &read_global_memory(&target_file)?,
+                ),
+            };
+            if updated_memory.is_some() && combined_chars > max_chars {
+                bail!(
+                    "approved memory changes ({combined_chars} chars) exceed instructions.memory_max_chars ({max_chars}); skip or prune hunks first"
+                );
             }
-        };
-
-        let updated_memory = if accepted_hunks.is_empty() {
-            existing_memory.clone()
-        } else {
-            apply_distill_hunks(&existing_memory, &accepted_hunks)?
-        };
-
-        let max_chars = config.instructions.memory_max_chars;
-        let combined_chars = compute_combined_memory_chars(config, &target_file, &updated_memory);
-        if combined_chars > max_chars {
-            bail!(
-                "approved memory changes ({combined_chars} chars) exceed instructions.memory_max_chars ({max_chars}); skip or prune hunks first"
-            );
+            (target_file, combined_chars, max_chars)
         }
-
-        if !accepted_hunks.is_empty() {
-            if let Some(parent) = target_file.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                if state_dir.is_some_and(|sd| parent.starts_with(sd)) {
-                    ensure_private_dir_0700(parent)?;
-                } else {
-                    std::fs::create_dir_all(parent)
-                        .with_context(|| format!("creating {}", parent.display()))?;
-                }
-            }
-            atomic_write_private_0600(&target_file, updated_memory.as_bytes())?;
-        }
-        (target_file, combined_chars, max_chars)
     };
 
-    let mut skill_saved_path = None;
-    if include_skill
-        && let Some(draft) = resolve_skill_draft(payload, fallback_widget_data)
-        && !draft.preview_markdown.trim().is_empty()
-    {
-        let raw_name = if !draft.name.trim().is_empty() {
-            draft.name.as_str()
-        } else {
-            draft.path.as_str()
-        };
-        let Some(root) = skills_dir.filter(|p| !p.as_os_str().is_empty()) else {
-            bail!("no user skills directory configured for saving distilled SKILL.md");
-        };
-        let saved = save_skill_files(Some(root), raw_name, &draft.preview_markdown, "", false)?;
-        skill_saved_path = Some(PathBuf::from(saved.path));
+    // The skill goes first: a second try finds it as it is and goes on, while
+    // changes to memory that were made could not be made again.
+    if let Some(skill) = skill.as_ref().filter(|skill| !skill.saved) {
+        save_skill_files(Some(&skill.root), &skill.name, &skill.markdown, "", false)?;
     }
+    if let Some(updated) = &updated_memory {
+        let written = match project {
+            Some((slug, sd)) => {
+                crate::projects::write_project_memory(config, sd, slug, updated, true).map(|out| {
+                    target_file = out.target_file;
+                    combined_chars = out.combined_used_chars;
+                    max_chars = out.max_chars;
+                })
+            }
+            None => write_global_memory(&target_file, state_dir, updated),
+        };
+        if let Err(e) = written {
+            if let Some(skill) = skill.filter(|skill| !skill.saved) {
+                // The folder goes only if nothing else is in it.
+                let path = skill.path();
+                let _ = std::fs::remove_file(&path);
+                let _ = path.parent().map(std::fs::remove_dir);
+            }
+            return Err(e);
+        }
+    }
+    let skill_saved_path = skill.map(|skill| skill.path());
 
     let mut summary_parts = Vec::new();
     if !accepted_hunks.is_empty() {
@@ -1511,7 +1575,7 @@ pub fn approve_distill_changes_remote(
 
 /// The project of a `…/projects/<slug>/memory.md`, going by the text alone: the
 /// file is on another machine.
-fn project_slug_of_memory_path(raw: &str) -> Option<String> {
+pub(crate) fn project_slug_of_memory_path(raw: &str) -> Option<String> {
     let dir = raw.strip_suffix("/memory.md")?;
     let (parent, slug) = dir.rsplit_once('/')?;
     (parent.ends_with("/projects") && crate::projects::validate_slug(slug).is_ok())
@@ -1993,6 +2057,78 @@ fn run_command_with_timeout(
     timeout: Duration,
     stdout_cap: usize,
 ) -> Result<String> {
+    let ended = run_command(prog, args, timeout, stdout_cap)?;
+    if !ended.status.success() {
+        let detail = ended.stderr.trim();
+        if detail.is_empty() {
+            bail!("`{prog}` exited with {}", ended.status);
+        }
+        bail!("`{prog}` failed: {detail}");
+    }
+    Ok(ended.stdout)
+}
+
+/// A program that ended by itself, well or not.
+pub(crate) struct CommandEnd {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// What a program writes, for as long as anybody can write it. Something that
+/// the program left running in the background may hold the pipe for hours, so
+/// nobody waits for the end of it. What is over `cap` is read and dropped: a
+/// closed pipe would end whoever writes to it.
+struct Output {
+    read: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<()>,
+    cap: usize,
+}
+
+impl Output {
+    /// For what a program wrote just before it ended.
+    const REST: Duration = Duration::from_millis(300);
+
+    fn of(pipe: Option<impl Read + Send + 'static>, cap: usize) -> Self {
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (tx, ended) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let read = Arc::clone(&read);
+            std::thread::spawn(move || {
+                let _tx = tx;
+                let mut chunk = [0; 4096];
+                loop {
+                    let n = match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let mut read = read.lock().expect("output mutex poisoned");
+                    // One more than fits, to know that something is missing.
+                    let room = (cap + 1).saturating_sub(read.len());
+                    read.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            });
+        }
+        Self { read, ended, cap }
+    }
+
+    /// Once the program has ended.
+    fn text(self) -> String {
+        let _ = self.ended.recv_timeout(Self::REST);
+        let read = std::mem::take(&mut *self.read.lock().expect("output mutex poisoned"));
+        bounded_text(read, self.cap)
+    }
+}
+
+/// Fails if the program does not start or has to be killed at `timeout`.
+pub(crate) fn run_command(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<CommandEnd> {
     let mut child = Command::new(prog)
         .args(args)
         .process_group(0)
@@ -2007,16 +2143,8 @@ fn run_command_with_timeout(
         .with_context(|| format!("spawning `{prog}`"))?;
 
     let pid = child.id() as i32;
-    let out_pipe = child.stdout.take();
-    let err_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        if stdout_cap > 0 {
-            read_bounded_pipe(out_pipe, stdout_cap)
-        } else {
-            String::new()
-        }
-    });
-    let err_handle = std::thread::spawn(move || read_bounded_pipe(err_pipe, 4096));
+    let stdout = Output::of(child.stdout.take(), stdout_cap);
+    let stderr = Output::of(child.stderr.take(), 4096);
 
     let started = Instant::now();
     let status = loop {
@@ -2031,8 +2159,6 @@ fn run_command_with_timeout(
                     }
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
                     bail!("`{prog}` timed out");
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -2040,16 +2166,11 @@ fn run_command_with_timeout(
             Err(e) => return Err(e).with_context(|| format!("waiting for `{prog}`")),
         }
     };
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    if !status.success() {
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            bail!("`{prog}` exited with {status}");
-        }
-        bail!("`{prog}` failed: {detail}");
-    }
-    Ok(stdout)
+    Ok(CommandEnd {
+        status,
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+    })
 }
 
 /* --------------------------------------------------------------------------
@@ -2383,7 +2504,7 @@ fn atomic_write_private_0600(target: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_preserving_mode(target, bytes, Some(0o600))
 }
 
-fn atomic_write_preserving_mode(
+pub(crate) fn atomic_write_preserving_mode(
     target: &Path,
     bytes: &[u8],
     forced_mode: Option<u32>,
@@ -2416,8 +2537,9 @@ fn atomic_write_preserving_mode(
         }
         f.write_all(bytes)
             .with_context(|| format!("writing {}", tmp.display()))?;
-        f.flush()
-            .with_context(|| format!("flushing {}", tmp.display()))?;
+        // On the disk before it takes the place of the file.
+        f.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
         Ok(())
     })();
 
@@ -3069,6 +3191,28 @@ mod tests {
     use super::*;
     use crate::render::ExportTurn;
 
+    #[test]
+    fn a_program_is_over_when_it_ends_and_not_what_it_started() {
+        let run = |script: &str, limit| run_command("sh", &["-c", script], limit, 8);
+        let started = Instant::now();
+        let end = run(
+            "echo out; echo err >&2; sleep 20 &",
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        assert!(end.status.success());
+        assert_eq!(
+            (end.stdout.as_str(), end.stderr.as_str()),
+            ("out\n", "err\n")
+        );
+        assert!(run("sleep 20 & sleep 20", Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let long = run("printf 123456789; exit 3", Duration::from_secs(15)).unwrap();
+        assert_eq!(long.status.code(), Some(3));
+        assert!(long.stdout.starts_with("12345678\n"), "{}", long.stdout);
+    }
+
     fn make_temp_dir(tag: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
@@ -3076,6 +3220,211 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn hunk(kind: &str, section: &str, before: &str, after: &str) -> DistillHunk {
+        DistillHunk {
+            id: String::new(),
+            kind: kind.to_string(),
+            section: section.to_string(),
+            before: Some(before.to_string()),
+            after: Some(after.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_hunk_changes_whole_lines_of_its_section_and_nothing_else() {
+        let memory = "# About me\n\n## Work\n- Never share: keys\n- Likes teapots\n\n\n## Home  \n\
+                      - Likes tea\n- Never share: keys\n  - Not even one\n\n### Pets\n- A cat\n\n\
+                      ```\n## Home\n```\n";
+        let done = |h: DistillHunk| apply_distill_hunks(memory, &[h]).unwrap();
+        assert_eq!(
+            done(hunk(
+                "update",
+                "## Home",
+                "- Never share: keys",
+                "- Share: keys"
+            )),
+            memory.replacen(
+                "- Likes tea\n- Never share: keys",
+                "- Likes tea\n- Share: keys",
+                1
+            )
+        );
+        assert_eq!(
+            done(hunk("remove", "home", "- Likes tea", "")),
+            memory.replacen("- Likes tea\n", "", 1)
+        );
+        // The indentation is the file's if the hunk has none.
+        assert_eq!(
+            done(hunk("update", "## Home", "- Not even one", "- Not two")),
+            memory.replacen("  - Not even one", "  - Not two", 1)
+        );
+        assert_eq!(
+            done(hunk(
+                "prune",
+                "## Home",
+                "- Never share: keys\n  - Not even one",
+                ""
+            )),
+            memory.replacen(
+                "- Likes tea\n- Never share: keys\n  - Not even one\n",
+                "- Likes tea\n",
+                1
+            )
+        );
+        for (section, text) in [
+            ("## Work", "- Likes tea"),
+            ("## Work", "- Not even one"),
+            ("## Home", "Likes tea"),
+            ("## Garden", "- Likes tea"),
+            // Without a section it is any line, and there are two.
+            ("", "- Never share: keys"),
+        ] {
+            for kind in ["update", "remove", "prune"] {
+                let one = hunk(kind, section, text, "- x");
+                assert!(
+                    apply_distill_hunks(memory, &[one]).is_err(),
+                    "{section} {text}"
+                );
+            }
+        }
+        let twice = "## A\n- x\n- x\n\n## B\n- y\n\n## B\n- z\n";
+        for (section, text) in [("## A", "- x"), ("## B", "- y")] {
+            let one = hunk("remove", section, text, "");
+            assert!(apply_distill_hunks(twice, &[one]).is_err(), "{section}");
+        }
+        // One that cannot be made keeps the others from being made.
+        let both = [
+            hunk("remove", "## Home", "- Likes tea", ""),
+            hunk("remove", "## Home", "- Likes coffee", ""),
+        ];
+        let error = apply_distill_hunks(memory, &both).unwrap_err();
+        assert!(!format!("{error:#}").contains("Likes"), "{error:#}");
+    }
+
+    #[test]
+    fn a_hunk_that_would_not_do_what_it_shows_is_refused() {
+        let memory = "## Home\n- Likes tea and cake\n- Likes tea\n";
+        for (kind, before, after) in [
+            ("add", "", "- Likes tea"),
+            ("add", "- Likes tea", "- Likes milk"),
+            ("add", "", ""),
+            ("update", "", "- Likes tea"),
+            ("update", "- Gone", "- Likes tea"),
+            ("remove", "- Gone", ""),
+            ("remove", "", "- Likes milk"),
+            ("prune", "", ""),
+            ("replace", "- Likes tea", "- Likes milk"),
+        ] {
+            let one = hunk(kind, "## Home", before, after);
+            assert!(
+                apply_distill_hunks(memory, &[one]).is_err(),
+                "{kind} {before} {after}"
+            );
+        }
+        // Part of another line, or in another section, is not there yet.
+        for (section, text) in [("## Home", "- Likes tea and"), ("## Work", "- Likes tea")] {
+            let one = hunk("add", section, "", text);
+            let updated = apply_distill_hunks(memory, &[one]).unwrap();
+            assert!(updated.starts_with(memory), "{updated}");
+            assert!(updated.ends_with(&format!("{text}\n")), "{updated}");
+        }
+        // The line ends are the file's.
+        let one = hunk("add", "## Home", "", "- A\n- B");
+        assert_eq!(
+            apply_distill_hunks("## Home\r\n- C\r\n", &[one]).unwrap(),
+            "## Home\r\n- C\r\n- A\r\n- B\r\n"
+        );
+    }
+
+    #[test]
+    fn an_approval_is_carried_out_whole_or_not_at_all() {
+        let dir = make_temp_dir("approve-whole");
+        let (state, skills) = (dir.join("state"), dir.join("skills"));
+        let project = state.join("projects/demo/memory.md");
+        let global = dir.join("notes/memory.md");
+        for file in [&project, &global] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        let mut config = Config {
+            state_dir: state.clone(),
+            ..Config::default()
+        };
+        config.instructions.memory_max_chars = 80;
+        config.instructions.memory_file = global.clone();
+        let skill = skills.join("log-triage/SKILL.md");
+        let memory = "## Home\n- Likes tea\n";
+        for target in [&global, &project] {
+            let approve = |after: &str| {
+                let payload = serde_json::json!({
+                    "targetFile": target,
+                    "hunks": [
+                        {"kind": "remove", "section": "## Home", "before": "- Likes tea"},
+                        {"kind": "add", "section": "## Home", "after": after}
+                    ],
+                    "includeSkill": true,
+                    "skillDraft": {"name": "Log Triage", "previewMarkdown": "# New"}
+                });
+                approve_distill_changes(&config, Some(&state), Some(&skills), &payload, None)
+            };
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            std::fs::write(target, memory).unwrap();
+
+            // Memory that is too long keeps the skill from being saved.
+            assert!(approve(&"x".repeat(20_000)).is_err());
+            assert!(!skill.exists());
+            assert_eq!(read(target), memory);
+
+            // A skill that is there keeps memory from being changed.
+            std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            std::fs::write(&skill, "# Mine\n").unwrap();
+            let error = approve("- Likes milk").unwrap_err().to_string();
+            assert!(error.contains("a skill `log-triage` already"), "{error}");
+            assert_eq!(
+                (read(&skill), read(target)),
+                ("# Mine\n".into(), memory.into())
+            );
+            std::fs::remove_dir_all(&skills).unwrap();
+
+            // Memory that cannot be written takes the skill back.
+            if target == &global {
+                let folder = global.parent().unwrap();
+                let mode = |m| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(m));
+                mode(0o500).unwrap();
+                // Root, as in a container, may write there all the same.
+                let probe = folder.join("probe");
+                let is_root = std::fs::write(&probe, "").is_ok();
+                let refused = is_root || approve("- Likes milk").is_err();
+                mode(0o700).unwrap();
+                let _ = std::fs::remove_file(&probe);
+                assert!(refused);
+                assert!(!skill.parent().unwrap().exists());
+                assert_eq!(read(target), memory);
+            }
+
+            // A skill that an interrupted try has left is the same one.
+            std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            std::fs::write(&skill, "# New\n").unwrap();
+            approve("- Likes milk").unwrap();
+            assert_eq!(read(target).trim(), "## Home\n\n- Likes milk");
+            // And once more is refused, and does no harm.
+            assert!(approve("- Likes milk").is_err());
+            assert_eq!(read(target).trim(), "## Home\n\n- Likes milk");
+            std::fs::remove_dir_all(&skills).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_task_keeps_the_line_ends_of_the_note() {
+        let note = "# Day\n\n## Personal\n- [ ] Cook\n\nText\n";
+        let added = insert_journal_task_prepend(note, "Read");
+        assert_eq!(added, note.replace("- [ ] Cook", "- [ ] Read\n- [ ] Cook"));
+        assert_eq!(
+            insert_journal_task_prepend(&note.replace('\n', "\r\n"), "Read"),
+            added.replace('\n', "\r\n")
+        );
     }
 
     #[test]

@@ -1,0 +1,266 @@
+{
+  "about": "The same card after it was approved: the ticks can be read, nothing can be approved again.",
+  "host": {},
+  "input": {
+    "data": {
+      "memoryHunks": [
+        {
+          "after": "- Prefers trains over flights for trips under six hours.",
+          "id": "h1",
+          "kind": "add",
+          "reason": "Said twice this week while planning the Lund trip.",
+          "section": "## Preferences"
+        },
+        {
+          "after": "- Reports: exporter rewrite is **in review** (MR 87).",
+          "before": "- Reports: exporter rewrite is **planned**.",
+          "id": "h2",
+          "kind": "update",
+          "reason": "The merge request was opened on Thursday.",
+          "section": "## Projects"
+        },
+        {
+          "accepted": false,
+          "before": "- Tomas covers support until the end of February.",
+          "id": "h3",
+          "kind": "remove",
+          "section": "## People"
+        }
+      ],
+      "memoryMaxChars": 12000,
+      "memoryUsedChars": 4210,
+      "skillDraft": {
+        "name": "weekly-review",
+        "occurrences": 4,
+        "path": "skills/weekly-review/SKILL.md",
+        "previewMarkdown": "---\nname: weekly-review\ndescription: Close the week and plan the next one.\n---\n\n# Weekly review\n\n1. List what was finished.\n2. Move what was not, with a `reason`.\n",
+        "summary": "The same four steps every Friday afternoon."
+      },
+      "skippedScheduledTurns": 3,
+      "targetFile": "memory/MEMORY.md"
+    },
+    "kind": "distill_diff",
+    "state": "done",
+    "title": "Memory update"
+  },
+  "values": {
+    "hunk.0": true,
+    "hunk.1": true,
+    "hunk.2": false,
+    "skill": true
+  },
+  "vectors": [
+    {
+      "counts": [
+        "2/3 selected"
+      ],
+      "values": {
+        "hunk.0": true,
+        "hunk.1": true,
+        "hunk.2": false,
+        "skill": true
+      }
+    },
+    {
+      "refused": "hunk.2: this card is done, and what it holds can no longer be changed",
+      "values": {
+        "hunk.2": true
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "role": "note",
+        "text": "3 scheduled turns skipped",
+        "type": "text"
+      },
+      {
+        "label": "Memory: 4210 / 12000 chars",
+        "max": 12000,
+        "type": "progress",
+        "value": 4210
+      },
+      {
+        "children": [
+          {
+            "label": "selected",
+            "of": "hunk",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "lines": [
+                      {
+                        "op": "add",
+                        "runs": [
+                          {
+                            "text": "- Prefers trains over flights for trips under six hours.",
+                            "token": "fg"
+                          }
+                        ]
+                      }
+                    ],
+                    "type": "diff"
+                  }
+                ],
+                "meta": "Add",
+                "name": "hunk.0",
+                "subtitle": "Said twice this week while planning the Lund trip.",
+                "title": "Preferences",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "lines": [
+                      {
+                        "op": "del",
+                        "runs": [
+                          {
+                            "text": "- Reports: exporter rewrite is **planned**.",
+                            "token": "fg"
+                          }
+                        ]
+                      },
+                      {
+                        "op": "add",
+                        "runs": [
+                          {
+                            "text": "- Reports: exporter rewrite is **in review** (MR 87).",
+                            "token": "fg"
+                          }
+                        ]
+                      }
+                    ],
+                    "type": "diff"
+                  }
+                ],
+                "meta": "Update",
+                "name": "hunk.1",
+                "subtitle": "The merge request was opened on Thursday.",
+                "title": "Projects",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "children": [
+                  {
+                    "lines": [
+                      {
+                        "op": "del",
+                        "runs": [
+                          {
+                            "text": "- Tomas covers support until the end of February.",
+                            "token": "fg"
+                          }
+                        ]
+                      }
+                    ],
+                    "type": "diff"
+                  }
+                ],
+                "meta": "Remove",
+                "name": "hunk.2",
+                "title": "People",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Changes",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "skills/weekly-review/SKILL.md",
+                    "type": "text"
+                  },
+                  {
+                    "children": [
+                      {
+                        "lines": [
+                          [
+                            {
+                              "text": "---",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": "name: weekly-review",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": "description: Close the week and plan the next one.",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": "---",
+                              "token": "fg"
+                            }
+                          ],
+                          [],
+                          [
+                            {
+                              "text": "# Weekly review",
+                              "token": "fg"
+                            }
+                          ],
+                          [],
+                          [
+                            {
+                              "text": "1. List what was finished.",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": "2. Move what was not, with a `reason`.",
+                              "token": "fg"
+                            }
+                          ]
+                        ],
+                        "type": "code"
+                      }
+                    ],
+                    "title": "Preview SKILL.md",
+                    "type": "disclosure"
+                  }
+                ],
+                "meta": "4× repeated",
+                "name": "skill",
+                "subtitle": "The same four steps every Friday afternoon.",
+                "title": "weekly-review",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "New skill",
+        "type": "section"
+      }
+    ],
+    "state": "done",
+    "subtitle": "memory/MEMORY.md",
+    "title": "Memory update"
+  }
+}

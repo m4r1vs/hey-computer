@@ -32,7 +32,9 @@ use gtk4::prelude::*;
 use hey_computer::config::Config;
 use hey_computer::ipc;
 use hey_computer::projects::{self, ProjectStatus};
-use hey_computer::protocol::{Reply, Request, StatusNote, WidgetSpec};
+use hey_computer::protocol::{
+    Reply, Request, StatusNote, TurnWidget, WidgetActionOutcome, WidgetSpec,
+};
 use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
 use hey_computer::viewer_core::{
@@ -46,6 +48,7 @@ use hey_computer::viewer_core::{
     resolve_assets_dir, resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
     thread_run_state_as_str, verify_ipc_envelope,
 };
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use webkit6::prelude::*;
 use webkit6::{
@@ -70,13 +73,14 @@ use self::instance::{
     normalize_state_dir, resolve_initial_target, resolve_thread_target, try_focus_existing,
 };
 use self::loader::{
-    ViewerHistoryFeed, ViewerThread, load_activated_day_plan_dates, preview_project_subpage,
+    ViewerHistoryFeed, ViewerThread, is_live_morning_brief, load_activated_day_plan_dates,
+    preview_project_subpage,
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::stream::{
-    AskStreamParams, AttachStreamParams, StreamUiEvent, TtsUiEvent, normalize_ask_profile,
-    send_projects_reload_best_effort, send_schedule_reload_best_effort, spawn_ask_stream,
-    spawn_attach_stream, spawn_tts_stream,
+    AskStreamParams, AttachStreamParams, CardActionReply, CardActionResult, CardPress, StartedTurn,
+    StreamUiEvent, TtsUiEvent, normalize_ask_profile, send_projects_reload_best_effort,
+    send_schedule_reload_best_effort, spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -2909,25 +2913,17 @@ fn handle_ipc_message(
                 return;
             }
 
-            // 3. Require explicit confirmation in a native GTK4 AlertDialog (Cancel is default).
-            let (heading, detail) = format_snippet_confirm_preview(&code, &lang);
-            let dialog = gtk4::AlertDialog::builder()
-                .modal(true)
-                .message(&heading)
-                .detail(&detail)
-                .buttons(["Cancel", "Run"])
-                .cancel_button(0)
-                .default_button(0)
-                .build();
+            // 3. Require explicit confirmation of the whole snippet (Cancel is default).
+            let (heading, preview) = format_snippet_confirm_preview(&code, &lang);
+            let answer = ask_to_run_snippet(window, &heading, &preview);
 
             let wv = webview.clone();
-            let win = window.clone();
             let lang_for_done = lang.clone();
             let block_for_done = block_id;
             let key_for_done = caller_key;
             glib::spawn_future_local(async move {
-                let confirmed = matches!(dialog.choose_future(Some(&win)).await, Ok(1));
-                if !confirmed {
+                // An error is a dialog that went away without an answer.
+                if !answer.await.unwrap_or(false) {
                     dispatch_to_js(
                         &wv,
                         &json!({
@@ -3744,6 +3740,7 @@ fn handle_ipc_message(
         "widget_action" => {
             handle_widget_action(msg, state, webview);
         }
+        "card_action" => handle_card_action(msg, state, webview),
         "widget_error" => {
             let err_msg = msg
                 .message
@@ -5224,6 +5221,200 @@ fn start_pdf_export(state: &Rc<AppState>, webview: &WebView, date_ymd: &str, tit
     print_op.print();
 }
 
+/// A control of a card that the daemon acts on. What it does is not known
+/// here, only what became of it.
+fn handle_card_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &WebView) {
+    let press = msg.payload.clone().unwrap_or_default();
+    // The page waits for an answer, whatever it is.
+    let give_up = |action_id: String, message: String| {
+        let result = CardActionResult {
+            action_id,
+            outcome: WidgetActionOutcome::Failed,
+            settled: false,
+            message,
+            widgets: Vec::new(),
+        };
+        show_card_action(state, webview, &result);
+    };
+    let press: CardPress = match CardPress::deserialize(&press) {
+        Ok(press) => press,
+        Err(err) => {
+            // The error itself could have a text of the person in it.
+            tracing::warn!("card action that cannot be read ({:?})", err.classify());
+            let action_id = press["actionId"].as_str().unwrap_or_default();
+            return give_up(
+                action_id.to_string(),
+                "This card cannot be used.".to_string(),
+            );
+        }
+    };
+    let action_id = press.action_id.clone();
+    let Some(transport) = state.effective_transport() else {
+        let app = &hey_computer::copy::shared().brand.app;
+        return give_up(action_id, format!("{app} is not running."));
+    };
+    let card_turn = press.turn_id;
+    let (state, webview) = (Rc::clone(state), webview.clone());
+    stream::send_card_action(transport, press, move |reply| match reply {
+        CardActionReply::Ended(result) => show_card_action(&state, &webview, &result),
+        CardActionReply::Started(turn) => {
+            // Otherwise the person is told about the answer in the usual ways.
+            let following = state.active_stream_seq.get();
+            if may_follow_card_turn(following, &state.active_thread.borrow(), card_turn) {
+                follow_card_turn(turn, &state, &webview);
+            }
+            dispatch_to_js(
+                &webview,
+                &json!({
+                    "type": "card_action",
+                    "actionId": action_id,
+                    "outcome": "started",
+                    "settled": true,
+                }),
+            );
+        }
+    });
+}
+
+/// Whether the page can go over to a turn that a card of `card_turn` started:
+/// not if it follows another turn by now (`following`, 0 for none), whose
+/// reader would be stopped, and only in the conversation with that card. The
+/// id of a [`ViewerThread`] does not tell: all new ones have the same.
+fn may_follow_card_turn(following: u64, shown: &ViewerThread, card_turn: u64) -> bool {
+    following == 0
+        && shown
+            .turns
+            .iter()
+            .any(|turn| turn.turn_id == Some(card_turn))
+}
+
+/// Show a turn that a control started, like one of a prompt.
+fn follow_card_turn(turn: StartedTurn, state: &Rc<AppState>, webview: &WebView) {
+    detach_active_stream(state);
+    let ctx = Rc::new(RefCell::new(StreamTurnContext {
+        prompt_for_ui: String::new(),
+        // The daemon wrote it, for Computer.
+        hide_prompt: true,
+        start_profile: None,
+        requested_project: None,
+        origin_widget_action: None,
+        status_notes: Vec::new(),
+    }));
+    let (wv, state_clone) = (webview.clone(), Rc::clone(state));
+    let ctx_clone = Rc::clone(&ctx);
+    let seq_cell = Rc::new(Cell::new(0u64));
+    let seq_for_cb = Rc::clone(&seq_cell);
+    let seq = register_stream_handler(move |ev| {
+        handle_stream_ui_event(seq_for_cb.get(), ev, &state_clone, &wv, &ctx_clone);
+    });
+    seq_cell.set(seq);
+    state.active_stream_seq.set(seq);
+    handle_stream_ui_event(
+        seq,
+        StreamUiEvent::Started { id: turn.id },
+        state,
+        webview,
+        &ctx,
+    );
+    let state_dir = state.local_store_dir().map(Path::to_path_buf);
+    *state.active_stream_abort.borrow_mut() =
+        stream::follow_started_turn(turn, state_dir, move |ev| deliver_stream_event(seq, ev));
+}
+
+fn show_card_action(state: &AppState, webview: &WebView, result: &CardActionResult) {
+    put_in_place(&mut state.active_thread.borrow_mut(), &result.widgets);
+    match serde_json::to_value(result) {
+        Ok(mut event) => {
+            event["type"] = json!("card_action");
+            dispatch_to_js(webview, &event);
+        }
+        Err(err) => tracing::warn!("cannot tell the page about a card action: {err}"),
+    }
+}
+
+/// Reads the conversation again for the cards in it. The daemon tells only the
+/// client that used a card what became of it, not one that found the turn of
+/// that card running (a window that was closed and opened again).
+fn show_cards_as_stored(state: &Rc<AppState>, webview: &WebView) {
+    let Some(turn_id) = state.latest_turn_id.get() else {
+        return;
+    };
+    let local_dir = state.local_store_dir().map(Path::to_path_buf);
+    let transport = state.effective_transport();
+    let drop_cap = state.cli.drop_cap;
+    let (state, webview) = (Rc::clone(state), webview.clone());
+    glib::spawn_future_local(async move {
+        // The daemon stores the card right behind the answer that has ended here.
+        glib::timeout_future(Duration::from_millis(500)).await;
+        let read = gio::spawn_blocking(move || {
+            loader::load_thread_for_turn_with_transport(
+                local_dir.as_deref(),
+                transport.as_ref(),
+                turn_id,
+                drop_cap,
+            )
+        })
+        .await;
+        match read {
+            Ok(Ok(Some((stored, _)))) => {
+                // By now it may show another conversation, which has none of them.
+                let changed = changed_cards(&state.active_thread.borrow(), &stored);
+                if !changed.is_empty() {
+                    put_in_place(&mut state.active_thread.borrow_mut(), &changed);
+                    dispatch_to_js(
+                        &webview,
+                        &json!({ "type": "cards_changed", "widgets": changed }),
+                    );
+                }
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(err)) => tracing::warn!("cannot read the cards again: {err:#}"),
+        }
+    });
+}
+
+/// The cards of `stored` that `shown` has in another version.
+fn changed_cards(shown: &ViewerThread, stored: &ViewerThread) -> Vec<TurnWidget> {
+    let mut changed = Vec::new();
+    for turn in &stored.turns {
+        let Some(turn_id) = turn.turn_id else {
+            continue;
+        };
+        let before = shown
+            .turns
+            .iter()
+            .filter(|old| old.turn_id == Some(turn_id))
+            .flat_map(|old| &old.widgets);
+        for widget in &turn.widgets {
+            if before
+                .clone()
+                .any(|old| old.id == widget.id && old != widget)
+            {
+                changed.push(TurnWidget {
+                    turn_id,
+                    widget: widget.clone(),
+                });
+            }
+        }
+    }
+    changed
+}
+
+/// Every card of `widgets` for the one with the same turn and id.
+fn put_in_place(thread: &mut ViewerThread, widgets: &[TurnWidget]) {
+    for new in widgets {
+        let shown = thread
+            .turns
+            .iter_mut()
+            .filter(|turn| turn.turn_id == Some(new.turn_id))
+            .flat_map(|turn| &mut turn.widgets)
+            .filter(|widget| widget.id == new.widget.id);
+        for widget in shown {
+            *widget = new.widget.clone();
+        }
+    }
+}
+
 fn handle_widget_action(msg: &IncomingMessage, state: &Rc<AppState>, webview: &WebView) {
     let widget_kind = msg
         .widget_kind
@@ -5832,6 +6023,9 @@ fn update_active_widget_data_in_memory(
             w.kind == widget_kind && (target_id.is_none() || target_id == Some(w.id.as_str()))
         }) {
             w.data = new_data.clone();
+            // It shows the old data.
+            w.view = None;
+            w.rev = None;
             return Some((turn.turn_id, turn.widgets.clone()));
         }
     }
@@ -6073,6 +6267,7 @@ fn handle_stream_ui_event(
             widgets,
             pending_question,
             queued_messages,
+            segments: _,
         } => {
             let (prompt_for_ui, hide_prompt) = resolve_live_prompt_visibility(&request, false);
             {
@@ -6127,7 +6322,13 @@ fn handle_stream_ui_event(
             );
             dispatch_to_js(webview, &start_ev);
         }
-        StreamUiEvent::Progress { id, status } => {
+        // The one card that is live goes on with the text of the turn that took
+        // the follow-up in: this viewer has dropped the stream of that turn.
+        StreamUiEvent::Progress {
+            id,
+            status,
+            taken: _,
+        } => {
             dispatch_to_js(
                 webview,
                 &json!({
@@ -6205,7 +6406,12 @@ fn handle_stream_ui_event(
                 }),
             );
         }
-        StreamUiEvent::Chunk { id, delta, html } => {
+        StreamUiEvent::Chunk {
+            id,
+            delta,
+            html,
+            segments: _,
+        } => {
             dispatch_to_js(
                 webview,
                 &json!({
@@ -6222,6 +6428,7 @@ fn handle_stream_ui_event(
             id,
             widget,
             widgets,
+            segments: _,
         } => {
             dispatch_to_js(
                 webview,
@@ -6234,6 +6441,7 @@ fn handle_stream_ui_event(
                 }),
             );
         }
+        StreamUiEvent::CardAction(result) => show_card_action(state, webview, &result),
         StreamUiEvent::Reset { id } => {
             dispatch_to_js(
                 webview,
@@ -6256,6 +6464,7 @@ fn handle_stream_ui_event(
             status_notes,
             duration_ms,
             activated_day_plan_dates,
+            segments: _,
         } => {
             clear_stream_slot_if_current(state, seq);
             state.active_conversation_id.set(None);
@@ -6269,6 +6478,13 @@ fn handle_stream_ui_event(
                 status_notes
             };
             let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+            let is_morning_brief = is_live_morning_brief(
+                Some(&state.active_thread.borrow()),
+                id,
+                conversation_id,
+                &c.prompt_for_ui,
+                &markdown,
+            );
             let (viewer_turn, done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
                 id,
                 conversation_id,
@@ -6276,6 +6492,7 @@ fn handle_stream_ui_event(
                 hide_prompt: c.hide_prompt,
                 markdown: &markdown,
                 html: &html,
+                segments: None,
                 widgets: &widgets,
                 denied: &denied,
                 profile: profile.as_deref(),
@@ -6284,6 +6501,7 @@ fn handle_stream_ui_event(
                 duration_ms,
                 created_at: &created_at,
                 drop_cap: state.cli.drop_cap,
+                is_morning_brief,
                 activated_day_plan_dates: &activated_day_plan_dates,
             });
 
@@ -6333,7 +6551,7 @@ fn handle_stream_ui_event(
 
             dispatch_history_refresh(state, webview, String::new(), false);
         }
-        StreamUiEvent::Error { id, message } => {
+        StreamUiEvent::Error { id, message, .. } => {
             clear_stream_slot_if_current(state, seq);
             state.active_conversation_id.set(None);
             state.active_thread.borrow_mut().active_conversation_id = None;
@@ -6374,6 +6592,7 @@ fn handle_stream_ui_event(
         StreamUiEvent::AttachUnavailable {
             conversation_id,
             message,
+            ..
         } => {
             clear_stream_slot_if_current(state, seq);
             let target_turn_id = state.latest_turn_id.get().unwrap_or(conversation_id);
@@ -6497,7 +6716,11 @@ fn start_attach_stream(state: &Rc<AppState>, webview: &WebView, conversation_id:
     let seq_cell = Rc::new(Cell::new(0u64));
     let seq_for_cb = Rc::clone(&seq_cell);
     let seq = register_stream_handler(move |ev| {
+        let ended = matches!(ev, StreamUiEvent::Done { .. } | StreamUiEvent::Error { .. });
         handle_stream_ui_event(seq_for_cb.get(), ev, &state_clone, &wv, &ctx);
+        if ended {
+            show_cards_as_stored(&state_clone, &wv);
+        }
     });
     seq_cell.set(seq);
 
@@ -6742,18 +6965,21 @@ fn effective_memory_config(state: &AppState) -> Config {
     cfg
 }
 
+/// What the page gets when the wallpaper's colors change.
+fn palette_changed_event(pal: &WallpaperPalette) -> Value {
+    json!({
+        "type": "palette_changed",
+        "primaryHex": pal.primary_hex,
+        "secondaryHex": pal.secondary_hex,
+        "primaryRgb": pal.primary_rgb,
+        "secondaryRgb": pal.secondary_rgb,
+        "onPrimaryHex": pal.on_primary_hex,
+        "material": pal.material_roles().into_iter().collect::<HashMap<_, _>>(),
+    })
+}
+
 fn dispatch_palette_changed(webview: &WebView, pal: &WallpaperPalette) {
-    dispatch_to_js(
-        webview,
-        &json!({
-            "type": "palette_changed",
-            "primaryHex": pal.primary_hex,
-            "secondaryHex": pal.secondary_hex,
-            "primaryRgb": pal.primary_rgb,
-            "secondaryRgb": pal.secondary_rgb,
-            "onPrimaryHex": pal.on_primary_hex,
-        }),
-    );
+    dispatch_to_js(webview, &palette_changed_event(pal));
 }
 
 fn setup_live_theme_watcher(webview: &WebView, state: &Rc<AppState>) {
@@ -6890,6 +7116,113 @@ fn apply_webview_bg(
     webview.set_background_color(&rgba);
 }
 
+/// Asks whether to run a snippet, with all of it to read. A window of its own, because
+/// `gtk4::AlertDialog` cannot scroll and a long snippet would push its buttons off the screen.
+/// Whatever is not a click on "Run" is a no: Escape, closing it, or the viewer going away.
+fn ask_to_run_snippet(
+    parent: &gtk4::ApplicationWindow,
+    heading: &str,
+    code: &str,
+) -> tokio::sync::oneshot::Receiver<bool> {
+    let title = gtk4::Label::builder()
+        .label(heading)
+        .xalign(0.0)
+        .css_classes(["title-4"])
+        .build();
+    let text = gtk4::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .top_margin(10)
+        .bottom_margin(10)
+        .left_margin(12)
+        .right_margin(12)
+        .build();
+    text.buffer().set_text(code);
+    let scroller = gtk4::ScrolledWindow::builder()
+        .child(&text)
+        .has_frame(true)
+        // A scroll bar that hides itself would hide that there is more to read.
+        .overlay_scrolling(false)
+        .min_content_height(80)
+        .vexpand(true)
+        .build();
+    let cancel = gtk4::Button::with_label("Cancel");
+    let run = gtk4::Button::with_label("Run");
+    let buttons = gtk4::Box::builder()
+        .spacing(8)
+        .halign(gtk4::Align::End)
+        .build();
+    buttons.append(&cancel);
+    buttons.append(&run);
+    let content = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+    content.append(&title);
+    content.append(&scroller);
+    content.append(&buttons);
+    let dialog = gtk4::Window::builder()
+        .title(heading)
+        .transient_for(parent)
+        .modal(true)
+        .default_width(680)
+        // About what the lines take, up to half a screen. The text does not know its height yet.
+        .default_height(150 + 19 * code.lines().count().clamp(3, 22) as i32)
+        .child(&content)
+        .build();
+    dialog.set_default_widget(Some(&cancel));
+    gtk4::prelude::GtkWindowExt::set_focus(&dialog, Some(&cancel));
+
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    // Only the button holds it, so it goes, and the wait ends, when the dialog does.
+    let sender = Cell::new(Some(sender));
+    let window = dialog.downgrade();
+    run.connect_clicked(move |_| {
+        if let Some(sender) = sender.take() {
+            let _ = sender.send(true);
+        }
+        if let Some(window) = window.upgrade() {
+            window.destroy();
+        }
+    });
+    let window = dialog.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(window) = window.upgrade() {
+            window.destroy();
+        }
+    });
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let window = dialog.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(window) = window.upgrade() {
+            window.destroy();
+        }
+        glib::Propagation::Stop
+    });
+    dialog.add_controller(keys);
+    // The viewer can be hidden or closed from outside while the question is open.
+    parent.connect_closure(
+        "unmap",
+        false,
+        glib::closure_local!(
+            #[watch]
+            dialog,
+            move |_: gtk4::ApplicationWindow| dialog.destroy()
+        ),
+    );
+    dialog.present();
+    answer
+}
+
 /// Takes the color of the GTK theme off the window, so that only the page covers what is behind.
 fn clear_window_bg(window: &gtk4::ApplicationWindow) {
     let provider = gtk4::CssProvider::new();
@@ -6968,6 +7301,9 @@ fn resolve_startup(
 ) -> Result<ResolvedStartup> {
     resolve_startup_with_transport(cli, config, state_dir, socket, None)
 }
+
+#[cfg(test)]
+mod card_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7219,7 +7555,7 @@ mod tests {
 
         let html = build_shell_html("{}", "auto", "dark", true, Some(&pal), false);
         assert!(html.contains(
-            "style=\"--primary-color: 89, 120, 5; --secondary-color: 216, 157, 63; --on-primary-color: #FFFCF0;\""
+            "style=\"--primary-color: 89, 120, 5; --secondary-color: 216, 157, 63; --on-primary-color: #FFFCF0; --md-sys-color-primary: light-dark(#"
         ));
 
         let bright_hex_only = r##"{
@@ -7570,6 +7906,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.mark_running(
             1,
@@ -7585,6 +7923,9 @@ mod tests {
             vec!["sudo reboot".to_string()],
             vec![WidgetSpec {
                 id: "w-transit".to_string(),
+                slot: None,
+                view: None,
+                rev: None,
                 kind: "transit_board".to_string(),
                 title: "Live Departures".to_string(),
                 data: json!({ "origin": "Westpark", "destination": "Harbor Quay", "routes": [] }),
@@ -7611,6 +7952,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_suppressed(2, "HEARTBEAT_OK".to_string(), 1_764_070_000_500);
 
@@ -7633,6 +7976,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_failed(
             3,
@@ -7826,12 +8171,18 @@ mod tests {
         // 4. Scoped confirm ack cleanliness check.
         let activated_widget = WidgetSpec {
             id: "dp-1".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "day_plan".to_string(),
             title: "Plan".to_string(),
             data: json!({ "status": "activated", "roterFaden": "Done" }),
         };
         let error_widget = WidgetSpec {
             id: "dp-err".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "day_plan".to_string(),
             title: "Plan".to_string(),
             data: json!({ "status": "failed", "roterFaden": "Nope" }),
@@ -7951,6 +8302,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_completed(
             10,
@@ -7977,6 +8330,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_completed(
             20,
@@ -8159,6 +8514,7 @@ mod tests {
             hide_prompt: confirm_hidden,
             markdown: "Plan activated.",
             html: "<p>Plan activated.</p>",
+            segments: None,
             widgets: &[],
             denied: &[],
             profile: None,
@@ -8167,6 +8523,7 @@ mod tests {
             duration_ms: 1200,
             created_at: "2026-11-26 09:00",
             drop_cap: false,
+            is_morning_brief: false,
             activated_day_plan_dates: &["2026-11-26".to_string()],
         });
         assert!(confirm_turn.hide_prompt);
@@ -8227,6 +8584,7 @@ mod tests {
             hide_prompt: user_hidden,
             markdown: "Shifted to 14:30.",
             html: "<p>Shifted to 14:30.</p>",
+            segments: None,
             widgets: &[],
             denied: &[],
             profile: Some("fast"),
@@ -8235,6 +8593,7 @@ mod tests {
             duration_ms: 800,
             created_at: "2026-11-26 09:02",
             drop_cap: false,
+            is_morning_brief: false,
             activated_day_plan_dates: &[],
         });
         assert!(!user_turn.hide_prompt);
@@ -8338,9 +8697,14 @@ mod tests {
                 origin_host: None,
                 origin_platform: None,
                 origin_location: None,
+                started_by_action: None,
+                asked_by_person: false,
             });
             let init_widget = WidgetSpec {
                 id: "aotd-1".to_string(),
+                slot: None,
+                view: None,
+                rev: None,
                 kind: "album_of_the_day".to_string(),
                 title: "Album of the Day".to_string(),
                 data: json!({"artist": "Old Artist", "album": "Old Album"}),
@@ -8422,6 +8786,9 @@ mod tests {
                     denied: vec![],
                     widgets: vec![WidgetSpec {
                         id: "aotd-1".to_string(),
+                        slot: None,
+                        view: None,
+                        rev: None,
                         kind: "album_of_the_day".to_string(),
                         title: "Album of the Day".to_string(),
                         data: json!({"artist": "Old Artist", "album": "Old Album"}),
@@ -8431,6 +8798,7 @@ mod tests {
                     tool_icons: vec![],
                     markdown: "Morning".to_string(),
                     html: "<p>Morning</p>".to_string(),
+                    segments: None,
                     is_morning_brief: true,
                     drop_cap_hint: false,
                     hidden: false,
@@ -8601,6 +8969,8 @@ mod tests {
                 origin_host: None,
                 origin_platform: None,
                 origin_location: None,
+                started_by_action: None,
+                asked_by_person: false,
             });
             s.finish_completed(1, "Auth looks good.".to_string(), vec![], now + 50);
 
@@ -8623,6 +8993,8 @@ mod tests {
                 origin_host: None,
                 origin_platform: None,
                 origin_location: None,
+                started_by_action: None,
+                asked_by_person: false,
             });
             s.finish_completed(2, "Hidden answer.".to_string(), vec![], now + 150);
             s.flush().await;
@@ -8897,6 +9269,7 @@ mod tests {
             hide_prompt: false,
             markdown: "All passing.",
             html: "<p>All passing.</p>",
+            segments: None,
             widgets: &[],
             denied: &[],
             profile: Some("deep"),
@@ -8905,6 +9278,7 @@ mod tests {
             duration_ms: 1500,
             created_at: "2026-12-06 10:00",
             drop_cap: false,
+            is_morning_brief: false,
             activated_day_plan_dates: &[],
         });
         assert_eq!(turn.lane, "thread");
@@ -9014,6 +9388,74 @@ mod tests {
         assert_eq!(full_doc.turns.len(), 2);
         assert_eq!(full_doc.title, "Export Verification");
         assert_eq!(full_doc.project_slug.as_deref(), Some("demo"));
+    }
+
+    /// A conversation of these turns, each with a card `plan`, as the page
+    /// tells it.
+    fn thread_with_plans(turns: &[u64]) -> super::ViewerThread {
+        let turns: Vec<_> = turns
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id.to_string(), "turnId": id, "prompt": "", "badge": "", "profile": "",
+                    "lane": "", "origin": "", "createdAt": "", "readingTime": "", "wordCount": 0,
+                    "markdown": "", "html": "",
+                    "widgets": [{ "id": "plan", "kind": "day_plan", "title": "Old", "data": {} }],
+                })
+            })
+            .collect();
+        let mut thread = serde_json::to_value(super::loader::empty_thread(false)).unwrap();
+        thread["turns"] = json!(turns);
+        serde_json::from_value(thread).expect("a thread")
+    }
+
+    #[test]
+    fn a_turn_of_a_card_takes_over_no_other_stream() {
+        let shown = thread_with_plans(&[6, 7]);
+        assert!(super::may_follow_card_turn(0, &shown, 7));
+        // A prompt was sent before the daemon had accepted the action.
+        assert!(!super::may_follow_card_turn(3, &shown, 7));
+        // Another conversation is shown, or a new one. Their ids are the same.
+        let other = thread_with_plans(&[8]);
+        let new = super::loader::empty_thread(false);
+        assert_eq!((&shown.id, &shown.id), (&other.id, &new.id));
+        assert!(!super::may_follow_card_turn(0, &other, 7));
+        assert!(!super::may_follow_card_turn(0, &new, 7));
+    }
+
+    #[test]
+    fn a_changed_card_takes_the_place_of_its_own_only() {
+        let mut thread = thread_with_plans(&[6, 7]);
+        let changed = |turn_id: u64, id: &str| super::TurnWidget {
+            turn_id,
+            widget: serde_json::from_value(
+                json!({ "id": id, "kind": "day_plan", "title": "New", "data": {} }),
+            )
+            .unwrap(),
+        };
+        super::put_in_place(
+            &mut thread,
+            &[changed(7, "plan"), changed(6, "lights"), changed(5, "plan")],
+        );
+        let titles: Vec<_> = thread
+            .turns
+            .iter()
+            .flat_map(|turn| turn.widgets.iter().map(|widget| widget.title.as_str()))
+            .collect();
+        assert_eq!(titles, ["Old", "New"]);
+    }
+
+    #[test]
+    fn only_a_card_that_was_shown_otherwise_is_shown_again() {
+        let shown = thread_with_plans(&[6, 7]);
+        let mut stored = thread_with_plans(&[6, 7, 8]);
+        assert!(super::changed_cards(&shown, &stored).is_empty());
+        stored.turns[0].widgets[0].view = Some(json!({ "state": "done" }));
+        stored.turns[2].widgets[0].view = Some(json!({ "state": "done" }));
+        let changed = super::changed_cards(&shown, &stored);
+        let turns: Vec<_> = changed.iter().map(|card| card.turn_id).collect();
+        assert_eq!(turns, [6]);
+        assert_eq!(changed[0].widget, stored.turns[0].widgets[0]);
     }
 
     #[test]
@@ -9393,6 +9835,71 @@ mod tests {
         );
     }
 
+    /// The function of `viewer.js` itself, on a root element that only has a style.
+    #[test]
+    fn a_new_wallpaper_replaces_the_material_roles_and_nothing_else() {
+        use serde_json::Value;
+
+        let viewer_js = include_str!("../../assets/viewer.js");
+        let start = viewer_js
+            .find("function applyMaterialRoles(")
+            .expect("applyMaterialRoles is in viewer.js");
+        let end = start
+            + viewer_js[start..]
+                .find("\n  function ")
+                .expect("a function after it");
+        let palette = |json: &str| super::palette::parse_palette_json(json).expect("a palette");
+        let before = palette(r##"{"primary_hex":"#205EA6","secondary_hex":"#24837B"}"##);
+        let after = palette(r##"{"primary_hex":"#AF3029","secondary_hex":"#D0A215"}"##);
+
+        let ctx = webkit6::javascriptcore::Context::new();
+        let run = |code: &str| {
+            let value = ctx.evaluate(code);
+            let failed = ctx.exception().map(|e| e.message());
+            assert!(failed.is_none(), "{failed:?} in {code}");
+            value
+                .and_then(|value| value.to_json(0))
+                .map(|json| serde_json::from_str::<Value>(&json).expect("JSON"))
+        };
+        run("const set = new Map([['--primary-color', '1, 2, 3']]);
+             const style = {
+               [Symbol.iterator]: () => set.keys(),
+               setProperty: (name, value) => { set.set(name, value); },
+               removeProperty: (name) => { set.delete(name); },
+             };
+             const document = { documentElement: { style } };");
+        run(&viewer_js[start..end]);
+        let apply = |material: Value| {
+            run(&format!("applyMaterialRoles({material});"));
+            run("Object.fromEntries(set)").expect("the style")
+        };
+
+        let roles = |pal: &super::WallpaperPalette| {
+            let mut event = super::palette_changed_event(pal);
+            assert_eq!(event["type"], "palette_changed");
+            let material = event["material"].take();
+            let mut expected: serde_json::Map<String, Value> = pal
+                .material_roles()
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.into()))
+                .collect();
+            assert_eq!(material, Value::Object(expected.clone()));
+            expected.insert("--primary-color".into(), "1, 2, 3".into());
+            (material, Value::Object(expected))
+        };
+        for pal in [&before, &after] {
+            let (material, expected) = roles(pal);
+            assert_eq!(apply(material), expected);
+        }
+
+        // A role that an event leaves out must not stay from the wallpaper before it, and what
+        // is no role is not taken.
+        let left = json!({ "--primary-color": "1, 2, 3" });
+        assert_eq!(apply(json!({ "color": "red" })), left);
+        apply(roles(&before).0);
+        assert_eq!(apply(Value::Null), left);
+    }
+
     #[test]
     fn snippet_runner_enforces_deny_list_preview_and_no_new_privs() {
         let deny = vec![
@@ -9428,11 +9935,11 @@ mod tests {
         assert_eq!(detail, "echo hello\necho world");
 
         let long_code = (0..30)
-            .map(|i| format!("echo line-{i}"))
+            .map(|i| format!("echo line-{i} {}", "x".repeat(200)))
             .collect::<Vec<_>>()
             .join("\n");
-        let (_, truncated) = super::format_snippet_confirm_preview(&long_code, "sh");
-        assert!(truncated.contains("truncated; 30 lines"));
+        let (_, whole) = super::format_snippet_confirm_preview(&long_code, "sh");
+        assert_eq!(whole, long_code);
 
         // Verify PR_SET_NO_NEW_PRIVS is active inside the spawned child process.
         let nnp = execute_snippet_with_timeout(
@@ -11106,6 +11613,8 @@ date: 2026-12-07
                     origin_host: None,
                     origin_platform: None,
                     origin_location: None,
+                    started_by_action: None,
+                    asked_by_person: false,
                 });
                 st.mark_running(
                     1,
@@ -11182,6 +11691,9 @@ date: 2026-12-07
             origin_host: Some("remote-node".to_string()),
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         };
         let remote_turn_2 = TurnRecord {
             id: 2,

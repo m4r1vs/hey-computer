@@ -1,0 +1,48 @@
+{
+  "about": "A choice holds options and nothing else, and an option stands nowhere else.",
+  "tree": {
+    "children": [
+      {
+        "type": "option",
+        "value": "a",
+        "label": "A"
+      },
+      {
+        "type": "choice",
+        "name": "size",
+        "label": "Size",
+        "children": [
+          {
+            "type": "text",
+            "text": "Small"
+          }
+        ]
+      },
+      {
+        "type": "choice",
+        "name": "color",
+        "label": "Color",
+        "children": []
+      },
+      {
+        "type": "choice",
+        "name": "day",
+        "label": "Day",
+        "value": "sun",
+        "children": [
+          {
+            "type": "option",
+            "value": "sat",
+            "label": "Saturday"
+          },
+          {
+            "type": "option",
+            "value": "sat",
+            "label": "Also Saturday"
+          }
+        ]
+      }
+    ]
+  },
+  "reason": "children[0]: \"option\" belongs inside \"choice\"\nchildren[1].children[0]: only \"option\" can be inside \"choice\", not \"text\"\nchildren[2]: needs \"children\": at least one {\"type\": \"option\", \"value\": \"...\", \"label\": \"...\"}\nchildren[3]: option value \"sat\" is used twice\nchildren[3].value: \"sun\" is not the \"value\" of one of the options"
+}

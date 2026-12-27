@@ -17,6 +17,7 @@ import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
 import io.github.m4r1vs.heycomputer.wire.ThreadRunState
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import java.io.IOException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
@@ -260,6 +261,54 @@ class PhoneControlMonitorTest {
         assertEquals(1, finished.size)
         assertEquals("Compare followers", finished.single().promptText)
         assertEquals("All done!", finished.single().answerMarkdown)
+    }
+
+    @Test
+    fun aFinishedTurnHasTheWidgetsSinceTheLastReset() = runTest {
+        fun widget(id: String) = WidgetSpec(id = id, kind = "map", title = id)
+        val replies = Channel<Reply>(Channel.UNLIMITED)
+        val finished = mutableListOf<FinishedTurnSummary>()
+        val monitor = PhoneControlMonitor(
+            scope = backgroundScope,
+            follow = { replies.consumeAsFlow() },
+            cancelTurn = { Result.success(Unit) },
+            onControlFinished = { finished += it },
+        )
+        monitor.during(auth, PhoneUiAction.CaptureTree()) {}
+        replies.send(
+            Reply.ThreadSnapshot(
+                conversationId = 3L,
+                turnId = 7L,
+                status = ThreadRunState.RUNNING,
+                request = "Plan a route",
+                textSoFar = "",
+                widgets = listOf(widget("before")),
+            ),
+        )
+        replies.send(Reply.Reset(id = 7L))
+        replies.send(Reply.Widget(id = 7L, widget = widget("after")))
+        replies.send(Reply.Answer(id = 7L, text = ""))
+        runCurrent()
+        assertEquals(listOf(widget("after")), finished.single().widgets)
+    }
+
+    @Test
+    fun aFailedTurnKeepsItsWidgets() = runTest {
+        val widget = WidgetSpec(id = "route", kind = "map", title = "Route")
+        val replies = Channel<Reply>(Channel.UNLIMITED)
+        val finished = mutableListOf<FinishedTurnSummary>()
+        val monitor = PhoneControlMonitor(
+            scope = backgroundScope,
+            follow = { replies.consumeAsFlow() },
+            cancelTurn = { Result.success(Unit) },
+            onControlFinished = { finished += it },
+        )
+        monitor.during(auth, PhoneUiAction.CaptureTree()) {}
+        replies.send(Reply.Widget(id = 7L, widget = widget))
+        replies.send(Reply.Failed(id = 7L, reason = FailReason.TIMEOUT, message = "too slow"))
+        runCurrent()
+        assertEquals("too slow", finished.single().errorMessage)
+        assertEquals(listOf(widget), finished.single().widgets)
     }
 
     @Test

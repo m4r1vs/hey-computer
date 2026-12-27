@@ -11,6 +11,7 @@ import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
@@ -25,6 +26,7 @@ import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 import io.github.m4r1vs.heycomputer.wire.TurnOrigin
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -501,6 +503,75 @@ class AssistantOverlayControllerTest {
             val editing = controller.uiState.value as OverlayUiState.Editing
             assertEquals("run full build", editing.draftText)
             assertEquals("Cancelled", editing.infoBanner)
+        }
+    }
+
+    /** A brief on the screen, and then the turn that its card has started. */
+    private suspend fun TestScope.withCardTurn(check: suspend (AssistantOverlayController, FakeBackend) -> Unit) {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.activeTurnFlow.value = ActiveTurnSnapshot(
+            turnId = 11L,
+            conversationId = 11L,
+            promptText = "Morning brief",
+            streamedMarkdown = "::widget[plan]",
+            isStreaming = false,
+            isCompleted = true,
+        )
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown(showCompletedTurn = true)
+            advanceUntilIdle()
+            controller.onCardStartsTurn()
+            backend.activeTurnFlow.value = CARD_TURN
+            advanceUntilIdle()
+            assertEquals("Activate plan", (controller.uiState.value as OverlayUiState.Streaming).promptText)
+            check(controller, backend)
+        }
+    }
+
+    @Test
+    fun aTurnThatACardStartedIsShownToItsEnd() = runTest {
+        withCardTurn { controller, backend ->
+            backend.activeTurnFlow.value =
+                CARD_TURN.copy(isStreaming = false, isCompleted = true, streamedMarkdown = "Activated")
+            advanceUntilIdle()
+            assertEquals("Activated", (controller.uiState.value as OverlayUiState.Completed).answerMarkdown)
+            assertTrue(backend.askCalls.isEmpty())
+        }
+    }
+
+    /** Its words without the ticks of the card would be another request. */
+    @Test
+    fun aFailedTurnOfACardLeadsBackToTheCard() = runTest {
+        withCardTurn { controller, backend ->
+            backend.fetchTurnResults[11L] = Result.success(
+                TurnRecord(
+                    id = 11L,
+                    lane = Lane.THREAD,
+                    status = TurnStatus.COMPLETED,
+                    conversationId = 11L,
+                    createdAtMs = 1L,
+                    request = "Morning brief",
+                    answer = "::widget[plan]",
+                ),
+            )
+            backend.activeTurnFlow.value = CARD_TURN.copy(isStreaming = false, errorMessage = "Connection lost")
+            advanceUntilIdle()
+            assertNull((controller.uiState.value as OverlayUiState.Error).retryPrompt)
+            controller.onRetry()
+            advanceUntilIdle()
+            val shown = controller.uiState.value as OverlayUiState.Completed
+            assertEquals(11L, shown.turnId)
+            assertEquals("::widget[plan]", shown.answerMarkdown)
+            assertTrue(backend.askCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun aCancelledTurnOfACardLeavesNothingToSend() = runTest {
+        withCardTurn { controller, backend ->
+            backend.activeTurnFlow.value = CARD_TURN.copy(isStreaming = false, failReason = FailReason.CANCELLED)
+            advanceUntilIdle()
+            assertEquals("", (controller.uiState.value as OverlayUiState.Editing).draftText)
         }
     }
 
@@ -1212,6 +1283,45 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun widgetsReachTheCardOfALiveAndOfAStoredAnswer() = runTest {
+        val widgets = listOf(WidgetSpec(id = "trains", kind = "transit_board", title = "Trains"))
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.cachedConversations[8L] = LoadedTurns(
+            turns = listOf(sampleTurn(id = 82L, conversationId = 8L, answer = "", widgets = widgets)),
+        )
+        backend.fetchConversationResults[8L] = Result.success(
+            LoadedTurns(turns = listOf(sampleTurn(id = 83L, conversationId = 8L, answer = "", widgets = widgets + widgets))),
+        )
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            val live = ActiveTurnSnapshot(turnId = 42L, conversationId = 7L, promptText = "trains", widgets = widgets)
+            backend.activeTurnFlow.value = live
+            advanceUntilIdle()
+            assertEquals(widgets, (controller.uiState.value as OverlayUiState.Streaming).widgets)
+
+            backend.activeTurnFlow.value = live.copy(isStreaming = false, isCompleted = true)
+            advanceUntilIdle()
+            assertEquals(widgets, (controller.uiState.value as OverlayUiState.Completed).widgets)
+
+            controller.onSelectPickedConversation(
+                PickerConversation(
+                    conversationId = 8L,
+                    latestTurnId = 83L,
+                    title = "Trains",
+                    subtitle = "",
+                    ageOrElapsed = "5m",
+                    status = TurnStatus.COMPLETED,
+                    isActive = false,
+                ),
+            )
+            assertEquals(widgets, (controller.uiState.value as OverlayUiState.Completed).widgets)
+            advanceUntilIdle()
+            assertEquals(widgets + widgets, (controller.uiState.value as OverlayUiState.Completed).widgets)
+        }
+    }
+
+    @Test
     fun onSelectPickedActiveThreadAttachesAndClearsOnHideUnlessFollowUpStarted() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         backend.connectionFlow.value = CONNECTED
@@ -1328,6 +1438,41 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun aPickedQueuedTurnThatHasEndedMeanwhileIsNotCalledQueued() = runTest {
+        val widgets = listOf(WidgetSpec(id = "trains", kind = "transit_board", title = "Trains"))
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            fun pickedWhen(turn: TurnRecord): OverlayUiState.Completed {
+                backend.fetchTurnResults[turn.id] = Result.success(turn)
+                controller.onSelectPickedConversation(
+                    PickerConversation(
+                        conversationId = turn.conversationId,
+                        latestTurnId = turn.id,
+                        title = "Trains",
+                        subtitle = "Queued",
+                        ageOrElapsed = "3s",
+                        status = TurnStatus.QUEUED,
+                        isActive = true,
+                    ),
+                )
+                advanceUntilIdle()
+                return controller.uiState.value as OverlayUiState.Completed
+            }
+
+            val ended = pickedWhen(sampleTurn(id = 91L, conversationId = 9L, answer = "", widgets = widgets))
+            assertEquals("", ended.answerMarkdown)
+            assertEquals(widgets, ended.widgets)
+
+            val started = pickedWhen(
+                sampleTurn(id = 92L, conversationId = 9L, status = TurnStatus.RUNNING, answer = ""),
+            )
+            assertEquals("Queued — waiting for a slot…", started.answerMarkdown)
+        }
+    }
+
+    @Test
     fun onQuickOpenConversationsCancelsSttAndPlaysPickerSelect() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         val speech = FakeSpeechController()
@@ -1397,6 +1542,7 @@ class AssistantOverlayControllerTest {
         request: String = "Prompt $id",
         answer: String = "Answer $id",
         statusNotes: List<StatusNote> = emptyList(),
+        widgets: List<WidgetSpec> = emptyList(),
     ) = TurnRecord(
         id = id,
         lane = Lane.THREAD,
@@ -1406,6 +1552,7 @@ class AssistantOverlayControllerTest {
         request = request,
         answer = answer,
         statusNotes = statusNotes,
+        widgets = widgets,
     )
 
     private class RecordingHapticsPlayer : HapticsPlayer {
@@ -1618,6 +1765,13 @@ class AssistantOverlayControllerTest {
     }
 
     private companion object {
+        val CARD_TURN = ActiveTurnSnapshot(
+            turnId = 12L,
+            conversationId = 11L,
+            promptText = "Activate plan",
+            startedBy = CardKey(11L, "plan"),
+        )
+
         val CONNECTED = WsConnectionState.Connected(deviceId = "phone", role = null)
     }
 }

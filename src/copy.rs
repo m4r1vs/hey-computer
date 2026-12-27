@@ -31,6 +31,7 @@ pub struct SharedCopy {
     pub status: StatusCopy,
     pub empty: EmptyCopy,
     pub coding: CodingCopy,
+    pub card: CardCopy,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -88,6 +89,7 @@ pub struct TurnCopy {
     pub streaming: String,
     pub queued: String,
     pub resuming: String,
+    pub taken_in: String,
     pub retrying: String,
     pub waiting_for_input: String,
     pub waiting_for_coding: String,
@@ -151,6 +153,28 @@ pub struct EmptyCopy {
 pub struct CodingCopy {
     pub takeover: String,
     pub handback: String,
+}
+
+/// What a host says on a card besides the card's own text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardCopy {
+    pub done: String,
+    /// On a card whose group has a newer one.
+    pub superseded: String,
+    /// The tones, for whoever cannot see their icon.
+    pub good: String,
+    pub warn: String,
+    pub bad: String,
+    /// The button of a field.
+    pub send: String,
+    /// Before the changes that a person made on a card and takes to the composer.
+    pub changes: String,
+    /// Above a message that these changes will go along with.
+    pub changes_chip_one: String,
+    pub changes_chip_many: String,
+    pub changes_remove: String,
+    pub cut: String,
 }
 
 impl SharedCopy {

@@ -6,6 +6,9 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val sharedFixtures: String =
+    System.getProperty("hc.fixtures.path") ?: rootProject.file("../tests/fixtures").absolutePath
+
 android {
     namespace = "io.github.m4r1vs.heycomputer"
     buildToolsVersion = "37.0.0"
@@ -84,6 +87,9 @@ android {
         checkReleaseBuilds = false
     }
 
+    // The gallery shows the cards that every host tests with.
+    sourceSets.getByName("debug").assets.directories.add(sharedFixtures)
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -124,4 +130,8 @@ tasks.withType<Test>().configureEach {
         System.getProperty("hc.openapi.path")
             ?: rootProject.file("../docs/openapi.json").absolutePath
     systemProperty("hc.openapi.path", openapiPath)
+
+    // The cases that every host tests with.
+    systemProperty("hc.fixtures.path", sharedFixtures)
+    inputs.dir(sharedFixtures).withPropertyName("sharedFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
 }

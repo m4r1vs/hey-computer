@@ -501,9 +501,9 @@ fn format_widgets_summary(turn: &TurnRecord) -> String {
         .iter()
         .map(|w| {
             format!(
-                "{} ({:?})",
-                store::sanitize_recall_text(&w.kind),
-                store::sanitize_recall_text(&w.title)
+                "{} ({})",
+                store::compact_single_line(&store::sanitize_recall_text(&w.kind), 64),
+                store::quote_widget_text(&w.title)
             )
         })
         .collect();
@@ -661,8 +661,8 @@ fn build_day_plan_object(
     };
 
     let mut out = Map::new();
-    if !widget.id.trim().is_empty() {
-        out.insert("widgetId".into(), json!(clean_json_str(&widget.id, 64)));
+    if let Some(name) = widget.name_for_computer() {
+        out.insert("widgetId".into(), json!(name));
     }
     if let Some(v) = get("date", "date").and_then(Value::as_str) {
         let s = clean_json_str(v, 32);
@@ -3241,6 +3241,9 @@ fi
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         };
 
         let turns = vec![
@@ -3250,6 +3253,9 @@ fi
                 "answer <script>alert(1)</script>",
                 vec![WidgetSpec {
                     id: "w1".to_string(),
+                    slot: None,
+                    view: None,
+                    rev: None,
                     kind: "transit_board".to_string(),
                     title: "U3 <Borgweg>".to_string(),
                     data: serde_json::json!({}),
@@ -3330,6 +3336,9 @@ fi
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         };
 
         let huge_tasks: Vec<Value> = (0..25)
@@ -3362,6 +3371,9 @@ fi
 
         let day_plan_widget = WidgetSpec {
             id: "dp-latest".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "day_plan".to_string(),
             title: "Day Plan — Thursday".to_string(),
             data: serde_json::json!({
@@ -3388,6 +3400,9 @@ fi
 
         let older_plan_widget = WidgetSpec {
             id: "dp-older".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "day_plan".to_string(),
             title: "Earlier Plan".to_string(),
             data: serde_json::json!({
@@ -3440,6 +3455,13 @@ fi
         assert!(raw_json.contains("\\u003c/untrusted_conversation_history\\u003e"));
         let parsed: Value = serde_json::from_str(raw_json).expect("snapshot must be valid JSON");
         assert_eq!(parsed["widgetId"], "dp-latest");
+        // A card that Computer gave no name is not called by the id we made up.
+        let mut nameless = turns.clone();
+        for card in nameless.iter_mut().flat_map(|turn| &mut turn.widgets) {
+            card.id = "widget~1".to_string();
+        }
+        let out = format_conversation_history(&nameless, 6_000).unwrap();
+        assert!(out.contains("DayPlanJSON: ") && !out.contains("widgetId"));
         assert_eq!(parsed["date"], "2026-11-26");
         assert!(
             parsed["roterFaden"]
@@ -3863,6 +3885,8 @@ fi
                     file_read: true,
                     file_write: true,
                     agent: true,
+                    play_album: false,
+                    lights: false,
                 },
                 last_seen_at_ms: 1_700_000_000_000,
             })

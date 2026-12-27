@@ -51,4 +51,11 @@ tasks.withType<Test>().configureEach {
         System.getProperty("hc.openapi.path")
             ?: rootProject.file("../docs/openapi.json").absolutePath
     systemProperty("hc.openapi.path", openapiPath)
+
+    // The cases that every host tests with.
+    val fixturesPath =
+        System.getProperty("hc.fixtures.path")
+            ?: rootProject.file("../tests/fixtures").absolutePath
+    systemProperty("hc.fixtures.path", fixturesPath)
+    inputs.dir(fixturesPath).withPropertyName("sharedFixtures").withPathSensitivity(PathSensitivity.RELATIVE)
 }

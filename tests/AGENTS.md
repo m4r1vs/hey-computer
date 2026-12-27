@@ -23,4 +23,6 @@ They spend the owner's quota and run commands without confirmation.
 - Never point a run at a real vault. The `obsidian` shim talks to a running Obsidian over
   `$XDG_RUNTIME_DIR/.obsidian-cli.sock`: keep it and the obsidian-cli skill out unless the runtime
   directory is a scratch one.
+- The programs for music and lights are real in a binary from `target/` that you start by hand with
+  a config of its own: give such a run a `PATH` without `random-album-of-the-day` and `openhue`.
 - Anything that opens a window belongs in a nested or headless compositor, not the user's session.

@@ -1,0 +1,152 @@
+{
+  "about": "A tree whose form was submitted. The inputs are read-only and act on nothing, the button that submitted has no action left and is therefore dead, and what sends nothing by itself still works.",
+  "host": {},
+  "input": {
+    "data": {
+      "children": [
+        {
+          "action": {
+            "text": "What is in the soup today?",
+            "type": "prompt"
+          },
+          "children": [
+            {
+              "label": "Soup",
+              "type": "option",
+              "value": "soup"
+            },
+            {
+              "label": "Salad",
+              "type": "option",
+              "value": "salad"
+            }
+          ],
+          "label": "Dish",
+          "name": "dish",
+          "type": "choice",
+          "value": "soup"
+        },
+        {
+          "checked": true,
+          "label": "Bread",
+          "name": "bread",
+          "type": "toggle"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Order my lunch.",
+                "type": "submit"
+              },
+              "label": "Order",
+              "name": "order",
+              "tone": "accent",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://canteen.example.org/menu"
+              },
+              "label": "Menu",
+              "name": "menu",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Order the same lunch for tomorrow.",
+                "type": "prompt"
+              },
+              "label": "Same tomorrow",
+              "name": "again",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ]
+    },
+    "kind": "card",
+    "state": "done",
+    "title": "Lunch order"
+  },
+  "values": {
+    "bread": true,
+    "dish": "soup"
+  },
+  "vectors": [
+    {
+      "counts": [],
+      "values": {
+        "bread": true,
+        "dish": "soup"
+      }
+    },
+    {
+      "refused": "dish: this card is done, and what it holds can no longer be changed",
+      "values": {
+        "dish": "salad"
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "label": "Soup",
+            "type": "option",
+            "value": "soup"
+          },
+          {
+            "label": "Salad",
+            "type": "option",
+            "value": "salad"
+          }
+        ],
+        "label": "Dish",
+        "name": "dish",
+        "type": "choice",
+        "value": "soup"
+      },
+      {
+        "checked": true,
+        "label": "Bread",
+        "name": "bread",
+        "type": "toggle"
+      },
+      {
+        "children": [
+          {
+            "label": "Order",
+            "name": "order",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://canteen.example.org/menu"
+            },
+            "label": "Menu",
+            "name": "menu",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Order the same lunch for tomorrow.",
+              "type": "prompt"
+            },
+            "label": "Same tomorrow",
+            "name": "again",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "done",
+    "title": "Lunch order"
+  }
+}

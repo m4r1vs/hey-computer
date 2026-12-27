@@ -42,6 +42,16 @@ the nodes have to go first, keep the change off `master` until the workstations 
 them with `nix flake update hey-computer --override-input hey-computer github:m4r1vs/hey-computer/<branch>`
 in NixConfig, without pushing that lock.
 
+A release that raises `DB_SCHEMA_VERSION` (`src/store.rs`) changes `history.db` when the daemon first
+starts, and an older daemon refuses the database from then on: going back to an older system then
+needs the old file. So copy it before the change can reach `master`, since the nightly update takes
+it from there:
+
+```sh
+cd ~/NixConfig && nix develop -c ssh brainix \
+  "sudo sqlite3 /var/lib/hey-computer/state/history.db \".backup '/var/lib/hey-computer/state/history-v13.db'\""
+```
+
 ## The Android app
 
 `services.hey-computer.android` publishes the app at `https://<dashboard host>/pair`, the address

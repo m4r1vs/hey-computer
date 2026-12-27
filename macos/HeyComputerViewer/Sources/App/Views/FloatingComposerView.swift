@@ -348,13 +348,17 @@ public struct FloatingComposerView: View {
     }
 
     private var canSubmit: Bool {
+        !appState.isCardStarting && hasSomethingToSend
+    }
+
+    private var hasSomethingToSend: Bool {
         !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !appState.attachments.isEmpty
             || appState.askContext?.defaultPrompt != nil
     }
 
     private var canQueueOrSteer: Bool {
-        !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !appState.isCardStarting && !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var activeProjectSlug: String? {

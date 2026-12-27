@@ -1,0 +1,205 @@
+{
+  "about": "A train on time, one that is late and lists its stops, and a bus that is early.",
+  "host": {},
+  "input": {
+    "data": {
+      "destination": "Hauptbahnhof",
+      "origin": "Lindenplatz",
+      "routes": [
+        {
+          "arrival": "08:21",
+          "category": "U",
+          "delayMins": 0,
+          "departure": "08:07",
+          "direction": "Messe",
+          "duration": "14 min",
+          "line": "U4",
+          "platform": "2"
+        },
+        {
+          "arrival": "08:20",
+          "category": "regio",
+          "delayMins": 5,
+          "departure": "08:12",
+          "direction": "Nordhafen",
+          "duration": "8 min",
+          "line": "RE 7",
+          "platform": "Gleis 5",
+          "statusNote": "Signal fault near Ostkreuz",
+          "stops": [
+            "Lindenplatz",
+            {
+              "name": "Ostkreuz",
+              "time": "08:16"
+            },
+            {
+              "name": "Hauptbahnhof",
+              "time": "08:20"
+            }
+          ]
+        },
+        {
+          "arrival": "08:34",
+          "category": "bus",
+          "delayMins": -1,
+          "departure": "08:15",
+          "direction": "Hauptbahnhof",
+          "line": "Bus 142"
+        }
+      ],
+      "updatedAt": "08:02"
+    },
+    "kind": "transit_board",
+    "title": "To the office"
+  },
+  "input_snake": {
+    "destination": "Hauptbahnhof",
+    "origin": "Lindenplatz",
+    "routes": [
+      {
+        "arrival": "08:21",
+        "category": "U",
+        "delay_mins": 0,
+        "departure": "08:07",
+        "direction": "Messe",
+        "duration": "14 min",
+        "line": "U4",
+        "platform": "2"
+      },
+      {
+        "arrival": "08:20",
+        "category": "regio",
+        "delay_mins": 5,
+        "departure": "08:12",
+        "direction": "Nordhafen",
+        "duration": "8 min",
+        "line": "RE 7",
+        "platform": "Gleis 5",
+        "status_note": "Signal fault near Ostkreuz",
+        "stops": [
+          "Lindenplatz",
+          {
+            "name": "Ostkreuz",
+            "time": "08:16"
+          },
+          {
+            "name": "Hauptbahnhof",
+            "time": "08:20"
+          }
+        ]
+      },
+      {
+        "arrival": "08:34",
+        "category": "bus",
+        "delay_mins": -1,
+        "departure": "08:15",
+        "direction": "Hauptbahnhof",
+        "line": "Bus 142"
+      }
+    ],
+    "updated_at": "08:02"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "text": "On time",
+                "tone": "good",
+                "type": "badge"
+              },
+              {
+                "action": {
+                  "text": "Schedule a timed reminder 10 minutes before the \"08:07\" \"U4\" departure from \"Lindenplatz\" to \"Hauptbahnhof\".",
+                  "type": "prompt"
+                },
+                "icon": "clock",
+                "label": "Remind me",
+                "name": "route.0.remind",
+                "type": "button"
+              }
+            ],
+            "icon": "train",
+            "meta": "Pl. 2",
+            "subtitle": "U4 → Messe · 14 min",
+            "title": "08:07 → 08:21",
+            "type": "item"
+          },
+          {
+            "children": [
+              {
+                "text": "5 min late",
+                "tone": "bad",
+                "type": "badge"
+              },
+              {
+                "children": [
+                  {
+                    "text": "Lindenplatz · 08:16 Ostkreuz · 08:20 Hauptbahnhof",
+                    "type": "text"
+                  }
+                ],
+                "title": "3 stops",
+                "type": "disclosure"
+              },
+              {
+                "action": {
+                  "text": "Schedule a timed reminder 10 minutes before the \"08:12\" \"RE 7\" departure from \"Lindenplatz\" to \"Hauptbahnhof\".",
+                  "type": "prompt"
+                },
+                "icon": "clock",
+                "label": "Remind me",
+                "name": "route.1.remind",
+                "type": "button"
+              }
+            ],
+            "icon": "train",
+            "meta": "Gleis 5",
+            "subtitle": "RE 7 → Nordhafen · 8 min · Signal fault near Ostkreuz",
+            "title": "08:12 → 08:20",
+            "type": "item"
+          },
+          {
+            "children": [
+              {
+                "text": "1 min early",
+                "tone": "good",
+                "type": "badge"
+              },
+              {
+                "action": {
+                  "text": "Schedule a timed reminder 10 minutes before the \"08:15\" \"Bus 142\" departure from \"Lindenplatz\" to \"Hauptbahnhof\".",
+                  "type": "prompt"
+                },
+                "icon": "clock",
+                "label": "Remind me",
+                "name": "route.2.remind",
+                "type": "button"
+              }
+            ],
+            "icon": "bus",
+            "subtitle": "Bus 142 → Hauptbahnhof",
+            "title": "08:15 → 08:34",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "action": {
+          "text": "Refresh live transit departures from \"Lindenplatz\" to \"Hauptbahnhof\" and display an updated transit_board widget.",
+          "type": "prompt"
+        },
+        "label": "Refresh",
+        "name": "refresh",
+        "type": "button"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Lindenplatz → Hauptbahnhof · Updated 08:02",
+    "title": "To the office"
+  }
+}

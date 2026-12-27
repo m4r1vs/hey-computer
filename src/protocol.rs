@@ -62,6 +62,11 @@ use serde::{Deserialize, Serialize};
 /// inline attachments encoded as base64 JSON alongside a bounded prompt.
 pub const MAX_REQUEST_LINE: usize = 24 * 1024 * 1024;
 
+/// How long the turns of one `Reply::Conversation` may get, as JSON. A message
+/// of `/v1/ws` that is longer than [`MAX_REQUEST_LINE`] ends the connection,
+/// with all that runs on it.
+pub const MAX_CONVERSATION_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum JSON-encoded byte length of `Request::Ask.text` (and stdin text
 /// prompts), keeping plain text prompts bounded even though
 /// [`MAX_REQUEST_LINE`] permits larger inline binary attachments.
@@ -170,11 +175,48 @@ pub struct OriginContext {
 /// `hey-computer mcp-ui` (`show_widget` / `propose_widget_template`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WidgetSpec {
+    /// No other card of the turn has it (`widget::ids`).
     pub id: String,
+    /// The name that Computer gave the card, where the id is another one
+    /// because the name was taken. The `::widget[<name>]` line that places
+    /// the card in the answer uses the name: it is `slot`, or `id` without
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
     pub kind: String,
     pub title: String,
     #[serde(default)]
     pub data: serde_json::Value,
+    /// The card as a tree of elements, which is what a host draws. It is made
+    /// when a card is sent to a client and never stored (`crate::widget`). A
+    /// card from an older daemon has none, and a host then shows its title.
+    ///
+    /// It is a raw value here, so that a host node hands on what it does not
+    /// know, and a tree that cannot be read costs one card and not the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::widget::Card>")]
+    pub view: Option<serde_json::Value>,
+    /// Which version of the card `view` shows. A `widget_action` sends it
+    /// back, and is refused if the card has changed since. Ticking something
+    /// does not change it. Made with `view`, and never stored either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+impl WidgetSpec {
+    /// Makes `view`. What the daemon does for the controls of the card stays
+    /// here: `Expanded::host` has the arguments of its actions, which go
+    /// neither to a client nor into a log.
+    pub fn fill_view(&mut self, ctx: crate::widget::Ctx) {
+        let card = crate::widget::expand(&self.kind, &self.title, &self.data, ctx).card;
+        self.view = serde_json::to_value(card).ok();
+        self.rev = Some(crate::widget::revision(&self.kind, &self.title, &self.data));
+    }
+
+    /// What Computer calls the card, if it gave it a name.
+    pub fn name(&self) -> &str {
+        self.slot.as_deref().unwrap_or(&self.id)
+    }
 }
 
 /// Who a turn is for, which decides the agent process and so the credential
@@ -638,6 +680,28 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<OriginContext>,
     },
+    /// A person used a control of a card that the daemon acts on (`host` and
+    /// `submit`). The request only names the control: what it does, and every
+    /// text of that, the daemon takes from its own copy of the card
+    /// (`crate::card_actions`). The reply is one `widget_action_result`, or,
+    /// if the control starts a turn, `accepted` and the stream of that turn.
+    WidgetAction {
+        /// The turn that shows the card.
+        turn_id: u64,
+        widget_id: String,
+        /// `WidgetSpec::rev` of the card that the person sees.
+        rev: String,
+        /// The name of the control.
+        control: String,
+        /// What the inputs of the card hold, by their names. One that is
+        /// left out holds what the card says.
+        #[serde(default, skip_serializing_if = "crate::widget::Values::is_empty")]
+        values: crate::widget::Values,
+        /// Made up anew by the client each time a person uses a control: 8 to
+        /// 64 of `A-Z`, `a-z`, `0-9`, `_` and `-`. A request that comes twice
+        /// with the same one is carried out once.
+        action_id: String,
+    },
     /// Attach a live streaming client (such as `hey-computer-viewer`) to an
     /// active, `needs_attention`, or `waiting_coding` conversation without
     /// owning/cancelling it on disconnect.
@@ -909,7 +973,8 @@ pub enum Request {
         /// long conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<u64>,
-        /// The newest this many of them; all without it.
+        /// The newest this many of them; all without it. Either way fewer if
+        /// the reply would become too long, see `has_more`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
@@ -1215,6 +1280,7 @@ impl Request {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::Ask { .. } => "ask",
+            Self::WidgetAction { .. } => "widget_action",
             Self::Attach { .. } => "attach",
             Self::AnswerQuestion { .. } => "answer_question",
             Self::ThreadNotify { .. } => "thread_notify",
@@ -1289,6 +1355,34 @@ impl Request {
     }
 }
 
+/// A follow-up that gets no turn of its own, because turn `turn_id` took it in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Taken {
+    pub turn_id: u64,
+    #[serde(rename = "as")]
+    pub how: TakenAs,
+}
+
+/// A client reads a word that it does not know as `absorbed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TakenAs {
+    /// It answers the question that the turn was waiting with.
+    Answer,
+    /// The turn read it from its inbox.
+    #[serde(other)]
+    Absorbed,
+}
+
+impl TakenAs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TakenAs::Answer => "answer",
+            TakenAs::Absorbed => "absorbed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
@@ -1305,6 +1399,10 @@ pub enum Reply {
     Progress {
         id: u64,
         status: String,
+        /// Only on the stream of a follow-up, once, when a running turn takes
+        /// it in: what comes after it on this stream is of that turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taken: Option<Taken>,
     },
     /// Streamed widget payload captured from `mcp-ui` (`stream: true` only).
     Widget {
@@ -1498,7 +1596,8 @@ pub enum Reply {
     },
     Conversation {
         turns: Vec<crate::store::TurnRecord>,
-        /// `limit` left out older turns.
+        /// Older turns were left out: by `limit`, or because the reply would
+        /// have become too long.
         #[serde(default)]
         has_more: bool,
     },
@@ -1639,9 +1738,92 @@ pub enum Reply {
         duration_ms: u64,
         steps: u32,
     },
+    /// What became of a `widget_action`. For one that started a turn it comes
+    /// just before the `answer`, and only if the turn did what the card was
+    /// for; for one that did not, it is the only line.
+    WidgetActionResult {
+        action_id: String,
+        outcome: WidgetActionOutcome,
+        /// Only with `refused`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<WidgetActionRefusal>,
+        /// For the person who used the control.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
+        /// The turn that the action started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_turn: Option<u64>,
+        /// This `action_id` came before, and nothing was done again.
+        #[serde(default, skip_serializing_if = "is_false")]
+        repeated: bool,
+        /// Cards to show in the place of those with the same turn and id.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        widgets: Vec<TurnWidget>,
+    },
     Error {
         message: String,
     },
+}
+
+/// A card and the turn that shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnWidget {
+    pub turn_id: u64,
+    pub widget: WidgetSpec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetActionOutcome {
+    Done,
+    /// Nothing was done, and `reason` says why.
+    Refused,
+    /// Nothing here can do it.
+    Unavailable,
+    /// It was tried. Also what an outcome that this program does not know
+    /// reads as.
+    #[serde(other)]
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetActionRefusal {
+    /// There is no such turn or card.
+    NotFound,
+    /// What the card was for has happened.
+    CardDone,
+    /// A newer card of the same group is in the conversation.
+    Superseded,
+    /// The card is not the one the person saw.
+    Changed,
+    /// The card has no such control, or none that the daemon acts on.
+    UnknownControl,
+    InvalidValue,
+    /// The conversation is answering, or the same action is under way.
+    Busy,
+    /// The `action_id` was used for another action before.
+    ActionIdReused,
+    /// A reason that this program does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl WidgetActionRefusal {
+    /// For the audit log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::CardDone => "card_done",
+            Self::Superseded => "superseded",
+            Self::Changed => "changed",
+            Self::UnknownControl => "unknown_control",
+            Self::InvalidValue => "invalid_value",
+            Self::Busy => "busy",
+            Self::ActionIdReused => "action_id_reused",
+            Self::Other => "other",
+        }
+    }
 }
 
 impl Reply {
@@ -1706,6 +1888,7 @@ impl Reply {
             Self::PhoneResult { .. } => "PhoneResult",
             Self::PhoneScreenshot { .. } => "PhoneScreenshot",
             Self::PhoneTaskResult { .. } => "PhoneTaskResult",
+            Self::WidgetActionResult { .. } => "WidgetActionResult",
             Self::Error { .. } => "Error",
         }
     }
@@ -1749,6 +1932,14 @@ pub struct NodeCapabilities {
     /// The node runs its own agent for tasks from the server.
     #[serde(default)]
     pub agent: bool,
+    /// The node can start a Spotify album ([`NodeRpc::PlayAlbum`]). Like
+    /// `lights` it is on the wire only if it is so, and never in a
+    /// [`HostSummary`]: a program without the field refuses all of it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub play_album: bool,
+    /// The node can switch Hue lights ([`NodeRpc::SetLights`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lights: bool,
 }
 
 impl NodeCapabilities {
@@ -1773,6 +1964,8 @@ impl NodeCapabilities {
             (self.file_read, "file_read"),
             (self.file_write, "file_write"),
             (self.agent, "agent"),
+            (self.play_album, "play_album"),
+            (self.lights, "lights"),
         ] {
             if flag {
                 out.push(name.to_string());
@@ -1808,6 +2001,8 @@ impl NodeCapabilities {
                 "file_read" => caps.file_read = true,
                 "file_write" => caps.file_write = true,
                 "agent" => caps.agent = true,
+                "play_album" => caps.play_album = true,
+                "lights" => caps.lights = true,
                 _ => {}
             }
         }
@@ -1834,6 +2029,8 @@ impl NodeCapabilities {
             file_read: self.file_read && other.file_read,
             file_write: self.file_write && other.file_write,
             agent: self.agent && other.agent,
+            play_album: self.play_album && other.play_album,
+            lights: self.lights && other.lights,
         }
     }
 
@@ -1858,6 +2055,8 @@ impl NodeCapabilities {
                 file_read: true,
                 file_write: true,
                 agent: true,
+                play_album: true,
+                lights: true,
             },
             crate::store::DeviceRole::Mobile => Self {
                 clipboard_copy: true,
@@ -2619,6 +2818,47 @@ pub enum PhoneUiAction {
     },
 }
 
+/// What becomes of the lights, never how they are now: the same change twice
+/// is the same as once. `card_tools` says what the texts and numbers may be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "what", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LightChange {
+    Power {
+        room: String,
+        on: bool,
+    },
+    /// 0 is off.
+    Level {
+        room: String,
+        percent: u32,
+    },
+    Warmth {
+        room: String,
+        mirek: u32,
+    },
+    Scene {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        scene: String,
+    },
+    Off {
+        rooms: Vec<String>,
+    },
+}
+
+impl LightChange {
+    /// For the audit log.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Power { .. } => "power",
+            Self::Level { .. } => "level",
+            Self::Warmth { .. } => "warmth",
+            Self::Scene { .. } => "scene",
+            Self::Off { .. } => "off",
+        }
+    }
+}
+
 /// Typed capability RPC issued by the server to a connected host or mobile node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -2642,6 +2882,14 @@ pub enum NodeRpc {
     },
     OpenUrl {
         url: String,
+    },
+    /// Start a Spotify album, for a person who used the button of a card.
+    PlayAlbum {
+        album_id: String,
+    },
+    /// Change Hue lights, for a person who used a control of a card.
+    SetLights {
+        change: LightChange,
     },
     OpenViewer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3315,6 +3563,31 @@ pub fn encode<T: Serialize>(message: &T) -> String {
 mod tests {
     use super::*;
 
+    /// A host node decodes every reply and encodes it again for its clients.
+    /// It hands a tree on as it is, also one from a newer daemon and one that
+    /// is no tree at all, and the answer arrives either way.
+    #[test]
+    fn a_tree_that_cannot_be_read_is_handed_on_and_costs_no_reply() {
+        for view in [
+            serde_json::json!({"title": "T", "state": "active", "shade": 3, "children": [
+                {"type": "hologram", "depth": 1.5, "children": []}
+            ]}),
+            serde_json::json!({"children": "none"}),
+            serde_json::json!("broken"),
+            serde_json::json!([1, 2]),
+        ] {
+            let line = serde_json::json!({
+                "type": "answer", "id": 1, "text": "hi", "denied": [], "suppressed": false,
+                "widgets": [{"id": "w", "kind": "card", "title": "T", "data": {}, "view": view}]
+            })
+            .to_string();
+            let reply: Reply = serde_json::from_str(&line).unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&encode(&reply)).unwrap();
+            assert_eq!(sent["text"], "hi");
+            assert_eq!(sent["widgets"][0]["view"], view);
+        }
+    }
+
     #[test]
     fn ask_defaults_to_not_waiting() {
         let request: Request = serde_json::from_str(r#"{"type":"ask","text":"hi"}"#).unwrap();
@@ -3403,6 +3676,17 @@ mod tests {
                 origin: None,
             },
             Request::Attach { conversation_id: 7 },
+            Request::WidgetAction {
+                turn_id: 7,
+                widget_id: "day_plan".to_string(),
+                rev: "9f2c4e0a11d37b58".to_string(),
+                control: "confirm".to_string(),
+                values: crate::widget::Values::from([(
+                    "task.0".to_string(),
+                    crate::widget::InputValue::Bool(true),
+                )]),
+                action_id: "6f1c0e1e-7f0b".to_string(),
+            },
             Request::AnswerQuestion {
                 conversation_id: 7,
                 answer: "Yes, deploy it".to_string(),
@@ -3688,11 +3972,15 @@ mod tests {
             Reply::Progress {
                 id: 3,
                 status: "Reading file".to_string(),
+                taken: None,
             },
             Reply::Widget {
                 id: 3,
                 widget: WidgetSpec {
                     id: "w1".to_string(),
+                    slot: None,
+                    view: None,
+                    rev: None,
                     kind: "custom_html".to_string(),
                     title: "Demo".to_string(),
                     data: serde_json::json!({"html": "<p>hi</p>"}),
@@ -3822,6 +4110,26 @@ mod tests {
             },
             Reply::SpeakStarted { id: 1_000_000_001 },
             Reply::SpeakFinished { id: 1_000_000_001 },
+            Reply::WidgetActionResult {
+                action_id: "6f1c0e1e-7f0b".to_string(),
+                outcome: WidgetActionOutcome::Refused,
+                reason: Some(WidgetActionRefusal::Changed),
+                message: "This card has changed.".to_string(),
+                started_turn: None,
+                repeated: true,
+                widgets: vec![TurnWidget {
+                    turn_id: 7,
+                    widget: WidgetSpec {
+                        id: "day_plan".to_string(),
+                        slot: None,
+                        view: None,
+                        rev: Some("9f2c4e0a11d37b58".to_string()),
+                        kind: "day_plan".to_string(),
+                        title: "Today".to_string(),
+                        data: serde_json::json!({}),
+                    },
+                }],
+            },
             Reply::NotifyAccepted { max_hold_ms: 60000 },
             Reply::NotifyRelease {
                 action: NotifyReleaseAction::ShowRaw,
@@ -5333,5 +5641,75 @@ mod tests {
         assert!(!format!("{reply_shot:?}").contains("SECRET_SHOT_CANARY"));
         let encoded = encode(&reply_shot);
         assert_eq!(serde_json::from_str::<Reply>(&encoded).unwrap(), reply_shot);
+    }
+
+    #[test]
+    fn an_outcome_this_program_does_not_know_reads_as_failed() {
+        let reply: Reply = serde_json::from_str(
+            r#"{"type":"widget_action_result","action_id":"a","outcome":"later","reason":"new"}"#,
+        )
+        .unwrap();
+        let Reply::WidgetActionResult {
+            outcome, reason, ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(outcome, WidgetActionOutcome::Failed);
+        assert_eq!(reason, Some(WidgetActionRefusal::Other));
+    }
+
+    /// A program that is older than a field reads the reply all the same, also
+    /// from a server and through a host node, which reads and writes it again.
+    #[test]
+    fn a_field_of_a_reply_that_is_not_known_yet_is_left_out() {
+        let known = Reply::Progress {
+            id: 61,
+            status: "Thinking…".to_string(),
+            taken: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&known).unwrap(),
+            serde_json::json!({"type": "progress", "id": 61, "status": "Thinking…"})
+        );
+        let newer = serde_json::json!({
+            "type": "progress", "id": 61, "status": "Thinking…", "not_known_yet": {"turn_id": 58}
+        });
+        assert_eq!(
+            serde_json::from_value::<Reply>(newer.clone()).unwrap(),
+            known
+        );
+        let frame = serde_json::json!({"op": "reply", "req_id": "r1", "reply": newer});
+        let WsServerFrame::Reply { reply, .. } = serde_json::from_value(frame).unwrap() else {
+            panic!("not a reply");
+        };
+        assert_eq!(*reply, known);
+    }
+
+    #[test]
+    fn taken_says_by_which_turn_and_as_what() {
+        let wire = |word: &str| {
+            serde_json::json!({
+                "type": "progress", "id": 61, "status": "Added",
+                "taken": {"turn_id": 58, "as": word}
+            })
+        };
+        for (word, how) in [("answer", TakenAs::Answer), ("absorbed", TakenAs::Absorbed)] {
+            let reply = Reply::Progress {
+                id: 61,
+                status: "Added".to_string(),
+                taken: Some(Taken { turn_id: 58, how }),
+            };
+            assert_eq!(serde_json::to_value(&reply).unwrap(), wire(word));
+            assert_eq!(serde_json::from_value::<Reply>(wire(word)).unwrap(), reply);
+            assert_eq!(how.as_str(), word);
+        }
+        let Reply::Progress {
+            taken: Some(taken), ..
+        } = serde_json::from_value(wire("merged")).unwrap()
+        else {
+            panic!("not taken");
+        };
+        assert_eq!(taken.how, TakenAs::Absorbed);
     }
 }

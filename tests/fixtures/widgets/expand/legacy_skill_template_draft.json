@@ -1,0 +1,25 @@
+{
+  "about": "The other kind that no longer exists.",
+  "host": {},
+  "input": {
+    "data": {
+      "html": "<p>Tip</p>",
+      "skillName": "tip-calculator",
+      "skillPath": "skills/tip-calculator/SKILL.md"
+    },
+    "kind": "skill_template_draft",
+    "title": "Skill Template · tip-calculator"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "role": "note",
+        "text": "This kind of card is no longer supported.",
+        "type": "text"
+      }
+    ],
+    "state": "active",
+    "title": "Skill Template · tip-calculator"
+  }
+}

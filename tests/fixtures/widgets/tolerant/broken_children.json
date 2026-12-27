@@ -1,0 +1,45 @@
+{
+  "about": "What is not an element at all is left out and costs its siblings nothing. A known element that lacks what it needs is drawn like an unknown one: its children.",
+  "view": {
+    "title": "Odds",
+    "state": "active",
+    "children": [
+      "a string",
+      7,
+      null,
+      {
+        "no": "type"
+      },
+      {
+        "type": "section",
+        "title": "Kept",
+        "children": "not a list"
+      },
+      {
+        "type": "button",
+        "label": "A button without a name"
+      },
+      {
+        "type": "item",
+        "children": [
+          {
+            "type": "text",
+            "text": "Child of an item without a title"
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "text": "Last"
+      }
+    ]
+  },
+  "texts": [
+    "Odds",
+    "Kept",
+    "Child of an item without a title",
+    "Last"
+  ],
+  "disabled": [],
+  "state": "active"
+}

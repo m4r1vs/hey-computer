@@ -101,7 +101,13 @@ impl LiveNode {
             locked: self.presence.locked,
             idle_secs: self.presence.idle_secs,
             active_window_hint: self.presence.active_window_hint.clone(),
-            capabilities: self.presence.capabilities,
+            // No client needs these two, and one that does not know them yet
+            // refuses the whole list.
+            capabilities: NodeCapabilities {
+                play_album: false,
+                lights: false,
+                ..self.presence.capabilities
+            },
             last_seen_at_ms: self.last_seen_at_ms,
         }
     }
@@ -327,7 +333,12 @@ impl NodeRegistry {
         let allowed_capabilities = if dev.capabilities.is_empty() {
             None
         } else {
-            Some(NodeCapabilities::from_names(&dev.capabilities))
+            let mut allowed = NodeCapabilities::from_names(&dev.capabilities);
+            // The list may be older than these two, and a device that may run
+            // any command gains nothing by them.
+            allowed.play_album |= allowed.exec;
+            allowed.lights |= allowed.exec;
+            Some(allowed)
         };
         let (replace_tx, replace_rx) = oneshot::channel();
         let old_replace_tx = {
@@ -1118,6 +1129,29 @@ impl NodeRegistry {
             .map(LiveNode::summary)
     }
 
+    /// The connected desktops that can do `rpc`: `first` if it is one of them,
+    /// then an unlocked one before a locked one, and the one used last first.
+    pub fn desktops_for(&self, rpc: &NodeRpc, first: Option<&str>) -> Vec<HostSummary> {
+        let guard = self.inner.lock().expect("node registry mutex poisoned");
+        let mut able: Vec<&LiveNode> = guard
+            .by_id
+            .values()
+            .filter(|n| {
+                n.role == DeviceRole::HostNode && has_capability_for(&n.presence.capabilities, rpc)
+            })
+            .collect();
+        able.sort_by_key(|n| {
+            (
+                first != Some(n.device_id.as_str()),
+                n.presence.locked,
+                n.presence.idle_secs,
+                std::cmp::Reverse(n.last_seen_at_ms),
+                &n.device_id,
+            )
+        });
+        able.into_iter().map(LiveNode::summary).collect()
+    }
+
     /// Select the most active unlocked connected desktop (`DeviceRole::HostNode`) capable of `coding`
     /// (lowest `idle_secs`, tie-breaking on latest `last_seen_at_ms`).
     pub fn active_unlocked_coding_desktop(
@@ -1295,6 +1329,8 @@ fn rpc_embedded_auth(rpc: &NodeRpc) -> Option<&NodeExecAuth> {
         | NodeRpc::DismissNotification { .. }
         | NodeRpc::ClipboardCopy { .. }
         | NodeRpc::OpenUrl { .. }
+        | NodeRpc::PlayAlbum { .. }
+        | NodeRpc::SetLights { .. }
         | NodeRpc::OpenViewer { .. }
         | NodeRpc::CodingDiscover { .. }
         | NodeRpc::CodingCheckRepo { .. } => None,
@@ -1332,6 +1368,8 @@ fn rpc_required_auth(rpc: &NodeRpc) -> RequiredAuth {
         | NodeRpc::AgentStatus { .. } => RequiredAuth::HumanExec,
         NodeRpc::ClipboardCopy { .. }
         | NodeRpc::OpenUrl { .. }
+        | NodeRpc::PlayAlbum { .. }
+        | NodeRpc::SetLights { .. }
         | NodeRpc::OpenViewer { .. }
         | NodeRpc::CodingStart { .. }
         | NodeRpc::CodingSend { .. }
@@ -1359,6 +1397,8 @@ fn rpc_event_type(rpc: &NodeRpc) -> &'static str {
         NodeRpc::DismissNotification { .. } => "node.dismiss",
         NodeRpc::ClipboardCopy { .. } => "node.clipboard_copy",
         NodeRpc::OpenUrl { .. } => "node.open_url",
+        NodeRpc::PlayAlbum { .. } => "node.play_album",
+        NodeRpc::SetLights { .. } => "node.set_lights",
         NodeRpc::OpenViewer { .. } => "node.open_viewer",
         NodeRpc::Exec { .. } => "node.exec",
         NodeRpc::ReadFile { .. } => "node.read_file",
@@ -1389,6 +1429,8 @@ fn has_capability_for(caps: &NodeCapabilities, rpc: &NodeRpc) -> bool {
         NodeRpc::DismissNotification { .. } => caps.dismiss,
         NodeRpc::ClipboardCopy { .. } => caps.clipboard_copy,
         NodeRpc::OpenUrl { .. } => caps.open_url,
+        NodeRpc::PlayAlbum { .. } => caps.play_album,
+        NodeRpc::SetLights { .. } => caps.lights,
         NodeRpc::OpenViewer { .. } => caps.open_viewer,
         NodeRpc::Exec { .. } => caps.exec,
         NodeRpc::ReadFile { .. } => caps.file_read,
@@ -1451,6 +1493,8 @@ fn rpc_metadata(rpc: &NodeRpc) -> serde_json::Value {
                 "host": parsed.as_ref().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default(),
             })
         }
+        NodeRpc::PlayAlbum { .. } => serde_json::json!({}),
+        NodeRpc::SetLights { change } => serde_json::json!({ "what": change.as_str() }),
         NodeRpc::ClipboardCopy { text } => serde_json::json!({ "bytes": text.len() }),
         NodeRpc::OpenViewer { markdown, .. } => serde_json::json!({ "bytes": markdown.len() }),
         NodeRpc::GatherContext { include_browser } => {
@@ -1900,6 +1944,8 @@ mod tests {
             file_read: true,
             file_write: true,
             agent: true,
+            play_album: true,
+            lights: true,
         }
     }
 
@@ -2247,6 +2293,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `HostSummary::capabilities` of the programs from before `play_album`.
+    #[derive(serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct OlderCapabilities {
+        gather_context: bool,
+        present: bool,
+        dismiss: bool,
+        clipboard_copy: bool,
+        open_url: bool,
+        open_viewer: bool,
+        exec: bool,
+        tts: bool,
+        coding: bool,
+        phone_clock: bool,
+        phone_device: bool,
+        phone_notifications: bool,
+        phone_ui: bool,
+        phone_notify: bool,
+        file_read: bool,
+        file_write: bool,
+        agent: bool,
+    }
+
+    #[tokio::test]
+    async fn the_tools_for_cards_are_used_and_not_told() {
+        let (dir, store) = test_store().await;
+        let reg = NodeRegistry::new(store.clone(), Policy::default());
+        let play = || NodeRpc::PlayAlbum {
+            album_id: "4aawyAB9vmqN3uQ7FjRGTy".to_string(),
+        };
+        let lights = || NodeRpc::SetLights {
+            change: crate::protocol::LightChange::Power {
+                room: "Study".to_string(),
+                on: true,
+            },
+        };
+        let phone = AuthenticatedDevice {
+            role: DeviceRole::Mobile,
+            ..test_device("phone", "phone", vec![])
+        };
+        // An enrollment list with `exec` is enough, and one without is not.
+        let desks = [
+            test_device("open", "open", vec![]),
+            test_device("exec", "exec", vec!["exec".into()]),
+            test_device("bare", "bare", vec!["present".into()]),
+            phone,
+        ];
+        let mut links = Vec::new();
+        for dev in &desks {
+            seed_device(&store, dev).await;
+            let (tx, rx) = mpsc::channel(8);
+            let (conn, replaced) = reg.register(dev, tx).await;
+            let presence = NodePresence {
+                capabilities: all_caps(),
+                ..NodePresence::default()
+            };
+            reg.update_presence(&dev.id, conn, presence).await;
+            links.push((rx, replaced));
+        }
+        for rpc in [play(), lights()] {
+            let mut able: Vec<String> = reg
+                .desktops_for(&rpc, None)
+                .into_iter()
+                .map(|host| host.device_id)
+                .collect();
+            able.sort();
+            assert_eq!(able, ["exec", "open"], "{rpc:?}");
+            for auth in [
+                None,
+                Some(NodeExecAuth {
+                    actor: Actor::Automated,
+                    ..human_auth(3)
+                }),
+                Some(NodeExecAuth {
+                    lane: Lane::Restricted,
+                    ..human_auth(3)
+                }),
+            ] {
+                assert_eq!(
+                    reg.call_rpc("open", rpc.clone(), auth.as_ref(), Duration::from_secs(1))
+                        .await,
+                    Err(NodeErrorCode::UnauthorizedLane)
+                );
+            }
+            assert_eq!(
+                reg.call_rpc("bare", rpc, Some(&human_auth(3)), Duration::from_secs(1))
+                    .await,
+                Err(NodeErrorCode::UnsupportedCapability)
+            );
+        }
+        for host in reg.list_all_devices() {
+            let sent = serde_json::to_value(host.capabilities).unwrap();
+            serde_json::from_value::<OlderCapabilities>(sent).unwrap();
+        }
+        let told = serde_json::to_value(NodeCapabilities {
+            play_album: true,
+            ..NodeCapabilities::default()
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<OlderCapabilities>(told).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn mobile_role_isolation_capability_capping_and_metadata_only_audit() {
         let (dir, store) = test_store().await;
@@ -2296,6 +2447,8 @@ mod tests {
             file_read: true,
             file_write: true,
             agent: true,
+            play_album: true,
+            lights: true,
         };
         reg.update_presence(
             "mob-a",

@@ -828,7 +828,7 @@ fn build_distill_prompt_inner(
               \"occurrences\": 3, \"summary\": \"...\", \"previewMarkdown\": \"...\"}} | null}}` \
             (use `\"memoryHunks\": []` and `\"skillDraft\": null` if no durable changes are warranted).\n\
          4. **Never write files on disk:** Before the widget, write a short prose summary that lists every \
-            proposed change in full (the phone app does not show the widget), or state plainly that no \
+            proposed change in full (a notification has only the text), or state plainly that no \
             changes are needed. Name a `READ-ONLY` entry that the turns show to be outdated there too, with \
             the text you suggest, because only the user can change it. And **NEVER edit `memory.md`, \
             `SKILL.md`, or any other file on disk** (do not run shell commands or file-write tools)—all \
@@ -1292,7 +1292,7 @@ pub async fn run_for_project(
             text,
             denied,
             suppressed,
-            widgets,
+            mut widgets,
             conversation_id,
             profile,
             tool_icons,
@@ -1300,6 +1300,7 @@ pub async fn run_for_project(
             status_notes: _,
         } => {
             if options.json {
+                crate::store::drop_views(&mut widgets);
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
@@ -1405,6 +1406,9 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         }
     }
 
@@ -1661,6 +1665,9 @@ mod tests {
     fn print_summary_formats_hunks_and_skill_draft_cleanly() {
         let widgets = vec![WidgetSpec {
             id: "w1".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "distill_diff".to_string(),
             title: "Memory & Skill Distillation".to_string(),
             data: json!({
@@ -1732,6 +1739,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_completed(1, "Good morning".to_string(), Vec::new(), now - 500);
         store.create_turn(NewTurn {
@@ -1753,6 +1762,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_completed(2, "No changes".to_string(), Vec::new(), now - 200);
         store.shutdown().await;
@@ -1819,6 +1830,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store.finish_completed(1, "Noted.".to_string(), Vec::new(), now - 1_000);
         store.shutdown().await;
@@ -1872,6 +1885,9 @@ mod tests {
                         suppressed: false,
                         widgets: vec![WidgetSpec {
                             id: "distill-1".to_string(),
+                            slot: None,
+                            view: None,
+                            rev: None,
                             kind: "distill_diff".to_string(),
                             title: "Memory & Skill Distillation".to_string(),
                             data: json!({"memoryHunks": []}),

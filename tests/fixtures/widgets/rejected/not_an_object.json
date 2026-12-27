@@ -1,0 +1,7 @@
+{
+  "about": "The data of a card is an object.",
+  "tree": [
+    "text"
+  ],
+  "reason": "the card must be an object with \"children\", a list of elements"
+}

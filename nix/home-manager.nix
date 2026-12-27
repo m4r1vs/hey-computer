@@ -1145,7 +1145,9 @@
     || cfg.node.capabilities.tts != null
     || cfg.node.capabilities.coding != null
     || cfg.node.capabilities.fileRead != null
-    || cfg.node.capabilities.fileWrite != null;
+    || cfg.node.capabilities.fileWrite != null
+    || cfg.node.capabilities.playAlbum != null
+    || cfg.node.capabilities.lights != null;
 
   nodeAgentConfigured =
     cfg.node.agent.enable
@@ -1410,6 +1412,18 @@ in {
           type = types.nullOr types.bool;
           default = null;
           description = "Advertise `file_write` capability: the server may write files with this user's rights. Also needs `exec` and `node.allow_exec` (`node.capabilities.file_write`).";
+        };
+
+        playAlbum = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `play_album` capability if `random-album-of-the-day` is on the service's `PATH`: the button of an album card may start the album here (`node.capabilities.play_album`).";
+        };
+
+        lights = mkOption {
+          type = types.nullOr types.bool;
+          default = null;
+          description = "Advertise `lights` capability if `openhue` is on the service's `PATH`: the controls of a card may switch the Hue lights from here (`node.capabilities.lights`).";
         };
       };
     };
@@ -2792,6 +2806,8 @@ in {
       [cfg.package]
       # The icon theme entry `hey-computer`, which notifications name.
       ++ lib.optional isLinux self.packages.${system}.icons
+      # The font of the viewer's cards.
+      ++ lib.optional isLinux pkgs.roboto-flex
       ++ lib.optional (cfg.viewer.package != null) cfg.viewer.package
       ++ lib.optional (isLinux && cfg.messengerBridge.enable && cfg.messengerBridge.package != null) cfg.messengerBridge.package
       ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth
@@ -2978,6 +2994,8 @@ in {
           coding = mkIf (cfg.node.capabilities.coding != null) (mkDefault cfg.node.capabilities.coding);
           file_read = mkIf (cfg.node.capabilities.fileRead != null) (mkDefault cfg.node.capabilities.fileRead);
           file_write = mkIf (cfg.node.capabilities.fileWrite != null) (mkDefault cfg.node.capabilities.fileWrite);
+          play_album = mkIf (cfg.node.capabilities.playAlbum != null) (mkDefault cfg.node.capabilities.playAlbum);
+          lights = mkIf (cfg.node.capabilities.lights != null) (mkDefault cfg.node.capabilities.lights);
         };
       };
     };

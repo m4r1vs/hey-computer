@@ -544,29 +544,31 @@ impl Delivery {
     }
 
     /// A desktop can show notifications again: deliver what is still worth it.
+    /// What waits stays in the queue until a desktop has shown it. Only this
+    /// task changes the queue, so its front is the same after the wait.
     async fn catch_up(&self) {
-        let mut queue = std::mem::take(&mut *self.queued());
-        if queue.is_empty() {
-            return;
-        }
         let now_ms = store::unix_timestamp_ms();
-        queue.retain(|queued| now_ms.saturating_sub(queued.created_at_ms) <= OFFLINE_TTL_MS);
         let mut delivered = 0usize;
-        while let Some(queued) = queue.pop_front() {
-            if self.present(&queued.event, None).await {
-                delivered += 1;
-            } else {
-                queue.push_front(queued);
-                break;
+        let still_waiting = loop {
+            let (event, waiting) = {
+                let mut queue = self.queued();
+                queue
+                    .retain(|queued| now_ms.saturating_sub(queued.created_at_ms) <= OFFLINE_TTL_MS);
+                (
+                    queue.front().map(|queued| queued.event.clone()),
+                    queue.len(),
+                )
+            };
+            let Some(event) = event else { break 0 };
+            if !self.present(&event, None).await {
+                break waiting;
             }
+            self.queued().pop_front();
+            delivered += 1;
+        };
+        if delivered + still_waiting > 0 {
+            tracing::info!(delivered, still_waiting, "delivered waiting notifications");
         }
-        tracing::info!(
-            delivered,
-            still_waiting = queue.len(),
-            "delivered waiting notifications"
-        );
-        // Only this task adds to the queue, so nothing came in meanwhile.
-        *self.queued() = queue;
     }
 }
 

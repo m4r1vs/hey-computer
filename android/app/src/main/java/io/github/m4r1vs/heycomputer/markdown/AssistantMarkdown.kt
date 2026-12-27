@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -122,6 +123,50 @@ fun AssistantMarkdown(
     }
 }
 
+/**
+ * An answer with its [widgets], a name and a kind as for [claimSlots], each where Computer put it. [card] draws the one
+ * with an index. Its state stays when a later slot moves it.
+ */
+@Composable
+internal fun AnswerMarkdown(
+    markdown: String,
+    streaming: Boolean,
+    widgets: List<Pair<String, String>>,
+    modifier: Modifier = Modifier,
+    selectable: Boolean = false,
+    onLinkClick: ((String) -> Unit)? = null,
+    onTextClick: (() -> Unit)? = null,
+    card: @Composable (index: Int) -> Unit,
+) {
+    val theme = rememberMarkdownTheme()
+    val hasText = !hasNoText(markdown, isGrowing = streaming)
+    val parsed = if (markdown.isBlank()) null else rememberParsedMarkdown(markdown, streaming)
+    val parts = remember(parsed, widgets) { answerParts(parsed?.document?.blocks.orEmpty(), widgets) }
+    val onText = if (onTextClick == null) Modifier else Modifier.clickable(onClick = onTextClick)
+    MarkdownSurface(theme, modifier, selectable, onLinkClick) {
+        Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(PART_GAP)) {
+            if (hasText && parsed == null) {
+                BasicText(markdown.take(2000), Modifier.alpha(0f), theme.body)
+                // Where the cards of a stored answer belong is known in a moment. Those of a running one were there
+                // before its text.
+                if (!streaming) return@Column
+            }
+            if (hasText && parsed != null && parsed.document == null) BasicText(parsed.source, onText, theme.body)
+            var texts = 0
+            for (part in parts) {
+                when (part) {
+                    is AnswerPart.Text -> key("text", texts++) {
+                        Box(onText) { Blocks(part.blocks, BlockPlace(), theme.body) }
+                    }
+                    is AnswerPart.Card -> key("card", part.index) { DisableSelection { card(part.index) } }
+                }
+            }
+        }
+    }
+}
+
+private val PART_GAP = 20.dp
+
 /** A tree that is already there. */
 @Composable
 internal fun MarkdownTree(document: MarkdownDocument, theme: MarkdownTheme, modifier: Modifier = Modifier) {
@@ -166,7 +211,7 @@ private fun MarkdownSurface(
     }
 }
 
-private fun openLink(context: Context, url: String) {
+internal fun openLink(context: Context, url: String) {
     val intent = Intent(Intent.ACTION_VIEW, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     try {
         context.startActivity(intent)
@@ -177,7 +222,7 @@ private fun openLink(context: Context, url: String) {
 
 @Composable
 private fun Blocks(blocks: List<Block>, place: BlockPlace, style: TextStyle) {
-    val split = remember(blocks) { blocks.flatMap(::splitParagraph) }
+    val split = remember(blocks) { blocksToShow(blocks) }
     val gaps = remember(split, place) { gapsBetween(split, place) }
     Column(Modifier.fillMaxWidth()) {
         split.forEachIndexed { index, block ->
@@ -200,6 +245,7 @@ private fun BlockView(block: Block, place: BlockPlace, style: TextStyle, modifie
             is Block.Table -> TableBlock(block, style)
             is Block.Math -> MathBlock(block, style)
             is Block.Footnote -> FootnoteBlock(block, place.inside(block), style)
+            is Block.WidgetSlot -> Unit
             Block.Rule -> {
                 val color = LocalMarkdown.current.theme.mutedText
                 Box(
@@ -228,7 +274,7 @@ private fun ParagraphBlock(paragraph: Block.Paragraph, place: BlockPlace, style:
 }
 
 @Composable
-private fun rememberImage(url: String): LoadedImage? =
+internal fun rememberImage(url: String): LoadedImage? =
     key(url) {
         produceState(MarkdownImages.cached(url)) {
             if (value == null) value = MarkdownImages.load(url)
@@ -649,7 +695,7 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
     }
 }
 
-private fun codeStyle(token: CodeToken, theme: MarkdownTheme) = SpanStyle(
+internal fun codeStyle(token: CodeToken, theme: MarkdownTheme) = SpanStyle(
     color = theme.code(token),
     fontWeight = if (token == CodeToken.FUNCTION) FontWeight.Bold else null,
     fontStyle = if (token == CodeToken.COMMENT || token == CodeToken.DOC) FontStyle.Italic else null,

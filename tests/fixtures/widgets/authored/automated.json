@@ -1,0 +1,117 @@
+{
+  "about": "A tree from a scheduled turn. Nothing in it sends by itself: a prompt and a submit only fill the composer, also the prompt on an item, and what the inputs hold does not go along. Links are as they were.",
+  "host": {},
+  "input": {
+    "automated": true,
+    "data": {
+      "children": [
+        {
+          "action": {
+            "text": "Show me last night's backup log.",
+            "type": "prompt"
+          },
+          "checked": false,
+          "name": "seen.0",
+          "title": "Backup ran",
+          "type": "item"
+        },
+        {
+          "label": "Note",
+          "name": "note",
+          "type": "field"
+        },
+        {
+          "children": [
+            {
+              "action": {
+                "text": "Summarize last night's backup.",
+                "type": "prompt"
+              },
+              "label": "Details",
+              "name": "details",
+              "type": "button"
+            },
+            {
+              "action": {
+                "text": "Add this note to today's journal.",
+                "type": "submit"
+              },
+              "label": "Save note",
+              "name": "save",
+              "type": "button"
+            },
+            {
+              "action": {
+                "type": "url",
+                "url": "https://status.example.org"
+              },
+              "label": "Status page",
+              "name": "status",
+              "type": "button"
+            }
+          ],
+          "type": "row"
+        }
+      ]
+    },
+    "kind": "card",
+    "title": "Morning check"
+  },
+  "values": {
+    "note": "",
+    "seen.0": false
+  },
+  "view": {
+    "children": [
+      {
+        "action": {
+          "text": "Show me last night's backup log.",
+          "type": "compose"
+        },
+        "checked": false,
+        "name": "seen.0",
+        "title": "Backup ran",
+        "type": "item"
+      },
+      {
+        "label": "Note",
+        "name": "note",
+        "type": "field"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Summarize last night's backup.",
+              "type": "compose"
+            },
+            "label": "Details",
+            "name": "details",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Add this note to today's journal.",
+              "type": "compose"
+            },
+            "label": "Save note",
+            "name": "save",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://status.example.org/"
+            },
+            "label": "Status page",
+            "name": "status",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "title": "Morning check"
+  }
+}

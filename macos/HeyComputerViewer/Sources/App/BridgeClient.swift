@@ -41,11 +41,15 @@ public actor BridgeClient {
     private let binaryOverride: String?
 
     private var process: Process?
+    private var hasSegments = false
     private var stdinWriteFd: Int32 = -1
     private var stdoutReaderTask: Task<Void, Never>?
     private var stderrReaderTask: Task<Void, Never>?
     private var restartTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var onSpawn: (@MainActor @Sendable (UInt64) -> Void)?
+    /// The owner is being told of the last process. No command goes to it before.
+    private var announcement: Task<Void, Never>?
     private var isShuttingDown = false
     private var consecutiveFailures = 0
     private var startedAt: Date?
@@ -118,6 +122,19 @@ public actor BridgeClient {
             }
         }
         return nil
+    }
+
+    /// `spawned` hears of every new process before it gets a command. Returns the number of the one that
+    /// runs.
+    func follow(_ spawned: @escaping @MainActor @Sendable (UInt64) -> Void) -> UInt64 {
+        onSpawn = spawned
+        return generation
+    }
+
+    /// Lets go of a stream, unless it has gone with its process. Another one can have that number now.
+    func detach(stream: UInt64, of bridge: UInt64) async {
+        guard bridge == generation, process?.isRunning == true else { return }
+        _ = try? await send(command: "detach", fields: ["stream_id": .uint(stream)])
     }
 
     /// Subscribe to unsolicited async NDJSON events emitted by `viewer-bridge`.
@@ -194,6 +211,11 @@ public actor BridgeClient {
     ) async throws -> AnyCodable? {
         guard !isShuttingDown else { throw BridgeError.shutdown }
         try start()
+        if let announcement {
+            let announced = generation
+            await announcement.value
+            if announced == generation { self.announcement = nil }
+        }
 
         let requestId = nextRequestId
         nextRequestId &+= 1
@@ -248,6 +270,13 @@ public actor BridgeClient {
 
     // MARK: - Child Process Lifecycle
 
+    /// Starts the child process again if it was started without what the native view needs, and says so.
+    func provideSegments() async -> Bool {
+        guard process != nil, !hasSegments, NativeConversation.isOn else { return false }
+        await restartNow()
+        return true
+    }
+
     private func restartNow() async {
         teardownProcess(failPendingWith: BridgeError.processExited(status: 0))
         guard !isShuttingDown else { return }
@@ -285,7 +314,8 @@ public actor BridgeClient {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
         proc.arguments = args
-        proc.environment = env
+        proc.environment = NativeConversation.environment(env)
+        hasSegments = NativeConversation.isOn
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
@@ -301,6 +331,7 @@ public actor BridgeClient {
         }
 
         try proc.run()
+        announcement = Task { @MainActor [onSpawn] in onSpawn?(currentGen) }
 
         // Duplicate read/write FDs so our tasks own them cleanly and independently of Pipe ARC.
         let writeFd = dup(stdinPipe.fileHandleForWriting.fileDescriptor)
@@ -411,7 +442,8 @@ public actor BridgeClient {
                 if let continuation = pending.removeValue(forKey: reply.id) {
                     continuation.resume(returning: reply)
                 }
-            case .event(let event):
+            case .event(var event):
+                event.bridge = gen
                 broadcast(event)
             }
         } catch {
@@ -458,7 +490,6 @@ public actor BridgeClient {
         guard !isShuttingDown, process == nil else { return }
         do {
             try spawnChildProcess()
-            broadcast(BridgeEvent(event: "bridge_reconnected", streamId: nil, data: nil))
         } catch {
             consecutiveFailures += 1
             scheduleRestart()

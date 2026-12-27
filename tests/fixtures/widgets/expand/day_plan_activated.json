@@ -1,0 +1,400 @@
+{
+  "about": "The same day after it was activated, which its data says. Nothing can be confirmed again, and a message can still be drafted.",
+  "host": {
+    "nudge.0.draft": "plan.draft",
+    "nudge.1.draft": "plan.draft",
+    "nudge.2.draft": "plan.draft"
+  },
+  "input": {
+    "data": {
+      "calendarBlocks": [
+        {
+          "calendar": "work",
+          "end": "11:00",
+          "id": "b1",
+          "note": "Phone on silent",
+          "start": "09:30",
+          "taskRef": "t1",
+          "title": "Deep work: exporter",
+          "transparency": "opaque"
+        },
+        {
+          "calendar": "personal",
+          "end": "18:15",
+          "id": "b2",
+          "selected": false,
+          "start": "17:30",
+          "title": "Run"
+        }
+      ],
+      "checkins": [
+        {
+          "id": "c1",
+          "label": "Midday check",
+          "reason": "Is the fix merged?",
+          "time": "12:30"
+        },
+        {
+          "id": "c2",
+          "label": "Wrap-up",
+          "selected": false,
+          "time": "16:45"
+        }
+      ],
+      "dailyNote": {
+        "enabled": true,
+        "path": "Journal/2026-03-14.md",
+        "syncTodos": true,
+        "writeDayPlan": true
+      },
+      "date": "2026-03-14",
+      "mode": "workday",
+      "modeDetail": "Home office",
+      "preDailySync": {
+        "enabled": true
+      },
+      "replyNudges": [
+        {
+          "age": "2d",
+          "channel": "signal",
+          "id": "r1",
+          "kind": "promised_followup",
+          "quote": "I will check and tell you tomorrow.",
+          "sender": "Noor Haddad",
+          "summary": "Asked which weekend works for the visit."
+        },
+        {
+          "age": "5h",
+          "channel": "gmail",
+          "id": "r2",
+          "kind": "unanswered",
+          "location": "Offer 2026-031",
+          "selected": false,
+          "sender": "Brandt & Co",
+          "summary": "Wants the delivery date confirmed."
+        },
+        {
+          "channel": "Threema",
+          "kind": "outreach",
+          "sender": "Ilse",
+          "summary": "Her birthday is on Sunday."
+        }
+      ],
+      "roterFaden": "Get the exporter fix merged before the supplier call.",
+      "status": "activated",
+      "tasks": [
+        {
+          "destination": "vault",
+          "due": "today",
+          "id": "t1",
+          "priority": "high",
+          "ref": "!87",
+          "source": "gitlab",
+          "subtasks": [
+            "Read the failing test",
+            "Check the last row by hand"
+          ],
+          "title": "Review the exporter fix"
+        },
+        {
+          "id": "t2",
+          "priority": "medium",
+          "selected": false,
+          "source": "google_tasks",
+          "title": "Confirm the delivery date"
+        }
+      ]
+    },
+    "kind": "day_plan",
+    "title": "Day Plan"
+  },
+  "values": {
+    "block.0": true,
+    "block.1": false,
+    "checkin.0": true,
+    "checkin.1": false,
+    "note": true,
+    "nudge.0": true,
+    "nudge.1": false,
+    "nudge.2": true,
+    "sync": true,
+    "task.0": true,
+    "task.1": false
+  },
+  "vectors": [
+    {
+      "counts": [
+        "2/3 replies",
+        "1/2 tasks",
+        "1/2 blocks",
+        "1/2 check-ins"
+      ],
+      "values": {
+        "block.0": true,
+        "block.1": false,
+        "checkin.0": true,
+        "checkin.1": false,
+        "note": true,
+        "nudge.0": true,
+        "nudge.1": false,
+        "nudge.2": true,
+        "sync": true,
+        "task.0": true,
+        "task.1": false
+      }
+    },
+    {
+      "refused": "task.1: this card is done, and what it holds can no longer be changed",
+      "values": {
+        "task.1": true
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "role": "lead",
+            "text": "Get the exporter fix merged before the supplier call.",
+            "type": "text"
+          }
+        ],
+        "title": "Roter Faden",
+        "tone": "accent",
+        "type": "item"
+      },
+      {
+        "children": [
+          {
+            "label": "replies",
+            "of": "nudge",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "text": "Promised follow-up",
+                    "tone": "warn",
+                    "type": "badge"
+                  },
+                  {
+                    "role": "quote",
+                    "text": "I will check and tell you tomorrow.",
+                    "type": "text"
+                  },
+                  {
+                    "action": {
+                      "id": "plan.draft",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "icon": "chat",
+                    "label": "Draft reply",
+                    "name": "nudge.0.draft",
+                    "type": "button"
+                  }
+                ],
+                "meta": "Signal · 2d",
+                "name": "nudge.0",
+                "subtitle": "Asked which weekend works for the visit.",
+                "title": "Noor Haddad",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Offer 2026-031 · Unanswered",
+                    "type": "text"
+                  },
+                  {
+                    "action": {
+                      "id": "plan.draft",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "icon": "mail",
+                    "label": "Draft reply",
+                    "name": "nudge.1.draft",
+                    "type": "button"
+                  }
+                ],
+                "meta": "Gmail · 5h",
+                "name": "nudge.1",
+                "subtitle": "Wants the delivery date confirmed.",
+                "title": "Brandt & Co",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Reach out",
+                    "type": "text"
+                  },
+                  {
+                    "action": {
+                      "id": "plan.draft",
+                      "sends": true,
+                      "type": "host"
+                    },
+                    "icon": "chat",
+                    "label": "Draft message",
+                    "name": "nudge.2.draft",
+                    "type": "button"
+                  }
+                ],
+                "meta": "Threema",
+                "name": "nudge.2",
+                "subtitle": "Her birthday is on Sunday.",
+                "title": "Ilse",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Replies",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "tasks",
+            "of": "task",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "text": "High priority",
+                    "tone": "warn",
+                    "type": "badge"
+                  },
+                  {
+                    "children": [
+                      {
+                        "title": "Read the failing test",
+                        "type": "item"
+                      },
+                      {
+                        "title": "Check the last row by hand",
+                        "type": "item"
+                      }
+                    ],
+                    "type": "list"
+                  }
+                ],
+                "meta": "!87",
+                "name": "task.0",
+                "subtitle": "GitLab · → vault · due today",
+                "title": "Review the exporter fix",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "name": "task.1",
+                "subtitle": "GTasks",
+                "title": "Confirm the delivery date",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Priorities",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "blocks",
+            "of": "block",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "meta": "09:30–11:00",
+                "name": "block.0",
+                "subtitle": "Work · busy · Phone on silent",
+                "title": "Deep work: exporter",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "17:30–18:15",
+                "name": "block.1",
+                "subtitle": "Personal",
+                "title": "Run",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Calendar blocks",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "label": "check-ins",
+            "of": "checkin",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "name": "note",
+                "subtitle": "Journal/2026-03-14.md",
+                "title": "Write the day plan and sync open tasks",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "meta": "pre-daily",
+                "name": "sync",
+                "title": "Anchor StandUp brief on this Roter Faden",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "meta": "12:30",
+                "name": "checkin.0",
+                "subtitle": "Is the fix merged?",
+                "title": "Midday check",
+                "type": "item"
+              },
+              {
+                "checked": false,
+                "meta": "16:45",
+                "name": "checkin.1",
+                "title": "Wrap-up",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Setup and check-ins",
+        "type": "section"
+      }
+    ],
+    "group": "day_plan",
+    "state": "done",
+    "subtitle": "2026-03-14 · Workday · Home office",
+    "title": "Day Plan"
+  }
+}

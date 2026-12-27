@@ -5930,6 +5930,9 @@ mod tests {
 
         let widget = WidgetSpec {
             id: "w1".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "calendar_agenda".to_string(),
             title: "Today's Agenda".to_string(),
             data: serde_json::json!({"events": []}),
@@ -6060,6 +6063,9 @@ mod tests {
                 "",
                 &[WidgetSpec {
                     id: "w".into(),
+                    slot: None,
+                    view: None,
+                    rev: None,
                     kind: "k".into(),
                     title: "Calendar Card".into(),
                     data: serde_json::json!({}),

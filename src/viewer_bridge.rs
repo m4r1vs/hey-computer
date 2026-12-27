@@ -11,6 +11,36 @@
 //! - Outgoing async event (bridge -> host UI on stdout):
 //!   `{"event": "<event_type>", "stream_id": <u64|null>, "data": <Value>}`
 //!
+//! With `HEY_COMPUTER_VIEWER_SEGMENTS=1` the turns of a thread and the events
+//! `stream_snapshot`, `stream_chunk`, `stream_widget` and `stream_done` also
+//! have `segments` ([`crate::viewer_core::segments`]).
+//!
+//! What a host needs to bring the events of several streams to their turns:
+//! - Every event of the stream of an `ask` has the `localId` that the reply
+//!   to the `ask` gave (`optimisticTurn.localId`), so also the refusal of an
+//!   ask that never got a turn:
+//!   `{"type":"stream_error","localId":"stream-4","id":null,"turnId":null,"message":"..."}`
+//!   A stream that attached is of no ask, and its events have none.
+//! - A running turn can take an ask in, which then gets no turn of its own:
+//!   as the answer to the question of that turn, or read by it from its inbox.
+//!   Then the stream of the ask ends with this event in the place of a
+//!   `stream_done` or `stream_error`:
+//!   `{"type":"stream_taken","localId":"stream-4","id":61,"turnId":61,"takenBy":58,"as":"answer"}`
+//!   `takenBy` is the running turn, and `turnId` the id from the `stream_start`
+//!   of the ask, which is the same one if the ask was taken at once. `as` is
+//!   `answer` or `absorbed`, and a host reads another word as `absorbed`. The
+//!   answer comes on the streams of the turn `takenBy` only: a host that has
+//!   none has to attach. A daemon that is older than `Reply::Progress::taken`
+//!   says nothing of it, and the stream then goes on with that turn's text.
+//! - `"connectionLost": true` on the last event of a stream says that the
+//!   stream broke off before the daemon said how the turn ended. The turn may
+//!   go on, and a host has to attach or load it again to know:
+//!   `{"type":"stream_error","localId":"stream-4","id":58,"turnId":58,"message":"...","connectionLost":true}`
+//!   `{"type":"stream_attach_ended","conversationId":57,"message":"...","connectionLost":true}`
+//!   A stream that attached can end with either, and with no `localId`. The key
+//!   is left out if the turn itself failed, and if the daemon never accepted
+//!   the request.
+//!
 //! All stdout writes pass through a single serialized writer task so replies
 //! and concurrent streaming events never interleave. On stdin EOF, all active
 //! streaming and background tasks are aborted and the bridge exits cleanly.
@@ -38,8 +68,7 @@ use crate::protocol::{
     Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote, WidgetSpec,
 };
 use crate::render::{
-    CodeHighlightCache, ExportDocument, ExportFormat, ExportScope, ExportTurn, render_export_html,
-    render_markdown, render_markdown_cached,
+    ExportDocument, ExportFormat, ExportScope, ExportTurn, render_export_html, render_markdown,
 };
 use crate::scheduler::ScheduleSpec;
 use crate::store::{self, HistoryActiveThread, HistoryFeedOptions, HistoryItem, TurnOrigin};
@@ -48,7 +77,10 @@ use crate::viewer_core::actions::{self, SnippetOutcome, ViewerResumeState};
 use crate::viewer_core::loader::{
     self, HistoryEntry, ViewerActiveThread, ViewerHistoryFeed, ViewerThread,
 };
-use crate::viewer_core::stream::{self, AskStreamParams, AttachStreamParams, StreamUiEvent};
+use crate::viewer_core::segments::{self, AnswerRenderer};
+use crate::viewer_core::stream::{
+    self, AskStreamParams, AttachStreamParams, CardActionReply, CardPress, StreamUiEvent,
+};
 use crate::viewer_core::{
     self, LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
     build_live_stream_start_payload, build_profile_thinking_labels, format_day_plan_confirm_prompt,
@@ -71,6 +103,7 @@ pub async fn run(
     explicit_socket: Option<&Path>,
     force_remote: bool,
 ) -> Result<()> {
+    segments::switch_on_if_asked();
     let state = BridgeConfig::from_app_config(config, explicit_socket, force_remote);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
@@ -556,6 +589,7 @@ enum BridgeCommand {
         #[serde(default, alias = "conversationId")]
         conversation_id: Option<u64>,
     },
+    CardAction(CardPress),
     LoadProjects {},
     OpenProject {
         slug: String,
@@ -827,6 +861,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             )
             .await
         }
+        BridgeCommand::CardAction(press) => handle_card_action(state, press).await,
         BridgeCommand::LoadProjects {} => handle_load_projects(state).await,
         BridgeCommand::OpenProject { slug } => handle_open_project(state, slug).await,
         BridgeCommand::PreviewProjectPage { slug, rel_path } => {
@@ -1573,7 +1608,8 @@ struct AskArgs {
 
 struct StreamContext {
     stream_id: u64,
-    local_id: String,
+    /// `None` for a stream that attached: it is of no ask.
+    local_id: Option<String>,
     raw_prompt: String,
     prompt_for_ui: String,
     hide_prompt: bool,
@@ -1581,6 +1617,9 @@ struct StreamContext {
     project_slug: Option<String>,
     conversation_id: Option<u64>,
     status_notes: Vec<StatusNote>,
+    /// A running turn took the ask in, and the host was told that the stream
+    /// is over. What comes after that is the text of that turn.
+    taken: bool,
 }
 
 async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
@@ -1631,7 +1670,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
 
     let ctx = Arc::new(Mutex::new(StreamContext {
         stream_id,
-        local_id: local_id.clone(),
+        local_id: Some(local_id.clone()),
         raw_prompt: args.prompt.clone(),
         prompt_for_ui: prompt_for_ui.clone(),
         hide_prompt,
@@ -1639,6 +1678,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
         project_slug: project.clone(),
         conversation_id: effective_reply_to,
         status_notes: Vec::new(),
+        taken: false,
     }));
 
     let on_event = make_stream_event_sink(Arc::clone(&state), ctx);
@@ -1779,6 +1819,7 @@ async fn run_ask_stream_with_attachments(
             on_event(StreamUiEvent::Error {
                 id: None,
                 message: format!("{err:#}"),
+                connection_lost: false,
             });
             return;
         }
@@ -1788,7 +1829,7 @@ async fn run_ask_stream_with_attachments(
 
     let mut text_buf = String::new();
     let mut widgets_buf = Vec::new();
-    let mut code_cache = CodeHighlightCache::new();
+    let mut answer = AnswerRenderer::new();
     let mut last_render: Option<Instant> = None;
     let mut pending_delta = String::new();
     let mut pending_chunk_id = accepted_id;
@@ -1810,20 +1851,21 @@ async fn run_ask_stream_with_attachments(
             flush_deadline = None;
             if !pending_delta.is_empty() {
                 let delta = std::mem::take(&mut pending_delta);
-                let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                let html = answer.render(&text_buf);
                 last_render = Some(Instant::now());
                 on_event(StreamUiEvent::Chunk {
                     id: pending_chunk_id,
                     delta,
                     html,
+                    segments: answer.segments(&widgets_buf),
                 });
             }
             continue;
         };
 
         match reply_res {
-            Ok(Reply::Progress { id, status }) => {
-                on_event(StreamUiEvent::Progress { id, status });
+            Ok(Reply::Progress { id, status, taken }) => {
+                on_event(StreamUiEvent::Progress { id, status, taken });
             }
             Ok(Reply::StatusNote { id, note }) => {
                 on_event(StreamUiEvent::StatusNote { id, note });
@@ -1874,9 +1916,14 @@ async fn run_ask_stream_with_attachments(
                 if should_render_now {
                     flush_deadline = None;
                     let delta = std::mem::take(&mut pending_delta);
-                    let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                    let html = answer.render(&text_buf);
                     last_render = Some(Instant::now());
-                    on_event(StreamUiEvent::Chunk { id, delta, html });
+                    on_event(StreamUiEvent::Chunk {
+                        id,
+                        delta,
+                        html,
+                        segments: answer.segments(&widgets_buf),
+                    });
                 } else if flush_deadline.is_none() {
                     let elapsed = last_render.map_or(Duration::ZERO, |t| t.elapsed());
                     let wait = STREAM_RENDER_INTERVAL.saturating_sub(elapsed);
@@ -1889,13 +1936,14 @@ async fn run_ask_stream_with_attachments(
                     id,
                     widget,
                     widgets: widgets_buf.clone(),
+                    segments: answer.segments(&widgets_buf),
                 });
             }
             Ok(Reply::Reset { id }) => {
                 text_buf.clear();
                 pending_delta.clear();
                 widgets_buf.clear();
-                code_cache.clear();
+                answer.clear();
                 last_render = None;
                 flush_deadline = None;
                 on_event(StreamUiEvent::Reset { id });
@@ -1921,7 +1969,7 @@ async fn run_ask_stream_with_attachments(
                 } else {
                     widgets
                 };
-                let final_html = render_markdown_cached(&final_md, Some(&mut code_cache));
+                let final_html = answer.render(&final_md);
                 let activated_day_plan_dates =
                     loader::load_activated_day_plan_dates(state_dir.as_deref());
                 on_event(StreamUiEvent::Done {
@@ -1929,6 +1977,7 @@ async fn run_ask_stream_with_attachments(
                     conversation_id: conversation_id.unwrap_or(id),
                     markdown: final_md,
                     html: final_html,
+                    segments: answer.segments(&final_widgets),
                     widgets: final_widgets,
                     denied,
                     profile,
@@ -1952,13 +2001,16 @@ async fn run_ask_stream_with_attachments(
                 on_event(StreamUiEvent::Error {
                     id: Some(id),
                     message: msg,
+                    connection_lost: false,
                 });
                 break;
             }
+            // As in `stream::drive_stream_loop`: this is not the end of the turn.
             Ok(Reply::Error { message }) => {
                 on_event(StreamUiEvent::Error {
                     id: Some(accepted_id),
                     message,
+                    connection_lost: true,
                 });
                 break;
             }
@@ -1967,6 +2019,7 @@ async fn run_ask_stream_with_attachments(
                 on_event(StreamUiEvent::Error {
                     id: Some(accepted_id),
                     message: format!("{err:#}"),
+                    connection_lost: true,
                 });
                 break;
             }
@@ -1990,7 +2043,7 @@ async fn handle_attach(state: Arc<BridgeState>, conversation_id: u64) -> Result<
     let stream_id = state.next_stream_id.fetch_add(1, Ordering::Relaxed);
     let ctx = Arc::new(Mutex::new(StreamContext {
         stream_id,
-        local_id: format!("stream-{stream_id}"),
+        local_id: None,
         raw_prompt: String::new(),
         prompt_for_ui: String::new(),
         hide_prompt: true,
@@ -1998,6 +2051,7 @@ async fn handle_attach(state: Arc<BridgeState>, conversation_id: u64) -> Result<
         project_slug: None,
         conversation_id: Some(conversation_id),
         status_notes: Vec::new(),
+        taken: false,
     }));
     let on_event = make_stream_event_sink(Arc::clone(&state), ctx);
 
@@ -2022,7 +2076,19 @@ fn make_stream_event_sink(
     ctx: Arc<Mutex<StreamContext>>,
 ) -> Arc<dyn Fn(StreamUiEvent) + Send + Sync> {
     Arc::new(move |ev: StreamUiEvent| {
-        let stream_id = ctx.lock().map(|c| c.stream_id).unwrap_or(0);
+        let (stream_id, local_id, taken) = ctx
+            .lock()
+            .map(|c| (c.stream_id, c.local_id.clone(), c.taken))
+            .unwrap_or_default();
+        let emit = |event: &str, mut data: Value| {
+            if taken {
+                return;
+            }
+            if let (Some(local_id), Some(data)) = (&local_id, data.as_object_mut()) {
+                data.insert("localId".to_string(), json!(local_id));
+            }
+            state.emit_event(event, Some(stream_id), data);
+        };
         match ev {
             StreamUiEvent::Snapshot {
                 conversation_id,
@@ -2033,6 +2099,7 @@ fn make_stream_event_sink(
                 project_slug,
                 markdown,
                 html,
+                segments,
                 progress,
                 status_notes,
                 widgets,
@@ -2054,44 +2121,41 @@ fn make_stream_event_sink(
                     c.status_notes = status_notes.clone();
                 }
                 let status_str = thread_run_state_as_str(status);
-                state.emit_event(
-                    "stream_snapshot",
-                    Some(stream_id),
-                    json!({
-                        "type": "stream_snapshot",
-                        "conversationId": conversation_id,
-                        "turnId": turn_id,
-                        "id": turn_id,
-                        "status": status_str,
-                        "prompt": prompt_for_ui,
-                        "hidePrompt": hide_prompt,
-                        "profile": profile,
-                        "projectSlug": project_slug,
-                        "markdown": markdown,
-                        "html": html,
-                        "progress": progress,
-                        "statusNotes": status_notes,
-                        "widgets": widgets,
-                        "pendingQuestion": pending_question,
-                        "queuedMessages": queued_messages,
-                    }),
-                );
+                let mut snapshot = json!({
+                    "type": "stream_snapshot",
+                    "conversationId": conversation_id,
+                    "turnId": turn_id,
+                    "id": turn_id,
+                    "status": status_str,
+                    "prompt": prompt_for_ui,
+                    "hidePrompt": hide_prompt,
+                    "profile": profile,
+                    "projectSlug": project_slug,
+                    "markdown": markdown,
+                    "html": html,
+                    "progress": progress,
+                    "statusNotes": status_notes,
+                    "widgets": widgets,
+                    "pendingQuestion": pending_question,
+                    "queuedMessages": queued_messages,
+                });
+                segments::insert_into(&mut snapshot, segments.as_deref());
+                emit("stream_snapshot", snapshot);
             }
             StreamUiEvent::Started { id } => {
                 let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-                let (local_id, prompt_for_ui, hide_prompt, profile, project_slug, conversation_id) =
-                    ctx.lock()
-                        .map(|c| {
-                            (
-                                c.local_id.clone(),
-                                c.prompt_for_ui.clone(),
-                                c.hide_prompt,
-                                c.profile.clone(),
-                                c.project_slug.clone(),
-                                c.conversation_id,
-                            )
-                        })
-                        .unwrap_or_default();
+                let (prompt_for_ui, hide_prompt, profile, project_slug, conversation_id) = ctx
+                    .lock()
+                    .map(|c| {
+                        (
+                            c.prompt_for_ui.clone(),
+                            c.hide_prompt,
+                            c.profile.clone(),
+                            c.project_slug.clone(),
+                            c.conversation_id,
+                        )
+                    })
+                    .unwrap_or_default();
                 let mut payload = build_live_stream_start_payload(
                     Some(id),
                     false,
@@ -2101,7 +2165,6 @@ fn make_stream_event_sink(
                     &created_at,
                 );
                 if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("localId".to_string(), json!(local_id));
                     if let Some(cid) = conversation_id {
                         obj.insert("conversationId".to_string(), json!(cid));
                     }
@@ -2112,12 +2175,36 @@ fn make_stream_event_sink(
                         obj.insert("projectSlug".to_string(), json!(slug));
                     }
                 }
-                state.emit_event("stream_start", Some(stream_id), payload);
+                emit("stream_start", payload);
             }
-            StreamUiEvent::Progress { id, status } => {
-                state.emit_event(
+            StreamUiEvent::Progress {
+                id,
+                taken: Some(by),
+                status: _,
+            } => {
+                emit(
+                    "stream_taken",
+                    json!({
+                        "type": "stream_taken",
+                        "id": id,
+                        "turnId": id,
+                        "takenBy": by.turn_id,
+                        "as": by.how.as_str(),
+                    }),
+                );
+                // The connection stays open: the card that confirmed a day
+                // plan with this ask still waits for its `widget_ack`.
+                if let Ok(mut c) = ctx.lock() {
+                    c.taken = true;
+                }
+            }
+            StreamUiEvent::Progress {
+                id,
+                status,
+                taken: None,
+            } => {
+                emit(
                     "stream_progress",
-                    Some(stream_id),
                     json!({
                         "type": "stream_progress",
                         "id": id,
@@ -2135,9 +2222,8 @@ fn make_stream_event_sink(
                         c.status_notes.push(note.clone());
                     }
                 }
-                state.emit_event(
+                emit(
                     "stream_status_note",
-                    Some(stream_id),
                     json!({
                         "type": "stream_status_note",
                         "id": id,
@@ -2154,9 +2240,8 @@ fn make_stream_event_sink(
                 if let Ok(mut c) = ctx.lock() {
                     c.conversation_id = Some(conversation_id);
                 }
-                state.emit_event(
+                emit(
                     "stream_question",
-                    Some(stream_id),
                     json!({
                         "type": "stream_question",
                         "id": id,
@@ -2171,9 +2256,8 @@ fn make_stream_event_sink(
                 conversation_id,
                 answer,
             } => {
-                state.emit_event(
+                emit(
                     "stream_question_cleared",
-                    Some(stream_id),
                     json!({
                         "type": "stream_question_cleared",
                         "id": id,
@@ -2187,9 +2271,8 @@ fn make_stream_event_sink(
                 conversation_id,
                 message,
             } => {
-                state.emit_event(
+                emit(
                     "stream_inbox_queued",
-                    Some(stream_id),
                     json!({
                         "type": "stream_inbox_queued",
                         "conversationId": conversation_id,
@@ -2197,41 +2280,47 @@ fn make_stream_event_sink(
                     }),
                 );
             }
-            StreamUiEvent::Chunk { id, delta, html } => {
-                state.emit_event(
-                    "stream_chunk",
-                    Some(stream_id),
-                    json!({
-                        "type": "stream_chunk",
-                        "id": id,
-                        "turnId": id,
-                        "chunk": delta,
-                        "delta": delta,
-                        "html": html,
-                    }),
-                );
+            StreamUiEvent::Chunk {
+                id,
+                delta,
+                html,
+                segments,
+            } => {
+                let mut chunk = json!({
+                    "type": "stream_chunk",
+                    "id": id,
+                    "turnId": id,
+                    "chunk": delta,
+                    "delta": delta,
+                    "html": html,
+                });
+                segments::insert_into(&mut chunk, segments.as_deref());
+                emit("stream_chunk", chunk);
             }
             StreamUiEvent::Widget {
                 id,
                 widget,
                 widgets,
+                segments,
             } => {
-                state.emit_event(
-                    "stream_widget",
-                    Some(stream_id),
-                    json!({
-                        "type": "stream_widget",
-                        "id": id,
-                        "turnId": id,
-                        "widget": widget,
-                        "widgets": widgets,
-                    }),
-                );
+                let mut shown = json!({
+                    "type": "stream_widget",
+                    "id": id,
+                    "turnId": id,
+                    "widget": widget,
+                    "widgets": widgets,
+                });
+                segments::insert_into(&mut shown, segments.as_deref());
+                emit("stream_widget", shown);
+            }
+            StreamUiEvent::CardAction(result) => {
+                let mut event = json!(result);
+                event["type"] = json!("card_action");
+                emit("card_action", event);
             }
             StreamUiEvent::Reset { id } => {
-                state.emit_event(
+                emit(
                     "stream_reset",
-                    Some(stream_id),
                     json!({
                         "type": "stream_reset",
                         "id": id,
@@ -2244,6 +2333,7 @@ fn make_stream_event_sink(
                 conversation_id,
                 markdown,
                 html,
+                segments,
                 widgets,
                 denied,
                 profile,
@@ -2272,6 +2362,16 @@ fn make_stream_event_sink(
                     status_notes
                 };
                 let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+                let is_morning_brief = {
+                    let loaded = state.last_thread.lock().ok();
+                    loader::is_live_morning_brief(
+                        loaded.as_ref().and_then(|thread| thread.as_ref()),
+                        id,
+                        conversation_id,
+                        &raw_prompt,
+                        &markdown,
+                    )
+                };
                 let (viewer_turn, done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
                     id,
                     conversation_id,
@@ -2279,6 +2379,7 @@ fn make_stream_event_sink(
                     hide_prompt,
                     markdown: &markdown,
                     html: &html,
+                    segments: segments.as_deref(),
                     widgets: &widgets,
                     denied: &denied,
                     profile: profile.as_deref(),
@@ -2287,10 +2388,11 @@ fn make_stream_event_sink(
                     duration_ms,
                     created_at: &created_at,
                     drop_cap: false,
+                    is_morning_brief,
                     activated_day_plan_dates: &activated_day_plan_dates,
                 });
 
-                if let Ok(mut guard) = state.last_thread.lock() {
+                if !taken && let Ok(mut guard) = state.last_thread.lock() {
                     if let Some(ref mut th) = *guard {
                         th.active_conversation_id = None;
                         if let Some(ref slug) = resolved_project {
@@ -2316,7 +2418,7 @@ fn make_stream_event_sink(
                     }
                 }
 
-                state.emit_event("stream_done", Some(stream_id), done_ev);
+                emit("stream_done", done_ev);
 
                 if raw_prompt
                     .trim_start()
@@ -2336,7 +2438,11 @@ fn make_stream_event_sink(
                     );
                 }
             }
-            StreamUiEvent::Error { id, message } => {
+            StreamUiEvent::Error {
+                id,
+                message,
+                connection_lost,
+            } => {
                 state.unregister_stream(stream_id);
                 let is_day_plan = ctx.lock().is_ok_and(|c| {
                     c.raw_prompt
@@ -2356,31 +2462,32 @@ fn make_stream_event_sink(
                         }),
                     );
                 }
-                state.emit_event(
-                    "stream_error",
-                    Some(stream_id),
-                    json!({
-                        "type": "stream_error",
-                        "id": id,
-                        "turnId": id,
-                        "message": message,
-                    }),
-                );
+                let mut end = json!({
+                    "type": "stream_error",
+                    "id": id,
+                    "turnId": id,
+                    "message": message,
+                });
+                if connection_lost {
+                    end["connectionLost"] = json!(true);
+                }
+                emit("stream_error", end);
             }
             StreamUiEvent::AttachUnavailable {
                 conversation_id,
                 message,
+                connection_lost,
             } => {
                 state.unregister_stream(stream_id);
-                state.emit_event(
-                    "stream_attach_ended",
-                    Some(stream_id),
-                    json!({
-                        "type": "stream_attach_ended",
-                        "conversationId": conversation_id,
-                        "message": message,
-                    }),
-                );
+                let mut end = json!({
+                    "type": "stream_attach_ended",
+                    "conversationId": conversation_id,
+                    "message": message,
+                });
+                if connection_lost {
+                    end["connectionLost"] = json!(true);
+                }
+                emit("stream_attach_ended", end);
             }
         }
     })
@@ -2576,6 +2683,69 @@ fn handle_run_code(
 /* --------------------------------------------------------------------------
 12. Widget Action (Full Parity with Linux Viewer)
 -------------------------------------------------------------------------- */
+
+/// A control of a card that the daemon acts on. The reply is what became of
+/// it. For one that starts a turn it has what the reply to `ask` has, with the
+/// outcome `started`, and the stream follows.
+async fn handle_card_action(state: Arc<BridgeState>, press: CardPress) -> Result<Value> {
+    let transport = state
+        .effective_transport()
+        .ok_or_else(|| anyhow::anyhow!("no daemon socket or remote transport configured"))?;
+    let (action_id, card_turn) = (press.action_id.clone(), press.turn_id);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    stream::send_card_action_with_callback(transport, press, move |reply| {
+        let _ = tx.send(reply);
+    });
+    let turn = match rx.await.context("the card action got no reply")? {
+        CardActionReply::Ended(result) => return Ok(serde_json::to_value(result)?),
+        CardActionReply::Started(turn) => turn,
+    };
+
+    let turn_id = turn.id;
+    let stream_id = state.next_stream_id.fetch_add(1, Ordering::Relaxed);
+    let local_id = format!("stream-{stream_id}");
+    let on_event = make_stream_event_sink(
+        Arc::clone(&state),
+        Arc::new(Mutex::new(StreamContext {
+            stream_id,
+            local_id: Some(local_id.clone()),
+            raw_prompt: String::new(),
+            prompt_for_ui: String::new(),
+            // The daemon wrote it, for Computer.
+            hide_prompt: true,
+            profile: None,
+            project_slug: None,
+            conversation_id: Some(card_turn),
+            status_notes: Vec::new(),
+            taken: false,
+        })),
+    );
+    on_event(StreamUiEvent::Started { id: turn_id });
+    if let Some(abort) = turn.follow(state.cfg.state_dir.clone(), on_event) {
+        state.register_stream(stream_id, abort);
+    }
+    Ok(json!({
+        "actionId": action_id,
+        "outcome": "started",
+        "settled": true,
+        "message": "",
+        "turnId": turn_id,
+        "streamId": stream_id,
+        "optimisticTurn": {
+            "id": local_id,
+            "localId": local_id,
+            "turnId": turn_id,
+            "conversationId": card_turn,
+            "prompt": "",
+            "hidePrompt": true,
+            "profile": "",
+            "badge": "default",
+            "projectSlug": null,
+            "status": "running",
+            "createdAt": store::format_local_timestamp(store::unix_timestamp_ms()),
+        },
+    }))
+}
 
 async fn handle_widget_action(
     state: Arc<BridgeState>,
@@ -3166,6 +3336,9 @@ async fn persist_updated_widget_data(
                         && (target_id.is_none() || target_id == Some(w.id.as_str()))
                 }) {
                     w.data = new_data.clone();
+                    // It shows the old data.
+                    w.view = None;
+                    w.rev = None;
                     return Some((turn.turn_id, turn.widgets.clone()));
                 }
             }
@@ -4473,7 +4646,8 @@ mod tests {
     use super::*;
     use crate::config::History as HistoryConfig;
     use crate::protocol::{
-        ActiveThreadSummary, AgentState, PendingQuestion, QuestionKind, Status, ThreadRunState,
+        ActiveThreadSummary, AgentState, FailReason, InboxMessage, PendingQuestion, QuestionKind,
+        Status, StatusNoteKind, Taken, TakenAs, ThreadRunState, WidgetActionOutcome, WidgetSpec,
     };
     use crate::store::{NewTurn, Store, TurnStatus};
     use std::os::unix::fs::PermissionsExt;
@@ -4640,12 +4814,13 @@ mod tests {
 
         // 2. Safe snippet with confirmed == false refuses execution and requests confirmation.
         let marker = root.join("must-not-exist");
+        let unconfirmed_code = format!("{}touch {}", ":\n".repeat(2000), marker.display());
         send_cmd(
             &mut client_in,
             2,
             json!({
                 "type": "run_code",
-                "code": format!("touch {}", marker.display()),
+                "code": unconfirmed_code,
                 "lang": "sh",
                 "code_index": 1,
                 "confirmed": false
@@ -4657,6 +4832,8 @@ mod tests {
         assert_eq!(unconfirmed["ok"], true);
         assert_eq!(unconfirmed["data"]["needsConfirm"], true);
         assert_eq!(unconfirmed["data"]["denied"], false);
+        // The question shows all that would run.
+        assert_eq!(unconfirmed["data"]["preview"], unconfirmed_code);
         assert!(!marker.exists(), "unconfirmed snippet must never execute");
 
         // 3. Safe snippet with confirmed == true runs and emits started + finished events.
@@ -4953,6 +5130,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store_handle.finish_completed_with_details(
             7,
@@ -5175,6 +5354,418 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The events of the stream that `cmd` starts, and the reply to `cmd`,
+    /// from a daemon that says `replies` to it and then hangs up.
+    async fn events_of(cmd: Value, replies: Vec<Reply>) -> (Value, Vec<Value>) {
+        let root = temp_dir("stream-events");
+        let sock_path = root.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(r).read_line(&mut request).await.unwrap();
+            for reply in replies {
+                let line = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                w.write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        let mut cfg = base_test_cfg(&root);
+        cfg.socket = Some(sock_path.clone());
+        cfg.transport = Some(Transport::LocalSocket(sock_path));
+        let (mut client_in, server_in) = tokio::io::duplex(128 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(128 * 1024);
+        let bridge = tokio::spawn(handle_stream(cfg, BufReader::new(server_in), server_out));
+        let mut out = BufReader::new(client_out);
+
+        send_cmd(&mut client_in, 1, cmd).await;
+        let mut started = None;
+        let mut events: Vec<Value> = Vec::new();
+        let is_last = |event: &Value| {
+            [
+                "stream_done",
+                "stream_error",
+                "stream_attach_ended",
+                "stream_taken",
+            ]
+            .contains(&event["event"].as_str().unwrap())
+        };
+        let has_stream = |reply: &Value| reply["streamId"].is_u64();
+        while !started.as_ref().is_some_and(|reply| !has_stream(reply))
+            && (started.is_none() || !events.last().is_some_and(is_last))
+        {
+            let message = read_json_line(&mut out).await;
+            if message["id"] == 1 {
+                started = Some(message["data"].clone());
+            } else {
+                events.push(message);
+            }
+        }
+        daemon.await.unwrap();
+        // Whatever else comes of the stream.
+        while let Ok(read) = tokio::time::timeout(Duration::from_millis(300), async {
+            let mut line = String::new();
+            out.read_line(&mut line).await.unwrap();
+            line
+        })
+        .await
+        {
+            events.push(serde_json::from_str(&read).unwrap());
+        }
+        drop(client_in);
+        bridge.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let started = started.unwrap();
+        for event in &events {
+            assert_eq!(event["stream_id"], started["streamId"], "{event}");
+        }
+        (started, events.iter().map(|e| e["data"].clone()).collect())
+    }
+
+    fn progress(id: u64, taken: Option<Taken>) -> Reply {
+        Reply::Progress {
+            id,
+            status: "Thinking…".to_string(),
+            taken,
+        }
+    }
+
+    fn chunk(id: u64, text: &str) -> Reply {
+        Reply::Chunk {
+            id,
+            text: text.to_string(),
+        }
+    }
+
+    fn final_answer(id: u64, conversation_id: u64, text: &str) -> Reply {
+        Reply::Answer {
+            id,
+            text: text.to_string(),
+            denied: Vec::new(),
+            suppressed: false,
+            widgets: Vec::new(),
+            conversation_id: Some(conversation_id),
+            profile: None,
+            tool_icons: Vec::new(),
+            project_slug: None,
+            status_notes: Vec::new(),
+        }
+    }
+
+    fn snapshot(conversation_id: u64, turn_id: u64) -> Reply {
+        Reply::ThreadSnapshot {
+            conversation_id,
+            turn_id,
+            status: ThreadRunState::Running,
+            request: "Check build".to_string(),
+            profile: None,
+            project_slug: None,
+            text_so_far: String::new(),
+            progress: None,
+            status_notes: Vec::new(),
+            widgets: Vec::new(),
+            pending_question: None,
+            queued_messages: Vec::new(),
+        }
+    }
+
+    fn types(events: &[Value]) -> Vec<&str> {
+        events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn every_event_of_an_ask_names_the_ask() {
+        let question = PendingQuestion {
+            question: "Saturday?".to_string(),
+            kind: QuestionKind::YesNo,
+            asked_at_ms: 1000,
+        };
+        let widget: WidgetSpec = serde_json::from_value(json!({
+            "id": "trains", "kind": "transit_board", "title": "Trains", "data": {}
+        }))
+        .unwrap();
+        let ask = json!({ "type": "ask", "prompt": "Trains?" });
+        let (started, events) = events_of(
+            ask.clone(),
+            vec![
+                Reply::Accepted { id: 41 },
+                progress(41, None),
+                Reply::StatusNote {
+                    id: 41,
+                    note: StatusNote {
+                        at_ms: 1,
+                        kind: StatusNoteKind::Status,
+                        text: "Looking".to_string(),
+                        answer: None,
+                    },
+                },
+                Reply::Question {
+                    id: 41,
+                    conversation_id: 41,
+                    question,
+                },
+                Reply::InboxQueued {
+                    conversation_id: 41,
+                    message: InboxMessage {
+                        at_ms: 2,
+                        from: "user".to_string(),
+                        text: "And back".to_string(),
+                    },
+                },
+                Reply::QuestionCleared {
+                    id: 41,
+                    conversation_id: 41,
+                    answer: "Yes".to_string(),
+                },
+                chunk(41, "Withdrawn"),
+                Reply::Reset { id: 41 },
+                Reply::Widget { id: 41, widget },
+                chunk(41, "At nine."),
+                final_answer(41, 41, "At nine."),
+            ],
+        )
+        .await;
+        assert_eq!(
+            types(&events),
+            [
+                "stream_start",
+                "stream_progress",
+                "stream_status_note",
+                "stream_question",
+                "stream_inbox_queued",
+                "stream_question_cleared",
+                "stream_chunk",
+                "stream_reset",
+                "stream_widget",
+                "stream_chunk",
+                "stream_done",
+            ]
+        );
+        let local_id = &started["optimisticTurn"]["localId"];
+        assert!(local_id.is_string());
+        for event in &events {
+            assert_eq!(&event["localId"], local_id, "{event}");
+            assert_eq!(event.get("connectionLost"), None, "{event}");
+        }
+
+        // A refusal has no turn, so this is all that says whose it is.
+        let (started, events) = events_of(
+            ask,
+            vec![Reply::Error {
+                message: "The queue is full.".to_string(),
+            }],
+        )
+        .await;
+        assert_eq!(
+            events,
+            [json!({
+                "type": "stream_error",
+                "localId": started["optimisticTurn"]["localId"],
+                "id": null,
+                "turnId": null,
+                "message": "The queue is full.",
+            })]
+        );
+
+        // A stream that attached is of no ask.
+        let (_, events) = events_of(
+            json!({ "type": "attach", "conversation_id": 57 }),
+            vec![snapshot(57, 58), final_answer(58, 57, "Green.")],
+        )
+        .await;
+        assert_eq!(types(&events), ["stream_snapshot", "stream_done"]);
+        for event in &events {
+            assert_eq!(event.get("localId"), None, "{event}");
+        }
+    }
+
+    fn press() -> Value {
+        json!({
+            "type": "card_action", "turnId": 7, "widgetId": "day_plan", "rev": "9f2c",
+            "control": "confirm", "values": { "task.0": true }, "actionId": "6f1c0e1e-7f0b",
+        })
+    }
+
+    fn pressed(outcome: WidgetActionOutcome, message: &str) -> Reply {
+        Reply::WidgetActionResult {
+            action_id: "6f1c0e1e-7f0b".to_string(),
+            outcome,
+            reason: None,
+            message: message.to_string(),
+            started_turn: None,
+            repeated: false,
+            widgets: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_action_that_starts_a_turn_is_followed_like_an_ask() {
+        let (started, events) = events_of(
+            press(),
+            vec![
+                Reply::Accepted { id: 41 },
+                chunk(41, "Activated."),
+                pressed(WidgetActionOutcome::Done, ""),
+                final_answer(41, 7, "Activated."),
+            ],
+        )
+        .await;
+        assert_eq!(started["outcome"], "started");
+        assert_eq!(started["turnId"], 41);
+        assert!(started["streamId"].is_u64());
+        assert_eq!(
+            types(&events),
+            ["stream_start", "stream_chunk", "card_action", "stream_done"]
+        );
+        assert_eq!(events[0]["hidePrompt"], true);
+        assert_eq!(events[0]["conversationId"], 7);
+        assert_eq!(events[2]["outcome"], "done");
+        let local_id = &started["optimisticTurn"]["localId"];
+        for event in &events {
+            assert_eq!(&event["localId"], local_id, "{event}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_action_without_a_turn_is_answered_at_once() {
+        let (reply, events) = events_of(
+            press(),
+            vec![pressed(
+                WidgetActionOutcome::Refused,
+                "This card has changed.",
+            )],
+        )
+        .await;
+        assert_eq!(
+            reply,
+            json!({
+                "actionId": "6f1c0e1e-7f0b", "outcome": "refused",
+                "message": "This card has changed.", "widgets": [],
+                "settled": true,
+            })
+        );
+        assert_eq!(events, Vec::<Value>::new());
+    }
+
+    /// What the daemon says on that stream afterwards is the text of the turn
+    /// that took the ask in, which has streams of its own.
+    #[tokio::test]
+    async fn the_stream_of_an_ask_ends_when_a_running_turn_takes_it_in() {
+        for (accepted, how, word) in [
+            (58, TakenAs::Answer, "answer"),
+            (61, TakenAs::Answer, "answer"),
+            (61, TakenAs::Absorbed, "absorbed"),
+        ] {
+            for end in [
+                Some(final_answer(accepted, 57, "On Saturday.")),
+                Some(Reply::Failed {
+                    id: accepted,
+                    reason: FailReason::Timeout,
+                    message: String::new(),
+                }),
+                None,
+            ] {
+                let mut replies = vec![
+                    Reply::Accepted { id: accepted },
+                    progress(accepted, Some(Taken { turn_id: 58, how })),
+                    Reply::QuestionCleared {
+                        id: 58,
+                        conversation_id: 57,
+                        answer: "Yes".to_string(),
+                    },
+                    progress(accepted, None),
+                    chunk(accepted, "On Saturday."),
+                ];
+                replies.extend(end);
+                let (started, events) = events_of(
+                    json!({ "type": "ask", "prompt": "Yes", "reply_to": 57 }),
+                    replies,
+                )
+                .await;
+                assert_eq!(types(&events), ["stream_start", "stream_taken"]);
+                assert_eq!(events[0]["turnId"], accepted);
+                assert_eq!(
+                    events[1],
+                    json!({
+                        "type": "stream_taken",
+                        "localId": started["optimisticTurn"]["localId"],
+                        "id": accepted,
+                        "turnId": accepted,
+                        "takenBy": 58,
+                        "as": word,
+                    })
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_not_a_failed_turn() {
+        let root = temp_dir("lost");
+        let note = root.join("note.txt");
+        std::fs::write(&note, "a note").unwrap();
+        // An ask with a file has a loop of its own.
+        for ask in [
+            json!({ "type": "ask", "prompt": "Trains?" }),
+            json!({ "type": "ask", "prompt": "Trains?",
+                    "attachments": [{ "kind": "file", "path": note }] }),
+        ] {
+            let begun = || vec![Reply::Accepted { id: 58 }, progress(58, None)];
+            let last = async |mut replies: Vec<Reply>, end: Option<Reply>| {
+                replies.extend(end);
+                let (started, events) = events_of(ask.clone(), replies).await;
+                let last = events.last().unwrap().clone();
+                assert_eq!(last["type"], "stream_error");
+                assert_eq!(last["localId"], started["optimisticTurn"]["localId"]);
+                last
+            };
+
+            let lost = last(begun(), None).await;
+            assert_eq!(lost["connectionLost"], true);
+            assert_eq!(lost["turnId"], 58);
+            // What a host node says that has lost the server.
+            let lost = last(
+                begun(),
+                Some(Reply::Error {
+                    message: "the link is gone".to_string(),
+                }),
+            )
+            .await;
+            assert_eq!(lost["connectionLost"], true);
+            assert_eq!(lost["turnId"], 58);
+
+            let failed = last(
+                begun(),
+                Some(Reply::Failed {
+                    id: 58,
+                    reason: FailReason::Timeout,
+                    message: String::new(),
+                }),
+            )
+            .await;
+            assert_eq!(failed.get("connectionLost"), None);
+            // Never accepted: nothing goes on.
+            assert_eq!(last(Vec::new(), None).await.get("connectionLost"), None);
+        }
+
+        let attach = json!({ "type": "attach", "conversation_id": 57 });
+        let (_, events) = events_of(attach.clone(), vec![snapshot(57, 58)]).await;
+        assert_eq!(types(&events), ["stream_snapshot", "stream_attach_ended"]);
+        assert_eq!(events[1]["connectionLost"], true);
+        assert_eq!(events[1]["conversationId"], 57);
+        let (_, events) = events_of(
+            attach,
+            vec![Reply::Error {
+                message: "nothing runs there".to_string(),
+            }],
+        )
+        .await;
+        assert_eq!(types(&events), ["stream_attach_ended"]);
+        assert_eq!(events[0].get("connectionLost"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn streaming_ask_detach_status_control_and_clean_eof_over_mock_daemon() {
         let root = temp_dir("mock-daemon");
@@ -5259,6 +5850,7 @@ mod tests {
                                     write_reply(&Reply::Progress {
                                         id: 41,
                                         status: "Thinking…".to_string(),
+                                        taken: None,
                                     })
                                     .as_bytes(),
                                 )
@@ -5576,6 +6168,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         });
         store_handle.finish_completed_with_details(
             21,

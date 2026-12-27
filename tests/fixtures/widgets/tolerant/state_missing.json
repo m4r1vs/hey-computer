@@ -1,0 +1,34 @@
+{
+  "about": "A card that does not say its state. Every card from this daemon says it, so one that does not is from somewhere else, and it is safer not to let its inputs be used: it reads as done.",
+  "view": {
+    "title": "Lights",
+    "children": [
+      {
+        "type": "toggle",
+        "name": "hall",
+        "label": "Hall",
+        "checked": true,
+        "action": {
+          "type": "prompt",
+          "text": "Switch the hall light."
+        }
+      },
+      {
+        "type": "button",
+        "name": "more",
+        "label": "More",
+        "action": {
+          "type": "prompt",
+          "text": "Show more lights."
+        }
+      }
+    ]
+  },
+  "texts": [
+    "Lights",
+    "Hall",
+    "More"
+  ],
+  "disabled": [],
+  "state": "done"
+}

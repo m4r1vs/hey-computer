@@ -1,0 +1,35 @@
+{
+  "about": "A state that is a number reads as done, and the card is still shown.",
+  "view": {
+    "title": "Lights",
+    "state": 2,
+    "children": [
+      {
+        "type": "toggle",
+        "name": "hall",
+        "label": "Hall",
+        "checked": true,
+        "action": {
+          "type": "prompt",
+          "text": "Switch the hall light."
+        }
+      },
+      {
+        "type": "button",
+        "name": "more",
+        "label": "More",
+        "action": {
+          "type": "prompt",
+          "text": "Show more lights."
+        }
+      }
+    ]
+  },
+  "texts": [
+    "Lights",
+    "Hall",
+    "More"
+  ],
+  "disabled": [],
+  "state": "done"
+}

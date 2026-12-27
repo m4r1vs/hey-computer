@@ -1,0 +1,54 @@
+{
+  "about": "A newer daemon sent an element that this host does not know. Its children are drawn, its own fields are not, and the rest of the card is as ever.",
+  "view": {
+    "title": "Week",
+    "state": "active",
+    "children": [
+      {
+        "type": "text",
+        "text": "Before"
+      },
+      {
+        "type": "timeline",
+        "title": "Not drawn",
+        "zoom": 3,
+        "children": [
+          {
+            "type": "item",
+            "title": "Monday"
+          },
+          {
+            "type": "sparkline",
+            "points": [
+              1,
+              2,
+              3
+            ]
+          },
+          {
+            "type": "carousel",
+            "children": [
+              {
+                "type": "badge",
+                "text": "Inside twice"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "text",
+        "text": "After"
+      }
+    ]
+  },
+  "texts": [
+    "Week",
+    "Before",
+    "Monday",
+    "Inside twice",
+    "After"
+  ],
+  "disabled": [],
+  "state": "active"
+}

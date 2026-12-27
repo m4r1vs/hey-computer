@@ -1276,6 +1276,26 @@ enum DebugCommand {
     Notifications,
     /// Print the OpenAPI 3.1 document of the device API (`docs/openapi.json`).
     Openapi,
+    /// Print a page with every card fixture, to look at how cards are drawn.
+    WidgetGallery {
+        /// Only these: a kind (`hue_rooms`), or part of a card's name (`authored/`, `made/long`).
+        only: Vec<String>,
+        /// The checkout whose fixtures, script and stylesheet are shown.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        root: PathBuf,
+        /// `default`, `strong`, `grey` or two colors, `#rrggbb,#rrggbb` (repeatable).
+        #[arg(long = "palette", value_name = "COLORS")]
+        palettes: Vec<String>,
+        /// `light` or `dark` (repeatable).
+        #[arg(long = "theme", value_name = "THEME")]
+        themes: Vec<String>,
+        /// The width of a card in pixels (repeatable).
+        #[arg(long = "width", value_name = "PX")]
+        widths: Vec<u32>,
+        /// Without the edge and the surface around a card, as part of the answer's text.
+        #[arg(long)]
+        bare: bool,
+    },
     /// Act as a scripted ACP agent, for tests.
     MockAgent {
         script: PathBuf,
@@ -1415,6 +1435,29 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
     {
         let doc = crate::server::openapi::openapi_document();
         print!("{}", crate::server::openapi::to_pretty_string(&doc));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::Debug {
+        what:
+            DebugCommand::WidgetGallery {
+                only,
+                root,
+                palettes,
+                themes,
+                widths,
+                bare,
+            },
+    } = &cli.command
+    {
+        let gallery = crate::widget::gallery::Gallery {
+            root: root.clone(),
+            only: only.clone(),
+            palettes: palettes.clone(),
+            themes: themes.clone(),
+            widths: widths.clone(),
+            bare: *bare,
+        };
+        print!("{}", gallery.page()?);
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1885,7 +1928,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                     debug::present(&config, text_or_stdin(text).await?).await?;
                     true
                 }
-                DebugCommand::MockAgent { .. } | DebugCommand::Openapi => {
+                DebugCommand::MockAgent { .. }
+                | DebugCommand::Openapi
+                | DebugCommand::WidgetGallery { .. } => {
                     unreachable!("handled above")
                 }
             };
@@ -2428,7 +2473,7 @@ async fn last(
             Err(e) => return Err(e),
         }
     };
-    let Some(answer) = fetched else {
+    let Some(mut answer) = fetched else {
         eprintln!("hey-computer: no answer recorded yet");
         if copy || open {
             let notice = compose::notice(
@@ -2455,6 +2500,7 @@ async fn last(
         )
         .await?;
     } else if json {
+        store::drop_views(&mut answer.widgets);
         println!("{}", serde_json::to_string(&answer)?);
     } else {
         println!("{}", answer.text);
@@ -2652,18 +2698,30 @@ async fn recall_cmd(
         let full_thread = thread.is_some();
         if transport.is_remote() {
             if full_thread {
-                let mut turns = match transport
-                    .request(&Request::ConversationGet {
+                let mut turns: Vec<store::TurnRecord> = Vec::new();
+                // The server cuts a reply that would become too long.
+                loop {
+                    let request = Request::ConversationGet {
                         id: target_id,
                         include_later: true,
-                        before: None,
+                        before: turns.first().map(|turn| turn.id),
                         limit: None,
-                    })
-                    .await?
-                {
-                    Reply::Conversation { turns, .. } => turns,
-                    other => return unexpected(other),
-                };
+                    };
+                    match transport.request(&request).await? {
+                        Reply::Conversation {
+                            turns: mut older,
+                            has_more,
+                        } => {
+                            let goes_on = has_more && !older.is_empty();
+                            older.append(&mut turns);
+                            turns = older;
+                            if !goes_on {
+                                break;
+                            }
+                        }
+                        other => return unexpected(other),
+                    }
+                }
                 if turns.is_empty()
                     && let Reply::Turn { turn: Some(single) } = transport
                         .request(&Request::TurnGet { id: target_id })
@@ -2676,6 +2734,7 @@ async fn recall_cmd(
                     return Ok(ExitCode::FAILURE);
                 }
                 if json {
+                    turns.iter_mut().for_each(store::TurnRecord::drop_views);
                     println!("{}", serde_json::to_string(&turns)?);
                 } else {
                     for t in turns {
@@ -2686,7 +2745,7 @@ async fn recall_cmd(
                     }
                 }
             } else {
-                let turn = match transport
+                let mut turn = match transport
                     .request(&Request::TurnGet { id: target_id })
                     .await?
                 {
@@ -2698,6 +2757,7 @@ async fn recall_cmd(
                     other => return unexpected(other),
                 };
                 if json {
+                    turn.drop_views();
                     println!("{}", serde_json::to_string(&turn)?);
                 } else {
                     println!(
@@ -3169,6 +3229,9 @@ fn tasks_from_history_feed(
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         });
     }
 
@@ -3213,6 +3276,9 @@ fn tasks_from_history_feed(
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         });
     }
 
@@ -3381,7 +3447,7 @@ async fn tasks(
             Ok(ExitCode::SUCCESS)
         }
         TasksCommand::Show { id, json } => {
-            let row = match fetch_turn_for_tasks(config, transport, id).await? {
+            let mut row = match fetch_turn_for_tasks(config, transport, id).await? {
                 FetchedTurn::Found(row) => *row,
                 FetchedTurn::NotFound => {
                     eprintln!("hey-computer: task {id} not found");
@@ -3390,6 +3456,7 @@ async fn tasks(
                 FetchedTurn::Unexpected(other) => return unexpected(*other),
             };
             if json {
+                row.drop_views();
                 println!("{}", serde_json::to_string(&row)?);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -4101,7 +4168,7 @@ async fn schedule_cmd(
         }
         ScheduleCommand::Show { target, json } => {
             if transport.is_remote() {
-                let (schedule, recent_turns) = match transport
+                let (schedule, mut recent_turns) = match transport
                     .request(&Request::ScheduleGet {
                         target: target.clone(),
                         recent_turns_limit: Some(20),
@@ -4119,6 +4186,9 @@ async fn schedule_cmd(
                     return Ok(ExitCode::FAILURE);
                 };
                 if json {
+                    recent_turns
+                        .iter_mut()
+                        .for_each(store::TurnRecord::drop_views);
                     println!(
                         "{}",
                         serde_json::to_string(&serde_json::json!({
@@ -7591,6 +7661,9 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
+            widget_states: Default::default(),
         };
         let turn_for_server = sample_turn.clone();
 

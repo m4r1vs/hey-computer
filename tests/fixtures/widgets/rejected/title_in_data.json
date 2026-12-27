@@ -1,0 +1,14 @@
+{
+  "about": "The title is the widget's own, and it is required.",
+  "title": " ",
+  "tree": {
+    "title": "Inside",
+    "children": [
+      {
+        "type": "text",
+        "text": "Hello"
+      }
+    ]
+  },
+  "reason": "title: must not be empty\ntitle: the card's title is the widget's own \"title\"; leave it out here"
+}

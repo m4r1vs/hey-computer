@@ -262,6 +262,8 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(
         42,
@@ -288,6 +290,8 @@ async fn last_prints_copies_and_opens_the_saved_answer() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(
         43,
@@ -449,6 +453,8 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(
         1,
@@ -475,6 +481,8 @@ async fn recall_and_tasks_cli_read_history_db_directly() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(
         2,
@@ -676,7 +684,10 @@ fn mcp_ui_stdio_speak_and_distill_cli_round_trip() {
         .collect();
     assert_eq!(replies.len(), 3);
     assert!(replies[1].to_string().contains("show_widget"));
-    assert!(replies[1].to_string().contains("propose_widget_template"));
+    // No longer offered, and still taken.
+    for gone in ["propose_widget_template", "custom_html"] {
+        assert!(!replies[1].to_string().contains(gone), "{}", replies[1]);
+    }
     assert!(
         replies[2]["result"]["content"][0]["text"]
             .as_str()
@@ -782,6 +793,8 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.mark_running(
         10,
@@ -817,6 +830,8 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(
         11,
@@ -844,6 +859,8 @@ async fn history_recall_schedule_json_and_detached_view_cli() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.shutdown().await;
 

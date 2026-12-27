@@ -17,6 +17,17 @@
 //! `_ =>` arm, so adding a variant makes the compiler list every place that
 //! has to decide.
 //!
+//! `turns.asked_by_person` decides what a button of a card may do by itself
+//! (`crate::widget`, automated turns). It is set where an `Ask` comes in, if
+//! the caller `can_be_a_person` and nothing in the request says otherwise.
+//! Whatever enters the turn later can only end it (`crate::conductor`).
+//! One limit is known and left: `hey-computer ask` from the shell of
+//! Computer's own agent comes over the local socket like a person's request
+//! and counts as one. A mark in the request would not close that, since the
+//! agent can leave it out. The effect is that a button on such a card sends
+//! its text at once instead of putting it into the composer. The text is the
+//! one the card shows, and a person has to press the button.
+//!
 //! A client that goes away cancels its turn when it was waiting for the
 //! answer (`wait` without `stream`, or any `caller` request). An interactive
 //! stream (the viewer) only detaches: the turn finishes and is presented in
@@ -128,6 +139,7 @@ pub(crate) struct DaemonServices {
     pub(crate) pairing: Arc<crate::server::pairing::PairingManager>,
     pub(crate) oauth: Arc<crate::server::oauth::PendingOAuthStore>,
     pub(crate) ca: Arc<tokio::sync::OnceCell<Arc<crate::server::ca::PrivateCa>>>,
+    pub(crate) card_memory: Arc<crate::card_actions::Memory>,
 }
 
 impl DaemonServices {
@@ -186,7 +198,70 @@ impl CallerTrust {
         }
     }
 
-    fn actor_label(&self) -> &'static str {
+    /// Whether a person sits at who sends this, so that an ask can be theirs.
+    /// What the ask says about itself (automated, a schedule, …) is checked
+    /// apart from this. A program that a person runs, and a command that
+    /// Computer runs, use the local socket too and look like the person.
+    pub(crate) fn can_be_a_person(&self) -> bool {
+        match self {
+            Self::LocalUnix => true,
+            Self::MtlsDevice(dev) => match dev.role {
+                store::DeviceRole::HostNode
+                | store::DeviceRole::Mobile
+                | store::DeviceRole::Cli => true,
+                store::DeviceRole::Web => false,
+            },
+            Self::SandboxCaller { .. } => false,
+        }
+    }
+
+    /// Whether the controls of cards work for this caller. They act for the
+    /// person who reads the card, so not for a dashboard session, which must
+    /// not reach the agent, and not for a program in a sandbox.
+    pub(crate) fn may_use_cards(&self) -> bool {
+        match self {
+            Self::LocalUnix => true,
+            Self::MtlsDevice(dev) => match dev.role {
+                store::DeviceRole::HostNode
+                | store::DeviceRole::Mobile
+                | store::DeviceRole::Cli => true,
+                store::DeviceRole::Web => false,
+            },
+            Self::SandboxCaller { .. } => false,
+        }
+    }
+
+    pub(crate) fn device_id(&self) -> Option<String> {
+        match self {
+            Self::MtlsDevice(dev) => Some(dev.id.clone()),
+            Self::LocalUnix | Self::SandboxCaller { .. } => None,
+        }
+    }
+
+    /// Where a request comes from, given what it says of itself. Which device
+    /// it is, a request does not decide.
+    pub(crate) fn origin_of(
+        &self,
+        said: Option<protocol::OriginContext>,
+    ) -> Option<protocol::OriginContext> {
+        match self {
+            Self::MtlsDevice(dev) => {
+                let mut ctx = said.unwrap_or_default();
+                ctx.device_id = Some(dev.id.clone());
+                if ctx.host.is_none() && !dev.name.is_empty() {
+                    ctx.host = Some(dev.name.clone());
+                }
+                if ctx.platform.is_none() && !dev.platform.is_empty() {
+                    ctx.platform = Some(dev.platform.clone());
+                }
+                Some(ctx)
+            }
+            Self::SandboxCaller { .. } => None,
+            Self::LocalUnix => said,
+        }
+    }
+
+    pub(crate) fn actor_label(&self) -> &'static str {
         match self {
             Self::LocalUnix => "local_unix",
             Self::MtlsDevice(_) => "mtls",
@@ -531,6 +606,7 @@ async fn serve_until(
         pairing: Arc::clone(&pairing),
         oauth: Arc::new(crate::server::oauth::PendingOAuthStore::new()),
         ca: Arc::new(tokio::sync::OnceCell::new()),
+        card_memory: Arc::default(),
     };
     let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
     let server_task = if config.server.enabled {
@@ -1132,6 +1208,14 @@ async fn dispatch_request_inner(
                 CallerTrust::SandboxCaller { .. } => true,
                 CallerTrust::LocalUnix | CallerTrust::MtlsDevice(_) => false,
             };
+            let asked_by_person = trust.can_be_a_person()
+                && !automated
+                && !distill
+                && schedule_id.is_none()
+                && caller.is_none()
+                && orchestrated_session_id.is_none()
+                && depth == 0
+                && thread_hop == 0;
             let params = conductor::AskParams {
                 text,
                 new,
@@ -1159,22 +1243,9 @@ async fn dispatch_request_inner(
                 orchestrated_session_id,
                 interrupt,
                 thread_hop,
-                origin: match &trust {
-                    CallerTrust::MtlsDevice(dev) => {
-                        let mut ctx = origin.unwrap_or_default();
-                        ctx.device_id = Some(dev.id.clone());
-                        if ctx.host.is_none() && !dev.name.is_empty() {
-                            ctx.host = Some(dev.name.clone());
-                        }
-                        if ctx.platform.is_none() && !dev.platform.is_empty() {
-                            ctx.platform = Some(dev.platform.clone());
-                        }
-                        Some(ctx)
-                    }
-                    CallerTrust::SandboxCaller { .. } => None,
-                    CallerTrust::LocalUnix => origin,
-                },
+                origin: trust.origin_of(origin),
                 sandbox_caller: is_sandbox_caller,
+                asked_by_person,
             };
             if stream {
                 // Interactive streaming clients (such as `hey-computer-viewer`)
@@ -1205,66 +1276,7 @@ async fn dispatch_request_inner(
                     handle.cancel(Some(id), FailReason::Cancelled);
                     return Err(err);
                 }
-                loop {
-                    let next = tokio::select! {
-                        item = rx.recv() => item,
-                        () = reply_tx.closed() => {
-                            if detach_to_present {
-                                tracing::debug!(
-                                    "streaming client of request {id} detached; continuing in background"
-                                );
-                                detach_stream_rx(&mut rx);
-                            } else {
-                                tracing::debug!("the streaming client of request {id} left");
-                                let (_, cancelled_turns) =
-                                    handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
-                                if !cancelled_turns.is_empty() {
-                                    let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
-                                }
-                            }
-                            return Ok(());
-                        }
-                    };
-                    match next {
-                        Some(mut item) => {
-                            let terminal =
-                                matches!(item.reply, Reply::Answer { .. } | Reply::Failed { .. });
-                            if let Err(err) = send_reply(&reply_tx, item.reply.clone()).await {
-                                if detach_to_present {
-                                    tracing::debug!(
-                                        "streaming client of request {id} write failed ({err:#}); detaching to background"
-                                    );
-                                    if let Some(fallback) = item.on_undelivered.take() {
-                                        fallback();
-                                    }
-                                    detach_stream_rx(&mut rx);
-                                    return Ok(());
-                                }
-                                let (_, cancelled_turns) =
-                                    handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
-                                if !cancelled_turns.is_empty() {
-                                    let _ =
-                                        svc.coding.stop_for_parent_turns(&cancelled_turns).await;
-                                }
-                                return Err(err);
-                            }
-                            if terminal {
-                                return Ok(());
-                            }
-                        }
-                        None => {
-                            return send_reply(
-                                &reply_tx,
-                                Reply::Failed {
-                                    id,
-                                    reason: FailReason::AgentDown,
-                                    message: "the daemon is shutting down".to_string(),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                }
+                return forward_stream(svc, &reply_tx, id, &mut rx, detach_to_present, None).await;
             }
             if !wait {
                 return match handle.ask(params, Sink::Present) {
@@ -1315,6 +1327,24 @@ async fn dispatch_request_inner(
                 }
             }
         }
+        Request::WidgetAction {
+            turn_id,
+            widget_id,
+            rev,
+            control,
+            values,
+            action_id,
+        } => {
+            let press = crate::card_actions::Press {
+                turn_id,
+                widget_id,
+                rev,
+                control,
+                values,
+                action_id,
+            };
+            crate::card_actions::serve(svc, press, trust, reply_tx).await
+        }
         Request::Attach { conversation_id } => match handle.attach(conversation_id).await {
             Ok((snapshot, mut rx)) => {
                 send_reply(&reply_tx, snapshot.clone()).await?;
@@ -1351,7 +1381,13 @@ async fn dispatch_request_inner(
         Request::AnswerQuestion {
             conversation_id,
             answer,
-        } => match handle.answer_question(conversation_id, answer).await {
+        } => match handle
+            // Whoever cannot be a person does not get here today: the sandbox
+            // caller is held to its allowlist, and the web role, which is for
+            // a passkey, is refused where devices enroll.
+            .answer_question(conversation_id, answer, trust.can_be_a_person())
+            .await
+        {
             Ok(message) => send_reply(&reply_tx, Reply::Ok { message }).await,
             Err(message) => send_reply(&reply_tx, Reply::Error { message }).await,
         },
@@ -2130,7 +2166,15 @@ async fn dispatch_request_inner(
         }
         Request::TurnGet { id } => {
             let sd = svc.state_dir.clone();
-            let reply = match tokio::task::spawn_blocking(move || store::get_turn(&sd, id)).await {
+            let reply = match tokio::task::spawn_blocking(move || {
+                let mut turn = store::get_turn(&sd, id)?;
+                if let Some(turn) = &mut turn {
+                    turn.fill_views();
+                }
+                anyhow::Ok(turn)
+            })
+            .await
+            {
                 Ok(Ok(turn)) => Reply::Turn {
                     turn: turn.map(Box::new),
                 },
@@ -2152,7 +2196,13 @@ async fn dispatch_request_inner(
             let sd = svc.state_dir.clone();
             let max_turns = limit.unwrap_or(0);
             let reply = match tokio::task::spawn_blocking(move || {
-                store::conversation_page(&sd, id, include_later, before, max_turns)
+                let mut page = store::conversation_page(&sd, id, include_later, before, max_turns)?;
+                page.turns
+                    .iter_mut()
+                    .for_each(store::TurnRecord::fill_views);
+                // With the trees, which are most of a turn with cards.
+                page.cut_to(crate::protocol::MAX_CONVERSATION_BYTES)?;
+                anyhow::Ok(page)
             })
             .await
             {
@@ -2171,18 +2221,23 @@ async fn dispatch_request_inner(
         }
         Request::LastGet { lane } => {
             let sd = svc.state_dir.clone();
-            let reply =
-                match tokio::task::spawn_blocking(move || store::load_last_for_lane(&sd, lane))
-                    .await
-                {
-                    Ok(Ok(answer)) => Reply::LastAnswer { answer },
-                    Ok(Err(e)) => Reply::Error {
-                        message: format!("{e:#}"),
-                    },
-                    Err(e) => Reply::Error {
-                        message: format!("last answer task failed: {e}"),
-                    },
-                };
+            let reply = match tokio::task::spawn_blocking(move || {
+                let turn = store::last_turn_for_lane(&sd, lane)?;
+                anyhow::Ok(turn.map(|mut turn| {
+                    turn.fill_views();
+                    store::LastAnswer::from(turn)
+                }))
+            })
+            .await
+            {
+                Ok(Ok(answer)) => Reply::LastAnswer { answer },
+                Ok(Err(e)) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("last answer task failed: {e}"),
+                },
+            };
             send_reply(&reply_tx, reply.clone()).await
         }
         Request::RecallSearch {
@@ -2250,11 +2305,12 @@ async fn dispatch_request_inner(
                 let Some(job) = store::get_schedule(&sd, &target)? else {
                     return Ok((None, Vec::new()));
                 };
-                let turns = if limit == 0 {
+                let mut turns = if limit == 0 {
                     Vec::new()
                 } else {
                     store::list_turns_for_schedule_job(&sd, &job, limit)?
                 };
+                turns.iter_mut().for_each(store::TurnRecord::fill_views);
                 Ok((Some(job), turns))
             })
             .await
@@ -4658,6 +4714,7 @@ async fn handle_notify_hold(
             thread_hop: 0,
             origin: None,
             sandbox_caller: false,
+            asked_by_person: false,
         },
         Sink::Client(tx),
     ) {
@@ -4927,9 +4984,90 @@ async fn handle_draft_resume(
     }
 }
 
+/// Send the replies of turn `id` to a streaming client until the turn ends or
+/// the client goes away. Then the turn goes on in the background, or is
+/// cancelled if it is not one to be shown (`detach_to_present`). `card` is the
+/// one that started the turn.
+pub(crate) async fn forward_stream(
+    svc: &DaemonServices,
+    reply_tx: &tokio::sync::mpsc::Sender<Reply>,
+    id: u64,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<conductor::StreamDelivery>,
+    detach_to_present: bool,
+    card: Option<&crate::card_actions::CardOfTurn>,
+) -> Result<()> {
+    loop {
+        let next = tokio::select! {
+            item = rx.recv() => item,
+            () = reply_tx.closed() => {
+                if detach_to_present {
+                    tracing::debug!(
+                        "streaming client of request {id} detached; continuing in background"
+                    );
+                    detach_stream_rx(rx);
+                } else {
+                    tracing::debug!("the streaming client of request {id} left");
+                    let (_, cancelled_turns) =
+                        svc.handle.cancel_with_turn_ids(Some(id), FailReason::Cancelled);
+                    if !cancelled_turns.is_empty() {
+                        let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+                    }
+                }
+                return Ok(());
+            }
+        };
+        match next {
+            Some(mut item) => {
+                let terminal = matches!(item.reply, Reply::Answer { .. } | Reply::Failed { .. });
+                if let Some(card) = card
+                    && let Some(result) = card.result_before(svc, id, &item.reply).await
+                {
+                    // If the client is gone, the answer finds out.
+                    let _ = send_reply(reply_tx, result).await;
+                }
+                if let Err(err) = send_reply(reply_tx, item.reply.clone()).await {
+                    if detach_to_present {
+                        tracing::debug!(
+                            "streaming client of request {id} write failed ({err:#}); detaching to background"
+                        );
+                        if let Some(fallback) = item.on_undelivered.take() {
+                            fallback();
+                        }
+                        detach_stream_rx(rx);
+                        return Ok(());
+                    }
+                    let (_, cancelled_turns) = svc
+                        .handle
+                        .cancel_with_turn_ids(Some(id), FailReason::Cancelled);
+                    if !cancelled_turns.is_empty() {
+                        let _ = svc.coding.stop_for_parent_turns(&cancelled_turns).await;
+                    }
+                    return Err(err);
+                }
+                if terminal {
+                    return Ok(());
+                }
+            }
+            None => {
+                return send_reply(
+                    reply_tx,
+                    Reply::Failed {
+                        id,
+                        reason: FailReason::AgentDown,
+                        message: "the daemon is shutting down".to_string(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// Close a detached streaming receiver and invoke any terminal fallback
 /// presentation that raced into the buffer right as the viewer closed.
-fn detach_stream_rx(rx: &mut tokio::sync::mpsc::UnboundedReceiver<conductor::StreamDelivery>) {
+pub(crate) fn detach_stream_rx(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<conductor::StreamDelivery>,
+) {
     rx.close();
     while let Ok(mut item) = rx.try_recv() {
         if let Some(fallback) = item.on_undelivered.take() {
@@ -4950,7 +5088,7 @@ async fn hung_up(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) {
     }
 }
 
-async fn send_reply(tx: &tokio::sync::mpsc::Sender<Reply>, reply: Reply) -> Result<()> {
+pub(crate) async fn send_reply(tx: &tokio::sync::mpsc::Sender<Reply>, reply: Reply) -> Result<()> {
     tx.send(reply)
         .await
         .map_err(|_| anyhow::anyhow!("client disconnected"))
@@ -4971,6 +5109,37 @@ mod tests {
     use crate::protocol::{InputSource, SpeakAction};
     use crate::store;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn only_a_senders_own_machine_or_device_can_be_a_person() {
+        let device = |role| {
+            CallerTrust::MtlsDevice(crate::server::auth::AuthenticatedDevice {
+                id: "dev-1".to_string(),
+                name: "example".to_string(),
+                role,
+                platform: String::new(),
+                capabilities: Vec::new(),
+                cert_serial: String::new(),
+                cert_fingerprint: String::new(),
+            })
+        };
+        let sandbox = CallerTrust::SandboxCaller {
+            session_id: "s".to_string(),
+            sandbox_id: "b".to_string(),
+            project_slug: None,
+        };
+        for (trust, expected) in [
+            (CallerTrust::LocalUnix, true),
+            (device(store::DeviceRole::HostNode), true),
+            (device(store::DeviceRole::Mobile), true),
+            (device(store::DeviceRole::Cli), true),
+            (device(store::DeviceRole::Web), false),
+            (sandbox, false),
+        ] {
+            assert_eq!(trust.can_be_a_person(), expected, "{trust:?}");
+            assert_eq!(trust.may_use_cards(), expected, "{trust:?}");
+        }
+    }
 
     /// Spawn an in-process daemon backed by a tiny Python ACP script to test
     /// streaming IPC, `mcp-ui` widget capture, voice vs. text modality, and

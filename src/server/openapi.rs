@@ -170,9 +170,13 @@ fn schema_ref(name: &str) -> Value {
 
 /// The property name of an internally tagged enum (`#[serde(tag = "…")]`):
 /// every `oneOf` member is an object requiring the same property, which holds
-/// a string `const`.
+/// a string `const`. It is `anyOf` for an enum with an untagged variant, also
+/// when that one is left out of the schema (`widget::Node`).
 fn internal_tag(schema: &Value) -> Option<String> {
-    let members = schema.get("oneOf")?.as_array()?;
+    let members = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))?
+        .as_array()?;
     let mut common: Option<BTreeSet<String>> = None;
     for member in members {
         let props = member.get("properties")?.as_object()?;
@@ -215,6 +219,9 @@ fn hoist_tagged_variants(defs: &mut Map<String, Value>) {
         .collect();
     for (name, tag) in enums {
         let schema = defs.get_mut(&name).expect("listed above");
+        if let Some(members) = schema.as_object_mut().and_then(|s| s.remove("anyOf")) {
+            schema["oneOf"] = members;
+        }
         let members = schema
             .get_mut("oneOf")
             .and_then(Value::as_array_mut)
@@ -510,7 +517,7 @@ fn paths(s: &Schemas) -> Value {
         "400".into(),
         error_response(
             s,
-            "The body is not a valid `Request` (message starts with `invalid request JSON:`), or it is a streaming request (`ask` with `stream: true`, `attach`, `read_aloud`, `notify_hold`), which needs `/v1/rpc/ndjson` or `/v1/ws`.",
+            "The body is not a valid `Request` (message starts with `invalid request JSON:`), or it is a streaming request (`ask` with `stream: true`, `attach`, `widget_action`, `read_aloud`, `notify_hold`), which needs `/v1/rpc/ndjson` or `/v1/ws`.",
         ),
     );
     rpc_responses.insert("413".into(), too_large.clone());
@@ -526,7 +533,7 @@ fn paths(s: &Schemas) -> Value {
     ndjson_responses.insert(
         "200".into(),
         json!({
-            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`.",
+            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `widget_action` produces one `widget_action_result`; if it starts a turn, it produces `accepted` and the lines of an `ask` with `stream: true`, with a `widget_action_result` before the `answer` if the card changed. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`.",
             "content": {
                 "application/x-ndjson": { "schema": s.received("Reply") }
             },
@@ -778,7 +785,8 @@ mod tests {
         FailReason, HostAskOutcome, HostSummary, InputSource, NodeAgentEvent, NodeAgentTaskState,
         NodeCapabilities, NodeCodingEvent, NodeExecAuth, NodePresence, NodePresentation, NodeRpc,
         NodeRpcResult, OriginContext, PendingQuestion, PushEvent, QuestionKind, Status, StatusNote,
-        StatusNoteKind, ThreadRunState, WidgetSpec,
+        StatusNoteKind, ThreadRunState, TurnWidget, WidgetActionOutcome, WidgetActionRefusal,
+        WidgetSpec,
     };
     use crate::store::{DeviceRole, FailureDeliver, Lane};
 
@@ -1100,6 +1108,18 @@ mod tests {
                 max_wait_secs: Some(60),
                 caller_turn_id: Some(7),
             },
+            Request::WidgetAction {
+                turn_id: 7,
+                widget_id: "day_plan".into(),
+                rev: "9f2c4e0a11d37b58".into(),
+                control: "confirm".into(),
+                values: crate::widget::Values::from([
+                    ("task.0".into(), crate::widget::InputValue::Bool(true)),
+                    ("level".into(), crate::widget::InputValue::Int(40)),
+                    ("note".into(), crate::widget::InputValue::Text("x".into())),
+                ]),
+                action_id: "6f1c0e1e-7f0b".into(),
+            },
         ]
     }
 
@@ -1119,6 +1139,9 @@ mod tests {
                 suppressed: false,
                 widgets: vec![WidgetSpec {
                     id: "w".into(),
+                    slot: None,
+                    view: None,
+                    rev: None,
                     kind: "card".into(),
                     title: "t".into(),
                     data: json!({ "x": 1 }),
@@ -1165,6 +1188,26 @@ mod tests {
                 mcp_oauth_warnings: Vec::new(),
             }),
             Reply::Turn { turn: None },
+            Reply::WidgetActionResult {
+                action_id: "6f1c0e1e-7f0b".to_string(),
+                outcome: WidgetActionOutcome::Refused,
+                reason: Some(WidgetActionRefusal::Changed),
+                message: "This card has changed.".to_string(),
+                started_turn: None,
+                repeated: true,
+                widgets: vec![TurnWidget {
+                    turn_id: 7,
+                    widget: WidgetSpec {
+                        id: "day_plan".to_string(),
+                        slot: None,
+                        view: None,
+                        rev: Some("9f2c4e0a11d37b58".to_string()),
+                        kind: "day_plan".to_string(),
+                        title: "Today".to_string(),
+                        data: serde_json::json!({}),
+                    },
+                }],
+            },
             Reply::CodingResult {
                 payload: json!({ "ok": true }),
             },

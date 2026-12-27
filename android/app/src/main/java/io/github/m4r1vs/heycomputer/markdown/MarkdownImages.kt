@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer.markdown
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.util.LruCache
+import androidx.annotation.VisibleForTesting
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
@@ -43,6 +44,12 @@ internal object MarkdownImages {
     }
 
     fun cached(url: String): LoadedImage? = cache[url]
+
+    /** For the gallery, whose addresses lead nowhere. */
+    @VisibleForTesting
+    fun put(url: String, image: LoadedImage) {
+        cache.put(url, image)
+    }
 
     /** Null if it is no https address or did not load. */
     suspend fun load(url: String): LoadedImage? {

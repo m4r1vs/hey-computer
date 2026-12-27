@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import io.github.m4r1vs.heycomputer.MainActivity
 import io.github.m4r1vs.heycomputer.R
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
+import io.github.m4r1vs.heycomputer.markdown.MarkdownNative
 import io.github.m4r1vs.heycomputer.markdown.plainTextOrSource
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -384,8 +385,9 @@ class TurnNotificationManager(
         postMessage(
             notificationId = notificationIdFor(snapshot.conversationId, snapshot.turnId, null),
             title = snapshot.promptText,
-            body = { plainTextOrSource(answer) },
-            text = answer,
+            // An answer that is only a card says what it is.
+            body = { plainTextOrSource(answer).ifEmpty { snapshot.widgets.joinToString { it.title } } },
+            text = MarkdownNative.sourceWithoutSlots(answer) ?: answer,
             actions = ANSWER_ACTIONS,
             conversationId = snapshot.conversationId,
             turnId = snapshot.turnId,

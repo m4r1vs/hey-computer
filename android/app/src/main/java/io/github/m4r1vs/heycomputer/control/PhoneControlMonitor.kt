@@ -13,6 +13,7 @@ import io.github.m4r1vs.heycomputer.wire.PhoneUiStep
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.ScrollDirection
 import io.github.m4r1vs.heycomputer.wire.StatusNote
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -49,6 +50,7 @@ data class FinishedTurnSummary(
     val promptText: String,
     val answerMarkdown: String,
     val statusNotes: List<StatusNote> = emptyList(),
+    val widgets: List<WidgetSpec> = emptyList(),
     val errorMessage: String? = null,
 )
 
@@ -275,6 +277,7 @@ class PhoneControlMonitor(
         var isOver = false
         var promptText = ""
         val statusNotes = mutableListOf<StatusNote>()
+        val widgets = mutableListOf<WidgetSpec>()
         var finishedSummary: FinishedTurnSummary? = null
         try {
             follow(auth.conversationId).transformWhile { reply ->
@@ -294,6 +297,8 @@ class PhoneControlMonitor(
                             promptText = reply.request
                             statusNotes.clear()
                             statusNotes.addAll(reply.statusNotes)
+                            widgets.clear()
+                            widgets.addAll(reply.widgets)
                             if (reply.pendingQuestion != null && !isStopped(auth.turnId)) {
                                 end(auth.turnId)
                                 onQuestionAsked(auth.conversationId, auth.turnId)
@@ -302,6 +307,10 @@ class PhoneControlMonitor(
                     }
 
                     is Reply.StatusNoteReply -> statusNotes += reply.note
+
+                    is Reply.Widget -> widgets += reply.widget
+
+                    is Reply.Reset -> widgets.clear()
 
                     is Reply.Question -> {
                         if (!isStopped(auth.turnId)) {
@@ -319,6 +328,7 @@ class PhoneControlMonitor(
                             promptText = promptText,
                             answerMarkdown = reply.text,
                             statusNotes = statusNotes.toList(),
+                            widgets = reply.widgets.ifEmpty { widgets.toList() },
                         )
                     }
 
@@ -330,6 +340,7 @@ class PhoneControlMonitor(
                             promptText = promptText,
                             answerMarkdown = "",
                             statusNotes = statusNotes.toList(),
+                            widgets = widgets.toList(),
                             errorMessage = reply.message,
                         )
                     }

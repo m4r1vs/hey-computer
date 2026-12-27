@@ -1,0 +1,139 @@
+[
+  {
+    "name": "nothing at all",
+    "slots": [],
+    "widgets": [],
+    "claims": [],
+    "unplaced": []
+  },
+  {
+    "name": "a widget without a slot goes below",
+    "slots": [],
+    "widgets": [{ "id": "widget-1", "kind": "transit_board" }],
+    "claims": [],
+    "unplaced": [0]
+  },
+  {
+    "name": "a slot waits for its widget while the answer streams",
+    "slots": ["transit_board", "day_plan"],
+    "widgets": [{ "id": "widget-1", "kind": "transit_board" }],
+    "claims": [0, null],
+    "unplaced": []
+  },
+  {
+    "name": "by id",
+    "slots": ["trains"],
+    "widgets": [{ "id": "trains", "kind": "transit_board" }],
+    "claims": [0],
+    "unplaced": []
+  },
+  {
+    "name": "slots in another order than the widgets",
+    "slots": ["day_plan", "transit_board"],
+    "widgets": [
+      { "id": "widget-1", "kind": "transit_board" },
+      { "id": "widget-2", "kind": "day_plan" }
+    ],
+    "claims": [1, 0],
+    "unplaced": []
+  },
+  {
+    "name": "the slot with the id wins over an earlier one with the kind",
+    "slots": ["transit_board", "trains"],
+    "widgets": [{ "id": "trains", "kind": "transit_board" }],
+    "claims": [null, 0],
+    "unplaced": []
+  },
+  {
+    "name": "before the slot with its id has streamed in, the same widget is in the one with its kind",
+    "slots": ["transit_board"],
+    "widgets": [{ "id": "trains", "kind": "transit_board" }],
+    "claims": [0],
+    "unplaced": []
+  },
+  {
+    "name": "an earlier widget takes by kind what a later one names by id",
+    "slots": ["day_plan"],
+    "widgets": [
+      { "id": "widget-1", "kind": "day_plan" },
+      { "id": "day_plan", "kind": "transit_board" }
+    ],
+    "claims": [0],
+    "unplaced": [1]
+  },
+  {
+    "name": "widgets of one kind fill its slots in order",
+    "slots": ["transit_board", "transit_board", "transit_board"],
+    "widgets": [
+      { "id": "widget-1", "kind": "transit_board" },
+      { "id": "widget-2", "kind": "transit_board" }
+    ],
+    "claims": [0, 1, null],
+    "unplaced": []
+  },
+  {
+    "name": "more widgets than slots",
+    "slots": ["transit_board"],
+    "widgets": [
+      { "id": "widget-1", "kind": "transit_board" },
+      { "id": "widget-2", "kind": "transit_board" },
+      { "id": "widget-3", "kind": "day_plan" }
+    ],
+    "claims": [0],
+    "unplaced": [1, 2]
+  },
+  {
+    "name": "two widgets with one id: the second falls back to its kind",
+    "slots": ["day_plan", "trains"],
+    "widgets": [
+      { "id": "trains", "kind": "transit_board" },
+      { "id": "trains", "kind": "day_plan" }
+    ],
+    "claims": [1, 0],
+    "unplaced": []
+  },
+  {
+    "name": "a widget whose name was taken has another id and is placed by its name",
+    "slots": ["trains", "weather", "trains"],
+    "widgets": [
+      { "id": "trains", "kind": "transit_board" },
+      { "id": "trains~2", "slot": "trains", "kind": "transit_board" }
+    ],
+    "claims": [0, null, 1],
+    "unplaced": []
+  },
+  {
+    "name": "case and surrounding space do not matter",
+    "slots": ["Trains", "DAY_PLAN"],
+    "widgets": [
+      { "id": " tRAINS\n", "kind": "transit_board" },
+      { "id": "widget-2", "kind": "Day_Plan " }
+    ],
+    "claims": [0, 1],
+    "unplaced": []
+  },
+  {
+    "name": "a slot that names nothing stays empty",
+    "slots": ["trians"],
+    "widgets": [{ "id": "trains", "kind": "transit_board" }],
+    "claims": [null],
+    "unplaced": [0]
+  },
+  {
+    "name": "no part of a name is enough",
+    "slots": ["transit", "transit_board_2"],
+    "widgets": [{ "id": "widget-1", "kind": "transit_board" }],
+    "claims": [null, null],
+    "unplaced": [0]
+  },
+  {
+    "name": "an empty id or kind matches no slot, not even one without a name",
+    "slots": ["", "transit_board"],
+    "widgets": [
+      { "id": "", "kind": " " },
+      { "id": "", "kind": "transit_board" }
+    ],
+    "claims": [null, 1],
+    "unplaced": [0]
+  }
+]

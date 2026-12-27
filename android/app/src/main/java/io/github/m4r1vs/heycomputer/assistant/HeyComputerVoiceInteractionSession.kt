@@ -186,6 +186,9 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                             )
                         },
                         haptics = (context.applicationContext as HeyComputerApp).container.hapticController,
+                        cardInputs = (context.applicationContext as HeyComputerApp).container.cardInputs,
+                        cardActions = (context.applicationContext as HeyComputerApp).container.cardActions,
+                        onCardStartsTurn = { overlayController.onCardStartsTurn() },
                     )
                 }
             }

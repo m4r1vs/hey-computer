@@ -14,7 +14,7 @@ use crate::config::{Config, MAX_MEMORY_MAX_CHARS, normalize_lexical};
 use crate::distill::read_regular_utf8_trimmed;
 use crate::memory::{
     MemorySnapshot, MemoryWriteOutcome, append_memory_target_section, atomic_write_0600,
-    ensure_parent_dir_0700, inspect_memory_target, write_memory_target,
+    check_memory_target, ensure_parent_dir_0700, inspect_memory_target, write_memory_target,
 };
 use crate::projects::frontmatter::{
     FrontmatterValue, ProjectStatus, atomic_write_obsidian_safe, format_yaml_scalar,
@@ -222,6 +222,20 @@ pub fn write_project_memory(
         content,
         enforce_budget,
     )
+}
+
+/// Whether [`write_project_memory`] would take `content`, within the budget.
+pub fn check_project_memory(
+    config: &Config,
+    state_dir: &Path,
+    slug: &str,
+    content: &str,
+) -> Result<()> {
+    let agent = load_agent_config(state_dir, slug)?;
+    let target = project_memory_path(state_dir, slug)?;
+    let max_chars = effective_project_memory_max_chars(config, &agent);
+    let vault = &config.instructions.vault;
+    check_memory_target(&target, &[], max_chars, vault, content, true).map(drop)
 }
 
 /// Append a single-line bullet entry under an optional Markdown `section` in

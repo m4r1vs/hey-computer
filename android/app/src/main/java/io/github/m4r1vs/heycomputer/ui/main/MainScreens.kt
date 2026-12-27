@@ -1,6 +1,8 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
@@ -17,15 +19,16 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -33,6 +36,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -50,9 +54,13 @@ import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -75,6 +83,8 @@ internal fun MainScreens(
     haptics: HapticsPlayer,
     searchRequestToken: Int = 0,
     answers: ListAnswers = rememberListAnswers(repository),
+    cardInputs: CardInputs = remember { CardInputs() },
+    cardActions: CardActions? = null,
     setup: @Composable () -> Unit,
 ) {
     val dock = remember { ComposerDock() }
@@ -175,6 +185,8 @@ internal fun MainScreens(
                     onNavigateBack = { onRoute(MainRoute.Conversations) },
                     onOpenSetup = { onRoute(MainRoute.Setup) },
                     haptics = haptics,
+                    cardInputs = cardInputs,
+                    cardActions = cardActions,
                 )
             }
         }
@@ -195,6 +207,9 @@ private fun Modifier.leaving(part: () -> Float): Modifier = layout { measurable,
 internal class ComposerDock {
     /** What the bar does for the open thread. */
     var thread by mutableStateOf<ThreadInput?>(null)
+
+    /** What a card has for the bar, until the bar has taken it. */
+    var offer by mutableStateOf<ComposerOffer?>(null)
 
     /** With the keyboard or the navigation bar below it. */
     var height by mutableStateOf(0.dp)
@@ -247,6 +262,13 @@ internal class AboveDock(
     override fun calculateBottomPadding(): Dp = dockHeight() + 8.dp
 }
 
+/** What such a list has to scroll to show something: behind the input bar it cannot be seen. */
+@OptIn(ExperimentalFoundationApi::class)
+internal class SeenAboveDock(private val dockHeight: () -> Float) : BringIntoViewSpec {
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
+        super.calculateScrollDistance(offset, size, containerSize - dockHeight())
+}
+
 /** [isSpoken] as soon as a part of it was dictated. */
 private data class Draft(val text: String = "", val isSpoken: Boolean = false) {
     companion object {
@@ -292,6 +314,18 @@ private fun DockedComposer(
 
     LaunchedEffect(isAway) { if (isAway) dictation.cancel() }
 
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var hint by remember(route) { mutableStateOf<String?>(null) }
+    LaunchedEffect(dock.offer) {
+        val offer = dock.offer ?: return@LaunchedEffect
+        dock.offer = null
+        setDraft(Draft(withOffer(draft.text, offer.text), draft.isSpoken))
+        hint = offer.hint
+        focusRequester.requestFocus()
+        keyboard?.show()
+    }
+
     LaunchedEffect(dictation.error) {
         delay(ERROR_MS)
         dictation.dismissError()
@@ -320,13 +354,14 @@ private fun DockedComposer(
         Composer(
             text = draft.text,
             onTextChange = { setDraft(Draft(it, draft.isSpoken && it.isNotBlank())) },
-            placeholder = thread?.placeholder ?: SharedCopy.shared.ask.placeholder,
+            placeholder = hint?.takeIf { thread?.cancel == null } ?: thread?.placeholder ?: SharedCopy.shared.ask.placeholder,
             onSend = {
                 val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
                 val prompt = draft.text.trim()
                 val send = if (openThread != null) thread?.onSend else onNewThread
                 if (send != null) {
                     setDraft(Draft())
+                    hint = null
                     send(prompt, source)
                 }
             },
@@ -351,6 +386,7 @@ private fun DockedComposer(
             cancel = thread?.cancel,
             notice = dictation.error?.let { ComposerNotice(it, isError = true) }
                 ?: thread?.hint?.takeIf { draft.text.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
+            focusRequester = focusRequester,
             onCaret = { dock.caret = it },
         )
     }

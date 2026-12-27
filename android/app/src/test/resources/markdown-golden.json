@@ -425,6 +425,10 @@
       "type": "rule"
     },
     {
+      "type": "widget_slot",
+      "target": "transit_board"
+    },
+    {
       "type": "paragraph",
       "content": [
         {

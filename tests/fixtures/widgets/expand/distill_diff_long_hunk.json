@@ -1,0 +1,252 @@
+{
+  "about": "A change of fourteen lines. It is all there and can be approved, but it starts folded away, under a title that says how long it is. A short change beside it stays open.",
+  "host": {
+    "approve": "memory.approve"
+  },
+  "input": {
+    "data": {
+      "memoryHunks": [
+        {
+          "after": "## Reading list\n- Book 1: notes from chapter 1\n- Book 2: notes from chapter 2\n- Book 3: notes from chapter 3\n- Book 4: notes from chapter 4\n- Book 5: notes from chapter 5\n- Book 6: notes from chapter 6\n- Book 7: notes from chapter 7\n- Book 8: notes from chapter 8\n- Book 9: notes from chapter 9\n- Book 10: notes from chapter 10\n- Book 11: notes from chapter 11\n- Book 12: notes from chapter 12\n- Book 13: notes from chapter 13",
+          "id": "h1",
+          "kind": "add",
+          "reason": "Collected over the last month.",
+          "section": "## Reading"
+        },
+        {
+          "before": "- Finish the atlas of islands.",
+          "id": "h2",
+          "kind": "prune",
+          "section": "## Reading"
+        }
+      ],
+      "targetFile": "memory/MEMORY.md"
+    },
+    "kind": "distill_diff",
+    "title": "Memory update"
+  },
+  "values": {
+    "hunk.0": true,
+    "hunk.1": true
+  },
+  "vectors": [
+    {
+      "counts": [
+        "2/2 selected"
+      ],
+      "values": {}
+    },
+    {
+      "counts": [
+        "1/2 selected"
+      ],
+      "values": {
+        "hunk.0": false
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "label": "selected",
+            "of": "hunk",
+            "type": "count"
+          },
+          {
+            "children": [
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "lines": [
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "## Reading list",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 1: notes from chapter 1",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 2: notes from chapter 2",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 3: notes from chapter 3",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 4: notes from chapter 4",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 5: notes from chapter 5",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 6: notes from chapter 6",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 7: notes from chapter 7",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 8: notes from chapter 8",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 9: notes from chapter 9",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 10: notes from chapter 10",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 11: notes from chapter 11",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 12: notes from chapter 12",
+                                "token": "fg"
+                              }
+                            ]
+                          },
+                          {
+                            "op": "add",
+                            "runs": [
+                              {
+                                "text": "- Book 13: notes from chapter 13",
+                                "token": "fg"
+                              }
+                            ]
+                          }
+                        ],
+                        "type": "diff"
+                      }
+                    ],
+                    "title": "14 lines",
+                    "type": "disclosure"
+                  }
+                ],
+                "meta": "Add",
+                "name": "hunk.0",
+                "subtitle": "Collected over the last month.",
+                "title": "Reading",
+                "type": "item"
+              },
+              {
+                "checked": true,
+                "children": [
+                  {
+                    "lines": [
+                      {
+                        "op": "del",
+                        "runs": [
+                          {
+                            "text": "- Finish the atlas of islands.",
+                            "token": "fg"
+                          }
+                        ]
+                      }
+                    ],
+                    "type": "diff"
+                  }
+                ],
+                "meta": "Prune",
+                "name": "hunk.1",
+                "title": "Reading",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Changes",
+        "type": "section"
+      },
+      {
+        "action": {
+          "id": "memory.approve",
+          "type": "host"
+        },
+        "icon": "check",
+        "label": "Approve selected",
+        "name": "approve",
+        "tone": "accent",
+        "type": "button"
+      }
+    ],
+    "state": "active",
+    "subtitle": "memory/MEMORY.md",
+    "title": "Memory update"
+  }
+}

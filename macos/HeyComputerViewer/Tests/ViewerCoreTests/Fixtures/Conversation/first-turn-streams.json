@@ -1,0 +1,44 @@
+{
+  "events": [
+    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "stream_start", "optimistic": true, "id": "stream-1", "localId": "stream-1", "conversationId": null, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
+    {"type": "stream_start", "id": 70, "turnId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-1"},
+    {"type": "stream_progress", "id": 70, "turnId": 70, "status": "Searching the timetable"},
+    {"type": "stream_status_note", "id": 70, "turnId": 70, "note": {"at_ms": 1700000001000, "kind": "status", "text": "Searching the timetable"}},
+    {"type": "stream_chunk", "id": 70, "turnId": 70, "chunk": "Two before ", "delta": "Two before ", "html": "<p>Two before</p>"}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "createdAt": "2026-03-02 09:31",
+          "html": "<p>Two before</p>",
+          "id": "70",
+          "localId": "stream-1",
+          "markdown": "Two before ",
+          "origin": "typed",
+          "prompt": "Which trains leave for Hamburg today?",
+          "status": "running",
+          "steps": [
+            {
+              "atMs": 1700000001000,
+              "kind": "status",
+              "text": "Searching the timetable"
+            }
+          ],
+          "turnId": 70
+        }
+      }
+    ],
+    "live": {
+      "item": 0,
+      "label": "Streaming…"
+    },
+    "thread": {
+      "createdAt": "Just now",
+      "id": "stream-1000",
+      "title": "Which trains leave for Hamburg today?"
+    }
+  }
+}

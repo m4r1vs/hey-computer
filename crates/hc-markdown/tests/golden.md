@@ -43,6 +43,8 @@ echo "hi" # greet
 
 ---
 
+::widget[transit_board]
+
 ![Remote *image*](https://example.org/picture.png)
 ![Local image](/tmp/picture.png)
 ![Refused](ftp://example.org/picture.png)

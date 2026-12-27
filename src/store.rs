@@ -12,6 +12,7 @@
 //! binary is refused, and read-only openers refuse an older one until the
 //! daemon has migrated it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -31,10 +32,11 @@ pub use crate::protocol::{
     DraftAction, PendingQuestion, RecentThreadSummary, StatusNote, StatusNoteKind, WidgetSpec,
 };
 use crate::protocol::{FailReason, InputSource};
+use crate::widget::{CardChange, CardState};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 13;
+pub const DB_SCHEMA_VERSION: i32 = 14;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -252,6 +254,21 @@ pub struct TurnRecord {
     pub origin_platform: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_location: Option<String>,
+    /// The control of a card that started this turn, such as `plan.confirm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by_action: Option<String>,
+    /// Whether a person asked for this turn there and then. It decides what
+    /// the buttons of its cards may do (`widget::Ctx::automated`), and is no
+    /// more than a guess about a turn from before schema v14, which is why
+    /// none of those has it. It stays here: a record that came over the wire
+    /// says no.
+    #[serde(skip)]
+    pub asked_by_person: bool,
+    /// The states of the cards by their ids, for every card that has another
+    /// one than the first. Also only here: a client gets the state in the
+    /// card.
+    #[serde(skip)]
+    pub widget_states: BTreeMap<String, CardState>,
 }
 
 /// The most recent successful answer, returned by `load_last`.
@@ -280,6 +297,43 @@ pub struct LastAnswer {
     /// Profile name used for this turn.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub profile: String,
+}
+
+impl TurnRecord {
+    /// Makes the trees of the cards (`WidgetSpec::view`), for a record that
+    /// this process has read from the database and gives to a client. One that
+    /// came over the wire has them already, and not what they are made from.
+    pub fn fill_views(&mut self) {
+        for widget in &mut self.widgets {
+            widget.fill_view(crate::widget::Ctx {
+                state: self
+                    .widget_states
+                    .get(&widget.id)
+                    .copied()
+                    .unwrap_or_default(),
+                automated: !self.asked_by_person,
+                enacts_plan: crate::widget::enacts_plan(self.started_by_action.as_deref()),
+            });
+        }
+    }
+
+    /// Takes the trees out, for output that no host draws.
+    pub fn drop_views(&mut self) {
+        drop_views(&mut self.widgets);
+    }
+}
+
+pub fn drop_views(widgets: &mut [WidgetSpec]) {
+    for widget in widgets {
+        widget.view = None;
+        widget.rev = None;
+    }
+}
+
+/// What `widgets_json` holds: the cards as Computer gave them, never a tree.
+fn widgets_to_store(mut widgets: Vec<WidgetSpec>) -> serde_json::Result<String> {
+    drop_views(&mut widgets);
+    serde_json::to_string(&widgets)
 }
 
 impl From<TurnRecord> for LastAnswer {
@@ -337,6 +391,28 @@ pub struct NewTurn {
     pub origin_host: Option<String>,
     pub origin_platform: Option<String>,
     pub origin_location: Option<String>,
+    pub started_by_action: Option<String>,
+    pub asked_by_person: bool,
+}
+
+/// One use of a control of a card, by the `action_id` that the client gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidgetActionRecord {
+    /// Hash of what was asked for, to tell a repeat from a reused id.
+    pub fingerprint: String,
+    pub created_at_ms: i64,
+    /// Whether it is known to have been carried out.
+    pub done: bool,
+    pub started_turn: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettledAction {
+    Done {
+        started_turn: Option<u64>,
+    },
+    /// Nothing was done, so the same request may come again.
+    NotDone,
 }
 
 enum StoreCmd {
@@ -349,15 +425,40 @@ enum StoreCmd {
         profile: String,
         started_at_ms: i64,
     },
+    ClearAskedByPerson {
+        id: u64,
+    },
     RehomeTurn {
         id: u64,
         target_conversation_id: u64,
         inherited_project_slug: Option<String>,
-        reply: Option<oneshot::Sender<Result<()>>>,
+        reply: oneshot::Sender<Result<()>>,
     },
     AppendStatusNote {
         id: u64,
         note: StatusNote,
+    },
+    SetWidgetState {
+        id: u64,
+        widget_id: String,
+        state: CardState,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    ChangeWidget {
+        id: u64,
+        widget_id: String,
+        change: CardChange,
+    },
+    ClaimWidgetAction {
+        action_id: String,
+        fingerprint: String,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Option<WidgetActionRecord>>>,
+    },
+    SettleWidgetAction {
+        action_id: String,
+        settled: SettledAction,
+        reply: oneshot::Sender<Result<()>>,
     },
     SetPendingQuestion {
         id: u64,
@@ -603,6 +704,16 @@ impl Store {
                                 tracing::warn!("cannot mark turn {id} running: {e}");
                             }
                         }
+                        StoreCmd::ClearAskedByPerson { id } => {
+                            if let Err(e) = conn.execute(
+                                "UPDATE turns SET asked_by_person = 0 WHERE id = ?1",
+                                params![id as i64],
+                            ) {
+                                tracing::warn!(
+                                    "cannot store that turn {id} is not a person's: {e}"
+                                );
+                            }
+                        }
                         StoreCmd::RehomeTurn {
                             id,
                             target_conversation_id,
@@ -628,14 +739,52 @@ impl Store {
                                     "cannot rehome turn {id} to conversation {target_conversation_id}: {e}"
                                 );
                             }
-                            if let Some(tx) = reply {
-                                let _ = tx.send(res);
-                            }
+                            let _ = reply.send(res);
                         }
                         StoreCmd::AppendStatusNote { id, note } => {
                             if let Err(e) = append_status_note_conn(&conn, id as i64, &note) {
                                 tracing::warn!("cannot append status note to turn {id}: {e:#}");
                             }
+                        }
+                        StoreCmd::SetWidgetState {
+                            id,
+                            widget_id,
+                            state,
+                            reply,
+                        } => {
+                            let _ = reply.send(set_widget_state_conn(
+                                &conn, id, &widget_id, state,
+                            ));
+                        }
+                        StoreCmd::ChangeWidget {
+                            id,
+                            widget_id,
+                            change,
+                        } => {
+                            if let Err(e) = change_widget_conn(&conn, id, &widget_id, &change) {
+                                tracing::warn!("cannot update a card of turn {id}: {e:#}");
+                            }
+                        }
+                        StoreCmd::ClaimWidgetAction {
+                            action_id,
+                            fingerprint,
+                            now_ms,
+                            reply,
+                        } => {
+                            let _ = reply.send(claim_widget_action_conn(
+                                &conn,
+                                &action_id,
+                                &fingerprint,
+                                now_ms,
+                            ));
+                        }
+                        StoreCmd::SettleWidgetAction {
+                            action_id,
+                            settled,
+                            reply,
+                        } => {
+                            let _ = reply
+                                .send(settle_widget_action_conn(&conn, &action_id, settled));
                         }
                         StoreCmd::SetPendingQuestion { id, question } => {
                             let question_json = serde_json::to_string(&question)
@@ -686,7 +835,7 @@ impl Store {
                         } => {
                             let denied_json =
                                 serde_json::to_string(&denied).unwrap_or_else(|_| "[]".to_string());
-                            let widgets_json = serde_json::to_string(&widgets)
+                            let widgets_json = widgets_to_store(widgets)
                                 .unwrap_or_else(|_| "[]".to_string());
                             let tool_icons_json = serde_json::to_string(&tool_icons)
                                 .unwrap_or_else(|_| "[]".to_string());
@@ -997,23 +1146,14 @@ impl Store {
         });
     }
 
-    /// Re-home turn `id` onto `target_conversation_id` and inherit
-    /// `inherited_project_slug` when the turn had no explicit project tag.
-    pub fn rehome_turn(
-        &self,
-        id: u64,
-        target_conversation_id: u64,
-        inherited_project_slug: Option<String>,
-    ) {
-        let _ = self.tx.send(StoreCmd::RehomeTurn {
-            id,
-            target_conversation_id,
-            inherited_project_slug,
-            reply: None,
-        });
+    /// Something that no person sent has become part of turn `id`. Nothing
+    /// makes a turn one that a person asked for.
+    pub fn clear_asked_by_person(&self, id: u64) {
+        let _ = self.tx.send(StoreCmd::ClearAskedByPerson { id });
     }
 
-    /// Re-home turn `id` onto `target_conversation_id` and wait for SQLite commit.
+    /// Re-home turn `id` onto `target_conversation_id` and wait for SQLite
+    /// commit.
     pub async fn rehome_turn_wait(
         &self,
         id: u64,
@@ -1026,7 +1166,7 @@ impl Store {
                 id,
                 target_conversation_id,
                 inherited_project_slug,
-                reply: Some(tx),
+                reply: tx,
             })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
         rx.await
@@ -1242,6 +1382,76 @@ impl Store {
             .send(StoreCmd::TagConversationProject {
                 root_conv_id,
                 project_slug,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Remember the state of one card of a turn. It does not depend on
+    /// whether the turn has ended, and later changes of the turn or of the
+    /// card's data leave it.
+    pub async fn set_widget_state(
+        &self,
+        id: u64,
+        widget_id: String,
+        state: CardState,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::SetWidgetState {
+                id,
+                widget_id,
+                state,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Write on a stored card what an action has left there. The writes that
+    /// are queued before it are done first, and [`Store::flush`] waits for it.
+    pub fn change_widget(&self, id: u64, widget_id: String, change: CardChange) {
+        let _ = self.tx.send(StoreCmd::ChangeWidget {
+            id,
+            widget_id,
+            change,
+        });
+    }
+
+    /// Take `action_id` for one use of a control. If it was taken before,
+    /// nothing changes, and what is known of that use comes back.
+    pub async fn claim_widget_action(
+        &self,
+        action_id: String,
+        fingerprint: String,
+    ) -> Result<Option<WidgetActionRecord>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::ClaimWidgetAction {
+                action_id,
+                fingerprint,
+                now_ms: unix_timestamp_ms(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Say what became of a claimed action.
+    pub async fn settle_widget_action(
+        &self,
+        action_id: String,
+        settled: SettledAction,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::SettleWidgetAction {
+                action_id,
+                settled,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
@@ -1967,8 +2177,46 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch("DROP TABLE IF EXISTS web_push_subscriptions;")
             .context("dropping web_push_subscriptions table for schema v13")?;
     }
+    if version < 14 {
+        migrate_to_v14(&tx)?;
+    }
     tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// What the cards of a turn need: their states, whether a person asked for the
+/// turn, and which control of a card started it. No older turn is said to be
+/// asked by a person. A wakeup is stored like a person's question, so nobody
+/// can tell them apart now, and the cost is only that the buttons of an old
+/// card fill the composer and do not send.
+fn migrate_to_v14(tx: &Connection) -> Result<()> {
+    for (col, ddl) in [
+        (
+            "widget_states_json",
+            "ALTER TABLE turns ADD COLUMN widget_states_json TEXT NOT NULL DEFAULT '{}';",
+        ),
+        (
+            "asked_by_person",
+            "ALTER TABLE turns ADD COLUMN asked_by_person INTEGER NOT NULL DEFAULT 0 CHECK (asked_by_person IN (0, 1));",
+        ),
+        (
+            "started_by_action",
+            "ALTER TABLE turns ADD COLUMN started_by_action TEXT;",
+        ),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name = ?1)",
+            params![col],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(ddl)
+                .with_context(|| format!("adding {col} column to turns for schema v14"))?;
+        }
+    }
+    tx.execute_batch(SCHEMA_WIDGET_ACTIONS)
+        .context("creating the widget_actions table for schema v14")?;
     Ok(())
 }
 
@@ -1981,6 +2229,122 @@ fn maintain_connection(conn: &Connection) -> Result<()> {
          PRAGMA incremental_vacuum(256);",
     )
     .context("running SQLite/FTS5 maintenance")?;
+    Ok(())
+}
+
+fn set_widget_state_conn(
+    conn: &Connection,
+    id: u64,
+    widget_id: &str,
+    state: CardState,
+) -> Result<()> {
+    // SQLite drops a key with a NUL without a word.
+    if !crate::widget::ids::is_id(widget_id) {
+        bail!("no card has the id {widget_id:?}");
+    }
+    let mut states = BTreeMap::new();
+    states.insert(widget_id, state);
+    let patch = serde_json::to_string(&states).context("serializing a card's state")?;
+    let changed = conn.execute(
+        "UPDATE turns SET widget_states_json = json_patch(widget_states_json, ?2) WHERE id = ?1",
+        params![id as i64, patch],
+    )?;
+    if changed == 0 {
+        bail!("turn #{id} not found");
+    }
+    Ok(())
+}
+
+fn change_widget_conn(
+    conn: &Connection,
+    id: u64,
+    widget_id: &str,
+    change: &CardChange,
+) -> Result<()> {
+    let widgets_json: String = conn
+        .query_row(
+            "SELECT widgets_json FROM turns WHERE id = ?1",
+            params![id as i64],
+            |r| r.get(0),
+        )
+        .optional()?
+        .with_context(|| format!("turn #{id} not found"))?;
+    let mut widgets = read_widgets(&widgets_json);
+    let widget = widgets
+        .iter_mut()
+        .find(|widget| widget.id == widget_id)
+        .context("the turn has no such card")?;
+    let before = widget.data.clone();
+    crate::widget::change_data(&widget.kind, &mut widget.data, change);
+    if widget.data != before {
+        conn.execute(
+            "UPDATE turns SET widgets_json = ?2 WHERE id = ?1",
+            params![id as i64, widgets_to_store(widgets)?],
+        )?;
+    }
+    if change.done {
+        set_widget_state_conn(conn, id, widget_id, CardState::Done)?;
+    }
+    Ok(())
+}
+
+/// How long an `action_id` is remembered. A client repeats a request within
+/// seconds, or when it has a connection again.
+const WIDGET_ACTION_KEPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn claim_widget_action_conn(
+    conn: &Connection,
+    action_id: &str,
+    fingerprint: &str,
+    now_ms: i64,
+) -> Result<Option<WidgetActionRecord>> {
+    let before = conn
+        .query_row(
+            "SELECT fingerprint, created_at, done, started_turn
+             FROM widget_actions WHERE action_id = ?1",
+            params![action_id],
+            |r| {
+                Ok(WidgetActionRecord {
+                    fingerprint: r.get(0)?,
+                    created_at_ms: r.get(1)?,
+                    done: r.get::<_, i64>(2)? != 0,
+                    started_turn: r.get::<_, Option<i64>>(3)?.map(|id| id as u64),
+                })
+            },
+        )
+        .optional()
+        .context("looking an action up")?;
+    if before.is_some() {
+        return Ok(before);
+    }
+    conn.execute(
+        "DELETE FROM widget_actions WHERE created_at < ?1",
+        params![now_ms.saturating_sub(WIDGET_ACTION_KEPT_MS)],
+    )?;
+    conn.execute(
+        "INSERT INTO widget_actions (action_id, fingerprint, created_at) VALUES (?1, ?2, ?3)",
+        params![action_id, fingerprint, now_ms],
+    )
+    .context("remembering an action")?;
+    Ok(None)
+}
+
+fn settle_widget_action_conn(
+    conn: &Connection,
+    action_id: &str,
+    settled: SettledAction,
+) -> Result<()> {
+    match settled {
+        SettledAction::Done { started_turn } => conn.execute(
+            "UPDATE widget_actions SET done = 1, started_turn = ?2 WHERE action_id = ?1",
+            params![action_id, started_turn.map(|id| id as i64)],
+        ),
+        SettledAction::NotDone => conn.execute(
+            "DELETE FROM widget_actions WHERE action_id = ?1",
+            params![action_id],
+        ),
+    }
+    .context("settling an action")?;
     Ok(())
 }
 
@@ -2201,8 +2565,8 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
             id, lane, status, profile, conversation_id, created_at, started_at,
             request, attachments_json, origin, schedule_id, hidden, caller,
             project_slug, thread_hop, origin_device_id, origin_host,
-            origin_platform, origin_location
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            origin_platform, origin_location, started_by_action, asked_by_person
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             turn.id as i64,
             turn.lane.as_str(),
@@ -2223,6 +2587,8 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
             turn.origin_host,
             turn.origin_platform,
             turn.origin_location,
+            turn.started_by_action,
+            i64::from(turn.asked_by_person),
         ],
     )?;
     Ok(())
@@ -2321,6 +2687,12 @@ fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> 
     Ok(deleted)
 }
 
+fn read_widgets(widgets_json: &str) -> Vec<WidgetSpec> {
+    let mut widgets: Vec<WidgetSpec> = serde_json::from_str(widgets_json).unwrap_or_default();
+    crate::widget::ids::repair(&mut widgets);
+    widgets
+}
+
 fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let id: i64 = row.get(0)?;
     let lane_str: String = row.get(1)?;
@@ -2352,6 +2724,9 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
     let origin_host: Option<String> = row.get(27)?;
     let origin_platform: Option<String> = row.get(28)?;
     let origin_location: Option<String> = row.get(29)?;
+    let started_by_action: Option<String> = row.get(30)?;
+    let asked_by_person: i64 = row.get(31)?;
+    let widget_states_json: String = row.get(32)?;
 
     Ok(TurnRecord {
         id: id.max(0) as u64,
@@ -2370,7 +2745,7 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
         fail_reason,
         error_message,
         suppressed_token,
-        widgets: serde_json::from_str(&widgets_json).unwrap_or_default(),
+        widgets: read_widgets(&widgets_json),
         origin: TurnOrigin::parse(&origin_str),
         schedule_id: schedule_id.map(|s| s.max(0) as u64),
         hidden: hidden != 0,
@@ -2386,6 +2761,9 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnRecord> {
         origin_host,
         origin_platform,
         origin_location,
+        started_by_action,
+        asked_by_person: asked_by_person != 0,
+        widget_states: serde_json::from_str(&widget_states_json).unwrap_or_default(),
     })
 }
 
@@ -2393,11 +2771,17 @@ const TURN_COLUMNS: &str = "id, lane, status, profile, session_id, conversation_
     created_at, started_at, finished_at, request, answer, denied_json, attachments_json, \
     fail_reason, error_message, suppressed_token, widgets_json, origin, schedule_id, \
     hidden, caller, project_slug, status_notes_json, pending_question_json, \
-    tool_icons_json, thread_hop, origin_device_id, origin_host, origin_platform, origin_location";
+    tool_icons_json, thread_hop, origin_device_id, origin_host, origin_platform, origin_location, \
+    started_by_action, asked_by_person, widget_states_json";
 
 /// Load the newest completed visible answer in `lane` (`None` searches across
 /// all lanes).
 pub fn load_last_for_lane(state_dir: &Path, lane: Option<Lane>) -> Result<Option<LastAnswer>> {
+    Ok(last_turn_for_lane(state_dir, lane)?.map(LastAnswer::from))
+}
+
+/// The turn of [`load_last_for_lane`].
+pub fn last_turn_for_lane(state_dir: &Path, lane: Option<Lane>) -> Result<Option<TurnRecord>> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(None);
     };
@@ -2430,7 +2814,7 @@ pub fn load_last_for_lane(state_dir: &Path, lane: Option<Lane>) -> Result<Option
             )
             .optional()?,
     };
-    Ok(turn.map(LastAnswer::from))
+    Ok(turn)
 }
 
 /// Load the newest completed visible user-thread answer.
@@ -2723,12 +3107,72 @@ pub fn conversation_turns(
     conversation_page(state_dir, target_id, include_later, None, max_turns).map(|page| page.turns)
 }
 
+/// Whether a card started a turn with `action` in the conversation after turn
+/// `after`.
+pub fn has_later_turn_of_action(
+    state_dir: &Path,
+    conversation_id: u64,
+    after: u64,
+    action: &str,
+) -> Result<bool> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns
+         WHERE conversation_id = ?1 AND id > ?2 AND started_by_action = ?3)",
+        params![conversation_id as i64, after as i64, action],
+        |r| r.get(0),
+    )?)
+}
+
+/// The turns of a conversation after turn `after` that show a card, `id ASC`.
+pub fn later_turns_with_cards(
+    state_dir: &Path,
+    conversation_id: u64,
+    after: u64,
+) -> Result<Vec<TurnRecord>> {
+    let Some(conn) = open_reader_connection(state_dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TURN_COLUMNS}
+         FROM turns
+         WHERE conversation_id = ?1 AND id > ?2 AND widgets_json NOT IN ('', '[]')
+         ORDER BY id ASC"
+    ))?;
+    let rows = stmt.query_map(params![conversation_id as i64, after as i64], row_to_turn)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// Part of a conversation, `id ASC`.
 #[derive(Debug, Clone, Default)]
 pub struct ConversationPage {
     pub turns: Vec<TurnRecord>,
     /// There are older turns than these.
     pub has_more: bool,
+}
+
+impl ConversationPage {
+    /// Leaves out the oldest turns until the rest fits into `max_bytes` of
+    /// JSON. The newest one stays whatever its size, so that whoever goes back
+    /// page by page always gets on.
+    pub fn cut_to(&mut self, max_bytes: usize) -> serde_json::Result<()> {
+        let mut bytes = 0;
+        let mut first = self.turns.len();
+        for (i, turn) in self.turns.iter().enumerate().rev() {
+            bytes += serde_json::to_vec(turn)?.len() + 1;
+            if bytes > max_bytes && first < self.turns.len() {
+                break;
+            }
+            first = i;
+        }
+        if first > 0 {
+            self.turns.drain(..first);
+            self.has_more = true;
+        }
+        Ok(())
+    }
 }
 
 /// [`conversation_turns`], of which only the newest `max_turns` (`0` = all) with an id below
@@ -3514,7 +3958,7 @@ pub fn sanitize_recall_text(text: &str) -> String {
     out
 }
 
-fn is_bidi_or_bad_control(c: char) -> bool {
+pub(crate) fn is_bidi_or_bad_control(c: char) -> bool {
     if c.is_control() && !matches!(c, '\n' | '\t') {
         return true;
     }
@@ -3541,7 +3985,7 @@ pub(crate) fn strip_invisible(text: &str) -> String {
 
 /// Joiners, invisible operators, variation selectors and tag characters. The
 /// last two can carry a whole hidden text.
-fn is_zero_width(c: char) -> bool {
+pub(crate) fn is_zero_width(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -3563,9 +4007,9 @@ fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 fn summarize_widgets(widgets: &[WidgetSpec]) -> String {
-    let titles: Vec<&str> = widgets
+    let titles: Vec<String> = widgets
         .iter()
-        .map(|w| w.title.trim())
+        .map(|w| compact_single_line(&w.title, 200))
         .filter(|t| !t.is_empty())
         .collect();
     if titles.is_empty() {
@@ -3573,6 +4017,17 @@ fn summarize_widgets(widgets: &[WidgetSpec]) -> String {
     } else {
         truncate_chars(&format!("[widget: {}]", titles.join(", ")), 200)
     }
+}
+
+/// Text of a card (its title, its kind) for a line that Computer reads: in
+/// quotes, on one line and cut, so that it can neither end the line nor look
+/// like anything but a value.
+pub fn quote_widget_text(text: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    format!(
+        "{:?}",
+        compact_single_line(&sanitize_recall_text(text), MAX_CHARS)
+    )
 }
 
 /// Format a compact relative duration string between `target_ms` and `now_ms`.
@@ -5134,7 +5589,7 @@ pub fn delete_schedule(state_dir: &Path, id_or_name: &str) -> Result<Option<Sche
 /// Update `widgets_json` on an existing persisted turn in `history.db`.
 pub fn update_turn_widgets(state_dir: &Path, turn_id: i64, widgets: &[WidgetSpec]) -> Result<()> {
     let conn = open_migrated_writer(state_dir)?;
-    let widgets_json = serde_json::to_string(widgets).context("serializing turn widgets")?;
+    let widgets_json = widgets_to_store(widgets.to_vec()).context("serializing turn widgets")?;
     let changed = conn.execute(
         "UPDATE turns SET widgets_json = ?2 WHERE id = ?1",
         params![turn_id, widgets_json],
@@ -6364,6 +6819,18 @@ pub fn find_coding_session_by_conv(
     Ok(row)
 }
 
+/// The controls of cards that were used, so that a request that comes twice
+/// is carried out once. No text of the card or of the person is in it.
+const SCHEMA_WIDGET_ACTIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS widget_actions (
+    action_id    TEXT PRIMARY KEY,
+    fingerprint  TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    done         INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
+    started_turn INTEGER
+) STRICT;
+"#;
+
 const SCHEMA_V11: &str = r#"
 CREATE TABLE IF NOT EXISTS devices (
     id                TEXT PRIMARY KEY,
@@ -7078,6 +7545,8 @@ mod tests {
             origin_host: None,
             origin_platform: None,
             origin_location: None,
+            started_by_action: None,
+            asked_by_person: false,
         }
     }
 
@@ -7802,6 +8271,9 @@ mod tests {
 
         let widget = WidgetSpec {
             id: "w-cal".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "calendar_agenda".to_string(),
             title: "Today".to_string(),
             data: serde_json::json!({"events": []}),
@@ -7971,6 +8443,22 @@ mod tests {
         assert_eq!(page(true, Some(1), 2), (vec![], false));
         assert_eq!(page(true, Some(0), 2), (vec![], false));
         assert_eq!(page(false, None, 0), (vec![1], false));
+
+        let cut = |max_bytes| {
+            let mut page = conversation_page(&dir, 1, true, None, 0).unwrap();
+            page.cut_to(max_bytes).unwrap();
+            let ids = page.turns.iter().map(|t| t.id).collect::<Vec<_>>();
+            (ids, page.has_more)
+        };
+        let len = |i: usize| serde_json::to_vec(&thread[i]).unwrap().len() + 1;
+        let all = len(0) + len(1) + len(2);
+        assert_eq!(cut(all), (vec![1, 2, 20], false));
+        assert_eq!(cut(all - 1), (vec![2, 20], true));
+        assert_eq!(cut(len(1) + len(2) - 1), (vec![20], true));
+        assert_eq!(cut(0), (vec![20], true));
+        let mut empty = ConversationPage::default();
+        empty.cut_to(0).unwrap();
+        assert!(empty.turns.is_empty() && !empty.has_more);
 
         let cands =
             query_distill_candidates(&dir, Some(now - 10_000), 50, &DistillScope::All).unwrap();
@@ -8184,6 +8672,9 @@ mod tests {
         // Turn 4: widget-only Thread turn (empty answer, 1 widget).
         let widget = WidgetSpec {
             id: "w-1".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "transit_board".to_string(),
             title: "U3 Departures".to_string(),
             data: serde_json::json!({}),
@@ -8976,6 +9467,9 @@ mod tests {
         let now = unix_timestamp_ms();
         let initial = WidgetSpec {
             id: "aotd-1".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "album_of_the_day".to_string(),
             title: "Album of the Day".to_string(),
             data: serde_json::json!({"artist": "Artist A", "album": "Album A"}),
@@ -8997,6 +9491,9 @@ mod tests {
 
         let spun = WidgetSpec {
             id: "aotd-1".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
             kind: "album_of_the_day".to_string(),
             title: "Album of the Day".to_string(),
             data: serde_json::json!({"artist": "Artist B", "album": "Album B"}),
@@ -10425,7 +10922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v11_and_v12_to_v13_preserving_rows_and_dropping_web_push_table() {
+    async fn migrates_v11_and_v12_preserving_rows_and_dropping_web_push_table() {
         // The table schema v12 created for Web Push, rebuilt here because the
         // current migration no longer creates it.
         const LEGACY_WEB_PUSH_TABLE: &str = "CREATE TABLE web_push_subscriptions (
@@ -10450,7 +10947,7 @@ mod tests {
         }
 
         for from_version in [11, 12] {
-            let dir = scratch(&format!("v{from_version}-to-v13"));
+            let dir = scratch(&format!("v{from_version}-without-web-push"));
             let now = unix_timestamp_ms();
             {
                 let mut conn = open_writer_connection(&dir).unwrap();
@@ -10497,7 +10994,7 @@ mod tests {
                 let ver: i32 = conn
                     .query_row("PRAGMA user_version;", [], |r| r.get(0))
                     .unwrap();
-                assert_eq!(ver, 13);
+                assert_eq!(ver, DB_SCHEMA_VERSION);
                 assert!(
                     !has_web_push_table(&conn),
                     "web_push_subscriptions must not survive migration from v{from_version}"
@@ -10512,5 +11009,377 @@ mod tests {
             store.shutdown().await;
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The history database that schema v13 left, with rows written by hand.
+    fn database_v13(name: &str) -> std::path::PathBuf {
+        let dir = scratch(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_writer_connection(&dir).unwrap();
+        conn.execute_batch(include_str!("../tests/fixtures/history-v13.sql"))
+            .unwrap();
+        assert_eq!(schema_version(&conn), 13);
+        dir
+    }
+
+    fn schema_version(conn: &Connection) -> i32 {
+        conn.query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn turn_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM pragma_table_info('turns')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The rows of the v13 database are old, and must not be pruned.
+    fn keep_everything() -> HistoryConfig {
+        HistoryConfig {
+            retention_days: 0.0,
+            ..HistoryConfig::default()
+        }
+    }
+
+    const V14_COLUMNS: [&str; 3] = ["widget_states_json", "asked_by_person", "started_by_action"];
+
+    /// Opens a v13 database with the daemon's store and checks that nothing
+    /// was lost, that no old turn counts as asked by a person, and that the
+    /// new columns work.
+    async fn check_upgrade_to_v14(dir: &Path) {
+        let (store, last_id) = Store::open(dir, &keep_everything()).unwrap();
+        assert_eq!(last_id, 4);
+        {
+            let conn = open_reader_connection(dir).unwrap().unwrap();
+            assert_eq!(schema_version(&conn), DB_SCHEMA_VERSION);
+            let columns = turn_columns(&conn);
+            for column in V14_COLUMNS {
+                assert_eq!(columns.iter().filter(|c| *c == column).count(), 1);
+            }
+            let kept: String = conn
+                .query_row("SELECT value FROM meta WHERE key = 'example'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(kept, "kept");
+            let found: i64 = conn
+                .query_row(
+                    "SELECT rowid FROM turns_fts WHERE turns_fts MATCH 'marmalade'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1);
+        }
+        assert_eq!(
+            get_schedule(dir, "evening-digest").unwrap().unwrap().prompt,
+            "Sum up the day"
+        );
+        assert_eq!(
+            get_device(dir, "dev-1").unwrap().unwrap().name,
+            "example-laptop"
+        );
+        for id in 1..=4 {
+            let turn = get_turn(dir, id).unwrap().unwrap();
+            assert!(!turn.asked_by_person, "turn {id}");
+            assert_eq!(turn.started_by_action, None);
+            assert_eq!(turn.widget_states, BTreeMap::new());
+        }
+        let first = get_turn(dir, 1).unwrap().unwrap();
+        assert_eq!(first.answer, "Two marmalade trains.");
+        assert_eq!(first.origin_device_id.as_deref(), Some("dev-1"));
+        let ids: Vec<_> = first.widgets.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, ["widget-1", "widget-1~2"]);
+        assert_eq!(first.widgets[1].name(), "widget-1");
+
+        // An old card can be marked, and a new turn has all three.
+        store
+            .set_widget_state(1, "widget-1~2".to_string(), CardState::Done)
+            .await
+            .unwrap();
+        store.create_turn(NewTurn {
+            started_by_action: Some("plan.confirm".to_string()),
+            asked_by_person: true,
+            ..turn(
+                5,
+                Lane::Thread,
+                TurnStatus::Running,
+                5,
+                1_700_000_009_000,
+                "Go",
+            )
+        });
+        store.flush().await;
+        let states = get_turn(dir, 1).unwrap().unwrap().widget_states;
+        assert_eq!(
+            states,
+            BTreeMap::from([("widget-1~2".to_string(), CardState::Done)])
+        );
+        let claimed = store
+            .claim_widget_action("after-upgrade".to_string(), "print".to_string())
+            .await
+            .unwrap();
+        assert_eq!(claimed, None);
+        let new = get_turn(dir, 5).unwrap().unwrap();
+        assert!(new.asked_by_person);
+        assert_eq!(new.started_by_action.as_deref(), Some("plan.confirm"));
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_action_of_a_card_is_claimed_once_and_given_back_if_nothing_was_done() {
+        let dir = scratch("widget-actions");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        let claim = async |store: &Store, id: &str| {
+            store
+                .claim_widget_action(id.to_string(), "print".to_string())
+                .await
+                .unwrap()
+        };
+        assert_eq!(claim(&store, "first").await, None);
+        // Under way, or interrupted.
+        let before = claim(&store, "first").await.unwrap();
+        assert!(!before.done);
+        assert_eq!(before.fingerprint, "print");
+        let done = SettledAction::Done {
+            started_turn: Some(5),
+        };
+        store
+            .settle_widget_action("first".to_string(), done)
+            .await
+            .unwrap();
+        assert_eq!(claim(&store, "second").await, None);
+        store
+            .settle_widget_action("second".to_string(), SettledAction::NotDone)
+            .await
+            .unwrap();
+        assert_eq!(claim(&store, "second").await, None);
+        store.shutdown().await;
+
+        // Also after a restart.
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        let before = claim(&store, "first").await.unwrap();
+        assert!(before.done);
+        assert_eq!(before.started_turn, Some(5));
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_v13_database_becomes_v14_without_a_guess_about_who_asked() {
+        let dir = database_v13("v13-to-v14");
+        check_upgrade_to_v14(&dir).await;
+        // Opened again, it is only read.
+        let (store, last_id) = Store::open(&dir, &keep_everything()).unwrap();
+        assert_eq!(last_id, 5);
+        assert!(get_turn(&dir, 5).unwrap().unwrap().asked_by_person);
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The daemon is killed in the middle of the step to v14. The step is one
+    /// transaction, so the database is v13 still, and the next start does all
+    /// of it.
+    #[tokio::test]
+    async fn an_interrupted_upgrade_to_v14_leaves_v13_and_runs_again() {
+        let dir = database_v13("v13-interrupted");
+        let killed = scratch("v13-interrupted-copy");
+        std::fs::create_dir_all(&killed).unwrap();
+        {
+            let mut conn = open_writer_connection(&dir).unwrap();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let wal = dir.join(format!("{DB_FILE}-wal"));
+            let before = std::fs::metadata(&wal).unwrap().len();
+            migrate_to_v14(&tx).unwrap();
+            tx.execute("UPDATE turns SET asked_by_person = 1", [])
+                .unwrap();
+            tx.cache_flush().unwrap();
+            assert!(std::fs::metadata(&wal).unwrap().len() > before);
+            // The pages are on the disk before the commit, as they are in a
+            // long transaction. What a killed process leaves: the files as they are now, and no
+            // end of the transaction.
+            for file in std::fs::read_dir(&dir).unwrap() {
+                let file = file.unwrap();
+                let name = file.file_name();
+                if !name.to_string_lossy().ends_with("-shm") {
+                    std::fs::copy(file.path(), killed.join(name)).unwrap();
+                }
+            }
+        }
+        for dir in [&dir, &killed] {
+            {
+                let conn = open_writer_connection(dir).unwrap();
+                assert_eq!(schema_version(&conn), 13);
+                let columns = turn_columns(&conn);
+                assert!(V14_COLUMNS.iter().all(|c| !columns.iter().any(|d| d == c)));
+            }
+            check_upgrade_to_v14(dir).await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A database that has some of the columns already and still says v13.
+    #[tokio::test]
+    async fn an_upgrade_to_v14_adds_only_the_columns_that_are_missing() {
+        for present in 1..=V14_COLUMNS.len() {
+            let dir = database_v13(&format!("v13-with-{present}"));
+            {
+                let conn = open_writer_connection(&dir).unwrap();
+                migrate_to_v14(&conn).unwrap();
+                for column in &V14_COLUMNS[present..] {
+                    conn.execute_batch(&format!("ALTER TABLE turns DROP COLUMN {column};"))
+                        .unwrap();
+                }
+                assert_eq!(schema_version(&conn), 13);
+            }
+            check_upgrade_to_v14(&dir).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The state of a card is kept beside its data: neither the end of the
+    /// turn nor new data takes it back, and one card says nothing of another.
+    #[tokio::test]
+    async fn the_state_of_a_card_outlives_changes_of_the_turn() {
+        let dir = scratch("widget-states");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let card = |id: &str, artist: &str| WidgetSpec {
+            id: id.to_string(),
+            slot: None,
+            view: None,
+            rev: None,
+            kind: "album_of_the_day".to_string(),
+            title: "Album".to_string(),
+            data: serde_json::json!({"artist": artist}),
+        };
+        store.create_turn(turn(
+            1,
+            Lane::Thread,
+            TurnStatus::Running,
+            1,
+            1_000,
+            "album",
+        ));
+        // An id that was made up, from a name with all that a name can have.
+        let odd = "A-b_9~2";
+        for id in ["one", odd] {
+            store
+                .set_widget_state(1, id.to_string(), CardState::Done)
+                .await
+                .unwrap();
+        }
+        let widgets = vec![card("one", "A"), card(odd, "B"), card("two", "C")];
+        store.finish_completed_with_widgets(1, "Here.".to_string(), vec![], widgets, 2_000);
+        store.flush().await;
+        update_turn_widgets(&dir, 1, &[card("one", "D"), card(odd, "B")]).unwrap();
+        let turn = get_turn(&dir, 1).unwrap().unwrap();
+        assert_eq!(
+            turn.widget_states,
+            BTreeMap::from([
+                ("one".to_string(), CardState::Done),
+                (odd.to_string(), CardState::Done)
+            ])
+        );
+        store
+            .set_widget_state(1, "one".to_string(), CardState::Active)
+            .await
+            .unwrap();
+        let turn = get_turn(&dir, 1).unwrap().unwrap();
+        assert_eq!(turn.widget_states["one"], CardState::Active);
+        assert_eq!(turn.widget_states[odd], CardState::Done);
+        assert!(
+            store
+                .set_widget_state(99, "one".to_string(), CardState::Done)
+                .await
+                .is_err()
+        );
+        for no_id in ["a\0b", "", "a.b", "a~"] {
+            let marked = store.set_widget_state(1, no_id.to_string(), CardState::Done);
+            assert!(marked.await.is_err(), "{no_id:?}");
+        }
+        // Neither the states nor who asked go over the wire.
+        let wire = serde_json::to_value(&turn).unwrap();
+        assert!(wire.get("widget_states").is_none());
+        assert!(wire.get("asked_by_person").is_none());
+
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The tree of a stored card follows what the row says, and neither way
+    /// of writing cards stores one.
+    #[tokio::test]
+    async fn the_tree_of_a_card_is_made_on_reading_and_never_stored() {
+        let dir = scratch("widget-views");
+        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
+        let mut card = WidgetSpec {
+            id: "plan".to_string(),
+            slot: None,
+            view: None,
+            rev: None,
+            kind: "calendar_agenda".to_string(),
+            title: "Today".to_string(),
+            data: serde_json::json!({
+                "events": [{"title": "Stand-up", "start": "09:00", "end": "09:15"}]
+            }),
+        };
+        card.fill_view(crate::widget::Ctx {
+            state: CardState::Active,
+            automated: false,
+            enacts_plan: false,
+        });
+        assert!(card.view.is_some());
+        for (id, asked_by_person) in [(1, true), (2, false)] {
+            store.create_turn(NewTurn {
+                asked_by_person,
+                ..turn(id, Lane::Thread, TurnStatus::Running, id, 1_000, "agenda")
+            });
+            let cards = vec![card.clone()];
+            store.finish_completed_with_widgets(id, "Here.".to_string(), vec![], cards, 2_000);
+        }
+        store.flush().await;
+        let raw = |id: i64| -> String {
+            Connection::open(dir.join(DB_FILE))
+                .unwrap()
+                .query_row("SELECT widgets_json FROM turns WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert!(raw(1).contains("Stand-up") && !raw(1).contains("view"));
+        update_turn_widgets(&dir, 1, std::slice::from_ref(&card)).unwrap();
+        assert!(raw(1).contains("Stand-up") && !raw(1).contains("view"));
+
+        let read = |id| get_turn(&dir, id).unwrap().unwrap();
+        assert_eq!(read(1).widgets[0].view, None);
+        let view = |id| {
+            let mut turn = read(id);
+            turn.fill_views();
+            turn.widgets.remove(0).view.expect("a tree")
+        };
+        let has = |view: &serde_json::Value, action: &str| {
+            view.to_string().contains(&format!(r#""type":"{action}""#))
+        };
+        assert_eq!(Some(view(1)), card.view);
+        assert!(has(&view(1), "prompt") && !has(&view(1), "compose"));
+        assert!(has(&view(2), "compose") && !has(&view(2), "prompt"));
+        assert_eq!(view(1)["state"], "active");
+        store
+            .set_widget_state(1, "plan".to_string(), CardState::Done)
+            .await
+            .unwrap();
+        assert_eq!(view(1)["state"], "done");
+
+        let mut turn = read(1);
+        turn.fill_views();
+        turn.drop_views();
+        assert_eq!(turn.widgets, read(1).widgets);
+
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

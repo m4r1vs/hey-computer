@@ -1,0 +1,22 @@
+{
+  "about": "A count needs something that can be ticked under its name.",
+  "tree": {
+    "children": [
+      {
+        "type": "count",
+        "of": "task",
+        "label": "done"
+      },
+      {
+        "type": "button",
+        "name": "task.0",
+        "label": "Not a tick",
+        "action": {
+          "type": "prompt",
+          "text": "Do the task"
+        }
+      }
+    ]
+  },
+  "reason": "children[0]: nothing to count: no toggle and no item with \"name\" and \"checked\" has a name that starts with \"task.\" or is \"task\""
+}

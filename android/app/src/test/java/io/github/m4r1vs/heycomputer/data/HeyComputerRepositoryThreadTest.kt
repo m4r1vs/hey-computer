@@ -1,12 +1,17 @@
 package io.github.m4r1vs.heycomputer.data
 
+import io.github.m4r1vs.heycomputer.control.FinishedTurnSummary
 import io.github.m4r1vs.heycomputer.data.HeyComputerRepositoryEnrollTest.FakeKeys
 import io.github.m4r1vs.heycomputer.data.HeyComputerRepositoryEnrollTest.FakeStore
 import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.HttpClientProvider
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.widget.CardActionException
+import io.github.m4r1vs.heycomputer.widget.CardCall
+import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.wire.DeviceRole
+import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.InboundJson
@@ -14,21 +19,29 @@ import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
 import io.github.m4r1vs.heycomputer.wire.Reply
+import io.github.m4r1vs.heycomputer.wire.Request
+import io.github.m4r1vs.heycomputer.wire.ThreadRunState
 import io.github.m4r1vs.heycomputer.wire.TurnOrigin
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.TurnWidget
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import io.github.m4r1vs.heycomputer.wire.WsServerFrame
 import java.net.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import mockwebserver3.MockResponse
@@ -55,28 +68,55 @@ class HeyComputerRepositoryThreadTest {
     @Volatile
     private var reply: Reply? = null
 
+    /** By the type of the request, instead of [reply]. */
+    private val replies = ConcurrentHashMap<String, Reply>()
+
+    /** Sent before [reply]. */
+    @Volatile
+    private var stream: List<Reply> = emptyList()
+
+    /** Neither `done` nor anything else comes after the [stream] of an ask. */
+    @Volatile
+    private var isStuck = false
+
+    private lateinit var wsClient: HeyComputerWsClient
+
+    /** The connection is lost where `done` would come. */
+    @Volatile
+    private var isCutOff = false
+
+    private val listener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            webSocket.sendFrame(
+                WsServerFrame.Hello(protocolVersion = 2L, deviceId = "dev", role = DeviceRole.MOBILE),
+            )
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val frame = InboundJson.decodeFromString(JsonObject.serializer(), text)
+            if (frame["op"]?.jsonPrimitive?.content != "request") return
+            val reqId = frame.getValue("req_id").jsonPrimitive.content
+            requests.add(frame.getValue("request").jsonObject)
+            val type = frame.getValue("request").jsonObject.getValue("type").jsonPrimitive.content
+            val answers = replies[type]?.let(::listOf) ?: (stream + listOfNotNull(reply))
+            for (each in answers) {
+                webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = each))
+            }
+            if (isStuck && type == "ask") return
+            if (isCutOff) {
+                webSocket.close(1001, "going away")
+                return
+            }
+            webSocket.sendFrame(WsServerFrame.Done(reqId = reqId))
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(code, reason)
+        }
+    }
+
     @Before
     fun setUp() {
-        val listener = object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.sendFrame(
-                    WsServerFrame.Hello(protocolVersion = 2L, deviceId = "dev", role = DeviceRole.MOBILE),
-                )
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                val frame = InboundJson.decodeFromString(JsonObject.serializer(), text)
-                if (frame["op"]?.jsonPrimitive?.content != "request") return
-                val reqId = frame.getValue("req_id").jsonPrimitive.content
-                requests.add(frame.getValue("request").jsonObject)
-                reply?.let { webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = it)) }
-                webSocket.sendFrame(WsServerFrame.Done(reqId = reqId))
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(code, reason)
-            }
-        }
         server.enqueue(MockResponse.Builder().webSocketUpgrade(listener).build())
         server.start()
     }
@@ -93,7 +133,7 @@ class HeyComputerRepositoryThreadTest {
         send(OutboundJson.encodeToString(WsServerFrame.serializer(), frame))
     }
 
-    private fun repository(): HeyComputerRepository {
+    private fun repository(isEnrolled: Boolean = true): HeyComputerRepository {
         val url = server.url("/").toString()
         return HeyComputerRepository(
             applicationScope = scope,
@@ -103,8 +143,8 @@ class HeyComputerRepositoryThreadTest {
                     apiBaseUrl = url,
                     deviceId = "dev",
                     deviceName = "Phone",
-                    activeKeyAlias = "key",
-                    certPem = "cert",
+                    activeKeyAlias = if (isEnrolled) "key" else "",
+                    certPem = if (isEnrolled) "cert" else "",
                 ),
             ),
             keyProvider = FakeKeys(),
@@ -114,7 +154,7 @@ class HeyComputerRepositoryThreadTest {
                 override fun evictMtlsClient(alias: String) = Unit
             },
             enrollmentApi = EnrollmentApi(httpClient),
-            wsClient = HeyComputerWsClient(scope = scope),
+            wsClient = HeyComputerWsClient(scope = scope).also { wsClient = it },
         )
     }
 
@@ -294,6 +334,149 @@ class HeyComputerRepositoryThreadTest {
         assertNull(repository.cachedConversation(7L))
     }
 
+    @Test
+    fun widgetsOfAStreamAreKeptWhenTheAnswerHasNone() {
+        // The first one comes before the text with its slot, and two may have one id.
+        val second = TRAINS.copy(title = "Trains back")
+        val turn = finishedAsk(
+            Reply.Widget(id = 9L, widget = TRAINS),
+            Reply.Chunk(id = 9L, text = "::widget[trains]"),
+            Reply.Widget(id = 9L, widget = second),
+            Reply.Answer(id = 9L, text = "::widget[trains]"),
+        )
+        assertEquals(listOf(TRAINS, second), turn.widgets)
+        assertEquals("::widget[trains]", turn.streamedMarkdown)
+        assertTrue(turn.isCompleted)
+    }
+
+    @Test
+    fun widgetsOfTheAnswerReplaceTheStreamedOnes() {
+        val turn = finishedAsk(
+            Reply.Widget(id = 9L, widget = TRAINS),
+            Reply.Answer(id = 9L, text = "", widgets = listOf(PLAN)),
+        )
+        assertEquals(listOf(PLAN), turn.widgets)
+    }
+
+    @Test
+    fun aResetTakesBackTheWidgets() {
+        val turn = finishedAsk(
+            Reply.Widget(id = 9L, widget = TRAINS),
+            Reply.Reset(id = 9L),
+            Reply.Widget(id = 9L, widget = PLAN),
+            Reply.Answer(id = 9L, text = "Done."),
+        )
+        assertEquals(listOf(PLAN), turn.widgets)
+    }
+
+    @Test
+    fun aFailedTurnKeepsItsWidgetsLikeItsText() {
+        val turn = finishedAsk(
+            Reply.Chunk(id = 9L, text = "Leave by"),
+            Reply.Widget(id = 9L, widget = TRAINS),
+            Reply.Failed(id = 9L, reason = FailReason.TIMEOUT, message = "too slow"),
+        )
+        assertEquals("too slow", turn.errorMessage)
+        assertEquals("Leave by", turn.streamedMarkdown)
+        assertEquals(listOf(TRAINS), turn.widgets)
+    }
+
+    @Test
+    fun aLostConnectionKeepsTheWidgetsAndTheNextAttachReplacesThem() = runBlocking {
+        server.enqueue(MockResponse.Builder().webSocketUpgrade(listener).build())
+        stream = listOf(Reply.Chunk(id = 9L, text = "Leave by"), Reply.Widget(id = 9L, widget = TRAINS))
+        isCutOff = true
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        repository.startAsk("trains", InputSource.TYPED)
+        val lost = repository.ended()
+        assertTrue(lost.errorMessage != null)
+        assertEquals("Leave by", lost.streamedMarkdown)
+        assertEquals(listOf(TRAINS), lost.widgets)
+
+        // Watched like the turn of another device: what came before is in the snapshot.
+        isCutOff = false
+        stream = listOf(
+            Reply.ThreadSnapshot(
+                conversationId = 7L,
+                turnId = 9L,
+                status = ThreadRunState.RUNNING,
+                request = "trains",
+                textSoFar = "Leave by ",
+                widgets = listOf(TRAINS),
+            ),
+            Reply.Widget(id = 9L, widget = PLAN),
+        )
+        reply = Reply.Answer(id = 9L, text = "Leave by 08:55.")
+        withTimeout(10_000) {
+            repository.connectionState.first { it !is WsConnectionState.Connected }
+            repository.connected()
+        }
+        repository.attachToConversation(7L)
+        val watched = repository.ended()
+        assertTrue(watched.isCompleted)
+        assertEquals(listOf(TRAINS, PLAN), watched.widgets)
+    }
+
+    @Test
+    fun aWatchedTurnShowsWhatAPersonAskedFor() = runBlocking {
+        stream = listOf(
+            Reply.ThreadSnapshot(
+                conversationId = 7L,
+                turnId = 9L,
+                status = ThreadRunState.RUNNING,
+                request = "Enact the plan",
+                textSoFar = "",
+            ),
+        )
+        reply = Reply.Answer(id = 9L, text = "Done.")
+        val typed = turnRecord(9L, 7L, "").copy(request = "Enact the plan")
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+
+        replies["turn_get"] = Reply.Turn(typed)
+        repository.attachToConversation(7L)
+        withTimeout(10_000) { repository.activeTurn.first { it?.promptText == "Enact the plan" } }
+
+        // The words for the agent are nobody's, and must not be there for a moment either.
+        replies["turn_get"] = Reply.Turn(typed.copy(startedByAction = "plan.confirm"))
+        requests.clear()
+        repository.attachToConversation(7L)
+        val seen = mutableListOf<String?>()
+        val watching = launch(Dispatchers.Unconfined) { repository.activeTurn.collect { seen += it?.promptText } }
+        while (requests.poll(10, TimeUnit.SECONDS)!!.getValue("type").jsonPrimitive.content != "turn_get") Unit
+        withTimeout(10_000) { repository.fetchTurn(9L) }
+        watching.cancel()
+        assertTrue(seen.toString(), seen.all { it.isNullOrEmpty() })
+    }
+
+    @Test
+    fun aTurnThatControlledThePhoneIsShownWithItsWidgets() {
+        val repository = repository()
+        repository.showCompletedTurn(
+            FinishedTurnSummary(
+                turnId = 9L,
+                conversationId = 7L,
+                promptText = "trains",
+                answerMarkdown = "",
+                widgets = listOf(TRAINS),
+            ),
+        )
+        assertEquals(listOf(TRAINS), repository.activeTurn.value?.widgets)
+    }
+
+    /** The turn at the end of an ask that is answered with [replies]. */
+    private fun finishedAsk(vararg replies: Reply): ActiveTurnSnapshot = runBlocking {
+        stream = replies.toList()
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        repository.startAsk("trains", InputSource.TYPED)
+        repository.ended()
+    }
+
+    private suspend fun HeyComputerRepository.ended(): ActiveTurnSnapshot =
+        withTimeout(10_000) { activeTurn.first { it != null && !it.isStreaming } }!!
+
     private fun historyItem(id: Long, conversationId: Long, title: String) = HistoryItem(
         id = id,
         conversationId = conversationId,
@@ -339,8 +522,112 @@ class HeyComputerRepositoryThreadTest {
     }
 
     private suspend fun assertRefused(repository: HeyComputerRepository, message: String) {
-        val turn = withTimeout(10_000) { repository.activeTurn.first { it != null && !it.isStreaming } }!!
+        val turn = repository.ended()
         assertEquals(message, turn.errorMessage)
         assertFalse(turn.isCompleted)
+    }
+
+    /** As a renewal of the certificate does it. The question must not be sent again. */
+    private suspend fun askAndRenew(): HeyComputerRepository {
+        server.enqueue(MockResponse.Builder().webSocketUpgrade(listener).build())
+        val repository = repository()
+        withTimeout(5_000) { repository.connected() }
+        stream = listOf(Reply.Accepted(9L), Reply.Chunk(9L, "On "))
+        isStuck = true
+        repository.startAsk("Hi", InputSource.TYPED, replyToTurnId = null, forceNew = true, isNudge = false)
+        withTimeout(5_000) { repository.activeTurn.first { it?.streamedMarkdown == "On " } }
+        wsClient.reconnectWith(server.url("/v1/ws").toString().replaceFirst("http", "ws"), httpClient)
+        return repository
+    }
+
+    private fun askedTexts() =
+        requests.filter { it.getValue("type").jsonPrimitive.content == "ask" }.map { it.getValue("text").jsonPrimitive.content }
+
+    @Test
+    fun anAnswerIsTakenUpOverANewConnection() = runBlocking {
+        val running = turnRecord(9L, 5L, "").copy(status = TurnStatus.RUNNING)
+        replies["turn_get"] = Reply.Turn(running)
+        replies["attach"] = Reply.ThreadSnapshot(5L, 9L, ThreadRunState.RUNNING, "Hi", "On it")
+        val repository = askAndRenew()
+        val turn = withTimeout(5_000) { repository.activeTurn.first { it?.streamedMarkdown == "On it" } }!!
+        assertEquals(5L, turn.conversationId)
+        assertEquals("Hi", turn.promptText)
+        assertEquals(listOf("Hi"), askedTexts())
+    }
+
+    @Test
+    fun anAnswerThatCameMeanwhileIsShown() = runBlocking {
+        replies["turn_get"] = Reply.Turn(turnRecord(9L, 5L, "On it."))
+        val repository = askAndRenew()
+        val turn = withTimeout(5_000) { repository.activeTurn.first { it?.isStreaming == false } }!!
+        assertTrue(turn.isCompleted)
+        assertNull(turn.errorMessage)
+        assertEquals("On it.", turn.streamedMarkdown)
+        assertEquals(listOf("Hi"), askedTexts())
+    }
+
+    private fun press() = CardCall(
+        Request.WidgetAction(1L, "widget-2", "abc", "confirm", mapOf("task.0" to JsonPrimitive(true)), "press-0001"),
+        conversationId = 1L,
+        label = "Activate plan",
+    )
+
+    @Test
+    fun aCardActionWithoutATurnChangesTheCard() = runBlocking {
+        val repository = repository()
+        withTimeout(5_000) { repository.connectionState.first { it is WsConnectionState.Connected } }
+        val done = PLAN.copy(title = "Done")
+        val changed = async(Dispatchers.Unconfined) { repository.changedCards.first() }
+        reply = Reply.WidgetActionResult("press-0001", "done", widgets = listOf(TurnWidget(1L, done)))
+        val result = withTimeout(5_000) { repository.runCardAction(press()) }
+        assertEquals("done", result?.outcome)
+        assertEquals(listOf(TurnWidget(1L, done)), withTimeout(5_000) { changed.await() })
+        assertNull("it started no turn", repository.activeTurn.value)
+        val sent = requests.poll(5, TimeUnit.SECONDS)!!
+        assertEquals("widget_action", sent.getValue("type").jsonPrimitive.content)
+        assertEquals("true", sent.getValue("values").jsonObject.getValue("task.0").jsonPrimitive.content)
+        assertEquals("press-0001", sent.getValue("action_id").jsonPrimitive.content)
+    }
+
+    @Test
+    fun aCardActionThatStartsATurnShowsIt() = runBlocking {
+        val repository = repository()
+        withTimeout(5_000) { repository.connectionState.first { it is WsConnectionState.Connected } }
+        stream = listOf(Reply.Accepted(9L), Reply.Chunk(9L, "On it"), Reply.WidgetActionResult("press-0001", "done"))
+        reply = Reply.Answer(9L, "Activated", conversationId = 1L)
+        assertNull(withTimeout(5_000) { repository.runCardAction(press()) })
+        val turn = withTimeout(5_000) { repository.activeTurn.first { it?.isCompleted == true } }!!
+        assertEquals(9L, turn.turnId)
+        assertEquals(1L, turn.conversationId)
+        assertEquals("Activate plan", turn.promptText)
+        assertEquals("the words are not the request", CardKey(1L, "widget-2"), turn.startedBy)
+        assertEquals("Activated", turn.streamedMarkdown)
+    }
+
+    /** The answer was lost the first time, and the turn that it was for goes on. */
+    @Test
+    fun aRepeatedCardActionFollowsItsTurn() = runBlocking {
+        val repository = repository()
+        withTimeout(5_000) { repository.connectionState.first { it is WsConnectionState.Connected } }
+        val turn = turnRecord(9L, 1L, "Activated")
+        replies["widget_action"] = Reply.WidgetActionResult("press-0001", "done", startedTurn = 9L, repeated = true)
+        replies["turn_get"] = Reply.Turn(turn)
+        assertNull(withTimeout(5_000) { repository.runCardAction(press()) })
+        val shown = withTimeout(5_000) { repository.activeTurn.first { it?.isStreaming == false } }!!
+        assertTrue(shown.isCompleted)
+        assertEquals(9L, shown.turnId)
+        assertEquals("Activated", shown.streamedMarkdown)
+    }
+
+    @Test
+    fun aCardActionIsNotKeptForLater() = runBlocking {
+        val refused = runCatching { repository(isEnrolled = false).runCardAction(press()) }.exceptionOrNull()
+        assertFalse((refused as CardActionException).isAnswerLost)
+        assertTrue(requests.isEmpty())
+    }
+
+    private companion object {
+        val TRAINS = WidgetSpec(id = "trains", kind = "transit_board", title = "Trains")
+        val PLAN = WidgetSpec(id = "widget-2", kind = "day_plan", title = "Today")
     }
 }

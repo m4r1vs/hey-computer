@@ -89,6 +89,8 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.assistant.goesOnFrom
+import io.github.m4r1vs.heycomputer.data.NO_CONNECTION
+import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
@@ -99,12 +101,16 @@ import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
-import io.github.m4r1vs.heycomputer.ui.composer.NO_CONNECTION
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.replacedCards
+import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 
@@ -143,6 +149,9 @@ fun AssistantOverlayRoot(
     onOpenConversationsSeamless: () -> Unit = {},
     onOpenSearchConversationsSeamless: () -> Unit = {},
     haptics: HapticsPlayer = NoOpHapticsPlayer,
+    cardInputs: CardInputs = remember { CardInputs() },
+    cardActions: CardActions? = null,
+    onCardStartsTurn: () -> Unit = {},
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -195,6 +204,34 @@ fun AssistantOverlayRoot(
         // Another device was faster.
         val (asked, answer) = streaming?.clearedQuestion ?: return@LaunchedEffect
         if (answers[asked.question]?.trim() != answer.trim()) answers.remove(asked.question)
+    }
+
+    // What a card has for the composer.
+    var offer by remember(sessionEpoch) { mutableStateOf<ComposerOffer?>(null) }
+    val submit by rememberUpdatedState(onSubmitTyped)
+    val startTurn by rememberUpdatedState(onCardStartsTurn)
+    val turn = when (state) {
+        is OverlayUiState.Streaming -> state.turnId to state.widgets
+        is OverlayUiState.Completed -> state.turnId to state.widgets
+        else -> null
+    }
+    // A turn that is still being loaded has no number to answer to.
+    val canSend = state is OverlayUiState.Completed && state.turnId > 0L && !state.isLoadingDetails
+    val conversationId = (state as? OverlayUiState.Completed)?.conversationId ?: streaming?.conversationId
+    val cards = remember(cardInputs, cardActions, conversationId, canSend, turn) {
+        CardHost(
+            inputs = cardInputs,
+            isAnswering = !canSend,
+            conversationId = conversationId,
+            actions = cardActions,
+            replaced = replacedCards(listOfNotNull(turn?.first?.let { it to turn.second })),
+            onPrompt = { submit(it) },
+            onCompose = { text, hint ->
+                offer = ComposerOffer(text, hint)
+                focusRequests++
+            },
+            onStart = { startTurn() },
+        )
     }
 
     val scrimTarget = when {
@@ -324,6 +361,7 @@ fun AssistantOverlayRoot(
 
                             is OverlayUiState.Streaming -> StreamingCard(
                                 state = current,
+                                cards = cards,
                                 maxContentHeight = maxContentHeight,
                                 onAnswerQuestion = { answer ->
                                     current.pendingQuestion?.let { answers[it.question] = answer }
@@ -337,6 +375,7 @@ fun AssistantOverlayRoot(
 
                             is OverlayUiState.Completed -> CompletedCard(
                                 state = current,
+                                cards = cards,
                                 answeredHere = answers.map { (question, answer) ->
                                     StatusNote(0L, StatusNoteKind.QUESTION, question, answer)
                                 },
@@ -374,6 +413,8 @@ fun AssistantOverlayRoot(
                             OverlayComposer(
                                 state = state,
                                 focusRequester = focusRequester,
+                                offer = offer,
+                                onOfferTaken = { offer = null },
                                 onTapToEdit = onTapToEdit,
                                 onStopListening = onStopListening,
                                 onDraftChanged = onDraftChanged,
@@ -549,6 +590,8 @@ private fun OverlayCard(
 private fun OverlayComposer(
     state: OverlayUiState,
     focusRequester: FocusRequester,
+    offer: ComposerOffer?,
+    onOfferTaken: () -> Unit,
     onTapToEdit: () -> Unit,
     onStopListening: () -> Unit,
     onDraftChanged: (String) -> Unit,
@@ -567,9 +610,19 @@ private fun OverlayComposer(
     val streaming = state as? OverlayUiState.Streaming
     // What is said next to a turn, or after it: the answer may come while it is being written.
     var next by rememberSaveable { mutableStateOf("") }
+    var hint by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(offer) {
+        if (offer == null) return@LaunchedEffect
+        next = withOffer(next, offer.text)
+        hint = offer.hint
+        onOfferTaken()
+    }
     val last = remember { arrayOf<OverlayUiState?>(null) }
     LaunchedEffect(state) {
-        if (!state.goesOnFrom(last[0])) next = ""
+        if (!state.goesOnFrom(last[0])) {
+            next = ""
+            hint = null
+        }
         last[0] = state
     }
     val text = editing?.draftText ?: if (completed != null || streaming != null) next else ""
@@ -582,6 +635,7 @@ private fun OverlayComposer(
             streaming?.isCancelling == true -> "Cancelling…"
             streaming?.pendingQuestion != null -> "Answer above"
             streaming != null -> NUDGE_PLACEHOLDER
+            completed != null && hint != null -> hint.orEmpty()
             else -> SharedCopy.shared.ask.placeholder
         },
         onSend = {
@@ -916,7 +970,7 @@ private fun ErrorCard(
                     onClick = onRetry,
                     shapes = ButtonDefaults.shapes(),
                 ) {
-                    Text(text = "Retry")
+                    Text(text = if (state.cardTurnId == null) "Retry" else "Back to the card")
                 }
             } else {
                 Button(

@@ -41,7 +41,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.MarkChatUnread
 import androidx.compose.material.icons.rounded.Mic
@@ -66,11 +65,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Rect
@@ -86,11 +83,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import io.github.m4r1vs.heycomputer.ui.components.ExpandChevron
+import io.github.m4r1vs.heycomputer.ui.components.expands
+import io.github.m4r1vs.heycomputer.ui.components.isMotionOff
 import kotlinx.coroutines.delay
 
 /**
@@ -265,7 +264,7 @@ private fun LookaheadScope.FinishedHeader(count: Int, isShown: Boolean, isExpand
                     MaterialTheme.typography.bodyLarge,
                 )
             }
-            SetupChevron(isExpanded)
+            ExpandChevron(isExpanded)
         }
     }
 }
@@ -479,11 +478,6 @@ internal fun SetupRow(
     }
 }
 
-/** Whether the user has turned animations off. */
-@Composable
-internal fun isMotionOff(): Boolean =
-    rememberCoroutineScope().coroutineContext[MotionDurationScale]?.scaleFactor == 0f
-
 /** Stands still when the user has turned animations off; the component itself would go on. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -496,23 +490,6 @@ internal fun SetupLoadingIndicator(
     } else {
         LoadingIndicator(modifier, color)
     }
-}
-
-@Composable
-internal fun SetupChevron(isExpanded: Boolean, modifier: Modifier = Modifier) {
-    val turn by animateFloatAsState(if (isExpanded) 180f else 0f, setupMotion.fastSpatialSpec(), label = "chevron")
-    Icon(
-        Icons.Rounded.ExpandMore,
-        null,
-        modifier.graphicsLayer { rotationZ = turn },
-        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-}
-
-/** For what opens and closes something below it. */
-internal fun Modifier.expands(isExpanded: Boolean): Modifier = semantics {
-    role = Role.Button
-    stateDescription = if (isExpanded) "Expanded" else "Collapsed"
 }
 
 /** [spec] with bounds that end at no height. It overshoots, and `animateBounds` cannot measure less than nothing. */

@@ -1,0 +1,7 @@
+{
+  "about": "A card needs something in it.",
+  "tree": {
+    "children": []
+  },
+  "reason": "needs \"children\": a list with at least one element"
+}

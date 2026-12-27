@@ -16,6 +16,6 @@
 - Shared UI strings come from `assets/copy.json` (symlinked at
   `android/core/src/main/resources/copy.json`, loaded by `SharedCopy.kt` and shared by `:app` and
   `:wear`) and thinking-wave motion from `assets/turn.json`
-  (`android/app/src/main/resources/turn.json`). Edit the files in `assets/` rather than
+  (`android/core/src/main/resources/turn.json`). Edit the files in `assets/` rather than
   duplicating shared copy.
 - Device and emulator setup: `android/README.md`.

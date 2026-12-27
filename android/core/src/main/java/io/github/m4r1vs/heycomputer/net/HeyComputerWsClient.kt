@@ -53,6 +53,9 @@ sealed interface WsConnectionState {
     data class Error(val message: String) : WsConnectionState
 }
 
+/** The request was sent, and its answer would have come over a connection that another one has replaced. */
+class ConnectionRenewedException : IOException("The connection was renewed")
+
 class HeyComputerWsClient(
     private val scope: CoroutineScope,
     private val onRevoked: () -> Unit = {},
@@ -106,6 +109,8 @@ class HeyComputerWsClient(
             helloReceived = false
             revoked = false
             running = true
+            // Their answers would have come over the old connection.
+            failAllInFlight(ConnectionRenewedException(), onlySent = true)
             activeUrl = wsUrl
             activeClient = client
             backoffMs = reconnectBaseMs
@@ -131,6 +136,8 @@ class HeyComputerWsClient(
             helloReceived = false
             revoked = false
             running = true
+            // Their answers would have come over the old connection.
+            failAllInFlight(ConnectionRenewedException(), onlySent = true)
             activeUrl = wsUrl
             activeClient = client
             backoffMs = reconnectBaseMs

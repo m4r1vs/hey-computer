@@ -6,11 +6,16 @@
 //! nodes for Android, so the two cannot come to disagree about what an answer
 //! means. A new rule belongs here, not in either of them.
 
-use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
+
+use pulldown_cmark::{
+    BlockQuoteKind, BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag,
+    TagEnd,
+};
 use serde::Serialize;
 
 use crate::details;
-use crate::disarm::{disarm_html, is_allowed_image_extension};
+use crate::disarm::{disarm_html, disarm_html_without_references, is_allowed_image_extension};
 
 pub(crate) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
@@ -19,6 +24,7 @@ pub(crate) const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_MATH)
     .union(Options::ENABLE_GFM);
 
+#[derive(Clone)]
 pub(crate) enum Piece<'a> {
     /// Anything that needs no decision. Never a code block, math, raw HTML,
     /// the start of an image, or a quote that is a callout.
@@ -52,6 +58,8 @@ pub(crate) enum Piece<'a> {
     /// Standalone top-level `::widget[<id-or-kind>]` slot for inline widget mounting.
     WidgetSlot {
         target: String,
+        /// The index of the event that starts it.
+        event: usize,
     },
 }
 
@@ -71,6 +79,7 @@ pub(crate) fn parse_widget_slot(text: &str) -> Option<String> {
     Some(inner.to_string())
 }
 
+#[derive(Clone)]
 pub(crate) struct ImageTarget {
     pub url: String,
     pub remote: bool,
@@ -81,9 +90,68 @@ pub(crate) fn prepare(markdown: &str) -> String {
     disarm_html(&details::mark(markdown))
 }
 
+/// `markdown` as [`pieces_without_references`] reads it, never to be shown.
+pub(crate) fn prepare_without_references(markdown: &str) -> String {
+    disarm_html_without_references(&details::mark(markdown))
+}
+
 /// Read `safe_md`, which has been through [`prepare`].
 pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
-    let events: Vec<Event<'_>> = Parser::new_ext(safe_md, OPTIONS).collect();
+    read(Parser::new_ext(safe_md, OPTIONS).collect())
+}
+
+/// The bytes of `safe_md`, which has been through [`prepare`], that each of its
+/// slots takes, without the space around it.
+pub(crate) fn slot_ranges(safe_md: &str) -> Vec<Range<usize>> {
+    let (events, ranges): (Vec<_>, Vec<_>) =
+        Parser::new_ext(safe_md, OPTIONS).into_offset_iter().unzip();
+    read(events)
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::WidgetSlot { event, .. } => {
+                let range = &ranges[*event];
+                let text = &safe_md[range.clone()];
+                let start = range.start + (text.len() - text.trim_start().len());
+                Some(start..start + text.trim().len())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The same blocks, but `[text][label]`, `[label]` and `![alt][label]` are only
+/// their text, whether or not the label is defined. So nothing in here changes
+/// when a definition arrives further down. An image is text here even if it is
+/// shown, as only the definition tells. Slots are plain paragraphs. `md` has
+/// been through [`prepare_without_references`].
+pub(crate) fn pieces_without_references(md: &str) -> Vec<Piece<'_>> {
+    let resolve = |link: BrokenLink<'_>| {
+        // `[!NOTE] text` is a callout, which is looked for later.
+        let is_callout = link.reference.starts_with('!');
+        (!is_callout).then_some((CowStr::Borrowed(""), CowStr::Borrowed("")))
+    };
+    let parser = Parser::new_with_broken_link_callback(md, OPTIONS, Some(resolve));
+    let mut is_reference = Vec::new();
+    let events = parser.filter(|event| match event {
+        Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
+            is_reference.push(matches!(
+                link_type,
+                LinkType::Reference
+                    | LinkType::ReferenceUnknown
+                    | LinkType::Collapsed
+                    | LinkType::CollapsedUnknown
+                    | LinkType::Shortcut
+                    | LinkType::ShortcutUnknown
+            ));
+            is_reference.last() != Some(&true)
+        }
+        Event::End(TagEnd::Link | TagEnd::Image) => is_reference.pop() != Some(true),
+        _ => true,
+    });
+    read(events.collect())
+}
+
+fn read(events: Vec<Event<'_>>) -> Vec<Piece<'_>> {
     let mut out: Vec<Piece<'_>> = Vec::with_capacity(events.len());
     let mut quote_is_callout: Vec<bool> = Vec::new();
     let mut container_depth: usize = 0;
@@ -112,7 +180,7 @@ pub(crate) fn pieces(safe_md: &str) -> Vec<Piece<'_>> {
                     && matches!(events.get(j), Some(Event::End(TagEnd::Paragraph)))
                     && let Some(target) = parse_widget_slot(&text_buf)
                 {
-                    out.push(Piece::WidgetSlot { target });
+                    out.push(Piece::WidgetSlot { target, event: i });
                     i = j + 1;
                     continue;
                 }

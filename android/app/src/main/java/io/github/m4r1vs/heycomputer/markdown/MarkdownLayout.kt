@@ -79,7 +79,7 @@ internal fun marginsOf(block: Block, place: BlockPlace, isLast: Boolean): Margin
         is Block.Callout, is Block.Details, is Block.Code -> Margins(1.45f, 1.45f)
         is Block.Table, is Block.Math -> Margins(1.5f, 1.5f)
         Block.Rule -> Margins(3.4f * BODY_SIZE, 3.4f * BODY_SIZE)
-        is Block.Footnote -> Margins(0f, 0f)
+        is Block.Footnote, is Block.WidgetSlot -> Margins(0f, 0f)
     }
     val endsItsBox = isLast && (place.parent == BlockPlace.Parent.CALLOUT || place.parent == BlockPlace.Parent.DETAILS)
     val bottom = if (endsItsBox) 0f else own.bottom
@@ -138,6 +138,13 @@ internal val Block.Paragraph.image: Inline.Image?
     }?.takeIf { it.url != null }
 
 private val Block.Paragraph.isImage: Boolean get() = image != null
+
+/**
+ * The blocks to lay out one below the other. A slot is none until widgets are drawn: even an empty
+ * one would keep the margins on its two sides from meeting.
+ */
+internal fun blocksToShow(blocks: List<Block>): List<Block> =
+    blocks.filter { it !is Block.WidgetSlot }.flatMap(::splitParagraph)
 
 /**
  * Formulas in `$$` and web images are blocks within the paragraph on the desktop, so the text ends

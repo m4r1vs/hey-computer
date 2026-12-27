@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-gallery'; style-src 'unsafe-inline'; img-src data:; frame-src about: data:; base-uri 'none'; form-action 'none'">
+<title>Card gallery: drawing</title>
+<style>
+  body { margin: 0; padding: 16px; background: #8a8a86; font: 13px/1.4 system-ui, sans-serif; }
+  #frames { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; }
+  figure { margin: 0; }
+  figcaption { padding: 4px 0; color: #000; }
+  iframe { display: block; border: 0; }
+</style>
+</head>
+<body>
+<div id="frames"></div>
+<script type="application/json" id="gallery-data">GALLERY_DATA</script>
+<script nonce="gallery">
+"use strict";
+(function () {
+  const data = JSON.parse(document.getElementById("gallery-data").textContent);
+  const inScript = (text) => text.replace(/<(\/script|!--)/gi, "\\u003c$1");
+  const escaped = (text) => text.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+
+  /* Runs in a frame, after widgets.js. */
+  function drawCards() {
+    const cards = JSON.parse(document.getElementById("cards").textContent);
+    const host = window.HCCards.host;
+    const log = [];
+    window.galleryLog = log;
+    host.prompt = (text) => log.push(["prompt", text]);
+    host.compose = (text, hint) => log.push(["compose", text, hint]);
+    host.send = (turnId, widgetId, name, values, rev, done) => {
+      log.push(["send", turnId, widgetId, name, values]);
+      done(true);
+    };
+    // The gallery loads nothing, so an image is a drawn one.
+    host.imageUrl = () => "data:image/svg+xml," + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">' +
+      '<rect width="160" height="90" fill="#7d93a8"/><circle cx="118" cy="26" r="11" fill="#f3e2b3"/>' +
+      '<path d="M0 90V62l34-24 30 22 26-16 70 40v6z" fill="#3f5468"/></svg>');
+    window.galleryTimes = {};
+    for (const card of cards) {
+      const name = document.createElement("p");
+      name.className = "gallery-name";
+      name.textContent = card.name;
+      name.title = card.about || "";
+      document.body.append(name);
+      const start = performance.now();
+      const node = window.HCCards.render(
+        { id: card.name, kind: card.kind, title: "Card", view: card.view },
+        { turnId: "gallery", superseded: card.superseded === true }
+      );
+      const built = performance.now();
+      document.body.append(node);
+      node.getBoundingClientRect();
+      window.galleryTimes[card.name] = [built - start, performance.now() - built];
+    }
+  }
+
+  const cards = inScript(JSON.stringify(data.cards));
+  const frames = document.getElementById("frames");
+  let waiting = data.frames.length;
+  for (const f of data.frames) {
+    const dark = f.theme === "dark";
+    const figure = document.createElement("figure");
+    const caption = document.createElement("figcaption");
+    caption.textContent = `${f.palette}, ${f.theme}, ${f.width} px`;
+    const frame = document.createElement("iframe");
+    // The gallery's own margins are around the width that a card gets.
+    frame.width = f.width + 32;
+    frame.height = 400;
+    frame.srcdoc =
+      `<!doctype html><html lang="en" data-theme="${f.theme}" data-system-dark="${dark}"` +
+      ` data-resolved-theme="${f.theme}" class="${dark ? "theme-dark dark" : "theme-light light"}"` +
+      ` style="${escaped(f.style)}"><head><meta charset="utf-8"><style>${data.css}</style><style>` +
+      `body { min-height: 0; padding: 4px 16px 16px; background: rgb(var(--bg-color)); }` +
+      (f.bare ? ".hc-card { --pad: 0px; --inset: 0px; border: 0; border-radius: 0; background: none; }" +
+        // The page is paper, on which Material's containers hardly show in the light theme.
+        (dark ? "" : ".hc-item, .hc-grid > .hc-section:not(:has(> .hc-list)) { --here: var(--md-sys-color-surface-container-lowest); }")
+        : "") +
+      `.gallery-name { margin: 14px 0 4px; font-size: 11px; color: rgb(var(--muted-text-color)); }` +
+      `</style></head><body><script type="application/json" id="hc-copy">${inScript(data.copy)}<\/script>` +
+      `<script type="application/json" id="cards">${cards}<\/script>` +
+      `<script nonce="gallery">${inScript(data.script)}<\/script>` +
+      `<script nonce="gallery">(${drawCards})();<\/script></body></html>`;
+    frame.addEventListener("load", function () {
+      const doc = frame.contentDocument;
+      const fit = () => { frame.height = Math.ceil(doc.body.getBoundingClientRect().height); };
+      fit();
+      new ResizeObserver(fit).observe(doc.body);
+      waiting -= 1;
+      if (waiting === 0) document.title = "Card gallery";
+    });
+    figure.append(caption, frame);
+    frames.append(figure);
+  }
+})();
+</script>
+</body>
+</html>

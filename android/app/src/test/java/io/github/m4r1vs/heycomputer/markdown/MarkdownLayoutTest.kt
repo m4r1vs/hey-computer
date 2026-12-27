@@ -56,6 +56,14 @@ class MarkdownLayoutTest {
     }
 
     @Test
+    fun aSlotLeavesTheBlocksAroundItWhereTheyAre() {
+        val around = listOf(text("a"), Block.Heading(2, emptyList()))
+        val shown = blocksToShow(listOf(around[0], Block.WidgetSlot("transit_board"), around[1]))
+        assertEquals(around, shown)
+        assertEquals(gapsBetween(around, BlockPlace()), gapsBetween(shown, BlockPlace()))
+    }
+
+    @Test
     fun displayMathAndWebImagesStandAlone() {
         val image = Inline.Image("https://a.example/b.png", "b")
         val paragraph = Block.Paragraph(

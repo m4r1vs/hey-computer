@@ -1,0 +1,19 @@
+{
+  "about": "Nor on something that is ticked.",
+  "tree": {
+    "children": [
+      {
+        "type": "item",
+        "title": "Lights",
+        "name": "light.0",
+        "checked": true,
+        "action": {
+          "type": "host",
+          "id": "hue.set",
+          "room": "Kitchen"
+        }
+      }
+    ]
+  },
+  "reason": "children[0].action: \"host\" actions exist only in cards that Hey Computer builds itself; a card you write can use prompt, compose, url and submit"
+}

@@ -35,6 +35,8 @@ import io.github.m4r1vs.heycomputer.update.AppUpdater
 import io.github.m4r1vs.heycomputer.update.UpdateJobService
 import io.github.m4r1vs.heycomputer.update.UpdateServer
 import io.github.m4r1vs.heycomputer.wear.PhoneThemeSyncPublisher
+import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.wire.PushEvent
 import java.io.File
 import java.lang.ref.WeakReference
@@ -142,6 +144,8 @@ class AppContainer(context: Context) {
         },
     )
 
+    val cardInputs = CardInputs()
+
     val repository = HeyComputerRepository(
         applicationScope = applicationScope,
         store = enrollmentStore,
@@ -150,7 +154,20 @@ class AppContainer(context: Context) {
         enrollmentApi = enrollmentApi,
         wsClient = wsClient,
         deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+        onForgetServer = ::forgetCards,
     ).also { repositoryRef = it }
+
+    val cardActions = CardActions(
+        applicationScope,
+        cardInputs,
+        refresh = repository::refreshCards,
+        send = repository::runCardAction,
+    )
+
+    private fun forgetCards() {
+        cardInputs.clear()
+        cardActions.clear()
+    }
 
     val turnNotificationManager = TurnNotificationManager(
         context = appContext,

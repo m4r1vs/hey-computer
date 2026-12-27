@@ -102,6 +102,21 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let handback: String
     }
 
+    /// What the app says on a card besides the card's own text.
+    public struct Card: Decodable, Equatable, Sendable {
+        public let done: String
+        /// On a card whose group has a newer one.
+        public let superseded: String
+        public let good: String
+        public let warn: String
+        public let bad: String
+        /// The button of a field.
+        public let send: String
+        /// Above what the reader has changed, when that goes into the composer.
+        public let changes: String
+        public let cut: String
+    }
+
     public let brand: Brand
     public let ask: Ask
     public let sections: Sections
@@ -112,6 +127,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public let status: Status
     public let empty: Empty
     public let coding: Coding
+    public let card: Card
 
     public func windowTitle(_ subtitle: String) -> String {
         let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,6 +236,16 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         coding: Coding(
             takeover: "Takeover from Computer",
             handback: "Handback to Computer"
+        ),
+        card: Card(
+            done: "Done",
+            superseded: "Replaced by a newer card",
+            good: "Good",
+            warn: "Warning",
+            bad: "Problem",
+            send: "Send",
+            changes: "Changes on the card:",
+            cut: "The rest of this card is too large to show."
         )
     )
 }

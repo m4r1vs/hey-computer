@@ -7,7 +7,9 @@
 //!
 //! An answer is first made harmless ([`disarm`]), then read into the pieces
 //! that all outputs share (`pieces`), and only then written as HTML (`html`)
-//! or built into a [`Document`] (`tree`).
+//! or built into a [`Document`] (`tree`). Its `::widget[…]` lines are slots,
+//! [`claim_slots`] says which widget goes into which, and [`without_slots`]
+//! leaves them out. A long answer is cut into several segments (`split`).
 
 mod details;
 pub mod disarm;
@@ -19,14 +21,19 @@ mod math;
 mod mathml;
 mod pieces;
 mod plain;
+mod slots;
+mod split;
 mod tree;
 
 pub use export_text::{collapse_plain_text, markdown_to_plain_text};
 pub use html::{
-    CodeHighlightCache, render_markdown, render_markdown_cached, render_markdown_for_export,
+    CodeHighlightCache, RenderedAnswer, Segment, render_answer, render_markdown,
+    render_markdown_cached, render_markdown_for_export,
 };
 #[cfg(feature = "math")]
 pub use math::{MathItem, MathLayout, layout_math};
 pub use pieces::CalloutKind;
 pub use plain::plain_text;
+pub use slots::{SlotClaims, claim_slots, without_slots};
+pub use split::{BlockKind, OpenHeading};
 pub use tree::{Alignment, Block, Document, Inline, ListItem, parse};

@@ -78,6 +78,11 @@ pub enum Block {
         number: usize,
         blocks: Vec<Block>,
     },
+    /// The place for a widget, only ever at the top level. [`crate::claim_slots`]
+    /// says which one goes there.
+    WidgetSlot {
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -146,9 +151,12 @@ pub fn parse(markdown: &str) -> Document {
 type Highlight = fn(&str, &str) -> Vec<Vec<TokenRun>>;
 
 pub(crate) fn build(markdown: &str, highlight: Highlight) -> Document {
-    let safe_md = prepare(markdown);
+    build_pieces(pieces(&prepare(markdown)), highlight)
+}
+
+pub(crate) fn build_pieces(pieces: Vec<Piece<'_>>, highlight: Highlight) -> Document {
     let mut builder = Builder {
-        pieces: pieces(&safe_md).into_iter(),
+        pieces: pieces.into_iter(),
         open: Vec::new(),
         footnotes: HashMap::new(),
         highlight,
@@ -207,7 +215,6 @@ impl<'a> Builder<'a> {
                         return None;
                     }
                 }
-                Piece::WidgetSlot { .. } => continue,
                 _ => return Some(piece),
             }
         }
@@ -306,6 +313,7 @@ impl<'a> Builder<'a> {
                 label: label.into_string(),
                 blocks: self.blocks().0,
             },
+            Piece::WidgetSlot { target, .. } => Block::WidgetSlot { target },
             other => return Err(other),
         })
     }

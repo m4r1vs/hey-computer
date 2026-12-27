@@ -1,0 +1,31 @@
+{
+  "events": [
+    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "stream_start", "optimistic": true, "id": "stream-1", "localId": "stream-1", "conversationId": null, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
+    {"type": "stream_start", "id": 70, "turnId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": true, "createdAt": "2026-03-02 09:31", "localId": "stream-1"}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "createdAt": "2026-03-02 09:31",
+          "id": "70",
+          "localId": "stream-1",
+          "origin": "typed",
+          "status": "running",
+          "turnId": 70
+        }
+      }
+    ],
+    "live": {
+      "item": 0,
+      "label": "Thinking…"
+    },
+    "thread": {
+      "createdAt": "Just now",
+      "id": "stream-1000",
+      "title": "Which trains leave for Hamburg today?"
+    }
+  }
+}

@@ -19,5 +19,9 @@
             android:exported="false"
             android:theme="@style/Theme.HeyComputer.Assistant"
             android:windowSoftInputMode="adjustNothing" />
+        <activity
+            android:name=".ui.reference.CardReferenceActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 </manifest>

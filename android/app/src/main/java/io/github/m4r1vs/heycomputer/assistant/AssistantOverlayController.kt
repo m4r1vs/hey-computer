@@ -7,6 +7,7 @@ import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.data.isConnected
+import io.github.m4r1vs.heycomputer.data.withCards
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechEvent
@@ -21,6 +22,7 @@ import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +76,7 @@ sealed interface OverlayUiState {
         val progressStatus: String? = null,
         val statusNotes: List<StatusNote> = emptyList(),
         val streamedMarkdown: String = "",
+        val widgets: List<WidgetSpec> = emptyList(),
         val pendingQuestion: PendingQuestion? = null,
         val isSubmittingAnswer: Boolean = false,
         /** Why the last answer to [pendingQuestion] did not get through. */
@@ -90,6 +93,7 @@ sealed interface OverlayUiState {
         val conversationId: Long?,
         val promptText: String,
         val answerMarkdown: String,
+        val widgets: List<WidgetSpec> = emptyList(),
         val statusNotes: List<StatusNote> = emptyList(),
         val title: String? = null,
         val isLoadingDetails: Boolean = false,
@@ -113,6 +117,11 @@ sealed interface OverlayUiState {
         val detail: String,
         val isRevoked: Boolean = false,
         val retryPrompt: String? = null,
+        /**
+         * The turn with the card whose control has started this one. Its words belong to the daemon, and without the
+         * ticks they are another request: the way to try again is the card.
+         */
+        val cardTurnId: Long? = null,
         val replyToTurnId: Long? = null,
         val conversationId: Long? = null,
     ) : OverlayUiState
@@ -218,6 +227,19 @@ class AssistantOverlayController(
                     return@collect
                 }
                 applyActiveTurnSnapshot(snapshot)
+            }
+        }
+
+        scope.launch {
+            backend.changedCards.collect { changed ->
+                _uiState.update { state ->
+                    when (state) {
+                        // The active turn, which has them already, is what a running one shows.
+                        is OverlayUiState.Completed ->
+                            state.copy(widgets = state.widgets.withCards(state.turnId, changed))
+                        else -> state
+                    }
+                }
             }
         }
 
@@ -454,12 +476,18 @@ class AssistantOverlayController(
                 if (!isActive) return@launch
                 result.fold(
                     onSuccess = { turn ->
+                        // It can have started, or even ended, since the list was loaded.
+                        val answer = turn?.answer.orEmpty()
+                        val isUnfinished = when (turn?.status ?: item.status) {
+                            TurnStatus.QUEUED, TurnStatus.RUNNING, TurnStatus.NEEDS_ATTENTION -> true
+                            TurnStatus.COMPLETED, TurnStatus.SUPPRESSED, TurnStatus.FAILED, TurnStatus.CANCELLED -> false
+                        }
                         _uiState.update { state ->
                             if (state is OverlayUiState.Completed && state.turnId == item.latestTurnId) {
                                 state.copy(
                                     promptText = turn?.request?.ifBlank { null } ?: initialPrompt,
-                                    answerMarkdown = turn?.answer.orEmpty()
-                                        .ifBlank { QUEUED_PLACEHOLDER_ANSWER },
+                                    answerMarkdown = if (isUnfinished) answer.ifBlank { QUEUED_PLACEHOLDER_ANSWER } else answer,
+                                    widgets = turn?.widgets.orEmpty(),
                                     statusNotes = turn?.statusNotes.orEmpty(),
                                     isLoadingDetails = false,
                                     errorDetail = turn?.errorMessage?.takeIf { it.isNotBlank() },
@@ -497,6 +525,7 @@ class AssistantOverlayController(
                 conversationId = item.conversationId,
                 promptText = cachedTurn.request.ifBlank { item.title },
                 answerMarkdown = cachedTurn.answer,
+                widgets = cachedTurn.widgets,
                 statusNotes = cachedTurn.statusNotes,
                 title = item.title,
                 isLoadingDetails = false,
@@ -618,6 +647,20 @@ class AssistantOverlayController(
         )
     }
 
+    /** A card of the answer on the screen asks the daemon for something that starts a turn, which comes as the active one. */
+    fun onCardStartsTurn() {
+        val shown = _uiState.value as? OverlayUiState.Completed ?: return
+        // It is a turn of this phone from here on, also if the answer was only looked at.
+        attachedForOverlayView = false
+        cancelAutoDismiss()
+        suppressTerminalSnapshot = false
+        pendingReplyToTurnId = shown.turnId
+        pendingConversationId = shown.conversationId
+        lastReceivedHapticTurnId = -1L
+        lastErrorHapticKey = null
+        haptics.play(HapticCue.MESSAGE_SENT)
+    }
+
     fun onSendLocalPromptToAssistant() {
         val promptText = (_uiState.value as? OverlayUiState.LocalActionConfirmed)?.promptText ?: return
         attachedForOverlayView = false
@@ -728,6 +771,10 @@ class AssistantOverlayController(
         attachedForOverlayView = false
         cancelPickerJobs()
 
+        if (current.cardTurnId != null) {
+            openCard(current.cardTurnId, current.conversationId)
+            return
+        }
         val prompt = current.retryPrompt?.trim()
         if (!prompt.isNullOrEmpty()) {
             suppressTerminalSnapshot = false
@@ -751,6 +798,39 @@ class AssistantOverlayController(
                 conversationId = current.conversationId,
                 replyToTurnId = current.replyToTurnId,
             )
+        }
+    }
+
+    /** Shows the answer with a card again, as the daemon has it now. */
+    private fun openCard(turnId: Long, conversationId: Long?) {
+        suppressTerminalSnapshot = true
+        pendingConversationId = conversationId
+        pendingReplyToTurnId = turnId
+        val loading = OverlayUiState.Completed(
+            turnId = turnId,
+            conversationId = conversationId,
+            promptText = "",
+            answerMarkdown = "",
+            isLoadingDetails = true,
+        )
+        _uiState.value = loading
+        loadPickedConversationJob = scope.launch {
+            val result = backend.fetchTurn(turnId)
+            _uiState.update { state ->
+                if (state != loading) return@update state
+                val turn = result.getOrNull()
+                    ?: return@update loading.copy(
+                        isLoadingDetails = false,
+                        errorDetail = result.exceptionOrNull()?.message ?: "The answer is not there any more.",
+                    )
+                loading.copy(
+                    promptText = turn.request.takeIf { turn.startedByAction == null }.orEmpty(),
+                    answerMarkdown = turn.answer,
+                    widgets = turn.widgets,
+                    statusNotes = turn.statusNotes,
+                    isLoadingDetails = false,
+                )
+            }
         }
     }
 
@@ -1099,7 +1179,7 @@ class AssistantOverlayController(
                     title = "Device revoked",
                     detail = snapshot.errorMessage ?: "Enroll again to continue.",
                     isRevoked = true,
-                    retryPrompt = snapshot.promptText.ifBlank { null },
+                    retryPrompt = snapshot.promptText.takeIf { it.isNotBlank() && snapshot.startedBy == null },
                     replyToTurnId = pendingReplyToTurnId,
                     conversationId = snapshot.conversationId,
                 )
@@ -1116,7 +1196,7 @@ class AssistantOverlayController(
                 givenBackTurn = snapshot.startedAtMs
                 cancelSpeechAndDownload()
                 _uiState.value = OverlayUiState.Editing(
-                    draftText = snapshot.promptText,
+                    draftText = if (snapshot.startedBy == null) snapshot.promptText else "",
                     conversationId = snapshot.conversationId,
                     replyToTurnId = pendingReplyToTurnId,
                     infoBanner = SharedCopy.shared.turn.cancelled,
@@ -1130,7 +1210,8 @@ class AssistantOverlayController(
                     title = SharedCopy.shared.fail.title(snapshot.failReason),
                     detail = snapshot.errorMessage ?: "Request failed.",
                     isRevoked = false,
-                    retryPrompt = snapshot.promptText.ifBlank { null },
+                    cardTurnId = snapshot.startedBy?.turnId,
+                    retryPrompt = snapshot.promptText.takeIf { it.isNotBlank() && snapshot.startedBy == null },
                     replyToTurnId = pendingReplyToTurnId,
                     conversationId = snapshot.conversationId,
                 )
@@ -1149,6 +1230,7 @@ class AssistantOverlayController(
                     conversationId = snapshot.conversationId,
                     promptText = snapshot.promptText,
                     answerMarkdown = snapshot.streamedMarkdown,
+                    widgets = snapshot.widgets,
                     statusNotes = snapshot.statusNotes,
                 )
                 val completedTurnId = snapshot.turnId ?: 0L
@@ -1195,6 +1277,7 @@ class AssistantOverlayController(
                         ?: if (isAttachPlaceholder) previous.progressStatus else null,
                     statusNotes = snapshot.statusNotes,
                     streamedMarkdown = snapshot.streamedMarkdown,
+                    widgets = snapshot.widgets,
                     pendingQuestion = snapshot.pendingQuestion,
                     isSubmittingAnswer = isSameQuestion && previous?.isSubmittingAnswer == true,
                     answerError = previous?.answerError.takeIf { isSameQuestion },
@@ -1266,6 +1349,7 @@ class AssistantOverlayController(
                                 turnId = latest.id,
                                 promptText = latest.request.ifBlank { item.title },
                                 answerMarkdown = latest.answer,
+                                widgets = latest.widgets,
                                 statusNotes = latest.statusNotes,
                                 title = item.title,
                                 isLoadingDetails = false,

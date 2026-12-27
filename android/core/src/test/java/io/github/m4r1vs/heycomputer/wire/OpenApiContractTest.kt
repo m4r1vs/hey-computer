@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.wire
 
+import io.github.m4r1vs.heycomputer.widget.InputValue
 import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -72,6 +73,75 @@ class OpenApiContractTest {
         )
         validator.assertValid(renew, "CertRenewRequest", "CertRenewRequest")
         assertEquals(setOf("csr_pem"), renew.jsonObject.keys)
+    }
+
+    /** Every tree of the shared fixtures keeps to the schema and is in the decoded reply as sent. */
+    @Test
+    fun cardTreesMatchOpenApiAndAreKeptRaw() {
+        val widgets = File(checkNotNull(System.getProperty("hc.fixtures.path")), "widgets")
+        fun views(dir: String) = File(widgets, dir).listFiles { f -> f.extension == "json" }!!.map {
+            it.name to Json.parseToJsonElement(it.readText()).jsonObject["view"]!!
+        }
+        fun decoded(view: JsonElement): Pair<JsonObject, WidgetSpec> {
+            val reply = buildJsonObject {
+                put("type", "answer")
+                put("id", 1L)
+                put("text", "Hi")
+                put("denied", buildJsonArray { })
+                put("suppressed", false)
+                put(
+                    "widgets",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("id", "w-1")
+                                put("kind", "card")
+                                put("title", "Status")
+                                put("data", buildJsonObject { })
+                                put("view", view)
+                            },
+                        )
+                    },
+                )
+            }
+            val answer = InboundJson.decodeFromJsonElement(Reply.serializer(), reply) as Reply.Answer
+            assertEquals("Hi", answer.text)
+            return reply to answer.widgets.single()
+        }
+        val known = views("expand") + views("authored")
+        assertTrue(known.isNotEmpty())
+        for ((name, view) in known) {
+            val (reply, widget) = decoded(view)
+            validator.assertValid(reply, "Reply", name)
+            assertEquals(name, view, widget.view)
+        }
+        for ((name, view) in views("tolerant") + ("no tree" to JsonPrimitive("broken"))) {
+            assertEquals(name, view, decoded(view).second.view)
+        }
+    }
+
+    @Test
+    fun widgetActionResultsMatchOpenApi() {
+        val minimal = buildJsonObject {
+            put("type", "widget_action_result")
+            put("action_id", "press-0001")
+            put("outcome", "done")
+        }
+        val maximal = Json.parseToJsonElement(
+            """{"type":"widget_action_result","action_id":"press-0001","outcome":"refused","reason":"changed",
+            "message":"Look again.","started_turn":12,"repeated":true,"widgets":[{"turn_id":11,"widget":
+            {"id":"w-1","kind":"day_plan","title":"Plan","data":{},"rev":"9f2c0000aaaa1111"}}]}""",
+        )
+        for (reply in listOf(minimal, maximal)) validator.assertValid(reply, "Reply", "$reply")
+        val done = InboundJson.decodeFromJsonElement(Reply.serializer(), minimal) as Reply.WidgetActionResult
+        assertTrue(done.isDone)
+        val refused = InboundJson.decodeFromJsonElement(Reply.serializer(), maximal) as Reply.WidgetActionResult
+        assertFalse(refused.isDone)
+        assertEquals("Look again.", refused.message)
+        assertEquals(12L, refused.startedTurn)
+        assertTrue(refused.repeated)
+        assertEquals(11L, refused.widgets.single().turnId)
+        assertEquals("9f2c0000aaaa1111", refused.widgets.single().widget.rev)
     }
 
     @Test
@@ -148,6 +218,17 @@ class OpenApiContractTest {
                 includeLater = false,
                 before = 40L,
                 limit = 20L,
+            ),
+            "WidgetAction minimal" to
+                Request.WidgetAction(99L, "day_plan", "9f2c0000aaaa1111", "confirm", emptyMap(), "press-0001"),
+            "WidgetAction maximal" to Request.WidgetAction(
+                turnId = 99L,
+                widgetId = "day_plan",
+                rev = "9f2c0000aaaa1111",
+                control = "confirm",
+                values = listOf(InputValue.Tick(true), InputValue.Level(3), InputValue.Text("later"))
+                    .withIndex().associate { (i, value) -> "input.$i" to value.toJson() },
+                actionId = "press-0001",
             ),
             "TurnGet" to Request.TurnGet(id = 99L),
             "Status" to Request.Status,
@@ -396,6 +477,7 @@ class OpenApiContractTest {
             put("origin_host", "phone.example.com")
             put("origin_platform", "android")
             put("origin_location", "mobile")
+            put("started_by_action", "confirm")
         }
         val sampleHistoryItemMinimal = buildJsonObject {
             put("id", 10L)
@@ -447,6 +529,19 @@ class OpenApiContractTest {
                 put("type", "progress")
                 put("id", 1L)
                 put("status", "Thinking")
+            },
+            // Not in the model: the app shows the status and leaves out the rest.
+            "progress taken" to buildJsonObject {
+                put("type", "progress")
+                put("id", 61L)
+                put("status", "Added to the running answer")
+                put(
+                    "taken",
+                    buildJsonObject {
+                        put("turn_id", 58L)
+                        put("as", "absorbed")
+                    },
+                )
             },
             "chunk" to buildJsonObject {
                 put("type", "chunk")
@@ -1330,6 +1425,7 @@ class OpenApiContractTest {
             "history_feed",
             "conversation_get",
             "turn_get",
+            "widget_action",
             "status",
         )) {
             assertTrue("Missing Request discriminator tag '$tag'", requestMapping.containsKey(tag))
@@ -1353,6 +1449,7 @@ class OpenApiContractTest {
             "conversation",
             "turn",
             "status",
+            "widget_action_result",
             "ok",
             "cancelled",
             "error",

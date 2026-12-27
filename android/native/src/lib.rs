@@ -61,6 +61,19 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative_withoutSlots<
+    'local,
+>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    utf8: JByteArray<'local>,
+) -> JByteArray<'local> {
+    call(env, &utf8, |text| {
+        Some(hc_markdown::without_slots(text).into_bytes())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative_layoutMath<
     'local,
 >(

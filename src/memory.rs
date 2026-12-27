@@ -149,6 +149,22 @@ pub fn write_memory_target(
     content: &str,
     enforce_budget: bool,
 ) -> Result<MemoryWriteOutcome> {
+    let (disk_content, outcome) =
+        check_memory_target(target, read_only, max_chars, vault, content, enforce_budget)?;
+    atomic_write_0600(target, disk_content.as_bytes())?;
+    Ok(outcome)
+}
+
+/// All that [`write_memory_target`] checks, without writing: what would be in
+/// the file, and what it would answer.
+pub fn check_memory_target(
+    target: &Path,
+    read_only: &[PathBuf],
+    max_chars: usize,
+    vault: &Path,
+    content: &str,
+    enforce_budget: bool,
+) -> Result<(String, MemoryWriteOutcome)> {
     if !target.is_absolute() {
         bail!("memory file {} must be an absolute path", target.display());
     }
@@ -207,9 +223,7 @@ pub fn write_memory_target(
 
     let existing_bytes = std::fs::read(target).ok();
     let changed = existing_bytes.as_deref() != Some(disk_content.as_bytes());
-    atomic_write_0600(target, disk_content.as_bytes())?;
-
-    Ok(MemoryWriteOutcome {
+    let outcome = MemoryWriteOutcome {
         target_file: snap.target_file,
         target_content: trimmed_content,
         target_used_chars: new_target_used_chars,
@@ -218,7 +232,8 @@ pub fn write_memory_target(
         max_chars: snap.max_chars,
         changed,
         deduplicated: false,
-    })
+    };
+    Ok((disk_content, outcome))
 }
 
 /// Append a single-line bullet entry to an explicit mutable memory `target`,

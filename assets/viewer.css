@@ -209,6 +209,54 @@
 }
 
 /* ==========================================================================
+   Material 3 colors of the widget cards, when there is no wallpaper palette.
+   src/viewer_core/palette.rs computes them from the accents above, says which
+   pairs are readable, and has a test that prints this block when it is stale.
+   ========================================================================== */
+
+:root {
+  --md-sys-color-primary: light-dark(#556509, #a1d39e);
+  --md-sys-color-on-primary: light-dark(#ffffff, #08390a);
+  --md-sys-color-primary-container: light-dark(#d7eb98, #235022);
+  --md-sys-color-on-primary-container: light-dark(#404c00, #bcf0b9);
+  --md-sys-color-secondary: light-dark(#5b6148, #b7ccb5);
+  --md-sys-color-on-secondary: light-dark(#ffffff, #233522);
+  --md-sys-color-secondary-container: light-dark(#dee6c9, #394b38);
+  --md-sys-color-on-secondary-container: light-dark(#434931, #d2e9d0);
+  --md-sys-color-tertiary: light-dark(#405e93, #87d898);
+  --md-sys-color-on-tertiary: light-dark(#ffffff, #003915);
+  --md-sys-color-tertiary-container: light-dark(#d3e4ff, #005322);
+  --md-sys-color-on-tertiary-container: light-dark(#294678, #a3f5b4);
+  --md-sys-color-error: light-dark(#b91c1e, #ffb4aa);
+  --md-sys-color-on-error: light-dark(#ffffff, #690006);
+  --md-sys-color-error-container: light-dark(#ffdad5, #93000c);
+  --md-sys-color-on-error-container: light-dark(#93000c, #ffdad5);
+  --md-sys-color-success: light-dark(#006e29, #7eda8d);
+  --md-sys-color-on-success: light-dark(#ffffff, #003911);
+  --md-sys-color-success-container: light-dark(#9af7a8, #00531d);
+  --md-sys-color-on-success-container: light-dark(#00531d, #9af7a8);
+  --md-sys-color-warning: light-dark(#795900, #f4bf3f);
+  --md-sys-color-on-warning: light-dark(#ffffff, #3f2e00);
+  --md-sys-color-warning-container: light-dark(#ffdf9c, #5b4300);
+  --md-sys-color-on-warning-container: light-dark(#5b4300, #ffdf9c);
+  --md-sys-color-surface: light-dark(#f8faf1, #101410);
+  --md-sys-color-surface-dim: light-dark(#d8dbd2, #101410);
+  --md-sys-color-surface-bright: light-dark(#f8faf1, #353b35);
+  --md-sys-color-surface-container-lowest: light-dark(#ffffff, #0b0f0b);
+  --md-sys-color-surface-container-low: light-dark(#f2f5ec, #181d18);
+  --md-sys-color-surface-container: light-dark(#ecefe6, #1c211c);
+  --md-sys-color-surface-container-high: light-dark(#e7e9e0, #262b26);
+  --md-sys-color-surface-container-highest: light-dark(#e1e3db, #313631);
+  --md-sys-color-on-surface: light-dark(#1b1c16, #dee4dd);
+  --md-sys-color-on-surface-variant: light-dark(#45483c, #bfc9be);
+  --md-sys-color-outline: light-dark(#75796c, #899388);
+  --md-sys-color-outline-variant: light-dark(#c4c8ba, #40493f);
+  --md-sys-color-inverse-surface: light-dark(#2f312a, #dee4dd);
+  --md-sys-color-inverse-on-surface: light-dark(#eff2e9, #2d322c);
+  --md-sys-color-inverse-primary: light-dark(#bbcf7c, #3b6939);
+}
+
+/* ==========================================================================
    Glass: the window is see-through and the page has the color and the opacity
    of a Ghostty window on Linux. In the macOS app the page is WindowGlass.swift.
    What floats over text blurs it. The Obsidian theme does the same.
@@ -733,6 +781,7 @@ select {
   font-size: 1.14rem;
   font-style: italic;
   line-height: 1.46;
+  white-space: pre-wrap;
   color: rgb(var(--primary-text-color));
 }
 
@@ -5279,6 +5328,10 @@ math * {
   gap: 0.3rem;
 }
 
+.turn-queued-text {
+  white-space: pre-wrap;
+}
+
 .turn-queued-item {
   display: flex;
   align-items: baseline;
@@ -5302,6 +5355,105 @@ math * {
 
 .composer-card.is-awaiting-reply {
   border-color: var(--fx-orange);
+}
+
+/* Material's input chip: what goes along with the message, above it. */
+.composer-card:has(> .hc-changes:not([hidden])) {
+  flex-wrap: wrap;
+}
+
+.hc-changes {
+  --sp: 0.075rem;
+  position: relative;
+  order: -1;
+  flex: 1 0 100%;
+  display: flex;
+  min-width: 0;
+  padding-top: calc(4 * var(--sp));
+  font-family: "Roboto Flex", Roboto, system-ui, sans-serif;
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 / 14);
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-changes[hidden] {
+  display: none;
+}
+
+.hc-changes > button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  height: calc(32 * var(--sp));
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.hc-changes > .hc-changes-label {
+  min-width: 0;
+  padding-inline: calc(12 * var(--sp)) calc(8 * var(--sp));
+  border-inline-end: 0;
+  border-start-start-radius: calc(8 * var(--sp));
+  border-end-start-radius: calc(8 * var(--sp));
+}
+
+.hc-changes > .hc-changes-remove {
+  padding-inline: calc(4 * var(--sp)) calc(8 * var(--sp));
+  border-inline-start: 0;
+  border-start-end-radius: calc(8 * var(--sp));
+  border-end-end-radius: calc(8 * var(--sp));
+}
+
+.hc-changes-remove > svg {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.hc-changes > button:hover {
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.hc-changes > button:active {
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.hc-changes > button:focus-visible {
+  outline: calc(3 * var(--sp)) solid var(--md-sys-color-secondary);
+  outline-offset: calc(2 * var(--sp));
+}
+
+/* The lines as they will be sent. */
+.hc-changes-lines {
+  position: absolute;
+  bottom: 100%;
+  inset-inline-start: 0;
+  box-sizing: border-box;
+  max-width: 100%;
+  max-height: 40vh;
+  overflow: auto;
+  visibility: hidden;
+  padding: calc(12 * var(--sp)) calc(16 * var(--sp));
+  border-radius: calc(12 * var(--sp));
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  box-shadow: var(--shadow-float);
+  font-weight: 400;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.hc-changes.is-open > .hc-changes-lines,
+.hc-changes-label:hover ~ .hc-changes-lines,
+.hc-changes-lines:hover {
+  visibility: visible;
 }
 
 .composer-steer-btn {
@@ -5666,6 +5818,1660 @@ math * {
 .toast-action-btn:hover {
   background-color: rgba(var(--primary-color), 0.16);
   border-color: rgb(var(--primary-color));
+}
+
+/* ==========================================================================
+   Cards (`HCCards` in widgets.js): Material 3 Expressive.
+
+   Sizes, shapes, type and springs are Material's own. One `--sp` is one of its
+   sp or dp: a card scales with the page's font size, and body text is close to
+   the size of an answer's.
+   Colors are the roles above, and only in pairs that palette.rs lists as
+   readable: a role like `primary` is text only up to `surface-container`.
+   `--here` is the surface that something stands on. Cards are opaque in glass
+   mode too, because none of that holds on a see-through surface.
+   `Mine:` marks what Material does not say.
+   ========================================================================== */
+
+.hc-card {
+  --sp: 0.075rem;
+  --here: var(--md-sys-color-surface);
+  /* What is written on `--here`, and what is written there more quietly. */
+  --fg: var(--md-sys-color-on-surface);
+  --fg-quiet: var(--md-sys-color-on-surface-variant);
+  /* Mine: from the edge of the card to its lists, and from there to where every text begins. */
+  --pad: calc(12 * var(--sp));
+  --inset: calc(16 * var(--sp));
+  /* The springs of the expressive scheme: damping 0.6 and 0.8 for what moves, 1 for colors. */
+  --fast-spatial: 350ms linear(0, 0.018 2.0%, 0.082 4.5%, 0.212 7.8%, 0.663 17.2%, 0.829 21.5%, 0.947 25.5%, 1.026 29.5%, 1.076 34.0%, 1.095 39.5%, 1.072 48.0%, 1.007 64.5%, 0.991 80.0%, 1);
+  --spatial: 420ms linear(0, 0.019 2.5%, 0.086 5.8%, 0.241 10.8%, 0.551 20.0%, 0.709 25.8%, 0.828 31.5%, 0.916 37.8%, 0.975 45.0%, 1.009 54.8%, 1.012 73.8%, 1);
+  --fast-effects: 140ms linear(0, 0.02 2.5%, 0.089 5.8%, 0.495 19.2%, 0.646 25.5%, 0.762 32.0%, 0.854 39.5%, 0.922 48.8%, 0.969 61.5%, 0.994 84.0%, 1);
+  --effects: 220ms linear(0, 0.021 2.5%, 0.092 5.8%, 0.498 19.0%, 0.645 25.0%, 0.76 31.2%, 0.852 38.5%, 0.921 47.5%, 0.967 59.8%, 0.993 81.0%, 1);
+
+  container-type: inline-size;
+  position: relative;
+  display: block;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  /* The corner of a list and the distance to it: inside = outside - padding. */
+  border-radius: calc(16 * var(--sp) + var(--pad));
+  background-color: var(--here);
+  color: var(--fg);
+  /* Not the viewer's: a card is controls and short texts, and only code in it is monospaced. */
+  font-family: "Roboto Flex", Roboto, system-ui, sans-serif;
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 / 14);
+  letter-spacing: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.hc-card *,
+.hc-card *::before,
+.hc-card *::after {
+  box-sizing: border-box;
+}
+
+.hc-card :is(h3, h4, p, ul, pre, blockquote) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.hc-card :is(button, input) {
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  margin: 0;
+}
+
+.hc-spoken {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.hc-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: calc(12 * var(--sp));
+  min-width: 0;
+}
+
+.hc-icon {
+  flex: none;
+  width: calc(20 * var(--sp));
+  height: calc(20 * var(--sp));
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Mine: Material names no ring for the web. `secondary` keeps 3:1 on every surface of a card. */
+.hc-card :is(a, button, summary, .hc-check, .hc-switch, .hc-code):focus-visible,
+.hc-option:has(:focus-visible) {
+  outline: 3px solid var(--md-sys-color-secondary);
+  outline-offset: 2px;
+}
+
+/* State layers: the color of the content over its background. */
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-target, .hc-item-head) {
+  position: relative;
+}
+
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary, .hc-target)::before,
+.hc-item-head:has(> .hc-item-main .hc-item-link)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--fast-effects);
+}
+
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary):hover::before,
+.hc-item-head:hover > .hc-target::before,
+.hc-item-head:has(.hc-item-link):hover::before {
+  opacity: 0.08;
+}
+
+.hc-card :is(.hc-btn, .hc-icon-btn, .hc-option, .hc-summary):active::before,
+.hc-item-head:active > .hc-target::before,
+.hc-item-head:has(.hc-item-link):active::before {
+  opacity: 0.1;
+}
+
+.hc-card :is(.hc-btn, .hc-icon-btn):disabled::before,
+.hc-option:has(:disabled)::before,
+.hc-target:has(:disabled)::before {
+  display: none;
+}
+
+/* Header */
+.hc-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: calc(4 * var(--sp)) calc(16 * var(--sp));
+  padding: calc(20 * var(--sp)) calc(var(--pad) + var(--inset)) 0;
+}
+
+/* A short state stays beside the headline, a long one goes below it. */
+.hc-card-heading {
+  flex: 1 1 60%;
+  min-width: 0;
+}
+
+/* Headline medium, emphasized. */
+.hc-card .hc-card-title {
+  font-family: inherit;
+  font-size: calc(28 * var(--sp));
+  line-height: calc(36 / 28);
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--fg);
+}
+
+.hc-card .hc-card-sub {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 / 14);
+  color: var(--fg-quiet);
+}
+
+.hc-card-state {
+  min-height: calc(36 * var(--sp));
+}
+
+/* On the line of the title. */
+.hc-card-header > .hc-count {
+  padding-top: calc(11 * var(--sp));
+}
+
+.hc-card-body {
+  gap: calc(24 * var(--sp));
+  padding: calc(16 * var(--sp)) var(--pad) calc(20 * var(--sp));
+}
+
+/* A list goes from edge to edge, and whatever has no edge of its own stands where its text does. */
+.hc-card-body > :is(.hc-text, .hc-badge, .hc-count, .hc-btn, .hc-row, .hc-toggle, .hc-slider, .hc-choice,
+    .hc-field, .hc-progress, .hc-disclosure, .hc-divider),
+.hc-card-body > .hc-section > :is(.hc-section-head, .hc-text, .hc-badge, .hc-count, .hc-btn, .hc-row,
+    .hc-toggle, .hc-slider, .hc-choice, .hc-field, .hc-progress, .hc-disclosure, .hc-divider) {
+  margin-inline: var(--inset);
+}
+
+/* Its label begins where every text does. */
+:is(.hc-card-body, .hc-card-body > .hc-section) > .hc-row:has(> .hc-btn[data-link]:not([data-tone]):first-child) {
+  margin-inline-start: calc(var(--inset) - 12 * var(--sp));
+}
+
+/* Remarks on a meter, and on each other, are one group with it. */
+.hc-card-body > .hc-text-note + :is(.hc-text-note, .hc-progress),
+.hc-card-body > .hc-progress + .hc-text-note {
+  margin-top: calc(-16 * var(--sp));
+}
+
+.hc-card-body > .hc-divider {
+  width: auto;
+}
+
+.hc-card-body > :is(.hc-badge, .hc-btn, .hc-count),
+.hc-card-body > .hc-section > :is(.hc-badge, .hc-btn, .hc-count) {
+  max-width: calc(100% - 2 * var(--inset));
+}
+
+.hc-card-body > :last-child:is(.hc-list, .hc-grid, .hc-item, .hc-section:has(> .hc-list:last-child)) {
+  margin-bottom: calc(-8 * var(--sp));
+}
+
+@container (max-width: 480px) {
+  .hc-card .hc-card-title {
+    font-size: calc(24 * var(--sp));
+    line-height: calc(32 / 24);
+  }
+
+  .hc-card-header > .hc-count {
+    padding-top: calc(8 * var(--sp));
+  }
+}
+
+/* A picture, and beside it what the card is about. */
+.hc-card[data-look="hero"] .hc-card-body {
+  padding-top: calc(4 * var(--sp));
+}
+
+.hc-card[data-look="hero"] .hc-card-body:has(> .hc-beside) {
+  padding-block: var(--pad);
+}
+
+.hc-beside .hc-card-header {
+  padding: 0;
+}
+
+.hc-card[data-look="hero"] .hc-card-title {
+  font-size: calc(14 * var(--sp));
+  line-height: calc(20 / 14);
+  color: var(--fg-quiet);
+}
+
+.hc-card[data-look="hero"] .hc-card-state {
+  min-height: calc(20 * var(--sp));
+}
+
+.hc-card[data-look="hero"] .hc-beside > .hc-stack {
+  gap: calc(4 * var(--sp));
+  padding: calc(8 * var(--sp)) var(--inset);
+}
+
+.hc-card[data-look="hero"] .hc-section {
+  gap: calc(16 * var(--sp));
+}
+
+.hc-card[data-look="hero"] .hc-row + .hc-row {
+  margin-top: calc(-8 * var(--sp));
+}
+
+.hc-beside .hc-row:has(> .hc-btn[data-link]:not([data-tone]):first-child) {
+  margin-inline-start: calc(-12 * var(--sp));
+}
+
+.hc-card[data-look="hero"] .hc-section-head + .hc-text-note {
+  margin-top: calc(-12 * var(--sp));
+}
+
+.hc-card[data-look="hero"] .hc-section-title {
+  font-size: calc(28 * var(--sp));
+  line-height: calc(36 / 28);
+}
+
+/* What a card that is locked holds is still there to be read, so nothing fades. Only the color
+   that says "this can be used" goes. */
+.hc-card:not([data-state="active"]) :is(.hc-check, .hc-switch):checked {
+  border-color: var(--md-sys-color-on-surface-variant);
+  background-color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-card:not([data-state="active"]) :is(.hc-check, .hc-switch):checked::before {
+  background-color: var(--md-sys-color-surface);
+}
+
+.hc-card:not([data-state="active"]) .hc-track-on {
+  background-color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-card:not([data-state="active"]) .hc-range::-webkit-slider-thumb {
+  background-color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-card:not([data-state="active"]) .hc-track-off {
+  background-color: var(--md-sys-color-surface-container-highest);
+}
+
+.hc-card:not([data-state="active"]) .hc-options[data-look="joined"] > .hc-option {
+  background-color: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface);
+}
+
+.hc-card:not([data-state="active"]) .hc-options > .hc-option:has(:checked) {
+  background-color: var(--md-sys-color-on-surface-variant);
+  color: var(--md-sys-color-surface);
+}
+
+/* What was chosen keeps its shape and takes a color that asks for nothing. */
+.hc-card:not([data-state="active"]) .hc-item:has(> .hc-item-head .hc-check:checked) {
+  --here: var(--md-sys-color-surface-container-highest);
+  --fg: var(--md-sys-color-on-surface);
+  --fg-quiet: var(--md-sys-color-on-surface-variant);
+}
+
+/* What this app cannot do for a card that is still in use. */
+.hc-card :is(.hc-check, .hc-switch, .hc-range, .hc-input)[data-unsupported],
+.hc-slider-box:has([data-unsupported]) > .hc-track,
+.hc-option:has([data-unsupported]) {
+  opacity: 0.38;
+}
+
+.hc-card[data-state="superseded"] {
+  border-style: dashed;
+}
+
+.hc-card[data-state="superseded"] .hc-card-title {
+  color: var(--fg-quiet);
+}
+
+/* Containers */
+.hc-card .hc-section-title {
+  font-family: inherit;
+  font-size: calc(22 * var(--sp));
+  line-height: calc(28 / 22);
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--fg);
+}
+
+@container (max-width: 480px) {
+  .hc-card .hc-section-title {
+    font-size: calc(16 * var(--sp));
+    line-height: 1.5;
+    font-weight: 700;
+  }
+}
+
+.hc-section {
+  gap: calc(12 * var(--sp));
+}
+
+.hc-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 calc(16 * var(--sp));
+}
+
+.hc-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(8 * var(--sp));
+  min-width: 0;
+}
+
+.hc-row > * {
+  max-width: 100%;
+}
+
+.hc-row > :is(.hc-badge, .hc-btn, .hc-count) {
+  align-self: center;
+}
+
+.hc-beside {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(16 * var(--sp));
+}
+
+.hc-beside > .hc-image {
+  flex: 0 0 auto;
+  width: calc(240 * var(--sp));
+}
+
+.hc-beside > .hc-stack {
+  flex: 1 1 calc(280 * var(--sp));
+  justify-content: center;
+}
+
+.hc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, calc(240 * var(--sp))), 1fr));
+  align-items: start;
+  gap: calc(8 * var(--sp));
+}
+
+.hc-grid > * {
+  min-width: 0;
+}
+
+/* Sections that are lists have no box, so the distance has to part them. */
+.hc-grid:has(> .hc-section > .hc-list) {
+  gap: calc(16 * var(--sp));
+}
+
+.hc-grid .hc-section-title {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+  font-weight: 700;
+}
+
+.hc-grid > .hc-section:has(> .hc-list) > .hc-section-head {
+  margin-inline: var(--inset);
+}
+
+/* Parts side by side need an edge of their own. A list already has one. */
+.hc-grid > .hc-section:not(:has(> .hc-list)) {
+  --here: var(--md-sys-color-surface-container);
+  height: 100%;
+  padding: calc(16 * var(--sp));
+  border-radius: calc(16 * var(--sp));
+  background-color: var(--here);
+}
+
+.hc-divider {
+  width: 100%;
+  height: 1px;
+  margin: 0;
+  border: 0;
+  background-color: var(--md-sys-color-outline-variant);
+}
+
+/* Lists: the segmented one, round outside and nearly square between. */
+.hc-card .hc-list {
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--sp));
+  list-style: none;
+}
+
+.hc-item {
+  --here: var(--md-sys-color-surface-container);
+  min-width: 0;
+  border-radius: calc(16 * var(--sp));
+  background-color: var(--here);
+  color: var(--fg);
+  transition: border-radius var(--fast-spatial), background-color var(--effects), color var(--effects);
+}
+
+.hc-list > .hc-item {
+  border-radius: calc(4 * var(--sp));
+}
+
+.hc-list > .hc-item:has(> .hc-item-head :is(.hc-check:enabled, .hc-item-link)):hover {
+  border-radius: calc(12 * var(--sp));
+}
+
+.hc-list > :first-child {
+  border-start-start-radius: calc(16 * var(--sp));
+  border-start-end-radius: calc(16 * var(--sp));
+}
+
+.hc-list > :last-child {
+  border-end-start-radius: calc(16 * var(--sp));
+  border-end-end-radius: calc(16 * var(--sp));
+}
+
+/* The whole row is what is chosen: another color and another shape, not only a tick. */
+.hc-item:has(> .hc-item-head .hc-check:checked) {
+  --here: var(--md-sys-color-secondary-container);
+  --fg: var(--md-sys-color-on-secondary-container);
+  --fg-quiet: var(--md-sys-color-on-secondary-container);
+}
+
+.hc-list > .hc-item:has(> .hc-item-head .hc-check:checked),
+.hc-list > .hc-item:has(> .hc-item-head :is(.hc-check:enabled, .hc-item-link)):active {
+  border-radius: calc(16 * var(--sp));
+}
+
+.hc-list-other {
+  padding: calc(8 * var(--sp)) var(--inset);
+}
+
+.hc-item-head {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--sp));
+  min-height: calc(56 * var(--sp));
+  padding: calc(10 * var(--sp)) calc(16 * var(--sp));
+  border-radius: inherit;
+}
+
+.hc-item-head:has(.hc-item-sub) {
+  min-height: calc(72 * var(--sp));
+}
+
+/* From here on what leads and what ends the row belongs to its first line. */
+.hc-item[data-tall] > .hc-item-head {
+  align-items: flex-start;
+  min-height: 0;
+  padding-block: calc(12 * var(--sp));
+}
+
+.hc-item[data-tall] > .hc-item-head > :is(.hc-item-lead, .hc-item-open) {
+  height: calc(24 * var(--sp));
+  align-items: center;
+}
+
+.hc-item[data-tall] > .hc-item-head > .hc-target {
+  margin-block: calc(-8 * var(--sp));
+}
+
+label.hc-item-head:not(:has(:disabled)) {
+  cursor: pointer;
+}
+
+.hc-item-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hc-item-title {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+}
+
+.hc-item-sub {
+  color: var(--fg-quiet);
+}
+
+.hc-item-end {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex: 0 1 auto;
+  max-width: 40%;
+  text-align: end;
+}
+
+.hc-item[data-tall] > .hc-item-head > .hc-item-end {
+  padding-top: calc(2 * var(--sp));
+}
+
+.hc-item-end > .hc-badge {
+  align-self: flex-end;
+}
+
+/* Mine: Material has `label small` here. These are times and prices, which are read first. */
+.hc-item-meta {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-quiet);
+}
+
+.hc-item-lead,
+.hc-item-open {
+  display: flex;
+  color: var(--fg-quiet);
+}
+
+.hc-item-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+/* The whole head opens the page. */
+.hc-item-link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+
+.hc-card .hc-item-link:focus-visible {
+  outline: none;
+}
+
+.hc-item-head:has(.hc-item-link:focus-visible) {
+  outline: 3px solid var(--md-sys-color-secondary);
+  outline-offset: -3px;
+}
+
+.hc-item-more {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: calc(8 * var(--sp));
+  padding: 0 calc(16 * var(--sp)) calc(12 * var(--sp));
+}
+
+.hc-item-more > :not(.hc-btn, .hc-badge) {
+  width: 100%;
+}
+
+/* A supporting line goes on where the one above ended. */
+.hc-item-more > .hc-text-note:first-child {
+  margin-top: calc(-12 * var(--sp));
+}
+
+/* Below the text, not below the box or the icon. */
+.hc-item:has(> .hc-item-head > :is(.hc-target, .hc-item-lead)) > .hc-item-more {
+  padding-inline-start: calc(48 * var(--sp));
+}
+
+.hc-item-more .hc-item {
+  background-color: transparent;
+}
+
+.hc-item-more .hc-item-head {
+  min-height: 0;
+  padding: calc(2 * var(--sp)) 0;
+}
+
+.hc-item-more .hc-item-title {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+/* Where the only thing that can be done with a row stands at its end. The rest goes below both. */
+@container (min-width: 481px) {
+  .hc-list[data-ends="button"] > .hc-item:has(> .hc-item-more),
+  .hc-card-body > .hc-item:has(> .hc-item-more > .hc-btn:only-child) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .hc-list[data-ends="button"] > .hc-item > .hc-item-more,
+  .hc-card-body > .hc-item > .hc-item-more:has(> .hc-btn:only-child) {
+    display: contents;
+  }
+
+  .hc-list[data-ends="button"] > .hc-item > .hc-item-more > .hc-btn,
+  .hc-card-body > .hc-item > .hc-item-more > .hc-btn:only-child {
+    grid-area: 1 / 2;
+    align-self: center;
+    max-width: calc(240 * var(--sp));
+    margin-inline-end: calc(16 * var(--sp));
+  }
+
+  .hc-list[data-ends="button"] > .hc-item > .hc-item-more > :not(.hc-btn) {
+    grid-column: 1 / -1;
+    width: auto;
+    margin: calc(-8 * var(--sp)) calc(16 * var(--sp)) calc(8 * var(--sp));
+  }
+
+  .hc-list[data-ends="button"] > .hc-item:has(> .hc-item-head > :is(.hc-target, .hc-item-lead)) > .hc-item-more > :not(.hc-btn) {
+    margin-inline-start: calc(48 * var(--sp));
+  }
+}
+
+/* Buttons side by side have one height: the large one, or where that takes too much room, the usual one. */
+.hc-card-body .hc-row:has(> .hc-btn[data-tone="accent"]) > .hc-btn:not([data-link]) {
+  min-height: calc(56 * var(--sp));
+  padding-inline: calc(24 * var(--sp));
+  border-radius: calc(28 * var(--sp));
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+}
+
+@container (max-width: 480px) {
+  .hc-card-body .hc-row:has(> .hc-btn[data-tone="accent"]):has(> .hc-btn + .hc-btn) > .hc-btn {
+    min-height: calc(40 * var(--sp));
+    padding-inline: calc(16 * var(--sp));
+    border-radius: calc(20 * var(--sp));
+    font-size: inherit;
+    line-height: inherit;
+  }
+
+  /* Only the title shares its line with what ends the row. */
+  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  /* So its state goes below, to the texts. */
+  .hc-item[data-tall] > .hc-item-head > .hc-item-end:not([data-long]) {
+    display: contents;
+  }
+
+  .hc-item[data-tall] > .hc-item-head > .hc-item-end:not([data-long]) > .hc-item-meta {
+    padding-top: calc(2 * var(--sp));
+    max-width: 60%;
+  }
+
+  .hc-item[data-tall] > .hc-item-head > .hc-item-end:not([data-long]) > .hc-badge {
+    order: 2;
+    flex: 1 0 100%;
+  }
+
+  .hc-item[data-tall] > .hc-item-head:has(> :is(.hc-target, .hc-item-lead)) > .hc-item-end:not([data-long]) > .hc-badge {
+    padding-inline-start: calc(32 * var(--sp));
+  }
+
+  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) > .hc-item-main {
+    display: contents;
+  }
+
+  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) .hc-item-title {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])) .hc-item-sub {
+    order: 1;
+    flex: 1 0 100%;
+  }
+
+  .hc-item[data-tall] > .hc-item-head:has(> .hc-item-end:not([data-long])):has(> :is(.hc-target, .hc-item-lead)) .hc-item-sub {
+    padding-inline-start: calc(32 * var(--sp));
+  }
+
+  .hc-item-head:has(> .hc-item-end[data-long]) {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+
+  .hc-item-head > .hc-item-end[data-long] {
+    order: 1;
+    flex: 1 0 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    column-gap: calc(12 * var(--sp));
+    max-width: 100%;
+    text-align: start;
+  }
+
+  .hc-item-head:has(> :is(.hc-target, .hc-item-lead)) > .hc-item-end[data-long] {
+    padding-inline-start: calc(32 * var(--sp));
+  }
+
+  .hc-item-head:has(> .hc-target):has(> .hc-item-lead) > .hc-item-end[data-long] {
+    padding-inline-start: calc(64 * var(--sp));
+  }
+}
+
+/* Tones */
+.hc-tone-mark {
+  display: inline-flex;
+  vertical-align: -0.2em;
+  margin-inline-end: calc(6 * var(--sp));
+}
+
+.hc-tone-mark .hc-icon {
+  width: calc(16 * var(--sp));
+  height: calc(16 * var(--sp));
+  stroke-width: 2.1;
+}
+
+/* Not inherited: a plain badge in a row that is a warning is a plain badge. */
+.hc-card :is(.hc-badge, .hc-btn, .hc-text, .hc-item):not([data-tone]) { --tone: initial; --box: initial; --on-box: initial; }
+.hc-card [data-tone="accent"] { --tone: var(--md-sys-color-primary); --box: var(--md-sys-color-primary-container); --on-box: var(--md-sys-color-on-primary-container); }
+.hc-card [data-tone="good"] { --tone: var(--md-sys-color-success); --box: var(--md-sys-color-success-container); --on-box: var(--md-sys-color-on-success-container); }
+.hc-card [data-tone="warn"] { --tone: var(--md-sys-color-warning); --box: var(--md-sys-color-warning-container); --on-box: var(--md-sys-color-on-warning-container); }
+.hc-card [data-tone="bad"] { --tone: var(--md-sys-color-error); --box: var(--md-sys-color-error-container); --on-box: var(--md-sys-color-on-error-container); }
+
+.hc-item[data-tone] > .hc-item-head > .hc-item-lead,
+.hc-item[data-tone] > .hc-item-head > .hc-item-main > .hc-item-title,
+.hc-text[data-tone] {
+  color: var(--tone);
+}
+
+.hc-item[data-tone]:has(> .hc-item-head .hc-check:checked) > .hc-item-head :is(.hc-item-lead, .hc-item-title) {
+  color: var(--fg);
+}
+
+.hc-item[data-tone="accent"] > .hc-item-head .hc-item-title {
+  font-weight: 700;
+}
+
+/* One that stands alone in the card, not in a list: the thing to look at first. */
+.hc-card-body > .hc-item[data-tone]:not(:has(> .hc-item-head > .hc-target)) {
+  --here: var(--box);
+  --fg: var(--on-box);
+  --fg-quiet: var(--on-box);
+  --tone: var(--on-box);
+}
+
+.hc-card-body > .hc-item[data-tone] > .hc-item-more .hc-text {
+  color: inherit;
+}
+
+.hc-card-body > .hc-item[data-tone] .hc-item-title {
+  font-weight: 700;
+}
+
+/* A sentence in it is what the block is for, and the title only names it. */
+.hc-card-body > .hc-item[data-tone]:has(> .hc-item-more > .hc-text-lead) .hc-item-title {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.hc-card-body > .hc-item[data-tone]:has(> .hc-item-more > .hc-text-lead) > .hc-item-head {
+  min-height: 0;
+  padding-block: calc(16 * var(--sp)) calc(4 * var(--sp));
+}
+
+.hc-card-body > .hc-item[data-tone]:has(> .hc-item-more > .hc-text-lead) > .hc-item-more {
+  padding-bottom: calc(16 * var(--sp));
+}
+
+.hc-card-body > .hc-item[data-tone] .hc-text-lead {
+  font-size: calc(22 * var(--sp));
+  line-height: calc(28 / 22);
+}
+
+@container (max-width: 480px) {
+  .hc-card-body > .hc-item[data-tone] .hc-text-lead {
+    font-size: calc(16 * var(--sp));
+    line-height: 1.5;
+    font-weight: 700;
+  }
+}
+
+/* Text */
+.hc-text {
+  white-space: pre-line;
+}
+
+.hc-text-lead {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+  font-weight: 500;
+}
+
+.hc-text-note:not([data-tone]) {
+  color: var(--fg-quiet);
+}
+
+.hc-card .hc-text-quote {
+  padding-inline-start: calc(12 * var(--sp));
+  border-inline-start: 3px solid var(--tone, var(--md-sys-color-outline));
+  font-style: italic;
+}
+
+.hc-count {
+  align-self: flex-start;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-quiet);
+}
+
+.hc-section-head > .hc-count {
+  align-self: baseline;
+}
+
+/* A state in a word or two. Material's badge is a dot or a number on an icon, so this is a label. */
+.hc-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: calc(4 * var(--sp));
+  max-width: 100%;
+  color: var(--tone, var(--fg-quiet));
+  font-weight: 500;
+}
+
+/* The colors of the tones are readable up to `surface-container`, so not on a row that is chosen. */
+.hc-item:has(> .hc-item-head .hc-check:checked) .hc-badge[data-tone] {
+  color: color-mix(in srgb, var(--tone) 45%, var(--fg));
+}
+
+.hc-badge .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+}
+
+.hc-badge .hc-tone-mark {
+  display: none;
+}
+
+/* Buttons */
+.hc-btn {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  justify-content: center;
+  gap: calc(8 * var(--sp));
+  max-width: 100%;
+  min-height: calc(40 * var(--sp));
+  padding: calc(6 * var(--sp)) calc(16 * var(--sp));
+  border: 1px solid transparent;
+  border-radius: calc(20 * var(--sp));
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font-weight: 500;
+  letter-spacing: 0.007em;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: border-radius var(--fast-spatial), background-color var(--effects);
+}
+
+.hc-card .hc-btn {
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.hc-card .hc-btn[data-tone] {
+  background-color: var(--box);
+  color: var(--on-box);
+}
+
+.hc-card .hc-btn[data-tone="accent"] {
+  background-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+/* Another page is never what a card is for. */
+.hc-card .hc-btn[data-link]:not([data-tone]) {
+  padding-inline: calc(12 * var(--sp));
+  background-color: transparent;
+  color: var(--md-sys-color-primary);
+}
+
+/* Medium: the one thing that the card asks for. */
+.hc-card :not(.hc-item-more, .hc-item-more *) > .hc-btn[data-tone="accent"] {
+  min-height: calc(56 * var(--sp));
+  padding-inline: calc(24 * var(--sp));
+  border-radius: calc(28 * var(--sp));
+  font-size: calc(16 * var(--sp));
+  line-height: 1.5;
+}
+
+.hc-card-body .hc-row:has(> .hc-btn[data-tone="accent"]) > .hc-btn:not([data-link]):active,
+.hc-card :not(.hc-item-more, .hc-item-more *) > .hc-btn[data-tone="accent"]:active {
+  border-radius: calc(12 * var(--sp));
+}
+
+.hc-btn .hc-tone-mark {
+  margin: 0;
+}
+
+.hc-btn:active,
+.hc-icon-btn:active {
+  border-radius: calc(8 * var(--sp));
+}
+
+/* Extra small, where a row has actions of its own. The first is the likely one, the rest is text. */
+.hc-item .hc-btn {
+  min-height: calc(32 * var(--sp));
+  padding: calc(4 * var(--sp)) calc(12 * var(--sp));
+  border-radius: calc(16 * var(--sp));
+}
+
+.hc-card .hc-item .hc-btn:not([data-tone], :disabled) {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.hc-card .hc-item .hc-btn ~ .hc-btn:not([data-tone], :disabled) {
+  background-color: transparent;
+  color: var(--fg);
+}
+
+/* On a surface that has a color already. */
+.hc-card :is(.hc-item:has(> .hc-item-head .hc-check:checked), .hc-card-body > .hc-item[data-tone])
+  .hc-btn:not([data-tone], :disabled, .hc-btn ~ *) {
+  background-color: color-mix(in srgb, var(--fg) 12%, transparent);
+  color: var(--fg);
+}
+
+.hc-item .hc-btn:active {
+  border-radius: calc(8 * var(--sp));
+}
+
+.hc-item .hc-btn .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+}
+
+.hc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: calc(40 * var(--sp));
+  height: calc(40 * var(--sp));
+  padding: 0;
+  border: 0;
+  border-radius: calc(20 * var(--sp));
+  background-color: transparent;
+  cursor: pointer;
+  transition: border-radius var(--fast-spatial);
+}
+
+.hc-card .hc-icon-btn {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-card .hc-btn:disabled {
+  border-color: transparent;
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
+  color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent);
+  cursor: default;
+}
+
+.hc-card .hc-icon-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* Checkbox */
+.hc-target {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: calc(40 * var(--sp));
+  height: calc(40 * var(--sp));
+  /* The target is larger than what it takes up in the row. */
+  margin: calc(-11 * var(--sp)) calc(-10 * var(--sp));
+  border-radius: 50%;
+}
+
+.hc-check {
+  appearance: none;
+  position: relative;
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+  border: 2px solid var(--md-sys-color-on-surface-variant);
+  border-radius: calc(2 * var(--sp));
+  background-color: transparent;
+  cursor: inherit;
+  transition: background-color var(--effects), border-color var(--effects);
+}
+
+.hc-check::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: var(--md-sys-color-on-primary);
+  clip-path: polygon(8% 52%, 20% 40%, 40% 60%, 80% 18%, 92% 30%, 40% 84%);
+  transform: scale(0);
+  transition: transform var(--fast-spatial);
+}
+
+.hc-check:checked {
+  border-color: var(--md-sys-color-primary);
+  background-color: var(--md-sys-color-primary);
+}
+
+.hc-check:checked::before {
+  transform: scale(1);
+}
+
+/* Switch */
+.hc-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(16 * var(--sp));
+  min-height: calc(40 * var(--sp));
+}
+
+.hc-toggle:not(:has(:disabled)) {
+  cursor: pointer;
+}
+
+.hc-switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: calc(52 * var(--sp));
+  height: calc(32 * var(--sp));
+  border: 2px solid var(--md-sys-color-outline);
+  border-radius: calc(16 * var(--sp));
+  background-color: var(--md-sys-color-surface-container-highest);
+  cursor: inherit;
+  transition: background-color var(--effects), border-color var(--effects);
+}
+
+.hc-switch::before {
+  --size: 16;
+  --center: 16;
+  content: "";
+  position: absolute;
+  top: 50%;
+  inset-inline-start: calc((var(--center) - var(--size) / 2) * var(--sp) - 2px);
+  width: calc(var(--size) * var(--sp));
+  height: calc(var(--size) * var(--sp));
+  border-radius: 50%;
+  background-color: var(--md-sys-color-outline);
+  transform: translateY(-50%);
+  transition: inset-inline-start var(--fast-spatial), width var(--fast-spatial),
+    height var(--fast-spatial), background-color var(--effects);
+}
+
+.hc-switch:checked {
+  border-color: var(--md-sys-color-primary);
+  background-color: var(--md-sys-color-primary);
+}
+
+.hc-switch:checked::before {
+  --size: 24;
+  --center: 36;
+  background-color: var(--md-sys-color-on-primary);
+}
+
+.hc-toggle:active > .hc-switch:enabled::before {
+  --size: 28;
+}
+
+/* Slider: two tracks, and between them the handle of the real input. */
+.hc-slider-head {
+  display: flex;
+  justify-content: space-between;
+  gap: calc(12 * var(--sp));
+}
+
+.hc-slider-value {
+  flex: none;
+  max-width: 50%;
+  text-align: end;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.hc-slider-box {
+  --handle: calc(4 * var(--sp));
+  --from-start: calc(var(--at) * (100% - var(--handle)));
+  position: relative;
+  height: calc(44 * var(--sp));
+}
+
+.hc-track {
+  position: absolute;
+  top: calc(14 * var(--sp));
+  height: calc(16 * var(--sp));
+  pointer-events: none;
+}
+
+.hc-track-on {
+  inset-inline-start: 0;
+  width: max(0px, calc(var(--from-start) - 6 * var(--sp)));
+  border-start-start-radius: calc(8 * var(--sp));
+  border-end-start-radius: calc(8 * var(--sp));
+  border-start-end-radius: calc(2 * var(--sp));
+  border-end-end-radius: calc(2 * var(--sp));
+  background-color: var(--md-sys-color-primary);
+}
+
+.hc-track-off {
+  inset-inline-end: 0;
+  width: max(0px, calc(100% - var(--from-start) - 10 * var(--sp)));
+  border-start-start-radius: calc(2 * var(--sp));
+  border-end-start-radius: calc(2 * var(--sp));
+  border-start-end-radius: calc(8 * var(--sp));
+  border-end-end-radius: calc(8 * var(--sp));
+  background-color: var(--md-sys-color-secondary-container);
+  overflow: hidden;
+}
+
+/* The stop at the end of the track. */
+.hc-track-off::after {
+  content: "";
+  position: absolute;
+  top: calc(6 * var(--sp));
+  inset-inline-end: calc(6 * var(--sp));
+  width: calc(4 * var(--sp));
+  height: calc(4 * var(--sp));
+  border-radius: 50%;
+  background-color: var(--md-sys-color-on-secondary-container);
+}
+
+.hc-card .hc-range {
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.hc-range::-webkit-slider-runnable-track {
+  height: 100%;
+  background: none;
+}
+
+.hc-range::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--handle);
+  height: calc(44 * var(--sp));
+  border: 0;
+  border-radius: calc(2 * var(--sp));
+  background-color: var(--md-sys-color-primary);
+  box-shadow: none;
+  transition: transform var(--fast-spatial);
+}
+
+.hc-range:active::-webkit-slider-thumb {
+  transform: scaleX(0.5);
+}
+
+.hc-range:focus-visible {
+  outline: none;
+}
+
+.hc-range:focus-visible::-webkit-slider-thumb {
+  outline: 3px solid var(--md-sys-color-secondary);
+  outline-offset: 2px;
+}
+
+.hc-range:disabled {
+  cursor: default;
+}
+
+/* Choice: joined buttons, or chips where they do not fit side by side. */
+.hc-choice {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--sp));
+  min-width: 0;
+}
+
+.hc-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(8 * var(--sp));
+  min-width: 0;
+}
+
+.hc-options[data-long] {
+  max-height: calc(240 * var(--sp));
+  /* Room for a focus ring, without standing further in than the label above. */
+  margin-inline-start: calc(-6 * var(--sp));
+  padding: calc(6 * var(--sp));
+  overflow-y: auto;
+}
+
+.hc-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(6 * var(--sp));
+  max-width: 100%;
+  min-height: calc(32 * var(--sp));
+  padding: calc(4 * var(--sp)) calc(14 * var(--sp));
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: calc(12 * var(--sp));
+  color: var(--md-sys-color-on-surface-variant);
+  font-weight: 500;
+  text-align: start;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: border-radius var(--fast-spatial), background-color var(--effects),
+    color var(--effects), border-color var(--effects);
+}
+
+.hc-option:not(:has(:disabled)) {
+  cursor: pointer;
+}
+
+.hc-option-check {
+  display: none;
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+}
+
+.hc-option:has(:checked) > .hc-option-check {
+  display: block;
+}
+
+.hc-option:has(:checked) {
+  border-radius: calc(16 * var(--sp));
+  border-color: transparent;
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.hc-options[data-look="joined"] {
+  flex-wrap: nowrap;
+  gap: calc(2 * var(--sp));
+}
+
+.hc-options[data-look="joined"] > .hc-option {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: calc(40 * var(--sp));
+  padding-inline: calc(8 * var(--sp));
+  border-color: transparent;
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.hc-options[data-look="joined"] > .hc-option:first-child {
+  border-start-start-radius: calc(20 * var(--sp));
+  border-end-start-radius: calc(20 * var(--sp));
+}
+
+.hc-options[data-look="joined"] > .hc-option:last-child {
+  border-start-end-radius: calc(20 * var(--sp));
+  border-end-end-radius: calc(20 * var(--sp));
+}
+
+.hc-options[data-look="joined"] > .hc-option:has(:checked) {
+  border-radius: calc(20 * var(--sp));
+  background-color: var(--md-sys-color-secondary);
+  color: var(--md-sys-color-on-secondary);
+}
+
+/* Text field */
+.hc-field {
+  position: relative;
+  /* Half of its label stands above the line. */
+  margin-top: calc(6 * var(--sp));
+}
+
+.hc-card .hc-input {
+  width: 100%;
+  height: calc(56 * var(--sp));
+  padding: 0 calc(16 * var(--sp));
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: calc(4 * var(--sp));
+  outline: none;
+  background-color: transparent;
+  font-size: calc(16 * var(--sp));
+  color: var(--md-sys-color-on-surface);
+  caret-color: var(--md-sys-color-primary);
+}
+
+.hc-input::placeholder {
+  color: transparent;
+}
+
+.hc-field:has(> .hc-icon-btn) > .hc-input {
+  padding-inline-end: calc(56 * var(--sp));
+}
+
+.hc-field > .hc-icon-btn {
+  position: absolute;
+  bottom: calc(8 * var(--sp));
+  inset-inline-end: calc(8 * var(--sp));
+}
+
+.hc-input:enabled:hover {
+  border-color: var(--md-sys-color-on-surface);
+}
+
+.hc-input:enabled:focus {
+  border: 2px solid var(--md-sys-color-primary);
+  padding-inline-start: calc(16 * var(--sp) - 1px);
+}
+
+.hc-field-label {
+  position: absolute;
+  top: calc(28 * var(--sp));
+  inset-inline-start: calc(12 * var(--sp));
+  max-width: calc(100% - 72 * var(--sp));
+  padding: 0 calc(4 * var(--sp));
+  overflow: hidden;
+  background-color: var(--here);
+  color: var(--md-sys-color-on-surface-variant);
+  line-height: calc(20 / 14);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: top var(--fast-spatial), font-size var(--fast-spatial), color var(--effects);
+}
+
+.hc-input:is(:focus, :not(:placeholder-shown)) + .hc-field-label {
+  top: 0;
+  max-width: calc(100% - 24 * var(--sp));
+  font-size: calc(12 * var(--sp));
+}
+
+.hc-input:focus + .hc-field-label {
+  color: var(--md-sys-color-primary);
+}
+
+/* A label that does not fit on the line stands above the field, in full. */
+.hc-field[data-long] {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: calc(6 * var(--sp));
+}
+
+.hc-field[data-long] > .hc-field-label {
+  position: static;
+  max-width: none;
+  padding: 0;
+  font-size: inherit;
+  white-space: normal;
+  transform: none;
+}
+
+/* The colors of code were chosen for the page. On a changed line these three miss 4.5:1. */
+.hc-code .tk-op {
+  color: color-mix(in srgb, var(--tk-op) 86%, var(--md-sys-color-on-surface));
+}
+
+.hc-code .tk-entity {
+  color: color-mix(in srgb, var(--tk-entity) 86%, var(--md-sys-color-on-surface));
+}
+
+.hc-code .tk-num {
+  color: color-mix(in srgb, var(--tk-num) 86%, var(--md-sys-color-on-surface));
+}
+
+/* Progress */
+.hc-progress {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8 * var(--sp));
+}
+
+.hc-progress-label {
+  color: var(--fg-quiet);
+}
+
+.hc-progress-bar {
+  position: relative;
+  height: calc(4 * var(--sp));
+}
+
+.hc-progress-on,
+.hc-progress-off {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-radius: calc(2 * var(--sp));
+}
+
+.hc-progress-on {
+  inset-inline-start: 0;
+  width: calc(var(--at) * 100%);
+  background-color: var(--md-sys-color-primary);
+  transition: width var(--spatial);
+}
+
+.hc-progress-off {
+  inset-inline-end: 0;
+  width: max(0px, calc((1 - var(--at)) * 100% - 4 * var(--sp)));
+  background-color: var(--md-sys-color-secondary-container);
+}
+
+.hc-progress-off::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 0;
+  width: calc(4 * var(--sp));
+  height: 100%;
+  border-radius: 50%;
+  background-color: var(--md-sys-color-primary);
+}
+
+.hc-progress-bar[data-full] > .hc-progress-off {
+  display: none;
+}
+
+/* Disclosure */
+.hc-disclosure {
+  min-width: 0;
+}
+
+.hc-summary {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--sp));
+  min-height: calc(40 * var(--sp));
+  margin-inline: calc(-8 * var(--sp));
+  padding: calc(6 * var(--sp)) calc(8 * var(--sp));
+  border-radius: calc(12 * var(--sp));
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.hc-summary::-webkit-details-marker {
+  display: none;
+}
+
+.hc-chevron {
+  color: var(--fg-quiet);
+  transform: rotate(-90deg);
+  transition: transform var(--fast-spatial);
+}
+
+.hc-card:dir(rtl) .hc-disclosure:not([open]) > .hc-summary > .hc-chevron {
+  transform: rotate(90deg);
+}
+
+.hc-card .hc-disclosure[open] > .hc-summary > .hc-chevron {
+  transform: none;
+}
+
+.hc-disclosure-body {
+  gap: calc(8 * var(--sp));
+  padding-block: calc(4 * var(--sp));
+}
+
+/* A transition, not an animation: what is open when it is drawn has to be there at once. */
+.hc-disclosure::details-content {
+  opacity: 0;
+  transition: opacity var(--effects);
+}
+
+.hc-disclosure[open]::details-content {
+  opacity: 1;
+}
+
+/* Image */
+.hc-image {
+  overflow: hidden;
+  width: 100%;
+  max-width: calc(240 * var(--sp));
+  aspect-ratio: 1;
+  border-radius: calc(16 * var(--sp));
+  background-color: var(--md-sys-color-surface-container-highest);
+}
+
+.hc-image[data-aspect="wide"] {
+  max-width: none;
+  max-height: calc(280 * var(--sp));
+  aspect-ratio: 16 / 9;
+}
+
+.hc-image[data-aspect="tall"] {
+  aspect-ratio: 3 / 4;
+}
+
+.hc-image > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.hc-image[data-missing] {
+  display: flex;
+  max-width: none;
+  aspect-ratio: auto;
+  padding: calc(12 * var(--sp)) calc(16 * var(--sp));
+}
+
+.hc-image-alt {
+  color: var(--md-sys-color-on-surface);
+}
+
+@container (max-width: 480px) {
+  .hc-card[data-look="hero"] .hc-image {
+    width: 100%;
+    max-width: none;
+  }
+
+  .hc-card[data-look="hero"] .hc-section-title {
+    font-size: calc(24 * var(--sp));
+    line-height: calc(32 / 24);
+    font-weight: 500;
+  }
+}
+
+/* Code: the tokens are made for paper, so the background is the one closest to it. */
+.hc-card .hc-code {
+  max-height: calc(480 * var(--sp));
+  margin: 0;
+  padding: calc(12 * var(--sp));
+  overflow: auto;
+  border-radius: calc(16 * var(--sp));
+  background-color: var(--md-sys-color-surface-container-lowest);
+  color: var(--tk-fg);
+  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
+  font-size: calc(12 * var(--sp));
+  line-height: 1.5;
+  /* A line that runs out of sight could hide what is about to be approved. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+/* Inside = outside - padding, which leaves the smallest corner. */
+.hc-card .hc-item .hc-code {
+  border-radius: calc(4 * var(--sp));
+}
+
+.hc-card .hc-diff {
+  padding-inline: 0;
+}
+
+.hc-card .hc-item .hc-diff {
+  padding-block: 0;
+}
+
+.hc-item .hc-diff-line {
+  padding-block: calc(4 * var(--sp));
+}
+
+.hc-diff-line {
+  display: block;
+  position: relative;
+  min-height: 1.5em;
+  padding-inline: calc(28 * var(--sp)) calc(12 * var(--sp));
+  text-decoration: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+ins.hc-diff-line {
+  background-color: color-mix(in srgb, var(--md-sys-color-success-container) 40%, transparent);
+}
+
+del.hc-diff-line {
+  background-color: color-mix(in srgb, var(--md-sys-color-error-container) 40%, transparent);
+}
+
+.hc-diff-line::before {
+  position: absolute;
+  inset-inline-start: calc(10 * var(--sp));
+  font-weight: 700;
+}
+
+ins.hc-diff-line::before {
+  content: "+";
+  color: var(--md-sys-color-on-success-container);
+}
+
+del.hc-diff-line::before {
+  content: "\2212";
+  color: var(--md-sys-color-on-error-container);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hc-card,
+  .hc-card *,
+  .hc-card *::before,
+  .hc-card *::after,
+  .hc-card ::-webkit-slider-thumb {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+@media print {
+  .hc-card {
+    break-inside: avoid;
+  }
+
+  .hc-card :is(.hc-btn, .hc-icon-btn) {
+    display: none;
+  }
+
+  .hc-card .hc-code {
+    max-height: none;
+  }
 }
 
 /* ==========================================================================

@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod loader;
 pub mod palette;
+pub mod segments;
 pub mod stream;
 
 use std::collections::BTreeMap;
@@ -814,6 +815,7 @@ pub struct LiveCompletedTurnInput<'a> {
     pub hide_prompt: bool,
     pub markdown: &'a str,
     pub html: &'a str,
+    pub segments: Option<&'a [segments::AnswerSegment]>,
     pub widgets: &'a [WidgetSpec],
     pub denied: &'a [String],
     pub profile: Option<&'a str>,
@@ -822,6 +824,7 @@ pub struct LiveCompletedTurnInput<'a> {
     pub duration_ms: u64,
     pub created_at: &'a str,
     pub drop_cap: bool,
+    pub is_morning_brief: bool,
     pub activated_day_plan_dates: &'a [String],
 }
 
@@ -912,12 +915,13 @@ pub fn build_live_completed_turn(
         tool_icons: Vec::new(),
         markdown: input.markdown.to_string(),
         html: input.html.to_string(),
-        is_morning_brief: false,
+        segments: input.segments.map(<[_]>::to_vec),
+        is_morning_brief: input.is_morning_brief,
         drop_cap_hint: input.drop_cap,
         hidden: false,
     };
 
-    let event = json!({
+    let mut event = json!({
         "type": "stream_done",
         "id": input.id,
         "turnId": input.id,
@@ -933,9 +937,12 @@ pub fn build_live_completed_turn(
         "statusNotes": input.status_notes,
         "badge": badge,
         "durationMs": input.duration_ms,
+        "wordCount": word_count,
+        "isMorningBrief": input.is_morning_brief,
         "createdAt": input.created_at,
         "activatedDayPlanDates": input.activated_day_plan_dates,
     });
+    segments::insert_into(&mut event, input.segments);
 
     (viewer_turn, event)
 }
@@ -1406,6 +1413,18 @@ pub fn format_day_plan_confirm_prompt(payload: &Value, now_local: (&str, u32, u3
 Shell HTML, Assets, Local Images, Profiles & Memory Snapshot Helpers
 -------------------------------------------------------------------------- */
 
+/// The colors of a wallpaper, for the `style` of the page's root element.
+pub fn palette_style(p: &palette::WallpaperPalette) -> String {
+    let mut style = format!(
+        "--primary-color: {}; --secondary-color: {}; --on-primary-color: {};",
+        p.primary_rgb, p.secondary_rgb, p.on_primary_hex
+    );
+    for (name, value) in p.material_roles() {
+        style.push_str(&format!(" {name}: {value};"));
+    }
+    style
+}
+
 pub fn build_shell_html(
     boot_json: &str,
     theme_attr: &str,
@@ -1443,10 +1462,7 @@ pub fn build_shell_html_with_nonce(
     let glass_attr = if glass { " data-glass" } else { "" };
     let sys_dark_attr = if system_dark { "true" } else { "false" };
     let style_attr = match palette {
-        Some(p) => format!(
-            " style=\"--primary-color: {}; --secondary-color: {}; --on-primary-color: {};\"",
-            p.primary_rgb, p.secondary_rgb, p.on_primary_hex
-        ),
+        Some(p) => format!(" style=\"{}\"", palette_style(p)),
         None => String::new(),
     };
     // Strict CSP: disallow arbitrary inline scripts and network exfiltration in
@@ -1970,6 +1986,25 @@ mod tests {
         assert!(html.contains("script-src 'self' hc://app 'nonce-0123456789abcdef'"));
         assert!(html.contains("data-resolved-theme=\"dark\" data-glass"));
         assert!(html.contains("<title>Hey Computer</title>"));
+        // Without a palette the stylesheet decides.
+        assert!(!html.contains(" style=\""));
+
+        let pal =
+            palette::parse_palette_json(r##"{"primary_hex":"#597805","secondary_hex":"#d89d3f"}"##)
+                .expect("a palette");
+        let html = build_shell_html("{}", "auto", "dark", true, Some(&pal), true);
+        let style = html
+            .split_once(" style=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .expect("the style of <html>")
+            .0;
+        let mut expected =
+            "--primary-color: 89, 120, 5; --secondary-color: 216, 157, 63; --on-primary-color: #FFFCF0;"
+                .to_string();
+        for (name, value) in pal.material_roles() {
+            expected.push_str(&format!(" {name}: {value};"));
+        }
+        assert_eq!(style, expected);
         assert!(html.contains(r#"<script type="application/json" id="hc-copy">"#));
 
         let mut feed = loader::ViewerHistoryFeed {
@@ -2052,6 +2087,7 @@ mod tests {
             hide_prompt: false,
             markdown: "World",
             html: "<p>World</p>",
+            segments: None,
             widgets: &[],
             denied: &[],
             profile: Some("fast"),
@@ -2060,8 +2096,13 @@ mod tests {
             duration_ms: 120,
             created_at: "2026-12-21 12:00",
             drop_cap: false,
+            is_morning_brief: true,
             activated_day_plan_dates: &[],
         });
+        assert!(turn.is_morning_brief);
+        assert_eq!(ev["isMorningBrief"], true);
+        assert_eq!(ev["wordCount"], 1);
+        assert!(ev.get("segments").is_none());
         assert_eq!(turn.turn_id, Some(42));
         assert_eq!(turn.badge, "fast");
         assert_eq!(ev["type"], "stream_done");

@@ -1,0 +1,17 @@
+{
+  "about": "Only the daemon's own cards have host actions. A tree cannot ask for one, whatever id it names.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "approve",
+        "label": "Approve",
+        "action": {
+          "type": "host",
+          "id": "memory.approve"
+        }
+      }
+    ]
+  },
+  "reason": "children[0].action: \"host\" actions exist only in cards that Hey Computer builds itself; a card you write can use prompt, compose, url and submit"
+}

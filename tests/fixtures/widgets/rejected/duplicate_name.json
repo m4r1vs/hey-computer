@@ -1,0 +1,27 @@
+{
+  "about": "Every name is used once in a card.",
+  "tree": {
+    "children": [
+      {
+        "type": "toggle",
+        "name": "notify",
+        "label": "Notify"
+      },
+      {
+        "type": "section",
+        "children": [
+          {
+            "type": "button",
+            "name": "notify",
+            "label": "Notify",
+            "action": {
+              "type": "prompt",
+              "text": "Notify me"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "reason": "children[1].children[0].name: \"notify\" is used twice; every name is used once in a card"
+}

@@ -1,0 +1,27 @@
+{
+  "about": "A name is one to three segments of a-z, 0-9 and _.",
+  "tree": {
+    "children": [
+      {
+        "type": "toggle",
+        "name": "Lights On",
+        "label": "On"
+      },
+      {
+        "type": "toggle",
+        "name": "a.b.c.d",
+        "label": "On"
+      },
+      {
+        "type": "toggle",
+        "name": "room..on",
+        "label": "On"
+      },
+      {
+        "type": "toggle",
+        "label": "On"
+      }
+    ]
+  },
+  "reason": "children[0].name: \"Lights On\" is not a name: at most 3 segments of a-z, 0-9 and \"_\" (each at most 24 characters), joined by \".\"\nchildren[1].name: \"a.b.c.d\" is not a name: at most 3 segments of a-z, 0-9 and \"_\" (each at most 24 characters), joined by \".\"\nchildren[2].name: \"room..on\" is not a name: at most 3 segments of a-z, 0-9 and \"_\" (each at most 24 characters), joined by \".\"\nchildren[3]: needs \"name\": what tells this control apart, like \"size\" or \"task.2\""
+}

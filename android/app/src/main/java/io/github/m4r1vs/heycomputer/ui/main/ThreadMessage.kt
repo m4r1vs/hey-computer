@@ -1,8 +1,8 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
+import io.github.m4r1vs.heycomputer.data.NO_CONNECTION
 import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
-import io.github.m4r1vs.heycomputer.ui.composer.NO_CONNECTION
 
 /** What a message does that is sent in an open thread. */
 internal sealed interface ThreadMessage {

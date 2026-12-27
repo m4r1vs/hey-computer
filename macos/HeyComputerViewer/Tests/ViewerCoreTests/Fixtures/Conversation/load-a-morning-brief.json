@@ -1,0 +1,34 @@
+{
+  "events": [
+    {"type": "thread_loaded", "thread": {"id": "thread-90", "title": "Morning Brief", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": true, "turns": [
+      {"id": "90", "turnId": 90, "conversationId": 90, "prompt": "Write the morning brief.", "hidePrompt": true, "badge": "default", "profile": "", "lane": "thread", "origin": "schedule", "status": "completed", "createdAt": "2026-03-02 09:14", "wordCount": 2, "markdown": "Good morning.", "html": "<p>Good morning.</p>", "scheduleId": 1, "scheduleName": "morning-brief", "isMorningBrief": true, "dropCapHint": true}
+    ]}, "activatedDayPlanDates": [], "activeTurnId": 90}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 90,
+          "createdAt": "2026-03-02 09:14",
+          "dropCap": true,
+          "html": "<p>Good morning.</p>",
+          "id": "90",
+          "markdown": "Good morning.",
+          "morningBrief": true,
+          "origin": "schedule",
+          "status": "completed",
+          "turnId": 90,
+          "wordCount": 2
+        }
+      }
+    ],
+    "thread": {
+      "badge": "default",
+      "createdAt": "2026-03-02 09:14",
+      "dropCap": true,
+      "id": "thread-90",
+      "title": "Morning Brief"
+    }
+  }
+}

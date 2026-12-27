@@ -93,7 +93,7 @@ device keeps its name until it is deleted in the dashboard; its certificate gets
 
 | Route | Use | Notes |
 | :--- | :--- | :--- |
-| `POST /v1/rpc` | One result | Returns the **last** `Reply` as one object. Refuses `ask` with `stream: true`, `attach`, `read_aloud`, `notify_hold` (`400`). |
+| `POST /v1/rpc` | One result | Returns the **last** `Reply` as one object. Refuses `ask` with `stream: true`, `attach`, `widget_action`, `read_aloud`, `notify_hold` (`400`). |
 | `POST /v1/rpc/ndjson` | One streaming request | `application/x-ndjson`, one `Reply` per line; the body ends when the request finishes. |
 | `GET /v1/ws` | Many requests per connection | Frame protocol below. |
 
@@ -120,6 +120,10 @@ unknown properties and treat unknown `type`/`op` values as opaque.
 - `accepted.id` is the **turn** id; the conversation id is in `answer`, `question`,
   `thread_snapshot` and `history_feed`. `reply_to: <id>` continues a conversation; `new: true`
   forces a new one.
+- `progress` with `taken {turn_id, as}`: turn `turn_id`, which was running, took this follow-up in,
+  as the `answer` to its question or `absorbed` from its inbox (read any other word as `absorbed`).
+  It comes once, and before any text: the rest of the stream, to its `answer` or `failed`, repeats
+  what the streams of `turn_id` say.
 - `reset {id}`: discard the chunks and widgets streamed so far for that turn.
 - `question`: answer with `answer_question {conversation_id, answer}`; then `question_cleared`.
 - A cancelled turn ends with `failed` reason `cancelled`; a server shutdown with `agent_down`.
@@ -143,7 +147,8 @@ running, queued or `needs_attention` turns; finished results come from `turn_get
 
 **Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
 oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
-of the first turn received. Without `limit` it returns all.
+of the first turn received. Without `limit` it returns all. A reply whose turns would be longer than
+16 MiB of JSON has fewer of them and `has_more`, also without `limit`, and always at least one.
 
 **Keep-alive.** Turns can be silent for minutes, so no short read timeouts on streams. `/v1/ws` answers
 `ping {ts_ms}` with `pong`, and WebSocket pings as every endpoint does. The server sends WebSocket
@@ -252,6 +257,22 @@ a detached stream; `src/server/routing.rs`):
 **Untyped fields** (any JSON): `ReplyCodingResult.payload`, `ReplyPhoneResult.data`,
 `NodeRpcResultPhoneJson.data`, `RequestCodingAnswer.answers`, `NodeRpcCodingAnswer.answers`,
 `CodingPendingQuestion.requested_schema`, `WidgetSpec.data` (per `kind`), `AuditEvent.meta`.
+
+**Cards**: draw `WidgetSpec.view` (a `Card`), not `data`. An older daemon sends none: show the title.
+A newer one may send elements, actions, icons and tones that the schema does not name: draw the
+children of an unknown element, disable a control with an unknown action, and decode `view` apart from
+the reply, so that a tree you cannot read costs one card. `tests/fixtures/widgets` has examples.
+
+**Using a card**: a control whose action is `host` or `submit` is `widget_action {turn_id, widget_id,
+rev, control, values, action_id}`. `rev` is the `WidgetSpec.rev` of the card you show, `values` holds
+every input of the card, and `action_id` (8 to 64 of `A-Za-z0-9_-`) is new for each press; send the
+same one again only if the answer was lost. An action without a turn answers with one
+`widget_action_result`. One that starts a turn (`sends`, `submit`) answers like `ask` with
+`stream: true`, and if it changed the card, a `widget_action_result` with `started_turn` and the new
+card comes just before `answer`; a refusal is one `widget_action_result` instead of `accepted`.
+`repeated: true` means that it was done before, and no stream follows. Replace your cards with those
+in `widgets`. `reason: changed` or `superseded`: show the card again and let the person decide.
+`prompt`, `compose` and `url` are yours to carry out. Dashboard sessions and sandboxes are refused.
 
 **Strings with a closed value set**: `RequestCodingAnswer.action` (`accept`, `decline`, `cancel`),
 `TurnRecord.fail_reason` (a `FailReason`), `RequestCodingStart.target`/`RequestCodingList.target`

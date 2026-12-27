@@ -1,0 +1,55 @@
+{
+  "about": "Not on Spotify, and the cover has an http address, which is dropped. The page about the album becomes the main button.",
+  "host": {},
+  "input": {
+    "data": {
+      "album": "Paper Rivers",
+      "artUrl": "http://img.example.org/paper-rivers.jpg",
+      "artist": "Kasimir Oduya",
+      "bandcampUrl": "https://kasimiroduya.example.org/album/paper-rivers",
+      "genre": "Ambient",
+      "pitch": "Tape loops recorded in a stairwell.",
+      "spotifyStatus": "unavailable"
+    },
+    "kind": "album_of_the_day",
+    "title": "Album of the Day"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "role": "note",
+            "text": "Kasimir Oduya · Ambient",
+            "type": "text"
+          },
+          {
+            "text": "Tape loops recorded in a stairwell.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "action": {
+                  "type": "url",
+                  "url": "https://kasimiroduya.example.org/album/paper-rivers"
+                },
+                "icon": "link",
+                "label": "Bandcamp",
+                "name": "bandcamp",
+                "tone": "accent",
+                "type": "button"
+              }
+            ],
+            "type": "row"
+          }
+        ],
+        "title": "Paper Rivers",
+        "type": "section"
+      }
+    ],
+    "state": "active",
+    "title": "Album of the Day"
+  }
+}

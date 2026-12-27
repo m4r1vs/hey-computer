@@ -56,7 +56,7 @@ class ReferenceActivity : ComponentActivity() {
         }
         questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
         setMotion()
-        val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
+        val view = requireNotNull(briefView(assets, name) ?: mainViews()[name]) { "No view \"$name\"" }
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
             HeyComputerTheme {
@@ -103,7 +103,7 @@ class OverlayReferenceActivity : ComponentActivity() {
             return
         }
 
-        var state by mutableStateOf(requireNotNull(OVERLAYS[name]) { "No overlay \"$name\"" })
+        var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name)) { "No overlay \"$name\"" })
         setContent {
             HeyComputerTheme {
                 AssistantOverlayRoot(
@@ -126,6 +126,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onGrantMicrophone = {},
                     onOpenInApp = {},
                     onOpenLink = {},
+                    cardActions = referenceActions(),
                 )
             }
         }
@@ -273,6 +274,7 @@ private fun MainView(
         onRequestMicPermission = {},
         haptics = NoOpHapticsPlayer,
         searchRequestToken = initialSearchToken,
+        cardActions = referenceActions(),
     ) {
         SetupScreen(
             repository = backend,

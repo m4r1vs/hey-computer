@@ -55,6 +55,7 @@ import io.github.m4r1vs.heycomputer.ui.main.scanQrCode
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import io.github.m4r1vs.heycomputer.update.UpdateTrigger
 import io.github.m4r1vs.heycomputer.wear.WearPairingSender
+import io.github.m4r1vs.heycomputer.widget.CardInputs
 import kotlinx.coroutines.launch
 
 sealed interface MainRoute {
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_ACTIVE_TURN = TurnNotificationManager.EXTRA_OPEN_ACTIVE_TURN
         const val EXTRA_OPEN_CONVERSATIONS = "io.github.m4r1vs.heycomputer.extra.OPEN_CONVERSATIONS"
         const val EXTRA_FOCUS_SEARCH = "io.github.m4r1vs.heycomputer.extra.FOCUS_SEARCH"
+        private const val CARD_INPUTS = "card_inputs"
     }
 
     private val pairing by viewModels<PairingViewModel> {
@@ -146,6 +148,7 @@ class MainActivity : ComponentActivity() {
         consumeViewIntent(intent, open = isFirstDelivery)
 
         val container = (application as HeyComputerApp).container
+        keepCardInputs(container.cardInputs)
         setContent {
             HeyComputerTheme {
                 HeyComputerRoot(
@@ -167,6 +170,13 @@ class MainActivity : ComponentActivity() {
                     onConsumePairWatch = { pendingPairWatch = false },
                 )
             }
+        }
+    }
+
+    private fun keepCardInputs(inputs: CardInputs) {
+        savedStateRegistry.consumeRestoredStateForKey(CARD_INPUTS)?.getString(CARD_INPUTS)?.let(inputs::restore)
+        savedStateRegistry.registerSavedStateProvider(CARD_INPUTS) {
+            Bundle().apply { inputs.save()?.let { putString(CARD_INPUTS, it) } }
         }
     }
 
@@ -437,6 +447,8 @@ private fun HeyComputerRoot(
             haptics = container.hapticController,
             searchRequestToken = searchRequestToken,
             answers = listAnswers,
+            cardInputs = container.cardInputs,
+            cardActions = container.cardActions,
         ) {
             SetupScreen(
                 repository = container.repository,

@@ -1,0 +1,24 @@
+{
+  "about": "An element that does not exist, with what to use in its place where that is known.",
+  "tree": {
+    "children": [
+      {
+        "type": "checkbox",
+        "label": "Milk"
+      },
+      {
+        "type": "hologram",
+        "text": "Hi"
+      },
+      {
+        "type": "card",
+        "children": []
+      },
+      "just text",
+      {
+        "text": "no type"
+      }
+    ]
+  },
+  "reason": "children[0]: unknown element \"checkbox\"; for something to tick use \"item\" with \"name\" and \"checked\"\nchildren[1]: unknown element \"hologram\"; the elements are section, row, grid, list, item, disclosure, text, badge, code, diff, progress, image, divider, count, button, toggle, slider, choice, option, field\nchildren[2]: unknown element \"card\"; the card is the widget itself; put its elements into \"children\"\nchildren[3]: must be an element: an object with \"type\", like {\"type\": \"text\", \"text\": \"...\"}\nchildren[4]: needs \"type\": one of section, row, grid, list, item, disclosure, text, badge, code, diff, progress, image, divider, count, button, toggle, slider, choice, option, field"
+}

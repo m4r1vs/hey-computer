@@ -121,7 +121,7 @@ pub(crate) fn strip_final_newline(code: &str) -> &str {
 }
 
 /// The token runs of each line. Empty code is one empty line.
-fn highlight_lines(code: &str, lang: &str) -> Lines {
+pub fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<TokenRun>> {
     let code = strip_final_newline(code);
     if code.is_empty() {
         return vec![Vec::new()];

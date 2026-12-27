@@ -3,6 +3,8 @@ package io.github.m4r1vs.heycomputer.data
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.TurnWidget
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -68,6 +70,13 @@ class LoadedTurnsTest {
     }
 
     @Test
+    fun theWidgetsOfWhatANudgeCutShortStayToo() {
+        val widgets = listOf(WidgetSpec(id = "trains", kind = "transit_board", title = "Trains"))
+        val nudged = LoadedTurns().withInterrupted(cutShort.copy(streamedMarkdown = "", widgets = widgets))
+        assertEquals(widgets, nudged.shown.single().widgets)
+    }
+
+    @Test
     fun aTurnThatCompletedJustBeforeTheNudgeIsShownOnce() {
         val nudged = loaded(1L..6L, hasMore = false).withInterrupted(cutShort)
         assertEquals(loaded(1L..8L, hasMore = false).turns, nudged.withNewest(loaded(1L..8L, hasMore = false)).shown)
@@ -83,5 +92,15 @@ class LoadedTurnsTest {
     fun aTurnThatGoesOnAfterAllIsNotInterrupted() {
         val before = loaded(1L..6L, hasMore = false)
         assertEquals(before, before.withInterrupted(cutShort).withoutInterrupted(7L))
+    }
+
+    @Test
+    fun aChangedCardTakesThePlaceOfTheOneInItsTurn() {
+        val trains = WidgetSpec(id = "trains", slot = "a", kind = "transit_board", title = "Trains")
+        val plan = WidgetSpec(id = "plan", kind = "day_plan", title = "Plan")
+        val widgets = listOf(trains, plan)
+        val changed = listOf(TurnWidget(1L, trains.copy(slot = null, title = "Later trains")))
+        assertEquals(listOf(trains.copy(title = "Later trains"), plan), widgets.withCards(1L, changed))
+        assertEquals("another turn", widgets, widgets.withCards(2L, changed))
     }
 }

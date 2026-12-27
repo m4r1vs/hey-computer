@@ -60,6 +60,10 @@ public struct MainSplitView: View {
         appState.selectedTab == .threads
     }
 
+    private var showsPrimaryCanvas: Bool {
+        isThreadOrMarkdownActive && !appState.showsNativeConversation
+    }
+
     private var computedBottomInset: CGFloat {
         // Ensure canvas prose always clears the floating Liquid Glass composer dock.
         max(120, composerHeight + 34)
@@ -215,12 +219,20 @@ public struct MainSplitView: View {
                 role: .primary,
                 topInset: topChromeInset,
                 bottomInset: computedBottomInset,
-                isHidden: !isThreadOrMarkdownActive
+                isHidden: !showsPrimaryCanvas
             )
             .ignoresSafeArea(edges: [.top, .bottom])
-            .opacity(isThreadOrMarkdownActive ? 1 : 0)
-            .allowsHitTesting(isThreadOrMarkdownActive)
-            .accessibilityHidden(!isThreadOrMarkdownActive)
+            .opacity(showsPrimaryCanvas ? 1 : 0)
+            .allowsHitTesting(showsPrimaryCanvas)
+            .accessibilityHidden(!showsPrimaryCanvas)
+
+            if let conversation = appState.conversation, appState.showsNativeConversation {
+                NativeConversationView(model: conversation, topInset: topChromeInset, bottomInset: computedBottomInset)
+                    .ignoresSafeArea(edges: [.top, .bottom])
+                    .opacity(isThreadOrMarkdownActive ? 1 : 0)
+                    .allowsHitTesting(isThreadOrMarkdownActive)
+                    .accessibilityHidden(!isThreadOrMarkdownActive)
+            }
 
             // Section-specific native detail views
             switch appState.selectedTab {
@@ -414,6 +426,9 @@ public struct MainSplitView: View {
         appState.onCanvasEvent = { [weak appState] type, payload in
             guard let appState else { return }
             router.routeAppStateEvent(type: type, payload: payload, selectedTab: appState.selectedTab)
+        }
+        router.native = { [weak appState] in
+            appState?.showsNativeConversation == true ? appState?.conversation?.view : nil
         }
         if appState.isCanvasReady {
             appState.flushPendingCanvasEvents()
@@ -787,6 +802,14 @@ public struct MainSplitView: View {
             lastGKeyTime = nil
         }
 
+        // The space goes on to the page, for what has the focus there.
+        if flags.subtracting([.shift, .numericPad, .function]).isEmpty, appState.showsNativeConversation,
+           let native = appState.conversation?.view, event.window === native.window,
+           native.scroll(byKey: event.keyCode, shift: flags.contains(.shift))
+        {
+            return event.keyCode == 49 && native.pool.hasFocus ? event : nil
+        }
+
         switch typedChars {
         case "j":
             dispatchVimScroll("down", isRepeat: event.isARepeat)
@@ -859,9 +882,7 @@ public struct MainSplitView: View {
             return nil
 
         case "y", "Y":
-            appState.dispatchCanvasEvent("copy_selection_or_answer", payload: [
-                "plain": .bool(typedChars == "Y"),
-            ])
+            copySelectionOrAnswer(plain: typedChars == "Y")
             return nil
 
         case "#":
@@ -925,6 +946,15 @@ public struct MainSplitView: View {
     private func closeFindBar() {
         appState.findVisible = false
         router.clearFind(selectedTab: appState.selectedTab)
+    }
+
+    private func copySelectionOrAnswer(plain: Bool) {
+        let native = appState.showsNativeConversation ? appState.conversation : nil
+        Task {
+            // The canvas has the same answers, but not what is selected in the native view.
+            if let selected = await native?.selectedText() { return appState.copyText(selected) }
+            appState.dispatchCanvasEvent("copy_selection_or_answer", payload: ["plain": .bool(plain)])
+        }
     }
 
     private func performExport(format: String) async {

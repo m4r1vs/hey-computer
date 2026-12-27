@@ -174,6 +174,12 @@
     fileset = root + "/docs/openapi.json";
   };
 
+  # The cases that every host tests with.
+  sharedFixtures = lib.fileset.toSource {
+    inherit root;
+    fileset = root + "/tests/fixtures";
+  };
+
   gradleInitScript = pkgs.writeText "empty-init-script.gradle" "";
 
   gradleEnv = {
@@ -196,6 +202,9 @@
     "-Dhc.openapi.path=${openapiJson}/docs/openapi.json"
   ];
 
+  # For the builds that run tests, so that a release does not depend on the fixtures.
+  gradleTestFlags = gradleFlags ++ ["-Dhc.fixtures.path=${sharedFixtures}/tests/fixtures"];
+
   apk = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
     pname = "hey-computer-android";
     version = "0.1.0";
@@ -213,7 +222,8 @@
       silent = false;
     };
 
-    inherit gradleInitScript gradleFlags;
+    inherit gradleInitScript;
+    gradleFlags = gradleTestFlags;
     gradleBuildTask = ":app:assembleDebug";
     gradleCheckTask = ":core:testDebugUnitTest :app:testDebugUnitTest";
     doCheck = true;
@@ -262,10 +272,10 @@
   # Android compares the host of a link case-sensitively and without its port.
     assert lib.assertMsg (builtins.match "[a-z0-9-]+(\\.[a-z0-9-]+)+" appLinkHost != null)
     "mkAndroidRelease: appLinkHost must be a lower-case host name without scheme, port or path, not '${appLinkHost}'";
-      apk.overrideAttrs (old: {
+      apk.overrideAttrs (_: {
         pname = "hey-computer-android-release";
         gradleBuildTask = ":app:assembleRelease";
-        gradleFlags = old.gradleFlags ++ ["-PhcAppLinkHost=${appLinkHost}"];
+        gradleFlags = gradleFlags ++ ["-PhcAppLinkHost=${appLinkHost}"];
         doCheck = false;
         installPhase = ''
           runHook preInstall
@@ -288,7 +298,8 @@
     ];
 
     inherit (apk) mitmCache;
-    inherit gradleInitScript gradleFlags;
+    inherit gradleInitScript;
+    gradleFlags = gradleTestFlags;
     gradleBuildTask = ":wear:assembleDebug";
     gradleCheckTask = ":core:testDebugUnitTest :wear:testDebugUnitTest";
     doCheck = true;

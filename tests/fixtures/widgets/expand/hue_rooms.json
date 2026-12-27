@@ -1,0 +1,349 @@
+{
+  "about": "Three rooms and three scenes. Each control sets a state, it never toggles one: the client sends what the control now holds. A room without a name cannot be addressed and is left out, and the names of the others keep their place in the data. The scenes belong to a room, which the label of the choice says.",
+  "host": {
+    "off": "hue.off",
+    "room.0.level": "hue.set",
+    "room.0.on": "hue.set",
+    "room.0.warmth": "hue.set",
+    "room.2.level": "hue.set",
+    "room.2.on": "hue.set",
+    "room.2.warmth": "hue.set",
+    "room.3.level": "hue.set",
+    "room.3.on": "hue.set",
+    "room.3.warmth": "hue.set",
+    "scene": "hue.scene"
+  },
+  "input": {
+    "data": {
+      "activeScene": "Focus",
+      "room": "Ground floor",
+      "rooms": [
+        {
+          "brightness": 80,
+          "name": "Living room",
+          "on": true,
+          "tempMirek": 400
+        },
+        {
+          "brightness": 50,
+          "on": true
+        },
+        {
+          "brightness": 60,
+          "name": "Kitchen",
+          "on": false,
+          "tempMirek": 300
+        },
+        {
+          "brightness": 35,
+          "name": "Study",
+          "on": true,
+          "tempMirek": 230
+        }
+      ],
+      "scenes": [
+        "Relax",
+        "Focus",
+        "Movie"
+      ]
+    },
+    "kind": "hue_rooms",
+    "title": "Lights"
+  },
+  "input_snake": {
+    "active_scene": "Focus",
+    "room": "Ground floor",
+    "rooms": [
+      {
+        "brightness": 80,
+        "name": "Living room",
+        "on": true,
+        "temp_mirek": 400
+      },
+      {
+        "brightness": 50,
+        "on": true
+      },
+      {
+        "brightness": 60,
+        "name": "Kitchen",
+        "on": false,
+        "temp_mirek": 300
+      },
+      {
+        "brightness": 35,
+        "name": "Study",
+        "on": true,
+        "temp_mirek": 230
+      }
+    ],
+    "scenes": [
+      "Relax",
+      "Focus",
+      "Movie"
+    ]
+  },
+  "values": {
+    "room.0.level": 80,
+    "room.0.on": true,
+    "room.0.warmth": "warm",
+    "room.2.level": 0,
+    "room.2.on": false,
+    "room.2.warmth": "neutral",
+    "room.3.level": 35,
+    "room.3.on": true,
+    "room.3.warmth": "cool",
+    "scene": "Focus"
+  },
+  "vectors": [
+    {
+      "counts": [
+        "2/3 on"
+      ],
+      "values": {}
+    },
+    {
+      "counts": [
+        "3/3 on"
+      ],
+      "values": {
+        "room.2.level": 60,
+        "room.2.on": true,
+        "scene": "Movie"
+      }
+    },
+    {
+      "counts": [
+        "0/3 on"
+      ],
+      "values": {
+        "room.0.on": false,
+        "room.3.on": false,
+        "room.3.warmth": "warm"
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "label": "on",
+        "of": "room",
+        "type": "count"
+      },
+      {
+        "action": {
+          "id": "hue.scene",
+          "type": "host"
+        },
+        "children": [
+          {
+            "label": "Relax",
+            "type": "option",
+            "value": "Relax"
+          },
+          {
+            "label": "Focus",
+            "type": "option",
+            "value": "Focus"
+          },
+          {
+            "label": "Movie",
+            "type": "option",
+            "value": "Movie"
+          }
+        ],
+        "label": "Scene in Ground floor",
+        "name": "scene",
+        "type": "choice",
+        "value": "Focus"
+      },
+      {
+        "action": {
+          "id": "hue.off",
+          "type": "host"
+        },
+        "label": "All Off",
+        "name": "off",
+        "type": "button"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "checked": true,
+                "label": "On",
+                "name": "room.0.on",
+                "type": "toggle"
+              },
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "label": "Brightness",
+                "max": 100,
+                "min": 0,
+                "name": "room.0.level",
+                "step": 1,
+                "type": "slider",
+                "unit": "%",
+                "value": 80
+              },
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "children": [
+                  {
+                    "label": "Cool",
+                    "type": "option",
+                    "value": "cool"
+                  },
+                  {
+                    "label": "Neutral",
+                    "type": "option",
+                    "value": "neutral"
+                  },
+                  {
+                    "label": "Warm",
+                    "type": "option",
+                    "value": "warm"
+                  }
+                ],
+                "label": "Warmth",
+                "name": "room.0.warmth",
+                "type": "choice",
+                "value": "warm"
+              }
+            ],
+            "title": "Living room",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "checked": false,
+                "label": "On",
+                "name": "room.2.on",
+                "type": "toggle"
+              },
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "label": "Brightness",
+                "max": 100,
+                "min": 0,
+                "name": "room.2.level",
+                "step": 1,
+                "type": "slider",
+                "unit": "%",
+                "value": 0
+              },
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "children": [
+                  {
+                    "label": "Cool",
+                    "type": "option",
+                    "value": "cool"
+                  },
+                  {
+                    "label": "Neutral",
+                    "type": "option",
+                    "value": "neutral"
+                  },
+                  {
+                    "label": "Warm",
+                    "type": "option",
+                    "value": "warm"
+                  }
+                ],
+                "label": "Warmth",
+                "name": "room.2.warmth",
+                "type": "choice",
+                "value": "neutral"
+              }
+            ],
+            "title": "Kitchen",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "checked": true,
+                "label": "On",
+                "name": "room.3.on",
+                "type": "toggle"
+              },
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "label": "Brightness",
+                "max": 100,
+                "min": 0,
+                "name": "room.3.level",
+                "step": 1,
+                "type": "slider",
+                "unit": "%",
+                "value": 35
+              },
+              {
+                "action": {
+                  "id": "hue.set",
+                  "type": "host"
+                },
+                "children": [
+                  {
+                    "label": "Cool",
+                    "type": "option",
+                    "value": "cool"
+                  },
+                  {
+                    "label": "Neutral",
+                    "type": "option",
+                    "value": "neutral"
+                  },
+                  {
+                    "label": "Warm",
+                    "type": "option",
+                    "value": "warm"
+                  }
+                ],
+                "label": "Warmth",
+                "name": "room.3.warmth",
+                "type": "choice",
+                "value": "cool"
+              }
+            ],
+            "title": "Study",
+            "type": "section"
+          }
+        ],
+        "type": "grid"
+      }
+    ],
+    "state": "active",
+    "title": "Lights"
+  }
+}

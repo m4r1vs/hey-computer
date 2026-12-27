@@ -1105,6 +1105,8 @@ impl MockCodingPlatform {
                     file_read: true,
                     file_write: true,
                     agent: true,
+                    play_album: true,
+                    lights: true,
                 },
             }),
             takeover_calls: Mutex::new(Vec::new()),
@@ -1379,7 +1381,11 @@ async fn enroll_and_spawn_node_with(
     // Wait until server NodeRegistry has registered initial presence for this node.
     let reg = h.handles.node_registry();
     for _ in 0..100 {
-        if reg.resolve_host(&running.device_id).is_ok() {
+        // Registered comes first, and without a capability.
+        if reg
+            .resolve_host(&running.device_id)
+            .is_ok_and(|host| host.capabilities != Default::default())
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

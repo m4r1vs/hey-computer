@@ -1,0 +1,336 @@
+{
+  "about": "Two issues and two merge requests. One pipeline failed: its log is shown as code, and the same lines go into the prompt.",
+  "host": {},
+  "input": {
+    "data": {
+      "issues": [
+        {
+          "assignee": "ada",
+          "identifier": "ENG-412",
+          "priority": "urgent",
+          "project": "Reports",
+          "status": "In Progress",
+          "title": "Export drops the last row",
+          "url": "https://linear.example.org/ENG-412"
+        },
+        {
+          "identifier": "ENG-398",
+          "priority": "low",
+          "status": "Todo",
+          "title": "Rename the billing settings page",
+          "url": "http://linear.example.org/ENG-398"
+        }
+      ],
+      "mergeRequests": [
+        {
+          "approvals": 1,
+          "iid": 87,
+          "pipeline": {
+            "failedJob": {
+              "name": "unit-tests",
+              "snippet": "test export::last_row ... FAILED\n  left: 41\n right: 42\nerror: test failed, to rerun pass `--lib`"
+            },
+            "stages": [
+              {
+                "name": "build",
+                "status": "passed"
+              },
+              {
+                "name": "test",
+                "status": "failed"
+              },
+              {
+                "name": "deploy",
+                "status": "skipped"
+              }
+            ]
+          },
+          "repo": "acme/reports",
+          "sourceBranch": "fix/export-last-row",
+          "targetBranch": "main",
+          "title": "Fix the off-by-one in the exporter",
+          "url": "https://gitlab.example.org/acme/reports/-/merge_requests/87"
+        },
+        {
+          "iid": "!91",
+          "pipeline": {
+            "stages": [
+              {
+                "name": "build",
+                "status": "running"
+              }
+            ]
+          },
+          "repo": "acme/reports",
+          "sourceBranch": "chore/linter",
+          "targetBranch": "main",
+          "title": "Bump the linter"
+        }
+      ]
+    },
+    "kind": "dev_triage",
+    "title": "Needs attention"
+  },
+  "input_snake": {
+    "issues": [
+      {
+        "assignee": "ada",
+        "identifier": "ENG-412",
+        "priority": "urgent",
+        "project": "Reports",
+        "status": "In Progress",
+        "title": "Export drops the last row",
+        "url": "https://linear.example.org/ENG-412"
+      },
+      {
+        "identifier": "ENG-398",
+        "priority": "low",
+        "status": "Todo",
+        "title": "Rename the billing settings page",
+        "url": "http://linear.example.org/ENG-398"
+      }
+    ],
+    "merge_requests": [
+      {
+        "approvals": 1,
+        "iid": 87,
+        "pipeline": {
+          "failed_job": {
+            "name": "unit-tests",
+            "snippet": "test export::last_row ... FAILED\n  left: 41\n right: 42\nerror: test failed, to rerun pass `--lib`"
+          },
+          "stages": [
+            {
+              "name": "build",
+              "status": "passed"
+            },
+            {
+              "name": "test",
+              "status": "failed"
+            },
+            {
+              "name": "deploy",
+              "status": "skipped"
+            }
+          ]
+        },
+        "repo": "acme/reports",
+        "source_branch": "fix/export-last-row",
+        "target_branch": "main",
+        "title": "Fix the off-by-one in the exporter",
+        "url": "https://gitlab.example.org/acme/reports/-/merge_requests/87"
+      },
+      {
+        "iid": "!91",
+        "pipeline": {
+          "stages": [
+            {
+              "name": "build",
+              "status": "running"
+            }
+          ]
+        },
+        "repo": "acme/reports",
+        "source_branch": "chore/linter",
+        "target_branch": "main",
+        "title": "Bump the linter"
+      }
+    ]
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "text": "In Progress",
+                        "type": "badge"
+                      },
+                      {
+                        "action": {
+                          "text": "Summarize Linear issue ENG-412 (\"Export drops the last row\") including recent comments and acceptance criteria.",
+                          "type": "prompt"
+                        },
+                        "label": "Summarize",
+                        "name": "issue.0.summarize",
+                        "type": "button"
+                      },
+                      {
+                        "action": {
+                          "text": "Move Linear issue ENG-412 to In Review and summarize readiness.",
+                          "type": "prompt"
+                        },
+                        "label": "Move to Review",
+                        "name": "issue.0.review",
+                        "type": "button"
+                      }
+                    ],
+                    "type": "row"
+                  }
+                ],
+                "meta": "ENG-412",
+                "subtitle": "Reports · @ada",
+                "title": "Export drops the last row",
+                "tone": "bad",
+                "type": "item",
+                "url": "https://linear.example.org/ENG-412"
+              },
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "text": "Todo",
+                        "type": "badge"
+                      },
+                      {
+                        "action": {
+                          "text": "Summarize Linear issue ENG-398 (\"Rename the billing settings page\") including recent comments and acceptance criteria.",
+                          "type": "prompt"
+                        },
+                        "label": "Summarize",
+                        "name": "issue.1.summarize",
+                        "type": "button"
+                      },
+                      {
+                        "action": {
+                          "text": "Move Linear issue ENG-398 to In Review and summarize readiness.",
+                          "type": "prompt"
+                        },
+                        "label": "Move to Review",
+                        "name": "issue.1.review",
+                        "type": "button"
+                      }
+                    ],
+                    "type": "row"
+                  }
+                ],
+                "meta": "ENG-398",
+                "title": "Rename the billing settings page",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "Linear Issues",
+        "type": "section"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "icon": "check",
+                        "text": "build",
+                        "tone": "good",
+                        "type": "badge"
+                      },
+                      {
+                        "icon": "error",
+                        "text": "test",
+                        "tone": "bad",
+                        "type": "badge"
+                      },
+                      {
+                        "text": "deploy",
+                        "type": "badge"
+                      }
+                    ],
+                    "type": "row"
+                  },
+                  {
+                    "children": [
+                      {
+                        "lines": [
+                          [
+                            {
+                              "text": "test export::last_row ... FAILED",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": "  left: 41",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": " right: 42",
+                              "token": "fg"
+                            }
+                          ],
+                          [
+                            {
+                              "text": "error: test failed, to rerun pass `--lib`",
+                              "token": "fg"
+                            }
+                          ]
+                        ],
+                        "type": "code"
+                      },
+                      {
+                        "action": {
+                          "text": "Diagnose the failing GitLab CI job \"unit-tests\" on MR !87 (branch \"fix/export-last-row → main\") and propose a fix:\n\n```\ntest export::last_row ... FAILED\n  left: 41\n right: 42\nerror: test failed, to rerun pass `--lib`\n```",
+                          "type": "prompt"
+                        },
+                        "label": "Diagnose CI Failure",
+                        "name": "mr.0.diagnose",
+                        "tone": "accent",
+                        "type": "button"
+                      }
+                    ],
+                    "open": true,
+                    "title": "unit-tests",
+                    "type": "disclosure"
+                  }
+                ],
+                "meta": "!87",
+                "subtitle": "acme/reports · fix/export-last-row → main · 1 approval",
+                "title": "Fix the off-by-one in the exporter",
+                "type": "item",
+                "url": "https://gitlab.example.org/acme/reports/-/merge_requests/87"
+              },
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "icon": "clock",
+                        "text": "build",
+                        "tone": "accent",
+                        "type": "badge"
+                      }
+                    ],
+                    "type": "row"
+                  }
+                ],
+                "meta": "!91",
+                "subtitle": "acme/reports · chore/linter → main",
+                "title": "Bump the linter",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "title": "GitLab Merge Requests",
+        "type": "section"
+      }
+    ],
+    "state": "active",
+    "subtitle": "2 issues · 2 MRs",
+    "title": "Needs attention"
+  }
+}

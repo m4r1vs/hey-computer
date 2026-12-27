@@ -241,6 +241,7 @@ fn is_streaming_http_rejected(req: &Request) -> bool {
         req,
         Request::Ask { stream: true, .. }
             | Request::Attach { .. }
+            | Request::WidgetAction { .. }
             | Request::ReadAloud { .. }
             | Request::NotifyHold { .. }
     )

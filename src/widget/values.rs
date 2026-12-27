@@ -1,0 +1,251 @@
+//! What the inputs of a card hold, and what a client may send for them.
+//!
+//! A client sends the value of every named input together with the name of
+//! the control that was used. [`check_values`] holds them to the daemon's own
+//! expansion of the card before anything is done with them: a level outside
+//! the slider's range or an option the card does not offer is refused, not
+//! clamped, because it means the client and the daemon see different cards.
+//!
+//! [`count_text`] and [`visible_texts`] are here as the reference for the
+//! hosts, which each have their own. The shared fixtures hold all of them to
+//! the same answers.
+
+use super::tree::{Card, CardState, InputValue, Node, Values};
+use super::validate::{Rejection, first_segment};
+
+/// An input of a card and what it holds there.
+enum Input<'a> {
+    Tick(bool),
+    Level {
+        min: i32,
+        max: i32,
+        step: u32,
+        value: i32,
+    },
+    Choice {
+        options: Vec<&'a str>,
+        value: Option<&'a str>,
+    },
+    Text(&'a str),
+}
+
+fn input(node: &Node) -> Option<(&str, Input<'_>)> {
+    match node {
+        Node::Item {
+            name: Some(name),
+            checked: Some(checked),
+            ..
+        } => Some((name, Input::Tick(*checked))),
+        Node::Toggle { name, checked, .. } => Some((name, Input::Tick(*checked))),
+        Node::Slider {
+            name,
+            min,
+            max,
+            step,
+            value,
+            ..
+        } => Some((
+            name,
+            Input::Level {
+                min: *min,
+                max: *max,
+                step: *step,
+                value: *value,
+            },
+        )),
+        Node::Choice {
+            name,
+            value,
+            children,
+            ..
+        } => Some((
+            name,
+            Input::Choice {
+                options: children
+                    .iter()
+                    .filter_map(|child| match child {
+                        Node::Opt { value, .. } => Some(value.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+                value: value.as_deref(),
+            },
+        )),
+        Node::Field { name, value, .. } => {
+            Some((name, Input::Text(value.as_deref().unwrap_or(""))))
+        }
+        _ => None,
+    }
+}
+
+/// What every input of the card holds as the card shows it: what a client
+/// sends when nothing was touched. A choice with nothing chosen has no entry.
+pub fn initial_values(card: &Card) -> Values {
+    let mut values = Values::new();
+    card.walk(&mut |node| {
+        let Some((name, input)) = input(node) else {
+            return;
+        };
+        let value = match input {
+            Input::Tick(checked) => InputValue::Bool(checked),
+            Input::Level { value, .. } => InputValue::Int(value.into()),
+            Input::Choice {
+                value: Some(value), ..
+            } => InputValue::Text(value.to_string()),
+            Input::Choice { value: None, .. } => return,
+            Input::Text(text) => InputValue::Text(text.to_string()),
+        };
+        values.insert(name.to_string(), value);
+    });
+    values
+}
+
+/// The values of every input of `card` after a client sent `sent`: the card's
+/// own, with the sent ones in their place.
+///
+/// Refused: a name that is no input of this card, a value of the wrong kind,
+/// a level off the slider's range or steps, an option that the choice does
+/// not have, text that is longer than a field takes or not one line.
+///
+/// The inputs of a card that is not active are read-only. A client sends
+/// what they hold all the same, with a button that still works there, so
+/// only a value that differs from the card's own is refused.
+pub fn check_values(card: &Card, sent: &Values) -> Result<Values, Rejection> {
+    let mut values = initial_values(card);
+    let locked = card.state != CardState::Active;
+    for (name, value) in sent {
+        let found = card.control(name).and_then(input);
+        let Some((_, input)) = found else {
+            return Err(Rejection::one(name, "this card has no input of that name"));
+        };
+        let fine = match (&input, value) {
+            (Input::Tick(_), InputValue::Bool(_)) => Ok(()),
+            (Input::Tick(_), _) => Err("must be true or false".to_string()),
+            (Input::Level { min, max, step, .. }, InputValue::Int(level)) => {
+                let (min, max, step) = (i64::from(*min), i64::from(*max), i64::from(*step));
+                if *level < min || *level > max || (step > 0 && (*level - min) % step != 0) {
+                    Err(format!("must be from {min} to {max} in steps of {step}"))
+                } else {
+                    Ok(())
+                }
+            }
+            (Input::Level { .. }, _) => Err("must be a whole number".to_string()),
+            (Input::Choice { options, .. }, InputValue::Text(chosen)) => {
+                if options.contains(&chosen.as_str()) {
+                    Ok(())
+                } else {
+                    Err("is not one of the options".to_string())
+                }
+            }
+            (Input::Choice { .. }, _) => Err("must be the value of an option".to_string()),
+            (Input::Text(_), InputValue::Text(text)) => {
+                // A field is one line. What it holds may be written into a
+                // file as one, where a line break would start another.
+                let breaks = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+                if text.chars().count() > super::limits::TEXT_CHARS {
+                    Err(format!("at most {} characters", super::limits::TEXT_CHARS))
+                } else if text.contains(breaks) {
+                    Err("must be one line without control characters".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            (Input::Text(_), _) => Err("must be text".to_string()),
+        };
+        if let Err(reason) = fine {
+            return Err(Rejection::one(name, reason));
+        }
+        if locked && values.get(name) != Some(value) {
+            return Err(Rejection::one(
+                name,
+                "this card is done, and what it holds can no longer be changed",
+            ));
+        }
+        values.insert(name.clone(), value.clone());
+    }
+    Ok(values)
+}
+
+/// What a `count` of `of` shows when the inputs hold `values`:
+/// `<ticked>/<all> <label>`. Counted is what can be ticked (a toggle, an item
+/// with `name` and `checked`) and whose name has `of` as its first segment.
+pub fn count_text(card: &Card, of: &str, label: &str, values: &Values) -> String {
+    let (mut ticked, mut all) = (0, 0);
+    card.walk(&mut |node| {
+        if let Some((name, Input::Tick(shown))) = input(node)
+            && first_segment(name) == of
+        {
+            all += 1;
+            let now = match values.get(name) {
+                Some(InputValue::Bool(now)) => *now,
+                _ => shown,
+            };
+            ticked += usize::from(now);
+        }
+    });
+    format!("{ticked}/{all} {label}")
+}
+
+/// The text of every `count` of the card, in the order they stand in.
+pub fn count_texts(card: &Card, values: &Values) -> Vec<String> {
+    let mut texts = Vec::new();
+    card.walk(&mut |node| {
+        if let Node::Count { of, label } = node {
+            texts.push(count_text(card, of, label, values));
+        }
+    });
+    texts
+}
+
+/// Every piece of text that the card shows, in the order it stands in: the
+/// card's title and subtitle, then for each element its title, subtitle and
+/// meta, or its text, or its label. Code and counts are left out. An unknown
+/// element gives nothing itself, but its children do.
+pub fn visible_texts(card: &Card) -> Vec<String> {
+    let mut texts = vec![card.title.clone()];
+    texts.extend(card.subtitle.clone());
+    card.walk(&mut |node| match node {
+        Node::Section { title, .. } => texts.extend(title.clone()),
+        Node::Item {
+            title,
+            subtitle,
+            meta,
+            ..
+        } => {
+            texts.push(title.clone());
+            texts.extend(subtitle.clone());
+            texts.extend(meta.clone());
+        }
+        Node::Disclosure { title, .. } => texts.push(title.clone()),
+        Node::Text { text, .. } | Node::Badge { text, .. } => texts.push(text.clone()),
+        Node::Progress { label, .. } => texts.extend(label.clone()),
+        Node::Image { alt, .. } => texts.push(alt.clone()),
+        Node::Button { label, .. }
+        | Node::Toggle { label, .. }
+        | Node::Slider { label, .. }
+        | Node::Choice { label, .. }
+        | Node::Opt { label, .. }
+        | Node::Field { label, .. } => texts.push(label.clone()),
+        Node::Row { .. }
+        | Node::Grid { .. }
+        | Node::List { .. }
+        | Node::Code { .. }
+        | Node::Diff { .. }
+        | Node::Divider {}
+        | Node::Count { .. }
+        | Node::Unknown { .. } => {}
+    });
+    texts
+}
+
+/// The names of the controls that cannot be used because their action is one
+/// this program does not know.
+pub fn disabled_controls(card: &Card) -> Vec<String> {
+    let mut names = Vec::new();
+    card.walk(&mut |node| {
+        if let (Some(name), Some(super::tree::Action::Unknown)) = (node.name(), node.action()) {
+            names.push(name.to_string());
+        }
+    });
+    names
+}

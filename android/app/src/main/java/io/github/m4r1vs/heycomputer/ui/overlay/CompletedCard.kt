@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
@@ -33,6 +34,7 @@ import io.github.m4r1vs.heycomputer.wire.StatusNote
 @Composable
 internal fun CompletedCard(
     state: OverlayUiState.Completed,
+    cards: CardHost,
     answeredHere: List<StatusNote>,
     maxContentHeight: Dp,
     onOpenInApp: (conversationId: Long?) -> Unit,
@@ -51,7 +53,10 @@ internal fun CompletedCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth(),
+            // The way into the app for an answer without text.
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClickLabel = "Open in app") { onOpenInApp(state.conversationId) },
         )
 
         val steps = withAnswers(state.statusNotes, answeredHere)
@@ -113,13 +118,18 @@ internal fun CompletedCard(
                 }
             }
 
-            state.errorDetail != null && state.answerMarkdown.isBlank() -> Unit
+            state.answerMarkdown.isBlank() && state.errorDetail != null && state.widgets.isEmpty() -> Unit
 
             else -> {
                 Spacer(modifier = Modifier.height(8.dp))
-                MarkdownContainer(
-                    markdown = state.answerMarkdown.ifEmpty { SharedCopy.shared.fail.empty },
+                AnswerContainer(
+                    turnId = state.turnId,
+                    markdown = state.answerMarkdown.ifEmpty {
+                        if (state.widgets.isEmpty()) SharedCopy.shared.fail.empty else ""
+                    },
+                    widgets = state.widgets,
                     streaming = false,
+                    cards = cards,
                     maxHeight = maxContentHeight,
                     onOpenLink = onOpenLink,
                     onClick = { onOpenInApp(state.conversationId) },

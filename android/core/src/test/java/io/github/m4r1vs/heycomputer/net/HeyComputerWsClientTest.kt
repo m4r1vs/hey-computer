@@ -22,14 +22,17 @@ import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.Request
 import io.github.m4r1vs.heycomputer.wire.WsServerFrame
+import java.io.IOException
 import java.net.Proxy
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
@@ -172,6 +175,37 @@ class HeyComputerWsClientTest {
             assertEquals("ask", inner["type"]?.jsonPrimitive?.contentOrNull)
             assertEquals("voice", inner["source"]?.jsonPrimitive?.contentOrNull)
             assertEquals("true", inner["stream"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            wsClient.stop()
+        }
+    }
+
+    /** Otherwise whoever waits for the answer would wait for good. */
+    @Test
+    fun aNewConnectionEndsWhatWaitsOnTheOldOne() = runBlocking {
+        val asked = CompletableDeferred<Unit>()
+        val silent = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val hello = WsServerFrame.Hello(protocolVersion = 2L, deviceId = "dev-123", role = DeviceRole.MOBILE)
+                webSocket.send(OutboundJson.encodeToString(WsServerFrame.serializer(), hello))
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if ("status" in text) asked.complete(Unit)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, reason)
+            }
+        }
+        repeat(2) { server.enqueue(MockResponse.Builder().webSocketUpgrade(silent).build()) }
+        val wsClient = HeyComputerWsClient(scope = clientScope)
+        try {
+            wsClient.start(wsUrl(), httpClient)
+            val answer = async(Dispatchers.IO) { runCatching { wsClient.sendRequest(Request.Status).toList() } }
+            withTimeout(5_000L) { asked.await() }
+            wsClient.reconnectWith(wsUrl(), httpClient)
+            assertTrue(withTimeout(5_000L) { answer.await() }.exceptionOrNull() is IOException)
         } finally {
             wsClient.stop()
         }

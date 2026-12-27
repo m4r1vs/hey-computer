@@ -1,0 +1,44 @@
+{
+  "about": "Text with characters that nobody would see is refused, wherever it stands: a zero-width space, a control of writing direction, tag characters, a control character, a carriage return without a line feed, and a joiner or a variation selector where it is not part of writing. An emoji with a selector and a joiner, and a Persian word with a zero-width non-joiner, are writing.",
+  "title": "Notes\u200b",
+  "tree": {
+    "subtitle": "For \u202etoday",
+    "children": [
+      {
+        "type": "text",
+        "text": "Fine: \u2714\ufe0f \ud83d\udc69\u200d\ud83d\udcbb \ud83c\udff3\ufe0f\u200d\ud83c\udf08 \u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+      },
+      {
+        "type": "text",
+        "text": "Summary\udb40\udc49\udb40\udc67\udb40\udc6e\udb40\udc6f\udb40\udc72\udb40\udc65"
+      },
+      {
+        "type": "item",
+        "title": "Pay\u200d rent"
+      },
+      {
+        "type": "badge",
+        "text": "new\ufe0f"
+      },
+      {
+        "type": "code",
+        "text": "let a = 1;\u001b[2K"
+      },
+      {
+        "type": "diff",
+        "before": "old\rline",
+        "after": "new line"
+      },
+      {
+        "type": "button",
+        "name": "ask",
+        "label": "Ask",
+        "action": {
+          "type": "prompt",
+          "text": "Summarize this.\u2060\u2063"
+        }
+      }
+    ]
+  },
+  "reason": "title: holds a character that cannot be seen (U+200B); write it without\nsubtitle: holds a character that cannot be seen (U+202E); write it without\nchildren[1].text: holds a character that cannot be seen (U+E0049); write it without\nchildren[2].title: holds a character that cannot be seen (U+200D); write it without\nchildren[3].text: holds a character that cannot be seen (U+FE0F); write it without\nchildren[4].text: holds a control character (U+001B); write it without\nchildren[5].before: holds a control character (U+000D); write it without\nchildren[6].action.text: holds a character that cannot be seen (U+2060); write it without"
+}

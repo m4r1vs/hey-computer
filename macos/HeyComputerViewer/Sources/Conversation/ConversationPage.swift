@@ -1,0 +1,225 @@
+import Foundation
+import ViewerMarkdown
+import ViewerShared
+
+/// One piece of a conversation, from the top to the bottom. The scroller knows
+/// nothing but these.
+struct ConversationBlock: Equatable {
+    struct ID: Hashable {
+        /// `ConversationItem.key`.
+        var item: Int
+        var part: Part
+    }
+
+    enum Part: Hashable {
+        case prompt, steps, question, banners, queue, footer, notice
+        /// By the id of the segment.
+        case segment(String)
+
+        /// For what is kept on disk.
+        var name: String {
+            if case .segment(let id) = self { "segment \(id)" } else { "\(self)" }
+        }
+    }
+
+    enum Content: Equatable {
+        case prompt(ViewerTurn)
+        case steps([StatusNote], label: String?, isOpen: Bool)
+        case markdown(MarkdownPart, PartState)
+        case card(WidgetSpec, ConversationTurn)
+        case question(PendingQuestion)
+        case banners(ViewerTurn)
+        case queue([InboxMessage])
+        case footer(ViewerTurn, showsInfo: Bool)
+        case notice(ConversationNotice)
+    }
+
+    let id: ID
+    var content: Content
+    /// The room above.
+    var gap: CGFloat
+    /// Its answer is being written: it grows at its end, so its beginning is what
+    /// has to stay in place.
+    var isLive: Bool
+    var turnId: UInt64? = nil
+
+    /// What can be found in it.
+    var text: String {
+        switch content {
+        case .prompt(let turn): turn.prompt
+        case .steps(let notes, _, let isOpen): isOpen ? notes.map(\.text).joined(separator: "\n") : ""
+        case .markdown(let part, _): part.text
+        case .card(let widget, _): [widget.title, widget.view.map(Self.words) ?? ""].joined(separator: "\n")
+        case .question(let question): question.question
+        case .banners(let turn): turn.errorMessage ?? ""
+        case .queue(let messages): messages.map(\.text).joined(separator: "\n")
+        case .notice(let notice): notice.message
+        case .footer: ""
+        }
+    }
+
+    private static func words(in tree: AnyCodable) -> String {
+        switch tree {
+        case .string(let text): text
+        case .array(let items): items.map(words).joined(separator: "\n")
+        case .object(let fields):
+            fields.filter { !["id", "type", "url", "image", "action", "icon", "group", "state"].contains($0.key) }.values
+                .map(words).joined(separator: "\n")
+        default: ""
+        }
+    }
+}
+
+/// What is shown, made from the state alone.
+struct ConversationPage {
+    static let gapInTurn: CGFloat = 14
+    static let gapBetweenTurns: CGFloat = 44
+
+    var state = ConversationState()
+    var blocks: [ConversationBlock] = []
+    /// A message is on its way, or its answer.
+    var isAnswering = false
+
+    /// What the reader did, by the key of the turn.
+    struct Reader: Equatable {
+        var parts: [Int: PartState] = [:]
+        /// Whose steps are not as they are by themselves.
+        var steps: [Int: Bool] = [:]
+        var showsInfo = false
+    }
+
+    /// The parts of an answer count through all of it, which takes a look at all of
+    /// its HTML. So they are kept until the answer changes.
+    @MainActor
+    final class PartCache {
+        private var turns: [Int: (segments: [AnswerSegment], parts: [String: MarkdownPart])] = [:]
+
+        func parts(of turn: ConversationTurn) -> [String: MarkdownPart] {
+            guard let segments = turn.segments else { return [:] }
+            if let known = turns[turn.key], known.segments == segments { return known.parts }
+            let markdown = segments.compactMap { if case .markdown(let part) = $0 { part } else { nil } }
+            let parts = Dictionary(
+                zip(markdown.map(\.id), MarkdownPart.numbered(markdown.map(MarkdownPart.init))), uniquingKeysWith: { $1 }
+            )
+            turns[turn.key] = (segments, parts)
+            return parts
+        }
+
+        func keep(_ keys: Set<Int>) {
+            turns = turns.filter { keys.contains($0.key) }
+        }
+    }
+
+    @MainActor
+    init(state: ConversationState, reader: Reader, isSending: Bool, labels: (ConversationTurn) -> String?, cache: PartCache) {
+        self.state = state
+        isAnswering = isSending || state.items.contains { item in
+            if case .turn(let turn) = item { turn.stream != nil } else { false }
+        }
+        for item in state.items {
+            let first = blocks.count
+            switch item {
+            case .notice(let notice):
+                blocks.append(.init(id: .init(item: notice.key, part: .notice), content: .notice(notice), gap: 0, isLive: false))
+            case .turn(let turn):
+                blocks += Self.blocks(of: turn, reader: reader, label: labels(turn), parts: cache.parts(of: turn))
+            }
+            if first < blocks.count { blocks[first].gap = first == 0 ? 0 : Self.gapBetweenTurns }
+        }
+        cache.keep(Set(state.items.map(\.key)))
+    }
+
+    init() {}
+
+    /// A page has no room above its first block, so a heading that follows a card gets it
+    /// here: what viewer.css gives it inside of a page, 1.8 times its size.
+    static func gap(above part: MarkdownPart) -> CGFloat {
+        if part.after != nil { return 0 }
+        guard !part.isFirst, part.html.hasPrefix("<h"), let level = part.html.dropFirst(2).first?.wholeNumberValue else {
+            return gapInTurn
+        }
+        let sizes: [Int: CGFloat] = [1: 32, 2: 25, 3: 21, 4: 18.4, 5: 16.8, 6: 16.8]
+        return sizes[level].map { ($0 * 1.8).rounded() } ?? gapInTurn
+    }
+
+    private static func blocks(
+        of turn: ConversationTurn, reader: Reader, label: String?, parts: [String: MarkdownPart]
+    ) -> [ConversationBlock] {
+        let isLive = turn.stream != nil
+        // What the small parts show of a turn is not its answer, which changes with
+        // each word.
+        var about = turn.turn
+        about.html = ""
+        about.markdown = ""
+        about.segments = nil
+        about.widgets = []
+        about.statusNotes = []
+
+        var blocks: [ConversationBlock] = []
+        func add(_ part: ConversationBlock.Part, _ content: ConversationBlock.Content, gap: CGFloat = gapInTurn) {
+            blocks.append(.init(id: .init(item: turn.key, part: part), content: content, gap: gap, isLive: isLive, turnId: turn.turn.turnId))
+        }
+
+        if !about.hidePrompt, !about.prompt.isEmpty { add(.prompt, .prompt(about)) }
+        let notes = turn.turn.statusNotes
+        let steps = ConversationBlock.Content.steps(notes, label: isLive ? label : nil, isOpen: reader.steps[turn.key] ?? false)
+        if !notes.isEmpty { add(.steps, steps) }
+        for segment in turn.segments ?? [] {
+            switch segment {
+            case .markdown(let markdown):
+                guard let part = parts[markdown.id] else { continue }
+                let state = reader.parts[turn.key] ?? PartState()
+                add(.segment(markdown.id), .markdown(part, state), gap: gap(above: part))
+            case .card(let id, let widgetID):
+                guard let widget = turn.turn.widgets.first(where: { $0.id == widgetID }) else { continue }
+                add(.segment(id), .card(widget, turn.withoutAnswer))
+            }
+        }
+        // Without steps, the line goes at the end. Above the answer, it would take the answer along.
+        if isLive, notes.isEmpty { add(.steps, steps) }
+        if let question = turn.turn.pendingQuestion { add(.question, .question(question)) }
+        if !TurnBanners.isEmpty(about) { add(.banners, .banners(about)) }
+        if !turn.queued.isEmpty { add(.queue, .queue(turn.queued)) }
+        if !isLive { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
+        return blocks
+    }
+}
+
+private extension ConversationTurn {
+    /// A card asks for the turn's id and its cards. All else would measure it again with each step.
+    var withoutAnswer: ConversationTurn {
+        ConversationTurn(
+            key: key,
+            turn: ViewerTurn(
+                id: turn.id, turnId: turn.turnId, conversationId: turn.conversationId, createdAt: turn.createdAt, widgets: turn.widgets
+            ),
+            localId: localId
+        )
+    }
+}
+
+extension MarkdownPart {
+    init(_ segment: AnswerSegment.Markdown) {
+        self.init(
+            html: segment.html, text: segment.text, isFirst: segment.isFirst,
+            // A block that is newer than this app is still one.
+            after: segment.after.map { BlockKind(rawValue: $0) ?? .paragraph },
+            headings: segment.headings.map { OpenHeading(level: $0.level, text: $0.text) }
+        )
+    }
+}
+
+extension ViewerMarkdown.CodeRun.Result {
+    /// From `code_run_finished`.
+    init(_ payload: [String: AnyCodable]) {
+        func isSet(_ key: String) -> Bool { payload[key]?.boolValue ?? false }
+        let code = payload["exitCode"]?.intValue ?? (payload["ok"]?.boolValue == false ? 1 : 0)
+        let end: End = isSet("denied") ? .denied : isSet("cancelled") ? .cancelled : isSet("timedOut") ? .timedOut : .exit(code)
+        var errors = [payload["stderr"]?.stringValue ?? ""]
+        if let error = payload["error"]?.stringValue, error != errors[0] { errors.append(error) }
+        self.init(
+            end: end, stdout: payload["stdout"]?.stringValue ?? "",
+            stderr: errors.filter { !$0.isEmpty }.joined(separator: "\n"), durationMs: payload["durationMs"]?.intValue
+        )
+    }
+}

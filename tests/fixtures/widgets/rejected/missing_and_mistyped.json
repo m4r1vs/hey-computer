@@ -1,0 +1,40 @@
+{
+  "about": "What an element needs is missing or of the wrong type.",
+  "tree": {
+    "children": [
+      {
+        "type": "text"
+      },
+      {
+        "type": "button",
+        "name": "go",
+        "action": {
+          "type": "prompt",
+          "text": "Go"
+        }
+      },
+      {
+        "type": "item",
+        "title": 7
+      },
+      {
+        "type": "toggle",
+        "name": "on",
+        "label": "On",
+        "checked": "yes"
+      },
+      {
+        "type": "badge",
+        "text": "New",
+        "tone": "purple",
+        "icon": "rocket"
+      },
+      {
+        "type": "text",
+        "text": "Hi",
+        "role": "headline"
+      }
+    ]
+  },
+  "reason": "children[0]: needs \"text\"\nchildren[1]: needs \"label\"\nchildren[2].title: must be text\nchildren[3].checked: must be true or false\nchildren[4].tone: unknown tone \"purple\"; use one of neutral, accent, good, warn, bad\nchildren[4].icon: unknown icon \"rocket\"; use one of calendar, clock, place, person, chat, mail, video, train, bus, task, check, warning, error, info, light, music, play, link, code, branch, memory, note\nchildren[5].role: unknown role \"headline\"; use one of body, lead, note, quote"
+}

@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::card_tools::Tools;
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +61,10 @@ pub struct Config {
     pub client: ClientConfig,
     #[serde(default)]
     pub node: NodeConfig,
+    /// Not in the file: [`Config::load`] puts in the real programs, and a
+    /// config made in code has none (`card_tools`).
+    #[serde(skip)]
+    pub card_tools: Tools,
 }
 
 /// Capability enable switches advertised by `hey-computer node` (`[node.capabilities]`).
@@ -84,6 +89,14 @@ pub struct NodeCapabilitiesConfig {
     /// user's rights. Also needs `exec` and `node.allow_exec`: whoever may
     /// write a startup file may run commands.
     pub file_write: bool,
+    /// Let the button of an album card start the album here, with
+    /// `random-album-of-the-day` if that is on the node's `PATH`. It takes the
+    /// id of an album and no command, so it does not need `allow_exec`.
+    pub play_album: bool,
+    /// Let the controls of a card switch the Hue lights from here, with
+    /// `openhue` if that is on the node's `PATH`. It takes rooms and scenes
+    /// and no command, so it does not need `allow_exec`.
+    pub lights: bool,
 }
 
 impl Default for NodeCapabilitiesConfig {
@@ -100,6 +113,8 @@ impl Default for NodeCapabilitiesConfig {
             coding: true,
             file_read: true,
             file_write: true,
+            play_album: true,
+            lights: true,
         }
     }
 }
@@ -109,7 +124,8 @@ impl NodeCapabilitiesConfig {
     /// When `allow_exec` is `false`, `exec`, `file_read` and `file_write` are
     /// forced disabled; without `exec` the other two are as well. `agent`
     /// stays off here: it also depends on the agent's program being
-    /// installed, which `node::agent` finds out.
+    /// installed, which `node::agent` finds out. `play_album` and `lights`
+    /// need a program too, and `node` takes them back without it.
     pub fn to_wire(&self, allow_exec: bool) -> crate::protocol::NodeCapabilities {
         crate::protocol::NodeCapabilities {
             gather_context: self.gather_context,
@@ -129,6 +145,8 @@ impl NodeCapabilitiesConfig {
             file_read: self.file_read && self.exec && allow_exec,
             file_write: self.file_write && self.exec && allow_exec,
             agent: false,
+            play_album: self.play_album,
+            lights: self.lights,
         }
     }
 }
@@ -2428,7 +2446,7 @@ impl Config {
             return Ok(Self::default());
         };
 
-        let config: Self = match std::fs::read_to_string(&path) {
+        let mut config: Self = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text)
                 .with_context(|| format!("parsing config file {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => Self::default(),
@@ -2439,6 +2457,7 @@ impl Config {
         config
             .validate()
             .with_context(|| format!("in config file {}", path.display()))?;
+        config.card_tools = Tools::for_agent(&config.agent.command);
         Ok(config)
     }
 
@@ -4342,6 +4361,8 @@ mod tests {
         let no_exec_caps = parsed.node.capabilities.to_wire(parsed.node.allow_exec);
         assert!(!no_exec_caps.file_read);
         assert!(!no_exec_caps.file_write);
+        // These take no command.
+        assert!(no_exec_caps.play_album && no_exec_caps.lights);
         let serialized = toml::to_string(&parsed).unwrap();
         let reparsed: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.node, parsed.node);

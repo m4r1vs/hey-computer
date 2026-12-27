@@ -3,11 +3,15 @@ package io.github.m4r1vs.heycomputer.data
 import io.github.m4r1vs.heycomputer.control.FinishedTurnSummary
 import io.github.m4r1vs.heycomputer.crypto.MtlsKeyProvider
 import io.github.m4r1vs.heycomputer.net.ApiResult
+import io.github.m4r1vs.heycomputer.net.ConnectionRenewedException
 import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.HttpClientProvider
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.widget.CardActionException
+import io.github.m4r1vs.heycomputer.widget.CardCall
+import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.EnrollRequest
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -18,14 +22,22 @@ import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.Request
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
+import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.TurnWidget
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.update
@@ -33,6 +45,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class ActiveTurnSnapshot(
     val turnId: Long? = null,
@@ -41,6 +54,8 @@ data class ActiveTurnSnapshot(
     val progressStatus: String? = null,
     val statusNotes: List<StatusNote> = emptyList(),
     val streamedMarkdown: String = "",
+    /** In the order they came. One can be here before the text that holds its slot. */
+    val widgets: List<WidgetSpec> = emptyList(),
     val pendingQuestion: PendingQuestion? = null,
     /** The last question that is not asked any more, unless it was this phone that answered it. */
     val clearedQuestion: ClearedQuestion? = null,
@@ -50,6 +65,8 @@ data class ActiveTurnSnapshot(
     val errorMessage: String? = null,
     val isRevoked: Boolean = false,
     val startedAtMs: Long = System.currentTimeMillis(),
+    /** The card whose control has started this turn. The [promptText] then is only the name of that. */
+    val startedBy: CardKey? = null,
 ) {
     /**
      * Whether something of it can still be seen or answered live. A view that broke off keeps its question, but
@@ -61,6 +78,19 @@ data class ActiveTurnSnapshot(
 
 /** @property answer the one that counts, from whichever device, or why there is none. */
 data class ClearedQuestion(val question: PendingQuestion, val answer: String)
+
+internal const val NO_CONNECTION = "No connection"
+
+private const val NO_ANSWER = "No answer came"
+
+/** How long a card waits. The daemon may need 28 s, if it has to wake a player before that plays. */
+private const val CARD_ACTION_LIMIT_MS = 40_000L
+
+private const val FETCH_LIMIT_MS = 30_000L
+
+private const val TAKE_UP_PAUSE_MS = 1_000L
+
+private val NO_CHANGED_CARDS = MutableSharedFlow<List<TurnWidget>>()
 
 interface HeyComputerBackend {
     val enrollmentState: StateFlow<EnrollmentState>
@@ -80,6 +110,19 @@ interface HeyComputerBackend {
     )
 
     fun attachToConversation(conversationId: Long)
+
+    /** Cards that the daemon has changed since their turns were loaded. */
+    val changedCards: SharedFlow<List<TurnWidget>> get() = NO_CHANGED_CARDS
+
+    /**
+     * Has the daemon do what a control of a card is for. Null if that has started a turn, which is the [activeTurn]
+     * then. Without a connection it fails at once: what is on the card may be out of date when there is one again.
+     */
+    suspend fun runCardAction(call: CardCall): Reply.WidgetActionResult? =
+        throw CardActionException(NO_CONNECTION, isAnswerLost = false)
+
+    /** Shows the cards of a turn as the daemon has them now. */
+    suspend fun refreshCards(turnId: Long) = Unit
 
     suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit>
 
@@ -130,6 +173,8 @@ class HeyComputerRepository(
     private val wsClient: HeyComputerWsClient,
     private val deviceModel: String = "Android",
     private val nowMs: () -> Long = System::currentTimeMillis,
+    /** What was known of the server is forgotten, because there is another one now or none. */
+    private val onForgetServer: () -> Unit = {},
 ) : HeyComputerBackend {
     override val enrollmentState: StateFlow<EnrollmentState> = store.state
     override val connectionState: StateFlow<WsConnectionState> = wsClient.connectionState
@@ -226,6 +271,7 @@ class HeyComputerRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (e is ConnectionRenewedException && takeUpAgain()) return@launch
                 _activeTurn.update { current ->
                     current?.copy(
                         isStreaming = false,
@@ -234,6 +280,160 @@ class HeyComputerRepository(
                 }
             }
         }
+    }
+
+    private val _changedCards = MutableSharedFlow<List<TurnWidget>>(extraBufferCapacity = 16)
+    override val changedCards: SharedFlow<List<TurnWidget>> = _changedCards.asSharedFlow()
+
+    override suspend fun runCardAction(call: CardCall): Reply.WidgetActionResult? {
+        if (connectionState.value !is WsConnectionState.Connected) {
+            throw CardActionException(NO_CONNECTION, isAnswerLost = false)
+        }
+        val answer = CompletableDeferred<Reply.WidgetActionResult?>()
+        // The turn goes on when whoever asked for it is gone.
+        applicationScope.launch {
+            // Set while a turn that was started here is the active one.
+            var startedAtMs: Long? = null
+            fun fail(message: String, isRevoked: Boolean = false) {
+                answer.completeExceptionally(CardActionException(message, isAnswerLost = true))
+                _activeTurn.update { current ->
+                    val isThisOne = startedAtMs != null && current?.startedAtMs == startedAtMs
+                    if (current == null || !isThisOne || !current.isStreaming) return@update current
+                    current.copy(isStreaming = false, isRevoked = isRevoked, errorMessage = message)
+                }
+            }
+            try {
+                wsClient.sendRequest(call.request, cancelOnFlowClose = false).collect { reply ->
+                    when {
+                        reply is Reply.WidgetActionResult -> {
+                            showChangedCards(reply.widgets)
+                            val before = reply.startedTurn?.takeIf { reply.repeated && startedAtMs == null }
+                            if (before != null) showStartedTurn(before, call)
+                            answer.complete(reply.takeIf { before == null })
+                        }
+
+                        reply is Reply.Accepted -> {
+                            activeTurnJob?.cancel()
+                            activeTurnJob = coroutineContext[Job]
+                            _activeTurn.value = ActiveTurnSnapshot(
+                                turnId = reply.id,
+                                conversationId = call.conversationId,
+                                promptText = call.label,
+                                startedBy = call.key,
+                                isStreaming = true,
+                                startedAtMs = nowMs().also { startedAtMs = it },
+                            )
+                            answer.complete(null)
+                        }
+
+                        startedAtMs != null -> applyTurnReply(reply)
+
+                        reply is Reply.Error ->
+                            answer.completeExceptionally(CardActionException(reply.message, isAnswerLost = false))
+                    }
+                }
+                fail(NO_ANSWER)
+            } catch (e: DeviceRevokedException) {
+                fail(e.message.orEmpty(), isRevoked = true)
+                handleRevocation()
+            } catch (e: CancellationException) {
+                answer.cancel()
+                throw e
+            } catch (e: Throwable) {
+                val isRunning = startedAtMs != null && _activeTurn.value?.startedAtMs == startedAtMs
+                if (e is ConnectionRenewedException && isRunning && takeUpAgain()) return@launch
+                fail(e.message ?: "Request failed")
+            }
+        }
+        return withTimeoutOrNull(CARD_ACTION_LIMIT_MS) { Answered(answer.await()) }.let {
+            if (it == null) throw CardActionException(NO_ANSWER, isAnswerLost = true)
+            it.result
+        }
+    }
+
+    private class Answered(val result: Reply.WidgetActionResult?)
+
+    override suspend fun refreshCards(turnId: Long) {
+        val turn = withTimeoutOrNull(FETCH_LIMIT_MS) { fetchTurn(turnId).getOrNull() } ?: return
+        showChangedCards(turn.widgets.map { TurnWidget(turn.id, it) })
+    }
+
+    /** For a press that the daemon has had before, and that has started a turn then. */
+    private fun showStartedTurn(turnId: Long, call: CardCall) {
+        activeTurnJob?.cancel()
+        _activeTurn.value = ActiveTurnSnapshot(
+            turnId = turnId,
+            conversationId = call.conversationId,
+            promptText = call.label,
+            startedBy = call.key,
+            startedAtMs = nowMs(),
+        )
+        activeTurnJob = applicationScope.launch {
+            if (!takeUpAgain()) endStream("The live view ended. Refresh to see the answer.")
+        }
+    }
+
+    /**
+     * Goes on with the active turn over a new connection. Nothing is sent again: the turn runs on at the daemon, or
+     * its answer is there by now. False if that cannot be found out.
+     */
+    private suspend fun takeUpAgain(): Boolean {
+        while (true) {
+            val lost = _activeTurn.value ?: return false
+            val turnId = lost.turnId ?: return false
+            val turn = withTimeoutOrNull(FETCH_LIMIT_MS) { fetchTurn(turnId).getOrNull() } ?: return false
+            when (turn.status) {
+                // The server refuses to attach to a turn that has not started.
+                TurnStatus.QUEUED -> Unit
+                TurnStatus.RUNNING, TurnStatus.NEEDS_ATTENTION -> try {
+                    if (follow(turn.conversationId, lost)) return true
+                } catch (_: ConnectionRenewedException) {
+                    // Once more.
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return false
+                }
+                TurnStatus.COMPLETED, TurnStatus.SUPPRESSED, TurnStatus.FAILED, TurnStatus.CANCELLED -> {
+                    val wasCancelled = turn.status == TurnStatus.CANCELLED
+                    val isFailed = wasCancelled || turn.status == TurnStatus.FAILED
+                    _activeTurn.value = lost.copy(
+                        conversationId = turn.conversationId,
+                        progressStatus = null,
+                        statusNotes = turn.statusNotes,
+                        streamedMarkdown = turn.answer,
+                        widgets = turn.widgets,
+                        pendingQuestion = null,
+                        isStreaming = false,
+                        isCompleted = !isFailed,
+                        failReason = if (wasCancelled) FailReason.CANCELLED else null,
+                        errorMessage = if (isFailed) turn.errorMessage ?: "Request failed" else null,
+                    )
+                    return true
+                }
+            }
+            delay(TAKE_UP_PAUSE_MS)
+        }
+    }
+
+    /** What a person asked for. If a card has started the turn, its request is text for the agent only. */
+    private suspend fun showRequest(running: Reply.ThreadSnapshot) {
+        val turn = withTimeoutOrNull(FETCH_LIMIT_MS) { fetchTurn(running.turnId).getOrNull() }
+        if (turn?.startedByAction != null) return
+        _activeTurn.update { if (it?.turnId == running.turnId) it.copy(promptText = running.request) else it }
+    }
+
+    private fun endStream(message: String) = _activeTurn.update { current ->
+        if (current?.isStreaming == true) current.copy(isStreaming = false, errorMessage = message) else current
+    }
+
+    private fun showChangedCards(changed: List<TurnWidget>) {
+        if (changed.isEmpty()) return
+        _activeTurn.update { it?.copy(widgets = it.widgets.withCards(it.turnId, changed)) }
+        synchronized(conversationCache) {
+            for (entry in conversationCache.entries) entry.setValue(entry.value.withCards(changed))
+        }
+        _changedCards.tryEmit(changed)
     }
 
     override fun attachToConversation(conversationId: Long) {
@@ -247,39 +447,7 @@ class HeyComputerRepository(
 
         activeTurnJob = applicationScope.launch {
             try {
-                wsClient.sendRequest(
-                    Request.Attach(conversationId = conversationId),
-                    cancelOnFlowClose = true,
-                ).collect { reply ->
-                    when (reply) {
-                        is Reply.ThreadSnapshot -> {
-                            _activeTurn.value = ActiveTurnSnapshot(
-                                turnId = reply.turnId,
-                                conversationId = reply.conversationId,
-                                promptText = reply.request,
-                                progressStatus = reply.progress,
-                                statusNotes = reply.statusNotes,
-                                streamedMarkdown = reply.textSoFar,
-                                pendingQuestion = reply.pendingQuestion,
-                                isStreaming = true,
-                                isCompleted = false,
-                            )
-                        }
-
-                        else -> applyTurnReply(reply)
-                    }
-                }
-                // The server may end an attached stream without a last reply.
-                _activeTurn.update { current ->
-                    if (current?.isStreaming == true) {
-                        current.copy(
-                            isStreaming = false,
-                            errorMessage = "The live view ended. Refresh to see the answer.",
-                        )
-                    } else {
-                        current
-                    }
-                }
+                follow(conversationId, lost = null)
             } catch (e: DeviceRevokedException) {
                 _activeTurn.update { current ->
                     current?.copy(
@@ -292,6 +460,7 @@ class HeyComputerRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (e is ConnectionRenewedException && takeUpAgain()) return@launch
                 _activeTurn.update { current ->
                     current?.copy(
                         isStreaming = false,
@@ -300,6 +469,50 @@ class HeyComputerRepository(
                 }
             }
         }
+    }
+
+    /**
+     * Shows the turn that runs in a conversation until it ends. [lost] is what was known of it before the connection
+     * was another one. False if the server refuses because the turn has ended meanwhile, which is only for that case.
+     */
+    private suspend fun follow(conversationId: Long, lost: ActiveTurnSnapshot?): Boolean {
+        var isAttached = false
+        var isRefused = false
+        wsClient.sendRequest(
+            Request.Attach(conversationId = conversationId),
+            cancelOnFlowClose = true,
+        ).collect { reply ->
+            when {
+                reply is Reply.ThreadSnapshot -> {
+                    isAttached = true
+                    val before = lost?.takeIf { it.turnId == reply.turnId }
+                    _activeTurn.value = ActiveTurnSnapshot(
+                        turnId = reply.turnId,
+                        conversationId = reply.conversationId,
+                        promptText = before?.promptText.orEmpty(),
+                        startedBy = before?.startedBy,
+                        progressStatus = reply.progress,
+                        statusNotes = reply.statusNotes,
+                        streamedMarkdown = reply.textSoFar,
+                        widgets = reply.widgets,
+                        pendingQuestion = reply.pendingQuestion,
+                        isStreaming = true,
+                        isCompleted = false,
+                        startedAtMs = before?.startedAtMs ?: nowMs(),
+                    )
+                    // Not here: the replies of the turn would wait for it.
+                    if (before == null) applicationScope.launch { showRequest(reply) }
+                }
+
+                reply is Reply.Error && lost != null && !isAttached -> isRefused = true
+
+                else -> applyTurnReply(reply)
+            }
+        }
+        if (isRefused) return false
+        // The server may end an attached stream without a last reply.
+        endStream("The live view ended. Refresh to see the answer.")
+        return true
     }
 
     /** The replies of the turn that runs in a conversation, until it ends. [activeTurn] is not involved. */
@@ -329,6 +542,7 @@ class HeyComputerRepository(
             promptText = summary.promptText,
             statusNotes = summary.statusNotes,
             streamedMarkdown = summary.answerMarkdown,
+            widgets = summary.widgets,
             isStreaming = false,
             isCompleted = !isFailed,
             errorMessage = summary.errorMessage,
@@ -751,9 +965,16 @@ class HeyComputerRepository(
                     streamedMarkdown = current.streamedMarkdown + reply.text,
                 )
 
+                // Appended even if there is one with this id: the server sends each widget once.
+                is Reply.Widget -> current.copy(
+                    turnId = reply.id,
+                    widgets = current.widgets + reply.widget,
+                )
+
                 is Reply.Reset -> current.copy(
                     turnId = reply.id,
                     streamedMarkdown = "",
+                    widgets = emptyList(),
                 )
 
                 is Reply.Question -> current.copy(
@@ -774,6 +995,7 @@ class HeyComputerRepository(
                     turnId = reply.id,
                     conversationId = reply.conversationId ?: current.conversationId,
                     streamedMarkdown = reply.text,
+                    widgets = reply.widgets.ifEmpty { current.widgets },
                     statusNotes = if (reply.statusNotes.isNotEmpty()) reply.statusNotes else current.statusNotes,
                     pendingQuestion = null,
                     isStreaming = false,
@@ -846,6 +1068,7 @@ class HeyComputerRepository(
     }
 
     private fun clearCaches() {
+        onForgetServer()
         _cachedHistoryFeed.value = null
         synchronized(conversationCache) {
             conversationCache.clear()

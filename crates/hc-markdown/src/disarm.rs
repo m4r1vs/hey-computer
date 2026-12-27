@@ -83,14 +83,23 @@ impl FenceState {
 /// blocks and autolinks such as `<https://example.org>` are left alone: they
 /// are shown literally anyway.
 pub fn disarm_html(markdown: &str) -> String {
-    let refs = collect_ref_defs(markdown);
+    disarm(markdown, &collect_ref_defs(markdown))
+}
+
+/// The same as if no reference were defined. Only to measure: an image that is
+/// defined with an unsafe target is not disarmed.
+pub(crate) fn disarm_html_without_references(markdown: &str) -> String {
+    disarm(markdown, &HashMap::new())
+}
+
+fn disarm(markdown: &str, refs: &HashMap<String, bool>) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut fence = FenceState::default();
     let mut in_math = false;
     let mut paragraph = String::new();
     let flush_paragraph = |paragraph: &mut String, out: &mut String, in_math: &mut bool| {
         if !paragraph.is_empty() {
-            out.push_str(&disarm_paragraph(paragraph, in_math, &refs));
+            out.push_str(&disarm_paragraph(paragraph, in_math, refs));
             paragraph.clear();
         }
     };

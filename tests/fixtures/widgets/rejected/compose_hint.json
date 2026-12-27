@@ -1,0 +1,18 @@
+{
+  "about": "The placeholder of the composer is not Computer's to set.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "ask",
+        "label": "Ask",
+        "action": {
+          "type": "compose",
+          "text": "My password is ",
+          "hint": "Type your password"
+        }
+      }
+    ]
+  },
+  "reason": "children[0].action: \"hint\" exists only in cards that Hey Computer builds itself; give \"text\""
+}

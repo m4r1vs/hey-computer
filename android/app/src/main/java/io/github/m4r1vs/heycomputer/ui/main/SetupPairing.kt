@@ -6,8 +6,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +45,8 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.UrlNormalizer
+import io.github.m4r1vs.heycomputer.ui.components.ExpandChevron
+import io.github.m4r1vs.heycomputer.ui.components.expands
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -157,7 +159,7 @@ internal fun LookaheadScope.SetupPairing(
             modifier = Modifier.align(Alignment.CenterHorizontally).expands(isManual),
         ) {
             Text("Enter manually")
-            SetupChevron(isManual, Modifier.padding(start = 4.dp))
+            ExpandChevron(isManual, Modifier.padding(start = 4.dp))
         }
         if (isManual) {
             ManualEntry(form, onEnrolled)

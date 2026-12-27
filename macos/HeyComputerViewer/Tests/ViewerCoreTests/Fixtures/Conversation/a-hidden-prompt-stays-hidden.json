@@ -1,0 +1,39 @@
+{
+  "events": [
+    {"type": "thread_loaded", "thread": {"id": "thread-30", "title": "News", "badge": "default", "createdAt": "2026-03-02 09:14", "dropCapHint": false, "activeConversationId": 30, "turns": [
+      {"id": "31", "turnId": 31, "conversationId": 30, "prompt": "Summarise the news.", "hidePrompt": true, "badge": "default", "profile": "", "lane": "thread", "origin": "schedule", "status": "running", "createdAt": "2026-03-02 09:14", "wordCount": 0, "markdown": "", "html": "", "scheduleId": 3, "scheduleName": "news", "isMorningBrief": true}
+    ]}, "activatedDayPlanDates": [], "activeTurnId": 31},
+    {"type": "stream_snapshot", "conversationId": 30, "turnId": 31, "id": 31, "status": "running", "prompt": "Summarise the news.", "hidePrompt": false, "profile": null, "projectSlug": null, "markdown": "Nothing", "html": "<p>Nothing</p>", "progress": null, "statusNotes": [], "widgets": [], "pendingQuestion": null, "queuedMessages": []},
+    {"type": "stream_done", "id": 31, "turnId": 31, "conversationId": 30, "prompt": "Summarise the news.", "hidePrompt": false, "markdown": "Nothing new.", "html": "<p>Nothing new.</p>", "widgets": [], "denied": [], "profile": null, "projectSlug": null, "statusNotes": [], "badge": "default", "durationMs": 2400, "createdAt": "2026-03-02 09:32", "activatedDayPlanDates": []}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 30,
+          "createdAt": "2026-03-02 09:32",
+          "durationMs": 2400,
+          "html": "<p>Nothing new.</p>",
+          "id": "31",
+          "markdown": "Nothing new.",
+          "morningBrief": true,
+          "origin": "schedule",
+          "status": "completed",
+          "turnId": 31,
+          "wordCount": 2
+        }
+      }
+    ],
+    "need": {
+      "reason": "missing",
+      "reload": 31
+    },
+    "thread": {
+      "badge": "default",
+      "createdAt": "2026-03-02 09:14",
+      "id": "thread-30",
+      "title": "News"
+    }
+  }
+}

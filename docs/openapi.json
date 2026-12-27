@@ -1,6 +1,132 @@
 {
   "components": {
     "schemas": {
+      "Action": {
+        "description": "What a control does. Computer may write the first four. Their text is what\nthe person sees happen, so a host shows it.",
+        "discriminator": {
+          "mapping": {
+            "compose": "#/components/schemas/ActionCompose",
+            "host": "#/components/schemas/ActionHost",
+            "prompt": "#/components/schemas/ActionPrompt",
+            "submit": "#/components/schemas/ActionSubmit",
+            "url": "#/components/schemas/ActionUrl"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ActionPrompt"
+          },
+          {
+            "$ref": "#/components/schemas/ActionCompose"
+          },
+          {
+            "$ref": "#/components/schemas/ActionUrl"
+          },
+          {
+            "$ref": "#/components/schemas/ActionSubmit"
+          },
+          {
+            "$ref": "#/components/schemas/ActionHost"
+          }
+        ]
+      },
+      "ActionCompose": {
+        "description": "Puts `text` into the composer and sends nothing. `hint` is only the\ncomposer's placeholder, and only a tree made here has one.",
+        "properties": {
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "default": "",
+            "type": "string"
+          },
+          "type": {
+            "const": "compose",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ActionHost": {
+        "description": "Something the daemon does itself. A client sends the control's name\nand the inputs' values and nothing else: what is done, and with which\narguments, the daemon takes from its own expansion of the card.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sends": {
+            "description": "Whether it starts a turn, as `prompt` and `submit` always do. A\nhost disables such a control while the conversation is answering.",
+            "type": "boolean"
+          },
+          "type": {
+            "const": "host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "type": "object"
+      },
+      "ActionPrompt": {
+        "description": "Asks Computer this.",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "prompt",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ActionSubmit": {
+        "description": "Asks Computer this, together with what the card's inputs hold. Like\n`prompt`, it is `compose` in a card from an automated turn.",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "submit",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ActionUrl": {
+        "description": "Opens the page. Always https.",
+        "properties": {
+          "type": {
+            "const": "url",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "url"
+        ],
+        "type": "object"
+      },
       "ActiveThreadSummary": {
         "description": "Summary of an active or queued thread returned by `status` and `thread_list`.",
         "properties": {
@@ -136,6 +262,14 @@
           "",
           "Waiting for `org.freedesktop.secrets` default collection to unlock before starting the ACP agent (`agent.wait_for_keyring = true`)."
         ]
+      },
+      "Aspect": {
+        "enum": [
+          "wide",
+          "tall",
+          "square"
+        ],
+        "type": "string"
       },
       "Attachment": {
         "additionalProperties": false,
@@ -285,6 +419,53 @@
         "enum": [
           "claude",
           "agy"
+        ],
+        "type": "string"
+      },
+      "Card": {
+        "description": "One card. The root of a tree, and never inside one.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "group": {
+            "description": "Of the cards of one group in a conversation only the newest is live.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/CardState",
+            "default": "done",
+            "description": "Anything but the word `active` reads as `done`, also no state at all:\nsee [`CardState`]."
+          },
+          "subtitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "state",
+          "children"
+        ],
+        "type": "object"
+      },
+      "CardState": {
+        "description": "`done`: what the card was for has happened. Its inputs are read-only, and a\nbutton works if, and only if, it still has an action.\n\nA state this program does not know reads as `done`: whatever it means, it\nis safer not to let the inputs of such a card be used. That holds for\nanother word, for something that is no word (`null`, a number) and for a\ncard that says nothing about its state, and none of them fails the card.",
+        "enum": [
+          "active",
+          "done"
         ],
         "type": "string"
       },
@@ -495,6 +676,34 @@
           "mobile",
           "cli",
           "web"
+        ],
+        "type": "string"
+      },
+      "DiffLine": {
+        "properties": {
+          "op": {
+            "$ref": "#/components/schemas/DiffOp"
+          },
+          "runs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "op",
+          "runs"
+        ],
+        "type": "object"
+      },
+      "DiffOp": {
+        "description": "`same` is what an unknown one decodes to. It is not made here: a diff\nlists what goes and then what comes.",
+        "enum": [
+          "del",
+          "add",
+          "same"
         ],
         "type": "string"
       },
@@ -1407,6 +1616,35 @@
         ],
         "type": "object"
       },
+      "Icon": {
+        "description": "Each host has its own drawing for every name. `none` is what an unknown\nname decodes to.",
+        "enum": [
+          "calendar",
+          "clock",
+          "place",
+          "person",
+          "chat",
+          "mail",
+          "video",
+          "train",
+          "bus",
+          "task",
+          "check",
+          "warning",
+          "error",
+          "info",
+          "light",
+          "music",
+          "play",
+          "link",
+          "code",
+          "branch",
+          "memory",
+          "note",
+          "none"
+        ],
+        "type": "string"
+      },
       "InboxMessage": {
         "description": "Queued follow-up or peer-thread message waiting in a thread's runtime inbox.",
         "properties": {
@@ -1437,6 +1675,21 @@
           "typed"
         ],
         "type": "string"
+      },
+      "InputValue": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "format": "int64",
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "description": "What an input holds: a tick, a slider's position, or text (a field's, or\nthe `value` of the chosen option)."
       },
       "Lane": {
         "description": "Execution lane recorded for each turn.",
@@ -1516,6 +1769,147 @@
           "timestamp",
           "request",
           "text"
+        ],
+        "type": "object"
+      },
+      "LightChange": {
+        "description": "What becomes of the lights, never how they are now: the same change twice\nis the same as once. `card_tools` says what the texts and numbers may be.",
+        "discriminator": {
+          "mapping": {
+            "level": "#/components/schemas/LightChangeLevel",
+            "off": "#/components/schemas/LightChangeOff",
+            "power": "#/components/schemas/LightChangePower",
+            "scene": "#/components/schemas/LightChangeScene",
+            "warmth": "#/components/schemas/LightChangeWarmth"
+          },
+          "propertyName": "what"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/LightChangePower"
+          },
+          {
+            "$ref": "#/components/schemas/LightChangeLevel"
+          },
+          {
+            "$ref": "#/components/schemas/LightChangeWarmth"
+          },
+          {
+            "$ref": "#/components/schemas/LightChangeScene"
+          },
+          {
+            "$ref": "#/components/schemas/LightChangeOff"
+          }
+        ]
+      },
+      "LightChangeLevel": {
+        "additionalProperties": false,
+        "description": "0 is off.",
+        "properties": {
+          "percent": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "room": {
+            "type": "string"
+          },
+          "what": {
+            "const": "level",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "room",
+          "percent"
+        ],
+        "type": "object"
+      },
+      "LightChangeOff": {
+        "additionalProperties": false,
+        "properties": {
+          "rooms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "what": {
+            "const": "off",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "rooms"
+        ],
+        "type": "object"
+      },
+      "LightChangePower": {
+        "additionalProperties": false,
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "room": {
+            "type": "string"
+          },
+          "what": {
+            "const": "power",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "room",
+          "on"
+        ],
+        "type": "object"
+      },
+      "LightChangeScene": {
+        "additionalProperties": false,
+        "properties": {
+          "room": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene": {
+            "type": "string"
+          },
+          "what": {
+            "const": "scene",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "scene"
+        ],
+        "type": "object"
+      },
+      "LightChangeWarmth": {
+        "additionalProperties": false,
+        "properties": {
+          "mirek": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "room": {
+            "type": "string"
+          },
+          "what": {
+            "const": "warmth",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "room",
+          "mirek"
         ],
         "type": "object"
       },
@@ -1675,6 +2069,95 @@
           "max_chars"
         ],
         "type": "object"
+      },
+      "Node": {
+        "discriminator": {
+          "mapping": {
+            "badge": "#/components/schemas/NodeBadge",
+            "button": "#/components/schemas/NodeButton",
+            "choice": "#/components/schemas/NodeChoice",
+            "code": "#/components/schemas/NodeCode",
+            "count": "#/components/schemas/NodeCount",
+            "diff": "#/components/schemas/NodeDiff",
+            "disclosure": "#/components/schemas/NodeDisclosure",
+            "divider": "#/components/schemas/NodeDivider",
+            "field": "#/components/schemas/NodeField",
+            "grid": "#/components/schemas/NodeGrid",
+            "image": "#/components/schemas/NodeImage",
+            "item": "#/components/schemas/NodeItem",
+            "list": "#/components/schemas/NodeList",
+            "option": "#/components/schemas/NodeOption",
+            "progress": "#/components/schemas/NodeProgress",
+            "row": "#/components/schemas/NodeRow",
+            "section": "#/components/schemas/NodeSection",
+            "slider": "#/components/schemas/NodeSlider",
+            "text": "#/components/schemas/NodeText",
+            "toggle": "#/components/schemas/NodeToggle"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/NodeSection"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRow"
+          },
+          {
+            "$ref": "#/components/schemas/NodeGrid"
+          },
+          {
+            "$ref": "#/components/schemas/NodeList"
+          },
+          {
+            "$ref": "#/components/schemas/NodeItem"
+          },
+          {
+            "$ref": "#/components/schemas/NodeDisclosure"
+          },
+          {
+            "$ref": "#/components/schemas/NodeText"
+          },
+          {
+            "$ref": "#/components/schemas/NodeBadge"
+          },
+          {
+            "$ref": "#/components/schemas/NodeCode"
+          },
+          {
+            "$ref": "#/components/schemas/NodeDiff"
+          },
+          {
+            "$ref": "#/components/schemas/NodeProgress"
+          },
+          {
+            "$ref": "#/components/schemas/NodeImage"
+          },
+          {
+            "$ref": "#/components/schemas/NodeDivider"
+          },
+          {
+            "$ref": "#/components/schemas/NodeCount"
+          },
+          {
+            "$ref": "#/components/schemas/NodeButton"
+          },
+          {
+            "$ref": "#/components/schemas/NodeToggle"
+          },
+          {
+            "$ref": "#/components/schemas/NodeSlider"
+          },
+          {
+            "$ref": "#/components/schemas/NodeChoice"
+          },
+          {
+            "$ref": "#/components/schemas/NodeOption"
+          },
+          {
+            "$ref": "#/components/schemas/NodeField"
+          }
+        ]
       },
       "NodeAgentEvent": {
         "description": "What the node's agent reports about a task. Every kind but `Progress` is\nfinal and comes once.",
@@ -1853,6 +2336,78 @@
         ],
         "type": "object"
       },
+      "NodeBadge": {
+        "properties": {
+          "icon": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Icon"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "tone": {
+            "$ref": "#/components/schemas/Tone"
+          },
+          "type": {
+            "const": "badge",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "type": "object"
+      },
+      "NodeButton": {
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Action"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Icon"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tone": {
+            "$ref": "#/components/schemas/Tone"
+          },
+          "type": {
+            "const": "button",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "label"
+        ],
+        "type": "object"
+      },
       "NodeCapabilities": {
         "additionalProperties": false,
         "description": "Capability flags advertised by a connected [`crate::store::DeviceRole::HostNode`]\nor [`crate::store::DeviceRole::Mobile`] device.\n\nMissing fields deserialize as `false` (fail-closed on the wire).\n\nA server refuses unknown fields, so one that is older than a new capability\ndrops the whole presence of a node that reports it. Update the server before\nthe nodes.",
@@ -1890,6 +2445,10 @@
             "default": false,
             "type": "boolean"
           },
+          "lights": {
+            "description": "The node can switch Hue lights ([`NodeRpc::SetLights`]).",
+            "type": "boolean"
+          },
           "open_url": {
             "default": false,
             "type": "boolean"
@@ -1916,6 +2475,10 @@
           },
           "phone_ui": {
             "default": false,
+            "type": "boolean"
+          },
+          "play_album": {
+            "description": "The node can start a Spotify album ([`NodeRpc::PlayAlbum`]). Like\n`lights` it is on the wire only if it is so, and never in a\n[`HostSummary`]: a program without the field refuses all of it.",
             "type": "boolean"
           },
           "present": {
@@ -1966,6 +2529,10 @@
             "default": false,
             "type": "boolean"
           },
+          "lights": {
+            "description": "The node can switch Hue lights ([`NodeRpc::SetLights`]).",
+            "type": "boolean"
+          },
           "open_url": {
             "default": false,
             "type": "boolean"
@@ -1992,6 +2559,10 @@
           },
           "phone_ui": {
             "default": false,
+            "type": "boolean"
+          },
+          "play_album": {
+            "description": "The node can start a Spotify album ([`NodeRpc::PlayAlbum`]). Like\n`lights` it is on the wire only if it is so, and never in a\n[`HostSummary`]: a program without the field refuses all of it.",
             "type": "boolean"
           },
           "present": {
@@ -2021,6 +2592,82 @@
           "file_read",
           "file_write",
           "agent"
+        ],
+        "type": "object"
+      },
+      "NodeChoice": {
+        "description": "One of its `option` children. `value` is the chosen one's.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Action"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "const": "choice",
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "label",
+          "children"
+        ],
+        "type": "object"
+      },
+      "NodeCode": {
+        "description": "`text` is what Computer writes. A view has `lines` in its place.",
+        "properties": {
+          "lang": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lines": {
+            "items": {
+              "items": {
+                "$ref": "#/components/schemas/Run"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "text": {
+            "type": "string"
+          },
+          "type": {
+            "const": "code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
         ],
         "type": "object"
       },
@@ -2190,6 +2837,98 @@
         ],
         "type": "object"
       },
+      "NodeCount": {
+        "description": "How many of the controls that can be ticked and whose name starts with\nthe segment `of` are ticked. Every host prints `<ticked>/<all> <label>`.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "of": {
+            "type": "string"
+          },
+          "type": {
+            "const": "count",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "of",
+          "label"
+        ],
+        "type": "object"
+      },
+      "NodeDiff": {
+        "description": "`before` and `after` are what Computer writes. A view has `lines` in\ntheir place: what goes, then what comes.",
+        "properties": {
+          "after": {
+            "type": "string"
+          },
+          "before": {
+            "type": "string"
+          },
+          "lang": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/DiffLine"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "diff",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
+      "NodeDisclosure": {
+        "description": "Folded away until asked for.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "open": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "const": "disclosure",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "children"
+        ],
+        "type": "object"
+      },
+      "NodeDivider": {
+        "properties": {
+          "type": {
+            "const": "divider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
       "NodeErrorCode": {
         "description": "Structured error codes returned by [`NodeRpcResult::Error`] and\nserver-side `NodeRegistry` resolution.",
         "enum": [
@@ -2229,6 +2968,207 @@
           "conversation_id",
           "actor",
           "lane"
+        ],
+        "type": "object"
+      },
+      "NodeField": {
+        "description": "A line of text to type. Its action runs when the line is sent.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Action"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "const": "field",
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "label"
+        ],
+        "type": "object"
+      },
+      "NodeGrid": {
+        "description": "Cells of equal width.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "grid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "children"
+        ],
+        "type": "object"
+      },
+      "NodeImage": {
+        "properties": {
+          "alt": {
+            "default": "",
+            "type": "string"
+          },
+          "aspect": {
+            "$ref": "#/components/schemas/Aspect"
+          },
+          "type": {
+            "const": "image",
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "url",
+          "alt"
+        ],
+        "type": "object"
+      },
+      "NodeItem": {
+        "description": "One row. With `name` and `checked` it can be ticked.",
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Action"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Runs when the tick changes."
+          },
+          "checked": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Icon"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "description": "Short and set apart: a time, a reference, a count.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subtitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "tone": {
+            "$ref": "#/components/schemas/Tone"
+          },
+          "type": {
+            "const": "item",
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "title"
+        ],
+        "type": "object"
+      },
+      "NodeList": {
+        "description": "Rows below each other, usually of `item`.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "list",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "children"
+        ],
+        "type": "object"
+      },
+      "NodeOption": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "type": {
+            "const": "option",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "value",
+          "label"
         ],
         "type": "object"
       },
@@ -2360,6 +3300,57 @@
         ],
         "type": "string"
       },
+      "NodeProgress": {
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "progress",
+            "type": "string"
+          },
+          "value": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "type",
+          "value",
+          "max"
+        ],
+        "type": "object"
+      },
+      "NodeRow": {
+        "description": "Side by side, wrapping when there is no room.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "row",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "children"
+        ],
+        "type": "object"
+      },
       "NodeRpc": {
         "description": "Typed capability RPC issued by the server to a connected host or mobile node.",
         "discriminator": {
@@ -2386,8 +3377,10 @@
             "phone_device": "#/components/schemas/NodeRpcPhoneDevice",
             "phone_notifications": "#/components/schemas/NodeRpcPhoneNotifications",
             "phone_ui": "#/components/schemas/NodeRpcPhoneUi",
+            "play_album": "#/components/schemas/NodeRpcPlayAlbum",
             "present": "#/components/schemas/NodeRpcPresent",
             "read_file": "#/components/schemas/NodeRpcReadFile",
+            "set_lights": "#/components/schemas/NodeRpcSetLights",
             "write_file": "#/components/schemas/NodeRpcWriteFile"
           },
           "propertyName": "kind"
@@ -2407,6 +3400,12 @@
           },
           {
             "$ref": "#/components/schemas/NodeRpcOpenUrl"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcPlayAlbum"
+          },
+          {
+            "$ref": "#/components/schemas/NodeRpcSetLights"
           },
           {
             "$ref": "#/components/schemas/NodeRpcOpenViewer"
@@ -3108,6 +4107,24 @@
         ],
         "type": "object"
       },
+      "NodeRpcPlayAlbum": {
+        "additionalProperties": false,
+        "description": "Start a Spotify album, for a person who used the button of a card.",
+        "properties": {
+          "album_id": {
+            "type": "string"
+          },
+          "kind": {
+            "const": "play_album",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "album_id"
+        ],
+        "type": "object"
+      },
       "NodeRpcPresent": {
         "additionalProperties": false,
         "properties": {
@@ -3628,6 +4645,24 @@
         ],
         "type": "object"
       },
+      "NodeRpcSetLights": {
+        "additionalProperties": false,
+        "description": "Change Hue lights, for a person who used a control of a card.",
+        "properties": {
+          "change": {
+            "$ref": "#/components/schemas/LightChange"
+          },
+          "kind": {
+            "const": "set_lights",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "change"
+        ],
+        "type": "object"
+      },
       "NodeRpcWriteFile": {
         "additionalProperties": false,
         "description": "Write one file of at most [`MAX_HOST_FILE_BYTES`].",
@@ -3669,6 +4704,147 @@
           "overwrite",
           "create_dirs",
           "auth"
+        ],
+        "type": "object"
+      },
+      "NodeSection": {
+        "description": "A part of the card with a heading of its own.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "section",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "children"
+        ],
+        "type": "object"
+      },
+      "NodeSlider": {
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Action"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "max": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "min": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "step": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "slider",
+            "type": "string"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "label",
+          "min",
+          "max",
+          "step",
+          "value"
+        ],
+        "type": "object"
+      },
+      "NodeText": {
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/TextRole"
+          },
+          "text": {
+            "type": "string"
+          },
+          "tone": {
+            "$ref": "#/components/schemas/Tone"
+          },
+          "type": {
+            "const": "text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "text"
+        ],
+        "type": "object"
+      },
+      "NodeToggle": {
+        "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Action"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checked": {
+            "default": false,
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "const": "toggle",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "label",
+          "checked"
         ],
         "type": "object"
       },
@@ -6501,7 +7677,8 @@
             "thread_snapshot": "#/components/schemas/ReplyThreadSnapshot",
             "thread_transcript": "#/components/schemas/ReplyThreadTranscript",
             "turn": "#/components/schemas/ReplyTurn",
-            "widget": "#/components/schemas/ReplyWidget"
+            "widget": "#/components/schemas/ReplyWidget",
+            "widget_action_result": "#/components/schemas/ReplyWidgetActionResult"
           },
           "propertyName": "type"
         },
@@ -6679,6 +7856,9 @@
           },
           {
             "$ref": "#/components/schemas/ReplyPhoneTaskResult"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyWidgetActionResult"
           },
           {
             "$ref": "#/components/schemas/ReplyError"
@@ -6918,7 +8098,7 @@
         "properties": {
           "has_more": {
             "default": false,
-            "description": "`limit` left out older turns.",
+            "description": "Older turns were left out: by `limit`, or because the reply would\nhave become too long.",
             "type": "boolean"
           },
           "turns": {
@@ -7711,6 +8891,17 @@
           "status": {
             "type": "string"
           },
+          "taken": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Taken"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only on the stream of a follow-up, once, when a running turn takes\nit in: what comes after it on this stream is of that turn."
+          },
           "type": {
             "const": "progress",
             "type": "string"
@@ -8284,6 +9475,62 @@
         ],
         "type": "object"
       },
+      "ReplyWidgetActionResult": {
+        "description": "What became of a `widget_action`. For one that started a turn it comes\njust before the `answer`, and only if the turn did what the card was\nfor; for one that did not, it is the only line.",
+        "properties": {
+          "action_id": {
+            "type": "string"
+          },
+          "message": {
+            "description": "For the person who used the control.",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/WidgetActionOutcome"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WidgetActionRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only with `refused`."
+          },
+          "repeated": {
+            "description": "This `action_id` came before, and nothing was done again.",
+            "type": "boolean"
+          },
+          "started_turn": {
+            "description": "The turn that the action started.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "widget_action_result",
+            "type": "string"
+          },
+          "widgets": {
+            "description": "Cards to show in the place of those with the same turn and id.",
+            "items": {
+              "$ref": "#/components/schemas/TurnWidget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "type",
+          "action_id",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "Request": {
         "discriminator": {
           "mapping": {
@@ -8357,13 +9604,17 @@
             "thread_read": "#/components/schemas/RequestThreadRead",
             "thread_send_message": "#/components/schemas/RequestThreadSendMessage",
             "thread_wait_coding": "#/components/schemas/RequestThreadWaitCoding",
-            "turn_get": "#/components/schemas/RequestTurnGet"
+            "turn_get": "#/components/schemas/RequestTurnGet",
+            "widget_action": "#/components/schemas/RequestWidgetAction"
           },
           "propertyName": "type"
         },
         "oneOf": [
           {
             "$ref": "#/components/schemas/RequestAsk"
+          },
+          {
+            "$ref": "#/components/schemas/RequestWidgetAction"
           },
           {
             "$ref": "#/components/schemas/RequestAttach"
@@ -9140,7 +10391,7 @@
             "type": "boolean"
           },
           "limit": {
-            "description": "The newest this many of them; all without it.",
+            "description": "The newest this many of them; all without it. Either way fewer if\nthe reply would become too long, see `has_more`.",
             "format": "int64",
             "minimum": 0,
             "type": [
@@ -10807,6 +12058,53 @@
         ],
         "type": "object"
       },
+      "RequestWidgetAction": {
+        "additionalProperties": false,
+        "description": "A person used a control of a card that the daemon acts on (`host` and\n`submit`). The request only names the control: what it does, and every\ntext of that, the daemon takes from its own copy of the card\n(`crate::card_actions`). The reply is one `widget_action_result`, or,\nif the control starts a turn, `accepted` and the stream of that turn.",
+        "properties": {
+          "action_id": {
+            "description": "Made up anew by the client each time a person uses a control: 8 to\n64 of `A-Z`, `a-z`, `0-9`, `_` and `-`. A request that comes twice\nwith the same one is carried out once.",
+            "type": "string"
+          },
+          "control": {
+            "description": "The name of the control.",
+            "type": "string"
+          },
+          "rev": {
+            "description": "`WidgetSpec::rev` of the card that the person sees.",
+            "type": "string"
+          },
+          "turn_id": {
+            "description": "The turn that shows the card.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "widget_action",
+            "type": "string"
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/InputValue"
+            },
+            "description": "What the inputs of the card hold, by their names. One that is\nleft out holds what the card says.",
+            "type": "object"
+          },
+          "widget_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "turn_id",
+          "widget_id",
+          "rev",
+          "control",
+          "action_id"
+        ],
+        "type": "object"
+      },
       "RingerMode": {
         "description": "Android ringer mode.",
         "enum": [
@@ -10815,6 +12113,22 @@
           "silent"
         ],
         "type": "string"
+      },
+      "Run": {
+        "description": "Neighbouring characters of one line that are colored alike.",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "token": {
+            "$ref": "#/components/schemas/Token"
+          }
+        },
+        "required": [
+          "token",
+          "text"
+        ],
+        "type": "object"
       },
       "ScheduleRecord": {
         "description": "One row from the `schedules` table (schema v3).",
@@ -11088,6 +12402,52 @@
         ],
         "type": "string"
       },
+      "Taken": {
+        "description": "A follow-up that gets no turn of its own, because turn `turn_id` took it in.",
+        "properties": {
+          "as": {
+            "$ref": "#/components/schemas/TakenAs"
+          },
+          "turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn_id",
+          "as"
+        ],
+        "type": "object"
+      },
+      "TakenAs": {
+        "description": "A client reads a word that it does not know as `absorbed`.\n\n- `answer`: It answers the question that the turn was waiting with.\n- `absorbed`: The turn read it from its inbox.",
+        "enum": [
+          "answer",
+          "absorbed"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "It answers the question that the turn was waiting with.",
+          "The turn read it from its inbox."
+        ]
+      },
+      "TextRole": {
+        "description": "- `lead`: The one sentence the card is about.\n- `note`: Beside the point: a remark, a reason, what was left out.\n- `quote`: Somebody else's words.",
+        "enum": [
+          "body",
+          "lead",
+          "note",
+          "quote"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "The one sentence the card is about.",
+          "Beside the point: a remark, a reason, what was left out.",
+          "Somebody else's words."
+        ]
+      },
       "ThreadRunState": {
         "description": "Live execution state of an active or queued user thread.",
         "enum": [
@@ -11097,6 +12457,42 @@
           "queued"
         ],
         "type": "string"
+      },
+      "Token": {
+        "description": "The names of [`hc_markdown::highlight::Token`], so that code in a card is\ncolored like code in an answer.",
+        "enum": [
+          "comment",
+          "doc",
+          "kw",
+          "op",
+          "str",
+          "fn",
+          "entity",
+          "type",
+          "prop",
+          "num",
+          "meta",
+          "fg"
+        ],
+        "type": "string"
+      },
+      "Tone": {
+        "description": "What something means, never a color.\n\n- `accent`: Stands out: the main button, the thing to look at.",
+        "enum": [
+          "good",
+          "warn",
+          "bad",
+          "neutral",
+          "accent"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "",
+          "",
+          "",
+          "Stands out: the main button, the thing to look at."
+        ]
       },
       "TurnOrigin": {
         "description": "Origin recorded on each turn so `hey-computer distill` skips automated\nscheduled, pre-collector, and self-distillation runs.",
@@ -11243,6 +12639,13 @@
               "null"
             ]
           },
+          "started_by_action": {
+            "description": "The control of a card that started this turn, such as `plan.confirm`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "$ref": "#/components/schemas/TurnStatus"
           },
@@ -11301,6 +12704,24 @@
         ],
         "type": "string"
       },
+      "TurnWidget": {
+        "description": "A card and the turn that shows it.",
+        "properties": {
+          "turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "widget": {
+            "$ref": "#/components/schemas/WidgetSpec"
+          }
+        },
+        "required": [
+          "turn_id",
+          "widget"
+        ],
+        "type": "object"
+      },
       "Weekday": {
         "description": "Day of the week for repeating phone alarms.",
         "enum": [
@@ -11314,6 +12735,48 @@
         ],
         "type": "string"
       },
+      "WidgetActionOutcome": {
+        "description": "- `refused`: Nothing was done, and `reason` says why.\n- `unavailable`: Nothing here can do it.\n- `failed`: It was tried. Also what an outcome that this program does not know reads as.",
+        "enum": [
+          "done",
+          "refused",
+          "unavailable",
+          "failed"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "Nothing was done, and `reason` says why.",
+          "Nothing here can do it.",
+          "It was tried. Also what an outcome that this program does not know reads as."
+        ]
+      },
+      "WidgetActionRefusal": {
+        "description": "- `not_found`: There is no such turn or card.\n- `card_done`: What the card was for has happened.\n- `superseded`: A newer card of the same group is in the conversation.\n- `changed`: The card is not the one the person saw.\n- `unknown_control`: The card has no such control, or none that the daemon acts on.\n- `busy`: The conversation is answering, or the same action is under way.\n- `action_id_reused`: The `action_id` was used for another action before.\n- `other`: A reason that this program does not know.",
+        "enum": [
+          "invalid_value",
+          "not_found",
+          "card_done",
+          "superseded",
+          "changed",
+          "unknown_control",
+          "busy",
+          "action_id_reused",
+          "other"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "There is no such turn or card.",
+          "What the card was for has happened.",
+          "A newer card of the same group is in the conversation.",
+          "The card is not the one the person saw.",
+          "The card has no such control, or none that the daemon acts on.",
+          "The conversation is answering, or the same action is under way.",
+          "The `action_id` was used for another action before.",
+          "A reason that this program does not know."
+        ]
+      },
       "WidgetSpec": {
         "description": "Structured widget card or custom interactive HTML/SVG surface captured from\n`hey-computer mcp-ui` (`show_widget` / `propose_widget_template`).",
         "properties": {
@@ -11321,13 +12784,39 @@
             "default": null
           },
           "id": {
+            "description": "No other card of the turn has it (`widget::ids`).",
             "type": "string"
           },
           "kind": {
             "type": "string"
           },
+          "rev": {
+            "description": "Which version of the card `view` shows. A `widget_action` sends it\nback, and is refused if the card has changed since. Ticking something\ndoes not change it. Made with `view`, and never stored either.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slot": {
+            "description": "The name that Computer gave the card, where the id is another one\nbecause the name was taken. The `::widget[<name>]` line that places\nthe card in the answer uses the name: it is `slot`, or `id` without\none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "title": {
             "type": "string"
+          },
+          "view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Card"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The card as a tree of elements, which is what a host draws. It is made\nwhen a card is sent to a client and never stored (`crate::widget`). A\ncard from an older daemon has none, and a host then shows its title.\n\nIt is a raw value here, so that a host node hands on what it does not\nknow, and a tree that cannot be read costs one card and not the reply."
           }
         },
         "required": [
@@ -12126,7 +13615,7 @@
                 }
               }
             },
-            "description": "The body is not a valid `Request` (message starts with `invalid request JSON:`), or it is a streaming request (`ask` with `stream: true`, `attach`, `read_aloud`, `notify_hold`), which needs `/v1/rpc/ndjson` or `/v1/ws`."
+            "description": "The body is not a valid `Request` (message starts with `invalid request JSON:`), or it is a streaming request (`ask` with `stream: true`, `attach`, `widget_action`, `read_aloud`, `notify_hold`), which needs `/v1/rpc/ndjson` or `/v1/ws`."
           },
           "401": {
             "content": {
@@ -12196,7 +13685,7 @@
                 }
               }
             },
-            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`."
+            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `widget_action` produces one `widget_action_result`; if it starts a turn, it produces `accepted` and the lines of an `ask` with `stream: true`, with a `widget_action_result` before the `answer` if the card changed. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`."
           },
           "400": {
             "content": {

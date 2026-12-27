@@ -685,6 +685,8 @@ async fn create_update_rename_doctor_cwd_index_and_turn_context() {
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(1, "All green.".to_string(), Vec::new(), now - 500);
     store.shutdown().await;
@@ -812,6 +814,8 @@ async fn partitioned_distill_resolves_independent_project_memory_and_scopes_turn
         origin_host: None,
         origin_platform: None,
         origin_location: None,
+        started_by_action: None,
+        asked_by_person: false,
     });
     store.finish_completed(1, "Decided X.".to_string(), Vec::new(), now - 500);
     store.shutdown().await;

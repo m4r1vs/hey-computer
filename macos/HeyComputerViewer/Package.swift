@@ -26,9 +26,29 @@ let package = Package(
             name: "ViewerShared",
             path: "Sources/Shared"
         ),
+        // One part of an answer in a web view. It knows neither the app's state nor
+        // its socket, so that its tests can run it alone.
+        .target(
+            name: "ViewerMarkdown",
+            path: "Sources/Markdown"
+        ),
+        // The cards of an answer, drawn with the system's controls. What a control does
+        // is up to the owner.
+        .target(
+            name: "ViewerCards",
+            dependencies: ["ViewerShared"],
+            path: "Sources/Cards"
+        ),
+        // A conversation from parts of both kinds. It is no part of the app, so that
+        // its tests can run it alone.
+        .target(
+            name: "ViewerConversation",
+            dependencies: ["ViewerShared", "ViewerMarkdown", "ViewerCards"],
+            path: "Sources/Conversation"
+        ),
         .executableTarget(
             name: "HeyComputerViewer",
-            dependencies: ["ViewerShared"],
+            dependencies: ["ViewerShared", "ViewerCards", "ViewerConversation", "ViewerMarkdown"],
             path: "Sources/App"
         ),
         .executableTarget(
@@ -39,7 +59,30 @@ let package = Package(
         .testTarget(
             name: "ViewerCoreTests",
             dependencies: ["ViewerShared"],
-            path: "Tests/ViewerCoreTests"
+            path: "Tests/ViewerCoreTests",
+            // Read from the source tree, as the tests read `assets/`.
+            exclude: ["Fixtures"]
+        ),
+        .testTarget(
+            name: "ViewerMarkdownTests",
+            dependencies: ["ViewerMarkdown"],
+            path: "Tests/ViewerMarkdownTests"
+        ),
+        .testTarget(
+            name: "ViewerCardsTests",
+            dependencies: ["ViewerCards"],
+            path: "Tests/ViewerCardsTests"
+        ),
+        .testTarget(
+            name: "ViewerConversationTests",
+            dependencies: ["ViewerConversation", "ViewerMarkdown"],
+            path: "Tests/ViewerConversationTests"
+        ),
+        // The app with the real bridge and a daemon of its own. See `ScratchDaemon`.
+        .testTarget(
+            name: "ViewerAppTests",
+            dependencies: ["HeyComputerViewer", "ViewerConversation", "ViewerMarkdown", "ViewerCards", "ViewerShared"],
+            path: "Tests/ViewerAppTests"
         ),
     ]
 )

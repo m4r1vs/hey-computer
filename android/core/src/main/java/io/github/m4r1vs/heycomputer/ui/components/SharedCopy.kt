@@ -20,6 +20,7 @@ data class SharedCopy(
     val status: Status,
     val empty: Empty,
     val coding: Coding,
+    val card: Card,
 ) {
     @Serializable
     data class Brand(
@@ -145,6 +146,18 @@ data class SharedCopy(
     data class Coding(
         val takeover: String,
         val handback: String,
+    )
+
+    @Serializable
+    data class Card(
+        val done: String,
+        val superseded: String,
+        val good: String,
+        val warn: String,
+        val bad: String,
+        val send: String,
+        val changes: String,
+        val cut: String,
     )
 
     companion object {

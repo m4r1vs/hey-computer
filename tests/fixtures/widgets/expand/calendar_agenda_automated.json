@@ -1,0 +1,93 @@
+{
+  "about": "A card from a scheduled turn. What would ask Computer at once only fills the composer; the link stays a link.",
+  "host": {},
+  "input": {
+    "automated": true,
+    "data": {
+      "conflictNote": "Two meetings at 09:00",
+      "events": [
+        {
+          "end": "09:15",
+          "meetUrl": "https://meet.example.org/stand-up",
+          "start": "09:00",
+          "title": "Stand-up"
+        }
+      ]
+    },
+    "kind": "calendar_agenda",
+    "title": "Tomorrow"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Propose a schedule adjustment to resolve this calendar conflict: \"Two meetings at 09:00\"",
+              "type": "compose"
+            },
+            "label": "Resolve",
+            "name": "resolve",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "icon": "warning",
+        "title": "Two meetings at 09:00",
+        "tone": "warn",
+        "type": "item"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "action": {
+                      "type": "url",
+                      "url": "https://meet.example.org/stand-up"
+                    },
+                    "icon": "video",
+                    "label": "Join",
+                    "name": "event.0.meet",
+                    "type": "button"
+                  },
+                  {
+                    "action": {
+                      "text": "Prepare a concise briefing and talking points for \"Stand-up\" at \"09:00–09:15\".",
+                      "type": "compose"
+                    },
+                    "icon": "note",
+                    "label": "Prep brief",
+                    "name": "event.0.prep",
+                    "type": "button"
+                  },
+                  {
+                    "action": {
+                      "text": "Add a 15-minute transition buffer after \"Stand-up\" at \"09:15\" and check for conflicts.",
+                      "type": "compose"
+                    },
+                    "icon": "clock",
+                    "label": "Add buffer",
+                    "name": "event.0.buffer",
+                    "type": "button"
+                  }
+                ],
+                "type": "row"
+              }
+            ],
+            "meta": "09:00–09:15",
+            "subtitle": "Work",
+            "title": "Stand-up",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      }
+    ],
+    "state": "active",
+    "title": "Tomorrow"
+  }
+}

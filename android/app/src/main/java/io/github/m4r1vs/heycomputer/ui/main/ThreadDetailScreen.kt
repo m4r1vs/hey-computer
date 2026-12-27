@@ -11,6 +11,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,7 +30,6 @@ import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -57,6 +58,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -66,12 +68,12 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -86,19 +88,28 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.data.answerNow
-import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
+import io.github.m4r1vs.heycomputer.markdown.MarkdownNative
+import io.github.m4r1vs.heycomputer.markdown.hasNoText
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
+import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
+import io.github.m4r1vs.heycomputer.ui.components.MetaPill
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.replacedCards
+import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
@@ -108,6 +119,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(
+    ExperimentalFoundationApi::class,
     ExperimentalMaterial3Api::class,
     ExperimentalMaterial3ExpressiveApi::class,
 )
@@ -125,6 +137,8 @@ internal fun ThreadDetailScreen(
     onNavigateBack: () -> Unit,
     onOpenSetup: () -> Unit,
     haptics: HapticsPlayer = NoOpHapticsPlayer,
+    cardInputs: CardInputs = remember { CardInputs() },
+    cardActions: CardActions? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -263,6 +277,10 @@ internal fun ThreadDetailScreen(
         }
     }
 
+    LaunchedEffect(repository, conversationId) {
+        repository.changedCards.collect { loaded = loaded.withCards(it) }
+    }
+
     // The thread opens at its end, and is read upwards from there.
     LaunchedEffect(turns) { MarkdownDocuments.preload(turns.map { it.answer }.asReversed()) }
 
@@ -332,8 +350,7 @@ internal fun ThreadDetailScreen(
             matchingActiveTurn.pendingQuestion != null ||
             matchingActiveTurn.errorMessage != null ||
             matchingActiveTurn.isRevoked ||
-            (matchingActiveTurn.streamedMarkdown.isNotBlank() &&
-                turns.none { it.id == matchingActiveTurn.turnId && it.answer == matchingActiveTurn.streamedMarkdown })
+            hasUnsavedAnswer(matchingActiveTurn, turns)
         )
 
     // Only for a new last turn: scrolling on every chunk would take a reader back to the start of the
@@ -415,6 +432,33 @@ internal fun ThreadDetailScreen(
         },
     )
     SideEffect { dock.thread = input }
+    val latestInput by rememberUpdatedState(input)
+    val replaced = remember(turns, matchingActiveTurn?.turnId, matchingActiveTurn?.widgets) {
+        val live = matchingActiveTurn?.let { (it.turnId ?: return@let null) to it.widgets }
+        replacedCards(turns.map { it.id to it.widgets } + listOfNotNull(live))
+    }
+    // What a card sends goes the way of what is typed, but never as a nudge.
+    val cannotSend = matchingActiveTurn?.isStreaming == true || message !is ThreadMessage.Ask
+    val startedBy = activeTurn?.takeIf { it.isStreaming }?.startedBy
+    val cards = remember(cardInputs, cardActions, effectiveConversationId, cannotSend, startedBy, replaced, dock) {
+        CardHost(
+            inputs = cardInputs,
+            isAnswering = cannotSend,
+            conversationId = effectiveConversationId,
+            actions = cardActions,
+            startedBy = startedBy,
+            replaced = replaced,
+            onPrompt = { latestInput.onSend(it, InputSource.TYPED) },
+            onCompose = { text, hint -> dock.offer = ComposerOffer(text, hint) },
+            onStart = {
+                // As for a message that is sent here.
+                startedNewTurnHere = true
+                lastCelebratedTurnId = -1L
+                wasStreaming = true
+                haptics.play(HapticCue.MESSAGE_SENT)
+            },
+        )
+    }
     // The nudge did not get through, and the turn is seen to go on.
     LaunchedEffect(matchingActiveTurn?.turnId) { matchingActiveTurn?.turnId?.let { loaded = loaded.withoutInterrupted(it) } }
     DisposableEffect(dock) { onDispose { dock.thread = null } }
@@ -530,52 +574,58 @@ internal fun ThreadDetailScreen(
             }
 
             else -> {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(top = innerPadding.calculateTopPadding()),
-                    contentPadding = remember(dock) { AboveDock(16.dp, 12.dp) { dock.height } },
-                    verticalArrangement = Arrangement.spacedBy(24.dp),
-                ) {
-                    if (loaded.hasMore) {
-                        item(key = "older") {
-                            OlderTurns(hasFailed = olderFailed, onRetry = ::loadOlder)
+                val density = LocalDensity.current
+                val seen = remember(dock, density) { SeenAboveDock { with(density) { dock.height.toPx() } } }
+                CompositionLocalProvider(LocalBringIntoViewSpec provides seen) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = innerPadding.calculateTopPadding()),
+                        contentPadding = remember(dock) { AboveDock(16.dp, 12.dp) { dock.height } },
+                        verticalArrangement = Arrangement.spacedBy(24.dp),
+                    ) {
+                        if (loaded.hasMore) {
+                            item(key = "older") {
+                                OlderTurns(hasFailed = olderFailed, onRetry = ::loadOlder)
+                            }
                         }
-                    }
 
-                    items(
-                        items = turns,
-                        key = { "turn_${it.id}" },
-                    ) { turn ->
-                        TurnItem(
-                            turn = turn,
-                            onCopy = { copyTextToClipboard(context, it) },
-                        )
-                    }
-
-                    if (showLiveSnapshot && matchingActiveTurn != null) {
-                        item(key = "live_snapshot") {
-                            ActiveTurnItem(
-                                snapshot = matchingActiveTurn,
-                                hidePromptBubble = turns.any { it.id == matchingActiveTurn.turnId },
-                                isSubmittingQuestion = isSubmittingQuestion,
-                                questionActionError = questionActionError,
+                        items(
+                            items = turns,
+                            key = { "turn_${it.id}" },
+                        ) { turn ->
+                            TurnItem(
+                                turn = turn,
+                                cards = cards,
                                 onCopy = { copyTextToClipboard(context, it) },
-                                onAnswerQuestion = { convId, answer ->
-                                    isSubmittingQuestion = true
-                                    questionActionError = null
-                                    scope.launch {
-                                        repository.answerNow(convId, answer)
-                                            .onFailure { err ->
-                                                questionActionError = err.message ?: "Failed to submit answer"
-                                            }
-                                        isSubmittingQuestion = false
-                                    }
-                                },
-                                onOpenSetup = onOpenSetup,
-                                haptics = haptics,
                             )
+                        }
+
+                        if (showLiveSnapshot && matchingActiveTurn != null) {
+                            item(key = "live_snapshot") {
+                                ActiveTurnItem(
+                                    snapshot = matchingActiveTurn,
+                                    cards = cards,
+                                    hidePromptBubble = turns.any { it.id == matchingActiveTurn.turnId },
+                                    isSubmittingQuestion = isSubmittingQuestion,
+                                    questionActionError = questionActionError,
+                                    onCopy = { copyTextToClipboard(context, it) },
+                                    onAnswerQuestion = { convId, answer ->
+                                        isSubmittingQuestion = true
+                                        questionActionError = null
+                                        scope.launch {
+                                            repository.answerNow(convId, answer)
+                                                .onFailure { err ->
+                                                    questionActionError = err.message ?: "Failed to submit answer"
+                                                }
+                                            isSubmittingQuestion = false
+                                        }
+                                    },
+                                    onOpenSetup = onOpenSetup,
+                                    haptics = haptics,
+                                )
+                            }
                         }
                     }
                 }
@@ -648,22 +698,27 @@ private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
 @Composable
 private fun TurnItem(
     turn: TurnRecord,
+    cards: CardHost,
     onCopy: (String) -> Unit,
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (turn.request.isNotBlank()) {
+        // What a card asks for is worded for Computer, with all that the card knows.
+        if (turn.request.isNotBlank() && turn.startedByAction == null) {
             UserPromptBubble(text = turn.request)
         }
 
         Steps(notes = turn.statusNotes)
 
-        if (turn.answer.isNotBlank()) {
-            AssistantMarkdown(
+        if (turn.answer.isNotBlank() || turn.widgets.isNotEmpty()) {
+            AnswerContent(
+                turnId = turn.id,
                 markdown = turn.answer,
+                widgets = turn.widgets,
                 streaming = false,
+                host = cards,
                 modifier = Modifier.fillMaxWidth(),
                 selectable = true,
             )
@@ -677,9 +732,7 @@ private fun TurnItem(
             StatusBanner(text = errText, isError = true)
         }
 
-        if (turn.answer.isNotBlank() || turn.widgets.isNotEmpty()) {
-            AnswerFooter(answer = turn.answer, widgets = turn.widgets.size, onCopy = onCopy)
-        }
+        if (!hasNoText(turn.answer)) AnswerFooter(answer = turn.answer, onCopy = onCopy)
     }
 }
 
@@ -696,7 +749,7 @@ private fun Steps(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit) {
+private fun AnswerFooter(answer: String, onCopy: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
     var copies by remember { mutableIntStateOf(0) }
@@ -706,42 +759,28 @@ private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit)
         delay(COPIED_MS)
         isCopied = false
     }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    // The icon, not its larger button, stands at the edge of the text.
+    IconButton(
+        onClick = {
+            onCopy(MarkdownNative.sourceWithoutSlots(answer) ?: answer)
+            copies++
+        },
+        shapes = IconButtonDefaults.shapes(),
+        modifier = Modifier.offset(x = (-11).dp),
     ) {
-        if (answer.isNotBlank()) {
-            // The icon, not its larger button, stands at the edge of the text.
-            IconButton(
-                onClick = {
-                    onCopy(answer)
-                    copies++
-                },
-                shapes = IconButtonDefaults.shapes(),
-                modifier = Modifier.offset(x = (-11).dp),
-            ) {
-                AnimatedContent(
-                    targetState = isCopied,
-                    transitionSpec = {
-                        (scaleIn(motion.fastSpatialSpec(), 0.4f) + fadeIn(motion.fastEffectsSpec()))
-                            .togetherWith(scaleOut(motion.fastSpatialSpec(), 0.4f) + fadeOut(motion.fastEffectsSpec()))
-                    },
-                    label = "copied",
-                ) { isDone ->
-                    Icon(
-                        imageVector = if (isDone) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = SharedCopy.shared.turn.copyAnswer,
-                        modifier = Modifier.size(20.dp),
-                        tint = if (isDone) colors.primary else colors.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-        if (widgets > 0) {
-            MetaPill(
-                text = if (widgets == 1) "1 widget, not shown here" else "$widgets widgets, not shown here",
-                containerColor = colors.secondaryContainer,
-                contentColor = colors.onSecondaryContainer,
+        AnimatedContent(
+            targetState = isCopied,
+            transitionSpec = {
+                (scaleIn(motion.fastSpatialSpec(), 0.4f) + fadeIn(motion.fastEffectsSpec()))
+                    .togetherWith(scaleOut(motion.fastSpatialSpec(), 0.4f) + fadeOut(motion.fastEffectsSpec()))
+            },
+            label = "copied",
+        ) { isDone ->
+            Icon(
+                imageVector = if (isDone) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                contentDescription = SharedCopy.shared.turn.copyAnswer,
+                modifier = Modifier.size(20.dp),
+                tint = if (isDone) colors.primary else colors.onSurfaceVariant,
             )
         }
     }
@@ -750,6 +789,7 @@ private fun AnswerFooter(answer: String, widgets: Int, onCopy: (String) -> Unit)
 @Composable
 private fun ActiveTurnItem(
     snapshot: ActiveTurnSnapshot,
+    cards: CardHost,
     hidePromptBubble: Boolean,
     isSubmittingQuestion: Boolean,
     questionActionError: String?,
@@ -765,7 +805,7 @@ private fun ActiveTurnItem(
     val isInFront = LocalWindowInfo.current.isWindowFocused
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        if (!hidePromptBubble && snapshot.promptText.isNotBlank()) {
+        if (!hidePromptBubble && snapshot.promptText.isNotBlank() && snapshot.startedBy == null) {
             UserPromptBubble(text = snapshot.promptText)
             Spacer(Modifier.height(12.dp))
         }
@@ -786,7 +826,7 @@ private fun ActiveTurnItem(
         ) {
             ThinkingWave(
                 step = snapshot.progressStatus,
-                isThinking = snapshot.streamedMarkdown.isEmpty() && question == null && isInFront,
+                isThinking = hasNoText(snapshot.streamedMarkdown, isGrowing = true) && snapshot.widgets.isEmpty() && question == null && isInFront,
                 haptics = if (isInFront) haptics else NoOpHapticsPlayer,
                 modifier = Modifier.padding(bottom = 8.dp),
                 question = question,
@@ -808,10 +848,13 @@ private fun ActiveTurnItem(
                 answeredHere = answeredHere,
             )
 
-            if (snapshot.streamedMarkdown.isNotBlank()) {
-                AssistantMarkdown(
+            if (!hasNoText(snapshot.streamedMarkdown, isGrowing = snapshot.isStreaming) || snapshot.widgets.isNotEmpty()) {
+                AnswerContent(
+                    turnId = snapshot.turnId,
                     markdown = snapshot.streamedMarkdown,
+                    widgets = snapshot.widgets,
                     streaming = snapshot.isStreaming,
+                    host = cards,
                     modifier = Modifier.fillMaxWidth(),
                     selectable = true,
                 )
@@ -829,8 +872,8 @@ private fun ActiveTurnItem(
                 }
             }
 
-            if (!snapshot.isStreaming && snapshot.streamedMarkdown.isNotBlank()) {
-                AnswerFooter(answer = snapshot.streamedMarkdown, widgets = 0, onCopy = onCopy)
+            if (!snapshot.isStreaming && !hasNoText(snapshot.streamedMarkdown)) {
+                AnswerFooter(answer = snapshot.streamedMarkdown, onCopy = onCopy)
             }
         }
     }
@@ -863,31 +906,22 @@ private fun UserPromptBubble(text: String) {
     }
 }
 
-@Composable
-private fun MetaPill(
-    text: String,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHighest,
-    contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
-) {
-    Surface(
-        shape = CircleShape,
-        color = containerColor,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = contentColor,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
-        )
-    }
-}
-
 private val LazyListLayoutInfo.barTop: Int get() = viewportEndOffset - afterContentPadding
 
 private fun copyTextToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     // Android itself shows what was copied.
     clipboard.setPrimaryClip(ClipData.newPlainText("Hey Computer", text))
+}
+
+/** Whether the live [snapshot] has an answer that the loaded [turns] do not have yet. */
+internal fun hasUnsavedAnswer(snapshot: ActiveTurnSnapshot, turns: List<TurnRecord>): Boolean {
+    if (snapshot.streamedMarkdown.isBlank() && snapshot.widgets.isEmpty()) return false
+    return turns.none {
+        it.id == snapshot.turnId && it.answer == snapshot.streamedMarkdown &&
+            // A queued turn has no text either, like an answer of widgets only.
+            (it.answer.isNotBlank() || it.widgets.isNotEmpty())
+    }
 }
 
 internal fun threadTitle(request: String): String? =

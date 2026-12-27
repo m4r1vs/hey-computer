@@ -63,6 +63,22 @@ internal class TypedText {
     }
 }
 
+/** The state of a field whose [text] is held somewhere else, by the rules of [TypedText]. */
+@Composable
+internal fun rememberTypedField(text: String, onTextChange: (String) -> Unit): TextFieldState {
+    val field = remember { TextFieldState(text) }
+    val currentText by rememberUpdatedState(text)
+    val onChange by rememberUpdatedState(onTextChange)
+    val typed = remember { TypedText() }
+    LaunchedEffect(text) {
+        if (!typed.isEcho(text) && !field.text.contentEquals(text)) field.setTextAndPlaceCursorAtEnd(text)
+    }
+    LaunchedEffect(field) {
+        snapshotFlow { field.text.toString() }.collect { if (typed.isNews(it, currentText)) onChange(it) }
+    }
+    return field
+}
+
 @Composable
 internal fun ComposerField(
     text: String,
@@ -77,16 +93,7 @@ internal fun ComposerField(
     written: WrittenText,
     modifier: Modifier = Modifier,
 ) {
-    val field = remember { TextFieldState(text) }
-    val currentText by rememberUpdatedState(text)
-    val onChange by rememberUpdatedState(onTextChange)
-    val typed = remember { TypedText() }
-    LaunchedEffect(text) {
-        if (!typed.isEcho(text) && !field.text.contentEquals(text)) field.setTextAndPlaceCursorAtEnd(text)
-    }
-    LaunchedEffect(field) {
-        snapshotFlow { field.text.toString() }.collect { if (typed.isNews(it, currentText)) onChange(it) }
-    }
+    val field = rememberTypedField(text, onTextChange)
 
     var layout by remember { mutableStateOf<(() -> TextLayoutResult?)?>(null) }
     var place by remember { mutableStateOf<LayoutCoordinates?>(null, neverEqualPolicy()) }

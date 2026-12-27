@@ -1,0 +1,53 @@
+{
+  "about": "An action this host does not know disables its control and nothing else.",
+  "view": {
+    "title": "Door",
+    "state": "active",
+    "children": [
+      {
+        "type": "button",
+        "name": "unlock",
+        "label": "Unlock",
+        "action": {
+          "type": "nfc",
+          "tag": "door-1"
+        }
+      },
+      {
+        "type": "toggle",
+        "name": "notify",
+        "label": "Notify",
+        "checked": true,
+        "action": {
+          "type": "webhook"
+        }
+      },
+      {
+        "type": "button",
+        "name": "help",
+        "label": "Help",
+        "action": {
+          "type": "prompt",
+          "text": "How do I open the door?"
+        }
+      },
+      {
+        "type": "button",
+        "name": "plain",
+        "label": "No action"
+      }
+    ]
+  },
+  "texts": [
+    "Door",
+    "Unlock",
+    "Notify",
+    "Help",
+    "No action"
+  ],
+  "disabled": [
+    "unlock",
+    "notify"
+  ],
+  "state": "active"
+}

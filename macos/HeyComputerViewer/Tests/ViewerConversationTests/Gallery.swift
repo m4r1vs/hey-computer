@@ -1,0 +1,196 @@
+import AppKit
+import SwiftUI
+@testable import ViewerCards
+@testable import ViewerConversation
+@testable import ViewerShared
+import XCTest
+
+/// Pictures of the cards of `tests/fixtures/widgets` and of the parts around an
+/// answer, to judge their look:
+///
+/// ```sh
+/// HC_GALLERY=<folder> swift test --package-path macos/HeyComputerViewer --filter Gallery
+/// ```
+///
+/// `HC_GALLERY_ONLY=<name>,<name>` draws only those. No image is loaded and nothing
+/// is done. The window's blur is not in the pictures, and neither is the accent of a
+/// switch that is on: AppKit draws that only in the app in front.
+@MainActor
+final class Gallery: XCTestCase {
+    /// Nobody sees it, but its controls are drawn as in the window in front.
+    private final class FarWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+        override var isMainWindow: Bool { true }
+        override var canBecomeKey: Bool { false }
+        // What controls of AppKit ask when they draw themselves, as this app is
+        // never the active one. Only for the pictures.
+        @objc func _hasActiveAppearance() -> Bool { true }
+        @objc func _hasKeyAppearance() -> Bool { true }
+        @objc func _hasMainAppearance() -> Bool { true }
+        override var canBecomeMain: Bool { false }
+        override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
+    }
+
+    private struct Shot {
+        let name: String
+        let fixture: String
+        var isSuperseded = false
+        var isAnswering = false
+    }
+
+    private static let shots = [
+        Shot(name: "album", fixture: "expand/album_of_the_day"),
+        Shot(name: "album-without-cover", fixture: "expand/album_without_spotify"),
+        Shot(name: "lights", fixture: "expand/hue_rooms"),
+        Shot(name: "day-plan", fixture: "expand/day_plan"),
+        Shot(name: "day-plan-done", fixture: "expand/day_plan_activated"),
+        Shot(name: "calendar", fixture: "expand/calendar_agenda"),
+        Shot(name: "day-plan-answering", fixture: "expand/day_plan", isAnswering: true),
+        Shot(name: "day-plan-superseded", fixture: "expand/day_plan", isSuperseded: true),
+        Shot(name: "transit", fixture: "expand/transit_board"),
+        Shot(name: "tasks", fixture: "expand/tasks_journal"),
+        Shot(name: "triage", fixture: "expand/dev_triage"),
+        Shot(name: "memory", fixture: "expand/distill_diff"),
+        Shot(name: "every-element", fixture: "authored/every_element"),
+    ]
+
+    private static let accents: [(name: String, light: Color, dark: Color)] = [
+        // Those of `FlexokiSurfacePalette`, without a wallpaper.
+        ("blue", Color(red: 0.125, green: 0.369, blue: 0.651), Color(red: 0.263, green: 0.522, blue: 0.745)),
+        ("pink", Color(red: 0.761, green: 0.094, blue: 0.357), Color(red: 0.941, green: 0.384, blue: 0.573)),
+    ]
+
+    func testDrawTheCards() async throws {
+        let repository = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../").standardizedFileURL
+        for shot in Self.shots {
+            let file = repository.appendingPathComponent("tests/fixtures/widgets/\(shot.fixture).json")
+            let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file))
+            let card = try XCTUnwrap(Card(view: raw["view"]))
+            try await draw(shot.name) {
+                CardView(
+                    card: card, input: CardInput(), isSuperseded: shot.isSuperseded,
+                    abilities: CardAbilities(isAnswering: shot.isAnswering, hasDaemonActions: true),
+                    copy: SharedCopy.fallback.card, image: { _ in Self.picture }, perform: { _ in .accepted }
+                )
+            }
+        }
+    }
+
+    func testDrawTheTurns() async throws {
+        let copy = SharedCopy.fallback
+        let notes = [
+            StatusNote(atMs: 1_773_500_000_000, kind: "status", text: "Reading the calendar"),
+            StatusNote(atMs: 1_773_500_004_000, kind: "question", text: "Which train do you want to take?", answer: "The early one"),
+            StatusNote(atMs: 1_773_500_031_000, kind: "status", text: "Looking up the connection from Copenhagen to Lund on Saturday morning"),
+        ]
+        func turn(_ status: String = "completed", error: String? = nil, denied: [String] = []) -> ViewerTurn {
+            ViewerTurn(
+                id: "1", turnId: 1, prompt: "When do I have to leave for Lund, and what should I pack?\nI only take the small bag.",
+                profile: "deep", status: status, errorMessage: error, scheduleName: "morning-digest", projectSlug: "lund",
+                createdAt: "2026-03-14 07:00", durationMs: 8_400, wordCount: 412, denied: denied,
+                toolIcons: ["calendar", "web"], markdown: "a"
+            )
+        }
+        // The answer is a web view, which leaves nothing in such a picture.
+        let answer = Text("The early train leaves at 09:12. Pack the passport, the charger and the slides, and leave at 08:20 by bike.")
+            .frame(maxWidth: 720, alignment: .leading).frame(maxWidth: .infinity)
+        try await draw("turn-done") {
+            VStack(spacing: 16) {
+                TurnPrompt(turn: turn(), copy: copy)
+                TurnSteps(notes: notes, label: nil, isOpen: true, toggle: {}, copy: copy)
+                answer
+                TurnFooter(turn: turn(), showsInfo: true, copyAnswer: {}, openProject: { _ in }, copy: copy)
+                TurnSteps(notes: notes, label: nil, isOpen: false, toggle: {}, copy: copy)
+                TurnFooter(turn: turn(), showsInfo: false, copyAnswer: {}, openProject: nil, copy: copy)
+            }
+        }
+        try await draw("turn-live") {
+            VStack(spacing: 16) {
+                TurnPrompt(turn: turn(), copy: copy)
+                TurnSteps(notes: notes, label: copy.turn.waitingForInput, isOpen: false, toggle: {}, copy: copy)
+                TurnQuestion(
+                    question: PendingQuestion(
+                        question: "Which train do you want to take?",
+                        options: ["The early one", "The one at 10:12, with a change in Malmö and a seat by the window", "None"]
+                    ),
+                    answer: { _ in nil }, copy: copy
+                )
+                TurnQuestion(question: PendingQuestion(question: "Shall I book it?", kind: "yes_no"), answer: { _ in nil }, copy: copy)
+                TurnQueue(messages: [InboxMessage(text: "And the way back?"), InboxMessage(text: "By bus, if that is faster.")], copy: copy)
+                TurnSteps(notes: [], label: copy.turn.thinking, isOpen: false, toggle: {}, copy: copy)
+            }
+        }
+        try await draw("turn-ended") {
+            VStack(spacing: 16) {
+                TurnBanners(turn: turn("failed", error: "Network error: The server did not answer within 30 seconds."), copy: copy)
+                TurnBanners(turn: turn(denied: ["rm -r build", "git push"]), copy: copy)
+                TurnBanners(turn: turn("cancelled"), copy: copy)
+                TurnNotice(notice: ConversationNotice(key: 1, cancelled: false, message: "The queue is full."), copy: copy)
+                ConversationEmpty(title: "", subtitle: "", copy: copy).padding(.top, 40)
+            }
+        }
+    }
+
+    private func draw(_ name: String, @ViewBuilder _ content: () -> some View) async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let folder = environment["HC_GALLERY"] else { throw XCTSkip("set HC_GALLERY to a folder") }
+        if let only = environment["HC_GALLERY_ONLY"], !only.split(separator: ",").contains(where: { $0 == name }) { return }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        for accent in Self.accents {
+            for isDark in [false, true] {
+                let page = HStack(alignment: .top, spacing: 24) {
+                    content().frame(width: 720)
+                    content().frame(width: 340)
+                }
+                .padding(24)
+                .background(isDark ? Color(red: 15 / 255, green: 10 / 255, blue: 9 / 255) : Color(red: 1, green: 252 / 255, blue: 240 / 255))
+                .tint(isDark ? accent.dark : accent.light)
+                .environment(\.controlActiveState, .key)
+                let png = try await picture(of: page, isDark: isDark)
+                try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(
+                    "\(name)-\(isDark ? "dark" : "light")-\(accent.name).png"
+                ))
+            }
+        }
+    }
+
+    /// No fixture has a picture, and none is loaded.
+    private static let picture = NSImage(size: NSSize(width: 400, height: 400), flipped: false) { rect in
+        NSGradient(colors: [.systemIndigo, .systemOrange])?.draw(in: rect, angle: 60)
+        NSColor.white.withAlphaComponent(0.8).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 230, y: 220, width: 90, height: 90)).fill()
+        return true
+    }
+
+    private func picture(of page: some View, isDark: Bool) async throws -> Data {
+        let host = NSHostingView(rootView: page)
+        let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
+        let window = FarWindow(
+            contentRect: NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 1_132, height: 100),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        window.contentView = host
+        // Only in a window are controls as high as they are shown.
+        host.layoutSubtreeIfNeeded()
+        let size = host.fittingSize
+        window.setContentSize(size)
+        window.orderBack(nil)
+        defer { window.close() }
+        precondition(!NSScreen.screens.contains { $0.frame.intersects(window.frame) }, "the window could be seen")
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+}

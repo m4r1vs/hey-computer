@@ -1,0 +1,24 @@
+{
+  "about": "A kind that no longer exists. Its HTML is not shown and not run.",
+  "host": {},
+  "input": {
+    "data": {
+      "height": 240,
+      "html": "<button onclick=\"alert(1)\">Tip</button>"
+    },
+    "kind": "custom_html",
+    "title": "Tip calculator"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "role": "note",
+        "text": "This kind of card is no longer supported.",
+        "type": "text"
+      }
+    ],
+    "state": "active",
+    "title": "Tip calculator"
+  }
+}

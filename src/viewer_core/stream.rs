@@ -4,7 +4,7 @@
 //! All daemon traffic shares one lazily initialized Tokio runtime
 //! ([`viewer_runtime`]) instead of spinning up a fresh runtime and OS threads
 //! per request. Live streaming turns throttle Markdown/Syntect rendering to
-//! ~20 Hz with a per-stream [`CodeHighlightCache`] and deliver UI events to a
+//! ~20 Hz with a per-stream [`AnswerRenderer`] and deliver UI events to a
 //! UI-toolkit-agnostic callback sink (`Arc<dyn Fn(...) + Send + Sync>`).
 
 use std::collections::HashSet;
@@ -13,16 +13,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::config::Speak as SpeakConfig;
 use crate::ipc;
 use crate::protocol::{
     ActiveThreadSummary, InboxMessage, InputSource, PendingQuestion, Reply, Request, StatusNote,
-    ThreadRunState, WidgetSpec,
+    Taken, ThreadRunState, TurnWidget, WidgetActionOutcome, WidgetActionRefusal, WidgetSpec,
 };
-use crate::render::{CodeHighlightCache, render_markdown_cached};
 use crate::transport::{self, Transport, TransportStream};
 use crate::viewer_core::loader::load_activated_day_plan_dates;
+use crate::viewer_core::segments::{AnswerRenderer, AnswerSegment};
+use crate::widget::Values;
 
 /// Minimum interval between consecutive full Markdown renders while a response
 /// is actively streaming (~20 Hz). The very first chunk renders immediately for
@@ -52,6 +54,8 @@ pub fn viewer_runtime() -> Result<&'static tokio::runtime::Runtime> {
     }
 }
 
+/// Each `segments` has all of the answer so far with all of its cards, or is
+/// `None` when they are off ([`crate::viewer_core::segments`]).
 #[derive(Debug)]
 pub enum StreamUiEvent {
     Snapshot {
@@ -63,6 +67,7 @@ pub enum StreamUiEvent {
         project_slug: Option<String>,
         markdown: String,
         html: String,
+        segments: Option<Vec<AnswerSegment>>,
         progress: Option<String>,
         status_notes: Vec<StatusNote>,
         widgets: Vec<WidgetSpec>,
@@ -75,6 +80,7 @@ pub enum StreamUiEvent {
     Progress {
         id: u64,
         status: String,
+        taken: Option<Taken>,
     },
     StatusNote {
         id: u64,
@@ -98,12 +104,16 @@ pub enum StreamUiEvent {
         id: u64,
         delta: String,
         html: String,
+        segments: Option<Vec<AnswerSegment>>,
     },
     Widget {
         id: u64,
         widget: WidgetSpec,
         widgets: Vec<WidgetSpec>,
+        segments: Option<Vec<AnswerSegment>>,
     },
+    /// What the control that started this turn has done.
+    CardAction(CardActionResult),
     Reset {
         id: u64,
     },
@@ -112,6 +122,7 @@ pub enum StreamUiEvent {
         conversation_id: u64,
         markdown: String,
         html: String,
+        segments: Option<Vec<AnswerSegment>>,
         widgets: Vec<WidgetSpec>,
         denied: Vec<String>,
         profile: Option<String>,
@@ -123,10 +134,16 @@ pub enum StreamUiEvent {
     Error {
         id: Option<u64>,
         message: String,
+        /// The stream broke off before the daemon said how the turn ended, so
+        /// the turn may go on. Not known, and so `false`, for a request that
+        /// was never accepted.
+        connection_lost: bool,
     },
     AttachUnavailable {
         conversation_id: u64,
         message: String,
+        /// As in `Error`. `false` when no snapshot has come.
+        connection_lost: bool,
     },
 }
 
@@ -183,7 +200,7 @@ async fn drive_stream_loop(
     active_turn_id: u64,
     mut text_buf: String,
     mut widgets_buf: Vec<WidgetSpec>,
-    mut code_cache: CodeHighlightCache,
+    mut answer: AnswerRenderer,
     mut last_render: Option<Instant>,
     started: Instant,
     is_attach: bool,
@@ -209,20 +226,21 @@ async fn drive_stream_loop(
             flush_deadline = None;
             if !pending_delta.is_empty() {
                 let delta = std::mem::take(&mut pending_delta);
-                let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                let html = answer.render(&text_buf);
                 last_render = Some(Instant::now());
                 on_event(StreamUiEvent::Chunk {
                     id: pending_chunk_id,
                     delta,
                     html,
+                    segments: answer.segments(&widgets_buf),
                 });
             }
             continue;
         };
 
         match reply_res {
-            Ok(Reply::Progress { id, status }) => {
-                on_event(StreamUiEvent::Progress { id, status });
+            Ok(Reply::Progress { id, status, taken }) => {
+                on_event(StreamUiEvent::Progress { id, status, taken });
             }
             Ok(Reply::StatusNote { id, note }) => {
                 on_event(StreamUiEvent::StatusNote { id, note });
@@ -273,9 +291,14 @@ async fn drive_stream_loop(
                 if should_render_now {
                     flush_deadline = None;
                     let delta = std::mem::take(&mut pending_delta);
-                    let html = render_markdown_cached(&text_buf, Some(&mut code_cache));
+                    let html = answer.render(&text_buf);
                     last_render = Some(Instant::now());
-                    on_event(StreamUiEvent::Chunk { id, delta, html });
+                    on_event(StreamUiEvent::Chunk {
+                        id,
+                        delta,
+                        html,
+                        segments: answer.segments(&widgets_buf),
+                    });
                 } else if flush_deadline.is_none() {
                     let elapsed = last_render.map_or(Duration::ZERO, |t| t.elapsed());
                     let wait = STREAM_RENDER_INTERVAL.saturating_sub(elapsed);
@@ -288,13 +311,29 @@ async fn drive_stream_loop(
                     id,
                     widget,
                     widgets: widgets_buf.clone(),
+                    segments: answer.segments(&widgets_buf),
                 });
+            }
+            Ok(Reply::WidgetActionResult {
+                action_id,
+                outcome,
+                message,
+                widgets,
+                ..
+            }) => {
+                on_event(StreamUiEvent::CardAction(CardActionResult {
+                    action_id,
+                    outcome,
+                    settled: true,
+                    message,
+                    widgets,
+                }));
             }
             Ok(Reply::Reset { id }) => {
                 text_buf.clear();
                 pending_delta.clear();
                 widgets_buf.clear();
-                code_cache.clear();
+                answer.clear();
                 last_render = None;
                 flush_deadline = None;
                 on_event(StreamUiEvent::Reset { id });
@@ -320,13 +359,14 @@ async fn drive_stream_loop(
                 } else {
                     widgets
                 };
-                let final_html = render_markdown_cached(&final_md, Some(&mut code_cache));
+                let final_html = answer.render(&final_md);
                 let activated_day_plan_dates = load_activated_day_plan_dates(state_dir.as_deref());
                 on_event(StreamUiEvent::Done {
                     id,
                     conversation_id: conversation_id.unwrap_or(id),
                     markdown: final_md,
                     html: final_html,
+                    segments: answer.segments(&final_widgets),
                     widgets: final_widgets,
                     denied,
                     profile,
@@ -350,13 +390,17 @@ async fn drive_stream_loop(
                 on_event(StreamUiEvent::Error {
                     id: Some(id),
                     message: msg,
+                    connection_lost: false,
                 });
                 break;
             }
+            // The daemon ends a turn with `Answer` or `Failed`. This comes from
+            // what is between: a host node that has lost the server.
             Ok(Reply::Error { message }) => {
                 on_event(StreamUiEvent::Error {
                     id: Some(active_turn_id),
                     message,
+                    connection_lost: true,
                 });
                 break;
             }
@@ -366,11 +410,13 @@ async fn drive_stream_loop(
                     on_event(StreamUiEvent::AttachUnavailable {
                         conversation_id: cid,
                         message: format!("{err:#}"),
+                        connection_lost: true,
                     });
                 } else {
                     on_event(StreamUiEvent::Error {
                         id: Some(active_turn_id),
                         message: format!("{err:#}"),
+                        connection_lost: true,
                     });
                 }
                 break;
@@ -391,6 +437,7 @@ pub fn spawn_ask_stream_with_sink(
             on_event(StreamUiEvent::Error {
                 id: None,
                 message: format!("{err:#}"),
+                connection_lost: false,
             });
             return None;
         }
@@ -444,6 +491,7 @@ pub fn spawn_ask_stream_with_sink(
                 on_event(StreamUiEvent::Error {
                     id: None,
                     message: format!("{err:#}"),
+                    connection_lost: false,
                 });
                 return;
             }
@@ -458,7 +506,7 @@ pub fn spawn_ask_stream_with_sink(
             accepted_id,
             String::new(),
             Vec::new(),
-            CodeHighlightCache::new(),
+            AnswerRenderer::new(),
             None,
             started,
             false,
@@ -481,6 +529,7 @@ pub fn spawn_attach_stream_with_sink(
             on_event(StreamUiEvent::AttachUnavailable {
                 conversation_id: params.conversation_id,
                 message: format!("{err:#}"),
+                connection_lost: false,
             });
             return None;
         }
@@ -500,6 +549,7 @@ pub fn spawn_attach_stream_with_sink(
                 on_event(StreamUiEvent::AttachUnavailable {
                     conversation_id: params.conversation_id,
                     message: format!("{err:#}"),
+                    connection_lost: false,
                 });
                 return;
             }
@@ -523,18 +573,16 @@ pub fn spawn_attach_stream_with_sink(
             on_event(StreamUiEvent::AttachUnavailable {
                 conversation_id: params.conversation_id,
                 message: "unexpected reply to attach".to_string(),
+                connection_lost: false,
             });
             return;
         };
 
-        let mut code_cache = CodeHighlightCache::new();
+        let mut answer = AnswerRenderer::new();
         let (html, last_render) = if text_so_far.is_empty() {
             (String::new(), None)
         } else {
-            (
-                render_markdown_cached(&text_so_far, Some(&mut code_cache)),
-                Some(Instant::now()),
-            )
+            (answer.render(&text_so_far), Some(Instant::now()))
         };
 
         on_event(StreamUiEvent::Snapshot {
@@ -546,6 +594,7 @@ pub fn spawn_attach_stream_with_sink(
             project_slug,
             markdown: text_so_far.clone(),
             html,
+            segments: answer.segments(&widgets),
             progress,
             status_notes,
             widgets: widgets.clone(),
@@ -560,7 +609,7 @@ pub fn spawn_attach_stream_with_sink(
             turn_id,
             text_so_far,
             widgets,
-            code_cache,
+            answer,
             last_render,
             started,
             true,
@@ -572,6 +621,140 @@ pub fn spawn_attach_stream_with_sink(
 }
 
 /// Async helper to cancel an active conversation turn via `transport`.
+/// A person used a control of a card that the daemon acts on, as the page says it.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardPress {
+    pub turn_id: u64,
+    pub widget_id: String,
+    pub rev: String,
+    pub control: String,
+    #[serde(default)]
+    pub values: Values,
+    pub action_id: String,
+}
+
+/// What became of a [`CardPress`]. Pages get it as it is, with
+/// `"type": "card_action"`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardActionResult {
+    pub action_id: String,
+    pub outcome: WidgetActionOutcome,
+    /// Whether the daemon is through with it. If not, the same press may still
+    /// be under way or done, and has to be sent with the same `action_id`.
+    pub settled: bool,
+    /// For the person, or empty.
+    pub message: String,
+    /// Cards that take the place of those with the same turn and id.
+    pub widgets: Vec<TurnWidget>,
+}
+
+pub enum CardActionReply {
+    Ended(CardActionResult),
+    Started(StartedTurn),
+}
+
+/// The turn that a control started. Whoever drops it leaves the turn to the
+/// daemon, as if the window had been closed.
+pub struct StartedTurn {
+    pub id: u64,
+    client: TransportStream,
+    started: Instant,
+}
+
+impl StartedTurn {
+    /// Deliver the rest of the turn like that of a prompt, without its
+    /// [`StreamUiEvent::Started`].
+    pub fn follow(
+        self,
+        state_dir: Option<PathBuf>,
+        on_event: Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
+    ) -> Option<tokio::task::AbortHandle> {
+        let rt = viewer_runtime().ok()?;
+        let turn = drive_stream_loop(
+            self.client,
+            on_event,
+            state_dir,
+            self.id,
+            String::new(),
+            Vec::new(),
+            AnswerRenderer::new(),
+            None,
+            self.started,
+            false,
+            None,
+        );
+        Some(rt.spawn(turn).abort_handle())
+    }
+}
+
+/// Lights and files can take longer than the start of a turn.
+const CARD_ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn send_card_action(transport: &Transport, press: CardPress) -> Result<CardActionReply> {
+    let started = Instant::now();
+    let mut client = transport
+        .send(&Request::WidgetAction {
+            turn_id: press.turn_id,
+            widget_id: press.widget_id,
+            rev: press.rev,
+            control: press.control,
+            values: press.values,
+            action_id: press.action_id,
+        })
+        .await?;
+    match client.next(Some(CARD_ACTION_TIMEOUT)).await? {
+        Reply::Accepted { id } => Ok(CardActionReply::Started(StartedTurn {
+            id,
+            client,
+            started,
+        })),
+        Reply::WidgetActionResult {
+            action_id,
+            outcome,
+            reason,
+            message,
+            widgets,
+            ..
+        } => Ok(CardActionReply::Ended(CardActionResult {
+            action_id,
+            outcome,
+            settled: reason != Some(WidgetActionRefusal::Busy),
+            message,
+            widgets,
+        })),
+        Reply::Error { message } => bail!("{message}"),
+        other => bail!("unexpected reply: {}", other.kind_name()),
+    }
+}
+
+/// Send a [`CardPress`]. `on_reply` is always called, once.
+pub fn send_card_action_with_callback(
+    transport: Transport,
+    press: CardPress,
+    on_reply: impl FnOnce(CardActionReply) + Send + 'static,
+) {
+    let action_id = press.action_id.clone();
+    let failed = |message: String| {
+        CardActionReply::Ended(CardActionResult {
+            action_id,
+            outcome: WidgetActionOutcome::Failed,
+            settled: false,
+            message,
+            widgets: Vec::new(),
+        })
+    };
+    let rt = match viewer_runtime() {
+        Ok(rt) => rt,
+        Err(err) => return on_reply(failed(format!("{err:#}"))),
+    };
+    rt.spawn(async move {
+        let reply = send_card_action(&transport, press).await;
+        on_reply(reply.unwrap_or_else(|err| failed(format!("{err:#}"))));
+    });
+}
+
 pub async fn cancel_thread_async(
     transport: &Transport,
     conversation_id: u64,
@@ -1052,5 +1235,145 @@ mod tests {
             } => assert_eq!(conversation_id, 99),
             other => panic!("expected AttachUnavailable, got {other:?}"),
         }
+    }
+
+    fn press() -> CardPress {
+        serde_json::from_value(serde_json::json!({
+            "turnId": 7,
+            "widgetId": "day_plan",
+            "rev": "9f2c4e0a11d37b58",
+            "control": "confirm",
+            "values": { "task.0": true, "level": 40, "add": "Stamps" },
+            "actionId": "6f1c0e1e7f0b",
+        }))
+        .expect("what the page sends")
+    }
+
+    /// Sends [`press`] to a daemon that answers with `replies`. Gives the
+    /// request as it came, and the reply.
+    fn answered(name: &str, replies: Vec<Reply>) -> (Request, CardActionReply) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!("hc-card-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let _ = std::fs::remove_file(&socket);
+        let rt = viewer_runtime().unwrap();
+        let listener = {
+            let _in_runtime = rt.enter();
+            tokio::net::UnixListener::bind(&socket).unwrap()
+        };
+        let (asked, request) = mpsc::channel();
+        rt.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            asked.send(serde_json::from_str(&line).unwrap()).unwrap();
+            for reply in replies {
+                let line = serde_json::to_string(&reply).unwrap() + "\n";
+                stream.write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        let (tx, rx) = mpsc::channel();
+        send_card_action_with_callback(Transport::LocalSocket(socket), press(), move |reply| {
+            let _ = tx.send(reply);
+        });
+        let reply = rx.recv_timeout(Duration::from_secs(5)).expect("a reply");
+        let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (request, reply)
+    }
+
+    fn done() -> Reply {
+        serde_json::from_value(serde_json::json!({
+            "type": "widget_action_result",
+            "action_id": "6f1c0e1e7f0b",
+            "outcome": "done",
+            "widgets": [{ "turn_id": 7, "widget": {
+                "id": "day_plan", "kind": "day_plan", "title": "Plan", "data": {},
+            } }],
+        }))
+        .expect("a result")
+    }
+
+    #[test]
+    fn a_card_action_without_a_turn_ends_with_its_result() {
+        let (request, reply) = answered("result", vec![done()]);
+        let Request::WidgetAction {
+            turn_id,
+            control,
+            values,
+            action_id,
+            ..
+        } = request
+        else {
+            panic!("{request:?}");
+        };
+        assert_eq!((turn_id, control.as_str()), (7, "confirm"));
+        assert_eq!((values.len(), action_id.as_str()), (3, "6f1c0e1e7f0b"));
+        let CardActionReply::Ended(result) = reply else {
+            panic!("a turn");
+        };
+        // What the page reads.
+        let event = serde_json::to_value(&result).unwrap();
+        assert_eq!(event["actionId"], "6f1c0e1e7f0b");
+        assert_eq!(event["outcome"], "done");
+        assert_eq!(event["settled"], true);
+        assert_eq!(event["widgets"][0]["turn_id"], 7);
+        assert_eq!(event["widgets"][0]["widget"]["id"], "day_plan");
+    }
+
+    #[test]
+    fn a_card_action_that_starts_a_turn_can_be_followed() {
+        let answer: Reply = serde_json::from_value(serde_json::json!({
+            "type": "answer", "id": 8, "text": "The plan is active.", "duration_ms": 1,
+        }))
+        .expect("an answer");
+        let (_, reply) = answered("turn", vec![Reply::Accepted { id: 8 }, done(), answer]);
+        let CardActionReply::Started(turn) = reply else {
+            panic!("no turn");
+        };
+        assert_eq!(turn.id, 8);
+        let (tx, rx) = mpsc::channel();
+        turn.follow(
+            None,
+            Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        );
+        let next = || rx.recv_timeout(Duration::from_secs(5)).expect("an event");
+        assert!(matches!(next(), StreamUiEvent::CardAction(result) if result.widgets.len() == 1));
+        assert!(matches!(next(), StreamUiEvent::Done { id: 8, .. }));
+    }
+
+    #[test]
+    fn an_action_that_is_still_under_way_is_not_settled() {
+        // The same press keeps its id then, or the daemon would do it twice.
+        for (reason, settled) in [("busy", false), ("changed", true)] {
+            let refused: Reply = serde_json::from_value(serde_json::json!({
+                "type": "widget_action_result",
+                "action_id": "6f1c0e1e7f0b",
+                "outcome": "refused",
+                "reason": reason,
+            }))
+            .expect("a refusal");
+            let (_, reply) = answered(reason, vec![refused]);
+            assert!(
+                matches!(reply, CardActionReply::Ended(result) if result.settled == settled),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_action_always_gets_an_end() {
+        // The page waits for it, and its buttons with it.
+        let (_, reply) = answered("closed", Vec::new());
+        assert!(matches!(
+            reply,
+            CardActionReply::Ended(CardActionResult { action_id, outcome: WidgetActionOutcome::Failed, settled: false, message, .. })
+                if action_id == "6f1c0e1e7f0b" && !message.is_empty()
+        ));
     }
 }

@@ -287,7 +287,7 @@ impl NodeAgentPool {
         let found = &self.inner.program_found;
         if !found.load(Ordering::Relaxed)
             && let Some(program) = self.inner.config.agent.command.first()
-            && is_installed(program)
+            && crate::card_tools::is_installed(program)
         {
             found.store(true, Ordering::Relaxed);
         }
@@ -1412,19 +1412,6 @@ fn host_name(config: &Config) -> String {
     } else {
         configured.to_string()
     }
-}
-
-/// Whether `program`, a path or a name on `PATH`, is an executable file.
-fn is_installed(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |path: &Path| {
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    if program.contains('/') {
-        return executable(Path::new(program));
-    }
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(program))))
 }
 
 /// The directory a task is to work in. It goes into the prompt, so it has to

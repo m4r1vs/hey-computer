@@ -1,0 +1,17 @@
+{
+  "about": "An action that does not exist.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "run",
+        "label": "Run",
+        "action": {
+          "type": "shell",
+          "command": "ls"
+        }
+      }
+    ]
+  },
+  "reason": "children[0].action: unknown action \"shell\"; a card you write can use prompt, compose, url and submit"
+}

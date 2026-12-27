@@ -1,0 +1,21 @@
+{
+  "about": "No data at all is still a card.",
+  "host": {},
+  "input": {
+    "data": {},
+    "kind": "hue_rooms",
+    "title": ""
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "role": "note",
+        "text": "Nothing to show.",
+        "type": "text"
+      }
+    ],
+    "state": "active",
+    "title": "Lights"
+  }
+}

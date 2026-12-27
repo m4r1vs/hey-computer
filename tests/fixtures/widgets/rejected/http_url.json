@@ -1,0 +1,27 @@
+{
+  "about": "Links are https, on a button, on an item and on an image.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "open",
+        "label": "Open",
+        "action": {
+          "type": "url",
+          "url": "http://example.org"
+        }
+      },
+      {
+        "type": "item",
+        "title": "Timetable",
+        "url": "javascript:alert(1)"
+      },
+      {
+        "type": "image",
+        "url": "data:image/png;base64,AAAA",
+        "alt": "A chart"
+      }
+    ]
+  },
+  "reason": "children[0].action.url: must be an https:// link\nchildren[1].url: must be an https:// link\nchildren[2].url: must be an https:// link"
+}

@@ -27,7 +27,7 @@ internal fun Flow<String>.parsedAtMostEvery(
 fun plainTextOrSource(
     markdown: String,
     render: (String) -> String? = MarkdownNative::textOf,
-): String = render(markdown)?.takeIf { it.isNotBlank() } ?: markdown
+): String = if (hasNoText(markdown)) "" else render(markdown)?.takeIf { it.isNotBlank() } ?: markdown
 
 private val OPENABLE_SCHEMES = setOf("http", "https", "mailto")
 

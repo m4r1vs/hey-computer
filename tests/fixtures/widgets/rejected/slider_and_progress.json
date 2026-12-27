@@ -1,0 +1,48 @@
+{
+  "about": "Whole numbers, in range, on the steps.",
+  "tree": {
+    "children": [
+      {
+        "type": "slider",
+        "name": "a",
+        "label": "A",
+        "min": 10,
+        "max": 5
+      },
+      {
+        "type": "slider",
+        "name": "b",
+        "label": "B",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "value": 42
+      },
+      {
+        "type": "slider",
+        "name": "c",
+        "label": "C",
+        "min": 0,
+        "max": 1,
+        "value": 0.5
+      },
+      {
+        "type": "slider",
+        "name": "d",
+        "label": "D",
+        "min": 0,
+        "max": 100000
+      },
+      {
+        "type": "progress",
+        "value": 7,
+        "max": 5
+      },
+      {
+        "type": "progress",
+        "value": 1
+      }
+    ]
+  },
+  "reason": "children[0]: \"min\" must be below \"max\"\nchildren[1]: \"value\" must be from \"min\" to \"max\" and a whole number of steps above \"min\"\nchildren[2].value: must be a whole number\nchildren[3]: more than 1000 steps from \"min\" to \"max\"; use a larger \"step\"\nchildren[4]: needs whole numbers with \"max\" at least 1 and \"value\" from 0 to \"max\"\nchildren[5]: needs \"max\", a whole number"
+}

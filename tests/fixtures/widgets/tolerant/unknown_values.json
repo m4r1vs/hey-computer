@@ -1,0 +1,74 @@
+{
+  "about": "Names this host does not know: a tone and a role are the plain ones, an icon is none, an aspect is square, a token is plain text, a diff line is unchanged. A new field on a known element is not looked at. A state of the card that is not known reads as done.",
+  "view": {
+    "title": "Build",
+    "subtitle": "main",
+    "state": "archived",
+    "density": "compact",
+    "children": [
+      {
+        "type": "badge",
+        "text": "Flaky",
+        "tone": "caution",
+        "icon": "sparkles"
+      },
+      {
+        "type": "text",
+        "text": "Read me",
+        "role": "footnote",
+        "tone": "muted",
+        "weight": 600
+      },
+      {
+        "type": "image",
+        "url": "https://img.example.org/graph.png",
+        "alt": "Build times",
+        "aspect": "panorama"
+      },
+      {
+        "type": "code",
+        "lang": "text",
+        "lines": [
+          [
+            {
+              "token": "regex",
+              "text": "a+"
+            }
+          ]
+        ]
+      },
+      {
+        "type": "diff",
+        "lines": [
+          {
+            "op": "move",
+            "runs": [
+              {
+                "token": "fg",
+                "text": "moved"
+              }
+            ]
+          },
+          {
+            "op": "add"
+          }
+        ]
+      },
+      {
+        "type": "item",
+        "title": "Job",
+        "badge_count": 3
+      }
+    ]
+  },
+  "texts": [
+    "Build",
+    "main",
+    "Flaky",
+    "Read me",
+    "Build times",
+    "Job"
+  ],
+  "disabled": [],
+  "state": "done"
+}

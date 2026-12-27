@@ -1,0 +1,49 @@
+{
+  "events": [
+    {"type": "clear_canvas", "title": "Hey Computer", "subtitle": "Ask a question below to start a new conversation."},
+    {"type": "stream_start", "optimistic": true, "id": "stream-1", "localId": "stream-1", "conversationId": null, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
+    {"type": "stream_start", "id": 70, "turnId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-1"},
+    {"type": "stream_progress", "id": 70, "turnId": 70, "status": "Searching the timetable"},
+    {"type": "stream_status_note", "id": 70, "turnId": 70, "note": {"at_ms": 1700000001000, "kind": "status", "text": "Searching the timetable"}},
+    {"type": "stream_chunk", "id": 70, "turnId": 70, "chunk": "Two before ", "delta": "Two before ", "html": "<p>Two before</p>"},
+    {"type": "stream_widget", "id": 70, "turnId": 70, "widget": {"id": "departures", "kind": "transit_board", "title": "Departures", "data": {"rows": 2}}, "widgets": [{"id": "departures", "kind": "transit_board", "title": "Departures", "data": {"rows": 2}}]},
+    {"type": "stream_chunk", "id": 70, "turnId": 70, "chunk": "noon.", "delta": "noon.", "html": "<p>Two before noon.</p>"},
+    {"type": "stream_done", "id": 70, "turnId": 70, "conversationId": 70, "prompt": "Which trains leave for Hamburg today?", "hidePrompt": false, "markdown": "Two before noon.", "html": "<p>Two before noon.</p>", "widgets": [{"id": "departures", "kind": "transit_board", "title": "Departures", "data": {"rows": 2}}], "denied": [], "profile": null, "projectSlug": null, "statusNotes": [{"at_ms": 1700000001000, "kind": "status", "text": "Searching the timetable"}], "badge": "default", "durationMs": 2400, "createdAt": "2026-03-02 09:32", "activatedDayPlanDates": []}
+  ],
+  "expect": {
+    "items": [
+      {
+        "turn": {
+          "badge": "default",
+          "conversationId": 70,
+          "createdAt": "2026-03-02 09:32",
+          "durationMs": 2400,
+          "html": "<p>Two before noon.</p>",
+          "id": "70",
+          "localId": "stream-1",
+          "markdown": "Two before noon.",
+          "origin": "typed",
+          "prompt": "Which trains leave for Hamburg today?",
+          "status": "completed",
+          "steps": [
+            {
+              "atMs": 1700000001000,
+              "kind": "status",
+              "text": "Searching the timetable"
+            }
+          ],
+          "turnId": 70,
+          "widgets": [
+            "departures"
+          ],
+          "wordCount": 3
+        }
+      }
+    ],
+    "thread": {
+      "createdAt": "Just now",
+      "id": "stream-1000",
+      "title": "Which trains leave for Hamburg today?"
+    }
+  }
+}

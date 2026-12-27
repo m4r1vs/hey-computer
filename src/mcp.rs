@@ -64,8 +64,8 @@ use crate::protocol::{
     Request, WidgetSpec, actor_env_value,
 };
 
-/// Name of the internal stdio MCP server exposing `show_widget` and
-/// `propose_widget_template` to non-restricted lanes.
+/// Name of the internal stdio MCP server exposing `show_widget` to
+/// non-restricted lanes.
 pub const INTERNAL_UI_MCP_SERVER: &str = "mcp-ui";
 
 /// Maximum character length for `threads` `notify_user` status messages.
@@ -81,7 +81,7 @@ pub const MAX_THREADS_MESSAGE_CHARS: usize = 2_000;
 /// Clamped safely below `agy`'s hardcoded `3m0s` MCP tool call timeout.
 pub const MAX_THREADS_WAIT_CODING_SECS: f64 = 120.0;
 
-/// Supported `kind` values for `show_widget`.
+/// The `kind` values that `show_widget` offers.
 pub const WIDGET_KINDS: &[&str] = &[
     "calendar_agenda",
     "transit_board",
@@ -91,33 +91,33 @@ pub const WIDGET_KINDS: &[&str] = &[
     "distill_diff",
     "day_plan",
     "album_of_the_day",
-    "custom_html",
 ];
+
+/// Offered until 2026-12, and still taken, as `propose_widget_template` is: a
+/// skill that was saved then may name it. Only older apps draw such a card.
+const CUSTOM_HTML: &str = "custom_html";
 
 /// Maximum framed JSON-RPC body size accepted by `mcp-ui` over stdio.
 const MAX_UI_RPC_BYTES: usize = 16 * 1024 * 1024;
 
-/// Validate and normalize arguments to `mcp-ui`'s `show_widget` tool.
-pub fn parse_show_widget_args(
-    args: &Value,
-    fallback_idx: usize,
-) -> std::result::Result<WidgetSpec, String> {
+/// The name that a card was given, in the form that places a card, or an empty
+/// one for none: `widget::ids::assign` makes the id of the card from it.
+fn parse_widget_name(obj: &Map<String, Value>) -> std::result::Result<String, String> {
+    match obj.get("id") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(name)) => Ok(crate::widget::ids::clean_name(name)),
+        Some(_) => Err("`id` must be a string when provided".to_string()),
+    }
+}
+
+/// Validate and normalize arguments to `mcp-ui`'s `show_widget` tool. The id
+/// is still the name that Computer wrote, or empty for none.
+pub fn parse_show_widget_args(args: &Value) -> std::result::Result<WidgetSpec, String> {
     let obj = args
         .as_object()
         .ok_or_else(|| "show_widget arguments must be a JSON object".to_string())?;
 
-    let id = match obj.get("id") {
-        None | Some(Value::Null) => format!("widget-{fallback_idx}"),
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                format!("widget-{fallback_idx}")
-            } else {
-                trimmed.to_string()
-            }
-        }
-        Some(_) => return Err("`id` must be a string when provided".to_string()),
-    };
+    let id = parse_widget_name(obj)?;
 
     let kind = obj
         .get("kind")
@@ -125,7 +125,7 @@ pub fn parse_show_widget_args(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`kind` is required".to_string())?;
-    if !WIDGET_KINDS.contains(&kind) {
+    if kind != CUSTOM_HTML && !WIDGET_KINDS.contains(&kind) {
         return Err(format!(
             "unsupported widget `kind` `{kind}` (expected one of: {})",
             WIDGET_KINDS.join(", ")
@@ -141,7 +141,7 @@ pub fn parse_show_widget_args(
 
     let data = match obj.get("data") {
         Some(Value::Object(map)) => {
-            if kind == "custom_html"
+            if kind == CUSTOM_HTML
                 && !map
                     .get("html")
                     .and_then(Value::as_str)
@@ -164,6 +164,9 @@ pub fn parse_show_widget_args(
 
     Ok(WidgetSpec {
         id,
+        slot: None,
+        view: None,
+        rev: None,
         kind: kind.to_string(),
         title: title.to_string(),
         data,
@@ -289,21 +292,14 @@ fn validate_album_of_the_day_data(map: &Map<String, Value>) -> std::result::Resu
     Ok(())
 }
 
-/// Validate and normalize arguments to `mcp-ui`'s `propose_widget_template` tool.
-pub fn parse_propose_template_args(
-    args: &Value,
-    fallback_idx: usize,
-) -> std::result::Result<WidgetSpec, String> {
+/// Validate and normalize arguments to `mcp-ui`'s `propose_widget_template`
+/// tool. The id is what it is for `show_widget`.
+pub fn parse_propose_template_args(args: &Value) -> std::result::Result<WidgetSpec, String> {
     let obj = args
         .as_object()
         .ok_or_else(|| "propose_widget_template arguments must be a JSON object".to_string())?;
 
-    let id = match obj.get("id") {
-        None | Some(Value::Null) => format!("template-{fallback_idx}"),
-        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-        Some(Value::String(_)) => format!("template-{fallback_idx}"),
-        Some(_) => return Err("`id` must be a string when provided".to_string()),
-    };
+    let id = parse_widget_name(obj)?;
 
     let skill_name = obj
         .get("skill_name")
@@ -361,6 +357,9 @@ pub fn parse_propose_template_args(
 
     Ok(WidgetSpec {
         id,
+        slot: None,
+        view: None,
+        rev: None,
         kind: "skill_template_draft".to_string(),
         title,
         data: json!({
@@ -383,7 +382,6 @@ pub fn run_stdio_ui_server() -> Result<()> {
 }
 
 fn serve_ui_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<()> {
-    let mut call_idx: usize = 0;
     while let Some((raw, framed)) = read_rpc_message(&mut reader)? {
         let parsed: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
@@ -400,7 +398,7 @@ fn serve_ui_stdio<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<
                 continue;
             }
         };
-        if let Some(resp) = handle_ui_rpc_request(&parsed, &mut call_idx) {
+        if let Some(resp) = handle_ui_rpc_request(&parsed) {
             write_rpc_message(&mut writer, &resp, framed)?;
         }
     }
@@ -471,7 +469,7 @@ fn write_rpc_message<W: Write>(writer: &mut W, message: &Value, framed: bool) ->
     Ok(())
 }
 
-fn handle_ui_rpc_request(msg: &Value, call_idx: &mut usize) -> Option<Value> {
+fn handle_ui_rpc_request(msg: &Value) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -536,23 +534,35 @@ fn handle_ui_rpc_request(msg: &Value, call_idx: &mut usize) -> Option<Value> {
             "result": { "prompts": [] }
         })),
         "tools/call" => {
-            *call_idx += 1;
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let default_args = json!({});
             let arguments = params.get("arguments").unwrap_or(&default_args);
             let parsed = match tool_name {
-                "show_widget" => parse_show_widget_args(arguments, *call_idx),
-                "propose_widget_template" => parse_propose_template_args(arguments, *call_idx),
+                "show_widget" => parse_show_widget_args(arguments),
+                "propose_widget_template" => parse_propose_template_args(arguments),
                 other => Err(format!("unknown mcp-ui tool `{other}`")),
             };
             let result = match parsed {
                 Ok(spec) => {
-                    let ack = json!({
+                    let mut ack = json!({
                         "ok": true,
-                        "id": spec.id,
                         "kind": spec.kind,
                         "title": spec.title,
                     });
+                    // Without a name the card has only its kind for a slot:
+                    // the daemon makes up its id, and this process does not
+                    // know it.
+                    if !spec.id.is_empty() {
+                        ack["id"] = spec.id.as_str().into();
+                    }
+                    let given = arguments.get("id").and_then(Value::as_str);
+                    if given.is_some_and(|given| given.trim() != spec.id) {
+                        ack["note"] = if spec.id.is_empty() {
+                            "a `::widget[...]` line cannot have the id you gave, so the card has none: place it by its kind".into()
+                        } else {
+                            "a `::widget[...]` line cannot have the id you gave: use the one in this reply".into()
+                        };
+                    }
                     json!({
                         "content": [{
                             "type": "text",
@@ -595,18 +605,18 @@ fn ui_tool_schemas() -> Value {
     json!([
         {
             "name": "show_widget",
-            "description": "Render an interactive structured widget card or custom HTML/SVG surface inside hey-computer-viewer alongside Markdown prose. To place a widget inline at a specific spot in the prose, put `::widget[<kind-or-id>]` on its own line in your Markdown; any widget without a matching slot renders below the answer.",
+            "description": "Show an interactive card in Hey Computer beside the Markdown prose. To place a widget inline at a specific spot in the prose, put `::widget[<kind-or-id>]` on its own line in your Markdown; any widget without a matching slot renders below the answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "Optional stable widget identifier."
+                        "description": "Optional name of the card for a `::widget[<id>]` line: 1 to 64 ASCII letters, digits, `-` and `_`, no spaces. Give each card of an answer its own."
                     },
                     "kind": {
                         "type": "string",
                         "enum": WIDGET_KINDS,
-                        "description": "Built-in structured card kind (`calendar_agenda`, `transit_board`, `tasks_journal`, `dev_triage`, `hue_rooms`, `distill_diff`, `day_plan`, `album_of_the_day`) or `custom_html` (`data.html`). For `album_of_the_day`, pass `{artist, album, genre?, location?, published?, pitch?, bandcampUrl?, reviewUrl?, artUrl?, spotifyStatus?, spotifyId?, spotifyUrl?}`."
+                        "description": "Built-in structured card kind (`calendar_agenda`, `transit_board`, `tasks_journal`, `dev_triage`, `hue_rooms`, `distill_diff`, `day_plan`, `album_of_the_day`). For `album_of_the_day`, pass `{artist, album, genre?, location?, published?, pitch?, bandcampUrl?, reviewUrl?, artUrl?, spotifyStatus?, spotifyId?, spotifyUrl?}`."
                     },
                     "title": {
                         "type": "string",
@@ -614,47 +624,10 @@ fn ui_tool_schemas() -> Value {
                     },
                     "data": {
                         "type": "object",
-                        "description": "Structured card payload object (for `custom_html`, include `html: string`)."
+                        "description": "What the card shows, as a JSON object."
                     }
                 },
                 "required": ["kind", "title", "data"]
-            }
-        },
-        {
-            "name": "propose_widget_template",
-            "description": "Propose a reusable parameterized widget template (`SKILL.md` + `template.html`) for manual user review before saving.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "skill_name": {
-                        "type": "string",
-                        "description": "Slug name for the skill directory (e.g. `widget-sprint-pulse`)."
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Short summary of what the template renders and when to use it."
-                    },
-                    "slots": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Template placeholder slot names."
-                    },
-                    "skill_markdown": {
-                        "type": "string",
-                        "description": "Complete `SKILL.md` content with YAML frontmatter and usage instructions."
-                    },
-                    "template_html": {
-                        "type": "string",
-                        "description": "Parameterized HTML/SVG/JS widget template."
-                    }
-                },
-                "required": [
-                    "skill_name",
-                    "description",
-                    "slots",
-                    "skill_markdown",
-                    "template_html"
-                ]
             }
         }
     ])
@@ -1077,6 +1050,7 @@ impl HostsCallKey {
             },
             Request::Ask { .. }
             | Request::Attach { .. }
+            | Request::WidgetAction { .. }
             | Request::AnswerQuestion { .. }
             | Request::ThreadNotify { .. }
             | Request::ThreadList { .. }
@@ -5211,33 +5185,50 @@ mod tests {
 
     #[test]
     fn validates_show_widget_and_propose_template_arguments() {
-        let spec = parse_show_widget_args(
-            &json!({
-                "kind": "transit_board",
-                "title": " U3 Borgweg ",
-                "data": { "departures": [] }
-            }),
-            1,
-        )
+        let spec = parse_show_widget_args(&json!({
+            "kind": "transit_board",
+            "title": " U3 Borgweg ",
+            "data": { "departures": [] }
+        }))
         .unwrap();
-        assert_eq!(spec.id, "widget-1");
+        assert_eq!(spec.id, "");
         assert_eq!(spec.kind, "transit_board");
         assert_eq!(spec.title, "U3 Borgweg");
 
-        let custom = parse_show_widget_args(
-            &json!({
-                "id": "custom-9",
-                "kind": "custom_html",
-                "title": "Sparkline",
-                "data": { "html": "<svg></svg>" }
-            }),
-            2,
-        )
+        let custom = parse_show_widget_args(&json!({
+            "id": "custom-9",
+            "kind": "custom_html",
+            "title": "Sparkline",
+            "data": { "html": "<svg></svg>" }
+        }))
         .unwrap();
         assert_eq!(custom.id, "custom-9");
         assert_eq!(custom.kind, "custom_html");
 
         // Rejects unknown kind, empty title, non-object data, and custom_html without data.html.
+        // An id that no `::widget[...]` line can have is adapted, and the reply says so.
+        for (given, id, noted) in [
+            (json!("weather"), Some("weather"), false),
+            (json!("Weather Berlin"), Some("Weather-Berlin-060376"), true),
+            (json!("天气"), None, true),
+            (json!("  "), None, false),
+            (Value::Null, None, false),
+        ] {
+            let reply = handle_ui_rpc_request(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "show_widget", "arguments": {
+                    "id": given, "kind": "hue_rooms", "title": "Rooms", "data": {}
+                }}
+            }))
+            .unwrap();
+            let ack: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(ack["ok"], true, "{given}");
+            assert_eq!(ack.get("id").and_then(Value::as_str), id, "{given}");
+            assert_eq!(ack.get("note").is_some(), noted, "{given}: {ack}");
+        }
+
         for bad in [
             json!({"kind": "unknown_card", "title": "T", "data": {}}),
             json!({"kind": "hue_rooms", "title": "   ", "data": {}}),
@@ -5246,23 +5237,20 @@ mod tests {
             json!({"id": 123, "kind": "hue_rooms", "title": "Rooms", "data": {}}),
         ] {
             assert!(
-                parse_show_widget_args(&bad, 3).is_err(),
+                parse_show_widget_args(&bad).is_err(),
                 "{bad} should be rejected"
             );
         }
 
-        let tmpl = parse_propose_template_args(
-            &json!({
-                "skill_name": "widget-sprint-pulse",
-                "description": "Sprint burndown card",
-                "slots": ["sprint_name", "open_count"],
-                "skill_markdown": "---\nname: widget-sprint-pulse\n---\nBody",
-                "template_html": "<div>{{sprint_name}}</div>"
-            }),
-            4,
-        )
+        let tmpl = parse_propose_template_args(&json!({
+            "skill_name": "widget-sprint-pulse",
+            "description": "Sprint burndown card",
+            "slots": ["sprint_name", "open_count"],
+            "skill_markdown": "---\nname: widget-sprint-pulse\n---\nBody",
+            "template_html": "<div>{{sprint_name}}</div>"
+        }))
         .unwrap();
-        assert_eq!(tmpl.id, "template-4");
+        assert_eq!(tmpl.id, "");
         assert_eq!(tmpl.kind, "skill_template_draft");
         assert_eq!(tmpl.title, "Skill Template · widget-sprint-pulse");
         assert_eq!(tmpl.data["skillName"], "widget-sprint-pulse");
@@ -5273,88 +5261,82 @@ mod tests {
             json!({"skill_name": "ok", "description": "", "slots": [], "skill_markdown": "m", "template_html": "h"}),
             json!({"skill_name": "ok", "description": "d", "slots": [42], "skill_markdown": "m", "template_html": "h"}),
         ] {
-            assert!(parse_propose_template_args(&bad_tmpl, 5).is_err());
+            assert!(parse_propose_template_args(&bad_tmpl).is_err());
         }
     }
 
     #[test]
     fn validates_day_plan_widget_camel_and_snake_case() {
-        let camel = parse_show_widget_args(
-            &json!({
-                "id": "plan-1",
-                "kind": "day_plan",
-                "title": "Day Plan — Thursday",
-                "data": {
-                    "date": "2026-11-26",
-                    "mode": "workday",
-                    "modeDetail": "09:30–18:00 · Office",
-                    "status": "proposed",
-                    "roterFaden": "Ship the auth fix before lunch, then land webhook retries.",
-                    "replyNudges": [{
-                        "id": "r1",
-                        "channel": "slack",
-                        "sender": "Robin",
-                        "summary": "Confirm schema compatibility",
-                        "selected": true
-                    }],
-                    "tasks": [{
-                        "id": "t1",
-                        "title": "Fix integration test",
-                        "selected": true,
-                        "subtasks": ["Reproduce locally", "Push fix"]
-                    }],
-                    "calendarBlocks": [{
-                        "id": "b1",
-                        "start": "09:45",
-                        "end": "11:15",
-                        "title": "Focus: Auth Fix",
-                        "calendar": "work",
-                        "transparency": "opaque",
-                        "selected": true
-                    }],
-                    "dailyNote": {
-                        "enabled": true,
-                        "path": "Journal/2026-11-26.md",
-                        "writeDayPlan": true,
-                        "syncTodos": true
-                    },
-                    "preDailySync": {
-                        "enabled": true,
-                        "label": "Anchor StandUp brief on this Roter Faden"
-                    },
-                    "checkins": [{
-                        "id": "midday",
-                        "time": "12:45",
-                        "label": "Midday Reassessment",
-                        "selected": true
-                    }]
-                }
-            }),
-            1,
-        )
+        let camel = parse_show_widget_args(&json!({
+            "id": "plan-1",
+            "kind": "day_plan",
+            "title": "Day Plan — Thursday",
+            "data": {
+                "date": "2026-11-26",
+                "mode": "workday",
+                "modeDetail": "09:30–18:00 · Office",
+                "status": "proposed",
+                "roterFaden": "Ship the auth fix before lunch, then land webhook retries.",
+                "replyNudges": [{
+                    "id": "r1",
+                    "channel": "slack",
+                    "sender": "Robin",
+                    "summary": "Confirm schema compatibility",
+                    "selected": true
+                }],
+                "tasks": [{
+                    "id": "t1",
+                    "title": "Fix integration test",
+                    "selected": true,
+                    "subtasks": ["Reproduce locally", "Push fix"]
+                }],
+                "calendarBlocks": [{
+                    "id": "b1",
+                    "start": "09:45",
+                    "end": "11:15",
+                    "title": "Focus: Auth Fix",
+                    "calendar": "work",
+                    "transparency": "opaque",
+                    "selected": true
+                }],
+                "dailyNote": {
+                    "enabled": true,
+                    "path": "Journal/2026-11-26.md",
+                    "writeDayPlan": true,
+                    "syncTodos": true
+                },
+                "preDailySync": {
+                    "enabled": true,
+                    "label": "Anchor StandUp brief on this Roter Faden"
+                },
+                "checkins": [{
+                    "id": "midday",
+                    "time": "12:45",
+                    "label": "Midday Reassessment",
+                    "selected": true
+                }]
+            }
+        }))
         .unwrap();
         assert_eq!(camel.id, "plan-1");
         assert_eq!(camel.kind, "day_plan");
 
-        let snake = parse_show_widget_args(
-            &json!({
-                "kind": "day_plan",
-                "title": "Day Plan — Saturday",
-                "data": {
-                    "date": "2026-11-28",
-                    "mode": "day_off",
-                    "mode_detail": "Weekend",
-                    "roter_faden": "Unhurried morning, clear two errands.",
-                    "reply_nudges": [],
-                    "calendar_blocks": [],
-                    "daily_note": { "enabled": true, "write_day_plan": true, "sync_todos": true },
-                    "pre_daily_sync": { "enabled": false }
-                }
-            }),
-            2,
-        )
+        let snake = parse_show_widget_args(&json!({
+            "kind": "day_plan",
+            "title": "Day Plan — Saturday",
+            "data": {
+                "date": "2026-11-28",
+                "mode": "day_off",
+                "mode_detail": "Weekend",
+                "roter_faden": "Unhurried morning, clear two errands.",
+                "reply_nudges": [],
+                "calendar_blocks": [],
+                "daily_note": { "enabled": true, "write_day_plan": true, "sync_todos": true },
+                "pre_daily_sync": { "enabled": false }
+            }
+        }))
         .unwrap();
-        assert_eq!(snake.id, "widget-2");
+        assert_eq!(snake.id, "");
         assert_eq!(snake.kind, "day_plan");
 
         // Valid without roterFaden when tasks, calendarBlocks, or replyNudges is non-empty.
@@ -5364,7 +5346,7 @@ mod tests {
             json!({"kind": "day_plan", "title": "Nudges Only", "data": {"replyNudges": [{"sender": "Sam"}]}}),
         ] {
             assert!(
-                parse_show_widget_args(&minimal, 3).is_ok(),
+                parse_show_widget_args(&minimal).is_ok(),
                 "{minimal} should be accepted"
             );
         }
@@ -5381,7 +5363,7 @@ mod tests {
             json!({"kind": "day_plan", "title": "Bad PreDaily", "data": {"roterFaden": "Ok", "pre_daily_sync": "yes"}}),
         ] {
             assert!(
-                parse_show_widget_args(&bad, 4).is_err(),
+                parse_show_widget_args(&bad).is_err(),
                 "{bad} should be rejected"
             );
         }
@@ -5409,28 +5391,24 @@ mod tests {
                     "spotifyUrl": "https://open.spotify.com/album/3sXyvRkyrON3827PuRu5lP"
                 }
             }),
-            1,
         )
         .unwrap();
         assert_eq!(valid.id, "aotd-1");
         assert_eq!(valid.kind, "album_of_the_day");
 
-        let bandcamp_only = parse_show_widget_args(
-            &json!({
-                "kind": "album_of_the_day",
-                "title": "Bandcamp Only Pick",
-                "data": {
-                    "artist": "Purple Pilgrims",
-                    "title": "Given to the Night",
-                    "spotify_status": "unavailable",
-                    "spotify_id": "",
-                    "bandcamp_url": "https://purplepilgrims.bandcamp.com/album/given-to-the-night"
-                }
-            }),
-            2,
-        )
+        let bandcamp_only = parse_show_widget_args(&json!({
+            "kind": "album_of_the_day",
+            "title": "Bandcamp Only Pick",
+            "data": {
+                "artist": "Purple Pilgrims",
+                "title": "Given to the Night",
+                "spotify_status": "unavailable",
+                "spotify_id": "",
+                "bandcamp_url": "https://purplepilgrims.bandcamp.com/album/given-to-the-night"
+            }
+        }))
         .unwrap();
-        assert_eq!(bandcamp_only.id, "widget-2");
+        assert_eq!(bandcamp_only.id, "");
         assert_eq!(bandcamp_only.kind, "album_of_the_day");
 
         for bad in [
@@ -5441,7 +5419,7 @@ mod tests {
             json!({"kind": "album_of_the_day", "title": "Bad Genre", "data": {"artist": "A", "album": "B", "genre": 42}}),
         ] {
             assert!(
-                parse_show_widget_args(&bad, 3).is_err(),
+                parse_show_widget_args(&bad).is_err(),
                 "{bad} should be rejected"
             );
         }
@@ -5502,7 +5480,9 @@ mod tests {
             "hey-computer-mcp-ui"
         );
         assert_eq!(lines[1]["result"], json!({}));
-        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 2);
+        let tools = lines[2]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{tools:?}");
+        assert_eq!(tools[0]["name"], "show_widget");
         assert!(lines[3]["result"].get("isError").is_none());
         let ok_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(ok_text.contains("\"ok\":true"), "{ok_text}");

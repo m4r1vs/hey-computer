@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use url::Url;
 
+use crate::card_tools::{Failure, Job, Tools};
 use crate::coding::{CodingCli, DiscoveredCodingSession, TakeoverWindowTarget, discovery, jump};
 use crate::config::{
     ClientConfig, CodingConfig, Config, Context as ContextConfig, NodeCapabilitiesConfig,
@@ -95,6 +96,15 @@ pub trait NodePlatform: Send + Sync {
     fn clipboard_copy<'a>(&'a self, text: String) -> BoxFuture<'a, Result<(), String>>;
 
     fn open_url<'a>(&'a self, url: Url) -> BoxFuture<'a, Result<(), String>>;
+
+    /// What a control of a card does with a program of this machine.
+    fn card_job<'a>(&'a self, job: Job, tools: Tools) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || job.run(&tools))
+                .await
+                .unwrap_or_else(|_| Err(Failure::Said("it broke off".to_string())))
+        })
+    }
 
     fn open_viewer<'a>(
         &'a self,
@@ -382,6 +392,20 @@ pub async fn dispatch_node_rpc_with_pools(
             );
             ok_or_failed(res)
         }
+        NodeRpc::PlayAlbum { album_id } => {
+            if !caps.play_album {
+                return unsupported("play_album");
+            }
+            let job = Job::PlayAlbum(album_id);
+            card_job(platform, job, config, "node.play_album", device_id).await
+        }
+        NodeRpc::SetLights { change } => {
+            if !caps.lights {
+                return unsupported("lights");
+            }
+            let job = Job::SetLights(change);
+            card_job(platform, job, config, "node.set_lights", device_id).await
+        }
         NodeRpc::OpenViewer {
             turn_id,
             markdown,
@@ -629,6 +653,37 @@ pub async fn dispatch_node_rpc_with_pools(
         NodeRpc::PhoneNotifications { .. } => unsupported("phone_notifications"),
         NodeRpc::PhoneUi { .. } => unsupported("phone_ui"),
     }
+}
+
+/// Checks the job as if anybody had sent it, and does it.
+async fn card_job(
+    platform: &dyn NodePlatform,
+    job: Job,
+    config: &Config,
+    event_type: &'static str,
+    device_id: &str,
+) -> NodeRpcResult {
+    let (outcome, result) = match job.check() {
+        Err(message) => (
+            "invalid_argument",
+            NodeRpcResult::Error {
+                code: NodeErrorCode::InvalidArgument,
+                message,
+            },
+        ),
+        Ok(()) => match platform.card_job(job, config.card_tools.clone()).await {
+            Ok(()) => ("ok", NodeRpcResult::Ok),
+            Err(failure) => ("error", failure.into_result()),
+        },
+    };
+    tracing::info!(
+        target: "hey_computer::audit",
+        event_type,
+        device_id = %device_id,
+        outcome,
+        "node card control audit"
+    );
+    result
 }
 
 fn unsupported(cap: &str) -> NodeRpcResult {
@@ -1619,6 +1674,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingPlatform {
         presented: std::sync::Mutex<Vec<NodePresentation>>,
+        jobs: std::sync::Mutex<Vec<Job>>,
     }
 
     impl NodePlatform for RecordingPlatform {
@@ -1660,6 +1716,11 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
+        fn card_job<'a>(&'a self, job: Job, _: Tools) -> BoxFuture<'a, Result<(), Failure>> {
+            self.jobs.lock().unwrap().push(job);
+            Box::pin(async { Err(Failure::TimedOut) })
+        }
+
         fn open_viewer<'a>(
             &'a self,
             _turn_id: Option<u64>,
@@ -1680,6 +1741,55 @@ mod tests {
             kind: crate::protocol::NodePresentationKind::Completion,
             speak: true,
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_node_checks_a_job_of_a_card_itself() {
+        let play = |album_id: &str| NodeRpc::PlayAlbum {
+            album_id: album_id.to_string(),
+        };
+        let switch = |room: &str| NodeRpc::SetLights {
+            change: crate::protocol::LightChange::Power {
+                room: room.to_string(),
+                on: true,
+            },
+        };
+        const ID: &str = "4aawyAB9vmqN3uQ7FjRGTy";
+        let mut on = Config::default();
+        on.node.allow_exec = false;
+        let mut off = Config::default();
+        off.node.capabilities.play_album = false;
+        off.node.capabilities.lights = false;
+        for (config, rpc, code, jobs) in [
+            (&on, play(ID), NodeErrorCode::Timeout, 1),
+            (&on, switch("Study"), NodeErrorCode::Timeout, 1),
+            (
+                &on,
+                play("--play-current"),
+                NodeErrorCode::InvalidArgument,
+                0,
+            ),
+            (&on, switch("--all"), NodeErrorCode::InvalidArgument, 0),
+            (&off, play(ID), NodeErrorCode::UnsupportedCapability, 0),
+            (
+                &off,
+                switch("Study"),
+                NodeErrorCode::UnsupportedCapability,
+                0,
+            ),
+        ] {
+            let rec = RecordingPlatform::default();
+            let said = format!("{rpc:?}");
+            let answer = dispatch_node_rpc(&rec, rpc, config, &Policy::new(&[]), "dev-1").await;
+            let NodeRpcResult::Error { code: got, .. } = answer else {
+                panic!("{said}: {answer:?}");
+            };
+            assert_eq!(
+                (got, rec.jobs.lock().unwrap().len()),
+                (code, jobs),
+                "{said}"
+            );
         }
     }
 

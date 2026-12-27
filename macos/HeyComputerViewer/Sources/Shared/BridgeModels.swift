@@ -363,31 +363,50 @@ public struct InboxMessage: Codable, Equatable, Identifiable, Sendable {
 
 public struct WidgetSpec: Codable, Equatable, Identifiable, Sendable {
     public var id: String
+    /// The name in the answer's `::widget[...]` line, where it is not the `id`.
+    public var slot: String?
     public var kind: String
     public var title: String
     public var data: AnyCodable
+    /// The card as a tree of elements, or `nil` from an older daemon. Raw, so that a tree this app
+    /// cannot read costs one card and not the thread.
+    public var view: AnyCodable?
+    /// Which version of the card `view` shows. See `CardPress`.
+    public var rev: String?
 
-    public init(id: String, kind: String, title: String, data: AnyCodable = .null) {
+    public init(
+        id: String, slot: String? = nil, kind: String, title: String, data: AnyCodable = .null,
+        view: AnyCodable? = nil, rev: String? = nil
+    ) {
         self.id = id
+        self.slot = slot
         self.kind = kind
         self.title = title
         self.data = data
+        self.view = view
+        self.rev = rev
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: FlexKey.self)
         self.id = try c.decodeFlexIfPresent(String.self, "id") ?? UUID().uuidString
+        self.slot = try c.decodeFlexIfPresent(String.self, "slot")
         self.kind = try c.decodeFlex(String.self, "kind")
         self.title = try c.decodeFlexIfPresent(String.self, "title") ?? ""
         self.data = try c.decodeFlexIfPresent(AnyCodable.self, "data") ?? .null
+        self.view = try c.decodeFlexIfPresent(AnyCodable.self, "view")
+        self.rev = try c.decodeFlexIfPresent(String.self, "rev")
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: FlexKey.self)
         try c.encode(id, forKey: FlexKey("id"))
+        try c.encodeIfPresent(slot, forKey: FlexKey("slot"))
         try c.encode(kind, forKey: FlexKey("kind"))
         try c.encode(title, forKey: FlexKey("title"))
         try c.encode(data, forKey: FlexKey("data"))
+        try c.encodeIfPresent(view, forKey: FlexKey("view"))
+        try c.encodeIfPresent(rev, forKey: FlexKey("rev"))
     }
 }
 
@@ -421,6 +440,8 @@ public struct ViewerTurn: Codable, Equatable, Identifiable, Sendable {
     public var toolIcons: [String]
     public var markdown: String
     public var html: String
+    /// As the bridge sent them, read by `AnswerSegment.list`.
+    public var segments: AnyCodable?
     public var isMorningBrief: Bool
     public var dropCapHint: Bool
 
@@ -452,6 +473,7 @@ public struct ViewerTurn: Codable, Equatable, Identifiable, Sendable {
         toolIcons: [String] = [],
         markdown: String = "",
         html: String = "",
+        segments: AnyCodable? = nil,
         isMorningBrief: Bool = false,
         dropCapHint: Bool = false
     ) {
@@ -482,6 +504,7 @@ public struct ViewerTurn: Codable, Equatable, Identifiable, Sendable {
         self.toolIcons = toolIcons
         self.markdown = markdown
         self.html = html
+        self.segments = segments
         self.isMorningBrief = isMorningBrief
         self.dropCapHint = dropCapHint
     }
@@ -515,6 +538,7 @@ public struct ViewerTurn: Codable, Equatable, Identifiable, Sendable {
         self.toolIcons = try c.decodeFlexIfPresent([String].self, "toolIcons", "tool_icons") ?? []
         self.markdown = try c.decodeFlexIfPresent(String.self, "markdown") ?? ""
         self.html = try c.decodeFlexIfPresent(String.self, "html") ?? ""
+        self.segments = try c.decodeFlexIfPresent(AnyCodable.self, "segments")
         self.isMorningBrief = try c.decodeFlexIfPresent(Bool.self, "isMorningBrief", "is_morning_brief") ?? false
         self.dropCapHint = try c.decodeFlexIfPresent(Bool.self, "dropCapHint", "drop_cap_hint") ?? false
     }
@@ -1757,6 +1781,8 @@ public struct BridgeEvent: Codable, Equatable, Sendable {
     public let event: String
     public let streamId: String?
     public let data: AnyCodable?
+    /// Which process of the bridge has said it. The number of a stream is only of that one. 0 is the app.
+    public var bridge: UInt64 = 0
 
     public init(event: String, streamId: String? = nil, data: AnyCodable? = nil) {
         self.event = event

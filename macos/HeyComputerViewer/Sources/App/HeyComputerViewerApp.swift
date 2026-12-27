@@ -304,7 +304,7 @@ final class ControlSocketServer: @unchecked Sendable {
 // MARK: - AppDelegate (Lifecycle, Main Menu, URL Scheme & Main Window)
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private static let defaultWindowTitle = SharedCopy.fallback.brand.app
     private static let defaultContentSize = NSSize(width: 1120, height: 820)
     private static let frameAutosaveName = "HeyComputerViewerMainWindow"
@@ -399,7 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    /// Install a minimal standard macOS menu bar (Application, Edit, Window) so
+    /// Install a minimal standard macOS menu bar (Application, Edit, View, Window) so
     /// native `⌘C`/`⌘V`/`⌘X`/`⌘A`/`⌘Z`/`⌘W`/`⌘M` responder actions work cleanly
     /// in SwiftUI text editors, `NSTextView`, and `WKWebView`.
     private func installMainMenu() {
@@ -471,6 +471,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        // View menu
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        let nativeItem = viewMenu.addItem(
+            withTitle: "Native Conversation View",
+            action: #selector(toggleNativeConversation(_:)),
+            keyEquivalent: ""
+        )
+        nativeItem.target = self
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
         // Window menu
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
@@ -500,6 +512,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleNativeConversation(_:)) {
+            item.state = NativeConversation.isOn ? .on : .off
+        }
+        return true
+    }
+
+    @objc private func toggleNativeConversation(_: Any?) {
+        let isOn = !NativeConversation.isOn
+        Task { await appState.chooseNativeConversation(isOn) }
     }
 
     private func wireCallbacks() {

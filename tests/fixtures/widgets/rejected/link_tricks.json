@@ -1,0 +1,56 @@
+{
+  "about": "A link is refused if it could go somewhere else than it reads: a user name before the host, no host, or characters that end an attribute, that a browser reads as something else, or that cannot be seen.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "bank",
+        "label": "Open",
+        "action": {
+          "type": "url",
+          "url": "https://bank.example@evil.example/login"
+        }
+      },
+      {
+        "type": "button",
+        "name": "empty",
+        "label": "Open",
+        "action": {
+          "type": "url",
+          "url": "https://"
+        }
+      },
+      {
+        "type": "item",
+        "title": "Quote",
+        "url": "https://example.org/\"onmouseover=\"x"
+      },
+      {
+        "type": "item",
+        "title": "Tag",
+        "url": "https://example.org/<script>"
+      },
+      {
+        "type": "item",
+        "title": "Backslash",
+        "url": "https://example.org\\@evil.example/"
+      },
+      {
+        "type": "item",
+        "title": "Hidden",
+        "url": "https://exa\u200bmple.org/"
+      },
+      {
+        "type": "image",
+        "url": "https://example.org/\u202egnp.exe",
+        "alt": "A chart"
+      },
+      {
+        "type": "item",
+        "title": "Space",
+        "url": "https://example.org/a b"
+      }
+    ]
+  },
+  "reason": "children[0].action.url: must be a link without a user name before the host\nchildren[1].action.url: is not a link that can be read\nchildren[2].url: must be a link without spaces, double quotes, angle brackets, backslashes, backticks or characters that cannot be seen\nchildren[3].url: must be a link without spaces, double quotes, angle brackets, backslashes, backticks or characters that cannot be seen\nchildren[4].url: must be a link without spaces, double quotes, angle brackets, backslashes, backticks or characters that cannot be seen\nchildren[5].url: must be a link without spaces, double quotes, angle brackets, backslashes, backticks or characters that cannot be seen\nchildren[6].url: must be a link without spaces, double quotes, angle brackets, backslashes, backticks or characters that cannot be seen\nchildren[7].url: must be a link without spaces, double quotes, angle brackets, backslashes, backticks or characters that cannot be seen"
+}

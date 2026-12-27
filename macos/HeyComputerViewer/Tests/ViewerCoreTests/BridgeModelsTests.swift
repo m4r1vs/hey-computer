@@ -93,6 +93,37 @@ final class BridgeModelsTests: XCTestCase {
         XCTAssertTrue(turn.isMorningBrief)
     }
 
+    /// The tree of a card is kept as it came, also one that this app cannot read, and the cards
+    /// beside it are not lost.
+    func testKeepsTheTreeOfACardRaw() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        while !FileManager.default.fileExists(atPath: root.appendingPathComponent("Cargo.toml").path) {
+            guard root.path != "/" else { return XCTFail("no checkout above \(#filePath)") }
+            root.deleteLastPathComponent()
+        }
+        var trees: [(String, AnyCodable)] = [("no tree", .string("broken"))]
+        for dir in ["expand", "authored", "tolerant"] {
+            let url = root.appendingPathComponent("tests/fixtures/widgets/\(dir)")
+            let files = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            for file in files where file.pathExtension == "json" {
+                let fixture = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file))
+                trees.append((file.lastPathComponent, try XCTUnwrap(fixture["view"])))
+            }
+        }
+        XCTAssertGreaterThan(trees.count, 3)
+        for (name, view) in trees {
+            let sent = AnyCodable.array([
+                .object(["id": .string("a"), "kind": .string("card"), "title": .string("A"), "view": view]),
+                .object(["id": .string("b"), "kind": .string("card"), "title": .string("B")]),
+            ])
+            let widgets = try JSONDecoder().decode([WidgetSpec].self, from: JSONEncoder().encode(sent))
+            XCTAssertEqual(widgets.map(\.id), ["a", "b"], name)
+            XCTAssertEqual(widgets.map(\.view), [view, nil], name)
+            XCTAssertEqual(
+                try JSONDecoder().decode([WidgetSpec].self, from: JSONEncoder().encode(widgets)), widgets, name)
+        }
+    }
+
     func testDecodesViewerHistoryFeed() throws {
         let json = #"""
         {
@@ -451,5 +482,13 @@ final class BridgeModelsTests: XCTestCase {
         XCTAssertFalse(confirm.denied)
         XCTAssertEqual(confirm.heading, "Run bash snippet?")
         XCTAssertEqual(confirm.preview, "echo hello")
+    }
+
+    /// The app passes a thread on as it was decoded, and a control needs the `rev`.
+    func testACardIsPassedOnWithAllItHas() throws {
+        let card = WidgetSpec(
+            id: "plan", slot: "a", kind: "day_plan", title: "Day", data: ["a": 1], view: ["state": "active"], rev: "9f2c"
+        )
+        XCTAssertEqual(try JSONDecoder().decode(WidgetSpec.self, from: JSONEncoder().encode(card)), card)
     }
 }

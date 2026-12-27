@@ -1,0 +1,59 @@
+/* The page of the macOS app that shows one part of an answer. Loaded after
+   viewer.css and macos-canvas.css, which say how Markdown looks: only what a page
+   needs that is as high as its content and never scrolls itself. */
+
+html {
+  overflow: hidden;
+  scroll-padding: 0;
+}
+
+body {
+  min-height: 0;
+  /* Every page is a view of its own, so this cannot be in step. */
+  transition: none;
+}
+
+.turn-card {
+  display: block;
+  /* Of a very long part each page shows a stretch. */
+  margin-top: var(--hc-offset, 0);
+  animation: none;
+  contain: none;
+}
+
+.markdown-content {
+  display: flow-root;
+}
+
+/* It holds its drop cap, however short it is. */
+.markdown-content > p:last-child {
+  display: flow-root;
+}
+
+/* Stands for the last block of the part before. It has nothing but the margin
+   of its kind, which collapses with that of the next block as it does in one text. */
+.hc-lead,
+.hc-lead > * {
+  height: 0 !important;
+  min-height: 0 !important;
+  margin-top: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+
+/* A wheel that goes up or down always scrolls the conversation, so nothing in
+   here can be a window onto more. */
+.code-output-body {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.hc-note {
+  color: var(--fx-red);
+}
+
+.code-output .hc-ask {
+  white-space: nowrap;
+}

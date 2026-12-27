@@ -42,7 +42,9 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.UrlNormalizer
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.ui.components.ExpandChevron
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.expands
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -156,7 +158,7 @@ internal fun LookaheadScope.SetupServer(
             },
             isEmphasized = isExpiring,
             isError = isExpiring,
-        ) { SetupChevron(isExpanded) }
+        ) { ExpandChevron(isExpanded) }
     }
     SetupSegment(
         gap = SetupSpace.SEGMENT,

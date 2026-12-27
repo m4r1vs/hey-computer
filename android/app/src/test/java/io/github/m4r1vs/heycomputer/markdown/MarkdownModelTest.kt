@@ -39,7 +39,7 @@ class MarkdownModelTest {
                 }
                 is Block.Footnote -> block.blocks.forEach(::visit)
                 is Block.Table -> (block.header + block.rows.flatten()).flatten().forEach(::visit)
-                is Block.Code, is Block.Math, Block.Rule -> Unit
+                is Block.Code, is Block.Math, is Block.WidgetSlot, Block.Rule -> Unit
             }
         }
         golden.blocks.forEach(::visit)
@@ -50,6 +50,7 @@ class MarkdownModelTest {
                 Block.BulletOrNumberList::class, Block.Quote::class, Block.Callout::class,
                 Block.Details::class,
                 Block.Code::class, Block.Table::class, Block.Math::class, Block.Footnote::class,
+                Block.WidgetSlot::class,
             ),
             blocks.map { it::class }.toSet(),
         )

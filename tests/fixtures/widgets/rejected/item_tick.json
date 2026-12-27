@@ -1,0 +1,26 @@
+{
+  "about": "An item is ticked with both a name and checked, or with neither. Its action runs on the tick.",
+  "tree": {
+    "children": [
+      {
+        "type": "item",
+        "title": "Milk",
+        "name": "buy.0"
+      },
+      {
+        "type": "item",
+        "title": "Bread",
+        "checked": false
+      },
+      {
+        "type": "item",
+        "title": "Eggs",
+        "action": {
+          "type": "prompt",
+          "text": "Order eggs"
+        }
+      }
+    ]
+  },
+  "reason": "children[0]: an item with \"name\" can be ticked and needs \"checked\": true or false\nchildren[1]: \"checked\" needs a \"name\", so that the tick can be told apart\nchildren[2]: an item's \"action\" runs when it is ticked: give it \"name\" and \"checked\", or use a button"
+}
