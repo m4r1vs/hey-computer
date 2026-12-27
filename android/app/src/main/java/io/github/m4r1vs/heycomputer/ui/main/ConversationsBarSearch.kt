@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -149,6 +150,7 @@ internal fun SearchField(
                 lineLimits = TextFieldLineLimits.SingleLine,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 onKeyboardAction = { keyboard?.hide() },
+                onTextLayout = { state.writtenText = it },
                 modifier = Modifier
                     .focusRequester(state.focus)
                     // Read from the state and not from this composition: it is true within the tap that opens the
@@ -173,7 +175,7 @@ internal fun SearchField(
                                 modifier = Modifier.clearAndSetSemantics {},
                             )
                         }
-                        text()
+                        Box(Modifier.onGloballyPositioned { state.writtenPlace = it }) { text() }
                     }
                 },
             )

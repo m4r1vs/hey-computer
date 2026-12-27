@@ -14,6 +14,9 @@ import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.text.TextLayoutResult
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 
 /** What typing cannot ask for: a search looks at the words of a conversation, not at its state. */
@@ -86,6 +89,18 @@ internal class ConversationsBarState(
     /** Set by a search that somebody else opened. The bar is grown at once, and takes the focus when it is there. */
     internal var isRequested by mutableStateOf(false)
 
+    internal var writtenText: (() -> TextLayoutResult?)? = null
+    internal var writtenPlace: LayoutCoordinates? = null
+
+    /** Where the writing goes on, in the root. It is worked out only for one who asks. */
+    fun caret(): Offset? {
+        val place = writtenPlace?.takeIf { isSearching && it.isAttached } ?: return null
+        // For a moment the text can be longer than the one that is laid out.
+        val text = writtenText?.invoke() ?: return null
+        val at = text.getCursorRect(textField.selection.end.coerceAtMost(text.layoutInput.text.length)).center
+        return place.localToRoot(Offset(at.x.coerceIn(0f, place.size.width.toFloat()), at.y))
+    }
+
     fun open() {
         if (isSearching) return
         reset()
@@ -107,6 +122,9 @@ internal class ConversationsBarState(
         isRequested = false
         isSearching = false
     }
+
+    /** To ask for something else. */
+    fun clear() = reset()
 
     /** What was asked for is forgotten when the bar is an icon again. */
     internal fun reset() {

@@ -278,11 +278,11 @@ internal fun MascotReadsAlong(mascot: MascotState, text: String, isWriting: Bool
 
 /**
  * The eyes of the app's icon with a will of their own. This only draws them: whoever shows it tells [state]
- * about touches.
+ * about touches. It rests unless it [isAwake], for a place that something else may cover.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier) {
+internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier, isAwake: Boolean = true) {
     val motion = MaterialTheme.motionScheme
     // The look goes ahead and the brows come late. In between, the whole face leans after the look.
     val pupils = follow(Offset.VectorConverter, PupilSpring) { state.gaze.point }
@@ -314,9 +314,11 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier) {
     }
 
     val blink = remember { Animatable(1f) }
-    LaunchedEffect(state) {
+    LaunchedEffect(state, isAwake) {
+        // It may have been about to blink.
+        blink.snapTo(1f)
         // Without animations, it only looks at what happens.
-        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+        if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         launch { state.drift() }
         while (true) {
             delay(Random.nextLong(2_600, 4_800))
@@ -326,12 +328,12 @@ internal fun ComputerMascot(state: MascotState, modifier: Modifier = Modifier) {
             }
         }
     }
-    LaunchedEffect(state, state.pastime) {
-        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+    LaunchedEffect(state, state.pastime, isAwake) {
+        if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         state.passTime()
     }
 
-    val millis = rememberBeatClock(TURN_MS) {}
+    val millis = rememberBeatClock(TURN_MS, isRunning = isAwake) {}
     val color = MaterialTheme.colorScheme.computerBody
     val path = remember { Path() }
     val browPaths = remember { browPaths() }

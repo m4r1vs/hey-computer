@@ -38,7 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * One view of the app in one state, on made-up content, for `android/design-reference/capture.py`.
- * The names are the keys of [mainViews], [GREETINGS] and [NOTIFICATIONS]; for the other extras see [prepare].
+ * The names are the keys of [mainViews] and [NOTIFICATIONS]; for the other extras see [prepare].
  *
  *     adb root
  *     adb shell am start -S -n io.github.m4r1vs.heycomputer/.ui.reference.ReferenceActivity \
@@ -56,13 +56,6 @@ class ReferenceActivity : ComponentActivity() {
         }
         questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
         setMotion()
-        if (name in GREETINGS) {
-            setContent {
-                HeyComputerTheme { Surface(Modifier.fillMaxSize()) { GreetingReference(GREETINGS[name]) } }
-            }
-            prepare()
-            return
-        }
         val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {

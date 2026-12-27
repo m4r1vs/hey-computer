@@ -18,11 +18,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
@@ -39,7 +41,9 @@ import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
+import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.watchedBy
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
@@ -79,8 +83,13 @@ internal fun MainScreens(
         rememberConversationsBarState(searchRequestToken, canSearch = enrollmentState.isEnrolled)
     }
     val isListOnTop = route == MainRoute.Conversations
+    // Of the input bar below the list, which can be filled from there as well.
+    var listDraft by rememberSaveable(stateSaver = Draft.Saver) { mutableStateOf(Draft()) }
 
+    // It is as large as the root, whose coordinates the mascot has.
+    val watched = dock.watcher?.let { Modifier.watchedBy(it) } ?: Modifier
     CardStack(
+        modifier = watched,
         card = route.takeIf { it != MainRoute.Conversations },
         canGoBack = route is MainRoute.ThreadDetail || enrollmentState.isEnrolled,
         onBack = { onRoute(MainRoute.Conversations) },
@@ -94,7 +103,9 @@ internal fun MainScreens(
                         connectionState = connectionState,
                         search = search,
                         isVisible = isResumed && isListOnTop,
-                        dockHeight = remember(dock) { { dock.height } },
+                        dock = dock,
+                        draft = listDraft.text,
+                        onDraft = { listDraft = Draft(it) },
                         onOpenConversation = { id, title -> onRoute(MainRoute.ThreadDetail(id, title)) },
                         onOpenSetup = { onRoute(MainRoute.Setup) },
                     )
@@ -119,12 +130,15 @@ internal fun MainScreens(
                     ignoresKeyboard = isKeyboardOfSearch,
                     dock = dock,
                     route = route,
+                    listDraft = listDraft,
+                    onListDraft = { listDraft = it },
                     speechController = speechController,
                     enrollmentState = enrollmentState,
                     hasMicPermission = hasMicPermission,
                     onRequestMicPermission = onRequestMicPermission,
                     onNewThread = { prompt, source ->
                         haptics.play(HapticCue.MESSAGE_SENT)
+                        dock.watcher?.cheer()
                         repository.startAsk(text = prompt, source = source, forceNew = true)
                         onRoute(
                             MainRoute.ThreadDetail(
@@ -179,6 +193,12 @@ internal class ComposerDock {
 
     /** With the keyboard or the navigation bar below it. */
     var height by mutableStateOf(0.dp)
+
+    /** Where the writing goes on, in the root. */
+    var caret by mutableStateOf<Offset?>(null)
+
+    /** Computer itself, while it is on the screen to see what happens there. */
+    var watcher by mutableStateOf<MascotState?>(null)
 }
 
 /**
@@ -232,6 +252,8 @@ private data class Draft(val text: String = "", val isSpoken: Boolean = false) {
 private fun DockedComposer(
     dock: ComposerDock,
     route: MainRoute,
+    listDraft: Draft,
+    onListDraft: (Draft) -> Unit,
     speechController: SpeechController,
     enrollmentState: EnrollmentState,
     hasMicPermission: Boolean,
@@ -243,14 +265,14 @@ private fun DockedComposer(
     modifier: Modifier = Modifier,
 ) {
     val openThread = route as? MainRoute.ThreadDetail
-    var listDraft by rememberSaveable(stateSaver = Draft.Saver) { mutableStateOf(Draft()) }
+    val typedInList by rememberUpdatedState(listDraft)
     var threadDraft by rememberSaveable(
         openThread?.conversationId,
         openThread?.startedAtMs,
         stateSaver = Draft.Saver,
     ) { mutableStateOf(Draft()) }
     val draft = if (openThread != null) threadDraft else listDraft
-    val setDraft: (Draft) -> Unit = { if (openThread != null) threadDraft = it else listDraft = it }
+    val setDraft: (Draft) -> Unit = { if (openThread != null) threadDraft = it else onListDraft(it) }
 
     val dictation = rememberDictation(speechController)
     val focus = LocalFocusManager.current
@@ -302,7 +324,7 @@ private fun DockedComposer(
             onDictate = {
                 if (hasMicPermission) {
                     dictation.start(enrollmentState.preferredLanguageTag) { heard ->
-                        val typed = if (openThread != null) threadDraft.text else listDraft.text
+                        val typed = if (openThread != null) threadDraft.text else typedInList.text
                         val both = listOf(typed.trimEnd(), heard).filter(String::isNotBlank)
                         setDraft(Draft(both.joinToString(" "), isSpoken = true))
                     }
@@ -318,6 +340,7 @@ private fun DockedComposer(
             },
             cancel = thread?.cancel,
             notice = dictation.error?.let { ComposerNotice(it, isError = true) },
+            onCaret = { dock.caret = it },
         )
     }
 }

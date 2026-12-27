@@ -52,7 +52,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -87,6 +89,8 @@ internal fun ConversationsGreeting(
     onAskInstead: (String) -> Unit = {},
     onClearSearch: () -> Unit = {},
     mascot: MascotState = rememberMascotState(sideways = 0.7f),
+    /** On the screen, not below a card: nothing moves otherwise. */
+    isVisible: Boolean = true,
     /** Of the field that is written in, in the root. */
     caret: () -> Offset? = { null },
 ) {
@@ -112,7 +116,7 @@ internal fun ConversationsGreeting(
         mascot.mood = if (foundNothing) Mood.PUZZLED else Mood.CALM
         mascot.pastime = if (foundNothing) Pastime.READ_AGAIN else Pastime.GLANCE_AROUND
     }
-    MascotReadsAlong(mascot, if (foundNothing) query.orEmpty() else draft, isWriting = isKeyboardOpen, caret)
+    MascotReadsAlong(mascot, if (foundNothing) query.orEmpty() else draft, isWriting = isKeyboardOpen && isVisible, caret)
 
     val suggestions = if (foundNothing) {
         val wanted = query.orEmpty().trim()
@@ -139,6 +143,7 @@ internal fun ConversationsGreeting(
                     val place = Rect(it.positionInRoot(), it.size.toSize())
                     mascot.bounds = { place }
                 },
+                isAwake = isVisible,
             )
         },
         headline = {
@@ -154,7 +159,10 @@ internal fun ConversationsGreeting(
                     text = if (it) "No matching conversations" else "Hi, I’m ${SharedCopy.shared.brand.ai}",
                     style = MaterialTheme.typography.headlineMedium,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 24.dp).semantics { heading() },
+                    modifier = Modifier.padding(horizontal = 24.dp).semantics {
+                        heading()
+                        if (it) liveRegion = LiveRegionMode.Polite
+                    },
                 )
             }
         },

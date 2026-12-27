@@ -47,6 +47,7 @@ internal fun <T : Any> CardStack(
     base: @Composable () -> Unit,
     usesDock: (T) -> Boolean,
     dock: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
     content: @Composable (T) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -87,7 +88,7 @@ internal fun <T : Any> CardStack(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(modifier.fillMaxSize()) {
         val hidden = Modifier.clearAndSetSemantics {}
         val covered = if (shown != null) hidden else Modifier
         Box(Modifier.fillMaxSize().then(covered)) { base() }

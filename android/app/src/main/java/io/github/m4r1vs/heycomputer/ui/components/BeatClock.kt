@@ -16,14 +16,19 @@ import kotlinx.coroutines.currentCoroutineContext
  * very frame that is the first of the next [beatMs], so that what it does is in time with what is drawn.
  * There are no frames, and so no beats, while the window is hidden, and none for the time it was.
  *
- * It stands still, without beats, for those who switched animations off.
+ * It stands still, without beats, unless it [isRunning], and for those who switched animations off.
  */
 @Composable
-internal fun rememberBeatClock(beatMs: Long, startMs: Long = 0L, onBeat: () -> Unit): LongState {
+internal fun rememberBeatClock(
+    beatMs: Long,
+    startMs: Long = 0L,
+    isRunning: Boolean = true,
+    onBeat: () -> Unit,
+): LongState {
     val clock = remember { mutableLongStateOf(startMs) }
     val beat by rememberUpdatedState(onBeat)
-    LaunchedEffect(clock, beatMs) {
-        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+    LaunchedEffect(clock, beatMs, isRunning) {
+        if (!isRunning || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         val start = withInfiniteAnimationFrameMillis { it } - clock.longValue
         while (true) {
             withInfiniteAnimationFrameMillis {
