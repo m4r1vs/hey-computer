@@ -133,6 +133,7 @@ fun SetupScreen(
     onRequestNotificationPermission: () -> Unit,
     onRefreshReadiness: () -> Unit,
     onPairingCode: (String) -> Unit,
+    onWatchPairingCode: (String) -> Unit = {},
     updateStatus: UpdateStatus?,
     onUpdateNow: () -> Unit,
 ) {
@@ -185,6 +186,17 @@ fun SetupScreen(
             onUnavailable = {
                 scannerUnavailable = true
                 showManualEntry = true
+            },
+        )
+    }
+
+    val startWatchScan: () -> Unit = {
+        scannerUnavailable = false
+        scanQrCode(
+            context = context,
+            onText = onWatchPairingCode,
+            onUnavailable = {
+                scannerUnavailable = true
             },
         )
     }
@@ -527,6 +539,16 @@ fun SetupScreen(
 
                             FilledTonalButton(onClick = startScan) {
                                 Text("Scan QR code")
+                            }
+
+                            FilledTonalButton(onClick = startWatchScan) {
+                                Icon(
+                                    imageVector = Icons.Rounded.QrCodeScanner,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Pair Watch")
                             }
 
                             OutlinedButton(

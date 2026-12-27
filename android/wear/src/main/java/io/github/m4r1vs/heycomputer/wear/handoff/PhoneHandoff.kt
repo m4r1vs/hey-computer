@@ -22,6 +22,13 @@ class PhoneHandoff(context: Context) {
         } else {
             ConversationDeepLink.conversationsUri()
         }
+        return openUriOnPhone(uri)
+    }
+
+    suspend fun openWatchPairingOnPhone(): Result<Unit> =
+        openUriOnPhone(ConversationDeepLink.pairWatchUri())
+
+    private suspend fun openUriOnPhone(uri: String): Result<Unit> {
         val intent = Intent(Intent.ACTION_VIEW)
             .addCategory(Intent.CATEGORY_BROWSABLE)
             .setData(Uri.parse(uri))

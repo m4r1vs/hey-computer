@@ -6,16 +6,20 @@ import java.net.URISyntaxException
 sealed interface ConversationDeepLink {
     data class Conversation(val conversationId: Long) : ConversationDeepLink
     data object Conversations : ConversationDeepLink
+    data object PairWatch : ConversationDeepLink
 
     companion object {
         const val SCHEME = "heycomputer"
         const val HOST_CONVERSATION = "conversation"
         const val HOST_CONVERSATIONS = "conversations"
+        const val HOST_PAIR_WATCH = "pair-watch"
 
         fun conversationUri(conversationId: Long): String =
             "$SCHEME://$HOST_CONVERSATION/$conversationId"
 
         fun conversationsUri(): String = "$SCHEME://$HOST_CONVERSATIONS"
+
+        fun pairWatchUri(): String = "$SCHEME://$HOST_PAIR_WATCH"
 
         fun parse(raw: String?): ConversationDeepLink? {
             if (raw.isNullOrBlank()) return null
@@ -30,6 +34,11 @@ sealed interface ConversationDeepLink {
                 HOST_CONVERSATIONS -> {
                     val path = uri.rawPath.orEmpty().trim('/')
                     if (path.isEmpty()) Conversations else null
+                }
+
+                HOST_PAIR_WATCH -> {
+                    val path = uri.rawPath.orEmpty().trim('/')
+                    if (path.isEmpty()) PairWatch else null
                 }
 
                 HOST_CONVERSATION -> {

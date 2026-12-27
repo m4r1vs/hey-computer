@@ -15,6 +15,7 @@ import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.wear.ongoing.OngoingActivity
 import androidx.wear.ongoing.Status
+import io.github.m4r1vs.heycomputer.data.UrlNormalizer
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationDeduplicator
 import io.github.m4r1vs.heycomputer.notify.buildLiveContent
@@ -42,6 +43,7 @@ class WearNotificationManager(
 ) {
     companion object {
         const val SERVICE_NOTIFICATION_ID = 1001
+        const val PAIRING_NOTIFICATION_ID = 1002
         const val CONNECTION_CHANNEL_ID = "hey_computer_wear_connection"
         const val LIVE_CHANNEL_ID = "hey_computer_wear_live_turn"
         const val COMPLETED_CHANNEL_ID = "hey_computer_wear_completed"
@@ -73,6 +75,7 @@ class WearNotificationManager(
 
     private val activityResumed = MutableStateFlow(false)
     private val viewingConversationId = MutableStateFlow<Long?>(null)
+    val isActivityResumed: Boolean get() = activityResumed.value
 
     init {
         ensureChannels()
@@ -143,6 +146,33 @@ class WearNotificationManager(
         if (notificationId >= 0 && notificationId != SERVICE_NOTIFICATION_ID) {
             cancel(notificationId)
         }
+    }
+
+    fun showPairingReadyNotification(dashboardUrl: String, rawPairingLink: String) {
+        if (!hasNotificationPermission()) return
+        val host = UrlNormalizer.serverName(dashboardUrl)
+        val intent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(MainActivity.EXTRA_PAIRING_LINK, rawPairingLink)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            appContext,
+            PAIRING_NOTIFICATION_ID,
+            intent,
+            PENDING_INTENT_FLAGS,
+        )
+        val notification = NotificationCompat.Builder(appContext, COMPLETED_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_hey_computer)
+            .setContentTitle("Enroll watch?")
+            .setContentText("Tap to confirm $host")
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        notify(PAIRING_NOTIFICATION_ID, notification)
+    }
+
+    fun cancelPairingNotification() {
+        cancel(PAIRING_NOTIFICATION_ID)
     }
 
     /**

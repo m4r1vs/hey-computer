@@ -7,6 +7,7 @@ import android.net.Network
 import android.os.Build
 import io.github.m4r1vs.heycomputer.crypto.AndroidKeystoreMtlsManager
 import io.github.m4r1vs.heycomputer.data.DataStoreEnrollmentSettingsStore
+import io.github.m4r1vs.heycomputer.data.PairingLink
 import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.MtlsHttpClientProvider
@@ -21,6 +22,9 @@ import io.github.m4r1vs.heycomputer.wire.PushEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -90,6 +94,17 @@ class WearContainer(context: Context) {
     val speechController = WearSpeechController(appContext)
     val phoneHandoff = PhoneHandoff(appContext)
     val haptics = WearHaptics(appContext)
+
+    private val _incomingPairingLinks = MutableSharedFlow<PairingLink>(replay = 1, extraBufferCapacity = 4)
+    val incomingPairingLinks: SharedFlow<PairingLink> = _incomingPairingLinks.asSharedFlow()
+
+    fun emitIncomingPairingLink(link: PairingLink) {
+        _incomingPairingLinks.tryEmit(link)
+    }
+
+    fun consumeIncomingPairingLink() {
+        _incomingPairingLinks.resetReplayCache()
+    }
 
     init {
         try {

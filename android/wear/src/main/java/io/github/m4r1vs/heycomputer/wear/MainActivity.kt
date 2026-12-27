@@ -364,11 +364,25 @@ private fun WearRoot(
         }
     }
 
+    LaunchedEffect(isLoaded) {
+        if (!isLoaded) return@LaunchedEffect
+        container.incomingPairingLinks.collect { link ->
+            pairingInProgress = false
+            pairingError = null
+            container.notificationManager.cancelPairingNotification()
+            container.consumeIncomingPairingLink()
+            container.haptics.click()
+            route = WearScreenRoute.ConfirmPairing(link)
+        }
+    }
+
     LaunchedEffect(isLoaded, pendingPairingLink, pendingNotification) {
         if (!isLoaded) return@LaunchedEffect
         if (pendingPairingLink != null) {
             pairingInProgress = false
             pairingError = null
+            container.notificationManager.cancelPairingNotification()
+            container.consumeIncomingPairingLink()
             route = WearScreenRoute.ConfirmPairing(pendingPairingLink)
             onConsumePairingLink()
             return@LaunchedEffect
@@ -452,6 +466,10 @@ private fun WearRoot(
                     container.repository.enroll(dashboardUrl, "", token).map {
                         container.haptics.doubleClick()
                     }
+                },
+                onPairViaPhone = {
+                    container.haptics.click()
+                    container.phoneHandoff.openWatchPairingOnPhone()
                 },
                 onToggleBackgroundConnection = { enabled ->
                     scope.launch { container.wearPrefs.setBackgroundConnectionEnabled(enabled) }

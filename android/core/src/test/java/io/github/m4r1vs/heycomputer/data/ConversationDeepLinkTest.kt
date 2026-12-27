@@ -30,6 +30,26 @@ class ConversationDeepLinkTest {
     }
 
     @Test
+    fun parsesPairWatch() {
+        assertEquals(
+            ConversationDeepLink.PairWatch,
+            ConversationDeepLink.parse(ConversationDeepLink.pairWatchUri()),
+        )
+        assertNull(ConversationDeepLink.parse("heycomputer://pair-watch/extra"))
+    }
+
+    @Test
+    fun roundTripsWearPairingPayload() {
+        val raw = "https://hc.example.com/pair#t=abcdefghijklmnopqrstuvwxyz123456"
+        val link = PairingLink.parse(raw)!!
+        val decoded = WearPairingProtocol.decodePairingLink(WearPairingProtocol.encodePairingLink(link))
+        assertEquals(link.dashboardUrl, decoded?.dashboardUrl)
+        assertEquals(link.token, decoded?.token)
+        assertNull(WearPairingProtocol.decodePairingLink(byteArrayOf()))
+        assertNull(WearPairingProtocol.decodePairingLink("not-a-link".toByteArray()))
+    }
+
+    @Test
     fun rejectsInvalidDeepLinks() {
         assertNull(ConversationDeepLink.parse(null))
         assertNull(ConversationDeepLink.parse(""))

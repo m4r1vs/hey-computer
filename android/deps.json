@@ -62,12 +62,6 @@
   "androidx/arch/core/core-runtime/2.2.0/core-runtime-2.2.0": {
    "aar": "sha256-ob5eDKorB2I4Yq9q4hs6sHGBIyRRhNDjDeqBtT+ZCkc="
   },
-  "androidx/asynclayoutinflater#asynclayoutinflater/1.0.0": {
-   "pom": "sha256-SBZ+7tyNp5xNKd6vDQzZtdj+3K4B8abvs/KPCOiYL3E="
-  },
-  "androidx/asynclayoutinflater/asynclayoutinflater/1.0.0/asynclayoutinflater-1.0.0": {
-   "aar": "sha256-9+q2DFet3ZS7BidYMv52AGEb6qrhoexZfCMZVvr5bIs="
-  },
   "androidx/autofill#autofill/1.0.0": {
    "pom": "sha256-Nner6tXU4Gz3bLrLlUFR4FF3nCJ0SURR+0JON1qp5FA="
   },
@@ -91,6 +85,9 @@
   "androidx/collection#collection/1.0.0": {
    "jar": "sha256-nI0Re1wrwSChzf64V+BbSVsWw2ATVwNypwj3gn46yfk=",
    "pom": "sha256-p5E6UnWtaOVV0mEuvowUw2exU+FMpIoYcqZImQIOVO8="
+  },
+  "androidx/collection#collection/1.1.0": {
+   "pom": "sha256-Z+kGbKSs/cbjzFCCk8MboDmAV/8Rjk9wseGBPJo0VtE="
   },
   "androidx/collection#collection/1.4.2": {
    "module": "sha256-AybSz1rb5ZIxKBDKH3HGwMww91PEPwfHQCNht4ineEw=",
@@ -389,12 +386,6 @@
    "module": "sha256-d2OaCwUeIlELrZOv/OoOvXge8SS/m3YhqVdJk3vPzf0=",
    "pom": "sha256-dIo0610T0Z0Yet7K6oJmf97V8bC5imVeE+0uSos9iuY="
   },
-  "androidx/coordinatorlayout#coordinatorlayout/1.0.0": {
-   "pom": "sha256-PkTk3i/ubevDPSNibukG5U4bs8F0mxngK7ZnthSrk5I="
-  },
-  "androidx/coordinatorlayout/coordinatorlayout/1.0.0/coordinatorlayout-1.0.0": {
-   "aar": "sha256-5QjGlUiUkzdNlCv3tO4Cq/dXHSWqxMYi5X1s1c0p63M="
-  },
   "androidx/core#core-ktx/1.19.1": {
    "module": "sha256-WAtupqztFgUgSZYC3EJjQnegstvBzKsYEFQI3qKksgI=",
    "pom": "sha256-3379DGIfqH0j4CtDVPxA6Ck1rjt0a1qiRsx0qERyo7o="
@@ -415,12 +406,6 @@
   },
   "androidx/core/core/1.19.1/core-1.19.1": {
    "aar": "sha256-CBCOp4AgW9VGAwiKYqbdU3j2O9JVQmdL4kzUzbgZGgk="
-  },
-  "androidx/cursoradapter#cursoradapter/1.0.0": {
-   "pom": "sha256-YtlciYUK8hAwsZ8U1ffs1ti8yaMBTFkALsmWJMqsgQA="
-  },
-  "androidx/cursoradapter/cursoradapter/1.0.0/cursoradapter-1.0.0": {
-   "aar": "sha256-qByP54gV+kffW3Sd61JyetEfk5faWLFgF/TrLBHihWQ="
   },
   "androidx/customview#customview-poolingcontainer/1.0.0": {
    "module": "sha256-kDA01RUt0uAWKxRo6iWiLhyjhABrPSgtWhQ8x2AyGgE=",
@@ -506,18 +491,6 @@
   "androidx/datastore/datastore-preferences-core-android/1.3.0/datastore-preferences-core-android-1.3.0": {
    "aar": "sha256-RfmyuJ6BIsNH5T7Rz9bzCFB3dSHweNcH1bBv+lM3h2o="
   },
-  "androidx/documentfile#documentfile/1.0.0": {
-   "pom": "sha256-ATKIqTF6VScGzmJfskST6CIyiFKSI+xXjPhVpa6cFuU="
-  },
-  "androidx/documentfile/documentfile/1.0.0/documentfile-1.0.0": {
-   "aar": "sha256-hloGHvL60WUi+EM1NrjUcgjEb/fHdFGX36HutIGGlIc="
-  },
-  "androidx/drawerlayout#drawerlayout/1.0.0": {
-   "pom": "sha256-2mczQlqD9c6FCHj6cgEII0X+18Zo3VhVD90ZwDlsb6Q="
-  },
-  "androidx/drawerlayout/drawerlayout/1.0.0/drawerlayout-1.0.0": {
-   "aar": "sha256-lAJELNxaQ89i+xT4z5jGM0LU2dm4BcgDPGz36AJ0msE="
-  },
   "androidx/emoji2#emoji2/1.7.0": {
    "module": "sha256-Q3TMXcg+CmnR4nwlRZbsKF8UDCarcNtu7fPc6Gc3czY=",
    "pom": "sha256-rhhE/4vq90rpUzRtXjzBWB/aBTcvOiZ6NGmyJ2kyRl4="
@@ -536,9 +509,6 @@
   },
   "androidx/fragment#fragment/1.1.0": {
    "pom": "sha256-73jrJ6wC3fNUXV+KOFfHOig3oBhT+NX893JRAR21JUQ="
-  },
-  "androidx/fragment/fragment/1.0.0/fragment-1.0.0": {
-   "aar": "sha256-Zd0y1x/mWjLneYmmz7GtCTBwOJJ/gqdAx2ERYtC1GPg="
   },
   "androidx/fragment/fragment/1.1.0/fragment-1.1.0": {
    "aar": "sha256-oUyLjyFT8SjoAPvSZqa+qxwoOYKinsVw0swF0wfYFJY="
@@ -566,18 +536,6 @@
   },
   "androidx/interpolator/interpolator/1.0.0/interpolator-1.0.0": {
    "aar": "sha256-MxkxNaZP4h+iw17sZojxp25RJgbA/IPcG2ieN63Xcyo="
-  },
-  "androidx/legacy#legacy-support-core-ui/1.0.0": {
-   "pom": "sha256-K6r38XVRdlUkvR5NL5VKKgF4oRIDnPVJuot9S0HmaTE="
-  },
-  "androidx/legacy#legacy-support-core-utils/1.0.0": {
-   "pom": "sha256-j9CTAIs+58BuUseNoq+YCntHtpuWf6kdrXr0ZvegCjg="
-  },
-  "androidx/legacy/legacy-support-core-ui/1.0.0/legacy-support-core-ui-1.0.0": {
-   "aar": "sha256-DRJgxufmozf4dd9xtRaTHnA/cW6QiJgXzTog+lrD2Uc="
-  },
-  "androidx/legacy/legacy-support-core-utils/1.0.0/legacy-support-core-utils-1.0.0": {
-   "aar": "sha256-p+3PAdW1KzA0BzAnvEd1t4pHZLtiAruR1hyCmt2N0cc="
   },
   "androidx/lifecycle#lifecycle-common-java8/2.11.1": {
    "jar": "sha256-iV5xZ5zTGduBQGZNZQr2aVsFMPWJa+m47MzSTMT2Z08=",
@@ -735,12 +693,6 @@
   "androidx/loader/loader/1.0.0/loader-1.0.0": {
    "aar": "sha256-Efc1yztVxFjUcL7Z4lJUN1tRi0sbrWkmeDpwJtsPUCU="
   },
-  "androidx/localbroadcastmanager#localbroadcastmanager/1.0.0": {
-   "pom": "sha256-oAAEH1ofeSg8UXXhu2DPNoN4D0Acap00++l1ElP6b/k="
-  },
-  "androidx/localbroadcastmanager/localbroadcastmanager/1.0.0/localbroadcastmanager-1.0.0": {
-   "aar": "sha256-5xwyjO71xKfXby2G3xtl1l/irPhosaTv2Eo/NDNhhtg="
-  },
   "androidx/navigationevent#navigationevent-android/1.0.0": {
    "module": "sha256-b8YiSwG/j8V2ckv9jsyq1twZ5JFQSZEAywzaJOKMlH0=",
    "pom": "sha256-XKu7QPP7oRFmV2qDms9OtttZq15evLFjYdQfi+yAW1A="
@@ -807,12 +759,6 @@
   "androidx/navigationevent/navigationevent-compose-android/1.1.1/navigationevent-compose-android-1.1.1": {
    "aar": "sha256-TJeEYYgdBQbdjTjesl+E9W6ih1ahTlg/JWHA7pjf8tY="
   },
-  "androidx/print#print/1.0.0": {
-   "pom": "sha256-YkgsBZSEG+4ku5lqu2y3syCmo7d9yp8KC6T+O+VTCqc="
-  },
-  "androidx/print/print/1.0.0/print-1.0.0": {
-   "aar": "sha256-HVx/MTWhu6Zh/Dc/1y4R6wpK27M5Z4eCbdjkGQ1dnt0="
-  },
   "androidx/profileinstaller#profileinstaller/1.4.0": {
    "module": "sha256-Ob+ZeijY7tLLMZgZ9vNSobo6eLnJeQBPvgXia499Fgs=",
    "pom": "sha256-1f45mBo7S3w5WFEw2gv8k4NQVMg0pDjT5j4GXl94vlU="
@@ -865,12 +811,6 @@
   "androidx/savedstate/savedstate-ktx/1.5.0/savedstate-ktx-1.5.0": {
    "aar": "sha256-HemfMekNVYKOHwD4VidEEObj6ZdgWkDUeOcGXDizJS4="
   },
-  "androidx/slidingpanelayout#slidingpanelayout/1.0.0": {
-   "pom": "sha256-QOkPloOMKoFWq1GxgUAHZwSfOHzsjGleQS09kgWwdFs="
-  },
-  "androidx/slidingpanelayout/slidingpanelayout/1.0.0/slidingpanelayout-1.0.0": {
-   "aar": "sha256-dr/7fO+/eAeU2IFwAtrRVi8+J8Cp90bWJAHI7bMK7t4="
-  },
   "androidx/startup#startup-runtime/1.1.1": {
    "module": "sha256-z9ls9kUMbitpdZiSRymtmgSVxaT89Ovufi+BsH5BWGU=",
    "pom": "sha256-9BFLXGhZuxvDyvKBy21vJZmPp/cpLGTOrqdKkyEOdGs="
@@ -881,12 +821,6 @@
   },
   "androidx/startup/startup-runtime/1.2.0/startup-runtime-1.2.0": {
    "aar": "sha256-9R02HRezCwnPueKuvzAdET+ZQ3y/RioGYJJ5X7YO3dI="
-  },
-  "androidx/swiperefreshlayout#swiperefreshlayout/1.0.0": {
-   "pom": "sha256-j+S12zMq8zzeiZulce6Gatl3vjgRTTq2AO2spFTqgpk="
-  },
-  "androidx/swiperefreshlayout/swiperefreshlayout/1.0.0/swiperefreshlayout-1.0.0": {
-   "aar": "sha256-l2GzqAnJsJP9BqPEu8ZFdW3sDpW1ydpBm8nyo/MCbo0="
   },
   "androidx/tracing#tracing-android/2.0.1": {
    "module": "sha256-yBC6WIobHmE0CIxyx9BwYzGwCORhjAJLrWHKDSO2ONU=",
@@ -1165,11 +1099,11 @@
   "com/google/android/datatransport/transport-runtime/2.2.6/transport-runtime-2.2.6": {
    "aar": "sha256-2DrSPBNEKWkRYckkdqPIPfI2zR+Lrb/U8AcjtOzNdBw="
   },
-  "com/google/android/gms#play-services-base/17.5.0": {
-   "pom": "sha256-LMyE5tiJp2oTfVe+m4UNvhXpPrq1YO8zf3x/ZL0AKEE="
-  },
   "com/google/android/gms#play-services-base/18.1.0": {
    "pom": "sha256-MN94uj6tEzwrNnhLQlqe7ufwJTGQfoqu5OiSI1T3Mqc="
+  },
+  "com/google/android/gms#play-services-base/18.5.0": {
+   "pom": "sha256-JXC1FcJxevOGyJDpf2RHguP4bae2d6T/EDYUfn6mIqQ="
   },
   "com/google/android/gms#play-services-basement/18.1.0": {
    "pom": "sha256-xjPkLa+U3xC34ddc1u+4JHySS4o1w4X1zR88uu7hv30="
@@ -1177,44 +1111,38 @@
   "com/google/android/gms#play-services-basement/18.10.0": {
    "pom": "sha256-0fnEt5kpT/d9buTv3mhR8mFLgaElvLSRlBaZ9cXymp4="
   },
+  "com/google/android/gms#play-services-basement/18.9.0": {
+   "pom": "sha256-YB7wRxZ8bCgLixkJQtnpSgRj6JGs2cbM9TLrKYpe/ls="
+  },
   "com/google/android/gms#play-services-code-scanner/16.1.0": {
    "pom": "sha256-vC7Q3cjy46JyddC+oZI2+nJgVKwd62ZxTRP9EeFTBBY="
-  },
-  "com/google/android/gms#play-services-tasks/17.0.0": {
-   "pom": "sha256-/dkzAsLrlLvmAHyqKNByJG0odc2ly3dLtimUFrlNdKY="
-  },
-  "com/google/android/gms#play-services-tasks/17.2.0": {
-   "pom": "sha256-QXA0SCSXS9DWbvQxNRtQyBaMJMygz//S4yRGDjRWFQs="
   },
   "com/google/android/gms#play-services-tasks/18.0.2": {
    "pom": "sha256-4Hzbjp5j8+lFlrzYmExzecR9nyiey5peNfy58vVzup8="
   },
-  "com/google/android/gms#play-services-wearable/17.1.0": {
-   "pom": "sha256-Q84GeyKI12e7NZva3Z6mpwHKaV2IgZ6qyQmpyqGW2go="
+  "com/google/android/gms#play-services-tasks/18.2.0": {
+   "pom": "sha256-a5nEioldFV5Yq87mbMIhRtuDq9XYTK9sj3oq6psbzSE="
   },
-  "com/google/android/gms/play-services-base/17.5.0/play-services-base-17.5.0": {
-   "aar": "sha256-GYyeIRX1zl+RFAzZtIHcbWTdY0rC1sZSVWfcX+AAZcs="
+  "com/google/android/gms#play-services-wearable/20.0.1": {
+   "pom": "sha256-n8L529NWtOubdFQCBj4RKN+1qEfjgJulrcP+fCWwLy4="
   },
-  "com/google/android/gms/play-services-base/18.1.0/play-services-base-18.1.0": {
-   "aar": "sha256-TspWzuzUMlo3bNhDr1Y3fiN2zihNDG8FpdCoL0wb+M0="
-  },
-  "com/google/android/gms/play-services-basement/18.1.0/play-services-basement-18.1.0": {
-   "aar": "sha256-A7oV84bPJgvecvxAEPuJqCDEfVHOY7wJKX6r5szgm90="
+  "com/google/android/gms/play-services-base/18.5.0/play-services-base-18.5.0": {
+   "aar": "sha256-WaXAwtoSMR112WXOH0GUmFNrGhZ/so/338Lf2c76QVc="
   },
   "com/google/android/gms/play-services-basement/18.10.0/play-services-basement-18.10.0": {
    "aar": "sha256-hZljUAwUEFMEPmsC/zBlYJGEB42McnmfTRYgWL5S//g="
   },
+  "com/google/android/gms/play-services-basement/18.9.0/play-services-basement-18.9.0": {
+   "aar": "sha256-xu1yNrGzzgKWtQilwKCRCP1S2DVZ01ytJjlQXNBKslU="
+  },
   "com/google/android/gms/play-services-code-scanner/16.1.0/play-services-code-scanner-16.1.0": {
    "aar": "sha256-kuN06a9UwY1MpuqYvX3FoZBwhlhhdpxDSuuq2xqlN1M="
   },
-  "com/google/android/gms/play-services-tasks/17.2.0/play-services-tasks-17.2.0": {
-   "aar": "sha256-oTHRJhRd/ofeBPqQT5zpF1Oy0yc4UbfQhGZqcSVXkqg="
+  "com/google/android/gms/play-services-tasks/18.2.0/play-services-tasks-18.2.0": {
+   "aar": "sha256-fyqqj1AgaOr1Q1bKkq7AQnHW58QWxSxFwNI0QPy9FlQ="
   },
-  "com/google/android/gms/play-services-tasks/18.0.2/play-services-tasks-18.0.2": {
-   "aar": "sha256-A0Zc9TaA2iPT1KOZXAMpt/c7IR04eR7LNuWR/ruJZmQ="
-  },
-  "com/google/android/gms/play-services-wearable/17.1.0/play-services-wearable-17.1.0": {
-   "aar": "sha256-2+zzsWtxqWA8M9ALrhvgReVK3U1+cunuOiFw28oq9o0="
+  "com/google/android/gms/play-services-wearable/20.0.1/play-services-wearable-20.0.1": {
+   "aar": "sha256-QZdsaUWG71iz5Q+4WCSPp+Oap93nDqqhMv51CC7KOdQ="
   },
   "com/google/android/odml#image/1.0.0-beta1": {
    "pom": "sha256-eV9Hk8N17t9DMqA4EIKYGlznC3oKd2IhyiStnUDL6hw="

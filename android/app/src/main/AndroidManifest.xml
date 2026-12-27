@@ -92,6 +92,9 @@
                 <data
                     android:host="conversations"
                     android:scheme="heycomputer" />
+                <data
+                    android:host="pair-watch"
+                    android:scheme="heycomputer" />
             </intent-filter>
         </activity>
 

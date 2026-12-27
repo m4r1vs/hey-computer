@@ -677,6 +677,7 @@ internal fun SetupScreen(
     backgroundConnectionEnabled: Boolean,
     hasNotificationPermission: Boolean,
     onEnroll: suspend (dashboardUrl: String, token: String) -> Result<Unit>,
+    onPairViaPhone: suspend () -> Result<Unit>,
     onToggleBackgroundConnection: (Boolean) -> Unit,
     onRequestNotifications: () -> Unit,
     onUnenroll: () -> Unit,
@@ -686,6 +687,9 @@ internal fun SetupScreen(
     val scope = rememberCoroutineScope()
     var dashboardUrl by rememberSaveable { mutableStateOf(enrollmentState.dashboardBaseUrl) }
     var token by rememberSaveable { mutableStateOf("") }
+    var showManualEntry by rememberSaveable { mutableStateOf(false) }
+    var isOpeningPhone by remember { mutableStateOf(false) }
+    var phonePairStatus by remember { mutableStateOf<String?>(null) }
     var isEnrolling by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -782,55 +786,105 @@ internal fun SetupScreen(
                     }
                 }
                 item {
-                    WearTextFieldCard(
-                        label = "Server URL",
-                        value = dashboardUrl,
-                        placeholder = "https://hc.example.com",
-                        onValueChange = { dashboardUrl = it },
-                    )
+                    Button(
+                        enabled = !isOpeningPhone,
+                        onClick = {
+                            isOpeningPhone = true
+                            phonePairStatus = null
+                            scope.launch {
+                                val result = onPairViaPhone()
+                                isOpeningPhone = false
+                                phonePairStatus = if (result.isSuccess) {
+                                    "Scan QR code on phone…"
+                                } else {
+                                    "Phone unreachable — open Setup → Pair Watch on phone"
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhoneAndroid,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Pair via Phone")
+                    }
                 }
-                item {
-                    WearTextFieldCard(
-                        label = "Token",
-                        value = token,
-                        placeholder = "Enrollment token",
-                        onValueChange = { token = it },
-                    )
-                }
-                if (!errorMessage.isNullOrBlank()) {
+                if (!phonePairStatus.isNullOrBlank()) {
                     item {
                         Text(
-                            text = errorMessage.orEmpty(),
+                            text = phonePairStatus.orEmpty(),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
                 item {
-                    Button(
-                        enabled = !isEnrolling && dashboardUrl.isNotBlank() && token.isNotBlank(),
-                        onClick = {
-                            isEnrolling = true
-                            errorMessage = null
-                            scope.launch {
-                                val result = onEnroll(dashboardUrl, token)
-                                isEnrolling = false
-                                result.onSuccess {
-                                    token = ""
-                                    onDone()
-                                }.onFailure { err ->
-                                    errorMessage = err.message ?: "Enrollment failed"
-                                }
-                            }
-                        },
+                    FilledTonalButton(
+                        onClick = { showManualEntry = !showManualEntry },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (isEnrolling) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp))
-                        } else {
-                            Text("Enroll")
+                        Text(if (showManualEntry) "Hide manual" else "Enter manually")
+                    }
+                }
+                if (showManualEntry) {
+                    item {
+                        WearTextFieldCard(
+                            label = "Server URL",
+                            value = dashboardUrl,
+                            placeholder = "https://hc.example.com",
+                            onValueChange = { dashboardUrl = it },
+                        )
+                    }
+                    item {
+                        WearTextFieldCard(
+                            label = "Token",
+                            value = token,
+                            placeholder = "Enrollment token",
+                            onValueChange = { token = it },
+                        )
+                    }
+                    if (!errorMessage.isNullOrBlank()) {
+                        item {
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                    item {
+                        Button(
+                            enabled = !isEnrolling && dashboardUrl.isNotBlank() && token.isNotBlank(),
+                            onClick = {
+                                isEnrolling = true
+                                errorMessage = null
+                                scope.launch {
+                                    val result = onEnroll(dashboardUrl, token)
+                                    isEnrolling = false
+                                    result.onSuccess {
+                                        token = ""
+                                        onDone()
+                                    }.onFailure { err ->
+                                        errorMessage = err.message ?: "Enrollment failed"
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isEnrolling) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp))
+                            } else {
+                                Text("Enroll")
+                            }
                         }
                     }
                 }
