@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.core.app.RemoteInput
+import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.HeyComputerApp
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import kotlinx.coroutines.launch
@@ -40,7 +41,7 @@ class TurnNotificationActionReceiver : BroadcastReceiver() {
                         )
                         val answer = intent.getStringExtra(TurnNotificationManager.EXTRA_ANSWER)
                         if (conversationId >= 0L && !answer.isNullOrBlank()) {
-                            val answered = container.repository.answerQuestion(conversationId, answer)
+                            val answered = container.repository.answerNow(conversationId, answer)
                             if (answered.isSuccess) notifications.cancelMessage(notificationId)
                         }
                     }

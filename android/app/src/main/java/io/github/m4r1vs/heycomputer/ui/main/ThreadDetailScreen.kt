@@ -84,6 +84,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
+import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.markdown.AssistantMarkdown
 import io.github.m4r1vs.heycomputer.markdown.MarkdownDocuments
@@ -537,7 +538,7 @@ internal fun ThreadDetailScreen(
                                     isSubmittingQuestion = true
                                     questionActionError = null
                                     scope.launch {
-                                        repository.answerQuestion(convId, answer)
+                                        repository.answerNow(convId, answer)
                                             .onFailure { err ->
                                                 questionActionError = err.message ?: "Failed to submit answer"
                                             }
@@ -767,6 +768,7 @@ private fun ActiveTurnItem(
                 question = question,
                 isSubmitting = isSubmittingQuestion,
                 error = questionActionError,
+                cleared = snapshot.clearedQuestion,
                 onAnswer = { answer -> snapshot.conversationId?.let { onAnswerQuestion(it, answer) } },
                 onAnswered = { asked, answer ->
                     answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer)

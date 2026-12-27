@@ -32,6 +32,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -51,7 +52,8 @@ import kotlinx.coroutines.flow.collectLatest
  * When Computer has a [question], the water calms down and the shape grows into its card. The card holds
  * on to an answer until the server took it, so [isSubmitting] has to follow [onAnswer] at once, and the
  * question has to go once it is answered. Where neither happens the answer comes back, with the [error].
- * [onAnswered] is for an answer that was given here and has been confirmed.
+ * [onAnswered] is for an answer that was given here and has been confirmed. If the question was [cleared] with
+ * another one, that one was faster, and nothing is confirmed.
  */
 @Composable
 fun ThinkingWave(
@@ -62,6 +64,7 @@ fun ThinkingWave(
     question: PendingQuestion? = null,
     isSubmitting: Boolean = false,
     error: String? = null,
+    cleared: ClearedQuestion? = null,
     onAnswer: (String) -> Unit = {},
     onAnswered: (question: String, answer: String) -> Unit = { _, _ -> },
     cardCorner: Dp = 40.dp,
@@ -77,7 +80,7 @@ fun ThinkingWave(
         stage.play = haptics::play
         stage.error = error
     }
-    LaunchedEffect(stage, question, isSubmitting) { stage.see(question, isSubmitting) }
+    LaunchedEffect(stage, question, isSubmitting, cleared) { stage.see(question, isSubmitting, cleared) }
 
     val clock = remember { WaveClock() }
     val onBeat by rememberUpdatedState { if (isThinking) haptics.play(HapticCue.THINKING_BEAT) }

@@ -184,6 +184,11 @@ fun AssistantOverlayRoot(
     LaunchedEffect(answers, streaming?.answerError) {
         if (streaming?.answerError != null) streaming.pendingQuestion?.let { answers.remove(it.question) }
     }
+    LaunchedEffect(answers, streaming?.clearedQuestion) {
+        // Another device was faster.
+        val (asked, answer) = streaming?.clearedQuestion ?: return@LaunchedEffect
+        if (answers[asked.question]?.trim() != answer.trim()) answers.remove(asked.question)
+    }
 
     val scrimTarget = when {
         morph.isFlickExpanding -> 0f
@@ -547,7 +552,9 @@ private fun OverlayComposer(
     val editing = state as? OverlayUiState.Editing
     val listening = state as? OverlayUiState.Listening
     val streaming = state as? OverlayUiState.Streaming
-    var followUp by rememberSaveable(completed?.turnId) { mutableStateOf("") }
+    // Not the turn: that of a picked conversation can still turn out to be a later one.
+    val followed = completed?.let { it.conversationId ?: it.turnId }
+    var followUp by rememberSaveable(followed) { mutableStateOf("") }
     val text = editing?.draftText ?: if (completed != null) followUp else ""
 
     Composer(

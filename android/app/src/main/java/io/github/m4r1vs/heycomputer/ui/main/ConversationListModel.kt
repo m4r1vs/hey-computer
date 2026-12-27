@@ -87,6 +87,22 @@ internal fun listConversations(
     return running + done
 }
 
+/**
+ * Those of [listConversations] that a search for [query] finds: by what an active one says now, or because it is in
+ * [history], which holds only what was found. One that is found by its past is still active, and says so.
+ */
+internal fun foundConversations(
+    query: String,
+    active: List<HistoryActiveThread>,
+    history: List<HistoryItem>,
+    answers: Map<QuestionKey, GivenAnswer> = emptyMap(),
+    starts: Map<Long, Long> = emptyMap(),
+): List<ListedConversation> {
+    val found = filterActiveThreads(active, query).mapTo(HashSet()) { it.conversationId }
+    history.mapTo(found) { it.conversationId }
+    return listConversations(active, history, answers, starts).filter { it.id in found }
+}
+
 private fun HistoryActiveThread.phase(answers: Map<QuestionKey, GivenAnswer>) = when (status) {
     TurnStatus.NEEDS_ATTENTION ->
         if (answers[questionKey()] is GivenAnswer.Accepted) ConversationPhase.RUNS else ConversationPhase.ASKS

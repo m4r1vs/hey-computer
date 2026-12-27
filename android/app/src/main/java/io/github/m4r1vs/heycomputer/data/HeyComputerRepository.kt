@@ -42,13 +42,25 @@ data class ActiveTurnSnapshot(
     val statusNotes: List<StatusNote> = emptyList(),
     val streamedMarkdown: String = "",
     val pendingQuestion: PendingQuestion? = null,
+    /** The last question that is not asked any more, unless it was this phone that answered it. */
+    val clearedQuestion: ClearedQuestion? = null,
     val isStreaming: Boolean = true,
     val isCompleted: Boolean = false,
     val failReason: FailReason? = null,
     val errorMessage: String? = null,
     val isRevoked: Boolean = false,
     val startedAtMs: Long = System.currentTimeMillis(),
-)
+) {
+    /**
+     * Whether something of it can still be seen or answered live. A view that broke off keeps its question, but
+     * nothing more will be heard of it.
+     */
+    val isLive: Boolean
+        get() = isStreaming || pendingQuestion != null && failReason == null && errorMessage == null && !isRevoked
+}
+
+/** @property answer the one that counts, from whichever device, or why there is none. */
+data class ClearedQuestion(val question: PendingQuestion, val answer: String)
 
 interface HeyComputerBackend {
     val enrollmentState: StateFlow<EnrollmentState>
@@ -319,15 +331,17 @@ class HeyComputerRepository(
         )
     }
 
-    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
-        try {
+    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
+        val asked = _activeTurn.value?.takeIf { it.conversationId == conversationId }?.pendingQuestion
+        return try {
             val reply = wsClient.sendRequest(
                 Request.AnswerQuestion(conversationId = conversationId, answer = answer),
             ).firstOrNull()
             when (reply) {
                 is Reply.Ok -> {
                     _activeTurn.update { current ->
-                        if (current != null && current.conversationId == conversationId) {
+                        // Computer can already have asked the next one.
+                        if (current?.conversationId == conversationId && current.pendingQuestion == asked) {
                             current.copy(pendingQuestion = null)
                         } else {
                             current
@@ -349,6 +363,7 @@ class HeyComputerRepository(
         } catch (e: Throwable) {
             Result.failure(e)
         }
+    }
 
     override suspend fun cancelTurn(turnId: Long): Result<Unit> =
         try {
@@ -747,6 +762,8 @@ class HeyComputerRepository(
                     turnId = reply.id,
                     conversationId = reply.conversationId,
                     pendingQuestion = null,
+                    clearedQuestion = current.pendingQuestion?.let { ClearedQuestion(it, reply.answer) }
+                        ?: current.clearedQuestion,
                 )
 
                 is Reply.Answer -> current.copy(

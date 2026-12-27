@@ -16,6 +16,8 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -72,6 +74,7 @@ internal fun MainScreens(
     onRequestMicPermission: () -> Unit,
     haptics: HapticsPlayer,
     searchRequestToken: Int = 0,
+    answers: ListAnswers = rememberListAnswers(repository),
     setup: @Composable () -> Unit,
 ) {
     val dock = remember { ComposerDock() }
@@ -79,8 +82,9 @@ internal fun MainScreens(
     // Without an enrollment there is nothing below Setup.
     val hasBase = enrollmentState.isEnrolled || route != MainRoute.Setup
     // It is known here because the input bar makes room for it.
+    val answeredSearch = rememberSaveable { mutableIntStateOf(0) }
     val search = key(enrollmentState.deviceId) {
-        rememberConversationsBarState(searchRequestToken, canSearch = enrollmentState.isEnrolled)
+        rememberConversationsBarState(searchRequestToken, canSearch = enrollmentState.isEnrolled, answeredSearch)
     }
     val isListOnTop = route == MainRoute.Conversations
     // Of the input bar below the list, which can be filled from there as well.
@@ -102,6 +106,7 @@ internal fun MainScreens(
                         enrollmentState = enrollmentState,
                         connectionState = connectionState,
                         search = search,
+                        answers = answers,
                         isVisible = isResumed && isListOnTop,
                         dock = dock,
                         draft = listDraft.text,
@@ -347,3 +352,10 @@ private fun DockedComposer(
 
 private val FADE = 44.dp
 private const val ERROR_MS = 6_000L
+
+/** For a host that is never made anew. */
+@Composable
+private fun rememberListAnswers(repository: HeyComputerBackend): ListAnswers {
+    val scope = rememberCoroutineScope()
+    return remember(repository) { ListAnswers(repository, scope) }
+}

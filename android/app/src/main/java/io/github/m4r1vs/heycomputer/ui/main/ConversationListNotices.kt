@@ -58,7 +58,8 @@ internal fun listNotice(
     isSearch && hasFailed -> ListNotice.SEARCH_FAILED
     // The edge of the bar says that there may be more. Nobody goes and comes back for each letter.
     isSearching -> last?.takeIf { it == ListNotice.NOTHING_FOUND }
-    !hasLoaded -> ListNotice.LOADING
+    // A search has its own answer. The list is not even read while there is one.
+    !hasLoaded && !isSearch -> ListNotice.LOADING
     all == 0 && !isSearch -> if (hasFailed) ListNotice.FAILED else ListNotice.EMPTY
     matching > 0 -> ListNotice.FILTERED_OUT
     else -> ListNotice.NOTHING_FOUND

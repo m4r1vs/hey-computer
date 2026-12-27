@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.MotionDurationScale
+import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import kotlinx.coroutines.CoroutineScope
@@ -97,9 +98,11 @@ internal class QuestionStage(
     private var order: Job? = null
     private var refusal: Job? = null
 
-    fun see(question: PendingQuestion?, isSubmitting: Boolean) {
+    fun see(question: PendingQuestion?, isSubmitting: Boolean, cleared: ClearedQuestion? = null) {
         this.isSubmitting = isSubmitting
-        when (plan.see(question, isSubmitting)) {
+        val own = card?.answer?.trim()
+        val isLost = cleared != null && cleared.question == plan.shown && own != null && cleared.answer.trim() != own
+        when (plan.see(question, isSubmitting, isLost)) {
             QuestionMove.ASK -> ask()
             QuestionMove.CONFIRM -> confirm()
             QuestionMove.LEAVE -> leave()
