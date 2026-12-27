@@ -9,7 +9,7 @@ import kotlin.math.sqrt
 data class Vec2(val x: Float = 0f, val y: Float = 0f)
 
 /** Directional lock resolved once pointer travel clears [OrbGestureConfig.touchSlopDp]. */
-enum class OrbGestureDirection { UNDECIDED, DOWN, LEFT, OTHER }
+enum class OrbGestureDirection { UNDECIDED, DOWN, LEFT, RIGHT, OTHER }
 
 /** Active selection while the leftward conversation picker is engaged. */
 sealed interface PickerTarget {
@@ -44,6 +44,12 @@ data class OrbGestureConfig(
     val cancelEdgeZoneDp: Float = 20f,
     val cancelExitHysteresisDp: Float = 12f,
     val cancelRampWidthDp: Float = 26f,
+    /** More than for the others: a thumb that swipes down may drift to the right. */
+    val rightBias: Float = 1.2f,
+    val rightCommitDp: Float = 26f,
+    val rightReleaseHysteresisDp: Float = 18f,
+    val rightFlickMinDp: Float = 16f,
+    val rightFlickVelocityDpPerSec: Float = 500f,
 )
 
 data class OrbGestureSnapshot(
@@ -65,6 +71,8 @@ data class OrbGestureSnapshot(
     val cancelProgress: Float = 0f,
     /** Vertical finger displacement from where the picker engaged, in pixels. */
     val scrubOffsetY: Float = 0f,
+    /** Whether it is far enough into the edge to go back in there when it is let go. */
+    val rightCommitted: Boolean = false,
 )
 
 sealed interface OrbGestureResult {
@@ -78,6 +86,9 @@ sealed interface OrbGestureResult {
     data class PickerSelectConversation(val index: Int) : OrbGestureResult
     data object PickerSelectSearchConversations : OrbGestureResult
     data object PickerCancelled : OrbGestureResult
+
+    /** Back into the edge it came from. */
+    data object PushedBack : OrbGestureResult
 }
 
 /**
@@ -174,6 +185,7 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
 
     private var direction: OrbGestureDirection = OrbGestureDirection.UNDECIDED
     private var downCommitted: Boolean = false
+    private var rightCommitted: Boolean = false
     private var pickerEngaged: Boolean = false
     private var pickerAnchorY: Float = 0f
     private var maxVerticalTravelPx: Float = 0f
@@ -219,6 +231,7 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
             direction = when {
                 dy > 0f && dy >= abs(dx) * config.directionBias -> OrbGestureDirection.DOWN
                 dx < 0f && -dx >= abs(dy) * config.directionBias -> OrbGestureDirection.LEFT
+                dx > 0f && dx >= abs(dy) * config.rightBias -> OrbGestureDirection.RIGHT
                 else -> OrbGestureDirection.OTHER
             }
         }
@@ -237,6 +250,8 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
             OrbGestureDirection.DOWN -> handleDownMove(dx, dy)
 
             OrbGestureDirection.LEFT -> handleLeftMove(x, y, dx, dy, itemCount)
+
+            OrbGestureDirection.RIGHT -> handleRightMove(dx, dy)
 
             OrbGestureDirection.OTHER -> {
                 val otherLimitPx = dpToPx(OTHER_RUBBER_LIMIT_DP)
@@ -287,6 +302,12 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
             }
 
             OrbGestureDirection.LEFT -> resolveLeftRelease(dx, durationMs, velocity.x, itemCount)
+
+            OrbGestureDirection.RIGHT -> {
+                val isFlick = dx >= dpToPx(config.rightFlickMinDp) &&
+                    velocity.x >= dpToPx(config.rightFlickVelocityDpPerSec)
+                if (rightCommitted || isFlick) OrbGestureResult.PushedBack else OrbGestureResult.None
+            }
 
             OrbGestureDirection.OTHER -> OrbGestureResult.None
         }
@@ -355,6 +376,22 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
                 velocityYPxPerSec = velocity.y.coerceAtLeast(0f),
             )
         }
+        return snapshot to OrbGestureResult.None
+    }
+
+    private fun handleRightMove(dx: Float, dy: Float): Pair<OrbGestureSnapshot, OrbGestureResult> {
+        rightCommitted = dx >= dpToPx(if (rightCommitted) config.rightReleaseHysteresisDp else config.rightCommitDp)
+        val snapshot = OrbGestureSnapshot(
+            isTouching = true,
+            direction = OrbGestureDirection.RIGHT,
+            dragOffset = Vec2(
+                x = dx.coerceAtLeast(0f),
+                y = rubberBand(dy, dpToPx(LEFT_VERT_LIMIT_DP)) * DAMPED_AXIS_FACTOR,
+            ),
+            rawDelta = Vec2(dx, dy),
+            rightCommitted = rightCommitted,
+        )
+        lastSnapshot = snapshot
         return snapshot to OrbGestureResult.None
     }
 
@@ -485,6 +522,7 @@ class OrbGestureTracker(val config: OrbGestureConfig = OrbGestureConfig()) {
     }
 
     private fun resetState() {
+        rightCommitted = false
         velocityBuffer.clear()
         active = false
         finished = false

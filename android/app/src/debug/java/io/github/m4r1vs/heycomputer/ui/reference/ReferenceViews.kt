@@ -18,6 +18,7 @@ import io.github.m4r1vs.heycomputer.ui.GalleryBackend
 import io.github.m4r1vs.heycomputer.ui.main.PairingState
 import io.github.m4r1vs.heycomputer.ui.main.filterActiveThreads
 import io.github.m4r1vs.heycomputer.ui.main.filterHistoryItems
+import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.DeviceRole
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -41,9 +42,11 @@ import java.io.IOException
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -53,6 +56,10 @@ internal class MainReference(
     val isReady: Boolean = true,
     val pairing: PairingState = PairingState.None,
     val speech: SpeechController = ReferenceSpeech(),
+    private val speechError: String? = null,
+    val update: UpdateStatus = UpdateStatus.UpToDate,
+    /** Whether what is missing can be granted, for a recording. */
+    private val isChanging: Boolean = false,
 ) {
     val permissions = PhonePermissionsStatus(
         clockReady = isReady,
@@ -65,7 +72,7 @@ internal class MainReference(
         promotedNotificationsAllowed = isReady,
         packageInstallsAllowed = isReady,
     )
-    val speechSupport = SpeechSupportStatus(
+    val speechSupport = (speech as? ChangingSpeech)?.support(listOf("en-US", "de-DE")) ?: SpeechSupportStatus(
         available = true,
         installedLanguages = if (isReady) listOf("en-US", "de-DE") else listOf("en-US"),
         supportedLanguages = listOf("en-US", "de-DE"),
@@ -75,7 +82,10 @@ internal class MainReference(
         configuredLanguages = listOf("en-US", "de-DE"),
         readyLanguages = if (isReady) listOf("en-US", "de-DE") else listOf("en-US"),
         missingLanguages = if (isReady) emptyList() else listOf("de-DE"),
+        errorMessage = speechError,
     )
+
+    fun phone() = ReferencePhone(this, isChanging)
 }
 
 /** What a list or a thread does when it is loaded. */
@@ -90,6 +100,7 @@ internal class ReferenceBackend(
     private val history: List<HistoryItem> = HISTORY,
     private val feed: Loading = Loading.DONE,
     private val thread: Loading = Loading.DONE,
+    script: String? = null,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow(enrollment)
     override val connectionState = MutableStateFlow(connection)
@@ -102,6 +113,10 @@ internal class ReferenceBackend(
         },
     )
     private var feedsFetched = 0
+    private val question = script?.let { QuestionScript(activeTurn, MainScope(), it).apply { start(RUNNING) } }
+
+    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
+        question?.answer() ?: failure()
 
     override fun cachedConversation(conversationId: Long): LoadedTurns? =
         if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
@@ -138,6 +153,40 @@ internal class ReferenceBackend(
 
     override suspend fun verifyConnection(): Result<DeviceRecord> =
         Result.failure(IOException("Timed out after 10 s"))
+
+    override suspend fun enroll(dashboardUrl: String, apiUrl: String, token: String): Result<DeviceRecord> {
+        delay(1_200)
+        if (token == "used") return Result.failure(IOException("The token was already used."))
+        enrollmentState.value = ENROLLED
+        connectionState.value = WsConnectionState.Connected("reference", DeviceRole.MOBILE)
+        return Result.success(
+            DeviceRecord(
+                id = ENROLLED.deviceId,
+                name = ENROLLED.deviceName,
+                role = DeviceRole.MOBILE,
+                online = true,
+                locked = false,
+                createdAt = 0L,
+            ),
+        )
+    }
+
+    override suspend fun unenroll() {
+        enrollmentState.value = EnrollmentState()
+        connectionState.value = WsConnectionState.Disconnected
+    }
+
+    override suspend fun setPreferredLanguageTag(tag: String) =
+        enrollmentState.update { it.copy(preferredLanguageTag = tag) }
+
+    override suspend fun setRemoteControlEnabled(enabled: Boolean) =
+        enrollmentState.update { it.copy(remoteControlEnabled = enabled) }
+
+    override suspend fun setHapticsEnabled(enabled: Boolean) =
+        enrollmentState.update { it.copy(hapticsEnabled = enabled) }
+
+    override suspend fun setAutoUpdateEnabled(enabled: Boolean) =
+        enrollmentState.update { it.copy(autoUpdateEnabled = enabled) }
 
     override suspend fun renewCertificateIfNeeded(force: Boolean): Result<Unit> = Result.success(Unit)
 
@@ -486,6 +535,14 @@ internal fun mainViews(): Map<String, MainReference> {
                 pendingQuestion = question(QuestionKind.OPEN),
             ),
         ),
+        "thread-question-demo" to thread(
+            // Only made when it is asked for: it runs from then on.
+            ReferenceBackend(
+                turns = ANSWERED.take(1),
+                active = emptyList(),
+                script = questionScript.takeIf(String::isNotEmpty),
+            ),
+        ),
         "thread-stopped" to live(
             RUNNING.copy(isStreaming = false, errorMessage = "The live view ended. Refresh to see the answer."),
         ),
@@ -507,6 +564,14 @@ internal fun mainViews(): Map<String, MainReference> {
         "thread-dictation" to thread(
             ReferenceBackend(active = emptyList()),
             ReferenceSpeech(partial = "And what if it rains in the"),
+        ),
+        "thread-speaking" to thread(
+            ReferenceBackend(active = emptyList()),
+            SpokenSpeech(MainScope(), "And what if it rains in the morning, is there a bus that gets me there before ten"),
+        ),
+        "thread-speaking-failed" to thread(
+            ReferenceBackend(active = emptyList()),
+            SpokenSpeech(MainScope(), "And what if", "On-device speech recognition is not available on this device."),
         ),
         "thread-mic-error" to thread(
             ReferenceBackend(active = emptyList()),
@@ -530,6 +595,17 @@ internal fun mainViews(): Map<String, MainReference> {
             isReady = false,
         ),
         "setup" to MainReference(MainRoute.Setup),
+        "setup-open" to MainReference(MainRoute.Setup, speech = ChangingSpeech(), isChanging = true),
+        "setup-trouble" to MainReference(
+            MainRoute.Setup,
+            ReferenceBackend(
+                ENROLLED.copy(expiresAtMs = System.currentTimeMillis() + 3L * 86_400_000L, remoteControlEnabled = false),
+                WsConnectionState.Error("Cannot reach api.hc.example.com"),
+            ),
+            isReady = false,
+            update = UpdateStatus.Failed("Not enough storage for the download"),
+            speechError = "The recognizer does not answer.",
+        ),
         "setup-connecting" to MainReference(
             MainRoute.Setup,
             ReferenceBackend(connection = WsConnectionState.Connecting),
@@ -650,10 +726,11 @@ internal val NOTIFICATIONS: Map<String, (TurnNotificationManager) -> Unit> = map
 /**
  * Interactive debug backend for `overlay-orb-demo`: pre-populates the picker with [ACTIVE] and
  * [HISTORY], serves tailored Markdown per conversation (instant after hover prefetch), and streams
- * live progress or questions when attaching to active threads.
+ * live progress or questions when attaching to active threads. A new request takes [thinkMs].
  */
 internal class OrbDemoBackend(
     private val scope: CoroutineScope,
+    private val thinkMs: Long = 220L,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow(ENROLLED)
     override val connectionState = MutableStateFlow<WsConnectionState>(
@@ -667,6 +744,16 @@ internal class OrbDemoBackend(
     private val prefetched = HashSet<Long>()
     private var liveJob: Job? = null
     private var nextTurnId = 900L
+    private var question: QuestionScript? = null
+
+    /** What each new request turns into, as in [QuestionScript]; without one it is answered at once. */
+    var script: String? = null
+
+    fun ask(prompt: String, script: String) {
+        liveJob?.cancel()
+        val turn = ActiveTurnSnapshot(turnId = nextTurnId++, conversationId = THREAD, promptText = prompt)
+        question = QuestionScript(activeTurn, scope, script).apply { start(turn) }
+    }
 
     private val turnsByConversation: Map<Long, List<TurnRecord>> = mapOf(
         THREAD to ANSWERED,
@@ -838,6 +925,7 @@ internal class OrbDemoBackend(
     }
 
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
+        question?.let { return it.answer() }
         liveJob?.cancel()
         val current = activeTurn.value ?: return Result.success(Unit)
         val replyText = if (answer.equals("yes", ignoreCase = true)) {
@@ -852,7 +940,7 @@ internal class OrbDemoBackend(
             isStreaming = true,
         )
         liveJob = scope.launch {
-            delay(280L)
+            delay(maxOf(280L, thinkMs))
             activeTurn.value = current.copy(
                 progressStatus = null,
                 pendingQuestion = null,
@@ -870,6 +958,8 @@ internal class OrbDemoBackend(
         replyToTurnId: Long?,
         forceNew: Boolean,
     ) {
+        question = null
+        script?.let { return ask(text, it) }
         liveJob?.cancel()
         val turnId = nextTurnId++
         val start = ActiveTurnSnapshot(
@@ -882,7 +972,7 @@ internal class OrbDemoBackend(
         activeTurn.value = start
         liveJob = scope.launch {
             val full = "Got it — **$text**.\n\nEverything is lined up and ready whenever you want to continue."
-            delay(220L)
+            delay(thinkMs)
             for (len in 10..full.length step 12) {
                 activeTurn.value = start.copy(
                     progressStatus = "Writing answer",

@@ -59,6 +59,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
+import io.github.m4r1vs.heycomputer.ui.components.ComputerMascot
+import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -108,6 +110,7 @@ internal class EdgeMorphState {
     var downProgress by mutableFloatStateOf(0f)
     var downCommitted by mutableStateOf(false)
     var leftProgress by mutableFloatStateOf(0f)
+    var rightCommitted by mutableStateOf(false)
     var pickerEngaged by mutableStateOf(false)
     var pickerTarget by mutableStateOf<PickerTarget>(PickerTarget.None)
     var inCancelZone by mutableStateOf(false)
@@ -127,6 +130,11 @@ internal class EdgeMorphState {
 
     // Launch snapshot frozen right before invoking onOpen(), eliminating drag-end snap-back.
     var hasLaunched by mutableStateOf(false)
+
+    /** It was pushed back into the edge, and what is left is to go. */
+    var isRetreating by mutableStateOf(false)
+        private set
+
     var launchOffsetX by mutableFloatStateOf(0f)
     var launchOffsetY by mutableFloatStateOf(0f)
     var launchVelocityY by mutableFloatStateOf(0f)
@@ -174,6 +182,13 @@ internal class EdgeMorphState {
     val contentAlpha: Float
         get() = if (leftViaPicker) 1f else flowed.within(0.70f, 0.90f)
 
+    /** The outline of the drop on its way to the content. */
+    val blob: Rect?
+        get() {
+            val from = orbBounds ?: return null
+            return blobOnTheWay(from, trackedTarget ?: return from, flowed)
+        }
+
     /** Smoothly spring-tracked target rect that absorbs abrupt IME inset jumps mid-flight. */
     val trackedTarget: Rect?
         get() = if (hasTrackedTarget) {
@@ -211,6 +226,15 @@ internal class EdgeMorphState {
         } else {
             tearing.animateTo(1f, tween(TEAR_MS, easing = LinearOutSlowInEasing))
         }
+    }
+
+    /** Back into the edge, as quick as a thumb that is already on its way. */
+    suspend fun retreat() {
+        cancelSpringBack()
+        isTouching = false
+        isRetreating = true
+        // Stiffer than any spring of the scheme, and without a swing: whoever cancels does not wait.
+        leaving.animateTo(0f, spring(dampingRatio = 1f, stiffness = 1_600f, visibilityThreshold = 0.05f))
     }
 
     suspend fun leaveEdge() {
@@ -322,6 +346,7 @@ internal class EdgeMorphState {
         downProgress = snapshot.downProgress
         downCommitted = snapshot.downCommitted
         leftProgress = snapshot.leftProgress
+        rightCommitted = snapshot.rightCommitted
         pickerEngaged = snapshot.pickerEngaged
         pickerTarget = snapshot.pickerTarget
         inCancelZone = snapshot.inCancelZone
@@ -380,6 +405,7 @@ internal class EdgeMorphState {
         if (hasLaunched) return
         isTouching = false
         downCommitted = false
+        rightCommitted = false
         pickerEngaged = false
         inCancelZone = false
         springBackJob?.cancel()
@@ -438,12 +464,17 @@ internal class EdgeMorphState {
 @Composable
 internal fun EdgeMorph(
     state: EdgeMorphState,
+    mascot: MascotState,
+    /** Whether the shape in the orb is a face, with its eyes open. */
+    isAwake: Boolean,
     level: () -> Float,
     isListening: Boolean,
     onOpen: () -> Unit,
     onBeat: () -> Unit,
     pickerConversations: List<PickerConversation> = emptyList(),
     onSwipeDownThreshold: () -> Unit = {},
+    onPushBackThreshold: () -> Unit = {},
+    onPushedBack: () -> Unit = {},
     onPickerEngaged: () -> Unit = {},
     onPickerHover: (Long?) -> Unit = {},
     onPickerHoverSearchConversations: () -> Unit = {},
@@ -464,6 +495,8 @@ internal fun EdgeMorph(
     val currentConversations by rememberUpdatedState(pickerConversations)
     val currentOnOpen by rememberUpdatedState(onOpen)
     val currentOnSwipeDownThreshold by rememberUpdatedState(onSwipeDownThreshold)
+    val currentOnPushBackThreshold by rememberUpdatedState(onPushBackThreshold)
+    val currentOnPushedBack by rememberUpdatedState(onPushedBack)
     val currentOnPickerEngaged by rememberUpdatedState(onPickerEngaged)
     val currentOnPickerHover by rememberUpdatedState(onPickerHover)
     val currentOnPickerHoverSearch by rememberUpdatedState(onPickerHoverSearchConversations)
@@ -491,6 +524,11 @@ internal fun EdgeMorph(
         spring(dampingRatio = 0.6f, stiffness = 420f),
         label = "assistantLoudness",
     )
+    val awake by animateFloatAsState(if (isAwake) 1f else 0f, motion.fastEffectsSpec(), label = "orbAwake")
+    LaunchedEffect(mascot, isListening) {
+        if (isListening) mascot.bounds = { state.orbBounds ?: Rect.Zero }
+    }
+    LaunchedEffect(mascot, isAwake) { if (isAwake) mascot.react(EyesOpen) }
     val isSheetOpen = state.pickerEngaged && !state.inCancelZone
     val capsuleAnim = remember { Animatable(0f) }
     LaunchedEffect(isSheetOpen, state.isPickerMorphing) {
@@ -709,7 +747,8 @@ internal fun EdgeMorph(
 
         if (state.flowed < 0.25f && !state.leftViaPicker) {
             val capsuleFade = 1f - capsuleT.within(0f, 0.28f)
-            val shapeFade = (1f - state.flowed.within(0f, 0.24f)) * capsuleFade
+            // The mascot takes its place there and goes on from it, so it must not stay behind.
+            val shapeFade = (1f - state.flowed.within(0f, 0.08f)) * capsuleFade
             if (shapeFade > 0.005f) {
                 Box(
                     modifier = Modifier
@@ -749,17 +788,30 @@ internal fun EdgeMorph(
                             alpha = state.out.within(0.45f, 0.9f) * shapeFade
                         },
                 ) {
-                    ListeningShape(
-                        color = primaryGlow,
-                        onBeat = { if (isListening && !state.pickerEngaged) onBeat() },
-                        modifier = Modifier
+                    Box(
+                        Modifier
                             .align(Alignment.Center)
-                            .size(44.dp)
                             .graphicsLayer {
                                 scaleX = 1f + 0.22f * loudness
                                 scaleY = scaleX
                             },
-                    )
+                        Alignment.Center,
+                    ) {
+                        ListeningShape(
+                            color = primaryGlow,
+                            onBeat = {
+                                if (isListening && !state.pickerEngaged) {
+                                    onBeat()
+                                    // The two change their shapes together, so that the tick belongs to both.
+                                    if (isAwake) mascot.beat()
+                                }
+                            },
+                            modifier = Modifier.size(44.dp).graphicsLayer { alpha = 1f - awake },
+                        )
+                        if (awake > 0f) {
+                            ComputerMascot(mascot, Modifier.size(ORB_FACE).graphicsLayer { alpha = awake })
+                        }
+                    }
                 }
             }
 
@@ -789,7 +841,8 @@ internal fun EdgeMorph(
                         val tracker = OrbGestureTracker()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            if (!currentIsListening || state.isFlickExpanding || state.hasLaunched) {
+                            val isLeaving = state.isFlickExpanding || state.hasLaunched || state.isRetreating
+                            if (!currentIsListening || isLeaving) {
                                 return@awaitEachGesture
                             }
 
@@ -809,6 +862,7 @@ internal fun EdgeMorph(
                             state.applyGestureSnapshot(downSnapshot)
 
                             var prevDownCommitted = false
+                            var prevRightCommitted = false
                             var prevPickerEngaged = false
                             var prevInCancelZone = false
                             var prevPickerTarget: PickerTarget = PickerTarget.None
@@ -847,6 +901,10 @@ internal fun EdgeMorph(
                                         currentOnSwipeDownThreshold()
                                     }
                                     prevDownCommitted = snapshot.downCommitted
+                                    if (snapshot.rightCommitted && !prevRightCommitted) {
+                                        currentOnPushBackThreshold()
+                                    }
+                                    prevRightCommitted = snapshot.rightCommitted
 
                                     if (snapshot.pickerEngaged && !prevPickerEngaged) {
                                         prevPickerEngaged = true
@@ -975,6 +1033,13 @@ internal fun EdgeMorph(
                                     currentOnPickerCancelled()
                                 }
 
+                                OrbGestureResult.PushedBack -> {
+                                    scope.launch {
+                                        state.retreat()
+                                        currentOnPushedBack()
+                                    }
+                                }
+
                                 OrbGestureResult.None -> {
                                     state.endTouchAndSpringBack(scope)
                                 }
@@ -1022,6 +1087,9 @@ internal fun FlickExpandWash(state: EdgeMorphState, modifier: Modifier = Modifie
         )
     }
 }
+
+/** Of the mascot in the orb, about as large as the shape that it takes the place of. */
+internal val ORB_FACE = 36.dp
 
 /** Shared resting vertical center of the side-key orb for both [EdgeMorph] and [ConversationPicker]. */
 internal fun orbCenterDp(maxWidth: Dp, maxHeight: Dp): Dp =

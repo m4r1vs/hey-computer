@@ -52,13 +52,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -69,6 +72,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
@@ -82,7 +86,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
+import io.github.m4r1vs.heycomputer.ui.components.MascotState
+import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.watchedBy
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
@@ -91,6 +98,8 @@ import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.wire.StatusNote
+import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 
 @Composable
 fun AssistantOverlayRoot(
@@ -139,11 +148,41 @@ fun AssistantOverlayRoot(
     LaunchedEffect(morph) { morph.emerge() }
     LaunchedEffect(morph, isAtEdge) { if (!isAtEdge) morph.leaveEdge() }
 
+    val scope = rememberCoroutineScope()
+    val mascot = remember(sessionEpoch) { MascotState(scope) }
+    val perchSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
+    val perch = remember(sessionEpoch) { MascotPerch(scope, perchSpec) }
+    var caret by remember(sessionEpoch) { mutableStateOf<Offset?>(null) }
+    val current by rememberUpdatedState(state)
+    LaunchedEffect(mascot) {
+        mascot.level = { (current as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f }
+    }
+    // Its eyes close when it would go back into the edge.
+    val isPushedIn = isAtEdge && morph.rightCommitted
+    SideEffect {
+        mascot.mood = if (isPushedIn) Mood.ASLEEP else state.mascotCue.mood
+        perch.standOn(if (state.hasCard) state::class else InputBar)
+    }
+    // It opens its eyes for the first word, which says that it is heard, and for a touch.
+    val isHeard = (state as? OverlayUiState.Listening)?.partialText?.isNotEmpty() == true
+    val isAwake = isAtEdge && (morph.isTouching || isHeard)
+    var wasAwake by remember(sessionEpoch) { mutableStateOf(false) }
+    SideEffect { if (isAtEdge) wasAwake = isAwake }
+
     LaunchedEffect(state is OverlayUiState.Editing, focusRequests) {
         if (state is OverlayUiState.Editing || focusRequests > 0) {
             focusRequester.requestFocus()
             keyboard?.show()
         }
+    }
+
+    // The server lists an answered question only once the turn is loaded anew, so the finished card gets it from here.
+    val streaming = state as? OverlayUiState.Streaming
+    val answers = remember(sessionEpoch, streaming?.turnId ?: (state as? OverlayUiState.Completed)?.turnId) {
+        mutableStateMapOf<String, String>()
+    }
+    LaunchedEffect(answers, streaming?.answerError) {
+        if (streaming?.answerError != null) streaming.pendingQuestion?.let { answers.remove(it.question) }
     }
 
     val scrimTarget = when {
@@ -177,19 +216,24 @@ fun AssistantOverlayRoot(
                         onDismiss()
                     }
                 },
-            ),
+            )
+            .watchedBy(mascot, canPoke = false),
     ) {
         val maxContentHeight = maxHeight * 0.62f
 
         // Below the content, which appears on it.
         EdgeMorph(
             state = morph,
+            mascot = mascot,
+            isAwake = isAwake,
             level = { (state as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f },
             isListening = isAtEdge,
             onOpen = onTapToEdit,
             onBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
             pickerConversations = pickerConversations,
             onSwipeDownThreshold = { haptics.play(HapticCue.SWIPE_COMMIT) },
+            onPushBackThreshold = { haptics.play(HapticCue.SWIPE_COMMIT) },
+            onPushedBack = onDismiss,
             onPickerEngaged = onPickerEngaged,
             onPickerHover = onPickerHover,
             onPickerHoverSearchConversations = onPickerHoverSearchConversations,
@@ -209,6 +253,21 @@ fun AssistantOverlayRoot(
         )
 
         if (!isAtEdge) {
+            key(sessionEpoch) {
+                MascotLayer(
+                    state = state,
+                    mascot = mascot,
+                    perch = perch,
+                    morph = morph,
+                    wasAwake = wasAwake,
+                    hasInput = state.hasInput,
+                    notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
+                    screenWidth = constraints.maxWidth.toFloat(),
+                    caret = { caret },
+                    // The same small tick as for a row of the picker.
+                    onPoke = { haptics.play(HapticCue.PICKER_TICK) },
+                )
+            }
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -229,6 +288,7 @@ fun AssistantOverlayRoot(
                         cardTargetRect = morph.cardTarget,
                         pickerMorphProgress = morph.flowed,
                         onCardBounds = { morph.cardTarget = it },
+                        perch = perch,
                         modifier = Modifier.weight(1f, fill = false),
                     ) { current ->
                         when (current) {
@@ -252,7 +312,10 @@ fun AssistantOverlayRoot(
                             is OverlayUiState.Streaming -> StreamingCard(
                                 state = current,
                                 maxContentHeight = maxContentHeight,
-                                onAnswerQuestion = onAnswerQuestion,
+                                onAnswerQuestion = { answer ->
+                                    current.pendingQuestion?.let { answers[it.question] = answer }
+                                    onAnswerQuestion(answer)
+                                },
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
@@ -260,6 +323,9 @@ fun AssistantOverlayRoot(
 
                             is OverlayUiState.Completed -> CompletedCard(
                                 state = current,
+                                answeredHere = answers.map { (question, answer) ->
+                                    StatusNote(0L, StatusNoteKind.QUESTION, question, answer)
+                                },
                                 maxContentHeight = maxContentHeight,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
@@ -290,7 +356,10 @@ fun AssistantOverlayRoot(
                         } else {
                             Modifier
                         }
-                        Box(modifier = composerModifier) {
+                        Box(
+                            modifier = composerModifier
+                                .onGloballyPositioned { perch.place(InputBar, it.boundsInRoot().top) },
+                        ) {
                             OverlayComposer(
                                 state = state,
                                 focusRequester = focusRequester,
@@ -302,6 +371,7 @@ fun AssistantOverlayRoot(
                                 onStartVoiceFromEditing = onStartVoiceFromEditing,
                                 onCancelTurn = onCancelTurn,
                                 onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
+                                onCaret = { caret = it },
                             )
                         }
                     }
@@ -330,6 +400,13 @@ private val OverlayUiState.hasInput: Boolean
         -> false
     }
 
+/** What the mascot stands on without a card, which stands for its own class. */
+private data object InputBar
+
+/** Whether there is a card, and not just the input bar. */
+private val OverlayUiState.hasCard: Boolean
+    get() = this !is OverlayUiState.Listening && this !is OverlayUiState.Editing
+
 /** The card above the input bar, which nothing but the input bar itself goes without. */
 @Composable
 private fun OverlayCard(
@@ -340,6 +417,7 @@ private fun OverlayCard(
     cardTargetRect: Rect?,
     pickerMorphProgress: Float,
     onCardBounds: (Rect) -> Unit,
+    perch: MascotPerch,
     modifier: Modifier = Modifier,
     content: @Composable (OverlayUiState) -> Unit,
 ) {
@@ -362,17 +440,22 @@ private fun OverlayCard(
         },
         label = "assistantOverlayContent",
     ) { current ->
-        if (current is OverlayUiState.Listening || current is OverlayUiState.Editing) {
+        if (!current.hasCard) {
             Spacer(Modifier.fillMaxWidth())
             return@AnimatedContent
         }
+        DisposableEffect(perch) { onDispose { perch.forget(current::class) } }
         // Measure on the untranslated wrapper so graphicsLayer morph offsets never feed back into
         // cardTargetRect.
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = if (current.hasInput) 8.dp else 0.dp)
-                .onGloballyPositioned { onCardBounds(it.boundsInRoot()) },
+                .onGloballyPositioned {
+                    val bounds = it.boundsInRoot()
+                    onCardBounds(bounds)
+                    perch.place(current::class, bounds.top)
+                },
         ) {
             val morphingModifier = when {
                 isMorphingFromPicker && pickerMorphRect != null && cardTargetRect != null -> {
@@ -458,6 +541,7 @@ private fun OverlayComposer(
     onStartVoiceFromEditing: () -> Unit,
     onCancelTurn: () -> Unit,
     onListeningBeat: () -> Unit,
+    onCaret: (Offset?) -> Unit,
 ) {
     val completed = state as? OverlayUiState.Completed
     val editing = state as? OverlayUiState.Editing
@@ -498,6 +582,7 @@ private fun OverlayComposer(
         cancel = streaming?.let { ComposerCancel(it.turnId != null && !it.isCancelling, onCancelTurn) },
         notice = editing?.infoBanner?.takeIf { it.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
         focusRequester = focusRequester,
+        onCaret = onCaret,
     )
 }
 

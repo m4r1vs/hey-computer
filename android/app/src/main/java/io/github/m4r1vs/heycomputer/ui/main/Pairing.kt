@@ -3,19 +3,25 @@ package io.github.m4r1vs.heycomputer.ui.main
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import com.google.mlkit.common.MlKitException
@@ -90,15 +96,17 @@ fun PairingDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     when (state) {
         PairingState.None, PairingState.Enrolled -> Unit
 
         PairingState.InvalidLink -> AlertDialog(
             onDismissRequest = onDismiss,
-            title = { Text("Not a pairing code") },
+            icon = { ReadinessShape(ReadinessSteps.UNPAIRED, isReady = false, DIALOG_SHAPE, color = colors.error) },
+            title = { Text("Not a pairing code", textAlign = TextAlign.Center) },
             text = { Text("This is not a valid Hey Computer pairing link. Create a new one in the dashboard.") },
             confirmButton = {
-                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("Close") }
             },
         )
 
@@ -108,8 +116,20 @@ fun PairingDialog(
                 .takeIf { enrollmentState.isEnrolled }
             AlertDialog(
                 onDismissRequest = { if (!state.isEnrolling) onDismiss() },
+                // The shape of the setup page: it loses its points once there is a server.
+                icon = {
+                    ReadinessShape(
+                        step = if (state.isEnrolling) 1 else ReadinessSteps.UNPAIRED,
+                        isReady = false,
+                        size = DIALOG_SHAPE,
+                        color = if (currentServer == null) colors.primary else colors.error,
+                    )
+                },
                 title = {
-                    Text(if (currentServer == null) "Enroll with this server?" else "Replace this phone's enrollment?")
+                    Text(
+                        if (currentServer == null) "Enroll with this server?" else "Replace this phone's enrollment?",
+                        textAlign = TextAlign.Center,
+                    )
                 },
                 text = {
                     Column(
@@ -117,11 +137,18 @@ fun PairingDialog(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         // Never shortened: the end of a host name says whose it is.
-                        Text(
-                            text = server,
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(SetupCorner.OUTER),
+                            color = colors.secondaryContainer,
+                        ) {
+                            Text(
+                                text = server,
+                                style = MaterialTheme.typography.titleLargeEmphasized,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            )
+                        }
                         if (currentServer != null && currentServer != server) {
                             StatusBanner(
                                 text = "This is a different server. The phone is now enrolled with $currentServer.",
@@ -143,30 +170,36 @@ fun PairingDialog(
                 confirmButton = {
                     Button(
                         onClick = onConfirm,
+                        shapes = ButtonDefaults.shapes(),
                         enabled = !state.isEnrolling,
                         colors = if (currentServer == null) {
                             ButtonDefaults.buttonColors()
                         } else {
-                            ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError,
-                            )
+                            ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
                         },
                     ) {
                         when {
-                            state.isEnrolling -> CircularWavyProgressIndicator(modifier = Modifier.size(18.dp))
+                            state.isEnrolling -> {
+                                SetupLoadingIndicator(Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Enrolling…")
+                            }
                             currentServer == null -> Text("Enroll")
                             else -> Text("Replace")
                         }
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = onDismiss, enabled = !state.isEnrolling) { Text("Cancel") }
+                    TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), enabled = !state.isEnrolling) {
+                        Text("Cancel")
+                    }
                 },
             )
         }
     }
 }
+
+private val DIALOG_SHAPE = 72.dp
 
 /**
  * Google Play services shows the camera and hands over only the text, so the app needs no camera

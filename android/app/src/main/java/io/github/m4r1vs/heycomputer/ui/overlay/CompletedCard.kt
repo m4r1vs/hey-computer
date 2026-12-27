@@ -25,12 +25,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
+import io.github.m4r1vs.heycomputer.ui.components.SettledQuestions
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
+import io.github.m4r1vs.heycomputer.ui.components.isSettledQuestion
+import io.github.m4r1vs.heycomputer.ui.components.settledQuestions
+import io.github.m4r1vs.heycomputer.wire.StatusNote
 
 @Composable
 internal fun CompletedCard(
     state: OverlayUiState.Completed,
+    answeredHere: List<StatusNote>,
     maxContentHeight: Dp,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
@@ -43,17 +48,21 @@ internal fun CompletedCard(
     ) {
         Text(
             text = state.promptText.ifBlank { "Answer" },
-            style = MaterialTheme.typography.titleSmall,
+            // As in `StreamingCard`, from which it goes on.
+            style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.fillMaxWidth(),
         )
 
-        if (state.statusNotes.isNotEmpty()) {
+        val steps = state.statusNotes.filterNot(StatusNote::isSettledQuestion)
+        if (steps.isNotEmpty()) {
             Spacer(modifier = Modifier.height(6.dp))
-            TurnSteps(notes = state.statusNotes, maxListHeight = STEPS_HEIGHT)
+            TurnSteps(notes = steps, maxListHeight = STEPS_HEIGHT)
         }
+        // They were already there while it ran, so they do not come in again.
+        SettledQuestions(settledQuestions(state.statusNotes, answeredHere))
 
         if (state.errorDetail != null) {
             Spacer(modifier = Modifier.height(8.dp))

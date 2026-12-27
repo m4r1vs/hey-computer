@@ -25,6 +25,7 @@ import io.github.m4r1vs.heycomputer.assistant.AssistantOverlayController
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
+import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
@@ -32,13 +33,12 @@ import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
-import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * One view of the app in one state, on made-up content, for `android/design-reference/capture.py`.
- * The names are the keys of [mainViews] and [NOTIFICATIONS]; for the other extras see [prepare].
+ * The names are the keys of [mainViews], [GREETINGS] and [NOTIFICATIONS]; for the other extras see [prepare].
  *
  *     adb root
  *     adb shell am start -S -n io.github.m4r1vs.heycomputer/.ui.reference.ReferenceActivity \
@@ -54,15 +54,16 @@ class ReferenceActivity : ComponentActivity() {
             finish()
             return
         }
-        val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
-        // 0 is a system without animations, and 5 shows each step of one on an emulator that is short of frames.
-        intent.getFloatExtra("motion", -1f).takeIf { it >= 0f }?.let { factor ->
-            val scale = object : MotionDurationScale {
-                override val scaleFactor = factor
+        questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
+        setMotion()
+        if (name in GREETINGS) {
+            setContent {
+                HeyComputerTheme { Surface(Modifier.fillMaxSize()) { GreetingReference(GREETINGS[name]) } }
             }
-            window.decorView.compositionContext =
-                window.decorView.createLifecycleAwareWindowRecomposer(scale, lifecycle)
+            prepare()
+            return
         }
+        val view = requireNotNull(mainViews()[name]) { "No view \"$name\"" }
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
             HeyComputerTheme {
@@ -78,22 +79,33 @@ class ReferenceActivity : ComponentActivity() {
     }
 }
 
+/** 0 is a system without animations, and 5 shows each step of one on an emulator that is short of frames. */
+private fun ComponentActivity.setMotion() {
+    val factor = intent.getFloatExtra("motion", -1f).takeIf { it >= 0f } ?: return
+    val scale = object : MotionDurationScale {
+        override val scaleFactor = factor
+    }
+    window.decorView.compositionContext = window.decorView.createLifecycleAwareWindowRecomposer(scale, lifecycle)
+}
+
 /**
  * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
  * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
- * floating conversation picker.
+ * floating conversation picker, and `"overlay-question-demo"` for a turn that asks (see [QuestionScript]).
+ * With the extra `say`, that sentence is spoken whenever it listens; `--ei think 2500` is how long an answer takes.
  */
 class OverlayReferenceActivity : ComponentActivity() {
     private var demoController: AssistantOverlayController? = null
-    private var demoSpeech: CalmDemoSpeech? = null
+    private var demoSpeech: SpeechController? = null
     private var pendingFinish: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
-        if (name == ORB_DEMO_VIEW) {
-            setupOrbDemo()
+        setMotion()
+        if (name == ORB_DEMO_VIEW || name == QUESTION_DEMO_VIEW) {
+            setupOrbDemo(script = intent.getStringExtra("script"), isAsking = name == QUESTION_DEMO_VIEW)
             prepare()
             return
         }
@@ -136,9 +148,13 @@ class OverlayReferenceActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun setupOrbDemo() {
-        val backend = OrbDemoBackend(lifecycleScope)
-        val speech = CalmDemoSpeech(lifecycleScope)
+    /** With a [script], a request asks back; see [QuestionScript]. When it [isAsking], one runs already. */
+    private fun setupOrbDemo(script: String?, isAsking: Boolean) {
+        val backend = OrbDemoBackend(lifecycleScope, thinkMs = intent.getIntExtra("think", 220).toLong())
+        backend.script = script
+        if (isAsking) backend.ask("And if I take the bike instead, when do I have to leave?", script.orEmpty())
+        val speech = intent.getStringExtra("say")?.let { SpokenSpeech(lifecycleScope, it) }
+            ?: CalmDemoSpeech(lifecycleScope)
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(
             scope = lifecycleScope,
@@ -232,6 +248,7 @@ class OverlayReferenceActivity : ComponentActivity() {
 
     private companion object {
         const val ORB_DEMO_VIEW = "overlay-orb-demo"
+        const val QUESTION_DEMO_VIEW = "overlay-question-demo"
         const val SEAMLESS_FINISH_DELAY_MS = 210L
     }
 }
@@ -247,6 +264,7 @@ private fun MainView(
     val enrollment by backend.enrollmentState.collectAsState()
     val connection by backend.connectionState.collectAsState()
     var route by remember { mutableStateOf(view.route) }
+    val phone = remember { view.phone() }
 
     MainScreens(
         route = route,
@@ -266,19 +284,19 @@ private fun MainView(
             speechController = view.speech,
             enrollmentState = enrollment,
             connectionState = connection,
-            hasMicPermission = view.isReady,
+            hasMicPermission = phone.hasMicrophone,
             isDefaultAssistant = view.isReady,
-            permissionsStatus = view.permissions,
-            speechSupport = view.speechSupport,
+            permissionsStatus = phone.permissions,
+            speechSupport = phone.speechSupport,
             isCheckingSpeech = false,
             canNavigateBack = enrollment.isEnrolled,
             onNavigateBack = { route = MainRoute.Conversations },
             onOpenConversations = { route = MainRoute.Conversations },
-            onRequestMicPermission = {},
-            onRequestNotificationPermission = {},
-            onRefreshReadiness = {},
+            onRequestMicPermission = phone::grantMicrophone,
+            onRequestNotificationPermission = phone::grantNotifications,
+            onRefreshReadiness = { phone.refresh(backend.enrollmentState.value.preferredLanguageTag) },
             onPairingCode = {},
-            updateStatus = UpdateStatus.UpToDate,
+            updateStatus = view.update,
             onUpdateNow = {},
         )
     }
