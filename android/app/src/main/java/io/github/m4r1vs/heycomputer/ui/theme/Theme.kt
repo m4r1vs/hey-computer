@@ -58,6 +58,7 @@ fun HeyComputerTheme(
     MaterialExpressiveTheme(
         colorScheme = colorScheme,
         motionScheme = MotionScheme.expressive(),
+        typography = HeyComputerTypography,
         content = content,
     )
 }

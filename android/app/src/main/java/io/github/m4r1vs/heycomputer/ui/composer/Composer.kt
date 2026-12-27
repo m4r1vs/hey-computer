@@ -30,9 +30,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -41,10 +43,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -90,6 +96,8 @@ fun Composer(
     cancel: ComposerCancel? = null,
     notice: ComposerNotice? = null,
     focusRequester: FocusRequester = remember { FocusRequester() },
+    /** Where the writing goes on, in the root, for whoever watches it. Null while there is no field. */
+    onCaret: ((Offset?) -> Unit)? = null,
 ) {
     val action = when {
         listening != null -> ComposerAction.STOP
@@ -148,7 +156,7 @@ fun Composer(
                     if (listening != null) {
                         Transcript(shown, style, onEdit = listening.onEdit)
                     } else {
-                        Field(text, onTextChange, placeholder, style, enabled, focusRequester)
+                        Field(text, onTextChange, placeholder, style, enabled, focusRequester, onCaret)
                     }
                 }
                 ComposerButton(
@@ -211,6 +219,7 @@ private fun Field(
     style: TextStyle,
     enabled: Boolean,
     focusRequester: FocusRequester,
+    onCaret: ((Offset?) -> Unit)?,
 ) {
     val field = remember { TextFieldState(text) }
     val currentText by rememberUpdatedState(text)
@@ -235,6 +244,20 @@ private fun Field(
         }
     }
 
+    var layout by remember { mutableStateOf<(() -> TextLayoutResult?)?>(null) }
+    var place by remember { mutableStateOf<LayoutCoordinates?>(null, neverEqualPolicy()) }
+    val caret by rememberUpdatedState(onCaret)
+    LaunchedEffect(field) {
+        snapshotFlow {
+            val at = place?.takeIf { it.isAttached }
+            // For a moment the text can be longer than the one that is laid out.
+            val laidOut = layout?.invoke()
+            laidOut?.getCursorRect(field.selection.end.coerceAtMost(laidOut.layoutInput.text.length))
+                ?.let { at?.localToRoot(it.center) }
+        }.collect { caret?.invoke(it) }
+    }
+    DisposableEffect(Unit) { onDispose { caret?.invoke(null) } }
+
     val colors = MaterialTheme.colorScheme
     BasicTextField(
         state = field,
@@ -243,6 +266,7 @@ private fun Field(
         cursorBrush = SolidColor(colors.primary),
         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = MAX_LINES),
+        onTextLayout = { layout = it },
         modifier = Modifier
             .fillMaxWidth()
             .focusRequester(focusRequester),
@@ -256,7 +280,8 @@ private fun Field(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            content()
+            // Around the text itself, which moves when a long one is scrolled.
+            Box(Modifier.onGloballyPositioned { place = it }) { content() }
         },
     )
 }
