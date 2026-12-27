@@ -22,6 +22,7 @@ import io.github.m4r1vs.heycomputer.assistant.AssistantOverlayController
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
+import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.ui.haptics.AndroidHapticController
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.main.MainScreens
@@ -70,11 +71,11 @@ class ReferenceActivity : ComponentActivity() {
 /**
  * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
  * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
- * floating conversation picker.
+ * floating conversation picker; with the extra `say`, that sentence is spoken whenever it listens.
  */
 class OverlayReferenceActivity : ComponentActivity() {
     private var demoController: AssistantOverlayController? = null
-    private var demoSpeech: CalmDemoSpeech? = null
+    private var demoSpeech: SpeechController? = null
     private var pendingFinish: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -127,7 +128,8 @@ class OverlayReferenceActivity : ComponentActivity() {
 
     private fun setupOrbDemo() {
         val backend = OrbDemoBackend(lifecycleScope)
-        val speech = CalmDemoSpeech(lifecycleScope)
+        val speech = intent.getStringExtra("say")?.let { SpokenSpeech(lifecycleScope, it) }
+            ?: CalmDemoSpeech(lifecycleScope)
         val haptics = AndroidHapticController(applicationContext) { true }
         val controller = AssistantOverlayController(
             scope = lifecycleScope,

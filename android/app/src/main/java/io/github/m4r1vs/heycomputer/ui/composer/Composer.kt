@@ -1,64 +1,45 @@
 package io.github.m4r1vs.heycomputer.ui.composer
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.coerceIn
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** What is heard so far, and how loud it is from 0 to 1. */
 class ComposerListening(
@@ -78,9 +59,13 @@ class ComposerCancel(val isReady: Boolean, val onCancel: () -> Unit)
 class ComposerNotice(val text: String, val isError: Boolean)
 
 /**
- * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
- * Text that is too long to be beside the button gets the whole width above it. Text to send comes first, so that a follow-up can be sent while a turn
- * runs; Enter starts a new line.
+ * The input bar of the whole app, whose shape says how it is used: a pill to speak to, and a softer
+ * rectangle to write on. One button at its end turns into what can be done next, and what the bar does
+ * comes from there: the color of the microphone fills it while it listens, and each sound runs around
+ * its edge.
+ *
+ * Text that is too long to be beside the button gets the whole width above it. Text to send comes
+ * first, so that a follow-up can be sent while a turn runs; Enter starts a new line.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -99,12 +84,10 @@ fun Composer(
     /** Where the writing goes on, in the root, for whoever watches it. Null while there is no field. */
     onCaret: ((Offset?) -> Unit)? = null,
 ) {
-    val action = when {
-        listening != null -> ComposerAction.STOP
-        text.isNotBlank() -> ComposerAction.SEND
-        cancel != null -> ComposerAction.CANCEL
-        else -> ComposerAction.DICTATE
-    }
+    val isListening = listening != null
+    val action = composerAction(isListening, hasText = text.isNotBlank(), canCancel = cancel != null)
+    val motion = MaterialTheme.motionScheme
+    val colors = MaterialTheme.colorScheme
 
     val keyboard = LocalSoftwareKeyboardController.current
     val edit by rememberUpdatedState {
@@ -116,235 +99,206 @@ fun Composer(
         }
     }
 
-    Column(modifier = modifier.fillMaxWidth()) {
-        Notice(notice)
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                // The text takes up only a part of it.
-                .pointerInput(Unit) { detectTapGestures { edit() } },
-            shape = RoundedCornerShape(PILL_HEIGHT / 2),
-            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            shadowElevation = 6.dp,
-        ) {
-            BoxWithConstraints(
-                // It grows upwards: the button at its lower end does not move.
-                Modifier.animateContentSize(MaterialTheme.motionScheme.fastSpatialSpec(), Alignment.BottomStart),
-            ) {
-                val shown = if (listening != null) heard(text, listening.transcript) else text
-                val besideButton = maxWidth - TEXT_INSET - BUTTON_INSET - BUTTON_SIZE - TEXT_GAP
-                val isWrapped = wrapsWithin(besideButton, shown)
-                val style = if (isWrapped) wrappedStyle() else lineStyle()
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = PILL_HEIGHT)
-                        .padding(
-                            if (isWrapped) {
-                                PaddingValues(
-                                    start = TEXT_INSET,
-                                    end = TEXT_INSET,
-                                    top = TEXT_INSET,
-                                    bottom = BUTTON_INSET * 2 + BUTTON_SIZE,
-                                )
-                            } else {
-                                PaddingValues(start = TEXT_INSET, end = BUTTON_INSET + BUTTON_SIZE + TEXT_GAP)
-                            },
-                        ),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (listening != null) {
-                        Transcript(shown, style, onEdit = listening.onEdit)
-                    } else {
-                        Field(text, onTextChange, placeholder, style, enabled, focusRequester, onCaret)
-                    }
-                }
-                ComposerButton(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(BUTTON_INSET),
-                    action = action,
-                    enabled = when (action) {
-                        ComposerAction.CANCEL -> cancel?.isReady == true
-                        ComposerAction.STOP -> true
-                        else -> enabled
-                    },
-                    label = when (action) {
-                        ComposerAction.DICTATE -> "Start dictation"
-                        ComposerAction.STOP -> listening?.stopLabel.orEmpty()
-                        ComposerAction.SEND -> "Send"
-                        ComposerAction.CANCEL -> "Cancel request"
-                    },
-                    level = listening?.level ?: { 0f },
-                    onStopBeat = listening?.onBeat ?: {},
-                    onClick = {
-                        when (action) {
-                            ComposerAction.DICTATE -> onDictate()
-                            ComposerAction.STOP -> listening?.onStop?.invoke()
-                            ComposerAction.SEND -> onSend()
-                            ComposerAction.CANCEL -> cancel?.onCancel?.invoke()
-                        }
-                    },
-                )
+    val written = remember { WrittenText() }
+    val bar = remember { ComposerMotion() }
+    LaunchedEffect(bar) {
+        launch { bar.followGoal(motion.defaultSpatialSpec()) }
+        launch { bar.followDepartures(motion.slowEffectsSpec(), motion.fastSpatialSpec()) }
+    }
+    // What was said leaves as what was typed does if a turn started with it, and not if it was cancelled or
+    // failed. Not in an effect: its layout is gone once the field is composed.
+    val isRunning = cancel != null
+    remember(isListening) { if (!isListening && isRunning && !bar.wasRunning) bar.holdText(written) }
+    SideEffect { bar.wasRunning = isRunning }
+    remember(isListening, text) { if (text.isBlank()) bar.departText() else bar.forgetText() }
+
+    // The drop of the assistant flows into a pill, which has the focus already.
+    var hasArrived by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(ARRIVAL_MS)
+        hasArrived = true
+    }
+    var isFocused by remember { mutableStateOf(false) }
+    val corner by animateFloatAsState(
+        targetValue = if (isFocused && hasArrived) TYPING_CORNER.value else PILL_HEIGHT.value / 2,
+        animationSpec = motion.defaultSpatialSpec(),
+        label = "composerCorner",
+    )
+    LaunchedEffect(notice?.text, hasArrived) { if (notice != null && hasArrived) bar.shakeHead() }
+
+    val voice = rememberVoiceEdge(listening?.level)
+    val style = lineStyle()
+    val shown = if (listening != null) heard(text, listening.transcript) else text
+    // The newest word is a little wider than it will be.
+    val measured = if (isListening) withNewestWord(shown) else AnnotatedString(shown)
+    val measurer = rememberTextMeasurer(cacheSize = 2)
+
+    Layout(
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                translationX = bar.shake.value.dp.toPx()
+                translationY = bar.recoil.value.dp.toPx()
+                scaleX = 1f - bar.recoil.value * GIVES
+                shadowElevation = 6.dp.toPx()
+                shape = RoundedCornerShape(corner.dp.coerceIn(0.dp, PILL_HEIGHT / 2))
             }
+            // The text takes up only a part of it.
+            .pointerInput(Unit) { detectTapGestures { edit() } }
+            .drawBehind {
+                val middle = (PILL_HEIGHT / 2).toPx()
+                with(voice) {
+                    drawBar(
+                        corner = corner.dp.toPx().coerceIn(0f, middle),
+                        button = Offset(size.width - middle, size.height - middle),
+                        resting = colors.surfaceContainerHighest,
+                        listening = colors.primaryContainer,
+                        edge = colors.primary,
+                    )
+                }
+                with(bar) { drawDeparture(TEXT_INSET.toPx(), style.lineHeight.toPx() * MAX_LINES) }
+            },
+        content = {
+            Box(
+                Modifier.drawWithContent {
+                    // The field still has it, but no longer the room for it.
+                    if (bar.isWaiting) return@drawWithContent
+                    val goal = bar.goal
+                    if (goal?.isWrapped != true) return@drawWithContent drawContent()
+                    // The bar has yet to grow around lines that were just added: they do not cover the button.
+                    val room = bar.height(goal) - PILL_HEIGHT.toPx() - bar.textTop(goal)
+                    val overhang = 4.dp.toPx()
+                    clipRect(
+                        left = -overhang,
+                        top = -overhang,
+                        right = size.width + overhang,
+                        bottom = maxOf(room, style.lineHeight.toPx()) + overhang,
+                    ) { this@drawWithContent.drawContent() }
+                },
+            ) {
+                if (listening != null) {
+                    Transcript(text, shown, style, onEdit = listening.onEdit, written)
+                } else {
+                    ComposerField(
+                        text = text,
+                        onTextChange = onTextChange,
+                        placeholder = placeholder,
+                        placeholderAlpha = { bar.placeholderAlpha },
+                        style = style,
+                        enabled = enabled,
+                        focusRequester = focusRequester,
+                        onFocus = { isFocused = it },
+                        onCaret = onCaret,
+                        written = written,
+                    )
+                }
+            }
+            Notice(notice)
+            ComposerButton(
+                action = action,
+                enabled = when (action) {
+                    ComposerAction.CANCEL -> cancel?.isReady == true
+                    ComposerAction.STOP -> true
+                    else -> enabled
+                },
+                label = when (action) {
+                    ComposerAction.DICTATE -> "Start dictation"
+                    ComposerAction.STOP -> listening?.stopLabel.orEmpty()
+                    ComposerAction.SEND -> "Send"
+                    ComposerAction.CANCEL -> "Cancel request"
+                },
+                loudness = { voice.loudness },
+                onStopBeat = listening?.onBeat ?: {},
+                onClick = {
+                    when (action) {
+                        ComposerAction.DICTATE -> onDictate()
+                        ComposerAction.STOP -> listening?.onStop?.invoke()
+                        ComposerAction.SEND -> {
+                            bar.holdText(written)
+                            onSend()
+                        }
+                        ComposerAction.CANCEL -> cancel?.onCancel?.invoke()
+                    }
+                },
+            )
+        },
+    ) { (field, note, button), constraints ->
+        val width = constraints.maxWidth
+        val inset = TEXT_INSET.roundToPx()
+        val besideButton = (width - inset - (action.width + TEXT_GAP).roundToPx()).coerceAtLeast(0)
+        // Asked for the one line only, whatever the bar looks like now: else it could go to and fro between both.
+        val isWrapped = measurer.measure(measured, style, maxLines = 2, constraints = Constraints(maxWidth = besideButton))
+            .lineCount > 1
+        val textWidth = if (isWrapped) (width - 2 * inset).coerceAtLeast(0) else besideButton
+        val placedText = field.measure(Constraints(minWidth = textWidth, maxWidth = textWidth))
+        val placedNotice = note.measure(Constraints(maxWidth = besideButton))
+        val placedButton = button.measure(Constraints())
+        val goal = barGoal(
+            row = PILL_HEIGHT.roundToPx(),
+            line = style.lineHeight.roundToPx(),
+            text = placedText.height,
+            notice = if (notice != null) placedNotice.height else 0,
+            gap = NOTICE_GAP.roundToPx(),
+            isWrapped = isWrapped,
+        )
+        bar.goal = goal
+        // Springs go beyond their end.
+        val height = bar.height(goal).roundToInt().coerceAtLeast(PILL_HEIGHT.roundToPx())
+        layout(width, height) {
+            val top = bar.textTop(goal).roundToInt()
+            placedText.place(inset, top)
+            // In the middle of the row of the button, unless there is text.
+            val row = height - (PILL_HEIGHT.roundToPx() + placedNotice.height) / 2
+            placedNotice.place(inset, maxOf(row, top + placedText.height))
+            placedButton.place(width - placedButton.width, height - placedButton.height)
         }
     }
 }
 
-/** One line, as large as the bar has room for. */
+/** One line, as large as the bar has room for, and the same for more, so that no word moves when it wraps. */
 @Composable
 private fun lineStyle(): TextStyle =
     MaterialTheme.typography.bodyLarge.copy(fontSize = 18.sp, lineHeight = 24.sp, letterSpacing = 0.sp)
 
-@Composable
-private fun wrappedStyle(): TextStyle =
-    MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp, lineHeight = 20.sp, letterSpacing = 0.sp)
-
-/** Asked for the one line only, whatever the bar looks like now: else it could go to and fro between both. */
-@Composable
-private fun wrapsWithin(width: Dp, text: String): Boolean {
-    val measurer = rememberTextMeasurer(cacheSize = 1)
-    val style = lineStyle()
-    val widthPx = with(LocalDensity.current) { width.roundToPx() }.coerceAtLeast(0)
-    return remember(measurer, style, widthPx, text) {
-        measurer.measure(text, style, maxLines = 2, constraints = Constraints(maxWidth = widthPx)).lineCount > 1
-    }
-}
-
-@Composable
-private fun Field(
-    text: String,
-    onTextChange: (String) -> Unit,
-    placeholder: String,
-    style: TextStyle,
-    enabled: Boolean,
-    focusRequester: FocusRequester,
-    onCaret: ((Offset?) -> Unit)?,
-) {
-    val field = remember { TextFieldState(text) }
-    val currentText by rememberUpdatedState(text)
-    val onChange by rememberUpdatedState(onTextChange)
-    // What was typed can come back as [text] later than the next letter is typed. Only a text that was
-    // not typed here, such as a dictated one, replaces what is in the field.
-    val typed = remember { ArrayDeque<String>() }
-    LaunchedEffect(text) {
-        val echo = typed.indexOf(text)
-        if (echo >= 0) {
-            repeat(echo + 1) { typed.removeFirst() }
-        } else if (!field.text.contentEquals(text)) {
-            field.setTextAndPlaceCursorAtEnd(text)
-        }
-    }
-    LaunchedEffect(field) {
-        snapshotFlow { field.text.toString() }.collect {
-            if (it != (typed.lastOrNull() ?: currentText)) {
-                typed.addLast(it)
-                onChange(it)
-            }
-        }
-    }
-
-    var layout by remember { mutableStateOf<(() -> TextLayoutResult?)?>(null) }
-    var place by remember { mutableStateOf<LayoutCoordinates?>(null, neverEqualPolicy()) }
-    val caret by rememberUpdatedState(onCaret)
-    LaunchedEffect(field) {
-        snapshotFlow {
-            val at = place?.takeIf { it.isAttached }
-            // For a moment the text can be longer than the one that is laid out.
-            val laidOut = layout?.invoke()
-            laidOut?.getCursorRect(field.selection.end.coerceAtMost(laidOut.layoutInput.text.length))
-                ?.let { at?.localToRoot(it.center) }
-        }.collect { caret?.invoke(it) }
-    }
-    DisposableEffect(Unit) { onDispose { caret?.invoke(null) } }
-
-    val colors = MaterialTheme.colorScheme
-    BasicTextField(
-        state = field,
-        enabled = enabled,
-        textStyle = style.copy(color = colors.onSurface),
-        cursorBrush = SolidColor(colors.primary),
-        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = MAX_LINES),
-        onTextLayout = { layout = it },
-        modifier = Modifier
-            .fillMaxWidth()
-            .focusRequester(focusRequester),
-        decorator = { content ->
-            if (field.text.isEmpty()) {
-                Text(
-                    text = placeholder,
-                    style = style,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            // Around the text itself, which moves when a long one is scrolled.
-            Box(Modifier.onGloballyPositioned { place = it }) { content() }
-        },
-    )
-}
-
-private fun heard(typed: String, transcript: String): String =
-    listOf(typed.trimEnd(), transcript).filter { it.isNotBlank() }.joinToString(" ")
-
-@Composable
-private fun Transcript(heard: String, style: TextStyle, onEdit: () -> Unit) {
-    Text(
-        text = heard.ifEmpty { "Listening…" },
-        style = style,
-        color = if (heard.isEmpty()) {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClickLabel = "Edit",
-                onClick = onEdit,
-            )
-            .heightIn(max = 120.dp)
-            // Its end stays in view.
-            .verticalScroll(rememberScrollState(), reverseScrolling = true),
-    )
-}
-
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun Notice(notice: ComposerNotice?) {
     // The last one is still shown while it goes away.
     var shown by remember { mutableStateOf(notice) }
     if (notice != null) shown = notice
-    AnimatedVisibility(
-        visible = notice != null,
-        enter = fadeIn() + expandVertically(),
-        exit = fadeOut() + shrinkVertically(),
-    ) {
-        val current = shown ?: return@AnimatedVisibility
-        val colors = MaterialTheme.colorScheme
-        Surface(
-            modifier = Modifier.padding(bottom = 8.dp),
-            shape = CircleShape,
-            color = if (current.isError) colors.errorContainer else colors.secondaryContainer,
-            contentColor = if (current.isError) colors.onErrorContainer else colors.onSecondaryContainer,
-            shadowElevation = 3.dp,
-        ) {
-            Text(
-                text = current.text,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        }
+    val visible by animateFloatAsState(
+        targetValue = if (notice != null) 1f else 0f,
+        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+        label = "composerNotice",
+    )
+    val isGone by remember { derivedStateOf { visible == 0f } }
+    Box {
+        val current = shown.takeIf { notice != null || !isGone } ?: return@Box
+        Text(
+            text = current.text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (current.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .graphicsLayer { alpha = visible.coerceIn(0f, 1f) },
+        )
     }
 }
 
 /** With one line of text. */
 internal val PILL_HEIGHT = 80.dp
-internal val BUTTON_SIZE = 48.dp
-private val BUTTON_INSET = (PILL_HEIGHT - BUTTON_SIZE) / 2
+
+/** Of the text and of the button in its bar. */
+internal val BUTTON_INSET = 12.dp
 private val TEXT_INSET = 24.dp
 private val TEXT_GAP = 12.dp
-private const val MAX_LINES = 6
+private val NOTICE_GAP = 4.dp
+
+/** That of the button to send, with its inset around it. */
+private val TYPING_CORNER = 28.dp
+
+/** How much narrower the bar gets for each dp it is pushed down. */
+private const val GIVES = 0.002f
+
+/** As long as the drop of the assistant needs to become the bar. */
+private const val ARRIVAL_MS = 520L

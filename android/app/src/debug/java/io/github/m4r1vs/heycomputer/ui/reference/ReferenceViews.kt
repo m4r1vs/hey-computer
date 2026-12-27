@@ -41,6 +41,7 @@ import java.io.IOException
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -497,6 +498,14 @@ internal fun mainViews(): Map<String, MainReference> {
         "thread-dictation" to thread(
             ReferenceBackend(active = emptyList()),
             ReferenceSpeech(partial = "And what if it rains in the"),
+        ),
+        "thread-speaking" to thread(
+            ReferenceBackend(active = emptyList()),
+            SpokenSpeech(MainScope(), "And what if it rains in the morning, is there a bus that gets me there before ten"),
+        ),
+        "thread-speaking-failed" to thread(
+            ReferenceBackend(active = emptyList()),
+            SpokenSpeech(MainScope(), "And what if", "On-device speech recognition is not available on this device."),
         ),
         "thread-mic-error" to thread(
             ReferenceBackend(active = emptyList()),
