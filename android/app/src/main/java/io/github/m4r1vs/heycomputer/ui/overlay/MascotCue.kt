@@ -71,6 +71,10 @@ internal fun staysFor(cue: MascotCue, before: OverlayUiState?): Boolean =
 internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotReaction? = when {
     before == null -> null
 
+    // The question is still there, but the answer got lost.
+    now is OverlayUiState.Streaming && now.isAsking && now.answerError != null && !before.isAsking ->
+        MascotReaction.SORRY
+
     now is OverlayUiState.Streaming && now.isAsking && !before.isAsking -> MascotReaction.PERK_UP
 
     // It got what it was waiting for.
@@ -88,6 +92,7 @@ internal fun reactionTo(now: OverlayUiState, before: OverlayUiState?): MascotRea
 
 internal enum class MascotReaction(val beats: List<Beat>, val isBig: Boolean) {
     NOD(Reactions.Nod, isBig = false),
+    SORRY(Reactions.Sorry, isBig = false),
     PERK_UP(Reactions.PerkUp, isBig = true),
     CHEER(Reactions.Cheer, isBig = true),
 }

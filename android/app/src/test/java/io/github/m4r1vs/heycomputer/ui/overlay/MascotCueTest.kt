@@ -70,6 +70,7 @@ class MascotCueTest {
         assertNull(reactionTo(asking, before = asking))
         assertEquals(MascotReaction.NOD, reactionTo(submitting, before = asking))
         assertNull(reactionTo(thinking, before = submitting))
+        assertEquals(MascotReaction.SORRY, reactionTo(asking.copy(answerError = "Offline"), before = submitting))
         assertNull(reactionTo(asking.copy(isCancelling = true), before = asking))
         assertEquals(MascotReaction.NOD, reactionTo(answered, before = thinking))
     }

@@ -100,6 +100,7 @@ internal class ReferenceBackend(
     private val history: List<HistoryItem> = HISTORY,
     private val feed: Loading = Loading.DONE,
     private val thread: Loading = Loading.DONE,
+    script: String? = null,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow(enrollment)
     override val connectionState = MutableStateFlow(connection)
@@ -112,6 +113,10 @@ internal class ReferenceBackend(
         },
     )
     private var feedsFetched = 0
+    private val question = script?.let { QuestionScript(activeTurn, MainScope(), it).apply { start(RUNNING) } }
+
+    override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
+        question?.answer() ?: failure()
 
     override fun cachedConversation(conversationId: Long): LoadedTurns? =
         if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
@@ -530,6 +535,14 @@ internal fun mainViews(): Map<String, MainReference> {
                 pendingQuestion = question(QuestionKind.OPEN),
             ),
         ),
+        "thread-question-demo" to thread(
+            // Only made when it is asked for: it runs from then on.
+            ReferenceBackend(
+                turns = ANSWERED.take(1),
+                active = emptyList(),
+                script = questionScript.takeIf(String::isNotEmpty),
+            ),
+        ),
         "thread-stopped" to live(
             RUNNING.copy(isStreaming = false, errorMessage = "The live view ended. Refresh to see the answer."),
         ),
@@ -713,13 +726,11 @@ internal val NOTIFICATIONS: Map<String, (TurnNotificationManager) -> Unit> = map
 /**
  * Interactive debug backend for `overlay-orb-demo`: pre-populates the picker with [ACTIVE] and
  * [HISTORY], serves tailored Markdown per conversation (instant after hover prefetch), and streams
- * live progress or questions when attaching to active threads. A new request takes [thinkMs], and [asks]
- * something before its answer.
+ * live progress or questions when attaching to active threads. A new request takes [thinkMs].
  */
 internal class OrbDemoBackend(
     private val scope: CoroutineScope,
     private val thinkMs: Long = 220L,
-    private val asks: Boolean = false,
 ) : HeyComputerBackend by GalleryBackend {
     override val enrollmentState = MutableStateFlow(ENROLLED)
     override val connectionState = MutableStateFlow<WsConnectionState>(
@@ -733,6 +744,16 @@ internal class OrbDemoBackend(
     private val prefetched = HashSet<Long>()
     private var liveJob: Job? = null
     private var nextTurnId = 900L
+    private var question: QuestionScript? = null
+
+    /** What each new request turns into, as in [QuestionScript]; without one it is answered at once. */
+    var script: String? = null
+
+    fun ask(prompt: String, script: String) {
+        liveJob?.cancel()
+        val turn = ActiveTurnSnapshot(turnId = nextTurnId++, conversationId = THREAD, promptText = prompt)
+        question = QuestionScript(activeTurn, scope, script).apply { start(turn) }
+    }
 
     private val turnsByConversation: Map<Long, List<TurnRecord>> = mapOf(
         THREAD to ANSWERED,
@@ -904,6 +925,7 @@ internal class OrbDemoBackend(
     }
 
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
+        question?.let { return it.answer() }
         liveJob?.cancel()
         val current = activeTurn.value ?: return Result.success(Unit)
         val replyText = if (answer.equals("yes", ignoreCase = true)) {
@@ -936,6 +958,8 @@ internal class OrbDemoBackend(
         replyToTurnId: Long?,
         forceNew: Boolean,
     ) {
+        question = null
+        script?.let { return ask(text, it) }
         liveJob?.cancel()
         val turnId = nextTurnId++
         val start = ActiveTurnSnapshot(
@@ -949,13 +973,6 @@ internal class OrbDemoBackend(
         liveJob = scope.launch {
             val full = "Got it — **$text**.\n\nEverything is lined up and ready whenever you want to continue."
             delay(thinkMs)
-            if (asks) {
-                activeTurn.value = start.copy(
-                    progressStatus = "Waiting for your answer",
-                    pendingQuestion = question(QuestionKind.YES_NO),
-                )
-                return@launch
-            }
             for (len in 10..full.length step 12) {
                 activeTurn.value = start.copy(
                     progressStatus = "Writing answer",

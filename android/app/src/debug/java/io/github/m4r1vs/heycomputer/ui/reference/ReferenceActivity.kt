@@ -54,6 +54,7 @@ class ReferenceActivity : ComponentActivity() {
             finish()
             return
         }
+        questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
         setMotion()
         if (name in GREETINGS) {
             setContent {
@@ -90,8 +91,8 @@ private fun ComponentActivity.setMotion() {
 /**
  * The assistant over whatever is on the screen. The names are the keys of [OVERLAYS], plus
  * `"overlay-orb-demo"` for interactive emulator testing of directional orb gestures and the
- * floating conversation picker. For whole flows there, `--es say "…"` is what is spoken whenever it listens,
- * `--ei think 2500` how long an answer takes, and `--ez asks true` lets it ask something first.
+ * floating conversation picker, and `"overlay-question-demo"` for a turn that asks (see [QuestionScript]).
+ * With the extra `say`, that sentence is spoken whenever it listens; `--ei think 2500` is how long an answer takes.
  */
 class OverlayReferenceActivity : ComponentActivity() {
     private var demoController: AssistantOverlayController? = null
@@ -103,8 +104,8 @@ class OverlayReferenceActivity : ComponentActivity() {
         enableEdgeToEdge()
         val name = intent.getStringExtra("view").orEmpty()
         setMotion()
-        if (name == ORB_DEMO_VIEW) {
-            setupOrbDemo()
+        if (name == ORB_DEMO_VIEW || name == QUESTION_DEMO_VIEW) {
+            setupOrbDemo(script = intent.getStringExtra("script"), isAsking = name == QUESTION_DEMO_VIEW)
             prepare()
             return
         }
@@ -147,12 +148,11 @@ class OverlayReferenceActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun setupOrbDemo() {
-        val backend = OrbDemoBackend(
-            scope = lifecycleScope,
-            thinkMs = intent.getIntExtra("think", 220).toLong(),
-            asks = intent.getBooleanExtra("asks", false),
-        )
+    /** With a [script], a request asks back; see [QuestionScript]. When it [isAsking], one runs already. */
+    private fun setupOrbDemo(script: String?, isAsking: Boolean) {
+        val backend = OrbDemoBackend(lifecycleScope, thinkMs = intent.getIntExtra("think", 220).toLong())
+        backend.script = script
+        if (isAsking) backend.ask("And if I take the bike instead, when do I have to leave?", script.orEmpty())
         val speech = intent.getStringExtra("say")?.let { SpokenSpeech(lifecycleScope, it) }
             ?: CalmDemoSpeech(lifecycleScope)
         val haptics = AndroidHapticController(applicationContext) { true }
@@ -248,6 +248,7 @@ class OverlayReferenceActivity : ComponentActivity() {
 
     private companion object {
         const val ORB_DEMO_VIEW = "overlay-orb-demo"
+        const val QUESTION_DEMO_VIEW = "overlay-question-demo"
         const val SEAMLESS_FINISH_DELAY_MS = 210L
     }
 }

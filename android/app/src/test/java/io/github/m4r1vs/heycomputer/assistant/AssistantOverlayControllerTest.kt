@@ -29,6 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -225,6 +226,69 @@ class AssistantOverlayControllerTest {
             assertFalse(updated.isSubmittingAnswer)
         }
     }
+
+    @Test
+    fun failedAnswerKeepsTheQuestionAndTheStep() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val asking = asking("Buy milk?", askedAtMs = 1L)
+        backend.activeTurnFlow.value = asking
+        backend.answerResult = Result.failure(IllegalStateException("Cannot reach the server"))
+        withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            controller.onAnswerQuestion("yes")
+            advanceUntilIdle()
+            // The next step is no reason why it failed, and does not take the reason away.
+            backend.activeTurnFlow.value = asking.copy(progressStatus = "Still waiting")
+            advanceUntilIdle()
+
+            val failed = controller.uiState.value as OverlayUiState.Streaming
+            assertEquals("Cannot reach the server", failed.answerError)
+            assertEquals("Still waiting", failed.progressStatus)
+            assertEquals(asking.pendingQuestion, failed.pendingQuestion)
+            assertFalse(failed.isSubmittingAnswer)
+
+            backend.answerResult = Result.success(Unit)
+            controller.onAnswerQuestion("yes")
+            advanceUntilIdle()
+            val answered = controller.uiState.value as OverlayUiState.Streaming
+            assertNull(answered.answerError)
+            assertNull(answered.pendingQuestion)
+        }
+    }
+
+    @Test
+    fun resultOfAnAnswerDoesNotTouchTheNextQuestion() = runTest {
+        for (result in listOf(Result.success(Unit), Result.failure(IllegalStateException("Too late")))) {
+            val backend = FakeBackend(initialEnrollment = enrolledState())
+            val next = asking("Oat milk?", askedAtMs = 2L)
+            backend.activeTurnFlow.value = asking("Buy milk?", askedAtMs = 1L)
+            withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
+                controller.onSessionShown()
+                advanceUntilIdle()
+                backend.answerResult = result
+                backend.beforeAnswer = {
+                    backend.activeTurnFlow.value = next
+                    delay(1)
+                }
+                controller.onAnswerQuestion("yes")
+                advanceUntilIdle()
+
+                val streaming = controller.uiState.value as OverlayUiState.Streaming
+                assertEquals(next.pendingQuestion, streaming.pendingQuestion)
+                assertNull(streaming.answerError)
+                assertFalse(streaming.isSubmittingAnswer)
+            }
+        }
+    }
+
+    private fun asking(question: String, askedAtMs: Long) = ActiveTurnSnapshot(
+        turnId = 77L,
+        conversationId = 15L,
+        promptText = "shopping",
+        isStreaming = true,
+        pendingQuestion = PendingQuestion(question = question, kind = QuestionKind.YES_NO, askedAtMs = askedAtMs),
+    )
 
     @Test
     fun cancelTurnCallsBackendCancelTurn() = runTest {
@@ -1289,9 +1353,13 @@ class AssistantOverlayControllerTest {
             attachCalls += conversationId
         }
 
+        var answerResult: Result<Unit> = Result.success(Unit)
+        var beforeAnswer: suspend () -> Unit = {}
+
         override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> {
             answerCalls += conversationId to answer
-            return Result.success(Unit)
+            beforeAnswer()
+            return answerResult
         }
 
         override suspend fun cancelTurn(turnId: Long): Result<Unit> {
