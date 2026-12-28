@@ -1,0 +1,26 @@
+{
+  "about": "The text of an action is read in the composer before it is sent, so it is short. White space that only takes room does not count.",
+  "tree": {
+    "children": [
+      {
+        "type": "button",
+        "name": "a",
+        "label": "Ask",
+        "action": {
+          "type": "compose",
+          "text": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "
+        }
+      },
+      {
+        "type": "button",
+        "name": "b",
+        "label": "Ask",
+        "action": {
+          "type": "compose",
+          "text": "One.\n\n\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            Two."
+        }
+      }
+    ]
+  },
+  "reason": "children[0].action.text: 604 characters; at most 600"
+}

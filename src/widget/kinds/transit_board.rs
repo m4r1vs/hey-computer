@@ -3,7 +3,7 @@
 use super::super::data::{Obj, join, line, some};
 use super::super::limits::{LABEL_CHARS, SUBTITLE_CHARS, TEXT_CHARS};
 use super::super::tree::{Icon, Node, Tone};
-use super::{Build, Item, button, icon_button, more, prompt, quoted, shown, status, text};
+use super::{Build, Item, button, icon_button, list, more, prompt, quoted, shown, status, text};
 
 const ROUTES: usize = 20;
 const STOPS: usize = 40;
@@ -120,7 +120,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
     rows.extend(more(hidden));
     if !rows.is_empty() {
-        build.push(Node::List { children: rows });
+        build.push(list(rows));
     }
 
     let refresh = if way.is_empty() {

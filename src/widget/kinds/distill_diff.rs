@@ -28,7 +28,9 @@ use super::super::data::{self, Obj, line, named, para, some, spelled, unseen};
 use super::super::host::{HostAction, MemoryHunk, SkillDraft};
 use super::super::limits::{SUBTITLE_CHARS, TITLE_CHARS};
 use super::super::tree::{DiffLine, DiffOp, Icon, Node};
-use super::{Build, Item, capital, lines, main_button, note, raw, section as part, shown, tidy};
+use super::{
+    Build, Item, capital, lines, list, main_button, note, raw, section as part, shown, tidy,
+};
 
 /// Every line of a memory file at its usual size as a hunk of its own, and
 /// half as many again. Each is one more thing to tick, of which a card has
@@ -185,7 +187,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
                 label: "selected".to_string(),
             });
         }
-        children.push(Node::List { children: rows });
+        children.push(list(rows));
         build.push(part("Changes", children));
     }
 
@@ -251,12 +253,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
                     .push(note(no_room(&[&preview_shown], build.done())));
             }
         }
-        build.push(part(
-            "New skill",
-            vec![Node::List {
-                children: vec![item.node()],
-            }],
-        ));
+        build.push(part("New skill", vec![list(vec![item.node()])]));
     }
 
     if build.done() {

@@ -4,7 +4,8 @@
 //!
 //! Everything is read from a checkout when the command runs, so a change to
 //! the stylesheet shows without a build. The page itself needs nothing: no
-//! file, no network. Its images are drawn placeholders.
+//! file, no network. The scenes of a cover are in it, and any other image is a
+//! drawn placeholder.
 //!
 //! Each combination of colors, theme and width is a frame of its own, because
 //! the theme hangs on a document's root and the width decides the layout.
@@ -12,8 +13,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
 
+use super::tree::Scene;
 use crate::viewer_core::{escape_json_for_inline_script, palette, palette_style};
 
 /// The theme color of a wallpaper, by the names that `--palette` takes. `default`
@@ -86,6 +89,7 @@ impl Gallery {
             "css": read("assets/viewer.css")?,
             "script": read("assets/widgets.js")?,
             "copy": read("assets/copy.json")?,
+            "scenes": scenes(&self.root, &cards)?,
             "cards": cards,
             "frames": frames,
         });
@@ -111,6 +115,27 @@ fn colors(name: &str) -> Result<String> {
     let parsed = palette::parse_palette_json(&raw.to_string())
         .with_context(|| format!("`{name}` is no palette: default, strong, grey or #rrggbb"))?;
     Ok(palette_style(&parsed))
+}
+
+/// The pictures that `cards` name, as the addresses of images.
+fn scenes(root: &Path, cards: &[Value]) -> Result<Map<String, Value>> {
+    let shown = Value::from(cards).to_string();
+    let mut scenes = Map::new();
+    for scene in Scene::ALL {
+        let name = serde_json::to_value(scene)?;
+        let name = name.as_str().context("a scene has a name")?;
+        if !shown.contains(&format!(r#""scene":"{name}""#)) {
+            continue;
+        }
+        let path = root.join("assets/scenes").join(format!("{name}.webp"));
+        let picture = std::fs::read(&path).with_context(|| path.display().to_string())?;
+        let picture = base64::engine::general_purpose::STANDARD.encode(picture);
+        scenes.insert(
+            name.to_string(),
+            format!("data:image/webp;base64,{picture}").into(),
+        );
+    }
+    Ok(scenes)
 }
 
 /// Every fixture that has a tree.
@@ -290,6 +315,17 @@ mod tests {
             assert!(names.contains(&name), "{name}");
         }
         assert_eq!(data["frames"].as_array().unwrap().len(), 3 * 2 * 2);
+    }
+
+    #[test]
+    fn the_page_has_the_scenes_of_its_cards_and_no_others() {
+        let data = data(&gallery(&["weather_days_and_hours"]).page().unwrap());
+        let scenes = data["scenes"].as_object().unwrap();
+        let names: Vec<&str> = scenes.keys().map(String::as_str).collect();
+        assert_eq!(names, ["cloud", "night_cloud", "partly", "rain", "sun"]);
+        for picture in scenes.values() {
+            assert!(picture.as_str().unwrap().starts_with("data:image/webp;"));
+        }
     }
 
     #[test]

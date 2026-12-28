@@ -67,7 +67,7 @@ private extension CardNode {
         case "section": self = .section(title: try raw.textIfAny("title"), children)
         case "row": self = .row(children)
         case "grid": self = .grid(children)
-        case "list": self = .list(children)
+        case "list": self = .list(numbered: try raw.flagIfAny("numbered") ?? false, children)
         case "item":
             self = .item(Item(
                 title: try raw.text("title"),
@@ -79,6 +79,7 @@ private extension CardNode {
                 name: try raw.textIfAny("name"),
                 checked: try raw.flagIfAny("checked"),
                 action: try raw.action(),
+                portion: try raw.present("portion").map(Portion.init),
                 children: children
             ))
         case "disclosure":
@@ -140,8 +141,55 @@ private extension CardNode {
                 name: try raw.text("name"), label: try raw.text("label"), value: try raw.textIfAny("value"),
                 action: try raw.action()
             ))
+        case "cover": self = .cover(try Cover(raw))
+        case "course":
+            let points = try raw.list("points").map(Point.init)
+            self = .course(Course(
+                amountLabel: try raw.textIfAny("amount_label"), extraLabel: try raw.textIfAny("extra_label"),
+                current: try raw.numberIfAny("current", 0...Int(UInt32.max)).flatMap { points.indices.contains($0) ? $0 : nil },
+                points: points
+            ))
+        case "split": self = .split(children)
+        case "stepper":
+            let level = Int(Int32.min)...Int(Int32.max)
+            self = .stepper(Stepper(
+                name: try raw.text("name"), label: try raw.text("label"), value: try raw.number("value", level),
+                min: try raw.number("min", level), max: try raw.number("max", level), texts: try raw.texts("texts")
+            ))
         default: throw Unreadable()
         }
+    }
+}
+
+private extension CardNode.Cover {
+    init(_ raw: AnyCodable) throws {
+        guard raw.objectValue != nil else { throw Unreadable() }
+        self.init(
+            scene: raw.word("scene"), url: try raw.textIfAny("url"), alt: try raw.textIfAny("alt") ?? "",
+            over: try raw.textIfAny("over"), overNote: try raw.textIfAny("over_note"), figure: try raw.textIfAny("figure"),
+            title: try raw.textIfAny("title"), note: try raw.textIfAny("note"),
+            figures: try raw.list("figures").map {
+                CardNode.Figure(label: try $0.text("label"), value: try $0.text("value"), unit: try $0.textIfAny("unit"))
+            }
+        )
+    }
+}
+
+private extension CardNode.Point {
+    init(_ raw: AnyCodable) throws {
+        let degrees = Int(Int32.min)...Int(Int32.max)
+        self.init(
+            label: try raw.text("label"), sky: raw.word("sky"), low: try raw.numberIfAny("low", degrees),
+            high: try raw.numberIfAny("high", degrees), amount: try raw.numberIfAny("amount", 0...Int(UInt32.max)),
+            amountText: try raw.textIfAny("amount_text"), extra: try raw.textIfAny("extra"), tone: raw.word("tone") ?? .neutral,
+            cover: try raw.present("cover").map(CardNode.Cover.init)
+        )
+    }
+}
+
+private extension CardNode.Portion {
+    init(_ raw: AnyCodable) throws {
+        self.init(of: try raw.textIfAny("of"), amounts: try raw.texts("amounts"), units: try raw.texts("units"))
     }
 }
 
@@ -172,6 +220,17 @@ private extension AnyCodable {
         return number
     }
 
+    func numberIfAny(_ key: String, _ range: ClosedRange<Int>) throws -> Int? {
+        try present(key) == nil ? nil : number(key, range)
+    }
+
+    func texts(_ key: String) throws -> [String] {
+        try list(key).map {
+            guard let text = $0.stringValue else { throw Unreadable() }
+            return text
+        }
+    }
+
     func list(_ key: String) throws -> [AnyCodable] {
         guard let raw = present(key) else { return [] }
         guard let list = raw.arrayValue else { throw Unreadable() }
@@ -195,7 +254,7 @@ private extension AnyCodable {
         }
     }
 
-    private func present(_ key: String) -> AnyCodable? {
+    func present(_ key: String) -> AnyCodable? {
         guard let value = self[key], !value.isNull else { return nil }
         return value
     }

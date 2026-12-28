@@ -15,12 +15,25 @@ internal class CardPlan(
     val filled: String?,
     /** Whether the card is about one thing: a picture if there is one, and one part, whose title is the larger one. */
     val isFeature: Boolean,
+    /** Takes the place of the title and the subtitle. */
+    val cover: CardCover? = null,
 )
 
 /** What stands below each other in a card. */
 internal sealed interface CardBlock {
-    /** With a heading of its own, and a [count] at its end. */
-    data class Part(val title: String?, val count: CardNode.Count?, val blocks: List<CardBlock>) : CardBlock
+    /** With a heading of its own, and at its end a [count] or a [stepper]. */
+    data class Part(
+        val title: String?,
+        val count: CardNode.Count?,
+        val blocks: List<CardBlock>,
+        val stepper: CardNode.Stepper? = null,
+    ) : CardBlock
+
+    /** What to do, one after the other. */
+    data class Steps(val steps: List<CardNode.Item>) : CardBlock
+
+    /** The narrow part first, beside each other where there is room, see [splitWidths]. */
+    data class Split(val parts: List<List<CardBlock>>) : CardBlock
 
     /** Rows that belong together and share one outline. */
     data class Rows(val rows: List<CardRow>) : CardBlock
@@ -51,7 +64,11 @@ internal sealed interface CardRow {
         val facts: List<CardNode.Badge>,
         val body: List<CardBlock>,
         val buttons: List<CardNode.Button>,
-    ) : CardRow
+        /** Its place in a list of steps. */
+        val number: Int? = null,
+    ) : CardRow {
+        val title: String get() = if (number == null) item.title else "$number. ${item.title}"
+    }
 
     /** A toggle, a slider or a choice. */
     data class Input(val control: CardNode.Control) : CardRow
@@ -63,8 +80,9 @@ internal sealed interface CardRow {
 internal fun planOf(card: Card): CardPlan {
     val planner = Planner()
     val count = card.children.firstNotNullOfOrNull { it as? CardNode.Count }
-    val blocks = planner.blocks(card.children, skipped = count)
-    return CardPlan(count, blocks, filled = blocks.firstAccent()?.name, isFeature = isFeature(card))
+    val head = card.children.firstOrNull() as? CardNode.Cover
+    val blocks = planner.blocks(card.children, skipped = listOfNotNull(count, head))
+    return CardPlan(count, blocks, filled = blocks.firstAccent()?.name, isFeature = isFeature(card), head?.cover)
 }
 
 private fun isFeature(card: Card): Boolean {
@@ -87,7 +105,9 @@ internal fun CardBlock.isPlaceFor(name: String): Boolean = when (this) {
             is CardRow.Fold -> false
         }
     }
-    is CardBlock.Part, is CardBlock.Cells, is CardBlock.Highlight, is CardBlock.Facts -> false
+    is CardBlock.Part, is CardBlock.Cells, is CardBlock.Highlight, is CardBlock.Facts, is CardBlock.Steps,
+    is CardBlock.Split,
+    -> false
 }
 
 /** Whether [name] has such a place at all. */
@@ -95,6 +115,7 @@ internal fun List<CardBlock>.hasPlaceFor(name: String): Boolean = any { block ->
     block.isPlaceFor(name) || when (block) {
         is CardBlock.Part -> block.blocks.hasPlaceFor(name)
         is CardBlock.Cells -> block.cells.any { it.hasPlaceFor(name) }
+        is CardBlock.Split -> block.parts.any { it.hasPlaceFor(name) }
         is CardBlock.Highlight -> block.row.hasPlaceFor(name)
         is CardBlock.Rows -> block.rows.any {
             when (it) {
@@ -103,7 +124,7 @@ internal fun List<CardBlock>.hasPlaceFor(name: String): Boolean = any { block ->
                 is CardRow.Input -> false
             }
         }
-        is CardBlock.Facts, is CardBlock.Buttons, is CardBlock.Single -> false
+        is CardBlock.Facts, is CardBlock.Buttons, is CardBlock.Single, is CardBlock.Steps -> false
     }
 }
 
@@ -114,8 +135,9 @@ private fun List<CardBlock>.firstAccent(): CardNode.Button? = firstNotNullOfOrNu
         is CardBlock.Buttons -> block.buttons.firstOrNull { it.tone == Tone.ACCENT && it.action != null }
         is CardBlock.Part -> block.blocks.firstAccent()
         is CardBlock.Cells -> block.cells.firstNotNullOfOrNull { it.firstAccent() }
+        is CardBlock.Split -> block.parts.firstNotNullOfOrNull { it.firstAccent() }
         // A button of one row is about that row, not about the card.
-        is CardBlock.Highlight, is CardBlock.Rows, is CardBlock.Facts, is CardBlock.Single -> null
+        is CardBlock.Highlight, is CardBlock.Rows, is CardBlock.Facts, is CardBlock.Single, is CardBlock.Steps -> null
     }
 }
 
@@ -125,8 +147,10 @@ private class Planner {
     fun blocks(
         nodes: List<CardNode>,
         scope: String = "",
-        skipped: CardNode? = null,
+        /** Those that have a place elsewhere. */
+        skipped: List<CardNode> = emptyList(),
         isList: Boolean = false,
+        isNumbered: Boolean = false,
     ): List<CardBlock> {
         val blocks = mutableListOf<CardBlock>()
         // Rows of one parent join, two lists beside each other stay two.
@@ -154,14 +178,15 @@ private class Planner {
             close()
             blocks += CardBlock.Facts(badges)
         }
+        var number = 0
         fun add(node: CardNode) {
-            if (node === skipped) return
+            if (skipped.any { it === node }) return
             when (node) {
                 is CardNode.Item -> if (node.tone == Tone.ACCENT && !isList) {
                     close()
                     blocks += CardBlock.Highlight(entry(node, scope))
                 } else {
-                    open += entry(node, scope)
+                    open += entry(node, scope, number = if (isNumbered) ++number else null)
                 }
                 is CardNode.Toggle, is CardNode.Slider, is CardNode.Choice -> open += CardRow.Input(node)
                 is CardNode.Disclosure -> {
@@ -170,7 +195,11 @@ private class Planner {
                 }
                 is CardNode.Rows -> {
                     close()
-                    blocks += blocks(node.children, scope, isList = true)
+                    if (node.isNumbered && node.children.isNotEmpty() && node.children.all(::isPlainStep)) {
+                        blocks += CardBlock.Steps(node.children.filterIsInstance<CardNode.Item>())
+                    } else {
+                        blocks += blocks(node.children, scope, isList = true, isNumbered = node.isNumbered)
+                    }
                 }
                 is CardNode.Row -> {
                     facts(node.children.filterIsInstance<CardNode.Badge>())
@@ -180,13 +209,28 @@ private class Planner {
                 is CardNode.Section -> {
                     close()
                     val count = node.children.firstNotNullOfOrNull { it as? CardNode.Count }
-                    val inner = blocks(node.children, "$scope${node.title.orEmpty()}/", skipped = count)
-                    blocks += CardBlock.Part(node.title, count, inner)
+                    // Beside a count there is no room for it.
+                    val stepper = if (count != null || node.title.isNullOrEmpty()) {
+                        null
+                    } else {
+                        node.children.firstNotNullOfOrNull { it as? CardNode.Stepper }
+                    }
+                    val inner = blocks(
+                        node.children,
+                        "$scope${node.title.orEmpty()}/",
+                        skipped = listOfNotNull(count, stepper),
+                    )
+                    blocks += CardBlock.Part(node.title, count, inner, stepper)
                 }
                 is CardNode.Grid -> {
                     close()
                     val cells = node.children.map { blocks(listOf(it), scope) }.filter { it.isNotEmpty() }
                     blocks += CardBlock.Cells(cells)
+                }
+                is CardNode.Split -> {
+                    close()
+                    val parts = node.children.map { blocks(listOf(it), scope) }.filter { it.isNotEmpty() }
+                    if (parts.isNotEmpty()) blocks += CardBlock.Split(parts)
                 }
                 is CardNode.Badge -> facts(listOf(node))
                 is CardNode.Button -> buttons(listOf(node), isLine = false)
@@ -194,7 +238,8 @@ private class Planner {
                 // Only a choice has options.
                 is CardNode.Option -> Unit
                 is CardNode.Text, is CardNode.Code, is CardNode.Diff, is CardNode.Progress, is CardNode.Image,
-                is CardNode.Count, is CardNode.Field, CardNode.Divider,
+                is CardNode.Count, is CardNode.Field, is CardNode.Cover, is CardNode.Course, is CardNode.Stepper,
+                CardNode.Divider,
                 -> {
                     close()
                     blocks += CardBlock.Single(node)
@@ -206,7 +251,11 @@ private class Planner {
         return blocks
     }
 
-    private fun entry(item: CardNode.Item, scope: String): CardRow.Entry {
+    /** Only to be read. One with a tick or a link is a row like the others, with its number in front of its title. */
+    private fun isPlainStep(node: CardNode) = node is CardNode.Item && node.name == null && node.url == null &&
+        node.icon == null && node.portion == null && node.tone == Tone.NEUTRAL && node.children.isEmpty()
+
+    private fun entry(item: CardNode.Item, scope: String, number: Int? = null): CardRow.Entry {
         val facts = mutableListOf<CardNode.Badge>()
         val buttons = mutableListOf<CardNode.Button>()
         val rest = mutableListOf<CardNode>()
@@ -221,7 +270,7 @@ private class Planner {
             }
         }
         sort(item.children)
-        return CardRow.Entry(item, facts, blocks(rest, "$scope${item.name ?: item.title}/"), buttons)
+        return CardRow.Entry(item, facts, blocks(rest, "$scope${item.name ?: item.title}/"), buttons, number)
     }
 
     /** By titles and not by position, so that a part stays open when the daemon adds one above it. */
@@ -261,6 +310,68 @@ internal fun CardRoom.columnsFor(cells: Int): Int {
     val least = MIN_CELL_WIDTH * fontScale.coerceAtLeast(1f)
     return ((width + CELL_GAP) / (least + CELL_GAP)).toInt().coerceIn(1, cells.coerceIn(1, 3))
 }
+
+private const val MIN_SPLIT_WIDTH = 500f
+
+/** Of the two parts of a split beside each other. Null if they stand below each other. */
+internal fun CardRoom.splitWidths(): Pair<Float, Float>? {
+    if (width < MIN_SPLIT_WIDTH * fontScale.coerceAtLeast(1f)) return null
+    val gap = if (width < 600f) 28f else 40f
+    val narrow = ((width - gap) * 0.46f).coerceAtMost(300f * fontScale.coerceAtLeast(1f))
+    return narrow to width - gap - narrow
+}
+
+/** Whether the widest text of [stepper] has room beside its [heading]. Otherwise it is below it. */
+internal fun CardRoom.hasStepperAtEnd(heading: String, stepper: CardNode.Stepper): Boolean {
+    val text = stepper.texts.maxOfOrNull(String::length) ?: 0
+    return (heading.length * 9f + text * 7.5f) * fontScale + 130f <= width
+}
+
+internal const val FIGURE_GAP = 16f
+
+/**
+ * How many figures stand beside each other, for all [covers] that can come into the same place, so that nothing below
+ * them moves.
+ */
+internal fun CardRoom.figureColumns(covers: List<CardCover>): Int {
+    val most = covers.maxOfOrNull { it.figures.size } ?: 0
+    if (most == 0) return 1
+    val widths = covers.flatMap { it.figures }.map { it.width }
+    fun fits(columns: Int, width: Float) = width * fontScale <= (this.width - (columns - 1) * FIGURE_GAP) / columns
+    val fit = (most downTo 1).firstOrNull { fits(it, widths.max()) } ?: 1
+    return when {
+        fit >= most -> most
+        // Two and two, not three and one.
+        fit > 1 -> if (most == 4) 2 else fit
+        // A single long one is no reason to put all of them below each other.
+        most > 1 && widths.count { fits(2, it) } >= 2 -> 2
+        else -> 1
+    }
+}
+
+/** The lines in which [figures] stand. One that is too wide for its column has a line for itself. */
+internal fun CardRoom.figureLines(figures: List<Figure>, columns: Int): List<List<Figure>> {
+    val most = (width - (columns - 1) * FIGURE_GAP) / columns
+    val lines = mutableListOf<MutableList<Figure>>()
+    var isOpen = false
+    for (figure in figures) {
+        val isAlone = columns > 1 && figure.width * fontScale > most
+        if (isOpen && !isAlone && lines.last().size < columns) lines.last() += figure else lines += mutableListOf(figure)
+        isOpen = !isAlone
+    }
+    return lines
+}
+
+private val Figure.width: Float
+    get() = maxOf(label.length * 6.8f, value.length * 9f + (unit?.let { it.length + 1 } ?: 0) * 6.8f)
+
+/** Whether an amount that is [amount] wide leaves a title beside it enough room for its words. */
+internal fun CardRoom.hasAmountBeside(amount: Float): Boolean =
+    width - LEADING_ROOM - amount >= LEAST_TITLE * fontScale.coerceAtLeast(1f)
+
+/** The box to tick and the space around it. */
+private const val LEADING_ROOM = 96f
+private const val LEAST_TITLE = 110f
 
 /** Whether [meta] can stand at the end of its row. Otherwise it has a line of its own, or the title would get none. */
 internal fun CardRoom.hasMetaAtEnd(meta: String): Boolean = fits(meta, 0.3f)

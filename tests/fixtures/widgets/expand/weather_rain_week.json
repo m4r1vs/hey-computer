@@ -1,0 +1,449 @@
+{
+  "about": "A week of rain that turns to snow. The first day is today, which the date in now.time says: it is marked and the card's own cover is about it.",
+  "host": {},
+  "input": {
+    "data": {
+      "days": [
+        {
+          "date": "2026-12-28",
+          "gust": 45,
+          "max": 8.4,
+          "min": 6.5,
+          "rain": 10.3,
+          "sky": "rain",
+          "sunrise": "8:37",
+          "sunset": "16:06",
+          "text": "Nass und windig",
+          "wind": 24
+        },
+        {
+          "date": "2026-12-29",
+          "gust": 39,
+          "max": 7.5,
+          "min": 6.4,
+          "rain": 7.3,
+          "sky": "rain",
+          "sunrise": "8:37",
+          "sunset": "16:07",
+          "text": "Regen, am Abend trockener",
+          "wind": 20
+        },
+        {
+          "date": "2026-12-30",
+          "gust": 39,
+          "max": 9.6,
+          "min": 6.7,
+          "rain": 9.7,
+          "sky": "drizzle",
+          "sunrise": "8:37",
+          "sunset": "16:08",
+          "text": "Mildester Tag, immer wieder Niesel",
+          "wind": 20
+        },
+        {
+          "date": "2026-12-31",
+          "gust": 33,
+          "max": 6.8,
+          "min": 4.7,
+          "rain": 4.6,
+          "sky": "cloud",
+          "sunrise": "8:37",
+          "sunset": "16:09",
+          "text": "Kühler, gegen Mitternacht trocken",
+          "wind": 17
+        },
+        {
+          "date": "2027-01-01",
+          "gust": 30,
+          "max": 4.9,
+          "min": 3.3,
+          "rain": 1.2,
+          "sky": "partly",
+          "sunrise": "8:36",
+          "sunset": "16:10",
+          "text": "Freundlich, ein kurzer Schauer",
+          "wind": 15
+        },
+        {
+          "date": "2027-01-02",
+          "gust": 22,
+          "max": 3.3,
+          "min": 0.6,
+          "rain": 2.4,
+          "sky": "sleet",
+          "sunrise": "8:36",
+          "sunset": "16:11",
+          "text": "Erste Flocken im Regen",
+          "wind": 9
+        },
+        {
+          "date": "2027-01-03",
+          "gust": 26,
+          "max": 0.9,
+          "min": -2.8,
+          "rain": 3.1,
+          "sky": "snow",
+          "sunrise": "8:36",
+          "sunset": "16:12",
+          "text": "Schnee, der liegen bleibt",
+          "wind": 11
+        }
+      ],
+      "lang": "de",
+      "now": {
+        "feels": 3.2,
+        "gust": 45,
+        "humidity": 83,
+        "rain": 6.1,
+        "sky": "rain",
+        "sunrise": "08:37",
+        "sunset": "16:06",
+        "temp": 7.1,
+        "text": "Regen bis zum Abend",
+        "time": "2026-12-28T14:20",
+        "wind": 24
+      },
+      "place": "Hamburg"
+    },
+    "kind": "weather",
+    "title": "Wetter in Hamburg"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "7° · Regen bis zum Abend",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Fühlt sich an wie 3°",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "6,1 mm",
+                "title": "Regen noch heute",
+                "type": "item"
+              },
+              {
+                "meta": "24 / 45 km/h",
+                "title": "Wind und Böen",
+                "type": "item"
+              },
+              {
+                "meta": "83 %",
+                "title": "Luftfeuchte",
+                "type": "item"
+              },
+              {
+                "meta": "8:37–16:06",
+                "title": "Sonne",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "7°",
+        "figures": [
+          {
+            "label": "Regen noch heute",
+            "unit": "mm",
+            "value": "6,1"
+          },
+          {
+            "label": "Wind und Böen",
+            "unit": "km/h",
+            "value": "24 / 45"
+          },
+          {
+            "label": "Luftfeuchte",
+            "unit": "%",
+            "value": "83"
+          },
+          {
+            "label": "Sonne",
+            "value": "8:37–16:06"
+          }
+        ],
+        "note": "Fühlt sich an wie 3°",
+        "over": "Hamburg",
+        "over_note": "Jetzt, 14:20 Uhr",
+        "scene": "rain",
+        "title": "Regen bis zum Abend",
+        "type": "cover"
+      },
+      {
+        "amount_label": "Niederschlag in mm",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "6,5° bis 8,4°",
+                "subtitle": "Nass und windig · Regen 10,3 mm · Wind und Böen 24 / 45 km/h · Sonne 8:37–16:06",
+                "title": "Heute",
+                "type": "item"
+              },
+              {
+                "meta": "6,4° bis 7,5°",
+                "subtitle": "Regen, am Abend trockener · Regen 7,3 mm · Wind und Böen 20 / 39 km/h · Sonne 8:37–16:07",
+                "title": "Di",
+                "type": "item"
+              },
+              {
+                "meta": "6,7° bis 9,6°",
+                "subtitle": "Mildester Tag, immer wieder Niesel · Regen 9,7 mm · Wind und Böen 20 / 39 km/h · Sonne 8:37–16:08",
+                "title": "Mi",
+                "type": "item"
+              },
+              {
+                "meta": "4,7° bis 6,8°",
+                "subtitle": "Kühler, gegen Mitternacht trocken · Regen 4,6 mm · Wind und Böen 17 / 33 km/h · Sonne 8:37–16:09",
+                "title": "Do",
+                "type": "item"
+              },
+              {
+                "meta": "3,3° bis 4,9°",
+                "subtitle": "Freundlich, ein kurzer Schauer · Regen 1,2 mm · Wind und Böen 15 / 30 km/h · Sonne 8:36–16:10",
+                "title": "Fr",
+                "type": "item"
+              },
+              {
+                "meta": "0,6° bis 3,3°",
+                "subtitle": "Erste Flocken im Regen · Niederschlag 2,4 mm · Wind und Böen 9 / 22 km/h · Sonne 8:36–16:11",
+                "title": "Sa",
+                "type": "item"
+              },
+              {
+                "meta": "−2,8° bis 0,9°",
+                "subtitle": "Schnee, der liegen bleibt · Niederschlag 3,1 mm · Wind und Böen 11 / 26 km/h · Sonne 8:36–16:12",
+                "title": "So",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Böen in km/h",
+        "points": [
+          {
+            "amount": 1000,
+            "amount_text": "10,3",
+            "extra": "45",
+            "high": 8,
+            "label": "Heute",
+            "low": 7,
+            "sky": "rain"
+          },
+          {
+            "amount": 709,
+            "amount_text": "7,3",
+            "cover": {
+              "figure": "8°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "7,3"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "20 / 39"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:37–16:07"
+                }
+              ],
+              "note": "Tiefstwert 6,4°",
+              "over": "Hamburg",
+              "over_note": "Dienstag, 29. Dezember",
+              "scene": "rain",
+              "title": "Regen, am Abend trockener"
+            },
+            "extra": "39",
+            "high": 8,
+            "label": "Di",
+            "low": 6,
+            "sky": "rain"
+          },
+          {
+            "amount": 942,
+            "amount_text": "9,7",
+            "cover": {
+              "figure": "10°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "9,7"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "20 / 39"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:37–16:08"
+                }
+              ],
+              "note": "Tiefstwert 6,7°",
+              "over": "Hamburg",
+              "over_note": "Mittwoch, 30. Dezember",
+              "scene": "rain",
+              "title": "Mildester Tag, immer wieder Niesel"
+            },
+            "extra": "39",
+            "high": 10,
+            "label": "Mi",
+            "low": 7,
+            "sky": "drizzle"
+          },
+          {
+            "amount": 447,
+            "amount_text": "4,6",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "4,6"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "17 / 33"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:37–16:09"
+                }
+              ],
+              "note": "Tiefstwert 4,7°",
+              "over": "Hamburg",
+              "over_note": "Donnerstag, 31. Dezember",
+              "scene": "cloud",
+              "title": "Kühler, gegen Mitternacht trocken"
+            },
+            "extra": "33",
+            "high": 7,
+            "label": "Do",
+            "low": 5,
+            "sky": "cloud"
+          },
+          {
+            "amount": 117,
+            "amount_text": "1,2",
+            "cover": {
+              "figure": "5°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "1,2"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "15 / 30"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:36–16:10"
+                }
+              ],
+              "note": "Tiefstwert 3,3°",
+              "over": "Hamburg",
+              "over_note": "Freitag, 1. Januar",
+              "scene": "partly",
+              "title": "Freundlich, ein kurzer Schauer"
+            },
+            "extra": "30",
+            "high": 5,
+            "label": "Fr",
+            "low": 3,
+            "sky": "partly"
+          },
+          {
+            "amount": 233,
+            "amount_text": "2,4",
+            "cover": {
+              "figure": "3°",
+              "figures": [
+                {
+                  "label": "Niederschlag",
+                  "unit": "mm",
+                  "value": "2,4"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "9 / 22"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:36–16:11"
+                }
+              ],
+              "note": "Tiefstwert 0,6°",
+              "over": "Hamburg",
+              "over_note": "Samstag, 2. Januar",
+              "scene": "snow",
+              "title": "Erste Flocken im Regen"
+            },
+            "extra": "22",
+            "high": 3,
+            "label": "Sa",
+            "low": 1,
+            "sky": "sleet"
+          },
+          {
+            "amount": 301,
+            "amount_text": "3,1",
+            "cover": {
+              "figure": "1°",
+              "figures": [
+                {
+                  "label": "Niederschlag",
+                  "unit": "mm",
+                  "value": "3,1"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "11 / 26"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:36–16:12"
+                }
+              ],
+              "note": "Tiefstwert −2,8°",
+              "over": "Hamburg",
+              "over_note": "Sonntag, 3. Januar",
+              "scene": "snow",
+              "title": "Schnee, der liegen bleibt"
+            },
+            "extra": "26",
+            "high": 1,
+            "label": "So",
+            "low": -3,
+            "sky": "snow"
+          }
+        ],
+        "type": "course"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Jetzt, 14:20 Uhr",
+    "title": "Wetter in Hamburg"
+  }
+}

@@ -1,11 +1,13 @@
 package io.github.m4r1vs.heycomputer.ui.card
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -21,10 +23,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -54,12 +58,18 @@ import io.github.m4r1vs.heycomputer.widget.CardNotice
 import io.github.m4r1vs.heycomputer.widget.CardRoom
 import io.github.m4r1vs.heycomputer.widget.CardRow
 import io.github.m4r1vs.heycomputer.widget.CardState
+import io.github.m4r1vs.heycomputer.widget.ChosenPoint
+import io.github.m4r1vs.heycomputer.widget.chosenPointOf
+import io.github.m4r1vs.heycomputer.widget.saved
 import io.github.m4r1vs.heycomputer.widget.ROW_PADDING
 import io.github.m4r1vs.heycomputer.widget.TextRole
 import io.github.m4r1vs.heycomputer.widget.columnsFor
+import io.github.m4r1vs.heycomputer.widget.coursesOf
+import io.github.m4r1vs.heycomputer.widget.coverOf
 import io.github.m4r1vs.heycomputer.widget.hasButton
 import io.github.m4r1vs.heycomputer.widget.hasLaterActions
 import io.github.m4r1vs.heycomputer.widget.hasPlaceFor
+import io.github.m4r1vs.heycomputer.widget.hasStepperAtEnd
 import io.github.m4r1vs.heycomputer.widget.isPlaceFor
 import io.github.m4r1vs.heycomputer.widget.planOf
 import io.github.m4r1vs.heycomputer.widget.shownStateOf
@@ -102,34 +112,57 @@ internal fun CardContent(
         )
     }
     LaunchedEffect(key, card, inputs) { inputs.onCard(key, card) }
+    val chosen = rememberSaveable(card, stateSaver = remember(card) { choiceSaver(card) }) { mutableStateOf(null) }
+    val choice = remember(card, chosen) { CourseChoice(coursesOf(card), chosen) }
     val fontScale = LocalDensity.current.fontScale
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val room = CardRoom(maxWidth.value, fontScale)
         CompositionLocalProvider(LocalCard provides session, LocalCardRoom provides room) {
-            Column(verticalArrangement = Arrangement.spacedBy(BLOCK_GAP)) {
-                if (plan.isFeature) {
-                    Feature(card.title, plan.blocks, isDone = isDone)
-                } else {
-                    val style = MaterialTheme.typography.titleLarge
-                    CardHeading(card.title, card.subtitle, plan.count, style, isDone = isDone)
-                }
-                if (shown == CardState.REPLACED) {
-                    StateLine(Icons.Rounded.History, SharedCopy.shared.card.superseded)
-                }
-                if (!plan.isFeature) CardBlocks(plan.blocks)
-                // Of something that the card does not have any more.
-                if (notice != null && !plan.blocks.hasPlaceFor(notice.control)) NoticeText(notice)
-                if (remember(card, state, abilities) { hasLaterActions(card, state, abilities) }) {
-                    Text(
-                        NOT_YET,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            // To measure the amounts, the room has to be known.
+            CompositionLocalProvider(
+                LocalCourseChoice provides choice,
+                LocalAmountWidth provides amountWidthOf(card),
+                LocalWordInset provides if (plan.cover == null) 0.dp else WORD_INSET,
+            ) {
+                val inset = Modifier.padding(start = LocalWordInset.current)
+                Column(verticalArrangement = Arrangement.spacedBy(BLOCK_GAP)) {
+                    if (plan.cover != null) {
+                        val covers = remember(plan, choice) {
+                            listOf(plan.cover) + choice.courses.flatMap { it.points }.mapNotNull { it.cover }
+                        }
+                        CoverView(coverOf(plan, choice.courses, choice.chosen) ?: plan.cover, covers)
+                        if (isDone) StateLine(Icons.Rounded.Check, SharedCopy.shared.card.done, inset)
+                    } else if (plan.isFeature) {
+                        Feature(card.title, plan.blocks, isDone = isDone)
+                    } else {
+                        val style = MaterialTheme.typography.titleLarge
+                        CardHeading(card.title, card.subtitle, plan.count, style, isDone = isDone)
+                    }
+                    if (shown == CardState.REPLACED) {
+                        StateLine(Icons.Rounded.History, SharedCopy.shared.card.superseded, inset)
+                    }
+                    if (!plan.isFeature) CardBlocks(plan.blocks)
+                    // Of something that the card does not have any more.
+                    if (notice != null && !plan.blocks.hasPlaceFor(notice.control)) NoticeText(notice)
+                    if (remember(card, state, abilities) { hasLaterActions(card, state, abilities) }) {
+                        Text(
+                            NOT_YET,
+                            inset,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+private fun choiceSaver(card: Card) =
+    Saver<ChosenPoint?, List<Int>>(save = { it?.saved(card) }, restore = { chosenPointOf(it, card) })
+
+/** Where words without a container begin. */
+internal val LocalWordInset = compositionLocalOf { 0.dp }
 
 /** Comes into view once, as it can appear below the edge or behind the input bar. */
 @Composable
@@ -159,7 +192,7 @@ private const val NOT_YET = "Some of this needs a newer server."
 internal val BLOCK_GAP = 12.dp
 
 /** Between a part and what stands above it, on top of [BLOCK_GAP]. */
-private val PART_GAP = 20.dp
+internal val PART_GAP = 20.dp
 
 /** The picture, what kind of card it is in a small line, and then what it is about. */
 @Composable
@@ -257,30 +290,72 @@ internal fun CountText(count: CardNode.Count, modifier: Modifier = Modifier) {
 
 /** Below each other, in a column that keeps [BLOCK_GAP] between them. */
 @Composable
-internal fun CardBlocks(blocks: List<CardBlock>, isInRow: Boolean = false) {
+internal fun CardBlocks(blocks: List<CardBlock>, isInRow: Boolean = false, isInPart: Boolean = false) {
     val notice = LocalCard.current.notice
+    val inset = if (isInRow) 0.dp else LocalWordInset.current
     for (block in blocks) {
         when (block) {
             is CardBlock.Part -> Column(
-                Modifier.padding(top = if (isInRow || block === blocks.first()) 0.dp else PART_GAP),
-                Arrangement.spacedBy(BLOCK_GAP),
+                Modifier.padding(
+                    top = when {
+                        isInRow || block === blocks.first() -> 0.dp
+                        isInPart -> 8.dp
+                        else -> PART_GAP
+                    },
+                ),
+                Arrangement.spacedBy(if (isInPart) 8.dp else BLOCK_GAP),
             ) {
-                if (block.title != null || block.count != null) {
-                    val type = MaterialTheme.typography
-                    val style = if (isInRow) type.titleSmall else type.titleMediumEmphasized
-                    CardHeading(block.title.orEmpty(), null, block.count, style)
-                }
-                CardBlocks(block.blocks, isInRow)
+                PartHeading(block, isInRow, isInPart)
+                CardBlocks(block.blocks, isInRow, isInPart = true)
+            }
+            is CardBlock.Steps -> StepsView(block.steps, isInRow)
+            is CardBlock.Split -> Box(Modifier.padding(vertical = if (isInRow) 0.dp else 12.dp)) {
+                SplitView(block.parts, isInRow)
             }
             is CardBlock.Cells -> CardCells(block.cells, isInRow)
             is CardBlock.Highlight -> if (block.isStatement) CardHighlight(block.row) else HighlightRow(block.row)
             is CardBlock.Rows -> CardRows(block.rows, isInRow)
-            is CardBlock.Facts -> CardFacts(block.badges)
+            is CardBlock.Facts -> Box(Modifier.padding(horizontal = inset)) { CardFacts(block.badges) }
             is CardBlock.Buttons -> CardButtons(block.buttons, isSmall = isInRow)
-            is CardBlock.Single -> CardPiece(block.node, isInRow)
+            is CardBlock.Single -> Box(Modifier.padding(horizontal = if (block.node.isWords) inset else 0.dp)) {
+                CardPiece(block.node, isInRow)
+            }
         }
         // Near what was pressed. The end of a long card is out of sight.
         if (notice != null && block.isPlaceFor(notice.control)) NoticeText(notice)
+    }
+}
+
+/** It stands on the card itself, and not in a container of its own. */
+private val CardNode.isWords: Boolean
+    get() = this is CardNode.Text || this is CardNode.Count || this is CardNode.Progress || this is CardNode.Stepper
+
+@Composable
+private fun PartHeading(part: CardBlock.Part, isInRow: Boolean, isInPart: Boolean) {
+    if (part.title == null && part.count == null) return
+    val type = MaterialTheme.typography
+    val style = if (isInRow || isInPart) type.titleSmall else type.titleMediumEmphasized
+    val title = part.title.orEmpty()
+    val color = if (isInPart && !isInRow) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+    val inset = Modifier.padding(start = if (isInRow) 0.dp else LocalWordInset.current)
+    val heading = @Composable { modifier: Modifier ->
+        Box(modifier.heightIn(min = if (isInPart) 0.dp else LocalHeadingHeight.current), Alignment.CenterStart) {
+            CardHeading(title, null, part.count, style, color = color)
+        }
+    }
+    val stepper = part.stepper
+    if (stepper == null) {
+        heading(inset)
+    } else if (LocalCardRoom.current.hasStepperAtEnd(title, stepper)) {
+        Row(inset, verticalAlignment = Alignment.CenterVertically) {
+            heading(Modifier.weight(1f))
+            StepperView(stepper)
+        }
+    } else {
+        Column(inset, Arrangement.spacedBy(8.dp)) {
+            heading(Modifier)
+            StepperView(stepper)
+        }
     }
 }
 

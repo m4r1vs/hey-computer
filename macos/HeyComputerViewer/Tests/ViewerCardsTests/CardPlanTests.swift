@@ -57,6 +57,41 @@ final class CardPlanTests: XCTestCase {
         XCTAssertEqual(CardPlan(card(text, image)).blocks.count, 2)
     }
 
+    func testACoverIsTheTitleOnlyInFront() {
+        let cover: AnyCodable = ["type": "cover", "title": "Rain"], count: AnyCodable = ["type": "count", "of": "a", "label": "b"]
+        XCTAssertTrue(CardPlan(card(cover, count)).hasCover)
+        XCTAssertEqual(CardPlan(card(cover, count)).blocks.count, 1, "a count has no title to stand beside")
+        XCTAssertNil(CardPlan(card(cover, count)).count)
+        XCTAssertFalse(CardPlan(card(count, cover)).hasCover)
+        XCTAssertEqual(CardPlan(card(count, cover)).blocks.count, 1)
+    }
+
+    /// A value that is missing is no 0, and no line leads over it.
+    func testWhatIsMissingIsAGap() throws {
+        XCTAssertEqual(runs([nil, 1, 2, nil, 0, nil]), [1..<3, 4..<5])
+        XCTAssertEqual(runs([Int?.none, nil]), [])
+        func degrees(_ points: [(Int?, Int?)]) -> Degrees? {
+            Degrees(CardNode.Course(points: points.map { CardNode.Point(label: "", low: $0, high: $1) }))
+        }
+        XCTAssertNil(degrees([(nil, nil)]))
+        XCTAssertEqual(degrees([(nil, 20), (nil, nil), (nil, 10)]).map { [$0.least, $0.most] }, [10, 20])
+        XCTAssertEqual(degrees([(nil, 20), (nil, nil)])?.isRange, false)
+        XCTAssertEqual(degrees([(3, 20), (nil, 21)])?.isRange, true)
+        // One degree is no great change.
+        let still = try XCTUnwrap(degrees([(7, 8)]))
+        XCTAssertLessThan(still.part(7) - still.part(8), 0.25)
+    }
+
+    /// On a narrow card not every hour has its words, but the chosen one always does.
+    func testTheMarkedHourHasItsWords() {
+        for marked in 0..<12 {
+            let columns = Columns(count: 12, width: 316, marked: marked)
+            let shown = (0..<12).filter(columns.hasWords)
+            XCTAssertTrue(shown.contains(marked))
+            XCTAssertTrue(zip(shown, shown.dropFirst()).allSatisfy { $1 - $0 >= columns.step }, "\(shown)")
+        }
+    }
+
     func testNoTileIsLeftAlone() {
         for (count, most, expected) in [(1, 4, 1), (2, 4, 2), (3, 4, 3), (3, 2, 1), (4, 3, 2), (5, 4, 3), (7, 3, 1), (6, 4, 4)] {
             XCTAssertEqual(Tiles.perLine(count, most: most), expected, "\(count) with room for \(most)")
@@ -176,7 +211,7 @@ final class CardPlanTests: XCTestCase {
                 var nodes: [CardNode] = []
                 card.walk { node in
                     switch node {
-                    case .section, .row, .grid, .list, .option, .unknown, .disclosure: break
+                    case .section, .row, .grid, .split, .list, .option, .unknown, .disclosure: break
                     case .item(var item):
                         item.children = []
                         nodes.append(.item(item))
@@ -190,7 +225,8 @@ final class CardPlanTests: XCTestCase {
                         + (headline.note.map { [.text($0, role: .note, tone: .neutral)] } ?? [])
                 } ?? []
                 let hero: [CardNode] = plan.hero.map { [.image(url: $0.url, alt: $0.alt, aspect: .wide)] } ?? []
-                let placed = hero + headline + (plan.count.map { [.count($0)] } ?? []) + placed(plan.blocks)
+                let cover: [CardNode] = plan.hasCover ? card.cover.map { [.cover($0)] } ?? [] : []
+                let placed = cover + hero + headline + (plan.count.map { [.count($0)] } ?? []) + placed(plan.blocks)
                 XCTAssertEqual(placed.map { "\($0)" }.sorted(), nodes.map { "\($0)" }.sorted(), file.lastPathComponent)
             }
         }
@@ -200,7 +236,7 @@ final class CardPlanTests: XCTestCase {
         blocks.flatMap { block -> [CardNode] in
             switch block {
             case .part(_, let count, let blocks): (count.map { [.count($0)] } ?? []) + placed(blocks)
-            case .rows(let rows):
+            case .rows(let rows), .steps(let rows):
                 rows.flatMap { row -> [CardNode] in
                     switch row {
                     case .entry(var item, let facts, let body, let buttons):
@@ -210,7 +246,7 @@ final class CardPlanTests: XCTestCase {
                     case .fold(_, _, _, let blocks): placed(blocks)
                     }
                 }
-            case .cells(let cells): cells.flatMap(placed)
+            case .cells(let cells), .split(let cells): cells.flatMap(placed)
             case .highlight(let item, let blocks): [.item(item)] + placed(blocks)
             case .facts(let badges): badges.map(CardNode.badge)
             case .buttons(let buttons): buttons.map(CardNode.button)

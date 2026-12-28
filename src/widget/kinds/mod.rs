@@ -12,7 +12,8 @@
 //! be acted on as it is shown, cut or not.
 //!
 //! A row of the data that is not an object is no row: it is not shown, not
-//! counted and in no action.
+//! counted and in no action. Only `recipe` reads text as a row, where it is
+//! clear what it says.
 //!
 //! Names are positional: `task.3` is the fourth of the data's `tasks`, also
 //! when an earlier one is not shown. A name therefore means the same row for
@@ -25,20 +26,29 @@ pub(super) mod day_plan;
 mod dev_triage;
 pub(super) mod distill_diff;
 mod hue_rooms;
+mod recipe;
 pub mod tasks_journal;
 mod transit_board;
+mod weather;
+mod words;
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::data::Obj;
+use super::data::{Obj, join, line, some};
 use super::host::HostAction;
 use super::limits;
-use super::tree::{Action, Card, CardState, Icon, Node, Run, TextRole, Token, Tone};
+use super::reading::{Notes, Row};
+use super::tree::{
+    Action, Card, CardState, Figure, Icon, Node, Portion, Run, TextRole, Token, Tone,
+};
+use super::validate::Rejection;
 
 /// What a kind builds into.
 pub(super) struct Build {
+    /// What the card is called, for a kind that shows it in a cover.
+    pub title: String,
     pub subtitle: Option<String>,
     pub group: Option<String>,
     /// As it is stored. A kind whose data says that the card is done with
@@ -89,6 +99,7 @@ impl Build {
 /// The card of a built-in kind, or `None` if `kind` is none.
 pub(super) fn build(
     kind: &str,
+    title: &str,
     data: &Value,
     state: CardState,
 ) -> Option<(Card, BTreeMap<String, HostAction>)> {
@@ -101,9 +112,12 @@ pub(super) fn build(
         "distill_diff" => distill_diff::fill,
         "day_plan" => day_plan::fill,
         "album_of_the_day" => album_of_the_day::fill,
+        "weather" => weather::fill,
+        "recipe" => recipe::fill,
         _ => return None,
     };
     let mut build = Build {
+        title: line(title, limits::TITLE_CHARS),
         subtitle: None,
         group: None,
         state,
@@ -126,6 +140,24 @@ pub(super) fn build(
     Some((card, build.host))
 }
 
+/// See [`super::sky_words`].
+pub(super) fn sky_words() -> String {
+    let words: Vec<&str> = weather::SKIES.iter().map(|(word, _)| *word).collect();
+    words.join(", ")
+}
+
+/// See [`super::check_data`].
+pub(super) fn check(kind: &str, data: &Value) -> Result<(), Rejection> {
+    let notes = Notes::default();
+    let top = Row::top(Obj::of(data), &notes);
+    match kind {
+        "weather" => weather::check(&top),
+        "recipe" => recipe::check(&top),
+        _ => {}
+    }
+    notes.result()
+}
+
 /// The rows of `list` that a card shows, each with its place in the data,
 /// and how many it leaves out.
 pub(super) fn shown(list: &[Value], most: usize) -> (impl Iterator<Item = (usize, &Value)>, usize) {
@@ -142,6 +174,14 @@ pub(super) fn shown(list: &[Value], most: usize) -> (impl Iterator<Item = (usize
 /// Says that rows were left out. Nothing acts on those.
 pub(super) fn more(hidden: usize) -> Option<Node> {
     (hidden > 0).then(|| note(format!("+{hidden} more not shown")))
+}
+
+/// Rows below each other.
+pub(super) fn list(children: Vec<Node>) -> Node {
+    Node::List {
+        numbered: false,
+        children,
+    }
 }
 
 pub(super) fn text(text: impl Into<String>) -> Node {
@@ -272,6 +312,7 @@ pub(super) struct Item {
     pub url: Option<String>,
     pub name: Option<String>,
     pub checked: Option<bool>,
+    pub portion: Option<Portion>,
     pub action: Option<Action>,
     pub children: Vec<Node>,
 }
@@ -301,10 +342,121 @@ impl Item {
             url: self.url,
             name: self.name,
             checked: self.checked,
+            portion: self.portion,
             action: self.action,
             children: self.children,
         }
     }
+}
+
+/// The first `most` figures that the data names itself.
+fn facts(data: &Row<'_>, most: usize, lang: words::Lang) -> Vec<Figure> {
+    let like = "{\"label\", \"value\", \"unit\"?}";
+    let (rows, _) = data.rows("facts", most, false, like);
+    rows.into_iter()
+        .filter_map(|fact| {
+            let value = match fact.obj.get("value") {
+                // With the decimal sign of the language.
+                Some(Value::Number(_)) => lang.decimal(fact.obj.num("value")?, 2),
+                _ => fact.line(&["value"], limits::LABEL_CHARS),
+            };
+            let label = fact.line(&["label"], limits::LABEL_CHARS);
+            if label.is_empty() || value.is_empty() {
+                fact.problem("", "needs \"label\" and \"value\"");
+                return None;
+            }
+            Some(Figure {
+                label,
+                value,
+                unit: some(fact.line(&["unit"], limits::LABEL_CHARS)),
+            })
+        })
+        .collect()
+}
+
+/// What the figures that `weather` makes itself are called by others.
+const SAME: &[&[&str]] = &[
+    &[
+        "regen",
+        "regenmenge",
+        "niederschlag",
+        "niederschlagsmenge",
+        "rain",
+        "rainfall",
+        "precipitation",
+    ],
+    &[
+        "regenrisiko",
+        "regenwahrscheinlichkeit",
+        "niederschlagswahrscheinlichkeit",
+        "chance of rain",
+        "rain chance",
+        "precipitation probability",
+    ],
+    &["wind", "windgeschwindigkeit", "wind speed"],
+    &["böen", "windböen", "gusts", "wind gusts"],
+    &[
+        "luftfeuchte",
+        "luftfeuchtigkeit",
+        "humidity",
+        "relative humidity",
+    ],
+    &["gefühlt", "gefühlte temperatur", "feels like"],
+];
+
+/// Whether one of `figures` says the same as a fact, be it rounded or one of
+/// two: `Gusts max. 42.6 km/h` beside `Wind and gusts 20 / 43 km/h`. Number,
+/// unit and meaning have to be the same. In doubt it is said twice.
+pub(super) fn repeats(figures: &[Figure], label: &str, value: &str, unit: &str) -> bool {
+    let meaning = |label: &str| {
+        let label = label.trim().to_lowercase();
+        let label = ["max.", "max", "maximal"]
+            .iter()
+            .find_map(|word| label.strip_suffix(word))
+            .unwrap_or(&label)
+            .trim_end();
+        SAME.iter().position(|names| names.contains(&label))
+    };
+    let Some(means) = meaning(label) else {
+        return false;
+    };
+    let read = |text: &str| text.trim().replace(',', ".").parse::<f64>().ok();
+    let Some(value) = read(value) else {
+        return false;
+    };
+    let two = [words::WIND_AND_GUSTS.0, words::WIND_AND_GUSTS.1];
+    figures
+        .iter()
+        .filter(|figure| figure.unit.as_deref().unwrap_or_default() == unit)
+        .filter_map(|figure| match two.contains(&figure.label.as_str()) {
+            // Of the two the one that is meant.
+            true => {
+                let (wind, gusts) = figure.value.split_once('/')?;
+                match means {
+                    means if Some(means) == meaning("wind") => read(wind),
+                    means if Some(means) == meaning("gusts") => read(gusts),
+                    _ => None,
+                }
+            }
+            false => read(&figure.value).filter(|_| meaning(&figure.label) == Some(means)),
+        })
+        .any(|shown| shown == value || (shown != 0.0 && shown == value.round()))
+}
+
+/// Figures as rows, for a host that has no cover.
+fn plain_figures(figures: &[Figure]) -> Vec<Node> {
+    figures
+        .iter()
+        .map(|figure| {
+            let unit = figure.unit.as_deref().unwrap_or_default();
+            Item {
+                meta: join(&[&figure.value, unit], " ")
+                    .map(|text| line(&text, limits::LABEL_CHARS)),
+                ..Item::titled(figure.label.clone())
+            }
+            .node()
+        })
+        .collect()
 }
 
 /// Code with the line ends it has in a card, and without the one that only

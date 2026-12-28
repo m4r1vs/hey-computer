@@ -185,8 +185,16 @@ public final class CardInput {
         }
     }
 
+    private struct Chosen: Equatable {
+        /// All of it: a newer card can have another one in its place.
+        var course: CardNode.Course
+        var point: Int
+    }
+
     private var edits: [String: Edit] = [:]
     private var folds: [String: Bool] = [:]
+    /// The point whose cover is on the card, if that is not the card's own.
+    private var chosen: Chosen?
     /// What the daemon has taken last. A change that it refuses goes back to this.
     @ObservationIgnored private var taken: [String: Edit] = [:]
     /// What messages have said about an input. The last one counts, and one that does
@@ -327,6 +335,33 @@ public final class CardInput {
 
     public func setOpen(_ fold: String, _ isOpen: Bool) { folds[fold] = isOpen }
 
+    /// The one that is marked. Of all courses of a card only one has it.
+    public func marked(in course: CardNode.Course, of card: Card) -> Int? {
+        guard let chosen = chosen(in: card) else { return course.current }
+        return chosen.course == course ? chosen.point : nil
+    }
+
+    /// The point that is marked, or that the card's own cover is about, gives that one back. This is
+    /// no change of the card, so nobody is told.
+    public func choose(_ point: Int, in course: CardNode.Course, of card: Card) {
+        let isBack = point == course.current || marked(in: course, of: card) == point
+        guard card.cover != nil, isBack || course.points[point].cover != nil else { return }
+        chosen = isBack ? nil : Chosen(course: course, point: point)
+    }
+
+    /// That of the card, or of the point that is chosen.
+    public func cover(of card: Card) -> CardNode.Cover? {
+        guard let own = card.cover else { return nil }
+        return chosen(in: card).flatMap { $0.course.points[$0.point].cover } ?? own
+    }
+
+    private func chosen(in card: Card) -> Chosen? {
+        guard let chosen else { return nil }
+        var isThere = false
+        card.walk { if case .course(let course) = $0, course == chosen.course { isThere = true } }
+        return isThere ? chosen : nil
+    }
+
     // MARK: What a message says
 
     /// A line for each input that differs from the card. It goes into the composer,
@@ -374,6 +409,7 @@ public final class CardInput {
         case (.item(let item), .tick(let isOn)): "\(isOn ? "✓" : "✗") \(item.title)"
         case (.toggle(let toggle), .tick(let isOn)): "\(isOn ? "✓" : "✗") \(toggle.label)"
         case (.slider(let slider), .level(let level)): "\(slider.label): \(slider.text(level))"
+        case (.stepper(let stepper), .level(let level)): "\(stepper.label): \(stepper.text(level))"
         case (.choice(let choice), .text(let text)):
             "\(choice.label): \(choice.options.first { .text($0.value) == value }?.label ?? text)"
         case (.field(let field), .text(let text)): "\(field.label): \(text)"

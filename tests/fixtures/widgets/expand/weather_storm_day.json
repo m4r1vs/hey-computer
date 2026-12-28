@@ -1,0 +1,640 @@
+{
+  "about": "A storm with a warning: gusts from 75 km/h on are marked as bad.",
+  "host": {},
+  "input": {
+    "data": {
+      "facts": [
+        {
+          "label": "Böen bis",
+          "unit": "km/h",
+          "value": 112
+        },
+        {
+          "label": "Regen heute",
+          "unit": "mm",
+          "value": 24.2
+        },
+        {
+          "label": "Luftdruck",
+          "unit": "hPa",
+          "value": 986
+        },
+        {
+          "label": "Ruhiger",
+          "unit": "Uhr",
+          "value": "ab 22"
+        }
+      ],
+      "hours": [
+        {
+          "gust": 62,
+          "rain": 0,
+          "sky": "wind",
+          "temp": 11.2,
+          "text": "Der Wind nimmt zu",
+          "time": "14:00",
+          "wind": 38
+        },
+        {
+          "gust": 71,
+          "rain": 0.6,
+          "sky": "rain",
+          "temp": 11.0,
+          "text": "Erste Schauer",
+          "time": "15:00",
+          "wind": 44
+        },
+        {
+          "gust": 84,
+          "rain": 2.8,
+          "sky": "downpour",
+          "temp": 10.4,
+          "text": "Kräftiger Regen",
+          "time": "16:00",
+          "wind": 52
+        },
+        {
+          "gust": 98,
+          "rain": 6.2,
+          "sky": "thunder",
+          "temp": 9.6,
+          "text": "Gewitter und Sturm",
+          "time": "17:00",
+          "wind": 61
+        },
+        {
+          "gust": 112,
+          "rain": 7.4,
+          "sky": "thunder",
+          "temp": 8.8,
+          "text": "Höhepunkt des Sturms",
+          "time": "18:00",
+          "wind": 68
+        },
+        {
+          "gust": 104,
+          "rain": 4.1,
+          "sky": "thunder",
+          "temp": 8.1,
+          "text": "Gewitter und Sturm",
+          "time": "19:00",
+          "wind": 64
+        },
+        {
+          "gust": 88,
+          "rain": 2.2,
+          "sky": "downpour",
+          "temp": 7.6,
+          "text": "Weiter Regen",
+          "time": "20:00",
+          "wind": 55
+        },
+        {
+          "gust": 70,
+          "rain": 0.9,
+          "sky": "rain",
+          "temp": 7.2,
+          "text": "Der Regen lässt nach",
+          "time": "21:00",
+          "wind": 46
+        },
+        {
+          "gust": 58,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 6.8,
+          "text": "Trocken, noch windig",
+          "time": "22:00",
+          "wind": 38
+        },
+        {
+          "gust": 49,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 6.3,
+          "text": "Trocken",
+          "time": "23:00",
+          "wind": 31
+        },
+        {
+          "gust": 42,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 5.9,
+          "text": "Ruhiger",
+          "time": "00:00",
+          "wind": 27
+        },
+        {
+          "gust": 35,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 5.4,
+          "text": "Aufgeklart",
+          "time": "01:00",
+          "wind": 22
+        }
+      ],
+      "lang": "de",
+      "now": {
+        "note": "Am stärksten gegen 18 Uhr",
+        "sky": "thunder",
+        "temp": 11.2,
+        "text": "Schwerer Sturm ab 17 Uhr",
+        "time": "14:05"
+      },
+      "place": "Cuxhaven",
+      "warning": {
+        "level": "3 von 4",
+        "text": "Deutscher Wetterdienst, heute 16 bis 22 Uhr",
+        "title": "Unwetterwarnung vor orkanartigen Böen"
+      }
+    },
+    "kind": "weather",
+    "title": "Wetter in Cuxhaven"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "11° · Schwerer Sturm ab 17 Uhr",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Am stärksten gegen 18 Uhr",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "112 km/h",
+                "title": "Böen bis",
+                "type": "item"
+              },
+              {
+                "meta": "24,2 mm",
+                "title": "Regen heute",
+                "type": "item"
+              },
+              {
+                "meta": "986 hPa",
+                "title": "Luftdruck",
+                "type": "item"
+              },
+              {
+                "meta": "ab 22 Uhr",
+                "title": "Ruhiger",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "11°",
+        "figures": [
+          {
+            "label": "Böen bis",
+            "unit": "km/h",
+            "value": "112"
+          },
+          {
+            "label": "Regen heute",
+            "unit": "mm",
+            "value": "24,2"
+          },
+          {
+            "label": "Luftdruck",
+            "unit": "hPa",
+            "value": "986"
+          },
+          {
+            "label": "Ruhiger",
+            "unit": "Uhr",
+            "value": "ab 22"
+          }
+        ],
+        "note": "Am stärksten gegen 18 Uhr",
+        "over": "Cuxhaven",
+        "over_note": "Jetzt, 14:05 Uhr",
+        "scene": "storm",
+        "title": "Schwerer Sturm ab 17 Uhr",
+        "type": "cover"
+      },
+      {
+        "icon": "warning",
+        "subtitle": "Deutscher Wetterdienst, heute 16 bis 22 Uhr · Stufe 3 von 4",
+        "title": "Unwetterwarnung vor orkanartigen Böen",
+        "tone": "bad",
+        "type": "item"
+      },
+      {
+        "amount_label": "Regen in mm je Stunde",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "11,2°",
+                "subtitle": "Der Wind nimmt zu · Wind und Böen 38 / 62 km/h",
+                "title": "Jetzt",
+                "type": "item"
+              },
+              {
+                "meta": "11°",
+                "subtitle": "Erste Schauer · Regen 0,6 mm/h · Wind und Böen 44 / 71 km/h",
+                "title": "15",
+                "type": "item"
+              },
+              {
+                "meta": "10,4°",
+                "subtitle": "Kräftiger Regen · Regen 2,8 mm/h · Wind und Böen 52 / 84 km/h",
+                "title": "16",
+                "tone": "bad",
+                "type": "item"
+              },
+              {
+                "meta": "9,6°",
+                "subtitle": "Gewitter und Sturm · Regen 6,2 mm/h · Wind und Böen 61 / 98 km/h",
+                "title": "17",
+                "tone": "bad",
+                "type": "item"
+              },
+              {
+                "meta": "8,8°",
+                "subtitle": "Höhepunkt des Sturms · Regen 7,4 mm/h · Wind und Böen 68 / 112 km/h",
+                "title": "18",
+                "tone": "bad",
+                "type": "item"
+              },
+              {
+                "meta": "8,1°",
+                "subtitle": "Gewitter und Sturm · Regen 4,1 mm/h · Wind und Böen 64 / 104 km/h",
+                "title": "19",
+                "tone": "bad",
+                "type": "item"
+              },
+              {
+                "meta": "7,6°",
+                "subtitle": "Weiter Regen · Regen 2,2 mm/h · Wind und Böen 55 / 88 km/h",
+                "title": "20",
+                "tone": "bad",
+                "type": "item"
+              },
+              {
+                "meta": "7,2°",
+                "subtitle": "Der Regen lässt nach · Regen 0,9 mm/h · Wind und Böen 46 / 70 km/h",
+                "title": "21",
+                "type": "item"
+              },
+              {
+                "meta": "6,8°",
+                "subtitle": "Trocken, noch windig · Wind und Böen 38 / 58 km/h",
+                "title": "22",
+                "type": "item"
+              },
+              {
+                "meta": "6,3°",
+                "subtitle": "Trocken · Wind und Böen 31 / 49 km/h",
+                "title": "23",
+                "type": "item"
+              },
+              {
+                "meta": "5,9°",
+                "subtitle": "Ruhiger · Wind und Böen 27 / 42 km/h",
+                "title": "0",
+                "type": "item"
+              },
+              {
+                "meta": "5,4°",
+                "subtitle": "Aufgeklart · Wind und Böen 22 / 35 km/h",
+                "title": "1",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Böen in km/h",
+        "points": [
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "extra": "62",
+            "high": 11,
+            "label": "Jetzt",
+            "sky": "wind"
+          },
+          {
+            "amount": 81,
+            "amount_text": "0,6",
+            "cover": {
+              "figure": "11°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0,6"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "44 / 71"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 15 Uhr",
+              "scene": "rain",
+              "title": "Erste Schauer"
+            },
+            "extra": "71",
+            "high": 11,
+            "label": "15",
+            "sky": "rain"
+          },
+          {
+            "amount": 378,
+            "amount_text": "2,8",
+            "cover": {
+              "figure": "10°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "2,8"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "52 / 84"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 16 Uhr",
+              "scene": "rain",
+              "title": "Kräftiger Regen"
+            },
+            "extra": "84",
+            "high": 10,
+            "label": "16",
+            "sky": "downpour",
+            "tone": "bad"
+          },
+          {
+            "amount": 838,
+            "amount_text": "6,2",
+            "cover": {
+              "figure": "10°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "6,2"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "61 / 98"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 17 Uhr",
+              "scene": "storm",
+              "title": "Gewitter und Sturm"
+            },
+            "extra": "98",
+            "high": 10,
+            "label": "17",
+            "sky": "thunder",
+            "tone": "bad"
+          },
+          {
+            "amount": 1000,
+            "amount_text": "7,4",
+            "cover": {
+              "figure": "9°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "7,4"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "68 / 112"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 18 Uhr",
+              "scene": "storm",
+              "title": "Höhepunkt des Sturms"
+            },
+            "extra": "112",
+            "high": 9,
+            "label": "18",
+            "sky": "thunder",
+            "tone": "bad"
+          },
+          {
+            "amount": 554,
+            "amount_text": "4,1",
+            "cover": {
+              "figure": "8°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "4,1"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "64 / 104"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 19 Uhr",
+              "scene": "storm",
+              "title": "Gewitter und Sturm"
+            },
+            "extra": "104",
+            "high": 8,
+            "label": "19",
+            "sky": "thunder",
+            "tone": "bad"
+          },
+          {
+            "amount": 297,
+            "amount_text": "2,2",
+            "cover": {
+              "figure": "8°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "2,2"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "55 / 88"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 20 Uhr",
+              "scene": "rain",
+              "title": "Weiter Regen"
+            },
+            "extra": "88",
+            "high": 8,
+            "label": "20",
+            "sky": "downpour",
+            "tone": "bad"
+          },
+          {
+            "amount": 122,
+            "amount_text": "0,9",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0,9"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "46 / 70"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 21 Uhr",
+              "scene": "night_rain",
+              "title": "Der Regen lässt nach"
+            },
+            "extra": "70",
+            "high": 7,
+            "label": "21",
+            "sky": "rain"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "38 / 58"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 22 Uhr",
+              "scene": "night_cloud",
+              "title": "Trocken, noch windig"
+            },
+            "extra": "58",
+            "high": 7,
+            "label": "22",
+            "sky": "partly_night"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "6°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "31 / 49"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 23 Uhr",
+              "scene": "night_cloud",
+              "title": "Trocken"
+            },
+            "extra": "49",
+            "high": 6,
+            "label": "23",
+            "sky": "partly_night"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "6°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "27 / 42"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 0 Uhr",
+              "scene": "night_cloud",
+              "title": "Ruhiger"
+            },
+            "extra": "42",
+            "high": 6,
+            "label": "0",
+            "sky": "partly_night"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "5°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "22 / 35"
+                }
+              ],
+              "over": "Cuxhaven",
+              "over_note": "Um 1 Uhr",
+              "scene": "night",
+              "title": "Aufgeklart"
+            },
+            "extra": "35",
+            "high": 5,
+            "label": "1",
+            "sky": "night"
+          }
+        ],
+        "type": "course"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Jetzt, 14:05 Uhr",
+    "title": "Wetter in Cuxhaven"
+  }
+}

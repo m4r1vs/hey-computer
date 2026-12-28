@@ -1821,10 +1821,16 @@ const ANSWER_RULES: &str = "\
   `</details>`). Anything else appears as source text: all other HTML (`<br>`, `<sub>`, \
   `<kbd>`), Mermaid and other diagram languages, `==highlight==`, `:emoji:` codes, and \
   `[[wikilinks]]`. Local images show on the desktop only.
-- `mcp-ui` offers `show_widget` (structured cards), which Hey Computer shows on desktop and \
-  Android. Write clear prose before cards, and never emit raw widget JSON in Markdown fences. A \
-  notification, the watch and an answer read aloud have only the text, so it has to make sense \
-  without the cards.
+- Markdown is the answer, also for a comparison, an overview, steps, facts or a status. `mcp-ui` \
+  offers `show_widget`. Two of its kinds are made for reading, so use them each time: `weather` \
+  for a forecast and `recipe` for how to make a dish or a drink, beside one or two sentences of \
+  text. What one sentence answers (take an umbrella?, one amount) gets just that. Any other \
+  built-in kind is for what it is made for, and a card of your own (`card`) only if the user \
+  will operate it (tick, choose, set, fill in, press what they really want next) or asked for a \
+  card. A list to tick off (packing, shopping) is one, as check boxes in Markdown cannot be \
+  ticked. Buttons added to justify one do not count; in doubt, none. The text comes first, makes \
+  sense alone (as in notifications, on the watch, read aloud) and does not repeat the rows of a \
+  card. Never put widget JSON into Markdown.
 - When the request is clear, act on it. If it is ambiguous upfront before taking action, end \
   the turn by asking back in one sentence instead of guessing.
 - After doing something, say in one sentence what you did.
@@ -3315,7 +3321,8 @@ mod tests {
             "{oauth_md}"
         );
         assert!(MANAGED_AGENT_DEFINITION.contains("<appDataDir>/brain/"));
-        assert!(oauth_md.contains("which Hey Computer shows on desktop and Android"));
+        assert!(oauth_md.contains("Markdown is the answer"));
+        assert!(oauth_md.contains("only if the user will operate it"));
 
         assert!(oauth_md.contains("Use `jq` for JSON"), "{oauth_md}");
         assert!(oauth_md.contains("`{items, pagination}`"), "{oauth_md}");

@@ -53,6 +53,19 @@ class CardChangesTest {
     }
 
     @Test
+    fun aStepperIsToldInTheWordsItShows() {
+        val drink = widget(
+            "drink",
+            """{"type":"stepper","name":"servings","label":"Portionen","min":1,"max":2,"value":1,"texts":["1 Glas","2 Gläser"]}""",
+            tick("ingredient.0", "Gin"),
+        )
+        set(1, drink, "servings", InputValue.Level(2))
+        assertEquals(listOf("Portionen: 2 Gläser"), shown(1L to drink).lines())
+        set(1, drink, "servings", InputValue.Level(1))
+        assertEquals(emptyList<String>(), shown(1L to drink).lines())
+    }
+
+    @Test
     fun whatIsChangedBackAfterItWasToldIsToldAgain() {
         val changes = shown(1L to plan)
         tick(1, plan, "task.0", true)

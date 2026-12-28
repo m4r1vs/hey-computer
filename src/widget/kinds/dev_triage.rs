@@ -4,7 +4,7 @@ use super::super::data::{self, Obj, https, join, line, some};
 use super::super::limits::{LABEL_CHARS, TITLE_CHARS};
 use super::super::tree::{Icon, Node, Tone};
 use super::{
-    Build, Item, badge, button, cut_code, cut_note, fenced, lines, main_button, more, prompt,
+    Build, Item, badge, button, cut_code, cut_note, fenced, lines, list, main_button, more, prompt,
     quoted, raw, section, shown,
 };
 
@@ -94,10 +94,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
     rows.extend(more(hidden));
     if !rows.is_empty() {
-        build.push(section(
-            "Linear Issues",
-            vec![Node::List { children: rows }],
-        ));
+        build.push(section("Linear Issues", vec![list(rows)]));
     }
 
     let (merge_requests, hidden) = shown(merge_requests, ROWS);
@@ -211,9 +208,6 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
     rows.extend(more(hidden));
     if !rows.is_empty() {
-        build.push(section(
-            "GitLab Merge Requests",
-            vec![Node::List { children: rows }],
-        ));
+        build.push(section("GitLab Merge Requests", vec![list(rows)]));
     }
 }

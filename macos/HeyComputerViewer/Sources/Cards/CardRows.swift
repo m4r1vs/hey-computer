@@ -13,25 +13,33 @@ struct RowsView: View {
         rows.contains { if case .entry(let item, _, _, _) = $0 { EntryView.icon(of: item) != nil } else { false } }
     }
 
+    /// So that all of them begin in one line too, whatever the stepper says.
+    private var amountWidth: CGFloat? {
+        rows.compactMap { if case .entry(let item, _, _, _) = $0 { item.portion } else { nil } }.map(AmountView.width).max()
+    }
+
     var body: some View {
+        let amountWidth = amountWidth
         // The steps of a row are a list too, but not one to look through.
         VStack(alignment: .leading, spacing: isInRow ? 3 : 0) {
             ForEach(rows.indices, id: \.self) { index in
-                if index > 0, !isInRow { Hairline().padding(.leading, inset(rows[index])) }
-                view(rows[index])
+                if index > 0, !isInRow { Hairline().padding(.leading, amountWidth == nil ? inset(rows[index]) : 0) }
+                view(rows[index], amountWidth)
             }
         }
-        // What is around has its own distance.
-        .padding(.vertical, -padding)
+        // What is around has its own distance. Beside a list of amounts there is more to read, so it
+        // keeps some of its own.
+        .padding(.vertical, amountWidth == nil ? -padding : 0)
     }
 
-    @ViewBuilder private func view(_ row: CardRow) -> some View {
+    @ViewBuilder private func view(_ row: CardRow, _ amountWidth: CGFloat?) -> some View {
         switch row {
         case .input(let input):
             // Controls are higher than words. With less around them, their rows are as high.
             InputView(input: input).frame(minHeight: CardMetrics.controlHeight).padding(.vertical, max(0, padding - 3))
         case .entry(let item, let facts, let body, let buttons):
-            EntryView(item: item, facts: facts, blocks: body, buttons: buttons, hasIconColumn: hasIcons).padding(.vertical, padding)
+            EntryView(item: item, facts: facts, blocks: body, buttons: buttons, hasIconColumn: hasIcons, amountWidth: amountWidth)
+                .padding(.vertical, amountWidth == nil ? padding : max(0, padding - 3))
         case .fold(let key, let title, let opensAtFirst, let blocks):
             FoldView(key: key, title: title, opensAtFirst: opensAtFirst, blocks: blocks, isHeading: areHeadings, padding: padding)
         }
@@ -54,14 +62,21 @@ struct EntryView: View {
     let blocks: [CardBlock]
     let buttons: [CardNode.Button]
     let hasIconColumn: Bool
+    /// Of the column for the amounts, if any row around has one.
+    var amountWidth: CGFloat?
     /// The one thing on the card that matters most, and what it says, as large as on the card itself.
     var isHighlight = false
     var more: [CardBlock] = []
+    /// Something to do, whose words are to be read and not looked through.
+    var isStep = false
     @Environment(\.card) private var card
     @Environment(\.isInRow) private var isInRow
 
     /// None beside a checkbox, as on the other hosts.
     static func icon(of item: CardNode.Item) -> Icon? { hasCheckbox(item) ? nil : item.icon }
+
+    /// A warning on a card that begins with its picture is about all of it.
+    private var isAlarm: Bool { item.icon == .warning && item.tone == .bad && !isInRow && card?.card.cover != nil }
 
     private static func hasCheckbox(_ item: CardNode.Item) -> Bool { item.name != nil && item.checked != nil }
 
@@ -91,24 +106,30 @@ struct EntryView: View {
                     .frame(width: width)
             } else if hasIconColumn {
                 let icon = Self.icon(of: item)
-                Image(systemName: icon?.symbol ?? "circle")
+                Image(systemName: isAlarm ? "exclamationmark.triangle.fill" : icon?.symbol ?? "circle")
                     .foregroundStyle(item.tone.symbolStyle)
                     .opacity(icon == nil ? 0 : 1)
                     .accessibilityHidden(true)
                     .frame(width: width)
             }
+            if let amountWidth {
+                AmountView(portion: item.portion).frame(width: amountWidth, alignment: .trailing)
+                    .onTapGesture { if let isOn { isOn.wrappedValue.toggle() } }
+            }
             VStack(alignment: .leading, spacing: 5) {
                 TitleAndMeta {
                     VStack(alignment: .leading, spacing: 2) {
-                        title.font(isInRow ? .callout : .body)
-                            .fontWeight(isHighlight ? .semibold : nil)
+                        title.font(isInRow ? .callout : .body).lineSpacing(isStep ? 2.5 : 0)
+                            .fontWeight(isHighlight || isAlarm || (isStep && item.subtitle != nil) ? .semibold : nil)
                             .foregroundStyle(isHighlight ? AnyShapeStyle(.accentText) : AnyShapeStyle(.primary))
-                        if let subtitle = item.subtitle {
+                        if let subtitle = item.subtitle, !isStep {
                             Text(subtitle).font(.callout).foregroundStyle(.smallPrint)
                         }
                     }
-                    if let meta = item.meta { Text(meta).cardMeta() }
+                    // The amount says what it says.
+                    if let meta = item.meta, item.portion.flatMap({ card?.text(of: $0) }) == nil { Text(meta).cardMeta() }
                 }
+                if isStep, let subtitle = item.subtitle { Text(subtitle).lineSpacing(2.5).padding(.top, -2) }
                 if !facts.isEmpty { FactsView(badges: facts) }
                 if !blocks.isEmpty {
                     BlocksView(blocks: blocks, spacing: 6).environment(\.isInRow, true).controlSize(.small)
@@ -117,6 +138,7 @@ struct EntryView: View {
                 if !buttons.isEmpty { ButtonsView(buttons: buttons, areInRow: true).controlSize(.small).padding(.top, 4) }
             }
         }
+        .opacity(amountWidth != nil && isOn?.wrappedValue == true ? 0.45 : 1)
     }
 
     @ViewBuilder private var title: some View {
@@ -166,7 +188,9 @@ struct FoldView: View {
         } set: {
             card?.input.setOpen(key, $0)
         }
-        DisclosureGroup(isExpanded: isOpen) { BlocksView(blocks: blocks) } label: { Text(title) }
+        // The marked column of a course reaches over its top.
+        let rim: CGFloat = if case .single(.course)? = blocks.first { 12 } else { 0 }
+        DisclosureGroup(isExpanded: isOpen) { BlocksView(blocks: blocks).padding(.top, rim) } label: { Text(title) }
             .disclosureGroupStyle(FoldStyle(isHeading: isHeading, padding: padding))
     }
 }

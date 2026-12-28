@@ -42,9 +42,12 @@ final class OverlayTests: XCTestCase {
     private static func script() throws -> [String: Any] {
         let plan = try card("plan", "expand/day_plan")
         let tasks = try card("plan", "expand/day_plan", without: ["calendarBlocks", "checkins", "dailyNote", "preDailySync", "replyNudges"])
+        let weather = try card("weather", "expand/weather_rain_week"), recipe = try card("recipe", "expand/recipe_negroni")
         let agenda = try card("agenda", "expand/calendar_agenda"), room = try card("room", "expand/hue_rooms")
         return ["turns": [
             ["match": "what is today", "steps": [["sleep_ms": 300], plan]],
+            ["match": "the weather", "steps": [["chunk": words], weather]],
+            ["match": "a drink", "steps": [["chunk": words], recipe]],
             ["match": "only the tasks", "steps": [["sleep_ms": 300], tasks]],
             ["match": "#1 [done", "match_raw": true, "steps": [
                 ["mcp_threads": ["tool": "attach_to_thread", "arguments": ["conversation_id": 1, "caller_turn_id": "$TURN_ID"]]],
@@ -215,17 +218,70 @@ final class OverlayTests: XCTestCase {
 
     // MARK: Changes on a card
 
+    /// Another day is only looked at, another number of glasses is said. Neither moves the page.
+    func testACardWithACover() async throws {
+        for (isDark, showsWindow) in [(false, false), (true, false), (false, true), (true, true)] {
+            let name = "\(showsWindow ? "window" : "prompt")-\(isDark ? "dark" : "light")"
+            await launch(isDark: isDark, isPrompt: !showsWindow, showsWindow: showsWindow)
+            await ask("the weather")
+            try await until("its card is there") { self.cards().first?.window != nil && !self.state.isStreaming && self.view.blank == 0 }
+            let segment = try XCTUnwrap(cards().first), card = try XCTUnwrap(segment.host.model.card), input = segment.host.root.input
+            XCTAssertNotNil(card.cover?.scene)
+            try await Task.sleep(for: .milliseconds(600))
+            try draw("\(name)-weather")
+            guard case .course(let course)? = card.children.dropFirst().first else { return XCTFail("no course") }
+            let frame = segment.frame, seen = view.scrollView.documentVisibleRect
+            // In the row of the symbols, wherever that is: from the end up, as all below is always as high.
+            let columns = Columns(count: course.points.count, width: segment.bounds.width - 2 * CardMetrics.padding)
+            let spot = NSPoint(x: CardMetrics.padding + columns.x(4), y: segment.bounds.height - 260)
+            try click(at: segment.convert(spot, to: nil))
+            try await until("the day is chosen") { input.marked(in: course, of: card) == 4 }
+            try await Task.sleep(for: .milliseconds(600))
+            try draw("\(name)-weather-day")
+            XCTAssertEqual(segment.frame, frame, name)
+            XCTAssertEqual(view.scrollView.documentVisibleRect, seen, name)
+            XCTAssertEqual(state.cardChanges, [], name)
+
+            await ask("a drink")
+            try await until("its card is there") {
+                self.turns.count == 2 && !self.state.isStreaming && self.view.blank == 0
+                    && self.cards().contains { $0.host.model.card?.title == "Negroni" }
+            }
+            let recipe = try XCTUnwrap(cards().first { $0.host.model.card?.title == "Negroni" }?.host), glasses = try XCTUnwrap(recipe.model.card)
+            var stepper: CardNode?
+            glasses.walk { if case .stepper = $0 { stepper = $0 } }
+            recipe.root.input.set(.level(4), of: try XCTUnwrap(stepper), in: glasses)
+            try await Task.sleep(for: .milliseconds(600))
+            XCTAssertEqual(state.cardChanges.count, 1, name)
+            XCTAssertTrue(state.cardChanges[0].hasSuffix(": 4 Gläser"), state.cardChanges[0])
+            XCTAssertEqual(recipe.frame.height, recipe.height(forWidth: recipe.frame.width), accuracy: 1, name)
+            try draw("\(name)-recipe")
+        }
+    }
+
+    private func textView() -> NSTextView? {
+        func find(_ view: NSView) -> NSTextView? {
+            if let view = view as? NSTextView, view.isEditable { return view }
+            return view.subviews.lazy.compactMap(find).first
+        }
+        return window?.contentView.flatMap(find)
+    }
+
     /// The frame in the window of the line to type in.
     private func editor() throws -> NSRect {
-        func find(_ view: NSView) -> NSView? { (view as? NSTextView)?.isEditable == true ? view : view.subviews.lazy.compactMap(find).first }
-        let editor = try XCTUnwrap(window?.contentView.flatMap(find)?.enclosingScrollView)
+        let editor = try XCTUnwrap(textView()?.enclosingScrollView)
         return editor.convert(editor.bounds, to: nil)
     }
 
     /// Above the line to type in, beginning where that begins.
     private func click(aboveEditor up: CGFloat, right: CGFloat) throws {
-        let editor = try editor(), window = try XCTUnwrap(window)
-        let point = NSPoint(x: editor.minX + right, y: editor.maxY + up)
+        let editor = try editor()
+        try click(at: NSPoint(x: editor.minX + right, y: editor.maxY + up))
+    }
+
+    /// In the window.
+    private func click(at point: NSPoint) throws {
+        let window = try XCTUnwrap(window)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
                 with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -479,6 +535,22 @@ final class OverlayTests: XCTestCase {
             CardRequest(control: "", action: .compose("add a walk", hint: nil), values: [:], rev: card.rev), on: card, turn: turn.turnId
         )
         try await until("it is in the composer") { self.state.composerText == "Please\n\nadd a walk" }
+        // A shopping list has a line for each thing. All of it is there, and what has no room scrolls.
+        let list = "Put these on the list:\n" + (1...14).map { "- \($0) apples" }.joined(separator: "\n") + "\n(end of the list)"
+        state.composerText = ""
+        _ = await context.perform(
+            CardRequest(control: "", action: .compose(list, hint: nil), values: [:], rev: card.rev), on: card, turn: turn.turnId
+        )
+        try await until("the list is in the composer") { self.state.composerText == list }
+        try await Task.sleep(for: .milliseconds(400))
+        let field = try XCTUnwrap(textView()), scroller = try XCTUnwrap(field.enclosingScrollView)
+        XCTAssertEqual(field.string, list)
+        XCTAssertEqual(scroller.frame.height, 160, accuracy: 1)
+        XCTAssertGreaterThan(field.frame.height, scroller.contentView.bounds.height + 60)
+        field.scrollToEndOfDocument(nil)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(scroller.documentVisibleRect.maxY, field.frame.maxY, accuracy: 1)
+        try draw("shopping-list")
         state.composerText = ""
         // As a message of the conversation on it.
         _ = await context.perform(

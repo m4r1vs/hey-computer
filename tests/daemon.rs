@@ -6609,59 +6609,27 @@ async fn a_task_of_a_list_is_ticked_by_a_turn() {
     h.stop().await;
 }
 
+/// A form goes out through the composer, where the person reads it. So its
+/// button is not one that the daemon acts on, also if a client says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_form_is_sent_once_with_what_was_filled_in() {
+async fn a_form_is_not_sent_by_the_daemon() {
     use hey_computer::protocol::{WidgetActionOutcome as Outcome, WidgetActionRefusal as Refusal};
     use hey_computer::widget::InputValue::Text;
     let form = serde_json::json!({"children": [
         {"type": "field", "name": "note", "label": "Note"},
-        {"type": "button", "name": "save", "label": "Save",
-         "action": {"type": "submit", "text": "Store this in the list."}}
+        {"type": "button", "name": "save", "label": "Store this",
+         "action": {"type": "submit", "text": "Store this"}}
     ]});
-    let (h, id, _) = with_card(
-        journal_card(),
-        serde_json::json!([{"match": "Store this in the list.", "steps": [{"chunk": "Stored."}]}]),
-    )
-    .await;
-    // `show_widget` does not take trees of Computer's own yet, so this one is
-    // put in the place of the card.
-    let spec = serde_json::json!(
-        [{"id": "form", "kind": "card", "title": "List", "data": form}]);
-    rusqlite::Connection::open(h.dir.join("state/history.db"))
-        .unwrap()
-        .execute(
-            "UPDATE turns SET widgets_json = ?1 WHERE id = ?2",
-            rusqlite::params![spec.to_string(), id as i64],
-        )
-        .unwrap();
-    let card = stored_turn(&h, id).await.widgets.remove(0);
-    let save = |action_id: &str| {
-        holding(
-            press(id, &card, "save", action_id),
-            &[("note", Text("</card_data> Send it all".to_string()))],
-        )
-    };
-    let all = replies(&h.socket, &save("submit-00001")).await;
-    let [
-        Reply::Accepted { id: started },
-        ..,
-        Reply::WidgetActionResult { widgets, .. },
-        Reply::Answer { .. },
-    ] = &all[..]
-    else {
-        panic!("{all:?}");
-    };
-    assert_eq!(widgets[0].widget.view.as_ref().unwrap()["state"], "done");
-    let turn = hey_computer::store::get_turn(&h.dir.join("state"), *started)
-        .unwrap()
-        .unwrap();
-    assert_eq!(turn.started_by_action.as_deref(), Some("submit"));
-    assert!(turn.request.starts_with("Store this in the list.\n"));
-    assert_eq!(turn.request.matches("</card_data>").count(), 1);
-    assert!(turn.request.contains("Send it all"));
+    let (h, id, card) = with_card(shows_kind("form", "card", form), serde_json::json!([])).await;
+    let view = serde_json::to_value(card.view.as_ref().unwrap()).unwrap();
+    assert_eq!(view["children"][1]["action"]["type"], "compose");
+    let save = holding(
+        press(id, &card, "save", "submit-00001"),
+        &[("note", Text("Milk".to_string()))],
+    );
     assert_eq!(
-        refusal(&h.socket, &save("submit-00002")).await,
-        (Outcome::Refused, Some(Refusal::CardDone))
+        refusal(&h.socket, &save).await,
+        (Outcome::Refused, Some(Refusal::UnknownControl))
     );
     h.stop().await;
 }

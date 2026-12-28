@@ -134,7 +134,7 @@
             {
               "action": {
                 "text": "Add the unchecked lemon orzo ingredients to my shopping list.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "task",
               "label": "Add missing to list",
@@ -310,7 +310,7 @@
           {
             "action": {
               "text": "Add the unchecked lemon orzo ingredients to my shopping list.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "task",
             "label": "Add missing to list",
@@ -321,7 +321,7 @@
           {
             "action": {
               "text": "Start a 10-minute simmer timer for the orzo.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "clock",
             "label": "Start 10 min timer",
@@ -334,7 +334,7 @@
               "url": "https://example.org/recipes/creamy-lemon-orzo"
             },
             "icon": "link",
-            "label": "Full recipe",
+            "label": "Full recipe · example.org",
             "name": "recipe.source",
             "type": "button"
           }

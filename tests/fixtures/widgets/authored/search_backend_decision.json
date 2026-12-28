@@ -163,7 +163,7 @@
             {
               "action": {
                 "text": "Draft an architecture decision record for the selected search backend, target catalog size, and tie-breaker.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "note",
               "label": "Draft ADR",
@@ -354,7 +354,7 @@
           {
             "action": {
               "text": "Draft an architecture decision record for the selected search backend, target catalog size, and tie-breaker.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "note",
             "label": "Draft ADR",
@@ -365,7 +365,7 @@
           {
             "action": {
               "text": "Outline what an outbox sync worker would take if we adopt Meilisearch or Typesense later.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "clock",
             "label": "Estimate sync effort",

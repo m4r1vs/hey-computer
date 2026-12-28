@@ -1,26 +1,18 @@
-//! Syntax highlighting into token runs, and those into Shiki-compatible `.line`
-//! + Flexoki `.tk-*` spans.
+//! Syntax highlighting into token runs, and those into `.line` + `.tk-*` spans.
 //!
-//! Uses `two-face`'s extended TextMate grammar bundle (`nix`, `rust`, `svelte`,
-//! `typescript`, `toml`, `bash`, etc.) and maps `syntect`'s `ScopeStack` onto
-//! semantic Flexoki token classes so CSS themes switch light/dark cleanly via
-//! custom properties without re-rendering HTML.
+//! `two-face`'s extended TextMate grammars name the scopes of each piece of code
+//! (`syntect`), and [`crate::tokens`] turns those into the kinds of [`Token`].
 
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use serde::Serialize;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+use crate::tokens::push_tokens;
 
-thread_local! {
-    static SCOPE_CLASS_CACHE: RefCell<HashMap<Scope, Option<Token>>> =
-        RefCell::new(HashMap::with_capacity(128));
-}
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
@@ -46,40 +38,78 @@ fn push_escaped_html(out: &mut String, s: &str) {
     }
 }
 
-/// The Flexoki token classes. `viewer.css` names them `.tk-*`, Android has the
-/// same colours in its theme.
+/// What a piece of code is. What Neovim colors alike is one kind, so that these are
+/// all the looks there are: `assets/code.json` has the look of each by its name here,
+/// for every host. Rust itself needs only the names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Token {
+    /// Also names without a meaning of their own, brackets and commas.
     Fg,
     Comment,
-    Doc,
     Kw,
+    /// The keywords that begin a type: `struct`, `class`.
+    Decl,
+    Num,
     Op,
+    Type,
+    /// The types a language brings along.
+    Prim,
     Str,
     Fn,
-    Entity,
-    Type,
-    Prop,
-    Num,
+    /// Constants, enum variants that are built in, `self`, escapes in strings.
+    Const,
+    /// Macros, attributes, and `true` and `false`.
     Meta,
+    Module,
+    /// A line that a diff takes away. One that it adds is a [`Token::Str`].
+    Del,
+    /// The rest is for Markdown.
+    Title,
+    Strong,
+    Em,
 }
 
 impl Token {
-    fn css_class(self) -> &'static str {
+    pub const ALL: [Self; 17] = [
+        Self::Fg,
+        Self::Comment,
+        Self::Kw,
+        Self::Decl,
+        Self::Num,
+        Self::Op,
+        Self::Type,
+        Self::Prim,
+        Self::Str,
+        Self::Fn,
+        Self::Const,
+        Self::Meta,
+        Self::Module,
+        Self::Del,
+        Self::Title,
+        Self::Strong,
+        Self::Em,
+    ];
+
+    pub fn css_class(self) -> &'static str {
         match self {
             Self::Fg => "tk-fg",
             Self::Comment => "tk-comment",
-            Self::Doc => "tk-doc",
             Self::Kw => "tk-kw",
+            Self::Decl => "tk-decl",
+            Self::Num => "tk-num",
             Self::Op => "tk-op",
+            Self::Type => "tk-type",
+            Self::Prim => "tk-prim",
             Self::Str => "tk-str",
             Self::Fn => "tk-fn",
-            Self::Entity => "tk-entity",
-            Self::Type => "tk-type",
-            Self::Prop => "tk-prop",
-            Self::Num => "tk-num",
+            Self::Const => "tk-const",
             Self::Meta => "tk-meta",
+            Self::Module => "tk-module",
+            Self::Del => "tk-del",
+            Self::Title => "tk-title",
+            Self::Strong => "tk-strong",
+            Self::Em => "tk-em",
         }
     }
 }
@@ -142,7 +172,8 @@ pub fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<TokenRun>> {
     }
 
     let ss = syntax_set();
-    let mut parse_state = ParseState::new(resolve_syntax(ss, lang));
+    let syntax = resolve_syntax(ss, lang);
+    let mut parse_state = ParseState::new(syntax);
     let mut scope_stack = ScopeStack::new();
 
     let mut lines = Vec::new();
@@ -154,25 +185,66 @@ pub fn highlight_lines(code: &str, lang: &str) -> Vec<Vec<TokenRun>> {
         } else {
             Cow::Owned(format!("{raw_line}\n"))
         };
+        let parse_input = without_endless_signs(&syntax.name, parse_input);
         let mut runs = Vec::new();
+        let is_first_line = lines.is_empty();
         match parse_state.parse_line(&parse_input, ss) {
             Ok(ops) => {
                 let mut pos = 0usize;
                 for (offset, op) in ops {
                     let end = offset.min(text.len());
                     if end > pos {
-                        push_run(&mut runs, classify_scopes(&scope_stack), &text[pos..end]);
+                        push_tokens(&mut runs, &scope_stack, text, pos..end, is_first_line);
                         pos = end;
                     }
                     let _ = scope_stack.apply(&op);
                 }
-                push_run(&mut runs, classify_scopes(&scope_stack), &text[pos..]);
+                push_tokens(
+                    &mut runs,
+                    &scope_stack,
+                    text,
+                    pos..text.len(),
+                    is_first_line,
+                );
             }
             Err(_) => push_run(&mut runs, Token::Fg, text),
         }
         lines.push(runs);
     }
     lines
+}
+
+/// The line as `parse_line` can read it without hanging, as long as it was.
+///
+/// `syntect` stops a grammar that goes back and forth without reading anything only
+/// for `push` and `pop`, not for `set`. Of all grammars in this release of `two-face`
+/// only Scala's still does that, at an `@` before a sign, as in `A @+ B`: it looks like
+/// an annotation and then is none. Such an `@` is a space for the grammar. The line is
+/// still read, since it may end a comment or a string. The other two names are the
+/// grammars with Scala in them.
+///
+/// Look for more such places with each update of `two-face` or `syntect`.
+fn without_endless_signs<'a>(syntax: &str, line: Cow<'a, str>) -> Cow<'a, str> {
+    // Rust counts letters in circles and squares as letters, the grammar as signs.
+    let is_sign = |c: char| {
+        matches!(
+            c,
+            '\u{24b6}'..='\u{24e9}'
+                | '\u{1f130}'..='\u{1f149}'
+                | '\u{1f150}'..='\u{1f169}'
+                | '\u{1f170}'..='\u{1f189}'
+        ) || !c.is_whitespace() && !c.is_alphanumeric() && !"[](){}'\";,.`_".contains(c)
+    };
+    if !line.contains('@') || !matches!(syntax, "Scala" | "MediaWiki" | "Typst") {
+        return line;
+    }
+    let mut chars = line.chars().peekable();
+    let mut safe = String::with_capacity(line.len());
+    while let Some(c) = chars.next() {
+        let is_endless = c == '@' && chars.peek().copied().is_some_and(is_sign);
+        safe.push(if is_endless { ' ' } else { c });
+    }
+    Cow::Owned(safe)
 }
 
 type Lines = Vec<Vec<TokenRun>>;
@@ -209,7 +281,7 @@ pub(crate) fn highlight_lines_cached(code: &str, lang: &str) -> Lines {
     lines
 }
 
-fn push_run(runs: &mut Vec<TokenRun>, token: Token, text: &str) {
+pub(crate) fn push_run(runs: &mut Vec<TokenRun>, token: Token, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -276,171 +348,117 @@ fn resolve_syntax<'a>(ss: &'a SyntaxSet, raw_lang: &str) -> &'a SyntaxReference 
         .unwrap_or_else(|| ss.find_syntax_plain_text())
 }
 
-/// Map the active TextMate `ScopeStack` (from innermost to outermost) to one of
-/// the 12 Flexoki token classes. Individual interned [`Scope`] IDs are cached
-/// per thread so `Scope::build_string` only runs once per unique scope.
-fn classify_scopes(stack: &ScopeStack) -> Token {
-    for &scope in stack.as_slice().iter().rev() {
-        if let Some(cls) = classify_single_scope(scope) {
-            return cls;
-        }
-    }
-    Token::Fg
-}
-
-fn classify_single_scope(scope: Scope) -> Option<Token> {
-    SCOPE_CLASS_CACHE.with(|cache| {
-        if let Some(&cached) = cache.borrow().get(&scope) {
-            return cached;
-        }
-        let s = scope.build_string();
-        let resolved = classify_scope_str(s.as_str());
-        cache.borrow_mut().insert(scope, resolved);
-        resolved
-    })
-}
-
-fn classify_scope_str(s: &str) -> Option<Token> {
-    if s.starts_with("comment.block.documentation")
-        || s.starts_with("comment.line.documentation")
-        || s.starts_with("string.quoted.docstring")
-        || (s.starts_with("comment") && s.contains("documentation"))
-    {
-        return Some(Token::Doc);
-    }
-    if s.starts_with("comment") || s.starts_with("punctuation.definition.comment") {
-        return Some(Token::Comment);
-    }
-
-    if s.starts_with("meta.annotation")
-        || s.starts_with("meta.attribute")
-        || s.starts_with("meta.preprocessor")
-        || s.starts_with("punctuation.definition.annotation")
-        || s.starts_with("entity.name.function.macro")
-        || s.starts_with("support.macro")
-        || s.starts_with("keyword.control.directive")
-        || s.starts_with("keyword.other.at-rule")
-        || s.starts_with("meta.diff.header")
-        || s.starts_with("meta.diff.range")
-    {
-        return Some(Token::Meta);
-    }
-
-    if s.starts_with("keyword.operator")
-        || s.starts_with("storage.type.function.arrow")
-        || s.starts_with("punctuation.accessor")
-        || s.starts_with("punctuation.separator.key-value")
-        || s.starts_with("punctuation.section.interpolation")
-        || s.starts_with("punctuation.definition.interpolation")
-        || s.starts_with("constant.character.escape")
-    {
-        return Some(Token::Op);
-    }
-
-    if s.starts_with("keyword")
-        || s.starts_with("storage.type")
-        || s.starts_with("storage.modifier")
-        || s.starts_with("markup.deleted")
-    {
-        return Some(Token::Kw);
-    }
-
-    if s.starts_with("constant.numeric")
-        || s.starts_with("constant.language")
-        || s.starts_with("constant.character")
-        || s.starts_with("constant.other.color")
-    {
-        return Some(Token::Num);
-    }
-
-    if s.starts_with("entity.name.function")
-        || s.starts_with("support.function")
-        || s.starts_with("variable.function")
-        || s.starts_with("meta.function-call.generic")
-    {
-        return Some(Token::Fn);
-    }
-
-    if s.starts_with("entity.name.type")
-        || s.starts_with("entity.name.struct")
-        || s.starts_with("entity.name.enum")
-        || s.starts_with("entity.name.trait")
-        || s.starts_with("entity.name.interface")
-        || s.starts_with("entity.name.class")
-        || s.starts_with("entity.name.impl")
-        || s.starts_with("support.type.primitive")
-        || s.starts_with("support.type.builtin")
-    {
-        return Some(Token::Type);
-    }
-
-    if s.starts_with("support.type.property-name")
-        || s.starts_with("punctuation.support.type.property-name")
-        || s.starts_with("entity.other.attribute-name")
-        || s.starts_with("variable.other.property")
-        || s.starts_with("variable.other.member")
-        || s.starts_with("variable.other.readwrite.member")
-        || s.starts_with("variable.parameter")
-        || s.starts_with("meta.object-literal.key")
-        || s.starts_with("entity.name.tag.yaml")
-    {
-        return Some(Token::Prop);
-    }
-
-    if s.starts_with("entity.name.tag")
-        || s.starts_with("entity.name.section")
-        || s.starts_with("entity.name.namespace")
-        || s.starts_with("entity.name.module")
-        || s.starts_with("entity.other.inherited-class")
-        || s.starts_with("support.class")
-    {
-        return Some(Token::Entity);
-    }
-
-    if s.starts_with("support.type") {
-        return Some(Token::Type);
-    }
-
-    // Stop before an outer `string` scope when inside `${...}` interpolation.
-    if s.starts_with("variable")
-        || s.starts_with("meta.interpolation")
-        || s.starts_with("meta.template.expression")
-        || s.starts_with("meta.embedded")
-    {
-        return Some(Token::Fg);
-    }
-
-    if s.starts_with("string")
-        || s.starts_with("constant.other.symbol")
-        || s.starts_with("markup.inserted")
-        || s.starts_with("markup.inline.raw")
-    {
-        return Some(Token::Str);
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::RecvTimeoutError;
+
     use super::*;
 
     #[test]
-    fn highlights_rust_and_nix_with_flexoki_classes_and_lines() {
-        let rs = "/// Doc line\npub fn greet(name: &str) -> usize {\n    42\n}\n";
-        let rs_html = highlight_code(rs, "rust");
-        assert_eq!(rs_html.matches("<span class=\"line\">").count(), 4);
-        assert!(rs_html.contains("tk-doc") || rs_html.contains("tk-comment"));
-        assert!(rs_html.contains("tk-kw"));
-        assert!(rs_html.contains("tk-fn"));
-        assert!(rs_html.contains("tk-num"));
+    fn every_line_is_a_line_and_every_run_has_its_class() {
+        assert_eq!(
+            highlight_code("/// Doc\nfn one() {\n\n}\n", "rust"),
+            "<span class=\"line\"><span class=\"tk-comment\">/// Doc</span></span>\n\
+             <span class=\"line\"><span class=\"tk-kw\">fn</span><span class=\"tk-fg\"> </span>\
+             <span class=\"tk-fn\">one</span><span class=\"tk-fg\">() {</span></span>\n\
+             <span class=\"line\"></span>\n\
+             <span class=\"line\"><span class=\"tk-fg\">}</span></span>"
+        );
+    }
 
-        let nix =
-            "{ pkgs, ... }:\n{\n  services.viewer.enable = true;\n  package = \"hc-viewer\";\n}\n";
-        let nix_html = highlight_code(nix, "nix");
-        assert_eq!(nix_html.matches("<span class=\"line\">").count(), 5);
-        assert!(nix_html.contains("tk-str"));
-        assert!(nix_html.contains("tk-num") || nix_html.contains("tk-kw"));
+    /// In a process of its own: a thread that hangs cannot be stopped, and a test that
+    /// hangs says nothing.
+    #[test]
+    fn no_grammar_hangs() {
+        const CHILD: &str = "HC_TEST_GRAMMARS";
+        if std::env::var_os(CHILD).is_some() {
+            let langs = "js jsx ts tsx html svelte vue php md rust nix bash python json yaml toml css scss c cpp \
+                go sql diff kotlin swift lua java ruby fish gdscript scala typst mediawiki";
+            for lang in langs.split(' ') {
+                for code in [
+                    "foo /* c */",
+                    "a = b /*",
+                    "return x /*\n y */",
+                    "export default foo /* b",
+                    "<script>\nfoo /* a",
+                    "```js\nfoo /* a\n```\n```scala\nclass A @- b\n```",
+                    "class A @- b",
+                    "type A = B @+ C",
+                    "type A = (B @@ C)",
+                    "type A = B @Ⓐ C",
+                    "class A @🅰 b",
+                    "```scala\nclass A @🅰 b\n```",
+                    "<syntaxhighlight lang=\"scala\">class A @- b",
+                    "def f() -> : x",
+                    "x = { : = , }",
+                    "echo \"$(a $( \"$(",
+                ] {
+                    eprintln!("{lang}: {code:?}");
+                    highlight_lines(code, lang);
+                }
+            }
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "highlight::tests::no_grammar_hangs",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufRead::lines(stderr).map_while(Result::ok) {
+                let _ = tell.send(line);
+            }
+        });
+        let mut said: Vec<String> = Vec::new();
+        loop {
+            // For one snippet, so that a slow machine is not taken for a hang.
+            match told.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(line) => said.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("hangs at {:?}", said.last());
+                }
+            }
+        }
+        assert!(child.wait().unwrap().success(), "{said:#?}");
+        assert!(
+            said.last()
+                .is_some_and(|last| last.starts_with("mediawiki")),
+            "{said:#?}"
+        );
+    }
+
+    /// Among them lines that end a comment or a string.
+    #[test]
+    fn what_follows_a_line_that_would_hang_keeps_its_colors() {
+        let val = highlight_lines("val a = 1", "scala");
+        for before in [
+            "type A = B @+ C",
+            "type A = B @Ⓐ C",
+            "/** a\n * b@*/",
+            "val q = \"\"\"\n a\n @-x\"\"\"",
+        ] {
+            let lines = highlight_lines(&format!("{before}\nval a = 1"), "scala");
+            assert_eq!(lines.last(), val.first(), "after {before:?}");
+            let text: String = lines[..lines.len() - 1]
+                .iter()
+                .map(|runs| runs.iter().map(|run| run.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(text, before);
+        }
+        let lines = highlight_lines("type A = B @+ C", "scala");
+        assert_eq!(lines[0][0].token, Token::Decl);
     }
 
     #[test]

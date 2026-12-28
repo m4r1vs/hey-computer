@@ -8,6 +8,7 @@ pub use hc_markdown::{
 
 use hc_markdown::collapse_plain_text;
 
+use crate::code_colors::{Paper, style_sheet};
 use crate::highlight::escape_html;
 
 /* --------------------------------------------------------------------------
@@ -586,6 +587,7 @@ pub fn render_export_html(doc: &ExportDocument, extra_css: Option<&str>) -> Stri
         combined_css.push('\n');
     }
     combined_css.push_str(STANDALONE_EXPORT_CSS);
+    combined_css.push_str(&style_sheet(Paper::White));
 
     let mut turns_html = String::new();
     let multi = doc.turns.len() > 1;
@@ -654,7 +656,7 @@ pub fn render_export_html(doc: &ExportDocument, extra_css: Option<&str>) -> Stri
 }
 
 /// Self-contained Flexoki Warm Paper editorial CSS for standalone HTML exports,
-/// including Flexoki `.tk-*` syntax highlighting, MathML styling, callouts,
+/// including MathML styling, callouts,
 /// tables, and light-mode `@media print` pagination rules. The theme color is
 /// `--primary-light`, if the caller's CSS has it (`viewer_core::palette`).
 pub const STANDALONE_EXPORT_CSS: &str = r#"
@@ -669,18 +671,6 @@ pub const STANDALONE_EXPORT_CSS: &str = r#"
   --muted-text-color: 111, 110, 105;
   --primary-color: var(--primary-light, 85, 101, 9);
   --error-color: 185, 28, 30;
-  --tk-fg: #100F0F;
-  --tk-comment: #6F6E69;
-  --tk-doc: #878580;
-  --tk-kw: #66800B;
-  --tk-op: #AF3029;
-  --tk-str: #24837B;
-  --tk-fn: #BC5215;
-  --tk-entity: #BC5215;
-  --tk-type: #AD8301;
-  --tk-prop: #205EA6;
-  --tk-num: #5E409D;
-  --tk-meta: #A02F6F;
   --hairline-border: rgba(16, 15, 15, 0.12);
   --card-border: rgba(var(--primary-color), 0.22);
 }
@@ -849,19 +839,6 @@ html, body.hc-export-doc {
   display: inline-block;
   min-width: 100%;
 }
-
-.tk-fg      { color: var(--tk-fg); }
-.tk-comment { color: var(--tk-comment); font-style: italic; }
-.tk-doc     { color: var(--tk-doc); font-style: italic; }
-.tk-kw      { color: var(--tk-kw); }
-.tk-op      { color: var(--tk-op); }
-.tk-str     { color: var(--tk-str); }
-.tk-fn      { color: var(--tk-fn); font-weight: 700; }
-.tk-entity  { color: var(--tk-entity); }
-.tk-type    { color: var(--tk-type); }
-.tk-prop    { color: var(--tk-prop); }
-.tk-num     { color: var(--tk-num); }
-.tk-meta    { color: var(--tk-meta); }
 
 .markdown-content .table-scroll {
   margin: 1.1rem 0;

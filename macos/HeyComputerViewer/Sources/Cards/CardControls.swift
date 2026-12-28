@@ -18,6 +18,12 @@ struct InputView: View {
                 Text(slider.label)
                 SliderView(slider: slider)
             }
+        case .stepper(let stepper):
+            HStack(spacing: 16) {
+                Text(stepper.label)
+                Spacer(minLength: 0)
+                StepperView(stepper: stepper)
+            }
         case .choice(let choice): ChoiceView(choice: choice)
         case .field(let field): FieldView(field: field)
         default: EmptyView()

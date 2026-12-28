@@ -40,8 +40,8 @@ final class ConversationCardTests: XCTestCase {
             for block in blocks {
                 let found: (String, Bool)? = switch block {
                 case .part(_, _, let blocks), .highlight(_, let blocks): find(blocks)
-                case .cells(let cells): cells.lazy.compactMap(find).first
-                case .rows(let rows): rows.lazy.compactMap { row -> (String, Bool)? in
+                case .cells(let cells), .split(let cells): cells.lazy.compactMap(find).first
+                case .rows(let rows), .steps(let rows): rows.lazy.compactMap { row -> (String, Bool)? in
                         switch row {
                         case .fold(let key, _, let isOpen, _): (key, isOpen)
                         case .entry(_, _, let body, _): find(body)
@@ -137,6 +137,31 @@ final class ConversationCardTests: XCTestCase {
         XCTAssertEqual(view.host.model.card?.isActive, false)
         XCTAssertEqual(view.host.model.card?.rev, "new")
         assertHeightsAreRight()
+    }
+
+    /// Neither do the words around it, nor is there another height to remember.
+    func testAnotherDayOnACardMovesNothing() async throws {
+        stage.resize(width: 420, height: 420)
+        stage.load([turn(1, try Made.widget("w", "expand/weather_rain_week")), turn(2, try Made.widget("x", "expand/hue_rooms"))], place: .y(0))
+        await stage.settle()
+        let card = try XCTUnwrap(try segment(1, "w").host.model.card), input = input(1, "w")
+        var courses: [CardNode.Course] = []
+        card.walk { if case .course(let course) = $0 { courses.append(course) } }
+        let course = try XCTUnwrap(courses.first), seen = stage.view.seen, end = stage.endY, corrections = stage.view.corrections
+        for day in [3, 6, 0] {
+            input.choose(day, in: course, of: card)
+            await stage.settle()
+            XCTAssertEqual(stage.view.seen, seen)
+            XCTAssertEqual(stage.endY, end)
+        }
+        XCTAssertEqual(stage.view.corrections, corrections)
+        assertHeightsAreRight()
+        // The choice is still there when the card has been out of sight.
+        input.choose(4, in: course, of: card)
+        stage.view.scroll(to: .turn(2))
+        await stage.settle()
+        XCTAssertEqual(self.input(1, "w").cover(of: card)?.title, course.points[4].cover?.title)
+        XCTAssertEqual(model.cards.inputs.lines(beside: ""), [], "it is no change")
     }
 
     // MARK: Changes that go along with a message

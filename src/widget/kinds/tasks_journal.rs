@@ -14,7 +14,7 @@ use super::super::data::{Obj, line, named, some, told, unseen};
 use super::super::host::HostAction;
 use super::super::limits::{LABEL_CHARS, TEXT_CHARS, TITLE_CHARS};
 use super::super::tree::Node;
-use super::{Build, Item, more, note, section, shown};
+use super::{Build, Item, list, more, note, section, shown};
 
 const TASKS: usize = 60;
 
@@ -110,7 +110,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
     rows.extend(more(hidden));
     if !rows.is_empty() {
-        journal.push(Node::List { children: rows });
+        journal.push(list(rows));
     }
     if writable {
         journal.push(Node::Field {
@@ -160,7 +160,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
     rows.extend(more(hidden));
     if !rows.is_empty() {
-        dated.push(Node::List { children: rows });
+        dated.push(list(rows));
     }
 
     let mut panes = vec![section("Vault Daily Note", journal)];

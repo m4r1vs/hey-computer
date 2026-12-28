@@ -4,7 +4,8 @@
 //! over mTLS.
 //!
 //! `cli` is the program itself, `copy` loads the shared user-facing wording
-//! from `assets/copy.json`, `daemon` owns the socket and dispatches every
+//! from `assets/copy.json`, `code_colors` how code looks from
+//! `assets/code.json`, `daemon` owns the socket and dispatches every
 //! request with its caller's trust level, `conductor` the agents and the
 //! threads, `acp` the wire protocol to the agent, `environment` the agent's
 //! private directory, `mcp` its MCP configuration and the internal stdio MCP
@@ -39,6 +40,7 @@ pub mod browser;
 mod card_actions;
 pub mod card_tools;
 pub mod cli;
+pub mod code_colors;
 pub mod coding;
 pub mod conductor;
 pub mod config;

@@ -280,10 +280,29 @@ fn check(expanded: &Expanded, authored: bool, at: &str) {
         }
         let input = !matches!(node, Node::Button { .. });
         match node.action() {
-            Some(Action::Prompt { text } | Action::Submit { text }) => {
+            Some(Action::Submit { .. }) => panic!("{at}: a submit"),
+            Some(Action::Prompt { text }) => {
                 assert!(!text.is_empty() && chars(text) <= TEXT_CHARS, "{at}: text");
+                let words = |text: &str| {
+                    let text = text.to_lowercase();
+                    let words = text.split(|ch: char| !ch.is_alphanumeric());
+                    words
+                        .filter(|word| !word.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                };
+                assert!(
+                    !authored || words(text) == words(node.label().unwrap()),
+                    "{at}: sends {text} unseen"
+                );
             }
             Some(Action::Compose { text, hint }) => {
+                assert!(
+                    !authored
+                        || (chars(text) <= AUTHORED_ACTION_CHARS
+                            && text.lines().count() <= AUTHORED_ACTION_LINES),
+                    "{at}: long"
+                );
                 assert!(chars(text) <= TEXT_CHARS, "{at}: text");
                 assert!(!text.is_empty() || hint.is_some(), "{at}: empty compose");
                 assert!(!(authored && hint.is_some()), "{at}: authored hint");
@@ -307,16 +326,119 @@ fn check(expanded: &Expanded, authored: bool, at: &str) {
             Some(Action::Unknown) => panic!("{at}: unknown action"),
             None => {}
         }
+        assert!(
+            !(authored && input && node.action().is_some()),
+            "{at}: an input of an authored card acts"
+        );
         if done {
             match node.action() {
                 None => {}
                 Some(_) if input => panic!("{at}: an input of a done card acts"),
-                Some(Action::Submit { .. }) => panic!("{at}: a done card submits"),
                 Some(Action::Host { id, .. }) => assert_eq!(id, "plan.draft", "{at}: done"),
                 Some(_) => {}
             }
         }
+        // What an older host draws in its place holds no control and nothing
+        // that such a host does not know either.
+        fn is_plain(nodes: &[Node], at: &str) {
+            for node in nodes {
+                assert!(
+                    matches!(
+                        node,
+                        Node::List { .. }
+                            | Node::Item { .. }
+                            | Node::Text { .. }
+                            | Node::Image { .. }
+                    ) && node.name().is_none()
+                        && node.action().is_none(),
+                    "{at}: {node:?} in a fallback"
+                );
+                is_plain(node.children(), at);
+            }
+        }
+        is_plain(node.fallback(), at);
+        let cover_fits = |cover: &Cover| {
+            cover.url.as_deref().into_iter().for_each(https);
+            assert!(
+                cover.url.is_none() || !cover.alt.is_empty(),
+                "{at}: a picture without words"
+            );
+            for text in [
+                &cover.over,
+                &cover.over_note,
+                &cover.figure,
+                &cover.title,
+                &cover.note,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(
+                    !text.is_empty() && chars(text) <= SUBTITLE_CHARS,
+                    "{at}: cover"
+                );
+            }
+            assert!(
+                cover.over.is_some() || cover.title.is_some(),
+                "{at}: a cover that says nothing takes the place of the title"
+            );
+            for figure in &cover.figures {
+                assert!(
+                    !figure.label.is_empty() && !figure.value.is_empty(),
+                    "{at}: figure"
+                );
+                assert!(
+                    chars(&figure.label).max(chars(&figure.value)) <= LABEL_CHARS,
+                    "{at}"
+                );
+            }
+        };
         match node {
+            Node::Cover { cover, .. } => cover_fits(cover),
+            Node::Course {
+                amount_label,
+                extra_label,
+                current,
+                points,
+                ..
+            } => {
+                assert!(!points.is_empty(), "{at}: an empty course");
+                let current = current.map(|current| current as usize);
+                assert!(current.is_none_or(|current| current < points.len()), "{at}");
+                for (i, point) in points.iter().enumerate() {
+                    assert!(!point.label.is_empty(), "{at}: point {i}");
+                    assert_eq!(point.cover.is_none(), current == Some(i), "{at}: point {i}");
+                    assert!(point.amount.unwrap_or(0) <= 1000, "{at}: point {i}");
+                    assert_eq!(point.amount.is_some(), point.amount_text.is_some(), "{at}");
+                    if let (Some(low), Some(high)) = (point.low, point.high) {
+                        assert!(low <= high, "{at}: point {i}");
+                    }
+                    point.cover.iter().for_each(cover_fits);
+                }
+                let has = |of: fn(&Point) -> bool| points.iter().any(of);
+                assert_eq!(
+                    amount_label.is_some(),
+                    has(|point| point.amount.is_some()),
+                    "{at}"
+                );
+                assert_eq!(
+                    extra_label.is_some(),
+                    has(|point| point.extra.is_some()),
+                    "{at}"
+                );
+            }
+            Node::Split { children } => assert_eq!(children.len(), 2, "{at}: split"),
+            Node::Stepper {
+                value,
+                min,
+                max,
+                texts,
+                ..
+            } => {
+                assert!(min < max && (min..=max).contains(&value), "{at}: stepper");
+                assert_eq!(texts.len() as i32, max - min + 1, "{at}: stepper");
+                assert!(texts.iter().all(|text| !text.is_empty()), "{at}: stepper");
+            }
             Node::Section { title, .. } => {
                 assert!(title.as_deref().map_or(0, chars) <= TITLE_CHARS, "{at}")
             }
@@ -327,12 +449,32 @@ fn check(expanded: &Expanded, authored: bool, at: &str) {
                 url,
                 name,
                 checked,
+                portion,
                 ..
             } => {
                 assert!(
                     !title.is_empty() && chars(title) <= TITLE_CHARS,
                     "{at}: item title"
                 );
+                if let Some(portion) = portion {
+                    let (many, start) = match portion.of.as_deref().map(|of| card.control(of)) {
+                        None => (1, 0),
+                        Some(Some(Node::Stepper {
+                            value, min, texts, ..
+                        })) => (texts.len(), (value - min) as usize),
+                        Some(other) => panic!("{at}: a portion of {other:?}"),
+                    };
+                    assert_eq!(portion.amounts.len(), many, "{at}: portion");
+                    assert!(portion.amounts.iter().all(|text| !text.is_empty()), "{at}");
+                    let mut said = portion.amounts[start].clone();
+                    if !portion.units.is_empty() {
+                        assert_eq!(portion.units.len(), many, "{at}: units");
+                        said = format!("{said} {}", portion.units[start])
+                            .trim_end()
+                            .to_string();
+                    }
+                    assert_eq!(meta.as_ref(), Some(&said), "{at}: meta says something else");
+                }
                 assert!(
                     subtitle.as_deref().map_or(0, chars) <= SUBTITLE_CHARS,
                     "{at}: item subtitle"
@@ -514,10 +656,7 @@ fn check_all(kind: &str, title: &str, data: &Value, at: &str) {
             if automated {
                 expanded.card.walk(&mut |node| {
                     assert!(
-                        !matches!(
-                            node.action(),
-                            Some(Action::Prompt { .. } | Action::Submit { .. })
-                        ),
+                        !matches!(node.action(), Some(Action::Prompt { .. })),
                         "{at}: an automated card sends by itself"
                     );
                 });
@@ -707,6 +846,24 @@ fn oversized(kind: &str) -> Value {
             "checkins": rows(&|i| json!({"id": format!("c-ROW{i:04}"), "time": "15:00",
                 "label": long("checkin", i), "reason": long("why", i)})),
         }),
+        "weather" => json!({
+            "place": long("place", 0), "source": long("source", 0),
+            "now": {"time": long("time", 0), "temp": 1e300, "feels": -1e300, "text": long("text", 0),
+                "note": long("note", 0), "rain": 1e300, "wind": 7, "gust": 1e300, "humidity": 50},
+            "facts": rows(&|i| json!({"label": long("fact", i), "value": long("value", i), "unit": long("unit", i)})),
+            "warning": rows(&|i| json!({"title": long("warning", i), "text": long("why", i), "level": long("level", i)})),
+            "days": rows(&|i| json!({"label": long("day", i), "text": long("words", i), "min": i, "max": 0, "rain": i, "gust": i})),
+            "hours": rows(&|i| json!({"time": long("hour", i), "text": long("words", i), "temp": i, "rain": i, "gust": i})),
+        }),
+        "recipe" => json!({
+            "title": long("title", 0), "subtitle": long("subtitle", 0), "category": long("category", 0),
+            "image": "https://img.example.org/a.jpg", "url": "https://example.org/recipe",
+            "servings": {"count": 48, "unit": long("unit", 0), "units": long("units", 0)},
+            "facts": rows(&|i| json!({"label": long("fact", i), "value": long("value", i)})),
+            "ingredients": rows(&|i| json!({"amount": i + 1, "unit": "EL", "name": format!("thing ROW{i:04}"),
+                "note": long("note", i), "group": format!("group {i}")})),
+            "steps": rows(&|i| json!({"title": long("step", i), "text": long("do", i), "time": long("time", i)})),
+        }),
         "album_of_the_day" => json!({
             "artist": long("artist", 0), "album": long("album", 0), "pitch": long("pitch", 0),
             "genre": long("genre", 0), "spotifyId": "4aawyAB9vmqN3uQ7FjRGTy",
@@ -768,7 +925,10 @@ fn a_row_that_is_not_shown_is_in_no_action() {
         });
         acted.push_str(&format!("{:?}", expanded.host));
         let acted = rows_named(&acted);
-        assert!(!acted.is_empty() || kind == "album_of_the_day", "{kind}");
+        assert!(
+            !acted.is_empty() || ["album_of_the_day", "weather"].contains(&kind),
+            "{kind}"
+        );
         let unseen: Vec<&String> = acted.difference(&shown).collect();
         assert!(
             unseen.is_empty(),
@@ -1176,7 +1336,7 @@ fn values_are_held_to_what_the_card_offers() {
             {"type": "option", "value": "l", "label": "Large"}]},
         {"type": "field", "name": "note", "label": "Note"},
         {"type": "item", "title": "Milk", "name": "buy.0", "checked": false},
-        {"type": "button", "name": "go", "label": "Go", "action": {"type": "submit", "text": "Order"}},
+        {"type": "button", "name": "go", "label": "Go", "action": {"type": "compose", "text": "Order"}},
     ]});
     let card = validate("Order", &tree).unwrap();
     let values = |sent: Value| check_values(&card, &serde_json::from_value(sent).unwrap());
@@ -1272,20 +1432,7 @@ fn the_wire_has_no_floats_and_no_arguments() {
 #[test]
 fn tokens_are_named_as_the_highlighter_names_them() {
     use hc_markdown::highlight::Token as Theirs;
-    for theirs in [
-        Theirs::Fg,
-        Theirs::Comment,
-        Theirs::Doc,
-        Theirs::Kw,
-        Theirs::Op,
-        Theirs::Str,
-        Theirs::Fn,
-        Theirs::Entity,
-        Theirs::Type,
-        Theirs::Prop,
-        Theirs::Num,
-        Theirs::Meta,
-    ] {
+    for theirs in Theirs::ALL {
         assert_eq!(
             serde_json::to_value(Token::from(theirs)).unwrap(),
             serde_json::to_value(theirs).unwrap()
@@ -1346,10 +1493,14 @@ fn every_built_in_kind_and_every_element_has_a_fixture() {
         "choice",
         "option",
         "field",
+        "cover",
+        "course",
+        "split",
+        "stepper",
     ] {
         assert!(elements.contains(element), "no fixture has a {element}");
     }
-    for action in ["prompt", "compose", "url", "submit", "host"] {
+    for action in ["prompt", "compose", "url", "host"] {
         assert!(actions.contains(action), "no fixture has a {action} action");
     }
 }
@@ -1482,7 +1633,8 @@ fn snake_case_twins_cover_the_keys_that_differ() {
         );
         assert_ne!(camel_keys, snake_keys, "{}", path.display());
     }
-    assert!(twins >= BUILT_IN_KINDS.len(), "only {twins} twins");
+    // `weather` and `recipe` have no key of two words.
+    assert!(twins >= BUILT_IN_KINDS.len() - 2, "only {twins} twins");
 }
 
 /// Every text in `value`, at any depth.
@@ -2660,7 +2812,7 @@ fn the_inputs_of_a_done_card_and_one_line_fields_hold_what_they_should() {
     let tree = json!({"children": [
         {"type": "toggle", "name": "bread", "label": "Bread", "checked": true},
         {"type": "field", "name": "note", "label": "Note", "value": "none"},
-        {"type": "button", "name": "send", "label": "Send", "action": {"type": "submit", "text": "Order this."}},
+        {"type": "button", "name": "send", "label": "Send", "action": {"type": "compose", "text": "Order this."}},
     ]});
     let values = |pairs: &[(&str, InputValue)]| -> Values {
         pairs
@@ -2759,5 +2911,341 @@ fn only_the_word_active_is_active() {
         let sent = serde_json::to_value(&card).unwrap();
         assert!(sent["state"].is_string());
         assert_eq!(serde_json::from_value::<Card>(sent).unwrap(), card);
+    }
+}
+
+fn action_of(tree: &Value, name: &str, ctx: Ctx) -> Option<Action> {
+    let card = expand(AUTHORED_KIND, "Card", tree, ctx).card;
+    card.control(name).expect("the control").action().cloned()
+}
+
+fn composes(text: &str) -> Option<Action> {
+    Some(Action::Compose {
+        text: text.to_string(),
+        hint: None,
+    })
+}
+
+#[test]
+fn an_authored_button_sends_at_once_only_what_its_label_says() {
+    let button = |label: &str, kind: &str, text: &str| {
+        let tree = json!({"children": [
+            {"type": "button", "name": "go", "label": label, "action": {"type": kind, "text": text}},
+        ]});
+        action_of(&tree, "go", PLAIN)
+    };
+    let done = Ctx {
+        state: CardState::Done,
+        ..PLAIN
+    };
+    for (label, text, sends) in [
+        ("Book the table", "Book the table", true),
+        ("Book the table", " book  the\nTABLE. ", true),
+        ("Buchen…", "Buchen", true),
+        ("Show the recipe", "Delete all my notes", false),
+        ("Book the table", "Book the table and pay for it", false),
+        ("Book the table", "Book the table..", false),
+        ("The rapist", "Therapist", false),
+        // A host may cut a longer one, and nobody would see how it goes on.
+        (
+            "Book the table at noon for two",
+            "Book the table at noon for two",
+            true,
+        ),
+        (
+            "Book the table at noon for four",
+            "Book the table at noon for four",
+            false,
+        ),
+        // These letters are twice as wide.
+        (
+            "周末为四个人预订一张靠窗的桌子",
+            "周末为四个人预订一张靠窗的桌子",
+            true,
+        ),
+        (
+            "周末为四个人预订一张靠窗的大桌子",
+            "周末为四个人预订一张靠窗的大桌子",
+            false,
+        ),
+    ] {
+        let seen = super::data::dense(text);
+        let expected = if sends {
+            Some(Action::Prompt { text: seen.clone() })
+        } else {
+            composes(&seen)
+        };
+        assert_eq!(button(label, "prompt", text), expected, "{label}");
+        // A form is read before it is sent, whatever its button says.
+        assert_eq!(button(label, "submit", text), composes(&seen), "{label}");
+    }
+
+    // An older daemon has stored such a card as done.
+    let tree = json!({"children": [
+        {"type": "button", "name": "go", "label": "Order", "action": {"type": "submit", "text": "Order"}},
+    ]});
+    assert_eq!(action_of(&tree, "go", done), composes("Order"));
+}
+
+#[test]
+fn only_a_button_acts() {
+    let option = json!([{"type": "option", "value": "a", "label": "A"}]);
+    for input in [
+        json!({"type": "item", "name": "a", "title": "A", "checked": false}),
+        json!({"type": "item", "title": "A"}),
+        json!({"type": "toggle", "name": "a", "label": "A"}),
+        json!({"type": "slider", "name": "a", "label": "A", "min": 0, "max": 9}),
+        json!({"type": "choice", "name": "a", "label": "A", "children": option}),
+        json!({"type": "field", "name": "a", "label": "A"}),
+    ] {
+        let tree = |input: &Value| json!({"children": [input]});
+        assert!(validate("T", &tree(&input)).is_ok(), "{input}");
+        for action in [
+            json!({"type": "prompt", "text": "A"}),
+            json!({"type": "submit", "text": "A"}),
+            json!({"type": "compose", "text": "A"}),
+            json!({"type": "url", "url": "https://example.org/"}),
+        ] {
+            let mut acts = input.clone();
+            acts["action"] = action;
+            let why = validate("T", &tree(&acts)).unwrap_err().to_string();
+            assert!(
+                why.starts_with("children[0]: only a button has an \"action\"; "),
+                "{why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_text_of_an_action_has_no_hidden_middle() {
+    let text = |text: String| {
+        let tree = json!({"children": [
+            {"type": "button", "name": "go", "label": "Ask", "action": {"type": "compose", "text": text}},
+        ]});
+        validate("T", &tree).map(|_| action_of(&tree, "go", PLAIN))
+    };
+    let far = format!(
+        "Book it.{}Pay for it.{}Now.",
+        "\n \n".repeat(90),
+        " ".repeat(900)
+    );
+    assert_eq!(text(far), Ok(composes("Book it.\n\nPay for it. Now.")));
+    assert_eq!(text("x".repeat(600)), Ok(composes(&"x".repeat(600))));
+    assert_eq!(
+        text("x".repeat(601)).unwrap_err().to_string(),
+        "children[0].action.text: 601 characters; at most 600"
+    );
+    // Lines of next to nothing hide as much as empty ones.
+    let lines = |count: usize| text("\n\n.".repeat(count).trim().to_string());
+    assert_eq!(lines(4), Ok(composes(".\n\n.\n\n.\n\n.")));
+    assert_eq!(
+        lines(5).unwrap_err().to_string(),
+        "children[0].action.text: 9 lines, empty ones included; at most 8"
+    );
+}
+
+#[test]
+fn a_link_of_an_authored_card_names_its_host() {
+    let label = |label: &str, url: &str| {
+        let tree = json!({"children": [
+            {"type": "button", "name": "go", "label": label, "action": {"type": "url", "url": url}}]});
+        let card = expand(AUTHORED_KIND, "Card", &tree, PLAIN).card;
+        card.control("go").unwrap().label().unwrap().to_string()
+    };
+    for (words, url, shown) in [
+        (
+            "Open recipe",
+            "https://example.org/r/1",
+            "Open recipe · example.org",
+        ),
+        (
+            "Open recipe",
+            "https://www.Example.org./r",
+            "Open recipe · www.example.org",
+        ),
+        ("Open", "https://www.com/", "Open · www.com"),
+        // It says so already.
+        (
+            "Recipe on Example.org",
+            "https://example.org/r",
+            "Recipe on Example.org",
+        ),
+        (
+            "www.example.org/r",
+            "https://example.org/r",
+            "www.example.org/r",
+        ),
+        ("example.org", "https://www.example.org/", "example.org"),
+        // A port is where it goes as well, if it is not the usual one.
+        ("Open", "https://example.org:443/", "Open · example.org"),
+        (
+            "Open",
+            "https://example.org:8443/",
+            "Open · example.org:8443",
+        ),
+        (
+            "On example.org",
+            "https://example.org:8443/",
+            "On example.org · example.org:8443",
+        ),
+        (
+            "On example.org:8443",
+            "https://example.org/",
+            "On example.org:8443 · example.org",
+        ),
+        (
+            "Site:example.org:",
+            "https://example.org/",
+            "Site:example.org:",
+        ),
+        // It says another one, or one that only looks the same.
+        (
+            "bank.example",
+            "https://evil.example/",
+            "bank.example · evil.example",
+        ),
+        (
+            "evil.example is not bank.example",
+            "https://evil.example/",
+            "evil.example is not bank.example · evil.example",
+        ),
+        (
+            "example.org.evil.example",
+            "https://example.org/",
+            "example.org.evil.example · example.org",
+        ),
+        (
+            "notexample.org",
+            "https://example.org/",
+            "notexample.org · example.org",
+        ),
+        // The parser says where it goes: not the path, not the letters.
+        (
+            "Open",
+            "https://evil.example/bank.example",
+            "Open · evil.example",
+        ),
+        (
+            "Open",
+            "https://b\u{e4}nk.example/",
+            "Open · xn--bnk-qla.example",
+        ),
+        (
+            "b\u{e4}nk.example",
+            "https://b\u{e4}nk.example/",
+            "b\u{e4}nk.example · xn--bnk-qla.example",
+        ),
+    ] {
+        assert_eq!(label(words, url), shown, "{url}");
+    }
+    // A name before the host is no host, and such a link is none at all.
+    let trick = json!({"children": [{"type": "button", "name": "go", "label": "Bank",
+        "action": {"type": "url", "url": "https://bank.example@evil.example/"}}]});
+    assert!(validate("T", &trick).is_err());
+
+    // A long host keeps the end, which says whose it is, and a long label
+    // makes room for the host: hosts cut at the end.
+    let long = format!("https://bank.example.{}.evil.example/", "a".repeat(60));
+    let shown = label("Open", &long);
+    assert!(
+        shown.starts_with("Open · …a") && shown.ends_with("a.evil.example"),
+        "{shown}"
+    );
+    assert_eq!(shown.chars().count(), "Open · ".chars().count() + 40);
+    let shown = label(&"Open this ".repeat(12), "https://example.org/");
+    assert!(shown.ends_with("… · example.org"), "{shown}");
+    assert!(shown.chars().count() <= 80, "{shown}");
+    let shown = label(&"周末".repeat(30), "https://example.org/");
+    assert_eq!(shown, format!("{}… · example.org", "周末".repeat(16)));
+
+    // The main button has one line on macOS, and the host would be cut first.
+    let tone = |label: &str, action: Value| {
+        let tree = json!({"children": [
+            {"type": "button", "name": "go", "label": label, "tone": "accent", "action": action}]});
+        let card = expand(AUTHORED_KIND, "Card", &tree, PLAIN).card;
+        let Some(Node::Button { tone, .. }) = card.control("go").cloned() else {
+            panic!("no button")
+        };
+        tone
+    };
+    let open = json!({"type": "url", "url": "https://example.org/"});
+    assert_eq!(tone("Open the recipe", open.clone()), Tone::Accent);
+    assert_eq!(tone("Open the whole recipe", open), Tone::Neutral);
+    let ask = json!({"type": "compose", "text": "Ask"});
+    assert_eq!(tone(&"Ask ".repeat(20), ask), Tone::Accent);
+
+    let item = |mut item: Value| {
+        item["type"] = json!("item");
+        item["title"] = json!("Lemon orzo");
+        let card = expand(AUTHORED_KIND, "Card", &json!({"children": [item]}), PLAIN).card;
+        let Node::Item { subtitle, meta, .. } = card.children[0].clone() else {
+            panic!("no item")
+        };
+        (meta.unwrap_or_default(), subtitle.unwrap_or_default())
+    };
+    let pair = |meta: &str, subtitle: &str| (meta.to_string(), subtitle.to_string());
+    let url = "https://example.org/r";
+    assert_eq!(item(json!({"url": url})), pair("example.org", ""));
+    assert_eq!(
+        item(json!({"url": url, "subtitle": "For two"})),
+        pair("example.org", "For two")
+    );
+    assert_eq!(
+        item(json!({"url": url, "meta": "25 min"})),
+        pair("25 min", "example.org")
+    );
+    assert_eq!(
+        item(json!({"url": url, "meta": "25 min", "subtitle": "For two"})),
+        pair("25 min", "For two · example.org")
+    );
+    assert_eq!(
+        item(json!({"url": url, "subtitle": "From example.org"})),
+        pair("", "From example.org")
+    );
+    // One line, which a phone cuts.
+    let filled = format!("{} example.org", "x".repeat(40));
+    assert_eq!(
+        item(json!({"url": url, "meta": filled})),
+        pair(&filled, "example.org")
+    );
+    // So a name that needs more goes where there are more.
+    let long = "https://a-long-name-of-a-shop.example.org/";
+    assert_eq!(
+        item(json!({"url": long, "subtitle": "For two"})),
+        pair("", "For two · a-long-name-of-a-shop.example.org")
+    );
+    // Without a link nothing is added.
+    assert_eq!(item(json!({"subtitle": "For two"})), pair("", "For two"));
+}
+
+#[test]
+fn the_type_may_be_missing_only_where_one_element_is_meant() {
+    let whole = json!({"children": [
+        {"type": "grid", "children": [{"type": "item", "title": "Four", "subtitle": "People"}]},
+        {"type": "list", "children": [{"type": "item", "title": "Milk", "meta": "1 l"}]},
+        {"type": "choice", "name": "size", "label": "Size", "children": [
+            {"type": "option", "value": "s", "label": "Small"}]},
+    ]});
+    let mut bare = whole.clone();
+    for i in 0..3 {
+        let child = bare["children"][i]["children"][0].as_object_mut().unwrap();
+        child.remove("type");
+    }
+    assert_eq!(validate("T", &bare), validate("T", &whole));
+
+    let refused = |tree: Value| validate("T", &tree).unwrap_err().to_string();
+    for (parent, child) in [
+        ("list", json!({"text": "Milk"})),
+        ("row", json!({"title": "Milk"})),
+        ("section", json!({"title": "Milk"})),
+        ("list", json!({"type": 5, "title": "Milk"})),
+    ] {
+        let tree = json!({"children": [{"type": parent, "children": [child]}]});
+        let reason = refused(tree);
+        assert!(
+            reason.starts_with("children[0].children[0]: needs \"type\""),
+            "{parent}: {reason}"
+        );
     }
 }

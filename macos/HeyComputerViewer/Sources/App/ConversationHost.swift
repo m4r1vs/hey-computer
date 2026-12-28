@@ -37,7 +37,12 @@ enum DetailPage: String {
 extension AppState {
     /// That of the window or the prompt, or one of its `DetailPage`s.
     func makeConversation(of page: DetailPage? = nil) -> ConversationModel {
-        let cards = CardContext(copy: copy.card, accent: themeManager.accent)
+        let cards = CardContext(
+            images: CardImageLoader(scene: { [weak self] in
+                AssetResolver.resolveAsset(relativePath: "scenes/\($0.rawValue).webp", bootAssetsDir: self?.bootFlags.assetsDir)
+            }),
+            copy: copy.card, code: AssetResolver.codeColors(bootAssetsDir: bootFlags.assetsDir), accent: themeManager.accent
+        )
         let model = ConversationModel(
             assets: MarkdownAssets(
                 file: { [weak self] name in

@@ -13,6 +13,7 @@ struct BlocksView: View {
     var isWholeCard = false
     @Environment(\.card) private var card
     @Environment(\.isInRow) private var isInRow
+    @Environment(\.splitDepth) private var splitDepth
 
     /// Without what has nothing to show, and without the lines that Computer drew
     /// beside what stands apart as it is.
@@ -40,8 +41,10 @@ struct BlocksView: View {
     private func space(_ above: CardBlock?, _ below: CardBlock) -> CGFloat {
         // A heading right below the title is one level down, and not its next line.
         guard let above else { return isWholeCard && hasHeading(below) ? 8 : 0 }
+        if splitDepth > 1, hasHeading(above) || hasHeading(below) { return 22 }
         if hasHeading(above) || hasHeading(below) { return isInRow ? 16 : CardMetrics.betweenParts }
         if isInRow { return spacing }
+        if above.isList, case .single(.course) = below { return CardMetrics.betweenGroups + 10 }
         if areOneList(above, below) { return CardMetrics.rowPadding }
         if above.isList || below.isList { return CardMetrics.betweenGroups }
         if case .buttons = below { return max(spacing, 16) }
@@ -56,9 +59,9 @@ struct BlocksView: View {
     private func hasHeading(_ block: CardBlock) -> Bool {
         switch block {
         case .part: true
-        case .cells(let cells): cells.haveHeadings
+        case .cells(let cells), .split(let cells): cells.haveHeadings
         case .rows(let rows): isWholeCard && rows.areFolds
-        case .highlight, .facts, .buttons, .single: false
+        case .highlight, .steps, .facts, .buttons, .single: false
         }
     }
 
@@ -71,6 +74,8 @@ struct BlocksView: View {
         case .part(let title, let count, let blocks): PartView(title: title, count: count, blocks: blocks)
         case .rows(let rows): RowsView(rows: rows, areHeadings: hasHeading(block))
         case .cells(let cells): TilesView(cells: cells)
+        case .split(let parts): SplitView(parts: parts)
+        case .steps(let rows): StepsView(rows: rows)
         case .facts(let badges): FactsView(badges: badges)
         case .buttons(let buttons): ButtonsView(buttons: buttons).controlSize(isInRow ? .small : .large)
         case .single(let node): SingleView(node: node)
@@ -97,42 +102,91 @@ private extension CardBlock {
         case .cells(let cells):
             let shown = cells.filter { $0.contains { $0.shown(in: card) != nil } }
             return shown.isEmpty ? nil : .cells(shown)
+        case .split(let parts):
+            let shown = parts.filter { $0.contains { $0.shown(in: card) != nil } }
+            return shown.isEmpty ? nil : .split(shown)
         case .part(_, let count, let blocks):
             return count != nil || blocks.isEmpty || blocks.contains { $0.shown(in: card) != nil } ? self : nil
-        case .highlight, .rows, .facts, .single: return self
+        case .highlight, .rows, .steps, .facts, .single: return self
         }
     }
 
     var isList: Bool {
         switch self {
-        case .rows, .cells: true
-        case .part, .highlight, .facts, .buttons, .single: false
+        case .rows, .steps, .cells: true
+        case .part, .split, .highlight, .facts, .buttons, .single: false
         }
     }
 
     var standsApart: Bool {
         switch self {
-        case .part, .rows, .cells, .highlight, .buttons: true
+        case .part, .rows, .steps, .cells, .split, .highlight, .buttons: true
         case .facts, .single: false
         }
     }
+}
+
+extension EnvironmentValues {
+    /// How many parts are around, from a `split` on: 0 outside of one, 1 right in it.
+    @Entry var splitDepth = 0
 }
 
 struct PartView: View {
     let title: String?
     let count: CardNode.Count?
     let blocks: [CardBlock]
+    @Environment(\.splitDepth) private var splitDepth
+
+    /// One that a part begins with is about all of it, and stands in its heading.
+    private var stepper: CardNode.Stepper? {
+        guard title != nil, case .rows(let rows)? = blocks.first, case .input(.stepper(let stepper))? = rows.first else { return nil }
+        return stepper
+    }
+
+    private var rest: [CardBlock] {
+        guard stepper != nil, case .rows(let rows)? = blocks.first else { return blocks }
+        return (rows.count > 1 ? [.rows(Array(rows.dropFirst()))] : []) + blocks.dropFirst()
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: CardMetrics.belowHeading) {
+        // The groups of one half of a card are below its heading, and small.
+        let isSmall = splitDepth > 1
+        VStack(alignment: .leading, spacing: isSmall ? 8 : CardMetrics.belowHeading) {
             if title != nil || count != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    if let title { Text(title).font(.cardHeading) }
-                    Spacer(minLength: 0)
-                    if let count { CountView(count: count) }
+                if let title, let stepper {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            heading(title, isSmall).fixedSize()
+                            Spacer(minLength: 12)
+                            end(stepper)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            heading(title, isSmall)
+                            end(stepper)
+                        }
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        if let title { heading(title, isSmall) }
+                        Spacer(minLength: 0)
+                        if let count { CountView(count: count) }
+                    }
                 }
             }
-            BlocksView(blocks: blocks)
+            BlocksView(blocks: rest).environment(\.splitDepth, splitDepth == 0 ? 0 : splitDepth + 1)
+        }
+    }
+
+    private func heading(_ title: String, _ isSmall: Bool) -> some View {
+        Text(title).font(isSmall ? .callout.weight(.medium) : .cardHeading)
+            .foregroundStyle(isSmall ? AnyShapeStyle(.smallPrint) : AnyShapeStyle(.primary))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func end(_ stepper: CardNode.Stepper) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            if let count { CountView(count: count) }
+            StepperView(stepper: stepper)
         }
     }
 }
@@ -190,7 +244,10 @@ struct SingleView: View {
             ImageView(url: url, alt: alt, aspect: aspect)
         case .code(_, let lines): CodeView(lines: lines.map { DiffLine(op: .same, runs: $0) }, isDiff: false)
         case .diff(_, let lines): CodeView(lines: lines, isDiff: true)
-        case .section, .row, .grid, .list, .item, .disclosure, .badge, .button, .toggle, .slider, .choice, .field,
+        case .course(let course): CourseView(course: course)
+        // Only the first child of a card is on its picture.
+        case .cover(let cover): FiguresView(figures: cover.figures)
+        case .section, .row, .grid, .split, .list, .item, .disclosure, .badge, .button, .toggle, .slider, .stepper, .choice, .field,
              .option, .unknown:
             // `CardPlan` gives each of these a place of its own.
             EmptyView()

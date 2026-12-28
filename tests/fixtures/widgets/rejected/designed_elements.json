@@ -1,0 +1,41 @@
+{
+  "about": "The elements that only the built-in kinds make, with the kinds to use, and the fields that go with them.",
+  "tree": {
+    "children": [
+      {
+        "type": "cover",
+        "scene": "rain",
+        "title": "Rain"
+      },
+      {
+        "type": "course",
+        "points": []
+      },
+      {
+        "type": "split",
+        "children": []
+      },
+      {
+        "type": "stepper",
+        "name": "n",
+        "label": "Servings"
+      },
+      {
+        "type": "list",
+        "numbered": true,
+        "children": [
+          {
+            "type": "item",
+            "title": "Gin",
+            "portion": {
+              "amounts": [
+                "30"
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "reason": "children[0]: unknown element \"cover\"; only the kinds \"weather\" and \"recipe\" make it: call show_widget with one of them as \"kind\", and with its data\nchildren[1]: unknown element \"course\"; only the kinds \"weather\" and \"recipe\" make it: call show_widget with one of them as \"kind\", and with its data\nchildren[2]: unknown element \"split\"; only the kinds \"weather\" and \"recipe\" make it: call show_widget with one of them as \"kind\", and with its data\nchildren[3]: unknown element \"stepper\"; only the kinds \"weather\" and \"recipe\" make it: call show_widget with one of them as \"kind\", and with its data\nchildren[4]: unknown field \"numbered\"; \"list\" takes children\nchildren[4].children[0]: unknown field \"portion\"; \"item\" takes title, subtitle, meta, icon, tone, url, name, checked, children"
+}

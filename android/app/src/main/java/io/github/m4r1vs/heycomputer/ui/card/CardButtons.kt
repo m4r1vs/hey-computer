@@ -60,11 +60,11 @@ internal fun CardButtons(buttons: List<CardNode.Button>, isSmall: Boolean, isOnS
 }
 
 /** Words without a container begin where the text above them does, in whichever line they are the first. */
-private fun Modifier.startingWithWords(padding: Dp) = layout { measurable, constraints ->
+private fun Modifier.startingWithWords(padding: Dp, inset: Dp) = layout { measurable, constraints ->
     val button = measurable.measure(constraints)
     layout(button.width, button.height) {
         val isFirst = coordinates?.positionInParent()?.x == 0f
-        button.placeRelative(if (isFirst) -padding.roundToPx() else 0, 0)
+        button.placeRelative(if (isFirst) (inset - padding).roundToPx() else 0, 0)
     }
 }
 
@@ -92,12 +92,13 @@ private fun CardButton(button: CardNode.Button, isSmall: Boolean, weight: Button
     }
     val colors = colorsOf(weight, button.tone, isOnSelected)
     val padding = ButtonDefaults.contentPaddingFor(height, hasStartIcon = icon != null || isLate)
+    val inset = if (isSmall) 0.dp else LocalWordInset.current
     val start = padding.calculateStartPadding(LocalLayoutDirection.current)
     Button(
         onClick = { card.run(button) },
         shapes = ButtonDefaults.shapesFor(height),
         modifier = Modifier
-            .then(if (weight == ButtonWeight.TEXT) Modifier.startingWithWords(start) else Modifier)
+            .then(if (weight == ButtonWeight.TEXT) Modifier.startingWithWords(start, inset) else Modifier)
             .heightIn(min = height),
         enabled = card.isReady(button),
         // It is not out of reach but at work.

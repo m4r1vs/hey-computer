@@ -64,13 +64,22 @@ class CardFixturesTest {
         fun go(raw: JsonElement) {
             when (raw) {
                 is JsonArray -> raw.forEach(::go)
-                is JsonObject -> for ((key, value) in raw) if (key !in WORDS) go(value)
+                is JsonObject -> for ((key, value) in raw) if (key !in WORDS && !isForOlderClients(key, raw)) go(value)
                 is JsonNull -> Unit
                 is JsonPrimitive -> if (raw.isString) add(raw.content)
             }
         }
         go(view)
     }.sorted()
+
+    /** What these say with elements of their own, they say again in older ones. */
+    private fun isForOlderClients(key: String, element: JsonObject): Boolean =
+        key == "children" && element["type"]?.jsonPrimitive?.content in setOf("cover", "course", "stepper")
+
+    private fun textsOf(cover: CardCover): List<String?> = with(cover) {
+        listOf(url, alt.ifEmpty { null }, over, overNote, figure, title, note) +
+            figures.flatMap { listOf(it.label, it.value, it.unit) }
+    }
 
     private fun read(card: Card): List<String> = buildList {
         fun say(vararg texts: String?) = addAll(texts.filterNotNull())
@@ -90,7 +99,19 @@ class CardFixturesTest {
             }
             when (node) {
                 is CardNode.Section -> say(node.title)
-                is CardNode.Item -> say(node.title, node.subtitle, node.meta, node.url)
+                is CardNode.Item -> {
+                    say(node.title, node.subtitle, node.meta, node.url)
+                    node.portion?.let { say(it.of, *it.amounts.toTypedArray(), *it.units.toTypedArray()) }
+                }
+                is CardNode.Cover -> addAll(textsOf(node.cover).filterNotNull())
+                is CardNode.Course -> {
+                    say(node.amountLabel, node.extraLabel)
+                    for (point in node.points) {
+                        say(point.label, point.amountText, point.extra)
+                        point.cover?.let { addAll(textsOf(it).filterNotNull()) }
+                    }
+                }
+                is CardNode.Stepper -> say(node.label, *node.texts.toTypedArray())
                 is CardNode.Disclosure -> say(node.title)
                 is CardNode.Text -> say(node.text)
                 is CardNode.Badge -> say(node.text)
@@ -111,7 +132,9 @@ class CardFixturesTest {
                 is CardNode.Choice -> say(node.label, node.value)
                 is CardNode.Option -> say(node.value, node.label)
                 is CardNode.Field -> say(node.label, node.value)
-                is CardNode.Row, is CardNode.Grid, is CardNode.Rows, CardNode.Divider, is CardNode.Unknown -> Unit
+                is CardNode.Row, is CardNode.Grid, is CardNode.Rows, is CardNode.Split, CardNode.Divider,
+                is CardNode.Unknown,
+                -> Unit
             }
         }
     }.sorted()
@@ -133,6 +156,10 @@ class CardFixturesTest {
                     is CardNode.Image -> seen.add(node.aspect)
                     is CardNode.Code -> node.lines.flatten().mapTo(seen) { it.token }
                     is CardNode.Diff -> node.lines.mapTo(seen) { it.op }
+                    is CardNode.Cover -> node.cover.scene?.let(seen::add)
+                    is CardNode.Course -> node.points.forEach { point ->
+                        seen.addAll(listOfNotNull(point.sky, point.cover?.scene))
+                    }
                     else -> Unit
                 }
             }
@@ -149,12 +176,13 @@ class CardFixturesTest {
                     }
                     if (tone != Tone.NEUTRAL) readTones++
                     if (icon != null) readIcons++
+                    if (node is CardNode.Course) readTones += node.points.count { it.tone != Tone.NEUTRAL }
                 }
                 assertEquals("$name: tones", tones, readTones)
                 assertEquals("$name: icons", icons, readIcons)
             }
         }
-        for (some in listOf(Tone.GOOD, TextRole.LEAD, DiffOp.DEL, DiffOp.ADD, CodeToken.KEYWORD)) {
+        for (some in listOf(Tone.GOOD, TextRole.LEAD, DiffOp.DEL, DiffOp.ADD, CodeToken.KEYWORD) + Sky.entries) {
             assertTrue("$some is in no fixture", some in seen)
         }
     }
@@ -168,7 +196,7 @@ class CardFixturesTest {
                 is JsonObject -> {
                     if ("tone" in raw) tones++
                     if ("icon" in raw) icons++
-                    raw.values.forEach(::go)
+                    for ((key, value) in raw) if (!isForOlderClients(key, raw)) go(value)
                 }
                 is JsonPrimitive -> Unit
             }
@@ -238,6 +266,7 @@ class CardFixturesTest {
                 is CardNode.Choice -> say(node.label)
                 is CardNode.Option -> say(node.label)
                 is CardNode.Field -> say(node.label)
+                is CardNode.Stepper -> say(node.label)
                 else -> Unit
             }
         }
@@ -301,6 +330,23 @@ class CardFixturesTest {
     }
 
     @Test
+    fun aPointKeepsWhatIsNotKnownApartFromNothing() {
+        val course = only(
+            """{"type":"course","current":7,"points":[{"label":"Mo","high":0,"amount":0,"amount_text":"0","sky":"frogs"},
+                {"label":"Di"}],"children":[{"type":"text","text":"Mo 0"}]}""",
+        ) as CardNode.Course
+        assertEquals(listOf(CoursePoint("Mo", high = 0, amount = 0, amountText = "0"), CoursePoint("Di")), course.points)
+        assertEquals("the older elements are not drawn as well", emptyList<CardNode>(), course.children)
+        assertFalse(course.isRange)
+    }
+
+    @Test
+    fun aSceneThatIsNotKnownLeavesAQuietHead() {
+        val cover = only("""{"type":"cover","scene":"frogs","title":"A","children":[{"type":"text","text":"A"}]}""")
+        assertEquals(CardNode.Cover(CardCover(title = "A")), cover)
+    }
+
+    @Test
     fun whatIsNoCardIsNull() {
         for (view in listOf("null", "7", "[]", "\"card\"", "{}", """{"title":null}""", """{"title":"A","group":1}""")) {
             assertNull(view, Card.of(Json.parseToJsonElement(view)))
@@ -350,7 +396,7 @@ class CardFixturesTest {
 
     private companion object {
         /** Keys whose text is not shown but means something. */
-        val WORDS = setOf("type", "state", "tone", "icon", "role", "aspect", "token", "op")
+        val WORDS = setOf("type", "state", "tone", "icon", "role", "aspect", "token", "op", "scene", "sky")
     }
 
     @Test

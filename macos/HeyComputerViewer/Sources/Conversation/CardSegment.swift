@@ -10,6 +10,7 @@ public final class CardContext {
     public let inputs: CardInputs
     public let images: CardImageLoader
     public let copy: SharedCopy.Card
+    let code: CodeColors
     /// Call `show` of the cards on screen after a change.
     public var accent: Color
     private var presses = CardPresses()
@@ -33,11 +34,13 @@ public final class CardContext {
     public var isStarting: (Bool) -> Void = { _ in }
 
     public init(
-        inputs: CardInputs = CardInputs(), images: CardImageLoader = CardImageLoader(), copy: SharedCopy.Card, accent: Color
+        inputs: CardInputs = CardInputs(), images: CardImageLoader = CardImageLoader(), copy: SharedCopy.Card,
+        code: CodeColors, accent: Color
     ) {
         self.inputs = inputs
         self.images = images
         self.copy = copy
+        self.code = code
         self.accent = accent
     }
 
@@ -98,7 +101,7 @@ public final class CardSegment: NSView {
     public init(key: CardKey, context: CardContext) {
         self.context = context
         host = CardHostView(
-            input: context.inputs.input(of: key), copy: context.copy,
+            input: context.inputs.input(of: key), copy: context.copy, code: context.code,
             image: { [images = context.images] in await images.image(at: $0) },
             perform: { [context, shown] request in
                 guard let widget = shown.widget else { return .refused(context.copy.bad) }

@@ -1,5 +1,5 @@
 {
-  "about": "A tree that Computer wrote, with every element and every action it may use. The code and the diff come back as colored lines.",
+  "about": "A tree that Computer wrote, with every element and every action it may use. The code and the diff come back as colored lines, and the prompt sends at once, because its label says the same.",
   "host": {},
   "input": {
     "data": {
@@ -39,10 +39,6 @@
                   "type": "item"
                 },
                 {
-                  "action": {
-                    "text": "Remind me tonight to export the slides for Lund.",
-                    "type": "prompt"
-                  },
                   "checked": false,
                   "children": [
                     {
@@ -174,21 +170,21 @@
               "children": [
                 {
                   "action": {
-                    "text": "Book the trip to Lund with these choices.",
-                    "type": "submit"
+                    "text": "Book the trip to Lund.",
+                    "type": "compose"
                   },
                   "icon": "check",
-                  "label": "Book it",
+                  "label": "Book the trip to Lund",
                   "name": "book",
                   "tone": "accent",
                   "type": "button"
                 },
                 {
                   "action": {
-                    "text": "What will the weather be in Lund this weekend?",
+                    "text": "Weather in Lund this weekend?",
                     "type": "prompt"
                   },
-                  "label": "Weather",
+                  "label": "Weather in Lund this weekend",
                   "name": "weather",
                   "type": "button"
                 },
@@ -300,10 +296,6 @@
                 "type": "item"
               },
               {
-                "action": {
-                  "text": "Remind me tonight to export the slides for Lund.",
-                  "type": "prompt"
-                },
                 "checked": false,
                 "children": [
                   {
@@ -336,7 +328,7 @@
               {
                 "icon": "train",
                 "meta": "09:12",
-                "subtitle": "Copenhagen to Lund",
+                "subtitle": "Copenhagen to Lund · rail.example.org",
                 "title": "Øresundståg 1042",
                 "type": "item",
                 "url": "https://rail.example.org/1042"
@@ -461,12 +453,8 @@
                   "token": "str"
                 },
                 {
-                  "text": ", rows",
+                  "text": ", rows.",
                   "token": "fg"
-                },
-                {
-                  "text": ".",
-                  "token": "op"
                 },
                 {
                   "text": "len",
@@ -493,11 +481,15 @@
                 "op": "del",
                 "runs": [
                   {
-                    "text": "timeout",
-                    "token": "entity"
+                    "text": "timeout ",
+                    "token": "fg"
                   },
                   {
-                    "text": " = ",
+                    "text": "=",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
                     "token": "fg"
                   },
                   {
@@ -510,11 +502,15 @@
                 "op": "add",
                 "runs": [
                   {
-                    "text": "timeout",
-                    "token": "entity"
+                    "text": "timeout ",
+                    "token": "fg"
                   },
                   {
-                    "text": " = ",
+                    "text": "=",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
                     "token": "fg"
                   },
                   {
@@ -527,11 +523,15 @@
                 "op": "add",
                 "runs": [
                   {
-                    "text": "retries",
-                    "token": "entity"
+                    "text": "retries ",
+                    "token": "fg"
                   },
                   {
-                    "text": " = ",
+                    "text": "=",
+                    "token": "op"
+                  },
+                  {
+                    "text": " ",
                     "token": "fg"
                   },
                   {
@@ -587,21 +587,21 @@
             "children": [
               {
                 "action": {
-                  "text": "Book the trip to Lund with these choices.",
-                  "type": "submit"
+                  "text": "Book the trip to Lund.",
+                  "type": "compose"
                 },
                 "icon": "check",
-                "label": "Book it",
+                "label": "Book the trip to Lund",
                 "name": "book",
                 "tone": "accent",
                 "type": "button"
               },
               {
                 "action": {
-                  "text": "What will the weather be in Lund this weekend?",
+                  "text": "Weather in Lund this weekend?",
                   "type": "prompt"
                 },
-                "label": "Weather",
+                "label": "Weather in Lund this weekend",
                 "name": "weather",
                 "type": "button"
               },
@@ -620,7 +620,7 @@
                   "url": "https://maps.example.org/lund"
                 },
                 "icon": "link",
-                "label": "Map",
+                "label": "Map · maps.example.org",
                 "name": "map",
                 "type": "button"
               }

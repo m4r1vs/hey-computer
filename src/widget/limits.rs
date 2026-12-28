@@ -16,7 +16,8 @@ pub const LABEL_CHARS: usize = 120;
 /// Titles of the card, a section, an item and a disclosure.
 pub const TITLE_CHARS: usize = 240;
 pub const SUBTITLE_CHARS: usize = 600;
-/// `text`, the text of an action, what a field holds, an image's `alt`.
+/// `text`, what a field holds, an image's `alt`, the text of an action of a
+/// built-in kind.
 pub const TEXT_CHARS: usize = 2_000;
 pub const URL_CHARS: usize = 2_000;
 pub const GROUP_CHARS: usize = 64;
@@ -37,6 +38,11 @@ pub const AUTHORED_NAMED: usize = 32;
 /// by [`AUTHORED_BYTES`]. Coloring is what reading such a card costs, on
 /// every read: 73 µs for a line of Rust when it was measured.
 pub const AUTHORED_CODE_LINES: usize = 200;
+/// The text of an action. It is read in the composer before it is sent.
+pub const AUTHORED_ACTION_CHARS: usize = 600;
+/// Its lines, empty ones as well: the composer shows no more at once, and the
+/// rest would be out of sight.
+pub const AUTHORED_ACTION_LINES: usize = 8;
 
 /// What a built-in kind expands to at most.
 pub const EXPANDED_NODES: usize = 1_000;
@@ -61,6 +67,16 @@ pub const CODE_RUNS: usize = 4_000;
 /// `[` on one line of Nix took three seconds, and 24 KB of `a` as TSX in
 /// lines of 400 two. 200 lines of 70 characters fit.
 pub const CODE_WORK: usize = 1_000_000;
+
+/// What every host shows whole on one line, in letters: a button with a shape
+/// on a narrow card, `meta` on a phone. In a card that Computer wrote, a wider
+/// label does not say for sure what is sent (`super::sight`, which also says
+/// how wide a character is).
+pub const ONE_LINE_WIDTH: usize = 30;
+/// The same for the label of any other button, which takes several lines.
+pub const SEEN_LABEL_WIDTH: usize = 80;
+/// How much of the name of a link's host is shown.
+pub const SEEN_HOST_CHARS: usize = 40;
 
 /// How many problems a refusal lists.
 pub const PROBLEMS: usize = 8;

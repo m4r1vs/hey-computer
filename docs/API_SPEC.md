@@ -263,6 +263,13 @@ A newer one may send elements, actions, icons and tones that the schema does not
 children of an unknown element, disable a control with an unknown action, and decode `view` apart from
 the reply, so that a tree you cannot read costs one card. `tests/fixtures/widgets` has examples.
 
+**`cover`, `course` and `stepper`** (`weather`, `recipe`) have `children` that say the same with older
+elements, for a client that does not know them. If you draw the element, leave its `children` out. A
+`cover` that comes first takes the place of the card's `title` and `subtitle`. The `cover` of a point
+of a `course` takes the place of the card's while the point is chosen, which is never sent. An item
+with a `portion` shows `amounts[value - min]` and `units[value - min]` of the stepper named in `of`
+(without `of` the only entry) in front of its title, and no `meta`.
+
 **Placing cards**: a line `::widget[<name>]` in the Markdown of an answer is the place of a card, not
 text. A card takes the free line with its name (`slot`, or `id` without one), or else the first free
 one with its `kind`. Cards without a line go below the answer, and a line without a card shows
@@ -271,11 +278,11 @@ nothing. `tests/fixtures/widget-slots.json` has the cases.
 **Cards that are over**: the inputs are read-only if `state` is not `active`. Of the cards of one
 `group` in a conversation only the newest is live: disable the controls of the older ones.
 
-**Using a card**: a control whose action is `host` or `submit` is `widget_action {turn_id, widget_id,
+**Using a card**: a control whose action is `host` (or `submit`, which only an older server sends) is `widget_action {turn_id, widget_id,
 rev, control, values, action_id}`. `rev` is the `WidgetSpec.rev` of the card you show, `values` holds
 every input of the card, and `action_id` (8 to 64 of `A-Za-z0-9_-`) is new for each press; send the
 same one again only if the answer was lost. An action without a turn answers with one
-`widget_action_result`. One that starts a turn (`sends`, `submit`) answers like `ask` with
+`widget_action_result`. One that starts a turn (`sends`) answers like `ask` with
 `stream: true`, and if it changed the card, a `widget_action_result` with `started_turn` and the new
 card comes just before `answer`; a refusal is one `widget_action_result` instead of `accepted`.
 `repeated: true` means that it was done before, and no stream follows. Replace your cards with those

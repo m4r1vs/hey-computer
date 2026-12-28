@@ -1,0 +1,416 @@
+{
+  "about": "Long German words, steps without titles, half a litre as a number, an amount that is a word and one that is a range. No fact, page or photo besides.",
+  "host": {},
+  "input": {
+    "data": {
+      "category": "Nachtisch",
+      "facts": [
+        {
+          "label": "Zubereitungszeit",
+          "unit": "min",
+          "value": 25
+        },
+        {
+          "label": "Kühlzeit",
+          "unit": "h",
+          "value": 2
+        }
+      ],
+      "ingredients": [
+        {
+          "amount": 500,
+          "name": "Magerquark",
+          "unit": "g"
+        },
+        {
+          "amount": 0.5,
+          "name": "Schlagsahne",
+          "unit": "l"
+        },
+        {
+          "amount": 300,
+          "name": "Rote Johannisbeeren",
+          "unit": "g"
+        },
+        {
+          "amount": "2-3",
+          "name": "Haferflockenkaramellstückchen",
+          "note": "selbst gemacht oder gekauft",
+          "unit": "EL"
+        },
+        {
+          "amount": "etwas",
+          "name": "Vanille"
+        },
+        {
+          "amount": 1,
+          "name": "Salz",
+          "unit": "Prise"
+        }
+      ],
+      "lang": "de",
+      "servings": {
+        "count": 4
+      },
+      "steps": [
+        {
+          "text": "Den Quark mit der Hälfte des Zuckers glatt rühren, die Sahne steif schlagen und unterheben."
+        },
+        {
+          "text": "Beeren darauf verteilen und kalt stellen.",
+          "time": "2 h"
+        },
+        {
+          "text": "Mit den Haferflockenkaramellstückchen bestreuen."
+        }
+      ],
+      "title": "Johannisbeer-Quarkspeise mit Haferflockenkaramell"
+    },
+    "kind": "recipe",
+    "title": "Johannisbeer-Quarkspeise"
+  },
+  "values": {
+    "ingredient.0": false,
+    "ingredient.1": false,
+    "ingredient.2": false,
+    "ingredient.3": false,
+    "ingredient.4": false,
+    "ingredient.5": false,
+    "servings": 4
+  },
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Johannisbeer-Quarkspeise mit Haferflockenkaramell",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "25 min",
+                "title": "Zubereitungszeit",
+                "type": "item"
+              },
+              {
+                "meta": "2 h",
+                "title": "Kühlzeit",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Zubereitungszeit",
+            "unit": "min",
+            "value": "25"
+          },
+          {
+            "label": "Kühlzeit",
+            "unit": "h",
+            "value": "2"
+          }
+        ],
+        "over": "Nachtisch",
+        "scene": "berry",
+        "title": "Johannisbeer-Quarkspeise mit Haferflockenkaramell",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Für 4 Portionen",
+                    "type": "text"
+                  }
+                ],
+                "label": "Portionen",
+                "max": 12,
+                "min": 1,
+                "name": "servings",
+                "texts": [
+                  "1 Portion",
+                  "2 Portionen",
+                  "3 Portionen",
+                  "4 Portionen",
+                  "5 Portionen",
+                  "6 Portionen",
+                  "7 Portionen",
+                  "8 Portionen",
+                  "9 Portionen",
+                  "10 Portionen",
+                  "11 Portionen",
+                  "12 Portionen"
+                ],
+                "type": "stepper",
+                "value": 4
+              },
+              {
+                "children": [
+                  {
+                    "checked": false,
+                    "meta": "500 g",
+                    "name": "ingredient.0",
+                    "portion": {
+                      "amounts": [
+                        "125",
+                        "250",
+                        "375",
+                        "500",
+                        "625",
+                        "750",
+                        "875",
+                        "1",
+                        "1,15",
+                        "1,25",
+                        "1,4",
+                        "1,5"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "kg",
+                        "kg",
+                        "kg",
+                        "kg",
+                        "kg"
+                      ]
+                    },
+                    "title": "Magerquark",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "500 ml",
+                    "name": "ingredient.1",
+                    "portion": {
+                      "amounts": [
+                        "125",
+                        "250",
+                        "375",
+                        "500",
+                        "625",
+                        "750",
+                        "875",
+                        "1",
+                        "1,15",
+                        "1,25",
+                        "1,4",
+                        "1,5"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "l",
+                        "l",
+                        "l",
+                        "l",
+                        "l"
+                      ]
+                    },
+                    "title": "Schlagsahne",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "300 g",
+                    "name": "ingredient.2",
+                    "portion": {
+                      "amounts": [
+                        "75",
+                        "150",
+                        "225",
+                        "300",
+                        "375",
+                        "450",
+                        "525",
+                        "600",
+                        "675",
+                        "750",
+                        "825",
+                        "900"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g",
+                        "g"
+                      ]
+                    },
+                    "title": "Rote Johannisbeeren",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "2–3 EL",
+                    "name": "ingredient.3",
+                    "portion": {
+                      "amounts": [
+                        "½–¾",
+                        "1–1½",
+                        "1½–2¼",
+                        "2–3",
+                        "2½–4",
+                        "3–4½",
+                        "3½–5½",
+                        "4–6",
+                        "4½–7",
+                        "5–7½",
+                        "5½–8½",
+                        "6–9"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL",
+                        "EL"
+                      ]
+                    },
+                    "subtitle": "selbst gemacht oder gekauft",
+                    "title": "Haferflockenkaramellstückchen",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "etwas",
+                    "name": "ingredient.4",
+                    "portion": {
+                      "amounts": [
+                        "etwas"
+                      ]
+                    },
+                    "title": "Vanille",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "1 Prise",
+                    "name": "ingredient.5",
+                    "portion": {
+                      "amounts": [
+                        "1",
+                        "1",
+                        "1",
+                        "1",
+                        "1",
+                        "2",
+                        "2",
+                        "2",
+                        "2",
+                        "3",
+                        "3",
+                        "3"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "Prise",
+                        "Prise",
+                        "Prise",
+                        "Prise",
+                        "Prise",
+                        "Prisen",
+                        "Prisen",
+                        "Prisen",
+                        "Prisen",
+                        "Prisen",
+                        "Prisen",
+                        "Prisen"
+                      ]
+                    },
+                    "title": "Salz",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              }
+            ],
+            "title": "Zutaten",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "title": "Den Quark mit der Hälfte des Zuckers glatt rühren, die Sahne steif schlagen und unterheben.",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "2 h",
+                    "title": "Beeren darauf verteilen und kalt stellen.",
+                    "type": "item"
+                  },
+                  {
+                    "title": "Mit den Haferflockenkaramellstückchen bestreuen.",
+                    "type": "item"
+                  }
+                ],
+                "numbered": true,
+                "type": "list"
+              }
+            ],
+            "title": "Zubereitung",
+            "type": "section"
+          }
+        ],
+        "type": "split"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Setz die Zutaten für \"Johannisbeer-Quarkspeise mit Haferflockenkaramell\" (4 Portionen) auf die Einkaufsliste, jede Zeile ist eine:\n- 500 g Magerquark\n- 500 ml Schlagsahne\n- 300 g Rote Johannisbeeren\n- 2–3 EL Haferflockenkaramellstückchen\n- etwas Vanille\n- 1 Prise Salz",
+              "type": "compose"
+            },
+            "icon": "task",
+            "label": "Auf die Einkaufsliste",
+            "name": "shop",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Nachtisch",
+    "title": "Johannisbeer-Quarkspeise"
+  }
+}

@@ -70,18 +70,37 @@ final class CardTests: XCTestCase {
             }
         }
         func list(_ nodes: [CardNode]) -> AnyCodable { .array(nodes.map(write)) }
+        func number(_ number: Int?) -> AnyCodable? { number.map { .int(Int64($0)) } }
+        func write(_ cover: CardNode.Cover, type: AnyCodable? = nil) -> AnyCodable {
+            object([
+                "type": type, "scene": text(cover.scene?.rawValue), "url": text(cover.url),
+                "alt": cover.alt.isEmpty ? nil : .string(cover.alt), "over": text(cover.over), "over_note": text(cover.overNote),
+                "figure": text(cover.figure), "title": text(cover.title), "note": text(cover.note),
+                "figures": cover.figures.isEmpty ? nil : .array(cover.figures.map {
+                    object(["label": .string($0.label), "value": .string($0.value), "unit": text($0.unit)])
+                }),
+            ])
+        }
         func write(_ node: CardNode) -> AnyCodable {
             switch node {
             case .section(let title, let children):
                 object(["type": "section", "title": text(title), "children": list(children)])
             case .row(let children): object(["type": "row", "children": list(children)])
             case .grid(let children): object(["type": "grid", "children": list(children)])
-            case .list(let children): object(["type": "list", "children": list(children)])
+            case .split(let children): object(["type": "split", "children": list(children)])
+            case .list(let isNumbered, let children):
+                object(["type": "list", "numbered": isNumbered ? .bool(true) : nil, "children": list(children)])
             case .item(let item):
                 object([
                     "type": "item", "title": .string(item.title), "subtitle": text(item.subtitle), "meta": text(item.meta),
                     "icon": text(item.icon?.rawValue), "tone": tone(item.tone), "url": text(item.url),
                     "name": text(item.name), "checked": item.checked.map(AnyCodable.bool), "action": action(item.action),
+                    "portion": item.portion.map { portion in
+                        object([
+                            "of": text(portion.of), "amounts": .array(portion.amounts.map(AnyCodable.string)),
+                            "units": portion.units.isEmpty ? nil : .array(portion.units.map(AnyCodable.string)),
+                        ])
+                    },
                     "children": item.children.isEmpty ? nil : list(item.children),
                 ])
             case .disclosure(let title, let isOpen, let children):
@@ -132,6 +151,24 @@ final class CardTests: XCTestCase {
                     "min": .int(Int64(slider.min)), "max": .int(Int64(slider.max)), "step": .int(Int64(slider.step)),
                     "value": .int(Int64(slider.value)), "unit": text(slider.unit), "action": action(slider.action),
                 ])
+            case .stepper(let stepper):
+                object([
+                    "type": "stepper", "name": .string(stepper.name), "label": .string(stepper.label),
+                    "min": .int(Int64(stepper.min)), "max": .int(Int64(stepper.max)), "value": .int(Int64(stepper.value)),
+                    "texts": .array(stepper.texts.map(AnyCodable.string)),
+                ])
+            case .cover(let cover): write(cover, type: "cover")
+            case .course(let course):
+                object([
+                    "type": "course", "amount_label": text(course.amountLabel), "extra_label": text(course.extraLabel),
+                    "current": number(course.current), "points": .array(course.points.map { point in
+                        object([
+                            "label": .string(point.label), "sky": text(point.sky?.rawValue), "low": number(point.low),
+                            "high": number(point.high), "amount": number(point.amount), "amount_text": text(point.amountText),
+                            "extra": text(point.extra), "tone": tone(point.tone), "cover": point.cover.map { write($0) },
+                        ])
+                    }),
+                ])
             case .choice(let choice):
                 object([
                     "type": "choice", "name": .string(choice.name), "label": .string(choice.label),
@@ -154,9 +191,17 @@ final class CardTests: XCTestCase {
         ])
     }
 
+    /// What a cover, a course and a stepper bring for older apps is not read.
+    private func withoutFallbacks(_ raw: AnyCodable) -> AnyCodable {
+        if let list = raw.arrayValue { return .array(list.map(withoutFallbacks)) }
+        guard var fields = raw.objectValue else { return raw }
+        if ["cover", "course", "stepper"].contains(fields["type"]?.stringValue) { fields["children"] = nil }
+        return .object(fields.mapValues(withoutFallbacks))
+    }
+
     func testAKnownCardIsReadWhole() throws {
         for fixture in try fixtures("expand", "authored") {
-            XCTAssertEqual(written(fixture.card), fixture.raw["view"], fixture.name)
+            XCTAssertEqual(written(fixture.card), withoutFallbacks(try XCTUnwrap(fixture.raw["view"])), fixture.name)
         }
     }
 
@@ -197,6 +242,111 @@ final class CardTests: XCTestCase {
         var deep = inside
         for _ in 0..<2_000 { deep = ["type": "list", "children": [deep]] }
         XCTAssertNotNil(Card(view: ["title": "t", "children": [deep]]))
+    }
+
+    /// Two days and an hour, a stepper and what follows it.
+    private static func template(rain: String = "4") -> Card {
+        func point(_ label: String, high: AnyCodable?, cover: String?) -> AnyCodable {
+            var point: [String: AnyCodable] = ["label": .string(label), "sky": "hail"]
+            point["high"] = high
+            point["cover"] = cover.map { ["scene": "rain", "title": .string($0)] }
+            return .object(point)
+        }
+        let old: AnyCodable = ["type": "text", "text": "For older apps"]
+        return Card(view: ["title": "Weather in Lund", "subtitle": "Today", "state": "active", "children": [
+            ["type": "cover", "scene": "lava", "over": "Lund", "figure": "7°", "title": "Rain", "figures": [
+                ["label": "Rain", "value": .string(rain), "unit": "mm"],
+            ], "children": [old]],
+            ["type": "course", "amount_label": "Rain in mm", "current": 0, "children": [old], "points": [
+                point("Today", high: 7, cover: nil), point("Tue", high: nil, cover: "Fog"), point("Wed", high: -2, cover: "Snow"),
+            ]],
+            ["type": "disclosure", "title": "Hours", "children": [
+                ["type": "course", "children": [old], "points": [point("9", high: 5, cover: "Sun"), point("12", high: 6, cover: nil)]],
+            ]],
+            ["type": "stepper", "name": "cups", "label": "Cups", "value": 2, "min": 1, "max": 3, "texts": ["1 cup", "2 cups", "3 cups"], "children": [old]],
+            ["type": "list", "numbered": true, "children": [
+                ["type": "item", "title": "Flour", "meta": "900 g", "portion": ["of": "cups", "amounts": ["450", "900", "1½"], "units": ["g", "g", "kg"]]],
+                ["type": "item", "title": "Salt", "meta": "some", "portion": ["amounts": ["some"]]],
+            ]],
+        ]])!
+    }
+
+    /// In the order of `visible_texts` in Rust, without the title that the cover says, and without
+    /// what is only there for older apps.
+    func testATemplateSaysEachThingOnce() {
+        XCTAssertEqual(Self.template().visibleTexts, [
+            "Lund", "7°", "Rain", "Rain", "4", "mm", "Rain in mm", "Today", "7°", "Tue", "Wed", "−2°", "Hours", "9", "5°", "12", "6°",
+            "Cups", "2 cups", "900", "g", "Flour", "some", "Salt",
+        ])
+    }
+
+    /// What has a word that this app does not know is there without it, and what cannot be read is
+    /// what it is for older apps.
+    func testATemplateFromANewerDaemonIsStillShown() throws {
+        let card = Self.template()
+        XCTAssertEqual(card.cover?.title, "Rain")
+        XCTAssertNil(card.cover?.scene)
+        XCTAssertEqual(try courses(card)[0].points.map(\.sky), [nil, nil, nil])
+        XCTAssertEqual(try courses(card)[0].points.map(\.high), [7, nil, -2])
+        let old: AnyCodable = ["type": "text", "text": "Old"]
+        for broken in [
+            ["type": "cover", "title": 5, "children": [old]], ["type": "course", "points": [["label": "a", "high": "7"]], "children": [old]],
+            ["type": "stepper", "name": "a", "label": "a", "value": 1, "min": 1, "max": 2, "texts": [1], "children": [old]],
+        ] as [AnyCodable] {
+            XCTAssertEqual(Card(view: ["title": "t", "children": [broken]])?.children, [.unknown([.text("Old", role: .body, tone: .neutral)])])
+        }
+    }
+
+    private func courses(_ card: Card) throws -> [CardNode.Course] {
+        var courses: [CardNode.Course] = []
+        card.walk { if case .course(let course) = $0 { courses.append(course) } }
+        XCTAssertEqual(courses.count, 2)
+        return courses
+    }
+
+    @MainActor
+    func testAStepperPicksAmountsAndUnits() throws {
+        let card = Self.template(), input = CardInput(), stepper = try XCTUnwrap(control("cups", in: card))
+        guard case .list(true, let items) = card.children[4], case .item(let flour) = items[0], case .item(let salt) = items[1] else { return XCTFail() }
+        func flourNow() -> [String?] {
+            let text = flour.portion?.text(at: card.steps(with: input.values(in: card))["cups"] ?? -1)
+            return [text?.amount, text?.unit]
+        }
+        XCTAssertEqual(flourNow(), ["900", "g"])
+        input.set(.level(3), of: stepper, in: card)
+        XCTAssertEqual(flourNow(), ["1½", "kg"])
+        input.set(.level(4), of: stepper, in: card)
+        XCTAssertEqual(flourNow(), ["1½", "kg"])
+        XCTAssertNil(flour.portion?.text(at: 3))
+        XCTAssertEqual(salt.portion?.text(at: 0)?.amount, "some")
+        XCTAssertNil(salt.portion?.text(at: 0)?.unit)
+    }
+
+    @MainActor
+    func testOnePointOfACardIsChosen() throws {
+        let card = Self.template(), input = CardInput(), days = try courses(card)[0], hours = try courses(card)[1]
+        func now(_ card: Card) -> [String?] {
+            [input.cover(of: card)?.title, input.marked(in: days, of: card).map(String.init), input.marked(in: hours, of: card).map(String.init)]
+        }
+        XCTAssertEqual(now(card), ["Rain", "0", nil])
+        input.choose(2, in: days, of: card)
+        XCTAssertEqual(now(card), ["Snow", "2", nil])
+        input.choose(1, in: days, of: card)
+        XCTAssertEqual(now(card), ["Fog", "1", nil])
+        input.choose(1, in: days, of: card)
+        XCTAssertEqual(now(card), ["Rain", "0", nil], "pressed again")
+        input.choose(0, in: hours, of: card)
+        XCTAssertEqual(now(card), ["Sun", nil, "0"], "only one in both")
+        input.choose(1, in: hours, of: card)
+        XCTAssertEqual(now(card), ["Sun", nil, "0"], "nothing to show for it")
+        input.choose(0, in: days, of: card)
+        XCTAssertEqual(now(card), ["Rain", "0", nil], "what the card is about")
+        // Newer numbers beside the course take nothing back, and another course does.
+        input.choose(2, in: days, of: card)
+        XCTAssertEqual(now(Self.template(rain: "5")), ["Snow", "2", nil])
+        let other = Card(view: ["title": "t", "children": [["type": "cover", "title": "Now"]]])!
+        XCTAssertEqual(input.cover(of: other)?.title, "Now")
+        XCTAssertTrue(input.values(in: card).values.allSatisfy { $0 == .level(2) }, "it is no change of the card")
     }
 
     func testAHostActionSaysWhetherItSends() {

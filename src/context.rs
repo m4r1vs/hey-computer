@@ -29,11 +29,10 @@ use crate::protocol::{
 use crate::store::{self, TurnRecord, TurnStatus};
 
 /// Trusted modality directive prepended to voice-originated requests so spoken
-/// queries always lead with a concise TTS-friendly summary, with visual widgets
-/// or rich Markdown after it.
+/// queries always lead with a concise TTS-friendly summary, with the rest after it.
 pub const VOICE_MODALITY_BLOCK: &str = "\
 <modality source=\"voice\">
-This request was spoken. Lead with 1–2 short plain-text sentences that sound natural when read aloud (write out abbreviations and units, e.g. \"zum Beispiel\" instead of \"z.B.\"). Charts, tables, schedules, comparisons and code go after them, as Markdown or, when the request did not come from a phone, with `show_widget`.
+This request was spoken. Lead with 1–2 short plain-text sentences that sound natural when read aloud (write out abbreviations and units, e.g. \"zum Beispiel\" instead of \"z.B.\"). Charts, tables, schedules, comparisons and code go after them.
 </modality>";
 
 /// Compact trusted metadata header giving the agent the current root
@@ -3208,7 +3207,7 @@ fi
         assert!(format_modality(InputSource::Typed).is_none());
         let voice = format_modality(InputSource::Voice).unwrap();
         assert!(voice.starts_with("<modality source=\"voice\">"));
-        assert!(voice.contains("did not come from a phone, with `show_widget`"));
+        assert!(voice.contains("comparisons and code go after them.") && !voice.contains("phone"));
 
         let make_turn = |id: u64, req: &str, ans: &str, widgets: Vec<WidgetSpec>| TurnRecord {
             id,

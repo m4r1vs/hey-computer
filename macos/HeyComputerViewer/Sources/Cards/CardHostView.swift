@@ -48,6 +48,7 @@ public final class CardHostView: NSView {
         let model: Model
         let input: CardInput
         let copy: SharedCopy.Card
+        let code: CodeColors
         let image: CardImage
         let perform: CardPerform
 
@@ -58,6 +59,7 @@ public final class CardHostView: NSView {
                     image: image, perform: perform
                 )
                 .cardAccent(model.accent)
+                .environment(\.codeColors, code)
                 .onGeometryChange(for: CGFloat.self, of: \.size.height) { model.onHeight?($0.rounded(.up)) }
                 .frame(maxHeight: .infinity, alignment: .top)
             }
@@ -72,8 +74,10 @@ public final class CardHostView: NSView {
     let root: Root
     private let host: NSHostingView<Root>
 
-    public init(input: CardInput, copy: SharedCopy.Card, image: @escaping CardImage, perform: @escaping CardPerform) {
-        root = Root(model: model, input: input, copy: copy, image: image, perform: perform)
+    public init(
+        input: CardInput, copy: SharedCopy.Card, code: CodeColors, image: @escaping CardImage, perform: @escaping CardPerform
+    ) {
+        root = Root(model: model, input: input, copy: copy, code: code, image: image, perform: perform)
         host = NSHostingView(rootView: root)
         // The frame is the owner's, and the window's toolbar no reason to move inside of it.
         host.sizingOptions = []
@@ -124,6 +128,8 @@ public final class CardHostView: NSView {
         )
         let host = NSHostingView(rootView: view.frame(width: width))
         host.safeAreaRegions = []
+        // The head of a card is not as high on a dark one, and the app can be dark on a light system.
+        Self.measure.appearance = effectiveAppearance
         Self.measure.contentView = host
         defer { Self.measure.contentView = nil }
         host.layoutSubtreeIfNeeded()

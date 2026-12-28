@@ -9,5 +9,5 @@
       }
     ]
   },
-  "reason": "children[0]: a button needs an \"action\": one of prompt, compose, url and submit"
+  "reason": "children[0]: a button needs an \"action\": one of prompt, compose and url"
 }

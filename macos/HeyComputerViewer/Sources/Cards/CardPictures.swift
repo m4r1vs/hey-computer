@@ -11,6 +11,8 @@ struct PictureSize: Hashable, Sendable {
     var isWhole = false
 
     static let hero = PictureSize(width: 1_456, height: 560)
+    /// The head of a card, whose photo is higher.
+    static let head = PictureSize(width: 1_456, height: 784)
     static let cover = PictureSize(width: 360, height: 360)
     static let whole = PictureSize(width: 1_600, height: 1_200, isWhole: true)
 
@@ -47,15 +49,39 @@ private enum Known {
     }
 }
 
+/// The pictures that come with the app have addresses too, so that they are asked for, kept and
+/// shown as all others.
+extension CardScene {
+    private static let scheme = "scene:"
+
+    var address: String { Self.scheme + rawValue }
+
+    init?(address: String) {
+        guard address.hasPrefix(Self.scheme) else { return nil }
+        self.init(rawValue: String(address.dropFirst(Self.scheme.count)))
+    }
+}
+
+extension CardNode.Cover {
+    /// The best one first. The other is there until that is, and stays if it cannot be had.
+    var addresses: [String] { [url, scene?.address].compactMap(\.self) }
+    /// A photo can be anything, so it is left alone and the words stand below it.
+    var isOnPicture: Bool { url == nil }
+}
+
 extension CardScope {
-    static func known(_ url: String, _ size: PictureSize) -> NSImage? {
-        CardLink(url).flatMap { Known.images.object(forKey: size.key($0.url)) }
+    private static func url(_ address: String) -> URL? {
+        CardLink(address)?.url ?? CardScene(address: address).flatMap { URL(string: $0.address) }
+    }
+
+    static func known(_ address: String, _ size: PictureSize) -> NSImage? {
+        url(address).flatMap { Known.images.object(forKey: size.key($0)) }
     }
 
     func picture(_ url: String, _ size: PictureSize) async -> NSImage? {
-        guard let link = CardLink(url) else { return nil }
-        let image = await PictureSize.$wanted.withValue(size) { await self.image(link.url) }
-        if let image { Known.images.setObject(image, forKey: size.key(link.url)) }
+        guard let url = Self.url(url) else { return nil }
+        let image = await PictureSize.$wanted.withValue(size) { await self.image(url) }
+        if let image { Known.images.setObject(image, forKey: size.key(url)) }
         return image
     }
 }
@@ -66,12 +92,22 @@ struct CardPicture {
     let image: NSImage?
     /// The mean of all of it.
     let color: HueAndSaturation?
+    /// More than that of every one before it, so that it is drawn on top of them.
+    let order: Int
+
+    @MainActor private static var last = 0
+
+    @MainActor private static func next() -> Int {
+        last += 1
+        return last
+    }
 
     @MainActor
     init?(known url: String, _ size: PictureSize) {
         self.url = url
         image = CardScope.known(url, size)
         color = Known.colors.object(forKey: url as NSString)?.value
+        order = Self.next()
         if image == nil, color == nil { return nil }
     }
 
@@ -79,6 +115,7 @@ struct CardPicture {
     init(_ image: NSImage, of url: String) async {
         self.url = url
         self.image = image
+        order = Self.next()
         if let known = Known.colors.object(forKey: url as NSString) {
             color = known.value
         } else if let whole = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {

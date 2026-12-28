@@ -1689,6 +1689,7 @@ pub fn mime_for_path(rel: &str) -> &'static str {
         "json" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "webp" => "image/webp",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "ttf" => "font/ttf",
@@ -1866,6 +1867,7 @@ mod tests {
             Some(Path::new("/tmp/hc-assets/fonts/Euler-Math.otf"))
         );
         assert_eq!(mime_for_path("fonts/Euler-Math.otf"), "font/otf");
+        assert_eq!(mime_for_path("scenes/rain.webp"), "image/webp");
         assert!(safe_join_asset(base, "../Cargo.toml").is_none());
         assert!(safe_join_asset(base, "/etc/passwd").is_none());
 

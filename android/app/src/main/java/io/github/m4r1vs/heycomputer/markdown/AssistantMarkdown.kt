@@ -696,11 +696,14 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
     }
 }
 
-internal fun codeStyle(token: CodeToken, theme: MarkdownTheme) = SpanStyle(
-    color = theme.code(token),
-    fontWeight = if (token == CodeToken.FUNCTION) FontWeight.Bold else null,
-    fontStyle = if (token == CodeToken.COMMENT || token == CodeToken.DOC) FontStyle.Italic else null,
-)
+internal fun codeStyle(token: CodeToken, theme: MarkdownTheme): SpanStyle {
+    val look = CodeLook.of(token)
+    return SpanStyle(
+        color = theme.code(token),
+        fontWeight = if (look.bold) FontWeight.Bold else null,
+        fontStyle = if (look.italic) FontStyle.Italic else null,
+    )
+}
 
 @Composable
 private fun MathBlock(math: Block.Math, style: TextStyle) {

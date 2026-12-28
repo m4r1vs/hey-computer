@@ -1,0 +1,36 @@
+{
+  "about": "Only a button acts. The reason says what to do instead, for a tick and for the other inputs.",
+  "tree": {
+    "children": [
+      {
+        "type": "item",
+        "title": "Milk",
+        "name": "buy.0",
+        "checked": false,
+        "action": {
+          "type": "prompt",
+          "text": "Order milk"
+        }
+      },
+      {
+        "type": "toggle",
+        "name": "on",
+        "label": "Alarm",
+        "action": {
+          "type": "compose",
+          "text": "Wake me"
+        }
+      },
+      {
+        "type": "field",
+        "name": "note",
+        "label": "Note",
+        "action": {
+          "type": "submit",
+          "text": "Send it"
+        }
+      }
+    ]
+  },
+  "reason": "children[0]: only a button has an \"action\"; for a link give the item \"url\", and what is ticked goes along with the next message by itself\nchildren[1]: only a button has an \"action\"; leave it out, as what this holds goes along with the next message by itself\nchildren[2]: only a button has an \"action\"; leave it out, as what this holds goes along with the next message by itself"
+}

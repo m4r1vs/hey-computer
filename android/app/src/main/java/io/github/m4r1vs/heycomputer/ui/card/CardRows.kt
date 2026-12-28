@@ -79,6 +79,8 @@ private data class Place(
     val isLast: Boolean,
     val isInRow: Boolean,
     val isLit: Boolean = false,
+    /** Whether rows here say how much of something there is. Then all of them keep a place for it. */
+    val hasPortions: Boolean = false,
 )
 
 /** One container on the screen. A row of the plan can be several. */
@@ -102,9 +104,10 @@ internal fun CardRows(rows: List<CardRow>, isInRow: Boolean) {
             is CardRow.Input -> listOf(Segment.Input(row.control))
         }
     }
+    val hasPortions = rows.any { it is CardRow.Entry && it.item.portion != null }
     Column(verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
         segments.forEachIndexed { index, segment ->
-            val place = Place(index == 0, index == segments.lastIndex, isInRow)
+            val place = Place(index == 0, index == segments.lastIndex, isInRow, hasPortions = hasPortions)
             when (segment) {
                 is Segment.Entry -> EntryRow(segment.row, place)
                 is Segment.Input -> when (val control = segment.control) {
@@ -209,7 +212,7 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
     val isOn = isTickable && (card.value(item) as? InputValue.Tick)?.isOn == true
     val canTick = isTickable && card.canChange(item)
     val canOpen = item.url != null && card.accessTo(CardAction.Url(item.url!!)) == Access.READY
-    val meta = item.meta.orEmpty()
+    val meta = if (item.portion == null) item.meta.orEmpty() else ""
     val isMetaAtEnd = meta.isNotEmpty() && room.hasMetaAtEnd(meta)
     val isMarked = isOn && card.state == CardState.LIVE && !place.isInRow
 
@@ -230,7 +233,7 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
         else -> null
     }
     if (place.isInRow && !isTickable && !canOpen && row.body.isEmpty() && row.buttons.isEmpty()) {
-        Point(item, row.facts)
+        Point(item, row.title, row.facts)
         return
     }
     val state = row.facts.singleOrNull()?.takeIf { room.hasStateAtEnd(it.text) }
@@ -261,7 +264,9 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
         }
     }
     val notice = card.notice?.takeIf { row.hasButton(it.control) }
-    val hasSupporting = notice != null || !item.subtitle.isNullOrEmpty() || (meta.isNotEmpty() && !isMetaAtEnd) ||
+    // Beside an amount it stands below the title, and not below both.
+    val subtitle = item.subtitle.orEmpty().takeUnless { place.hasPortions }.orEmpty()
+    val hasSupporting = notice != null || subtitle.isNotEmpty() || (meta.isNotEmpty() && !isMetaAtEnd) ||
         facts.isNotEmpty() || row.body.isNotEmpty() || row.buttons.any { card.accessTo(it.action) != Access.GONE }
     val supporting: (@Composable () -> Unit)? = if (!hasSupporting) {
         null
@@ -271,7 +276,7 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
             val inside = room.inside(before + if (place.isInRow) 0f else ROW_PADDING)
             CompositionLocalProvider(LocalCardRoom provides inside) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (!item.subtitle.isNullOrEmpty()) Text(item.subtitle!!)
+                    if (subtitle.isNotEmpty()) Text(subtitle)
                     if (meta.isNotEmpty() && !isMetaAtEnd) Text(meta)
                     if (facts.isNotEmpty()) CardFacts(facts)
                     CardBlocks(row.body, isInRow = true)
@@ -282,16 +287,18 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
         }
     }
     val title = @Composable {
-        if (isBesideTitle && (isMetaAtEnd || state != null)) {
+        if (place.hasPortions) {
+            PortionTitle(item, card.amountOf(item), LocalAmountWidth.current)
+        } else if (isBesideTitle && (isMetaAtEnd || state != null)) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(item.title, Modifier.weight(1f).alignByBaseline())
+                Text(row.title, Modifier.weight(1f).alignByBaseline())
                 Column(Modifier.alignByBaseline(), horizontalAlignment = Alignment.End) {
                     if (isMetaAtEnd) MetaText(meta)
                     if (state != null) StateText(state)
                 }
             }
         } else {
-            Text(item.title)
+            Text(row.title)
         }
     }
 
@@ -337,7 +344,7 @@ private fun StateText(state: CardNode.Badge) {
 
 /** One of several short points in a row. A list item of its own would be as tall as the row it is in. */
 @Composable
-private fun Point(item: CardNode.Item, facts: List<CardNode.Badge>) {
+private fun Point(item: CardNode.Item, title: String, facts: List<CardNode.Badge>) {
     val style = MaterialTheme.typography.bodyMedium
     Row(Modifier.padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val icon = item.icon?.image ?: item.tone.icon
@@ -348,7 +355,7 @@ private fun Point(item: CardNode.Item, facts: List<CardNode.Badge>) {
             Text("•", style = style)
         }
         Column(Modifier.weight(1f, fill = false)) {
-            Text(item.title, color = MaterialTheme.colorScheme.onSurface, style = style)
+            Text(title, color = MaterialTheme.colorScheme.onSurface, style = style)
             val more = listOfNotNull(item.subtitle, item.meta).filter(String::isNotEmpty)
             if (more.isNotEmpty()) Text(more.joinToString(" · "), style = style)
             if (facts.isNotEmpty()) CardFacts(facts)

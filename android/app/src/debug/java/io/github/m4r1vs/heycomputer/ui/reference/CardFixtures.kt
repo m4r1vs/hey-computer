@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.ui.reference
 
 import android.content.res.AssetManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -29,9 +30,20 @@ internal fun fixture(assets: AssetManager, name: String, kind: String = name): W
     val text = assets.open("widgets/$dir/$name.json").bufferedReader().use { it.readText() }
     val view = Json.parseToJsonElement(text).jsonObject["view"]
     val card = checkNotNull(Card.of(view)) { "$name is no card" }
-    card.walk { if (it is CardNode.Image) MarkdownImages.put(it.url, picture()) }
+    card.walk { node ->
+        val url = (node as? CardNode.Image)?.url ?: (node as? CardNode.Cover)?.cover?.url ?: return@walk
+        MarkdownImages.put(url, photo(url) ?: picture())
+    }
     return WidgetSpec(id = kind, kind = kind, title = card.title, view = view, rev = "reference")
 }
+
+/**
+ * A real one, for a look at a card with a photo. It is no part of the repository:
+ *
+ *     adb push negroni.jpg /data/local/tmp/hc-photos/
+ */
+private fun photo(url: String): LoadedImage? =
+    BitmapFactory.decodeFile("/data/local/tmp/hc-photos/${url.substringAfterLast('/')}")?.let { LoadedImage(it, it.width) }
 
 /** The addresses of the fixtures lead nowhere. */
 private fun picture(): LoadedImage {
@@ -51,6 +63,36 @@ private const val ANSWER = "Good morning. It stays dry until noon, and the first
 
 private fun brief(assets: AssetManager, plan: String) =
     listOf(fixture(assets, plan, kind = "day_plan"), fixture(assets, "album_of_the_day"))
+
+/** A question that a designed card answers, by the end of the view's name. */
+private val DESIGNED = mapOf(
+    "weather" to Triple("weather_rain_week", "Wie wird das Wetter diese Woche?", "Bis zum Wochenende bleibt es nass, am Sonntag kann es schneien."),
+    "storm" to Triple("weather_storm_day", "Wie schlimm wird der Sturm?", "Am stärksten ist er gegen 18 Uhr."),
+    "recipe" to Triple("recipe_negroni_photo", "Wie macht man einen Negroni?", "Drei Zutaten zu gleichen Teilen."),
+)
+
+/** One of the [DESIGNED] in the conversation. */
+internal fun designedView(assets: AssetManager, name: String): MainReference? {
+    val (card, request, answer) = DESIGNED[name.removePrefix("thread-")] ?: return null
+    val turn = TurnRecord(
+        id = BRIEF,
+        lane = Lane.THREAD,
+        status = TurnStatus.COMPLETED,
+        profile = "fast",
+        conversationId = BRIEF,
+        createdAtMs = BRIEF,
+        request = request,
+        answer = "$answer\n\n::widget[$card]\n",
+        widgets = listOf(fixture(assets, card)),
+    )
+    return MainReference(MainRoute.ThreadDetail(BRIEF, request), ReferenceBackend(turns = listOf(turn)))
+}
+
+/** The same in the assistant. */
+internal fun designedOverlay(assets: AssetManager, name: String): OverlayUiState? =
+    DESIGNED[name.removePrefix("overlay-")]?.let { (card, request, answer) ->
+        completed("$answer\n\n::widget[$card]\n", listOf(fixture(assets, card))).copy(promptText = request)
+    }
 
 /** The morning brief in the conversation, before and after its plan was activated. */
 internal fun briefView(assets: AssetManager, name: String): MainReference? {

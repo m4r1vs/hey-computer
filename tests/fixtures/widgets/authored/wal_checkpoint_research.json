@@ -201,7 +201,7 @@
               {
                 "icon": "link",
                 "meta": "Docs",
-                "subtitle": "Checkpoint modes and reader marks",
+                "subtitle": "Checkpoint modes and reader marks · example.org",
                 "title": "Write-ahead logging architecture",
                 "type": "item",
                 "url": "https://example.org/docs/sqlite-wal"
@@ -209,7 +209,7 @@
               {
                 "icon": "link",
                 "meta": "2025",
-                "subtitle": "Clara Bergstrom · Chapter 4 on pool leaks",
+                "subtitle": "Clara Bergstrom · Chapter 4 on pool leaks · example.org",
                 "title": "Production SQLite Field Guide",
                 "type": "item",
                 "url": "https://example.org/articles/sqlite-field-guide"
@@ -217,7 +217,7 @@
               {
                 "icon": "link",
                 "meta": "2024",
-                "subtitle": "Northwind Engineering postmortem",
+                "subtitle": "Northwind Engineering postmortem · example.org",
                 "title": "Debugging a 6 GB WAL file",
                 "type": "item",
                 "url": "https://example.org/blog/wal-growth-postmortem"
@@ -234,7 +234,7 @@
           {
             "action": {
               "text": "Review our SQLite pragmas and connection pool settings for WAL checkpoint stalls.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "info",
             "label": "Check our DB config",

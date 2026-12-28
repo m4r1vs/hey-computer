@@ -276,7 +276,7 @@
           {
             "action": {
               "text": "Check the live status of Leo's regional train from Westgate.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "train",
             "label": "Check Leo's train",
@@ -289,7 +289,7 @@
               "url": "https://example.org/places/oak-bakery"
             },
             "icon": "place",
-            "label": "Bakery hours",
+            "label": "Bakery hours · example.org",
             "name": "lunch.bakery",
             "type": "button"
           }

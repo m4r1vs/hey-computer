@@ -70,6 +70,8 @@ struct HeroSpace: Layout {
 struct CardBackdrop: View {
     let picture: CardPicture?
     let hasHero: Bool
+    /// The picture is not there yet, but the card will have one.
+    var isWaiting = false
     @Environment(\.accessibilityReduceTransparency) private var isOpaque
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
@@ -91,7 +93,7 @@ struct CardBackdrop: View {
         let isPlain = isOpaque || contrast == .increased
         let wanted = Wanted(url: picture?.url, isDark: scheme == .dark, hasImage: picture?.image != nil, isPlain: isPlain)
         let light = isPlain ? nil : light(wanted)
-        let isWindow = !isPlain && picture == nil
+        let isWindow = !isPlain && picture == nil && !isWaiting
         ZStack(alignment: .top) {
             if isWindow {
                 BehindWindow(.hudWindow)
@@ -99,7 +101,9 @@ struct CardBackdrop: View {
                 Wash(picture: picture, isPlain: isPlain)
             }
             if let light {
-                Color.clear.overlay { Image(decorative: light.image, scale: 1).resizable().interpolation(.high).scaledToFill() }
+                Crossfade(id: light.url, order: picture?.order ?? 0) {
+                    Color.clear.overlay { Image(decorative: light.light.image, scale: 1).resizable().interpolation(.high).scaledToFill() }
+                }
             }
             if !isPlain {
                 if isSettled { Color.clear.glassEffect(.clear, in: shape) }
@@ -135,9 +139,12 @@ struct CardBackdrop: View {
         }
     }
 
-    private func light(_ wanted: Wanted) -> CardLight? {
-        if let made, made.wanted == wanted { return made.light }
-        return wanted.url.flatMap { CardLight.known($0, isDark: wanted.isDark) }
+    private func light(_ wanted: Wanted) -> (url: String?, light: CardLight)? {
+        if let made, made.wanted == wanted { return (made.wanted.url, made.light) }
+        if let known = wanted.url.flatMap({ CardLight.known($0, isDark: wanted.isDark) }) { return (wanted.url, known) }
+        // That of the picture before, until there is the new one.
+        guard let made, wanted.url != nil, made.wanted.isDark == wanted.isDark else { return nil }
+        return (made.wanted.url, made.light)
     }
 
     /// Its end fades into the light, over more than what the title and the subtitle take: it is

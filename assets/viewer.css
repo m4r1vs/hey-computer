@@ -32,20 +32,6 @@
   --success-color: 0, 110, 41;
   --on-primary-color: var(--md-sys-color-on-primary);
 
-  /* Exact Flexoki Light syntax tokens (matching flexoki-light.json) */
-  --tk-fg: #100F0F;
-  --tk-comment: #6F6E69;
-  --tk-doc: #B7B5AC;
-  --tk-kw: #66800B;
-  --tk-op: #AF3029;
-  --tk-str: #24837B;
-  --tk-fn: #BC5215;
-  --tk-entity: #BC5215;
-  --tk-type: #AD8301;
-  --tk-prop: #205EA6;
-  --tk-num: #5E409D;
-  --tk-meta: #A02F6F;
-
   /* Aliases for the HTML of old cards (`custom_html` in widgets.js) */
   --font-sans: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   --fg: rgb(var(--primary-text-color));
@@ -84,20 +70,6 @@
   --success-color: 126, 218, 141;
   --on-primary-color: var(--md-sys-color-on-primary);
 
-  /* Exact Flexoki Dark syntax tokens (matching flexoki-dark.json) */
-  --tk-fg: #CECDC3;
-  --tk-comment: #878580;
-  --tk-doc: #575653;
-  --tk-kw: #879A39;
-  --tk-op: #D14D41;
-  --tk-str: #3AA99F;
-  --tk-fn: #DA702C;
-  --tk-entity: #DA702C;
-  --tk-type: #D0A215;
-  --tk-prop: #4385BE;
-  --tk-num: #8B7EC8;
-  --tk-meta: #CE5D97;
-
   --card-border: rgba(var(--primary-color), 0.18);
   --card-border-strong: rgba(var(--primary-color), 0.36);
   --hairline-border: rgba(var(--primary-text-color), 0.09);
@@ -125,19 +97,6 @@
     --error-color: 255, 180, 170;
     --success-color: 126, 218, 141;
     --on-primary-color: var(--md-sys-color-on-primary);
-
-    --tk-fg: #CECDC3;
-    --tk-comment: #878580;
-    --tk-doc: #575653;
-    --tk-kw: #879A39;
-    --tk-op: #D14D41;
-    --tk-str: #3AA99F;
-    --tk-fn: #DA702C;
-    --tk-entity: #DA702C;
-    --tk-type: #D0A215;
-    --tk-prop: #4385BE;
-    --tk-num: #8B7EC8;
-    --tk-meta: #CE5D97;
 
     --card-border: rgba(var(--primary-color), 0.18);
     --card-border-strong: rgba(var(--primary-color), 0.36);
@@ -254,19 +213,45 @@
   mask-image: linear-gradient(to top, #000 58%, rgba(0, 0, 0, 0.84) 82%, transparent);
 }
 
-/* Flexoki Syntax Token Classes (.tk-*) */
-.tk-fg      { color: var(--tk-fg); }
+/* How code looks. Not written by hand: change `code.json`, and the tests of
+   `src/code_colors.rs` say what has to stand here. */
+:root {
+  --tk-fg: light-dark(#100f0f, #e6e5df);
+  --tk-comment: light-dark(#6f6e69, #abaaa6);
+  --tk-kw: light-dark(#ad8301, #c48862);
+  --tk-decl: light-dark(#ad8301, #c48862);
+  --tk-num: light-dark(#ad8301, #c48862);
+  --tk-op: light-dark(#8b7ec8, #8170a5);
+  --tk-type: light-dark(#8b7ec8, #8170a5);
+  --tk-prim: light-dark(#a272b6, #a17aaa);
+  --tk-str: light-dark(#879a39, #94a654);
+  --tk-fn: light-dark(#4385be, #7baad2);
+  --tk-const: light-dark(#ce5d97, #dd8eb6);
+  --tk-meta: light-dark(#24837b, #75c3bc);
+  --tk-module: light-dark(#a02f6f, #ac698c);
+  --tk-del: light-dark(#d14d41, #b96d67);
+  --tk-title: light-dark(#ad8301, #c48862);
+  --tk-strong: light-dark(#ce5d97, #dd8eb6);
+  --tk-em: light-dark(#4385be, #7baad2);
+}
+
+.tk-fg { color: var(--tk-fg); }
 .tk-comment { color: var(--tk-comment); font-style: italic; }
-.tk-doc     { color: var(--tk-doc); font-style: italic; }
-.tk-kw      { color: var(--tk-kw); }
-.tk-op      { color: var(--tk-op); }
-.tk-str     { color: var(--tk-str); }
-.tk-fn      { color: var(--tk-fn); font-weight: 700; }
-.tk-entity  { color: var(--tk-entity); }
-.tk-type    { color: var(--tk-type); }
-.tk-prop    { color: var(--tk-prop); }
-.tk-num     { color: var(--tk-num); }
-.tk-meta    { color: var(--tk-meta); }
+.tk-kw { color: var(--tk-kw); }
+.tk-decl { color: var(--tk-decl); font-style: italic; }
+.tk-num { color: var(--tk-num); }
+.tk-op { color: var(--tk-op); }
+.tk-type { color: var(--tk-type); }
+.tk-prim { color: var(--tk-prim); }
+.tk-str { color: var(--tk-str); }
+.tk-fn { color: var(--tk-fn); }
+.tk-const { color: var(--tk-const); }
+.tk-meta { color: var(--tk-meta); }
+.tk-module { color: var(--tk-module); }
+.tk-del { color: var(--tk-del); }
+.tk-title { color: var(--tk-title); font-weight: 700; }
+.tk-strong { color: var(--tk-strong); font-weight: 700; }
+.tk-em { color: var(--tk-em); font-style: italic; }
 
 /* ==========================================================================
    Base Document & Typography
@@ -4028,7 +4013,7 @@ math * {
    distances are the ones here. One `--sp` is one of its sp or dp: a card scales
    with the page's font size, and body text is close to the size of an answer's.
    A card has no container. It is a part of the answer, and only its rows, code
-   and tiles have a surface.
+   and tiles have a surface. One with a cover is the exception.
    Colors are the roles above, and only in pairs that palette.rs lists as
    readable: a role like `primary` is text only up to `surface-container`.
    What depends on the width and on how long the words are is not a query, as
@@ -4069,7 +4054,8 @@ math * {
   box-shadow: inset 0 0 0 1px light-dark(color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent), transparent);
 }
 
-[data-glass] .hc-card .hc-more :is(.hc-seg, .hc-summary, .hc-fold-body, .hc-code) {
+[data-glass] .hc-card :is(.hc-more, .hc-portions) :is(.hc-seg, .hc-summary, .hc-fold-body, .hc-code),
+[data-glass] .hc-card[data-look="cover"] :is(.hc-seg, .hc-summary, .hc-fold-body, .hc-code):nth-child(n) {
   box-shadow: none;
 }
 
@@ -5610,7 +5596,7 @@ label.hc-item-head:not(:has(:disabled)) {
   overflow: auto;
   border-radius: var(--outer);
   background-color: var(--row);
-  color: var(--fg);
+  color: var(--tk-fg);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: calc(13 * var(--sp));
   line-height: calc(20 / 13);
@@ -5659,20 +5645,915 @@ del.hc-diff-line::before {
   content: "\2212";
 }
 
-/* The colors of code were chosen for the page. On a changed line they would miss 4.5:1. */
-.hc-code { --share: 72%; }
-.hc-code :is(ins, del) { --share: 45%; }
+/* A card with a cover (weather, recipe) is a sheet of its own, with the picture as its head: from edge to
+   edge in the dark, where it fades into the sheet, and as an inset tile on light paper, where a fade would be
+   smoke. The large number and the title have the serif of the answers. */
+.hc-card[data-look="cover"] {
+  --serif: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
+  --sheet: light-dark(var(--md-sys-color-surface-container-lowest), var(--md-sys-color-surface-container));
+  /* The sheet has the light of its picture, so what lies on it is a shade of the sheet and no color of its own. */
+  --row: color-mix(in srgb, var(--md-sys-color-on-surface) 6%, transparent);
+  --edge: calc(18 * var(--sp));
+  --rim: calc(8 * var(--sp));
+  --round: calc(28 * var(--sp));
+  --fade: 0px;
+  isolation: isolate;
+  overflow: clip;
+  border-radius: var(--round);
+  background-color: var(--sheet);
+}
 
-.hc-code .tk-comment { color: color-mix(in srgb, var(--tk-comment) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-kw { color: color-mix(in srgb, var(--tk-kw) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-op { color: color-mix(in srgb, var(--tk-op) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-str { color: color-mix(in srgb, var(--tk-str) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-fn { color: color-mix(in srgb, var(--tk-fn) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-entity { color: color-mix(in srgb, var(--tk-entity) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-type { color: color-mix(in srgb, var(--tk-type) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-prop { color: color-mix(in srgb, var(--tk-prop) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-num { color: color-mix(in srgb, var(--tk-num) var(--share), var(--md-sys-color-on-surface)); }
-.hc-code .tk-meta { color: color-mix(in srgb, var(--tk-meta) var(--share), var(--md-sys-color-on-surface)); }
+[data-glass] .hc-card[data-look="cover"] {
+  box-shadow: 0 0 0 1px light-dark(color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent), transparent);
+}
+
+.hc-card[data-look="cover"] > .hc-card-body {
+  gap: calc(18 * var(--sp));
+  padding: calc(18 * var(--sp)) var(--edge) calc(20 * var(--sp));
+}
+
+.hc-cover-light,
+.hc-cover-light > canvas {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+}
+
+.hc-cover-light > canvas {
+  opacity: 0.8;
+  animation: hc-comes var(--effects);
+}
+
+.hc-cover-light > [data-still] {
+  animation: none;
+}
+
+.hc-cover-light > [data-on="dark"],
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) .hc-cover-light > [data-on="light"] {
+  display: none;
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) .hc-cover-light > [data-on="dark"] {
+  display: block;
+  opacity: 0.6;
+}
+
+.hc-cover-top {
+  display: grid;
+  margin: var(--rim) var(--rim) 0;
+}
+
+.hc-cover-picture {
+  grid-area: 1 / 1;
+  position: relative;
+  overflow: hidden;
+  border-radius: calc(var(--round) - var(--rim));
+  /* White words can be read on it before the picture is there. */
+  background-color: light-dark(var(--md-sys-color-inverse-surface), var(--md-sys-color-surface-container-highest));
+}
+
+.hc-cover-picture > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* What there is to see is at the right of a scene, and stays there on a narrow card. */
+  object-position: 72% 50%;
+  transition: opacity var(--effects);
+}
+
+.hc-cover-picture > img[data-waits] {
+  opacity: 0;
+}
+
+/* Darker where the words are. */
+.hc-cover-picture::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+[data-picture="scene"] > .hc-cover-picture::after {
+  background:
+    linear-gradient(to top right, rgb(0 0 0 / 0.4), transparent 58%),
+    linear-gradient(to top, rgb(0 0 0 / 0.3), transparent 50%),
+    linear-gradient(to bottom right, rgb(0 0 0 / 0.3), transparent 42%);
+}
+
+.hc-cover-words {
+  grid-area: 1 / 1;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: calc(16 * var(--sp));
+  min-width: 0;
+  padding: calc(14 * var(--sp)) calc(var(--edge) - var(--rim)) calc(16 * var(--sp));
+}
+
+[data-picture="scene"] > .hc-cover-words {
+  color: #fff;
+  text-shadow: 0 1px 10px rgb(0 0 0 / 0.35);
+}
+
+/* Without a picture: quiet, in the color of the theme. */
+[data-picture="none"] > .hc-cover-picture {
+  background-color: var(--md-sys-color-primary-container);
+}
+
+[data-picture="none"] > .hc-cover-words {
+  min-height: calc(150 * var(--sp));
+  color: var(--md-sys-color-on-primary-container);
+}
+
+:is([data-picture="scene"], [data-picture="none"][data-many]) > .hc-cover-words {
+  min-height: clamp(calc(214 * var(--sp)), 42cqi, calc(264 * var(--sp)));
+}
+
+/* A photo can be anything, so nothing covers what it shows. */
+[data-picture="photo"] > .hc-cover-picture {
+  height: clamp(calc(200 * var(--sp)), 52cqi, calc(320 * var(--sp)));
+}
+
+[data-picture="photo"] > .hc-cover-picture > img:not([data-scene]) {
+  object-position: 50% 46%;
+}
+
+[data-picture="photo"] > .hc-cover-picture > img[data-tall]:not([data-scene]) {
+  object-position: 50% 32%;
+}
+
+[data-picture="photo"] > .hc-cover-words {
+  grid-area: 2 / 1;
+  gap: calc(4 * var(--sp));
+  padding-bottom: 0;
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) .hc-cover-top:is([data-picture="scene"], [data-picture="photo"]) {
+  --rim: 0px;
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) .hc-cover-top:is([data-picture="scene"], [data-picture="photo"]) > .hc-cover-picture {
+  border-radius: 0;
+}
+
+/* Eased at both ends, or the eye would see a line where it begins. */
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) :is([data-picture="scene"], [data-picture="photo"]) > .hc-cover-picture {
+  --fade: calc(64 * var(--sp));
+  mask-image: linear-gradient(to top, transparent,
+    rgb(0 0 0 / 0.05) calc(var(--fade) * 0.14),
+    rgb(0 0 0 / 0.22) calc(var(--fade) * 0.3),
+    rgb(0 0 0 / 0.5) calc(var(--fade) * 0.5),
+    rgb(0 0 0 / 0.78) calc(var(--fade) * 0.7),
+    rgb(0 0 0 / 0.95) calc(var(--fade) * 0.88),
+    #000 var(--fade));
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) [data-picture="photo"] > .hc-cover-picture {
+  --fade: calc(120 * var(--sp));
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) [data-picture="scene"] > .hc-cover-picture::after {
+  background:
+    linear-gradient(to top right, rgb(0 0 0 / 0.42), transparent 60%),
+    linear-gradient(to top, rgb(0 0 0 / 0.3), transparent 60%),
+    linear-gradient(to bottom right, rgb(0 0 0 / 0.26), transparent 42%);
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) [data-picture="scene"] > .hc-cover-words {
+  padding-bottom: calc(38 * var(--sp));
+}
+
+/* As high as a scene in the same card, which has no rim here. */
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) [data-picture="none"][data-many] > .hc-cover-words {
+  min-height: calc(clamp(214 * var(--sp), 42cqi, 264 * var(--sp)) - var(--rim));
+  padding-bottom: calc(38 * var(--sp) - var(--rim));
+}
+
+:is([data-theme="dark"], [data-theme="auto"][data-system-dark="true"]) [data-picture="photo"] > .hc-cover-words {
+  margin-top: calc(-56 * var(--sp));
+}
+
+.hc-cover-over {
+  letter-spacing: 0.01em;
+}
+
+.hc-cover-main {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10 * var(--sp));
+  min-width: 0;
+}
+
+.hc-cover-main[data-figure] > .hc-cover-says,
+.hc-cover-over:has(+ [data-figure]) > .hc-cover-where {
+  font-size: calc(16 * var(--sp));
+}
+
+.hc-cover-over:has(+ [data-figure]) > .hc-cover-where {
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+[data-picture="photo"] > .hc-cover-words > .hc-cover-over,
+[data-picture="photo"] > .hc-cover-words .hc-cover-note {
+  color: var(--fg-quiet);
+}
+
+.hc-cover-note {
+  font-size: calc(14 * var(--sp));
+}
+
+.hc-card .hc-cover-title {
+  font-family: inherit;
+  font-size: calc(18 * var(--sp));
+  line-height: calc(24 / 18);
+  font-weight: 600;
+  letter-spacing: 0;
+  color: inherit;
+  text-wrap: balance;
+}
+
+/* What the card is about, in up to two lines, and never so large that a word would be broken. */
+.hc-card .hc-cover-main:not([data-figure]) .hc-cover-title {
+  --room: (100cqi - 2 * var(--edge));
+  margin-bottom: calc(5 * var(--sp));
+  font-family: var(--serif);
+  font-size: clamp(
+    calc(22 * var(--sp)),
+    min(var(--room) / (var(--word) * 0.5), 2 * var(--room) / (var(--chars) * 0.49)),
+    calc(48 * var(--sp))
+  );
+  line-height: 1.04;
+  font-weight: 700;
+  letter-spacing: -0.012em;
+}
+
+[data-picture="photo"] > .hc-cover-words .hc-cover-title {
+  max-width: calc(620 * var(--sp));
+}
+
+.hc-cover-figure {
+  display: flex;
+  align-items: flex-start;
+  margin-inline-start: calc(-2 * var(--sp));
+  font-family: var(--serif);
+  font-size: clamp(calc(88 * var(--sp)), 19cqi, calc(112 * var(--sp)));
+  line-height: 0.8;
+  font-weight: 400;
+  font-variant-numeric: lining-nums;
+  letter-spacing: -0.03em;
+  white-space: nowrap;
+  text-shadow: 0 2px 18px rgb(0 0 0 / 0.3);
+}
+
+[data-picture="none"] .hc-cover-figure {
+  text-shadow: none;
+}
+
+.hc-cover-minus {
+  font-size: 0.62em;
+  line-height: 1.32;
+  margin-inline-end: 0.04em;
+}
+
+.hc-cover-sign {
+  font-size: 0.56em;
+  line-height: 1;
+}
+
+@container (min-width: 480px) {
+  .hc-cover-main[data-figure] {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: calc(16 * var(--sp));
+  }
+
+  /* On the line of the number. */
+  .hc-cover-main[data-figure] > .hc-cover-says {
+    margin-bottom: calc(-3 * var(--sp));
+  }
+}
+
+/* What else can stand here takes its room. */
+.hc-cover-figures {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.hc-cover-figures > * {
+  grid-area: 1 / 1;
+  align-content: start;
+}
+
+.hc-unseen {
+  visibility: hidden;
+}
+
+.hc-unseen [data-text]::before {
+  content: attr(data-text);
+}
+
+/* Of one point after another only what changes comes softly. */
+@keyframes hc-comes {
+  from { opacity: 0; }
+}
+
+.hc-comes {
+  animation: hc-comes var(--effects);
+}
+
+/* In one line if there is room, else in lines of two or three, where a long word takes the room of two. */
+.hc-card .hc-figures {
+  --gap: calc(16 * var(--sp));
+  --room: (100cqi - 2 * var(--edge));
+  --each: clamp(
+    (var(--room) - (var(--most) - 1) * var(--gap)) / var(--most) - 0.5px,
+    (var(--most) * var(--need) * var(--sp) + (var(--most) - 1) * var(--gap) - var(--room)) * 999,
+    (var(--room) - (var(--fewer) - 1) * var(--gap)) / var(--fewer) - 0.5px
+  );
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(12 * var(--sp)) var(--gap);
+  margin: 0;
+  padding: calc(16 * var(--sp)) var(--edge) 0;
+}
+
+.hc-figures > div {
+  width: min(100%, max(var(--each), var(--own) * var(--sp)));
+}
+
+.hc-figures:empty {
+  display: none;
+}
+
+.hc-figures dt {
+  font-size: calc(13 * var(--sp));
+  color: var(--fg-quiet);
+}
+
+.hc-figures dd {
+  margin: 0;
+  font-size: calc(17 * var(--sp));
+  line-height: 1.35;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.hc-unit {
+  font-weight: 400;
+  color: var(--fg-quiet);
+}
+
+.hc-figures .hc-unit {
+  font-size: calc(13 * var(--sp));
+}
+
+/* Course: rows of equal columns. Those at the ends keep enough distance for their words. */
+.hc-course {
+  container-type: inline-size;
+  position: relative;
+  /* `--top` is how far the mark of a point goes down, and the course begins with its label. */
+  --lead: calc(8 * var(--sp));
+  --side: max(0px, (17 * var(--sp) - 50cqi / var(--n)) * var(--n) / max(var(--n) - 1, 1));
+  --column: ((100cqi - 2 * var(--side)) / var(--n));
+  padding-top: var(--lead);
+}
+
+.hc-course-row,
+.hc-points {
+  display: grid;
+  grid-template-columns: repeat(var(--n), minmax(0, 1fr));
+  margin-inline: var(--side);
+}
+
+.hc-course-row {
+  position: relative;
+  pointer-events: none;
+}
+
+/* Where a column is too narrow for its words, only each second or fourth has some. */
+.hc-column {
+  display: flex;
+  justify-content: center;
+  position: relative;
+  white-space: nowrap;
+  clip-path: inset(-4px clamp(-80px, (33 * var(--sp) - var(--every) * var(--column)) * 999, 80px));
+}
+
+.hc-course-labels {
+  height: calc(20 * var(--sp));
+  font-size: calc(13 * var(--sp));
+  line-height: calc(20 / 13);
+  font-weight: 500;
+  color: var(--fg-quiet);
+}
+
+.hc-course-labels > [data-chosen] {
+  font-weight: 700;
+}
+
+.hc-course [data-chosen] {
+  color: var(--fg);
+}
+
+.hc-course-skies {
+  align-items: center;
+  height: calc(34 * var(--sp));
+  margin-top: calc(6 * var(--sp));
+}
+
+.hc-sky {
+  flex: none;
+  width: calc(32 * var(--sp));
+  height: calc(32 * var(--sp));
+}
+
+/* On light paper a white cloud and pale ice would hardly show. */
+.hc-paint-cloud > stop:first-of-type { stop-color: light-dark(#e6eef9, #f7fafe); }
+.hc-paint-cloud > stop:last-of-type { stop-color: light-dark(#98b1d0, #a9bfda); }
+.hc-paint-ice > stop:first-of-type { stop-color: light-dark(#6db6f0, #d8f0ff); }
+.hc-paint-ice > stop:last-of-type { stop-color: light-dark(#2f86d6, #74bff5); }
+
+.hc-course-temps {
+  height: calc(var(--h) * var(--sp));
+  margin-top: calc(8 * var(--sp));
+}
+
+.hc-degrees,
+.hc-span,
+.hc-groove,
+.hc-dot {
+  position: absolute;
+  top: calc(var(--y) * var(--sp));
+}
+
+/* In the middle by its digits: the sign hangs over. */
+.hc-degrees {
+  font-size: calc(15 * var(--sp));
+  line-height: calc(18 / 15);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.hc-degrees > span {
+  position: absolute;
+  inset-inline-start: 100%;
+}
+
+.hc-degrees.hc-low {
+  font-weight: 400;
+  color: var(--fg-quiet);
+}
+
+.hc-span,
+.hc-groove {
+  width: calc(8 * var(--sp));
+  height: calc(var(--h) * var(--sp));
+  border-radius: calc(4 * var(--sp));
+  background-color: var(--md-sys-color-primary);
+}
+
+.hc-groove {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
+}
+
+.hc-dot {
+  width: calc(7 * var(--sp));
+  height: calc(7 * var(--sp));
+  margin-top: calc(-3.5 * var(--sp));
+  border-radius: 50%;
+  background-color: var(--md-sys-color-primary);
+}
+
+.hc-course-temps [data-nothing] {
+  align-self: center;
+}
+
+.hc-course [data-nothing] {
+  opacity: 0.5;
+}
+
+.hc-course :is(.hc-course-line, .hc-course-band) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.hc-course path:not(.hc-sky *) {
+  fill: none;
+  stroke: var(--md-sys-color-primary);
+  stroke-width: calc(2.5 * var(--sp));
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.hc-course .hc-course-band path {
+  stroke-width: calc(1.5 * var(--sp));
+}
+
+.hc-course .hc-course-band .hc-band-area {
+  fill: color-mix(in srgb, var(--md-sys-color-primary) 26%, transparent);
+  stroke: none;
+}
+
+.hc-course-head {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--sp));
+  margin-top: calc(14 * var(--sp));
+  font-size: calc(12 * var(--sp));
+  line-height: calc(16 / 12);
+  color: var(--fg-quiet);
+}
+
+.hc-course-temps + .hc-course-head {
+  margin-top: calc(18 * var(--sp));
+}
+
+.hc-course-head::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
+}
+
+.hc-course-bars {
+  align-items: end;
+  height: calc(28 * var(--sp));
+  margin-top: calc(6 * var(--sp));
+}
+
+.hc-bar {
+  width: calc(18 * var(--sp));
+  height: max(calc(2 * var(--sp)), var(--h) * var(--sp));
+  border-radius: calc(min(6, var(--h)) * var(--sp)) calc(min(6, var(--h)) * var(--sp)) calc(2 * var(--sp)) calc(2 * var(--sp));
+  background: linear-gradient(var(--md-sys-color-primary), color-mix(in srgb, var(--md-sys-color-primary) 45%, transparent));
+}
+
+.hc-course-values {
+  height: calc(18 * var(--sp));
+  margin-top: calc(4 * var(--sp));
+  line-height: calc(18 / 14);
+  font-variant-numeric: tabular-nums;
+}
+
+.hc-course-values [data-tone] {
+  font-weight: 700;
+  color: var(--tone);
+}
+
+/* What is pressed: the whole column, with its mark behind the upper part. */
+.hc-card .hc-points {
+  position: absolute;
+  inset: 0;
+  margin-block: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hc-points > li {
+  display: flex;
+  justify-content: center;
+  min-width: 0;
+}
+
+.hc-pick {
+  position: relative;
+  flex: none;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+button.hc-pick {
+  cursor: pointer;
+}
+
+.hc-pick::before,
+.hc-pick::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: clamp(calc(40 * var(--sp)), 100% - 2px, calc(72 * var(--sp)));
+  height: calc(var(--top) * var(--sp));
+  border-radius: calc(16 * var(--sp));
+  transform: translateX(-50%);
+  transition: background-color var(--effects), opacity var(--fast-effects), border-radius var(--fast-spatial);
+}
+
+.hc-pick[data-chosen]::before {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
+}
+
+.hc-pick::after {
+  background-color: var(--fg);
+  opacity: 0;
+}
+
+button.hc-pick:hover::after {
+  opacity: 0.08;
+}
+
+button.hc-pick:active::after {
+  opacity: 0.1;
+}
+
+button.hc-pick:active::before,
+button.hc-pick:active::after {
+  border-radius: calc(8 * var(--sp));
+}
+
+.hc-card .hc-pick:focus-visible {
+  outline: none;
+}
+
+.hc-pick:focus-visible::after {
+  outline: 3px solid var(--md-sys-color-secondary);
+  outline-offset: -3px;
+  opacity: 1;
+  background-color: transparent;
+}
+
+/* Two parts */
+.hc-split {
+  margin-top: calc(6 * var(--sp));
+  display: grid;
+  gap: calc(28 * var(--sp));
+}
+
+@container (min-width: 540px) {
+  .hc-split:has(> :nth-child(2):last-child) {
+    grid-template-columns: minmax(0, min(262 * var(--sp), 48%)) minmax(0, 1fr);
+    gap: clamp(calc(18 * var(--sp)), 5cqi, calc(36 * var(--sp)));
+  }
+}
+
+.hc-split .hc-section-head {
+  align-items: center;
+  gap: calc(6 * var(--sp)) calc(8 * var(--sp));
+  min-height: calc(32 * var(--sp));
+}
+
+.hc-card .hc-split .hc-section .hc-section > .hc-section-head {
+  min-height: 0;
+}
+
+.hc-card .hc-split .hc-section .hc-section .hc-section-title {
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: 500;
+  color: var(--fg-quiet);
+}
+
+.hc-split .hc-section {
+  gap: calc(8 * var(--sp));
+}
+
+.hc-split .hc-section > .hc-section {
+  gap: calc(2 * var(--sp));
+}
+
+.hc-split .hc-section > .hc-section:not(:first-child) {
+  margin-top: calc(8 * var(--sp));
+}
+
+/* Stepper: Material has none. A connected group of extra small buttons, with the value between them. */
+.hc-stepper {
+  display: flex;
+  align-items: stretch;
+  gap: calc(2 * var(--sp));
+  position: relative;
+  height: calc(32 * var(--sp));
+}
+
+.hc-stepper > :not(input) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: calc(4 * var(--sp));
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
+  color: var(--fg);
+}
+
+.hc-stepper-value {
+  padding-inline: calc(8 * var(--sp));
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hc-card .hc-step-btn {
+  position: relative;
+  width: calc(34 * var(--sp));
+  padding: 0;
+  color: var(--fg);
+  cursor: pointer;
+  transition: border-radius var(--fast-spatial);
+}
+
+.hc-step-btn > .hc-icon {
+  width: calc(18 * var(--sp));
+  height: calc(18 * var(--sp));
+}
+
+.hc-stepper > .hc-step-btn:nth-of-type(1) {
+  border-start-start-radius: calc(16 * var(--sp));
+  border-end-start-radius: calc(16 * var(--sp));
+}
+
+.hc-stepper > .hc-step-btn:nth-of-type(2) {
+  border-start-end-radius: calc(16 * var(--sp));
+  border-end-end-radius: calc(16 * var(--sp));
+}
+
+.hc-stepper > .hc-step-btn:enabled:active {
+  border-radius: calc(16 * var(--sp));
+}
+
+.hc-step-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background-color: currentColor;
+  opacity: 0;
+  transition: opacity var(--fast-effects);
+}
+
+.hc-step-btn:enabled:hover::before { opacity: 0.08; }
+.hc-step-btn:enabled:active::before { opacity: 0.1; }
+
+.hc-step-btn:disabled {
+  cursor: default;
+}
+
+.hc-step-btn:disabled > .hc-icon {
+  opacity: 0.38;
+}
+
+.hc-stepper:has(:focus-visible) {
+  border-radius: calc(16 * var(--sp));
+  outline: 3px solid var(--md-sys-color-secondary);
+  outline-offset: 2px;
+}
+
+.hc-section-head > .hc-value {
+  color: var(--fg-quiet);
+}
+
+.hc-stepper-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(16 * var(--sp));
+}
+
+/* Rows that say how much: the amounts are a column of their own, as wide as the widest of them. Quieter than
+   other rows, as a list to cook from is long. */
+.hc-item-portion {
+  grid-area: 2 / 2;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-quiet);
+}
+
+.hc-amount {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.hc-card .hc-portions {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: 0;
+}
+
+.hc-portions > .hc-seg,
+.hc-portions > .hc-seg > .hc-item-head {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.hc-card .hc-portions > .hc-seg {
+  border-radius: 0;
+  background-color: transparent;
+}
+
+/* Ticked is out of the way, not chosen. */
+.hc-card .hc-portions > .hc-seg:nth-child(n):has(> .hc-item-head .hc-check:checked) {
+  --fg-quiet: var(--md-sys-color-on-surface-variant);
+  background-color: transparent;
+}
+
+.hc-portions > .hc-seg + .hc-seg {
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
+}
+
+.hc-card .hc-portions .hc-item-head {
+  align-content: center;
+  min-height: calc(38 * var(--sp));
+  padding: calc(7 * var(--sp)) 0;
+}
+
+.hc-portions .hc-item-lead {
+  grid-area: 1 / 1;
+  width: calc(28 * var(--sp));
+}
+
+.hc-portions .hc-item-lead > * {
+  height: calc(22 * var(--sp));
+}
+
+.hc-portions :is(.hc-item-title, .hc-item-portion) {
+  grid-row: 1;
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 / 15);
+  letter-spacing: 0;
+}
+
+.hc-portions .hc-item-portion {
+  text-align: end;
+  white-space: nowrap;
+  padding-inline-end: calc(8 * var(--sp));
+}
+
+.hc-portions .hc-item-title {
+  grid-column: 3;
+}
+
+.hc-portions .hc-item-sub {
+  grid-area: 2 / 3;
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 / 13);
+}
+
+.hc-portions :is(.hc-item-title, .hc-item-portion, .hc-item-sub) {
+  transition: opacity var(--effects);
+}
+
+.hc-portions .hc-item-head:has(.hc-check:checked) > :not(.hc-item-lead) {
+  opacity: 0.5;
+}
+
+/* Steps */
+.hc-card .hc-steps {
+  display: grid;
+  gap: calc(16 * var(--sp));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hc-step {
+  display: grid;
+  grid-template-columns: calc(26 * var(--sp)) minmax(0, 1fr);
+  gap: calc(8 * var(--sp));
+}
+
+.hc-steps:has(> :nth-child(10)) > .hc-step {
+  grid-template-columns: calc(36 * var(--sp)) minmax(0, 1fr);
+}
+
+.hc-step-number {
+  font-family: var(--serif, inherit);
+  font-size: calc(30 * var(--sp));
+  line-height: 0.9;
+  font-variant-numeric: lining-nums;
+  color: var(--md-sys-color-primary);
+}
+
+.hc-step-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: calc(12 * var(--sp));
+}
+
+.hc-step-title,
+.hc-step-text {
+  font-size: calc(15 * var(--sp));
+  line-height: calc(22 / 15);
+}
+
+.hc-step-title:not([data-alone]) {
+  font-weight: 600;
+}
+
+.hc-step-meta {
+  flex: none;
+  max-width: 45%;
+  color: var(--fg-quiet);
+}
 
 @media (prefers-reduced-motion: reduce) {
   .hc-card,
@@ -5725,18 +6606,6 @@ del.hc-diff-line::before {
     --primary-color: var(--primary-light, 85, 101, 9) !important;
     --error-color: 185, 28, 30 !important;
     --success-color: 0, 110, 41 !important;
-    --tk-fg: #100F0F !important;
-    --tk-comment: #6F6E69 !important;
-    --tk-doc: #878580 !important;
-    --tk-kw: #66800B !important;
-    --tk-op: #AF3029 !important;
-    --tk-str: #24837B !important;
-    --tk-fn: #BC5215 !important;
-    --tk-entity: #BC5215 !important;
-    --tk-type: #AD8301 !important;
-    --tk-prop: #205EA6 !important;
-    --tk-num: #5E409D !important;
-    --tk-meta: #A02F6F !important;
     --card-border: rgba(16, 15, 15, 0.14) !important;
     --card-border-strong: rgba(16, 15, 15, 0.24) !important;
     --hairline-border: rgba(16, 15, 15, 0.12) !important;

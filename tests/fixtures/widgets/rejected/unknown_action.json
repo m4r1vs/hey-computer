@@ -13,5 +13,5 @@
       }
     ]
   },
-  "reason": "children[0].action: unknown action \"shell\"; a card you write can use prompt, compose, url and submit"
+  "reason": "children[0].action: unknown action \"shell\"; a card you write can use prompt, compose and url"
 }

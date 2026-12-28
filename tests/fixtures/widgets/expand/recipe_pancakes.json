@@ -1,0 +1,508 @@
+{
+  "about": "In English, with cups, spoons and eggs: quarters and thirds, singular and plural.",
+  "host": {},
+  "input": {
+    "data": {
+      "category": "Breakfast",
+      "facts": [
+        {
+          "label": "Time",
+          "unit": "min",
+          "value": 25
+        },
+        {
+          "label": "Makes",
+          "unit": "pancakes",
+          "value": 12
+        }
+      ],
+      "ingredients": [
+        {
+          "amount": 1.5,
+          "name": "Plain flour",
+          "unit": "cups"
+        },
+        {
+          "amount": "1 1/2",
+          "name": "Buttermilk",
+          "unit": "cup"
+        },
+        {
+          "amount": 2,
+          "name": "Baking powder",
+          "unit": "tsp"
+        },
+        {
+          "amount": 0.5,
+          "name": "Salt",
+          "unit": "tsp"
+        },
+        {
+          "amount": 2,
+          "name": "Eggs"
+        },
+        {
+          "amount": "3",
+          "name": "Butter",
+          "note": "melted, and more for the pan",
+          "unit": "tbsp"
+        },
+        {
+          "amount": 1,
+          "name": "Blueberries",
+          "unit": "cup"
+        },
+        {
+          "name": "Maple syrup"
+        }
+      ],
+      "lang": "en",
+      "servings": 4,
+      "steps": [
+        {
+          "text": "Whisk the dry things, then stir in buttermilk, 2 eggs and butter until just wet. Lumps are fine.",
+          "time": "5 min",
+          "title": "Mix"
+        },
+        {
+          "text": "Leave the batter alone.",
+          "time": 10,
+          "title": "Rest"
+        },
+        {
+          "text": "A ladle each in a buttered pan over medium heat. Turn them when bubbles stay open.",
+          "time": "10 min",
+          "title": "Fry"
+        }
+      ],
+      "subtitle": "Thick, soft and done before the coffee is.",
+      "title": "Buttermilk pancakes",
+      "url": "https://kitchen.example.org/pancakes"
+    },
+    "kind": "recipe",
+    "title": "Buttermilk pancakes"
+  },
+  "values": {
+    "ingredient.0": false,
+    "ingredient.1": false,
+    "ingredient.2": false,
+    "ingredient.3": false,
+    "ingredient.4": false,
+    "ingredient.5": false,
+    "ingredient.6": false,
+    "ingredient.7": false,
+    "servings": 4
+  },
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "role": "note",
+            "text": "Thick, soft and done before the coffee is.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "25 min",
+                "title": "Time",
+                "type": "item"
+              },
+              {
+                "meta": "12 pancakes",
+                "title": "Makes",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Time",
+            "unit": "min",
+            "value": "25"
+          },
+          {
+            "label": "Makes",
+            "unit": "pancakes",
+            "value": "12"
+          }
+        ],
+        "note": "Thick, soft and done before the coffee is.",
+        "over": "Breakfast · kitchen.example.org",
+        "scene": "grain",
+        "title": "Buttermilk pancakes",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "For 4 servings",
+                    "type": "text"
+                  }
+                ],
+                "label": "Servings",
+                "max": 12,
+                "min": 1,
+                "name": "servings",
+                "texts": [
+                  "1 serving",
+                  "2 servings",
+                  "3 servings",
+                  "4 servings",
+                  "5 servings",
+                  "6 servings",
+                  "7 servings",
+                  "8 servings",
+                  "9 servings",
+                  "10 servings",
+                  "11 servings",
+                  "12 servings"
+                ],
+                "type": "stepper",
+                "value": 4
+              },
+              {
+                "children": [
+                  {
+                    "checked": false,
+                    "meta": "1½ cups",
+                    "name": "ingredient.0",
+                    "portion": {
+                      "amounts": [
+                        "⅓",
+                        "¾",
+                        "1¼",
+                        "1½",
+                        "1¾",
+                        "2¼",
+                        "2⅔",
+                        "3",
+                        "3½",
+                        "4",
+                        "4",
+                        "4½"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "cup",
+                        "cup",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups"
+                      ]
+                    },
+                    "title": "Plain flour",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "1½ cups",
+                    "name": "ingredient.1",
+                    "portion": {
+                      "amounts": [
+                        "⅓",
+                        "¾",
+                        "1¼",
+                        "1½",
+                        "1¾",
+                        "2¼",
+                        "2⅔",
+                        "3",
+                        "3½",
+                        "4",
+                        "4",
+                        "4½"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "cup",
+                        "cup",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups"
+                      ]
+                    },
+                    "title": "Buttermilk",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "2 tsp",
+                    "name": "ingredient.2",
+                    "portion": {
+                      "amounts": [
+                        "½",
+                        "1",
+                        "1½",
+                        "2",
+                        "2½",
+                        "3",
+                        "3½",
+                        "4",
+                        "4½",
+                        "5",
+                        "5½",
+                        "6"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp"
+                      ]
+                    },
+                    "title": "Baking powder",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "½ tsp",
+                    "name": "ingredient.3",
+                    "portion": {
+                      "amounts": [
+                        "⅛",
+                        "¼",
+                        "⅓",
+                        "½",
+                        "⅔",
+                        "¾",
+                        "¾",
+                        "1",
+                        "1¼",
+                        "1¼",
+                        "1⅓",
+                        "1½"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp",
+                        "tsp"
+                      ]
+                    },
+                    "title": "Salt",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "2",
+                    "name": "ingredient.4",
+                    "portion": {
+                      "amounts": [
+                        "½",
+                        "1",
+                        "1½",
+                        "2",
+                        "2½",
+                        "3",
+                        "3½",
+                        "4",
+                        "4½",
+                        "5",
+                        "5½",
+                        "6"
+                      ],
+                      "of": "servings"
+                    },
+                    "title": "Eggs",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "3 tbsp",
+                    "name": "ingredient.5",
+                    "portion": {
+                      "amounts": [
+                        "¾",
+                        "1½",
+                        "2¼",
+                        "3",
+                        "4",
+                        "4½",
+                        "5½",
+                        "6",
+                        "7",
+                        "7½",
+                        "8½",
+                        "9"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp",
+                        "tbsp"
+                      ]
+                    },
+                    "subtitle": "melted, and more for the pan",
+                    "title": "Butter",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "1 cup",
+                    "name": "ingredient.6",
+                    "portion": {
+                      "amounts": [
+                        "¼",
+                        "½",
+                        "¾",
+                        "1",
+                        "1¼",
+                        "1½",
+                        "1¾",
+                        "2",
+                        "2¼",
+                        "2½",
+                        "2¾",
+                        "3"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "cup",
+                        "cup",
+                        "cup",
+                        "cup",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups",
+                        "cups"
+                      ]
+                    },
+                    "title": "Blueberries",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "name": "ingredient.7",
+                    "title": "Maple syrup",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              },
+              {
+                "role": "note",
+                "text": "Numbers in steps are for 4 servings.",
+                "type": "text"
+              }
+            ],
+            "title": "Ingredients",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "meta": "5 min",
+                    "subtitle": "Whisk the dry things, then stir in buttermilk, 2 eggs and butter until just wet. Lumps are fine.",
+                    "title": "Mix",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "10 min",
+                    "subtitle": "Leave the batter alone.",
+                    "title": "Rest",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "10 min",
+                    "subtitle": "A ladle each in a buttered pan over medium heat. Turn them when bubbles stay open.",
+                    "title": "Fry",
+                    "type": "item"
+                  }
+                ],
+                "numbered": true,
+                "type": "list"
+              }
+            ],
+            "title": "Method",
+            "type": "section"
+          }
+        ],
+        "type": "split"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Put the ingredients for \"Buttermilk pancakes\" (4 servings) on the shopping list, each line is one:\n- 1½ cups Plain flour\n- 1½ cups Buttermilk\n- 2 tsp Baking powder\n- ½ tsp Salt\n- 2 Eggs\n- 3 tbsp Butter\n- 1 cup Blueberries\n- Maple syrup",
+              "type": "compose"
+            },
+            "icon": "task",
+            "label": "Add to shopping list",
+            "name": "shop",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://kitchen.example.org/pancakes"
+            },
+            "label": "Open page",
+            "name": "page",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Breakfast · kitchen.example.org",
+    "title": "Buttermilk pancakes"
+  }
+}

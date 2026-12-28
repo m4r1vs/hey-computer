@@ -40,7 +40,7 @@ final class CardHostTests: XCTestCase {
     }
 
     private func host(_ card: Card, input: CardInput = CardInput()) -> CardHostView {
-        let view = CardHostView(input: input, copy: SharedCopy.fallback.card, image: { _ in nil }) { [self] request in
+        let view = CardHostView(input: input, copy: SharedCopy.fallback.card, code: CodeColors(), image: { _ in nil }) { [self] request in
             requests.append(request)
             try? await Task.sleep(for: .milliseconds(20))
             return outcome
@@ -62,8 +62,10 @@ final class CardHostTests: XCTestCase {
         for fixture in [
             "expand/day_plan", "expand/album_of_the_day", "expand/hue_rooms", "expand/dev_triage", "authored/every_element",
             "authored/search_backend_decision", "authored/lemon_orzo_dinner", "authored/long_texts",
+            "expand/weather_days_and_hours", "expand/weather_gaps", "expand/recipe_bread", "expand/recipe_long_words",
         ] {
-            for width in [900.0, 720.0, 480.0, 340.0, 320.0] {
+            for (width, look) in [(900.0, NSAppearance.Name.aqua), (720, .darkAqua), (480, .aqua), (340, .darkAqua), (320, .aqua)] {
+                window.appearance = NSAppearance(named: look)
                 let view = host(try card(fixture))
                 var told: CGFloat?
                 view.onHeight = { [weak view] in
@@ -80,8 +82,51 @@ final class CardHostTests: XCTestCase {
         }
     }
 
+    /// The page must not jump when another day is chosen, or another number of servings.
+    func testACardIsAsHighWhateverIsChosen() async throws {
+        // Today has little to say, and another day much.
+        let words = Array(repeating: "Showers from the west", count: 6).joined(separator: ", ")
+        let long = try XCTUnwrap(Card(view: ["title": "a", "children": [
+            ["type": "cover", "scene": "sun", "figure": "7°", "title": "Sun", "figures": [["label": "Rain", "value": "0"]]],
+            ["type": "course", "current": 0, "points": [["label": "Today", "high": 7], ["label": "Tue", "high": 8, "cover": [
+                "scene": "rain", "over": "Lund", "over_note": "Tuesday", "figure": "8°", "title": .string(words), "note": .string(words),
+                "figures": .array(["Rain", "Wind", "Gusts", "Sun", "Humidity"].map { ["label": .string($0), "value": "4", "unit": "a unit"] }),
+            ]]]],
+        ]]))
+        let weather = try ["expand/weather_rain_week", "expand/weather_gaps", "expand/weather_days_and_hours"].map { ($0, try card($0)) }
+        for (fixture, card) in weather + [("long", long)] {
+            let input = CardInput(), view = host(card, input: input)
+            var courses: [CardNode.Course] = []
+            card.walk { if case .course(let course) = $0 { courses.append(course) } }
+            for width in [720.0, 340.0, 300.0] {
+                let height = view.height(forWidth: width)
+                for course in courses {
+                    for point in course.points.indices where course.points[point].cover != nil {
+                        input.choose(point, in: course, of: card)
+                        XCTAssertEqual(input.marked(in: course, of: card), point)
+                        XCTAssertEqual(view.height(forWidth: width), height, "\(fixture) \(point) at \(width)")
+                        input.choose(point, in: course, of: card)
+                    }
+                }
+            }
+            view.removeFromSuperview()
+        }
+        for fixture in ["expand/recipe_bread", "expand/recipe_pancakes", "expand/recipe_long_words"] {
+            let card = try card(fixture), input = CardInput(), view = host(card, input: input), stepper = control("servings", in: card)
+            for width in [720.0, 520.0, 340.0] {
+                let height = view.height(forWidth: width)
+                for level in [1, 6, 12] {
+                    input.set(.level(level), of: stepper, in: card)
+                    XCTAssertEqual(input.value(of: stepper, in: card), .level(level), fixture)
+                    XCTAssertEqual(view.height(forWidth: width), height, "\(fixture) for \(level) at \(width)")
+                }
+            }
+            view.removeFromSuperview()
+        }
+    }
+
     func testTheWheelGoesOn() async throws {
-        for fixture in ["expand/hue_rooms", "expand/distill_diff", "expand/tasks_journal"] {
+        for fixture in ["expand/weather_rain_week", "expand/recipe_negroni", "expand/hue_rooms", "expand/distill_diff", "expand/tasks_journal"] {
             let view = host(try card(fixture))
             view.frame = NSRect(x: 0, y: 0, width: 720, height: view.height(forWidth: 720))
             view.layoutSubtreeIfNeeded()
@@ -262,7 +307,20 @@ final class CardHostTests: XCTestCase {
             choice("two", [label, "b"]), choice("seven", [label] + (1...6).map { "\($0)" }), choice("short", ["Keep", "Replace"]),
             ["type": "slider", "name": "s", "label": .string(label), "min": 0, "max": 9, "step": 1, "value": 5, "unit": .string(label)],
         ]]))
-        for card in [longest, try card("authored/long_texts")] {
+        func words(_ count: Int) -> AnyCodable { .string(String(label.prefix(count)).trimmingCharacters(in: .whitespaces)) }
+        func template(_ url: AnyCodable?) throws -> Card {
+            let cover: [String: AnyCodable] = ["type": "cover", "scene": "citrus", "title": .string(label + "a"), "over": words(80), "note": words(120)]
+            return try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+                .object(cover.merging(url.map { ["url": $0] } ?? [:]) { $1 }),
+                ["type": "course", "current": 0, "amount_label": words(120), "extra_label": words(120), "points": [
+                    ["label": "Today", "high": 7, "amount": 5, "amount_text": "5", "extra": "4"], ["label": "Tue", "high": 8],
+                ]],
+                choice("short", ["Keep", "Replace"]),
+            ]]))
+        }
+        let photo = try template("https://example.org/a.png"), scene = try template(nil)
+        XCTAssertEqual([photo.cover?.url != nil, scene.cover?.url != nil], [true, false])
+        for card in [longest, try card("authored/long_texts"), photo, scene] {
             for width in [340, 464, 728] as [CGFloat] {
                 let view = host(card)
                 view.frame = NSRect(x: 0, y: 0, width: width, height: view.height(forWidth: width))
@@ -282,6 +340,38 @@ final class CardHostTests: XCTestCase {
                 view.removeFromSuperview()
             }
         }
+    }
+
+    /// How wide a view is that is offered so much. What asks for more is cut, or moves all of its card.
+    private func width(of view: some View, in width: CGFloat) async -> CGFloat {
+        var found: CGFloat?
+        let host = NSHostingView(rootView: view.onGeometryChange(for: CGFloat.self, of: \.size.width) { found = $0 }.frame(width: width))
+        host.frame = NSRect(x: 0, y: 0, width: width, height: 900)
+        outside.addSubview(host)
+        host.layoutSubtreeIfNeeded()
+        await until("it has a width") { found != nil }
+        host.removeFromSuperview()
+        return found ?? .infinity
+    }
+
+    func testNoTextOfATemplateAsksForMoreThanThereIs() async throws {
+        let long = String(repeating: "Slowly braised celery ", count: 6), word = String(repeating: "Karamell", count: 5)
+        XCTAssertEqual([long.count, word.count], [132, 40])
+        for title in ["Negroni", long, long + long, word] {
+            for most in [58, 44] as [CGFloat] {
+                for room in [296, 256, 676] as [CGFloat] {
+                    let width = await width(of: TitleView(title: title, most: most), in: room)
+                    XCTAssertLessThanOrEqual(width, room, "\(title.count) characters of at most \(most) in \(room)")
+                }
+            }
+        }
+        let stepper = CardNode.Stepper(
+            name: "servings", label: "Servings", value: 1, min: 1, max: 2, texts: ["1 kleine Gläser zu je zwei", "2 kleine Gläser zu je zwei"]
+        )
+        let own = await width(of: StepperView(stepper: stepper), in: 400)
+        XCTAssertGreaterThan(own, 180)
+        let least = await width(of: StepperView(stepper: stepper), in: 180)
+        XCTAssertLessThanOrEqual(least, 180)
     }
 
     /// It has no shape, so nobody aims at its letters.
@@ -330,6 +420,75 @@ final class CardHostTests: XCTestCase {
         XCTAssertLessThan(try height([buttons, buttons], isSuperseded: true), try height([words], isSuperseded: true))
     }
 
+    /// As for somebody who uses VoiceOver: without, SwiftUI gives no elements.
+    private func useVoiceOver(_ isOn: Bool) {
+        NSApplication.shared.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: isOn, with: "AXEnhancedUserInterface")
+    }
+
+    private func labels(in element: AnyObject) -> [String] {
+        [element.accessibilityLabel?()].compactMap(\.self) + (element.accessibilityChildren?() ?? []).flatMap { labels(in: $0 as AnyObject) }
+    }
+
+    /// It is drawn in three parts.
+    func testTheLargeNumberIsSaidAsOne() async throws {
+        let card = try card("expand/weather_snow_week"), view = host(card), figure = try XCTUnwrap(card.cover?.figure)
+        XCTAssertEqual(figure, "−4°")
+        view.frame = NSRect(x: 0, y: 0, width: 720, height: view.height(forWidth: 720))
+        view.layoutSubtreeIfNeeded()
+        useVoiceOver(true)
+        defer { useVoiceOver(false) }
+        await until("it is said") { labels(in: view).contains(figure) }
+        XCTAssertTrue(Set(labels(in: view)).isDisjoint(with: ["−", "4", "°"]))
+    }
+
+    /// Its amounts do not go as far as the stepper.
+    func testARowWithoutAnAmountSaysWhatItSaidBefore() async throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            ["type": "stepper", "name": "servings", "label": "Servings", "min": 1, "max": 2, "value": 1, "texts": ["1 glass", "2 glasses"]],
+            ["type": "list", "children": [
+                ["type": "item", "title": "Gin", "meta": "a dash", "portion": ["of": "servings", "amounts": ["30"], "units": ["ml"]]],
+            ]],
+        ]]))
+        let input = CardInput(), view = host(card, input: input)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: 300)
+        view.layoutSubtreeIfNeeded()
+        useVoiceOver(true)
+        defer { useVoiceOver(false) }
+        func says(_ text: String) -> Bool { texts(in: view).contains { $0.contains(text) } }
+        await until("it has its amount") { says("30\u{A0}ml") }
+        XCTAssertFalse(says("a dash"))
+        input.set(.level(2), of: control("servings", in: card), in: card)
+        await until("it has none") { says("a dash") }
+        XCTAssertFalse(says("30"))
+    }
+
+    /// Words are the value of their element, and other things have a label.
+    private func texts(in element: AnyObject) -> [String] {
+        [element.accessibilityLabel?(), (element as? NSObject)?.value(forKey: "accessibilityValue") as? String].compactMap(\.self)
+            + (element.accessibilityChildren?() ?? []).flatMap { texts(in: $0 as AnyObject) }
+    }
+
+    func testADaySaysItsNumbersAndCanBePressed() async throws {
+        let weather = try card("expand/weather_gaps"), input = CardInput(), view = host(weather, input: input)
+        guard case .course(let course)? = weather.children.first(where: { if case .course = $0 { true } else { false } }) else { return XCTFail() }
+        view.frame = NSRect(x: 0, y: 0, width: 720, height: view.height(forWidth: 720))
+        view.layoutSubtreeIfNeeded()
+        useVoiceOver(true)
+        defer { useVoiceOver(false) }
+        func all(_ element: AnyObject) -> [AnyObject] {
+            [element] + (element.accessibilityChildren?() ?? []).flatMap { all($0 as AnyObject) }
+        }
+        func labels() -> [String] { all(view).compactMap { $0.accessibilityLabel?() } }
+        await until("the days are there") { labels().contains { $0.hasPrefix("Mo, ") } }
+        let monday = try XCTUnwrap(labels().first { $0.hasPrefix("Mo, ") })
+        for part in [course.points[4].cover?.title, "12°", "5°", "Regen in mm 1,1", "Böen in km/h 78"] {
+            XCTAssertTrue(monday.contains(try XCTUnwrap(part)), "\(part ?? "") in \(monday)")
+        }
+        XCTAssertFalse(labels().contains("12°"), "nothing is said twice")
+        XCTAssertEqual(all(view).first { $0.accessibilityLabel?() == monday }?.accessibilityPerformPress?(), true)
+        await until("it is chosen") { input.marked(in: course, of: weather) == 4 }
+    }
+
     func testAFoldSaysWhetherItIsOpen() async throws {
         let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
             ["type": "disclosure", "title": "More", "children": [["type": "text", "text": "words"]]],
@@ -337,12 +496,6 @@ final class CardHostTests: XCTestCase {
         let view = host(card)
         view.frame = NSRect(x: 0, y: 0, width: 340, height: 300)
         view.layoutSubtreeIfNeeded()
-        // As for somebody who uses VoiceOver: without, SwiftUI gives no elements.
-        func useVoiceOver(_ isOn: Bool) {
-            NSApplication.shared.perform(
-                NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: isOn, with: "AXEnhancedUserInterface"
-            )
-        }
         useVoiceOver(true)
         defer { useVoiceOver(false) }
         // They are of a class of SwiftUI's own, which has the methods but not the protocol.
@@ -394,7 +547,7 @@ final class CardHostTests: XCTestCase {
         let (red, blue) = (picture(.red), picture(.blue))
         var release: CheckedContinuation<Void, Never>?
         var loaded = 0
-        let view = CardHostView(input: CardInput(), copy: copy, image: { url in
+        let view = CardHostView(input: CardInput(), copy: copy, code: CodeColors(), image: { url in
             if url.lastPathComponent == "old.png" { await withCheckedContinuation { release = $0 } }
             loaded += 1
             return url.lastPathComponent == "old.png" ? red : blue
@@ -421,6 +574,68 @@ final class CardHostTests: XCTestCase {
             XCTAssertNil(image)
         }
         XCTAssertNil(CardImageLoader.decode(Data("<svg/>".utf8), as: .hero))
+    }
+
+    /// The scenes are files of the app, found by their names only.
+    func testEverySceneIsThereAndNothingElse() async throws {
+        let folder = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../assets/scenes").standardizedFileURL
+        let loader = CardImageLoader(scene: { folder.appendingPathComponent("\($0.rawValue).webp") })
+        for scene in CardScene.allCases {
+            let image = await loader.image(at: try XCTUnwrap(URL(string: scene.address)))
+            XCTAssertEqual(image?.size.width, 1_456, scene.rawValue)
+        }
+        for url in ["scene:../copy.json", "scene:lava", "scene:"] {
+            let image = await loader.image(at: try XCTUnwrap(URL(string: url)))
+            XCTAssertNil(image, url)
+        }
+    }
+
+    /// The server of a photo can be slow, or never answer.
+    func testASceneIsThereUntilThePhotoIs() async throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            ["type": "cover", "url": "https://example.org/slow.png", "scene": "herb", "title": "Pesto"],
+        ]]))
+        func picture(_ color: NSColor) -> NSImage {
+            NSImage(size: NSSize(width: 10, height: 10), flipped: false) { color.setFill(); $0.fill(); return true }
+        }
+        let (scene, photo) = (picture(.red), picture(.blue))
+        var release: CheckedContinuation<Void, Never>?
+        let view = CardHostView(input: CardInput(), copy: copy, code: CodeColors(), image: { url in
+            if url.scheme == "scene" { return scene }
+            await withCheckedContinuation { release = $0 }
+            return photo
+        }, perform: { _ in .accepted })
+        view.show(card, abilities: CardAbilities(), accent: .green)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: 500)
+        outside.addSubview(view)
+        /// In the middle of the head.
+        func color() -> NSColor? {
+            guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            return bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 5)?.usingColorSpace(.deviceRGB)
+        }
+        await until("the photo is asked for") { release != nil }
+        await until("the scene is shown") { color().map { $0.redComponent > 0.8 && $0.blueComponent < 0.3 } == true }
+        release.take()?.resume()
+        await until("the photo is shown") { color().map { $0.blueComponent > 0.8 && $0.redComponent < 0.3 } == true }
+    }
+
+    /// Offline, a recipe has the scene in the place of its photo.
+    func testASceneStandsInForAPhoto() async throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
+            ["type": "cover", "url": "https://example.org/gone.png", "scene": "citrus", "title": "Negroni"],
+        ]]))
+        var asked: [String] = []
+        let image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { NSColor.red.setFill(); $0.fill(); return true }
+        let view = CardHostView(input: CardInput(), copy: copy, code: CodeColors(), image: { url in
+            asked.append(url.absoluteString)
+            return url.scheme == "scene" ? image : nil
+        }, perform: { _ in .accepted })
+        view.show(card, abilities: CardAbilities(), accent: .blue)
+        view.frame = NSRect(x: 0, y: 0, width: 340, height: 500)
+        outside.addSubview(view)
+        await until("both are asked for") { asked == ["scene:citrus", "https://example.org/gone.png"] }
+        XCTAssertNotNil(CardPicture(known: "scene:citrus", .head)?.image)
     }
 
     nonisolated private static func png(_ width: Int, _ height: Int) -> Data {
@@ -491,7 +706,7 @@ final class CardHostTests: XCTestCase {
         let card = try XCTUnwrap(Card(view: ["title": "a", "state": "active", "children": [
             ["type": "image", "url": .string(url), "alt": "a", "aspect": "wide"],
         ]]))
-        let view = CardHostView(input: CardInput(), copy: copy, image: { _ in image }, perform: { _ in .accepted })
+        let view = CardHostView(input: CardInput(), copy: copy, code: CodeColors(), image: { _ in image }, perform: { _ in .accepted })
         view.show(card, abilities: CardAbilities(), accent: .blue)
         view.frame = NSRect(x: 0, y: 0, width: 340, height: 300)
         outside.addSubview(view)

@@ -23,6 +23,7 @@ mod pieces;
 mod plain;
 mod slots;
 mod split;
+mod tokens;
 mod tree;
 
 pub use export_text::{collapse_plain_text, markdown_to_plain_text};

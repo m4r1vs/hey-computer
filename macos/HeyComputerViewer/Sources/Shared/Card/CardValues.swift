@@ -51,6 +51,7 @@ public extension CardNode {
         case .item(let item): item.name == nil ? nil : item.checked.map(InputValue.tick)
         case .toggle(let toggle): .tick(toggle.checked)
         case .slider(let slider): .level(slider.nearest(to: Double(slider.value)))
+        case .stepper(let stepper): .level(Swift.max(stepper.min, Swift.min(stepper.value, stepper.max)))
         case .choice(let choice): choice.value.map(InputValue.text).flatMap { accepts($0) ? $0 : nil }
         case .field(let field): .text(field.value ?? "")
         default: nil
@@ -66,6 +67,7 @@ public extension CardNode {
         case (.toggle, .tick): true
         case (.slider(let slider), .level(let level)):
             slider.min <= level && level <= slider.max && (slider.step == 0 || (level - slider.min) % slider.step == 0)
+        case (.stepper(let stepper), .level(let level)): stepper.min <= level && level <= stepper.max
         case (.choice(let choice), .text): choice.options.contains { .text($0.value) == value }
         case (.field, .text(let text)): CardNode.Field.text(from: text).utf8.elementsEqual(text.utf8)
         default: false
@@ -106,7 +108,47 @@ public extension CardNode.Slider {
     }
 }
 
+public extension CardNode.Stepper {
+    func text(_ level: Int) -> String {
+        texts.indices.contains(level - min) ? texts[level - min] : "\(level)"
+    }
+}
+
+public extension CardNode.Portion {
+    /// For the value that is so many steps above the least one.
+    func text(at step: Int) -> (amount: String, unit: String?)? {
+        guard amounts.indices.contains(step) else { return nil }
+        return (amounts[step], units.indices.contains(step) ? units[step] : nil)
+    }
+}
+
+public extension CardNode.Course {
+    /// With the minus of numbers, not with a hyphen.
+    static func text(ofDegrees degrees: Int) -> String { degrees < 0 ? "−\(degrees.magnitude)" : "\(degrees)" }
+}
+
 public extension Card {
+    /// Its first child, if that is one. It says what the title and the subtitle say.
+    var cover: CardNode.Cover? { if case .cover(let cover)? = children.first { cover } else { nil } }
+
+    /// All that can stand there: its own, and those of the points of its courses.
+    var covers: [CardNode.Cover] {
+        guard let own = cover else { return [] }
+        var covers = [own]
+        walk { if case .course(let course) = $0 { covers += course.points.compactMap(\.cover) } }
+        return covers
+    }
+
+    /// How far each stepper is above its least value, by its name.
+    func steps(with values: [String: InputValue]) -> [String: Int] {
+        var steps: [String: Int] = [:]
+        walk { node in
+            guard case .stepper(let stepper) = node, case .level(let level)? = values[stepper.name] ?? node.initialValue else { return }
+            steps[stepper.name] = level - stepper.min
+        }
+        return steps
+    }
+
     /// What every input holds before anything is touched, by the name of the input.
     var initialValues: [String: InputValue] {
         var values: [String: InputValue] = [:]
@@ -133,8 +175,15 @@ public extension Card {
     /// Every piece of text that the card shows, in the order it stands in. Code and
     /// counts are left out.
     var visibleTexts: [String] {
-        var texts = [title, subtitle].compactMap(\.self)
-        walk { texts += $0.ownTexts }
+        var texts = cover == nil ? [title, subtitle].compactMap(\.self) : []
+        let steps = steps(with: [:])
+        walk { node in
+            if case .item(let item) = node, let portion = item.portion, let portion = portion.text(at: portion.of.map({ steps[$0] ?? 0 }) ?? 0) {
+                texts += [portion.amount, portion.unit, item.title, item.subtitle].compactMap(\.self)
+            } else {
+                texts += node.ownTexts
+            }
+        }
         return texts
     }
 
@@ -174,7 +223,7 @@ private extension CardNode {
     var isInput: Bool {
         switch self {
         case .item(let item): item.checked != nil
-        case .toggle, .slider, .choice, .field: true
+        case .toggle, .slider, .stepper, .choice, .field: true
         default: false
         }
     }
@@ -200,10 +249,19 @@ private extension CardNode {
         case .button(let button): [button.label]
         case .toggle(let toggle): [toggle.label]
         case .slider(let slider): [slider.label]
+        case .stepper(let stepper): [stepper.label, stepper.text(stepper.value)]
+        case .cover(let cover):
+            [cover.over, cover.overNote, cover.figure, cover.title, cover.note].compactMap(\.self)
+                + cover.figures.flatMap { [$0.label, $0.value, $0.unit].compactMap(\.self) }
+        case .course(let course):
+            [course.amountLabel, course.extraLabel].compactMap(\.self) + course.points.flatMap { point in
+                let degrees = [point.high, point.low].map { $0.map { CardNode.Course.text(ofDegrees: $0) + "°" } }
+                return ([point.label] + degrees + [point.amountText, point.extra]).compactMap(\.self)
+            }
         case .choice(let choice): [choice.label]
         case .option(let option): [option.label]
         case .field(let field): [field.label]
-        case .row, .grid, .list, .code, .diff, .divider, .count, .unknown: []
+        case .row, .grid, .split, .list, .code, .diff, .divider, .count, .unknown: []
         }
     }
 }

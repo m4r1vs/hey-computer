@@ -37,6 +37,12 @@ impl<'a> Obj<'a> {
     /// that drew these cards before.
     pub fn get(self, key: &str) -> Option<&'a Value> {
         let map = self.0?;
+        #[cfg(test)]
+        ASKED.with_borrow_mut(|asked| {
+            if let Some(asked) = asked {
+                asked.push((map as *const _, key.to_string()));
+            }
+        });
         let present = |value: &&Value| match value {
             Value::Null => false,
             Value::String(text) => !text.trim().is_empty(),
@@ -83,6 +89,17 @@ impl<'a> Obj<'a> {
         float.is_finite().then(|| float.round() as i64)
     }
 
+    /// A number with its decimals, also when it is written as text, with a
+    /// comma or with its unit behind it: `"10,3 mm"`.
+    pub fn num(self, key: &str) -> Option<f64> {
+        let number = match self.get(key)? {
+            Value::Number(number) => number.as_f64()?,
+            Value::String(text) => number(text.trim())?.0,
+            _ => return None,
+        };
+        (number.abs() < MOST).then_some(number)
+    }
+
     pub fn list(self, key: &str) -> &'a [Value] {
         match self.get(key) {
             Some(Value::Array(list)) => list,
@@ -93,6 +110,50 @@ impl<'a> Obj<'a> {
     pub fn obj(self, key: &str) -> Obj<'a> {
         Obj(self.get(key).and_then(Value::as_object))
     }
+}
+
+/// The number that `text` starts with, and what follows it. A comma is read as
+/// the decimal sign.
+pub(super) fn number(text: &str) -> Option<(f64, &str)> {
+    let (sign, rest) = match text.strip_prefix(['-', '−']) {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let whole = |text: &str| {
+        text.find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(text.len())
+    };
+    let mut end = whole(rest);
+    if end == 0 {
+        return None;
+    }
+    if let Some(decimals) = rest[end..].strip_prefix(['.', ',']) {
+        let more = whole(decimals);
+        if more > 0 {
+            end += 1 + more;
+        }
+    }
+    let number: f64 = rest[..end].replace(',', ".").parse().ok()?;
+    Some((sign * number, &rest[end..]))
+}
+
+/// No number of a card is as large, and written out it would fill one.
+const MOST: f64 = 1e9;
+
+#[cfg(test)]
+type Asked = Vec<(*const Map<String, Value>, String)>;
+
+#[cfg(test)]
+thread_local! {
+    static ASKED: std::cell::RefCell<Option<Asked>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What `work` gives, and each object that it asked for a key, with the key.
+#[cfg(test)]
+pub(super) fn asked<T>(work: impl FnOnce() -> T) -> (T, Asked) {
+    ASKED.set(Some(Vec::new()));
+    let made = work();
+    (made, ASKED.take().unwrap_or_default())
 }
 
 pub(super) fn snake(camel: &str) -> String {
@@ -170,6 +231,26 @@ pub(super) fn told(text: &str, max: usize) -> (String, bool) {
 /// would see. Every kind of line break becomes `\n`.
 pub(super) fn para(text: &str, max: usize) -> String {
     cut(seen(&breaks(text.trim())).into_owned(), max).0
+}
+
+/// Several lines without room to hide something behind: one space at most in
+/// a row, none at the ends of a line, and one empty line at most.
+pub(super) fn dense(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut gap = false;
+    for row in text.split('\n') {
+        let row = line(row, usize::MAX);
+        if row.is_empty() {
+            gap = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if gap { "\n\n" } else { "\n" });
+        }
+        gap = false;
+        out.push_str(&row);
+    }
+    out
 }
 
 /// `text` with every line break written as `\n`.
@@ -473,6 +554,14 @@ mod tests {
         assert_eq!(cut_line("äöüäöü", 6), ("äöüäöü".to_string(), false));
         assert_eq!(cut_line("äöüäöüx", 6), ("äöüäö…".to_string(), true));
         assert_eq!(para(" a\r\nb\rc\u{2028}d ", 10), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn dense_text_has_no_hidden_middle() {
+        let far = format!("Book it.{}Pay for it.", "\n \t\n\u{3000}".repeat(50));
+        assert_eq!(dense(&far), "Book it.\n\nPay for it.");
+        assert_eq!(dense("a\u{A0}\u{2003}  b \n  c\n\n"), "a b\nc");
+        assert_eq!(dense("\n\n"), "");
     }
 
     #[test]

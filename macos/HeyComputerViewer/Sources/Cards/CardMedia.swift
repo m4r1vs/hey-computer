@@ -75,6 +75,7 @@ struct CodeView: View {
     let isDiff: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.codeColors) private var colors
     private let shape = RoundedRectangle(cornerRadius: CardMetrics.innerRadius)
 
     /// A view for each line takes 0.7 ms, which 2,000 lines of memory cannot have. From
@@ -150,12 +151,21 @@ struct CodeView: View {
         }
     }
 
-    private func text(_ runs: [CodeRun]) -> AttributedString {
+    private func text(_ runs: [CodeRun]) -> AttributedString { Self.text(runs, colors, isDark: scheme == .dark) }
+
+    static func text(_ runs: [CodeRun], _ colors: CodeColors, isDark: Bool) -> AttributedString {
         // An empty line is as high as the others.
         guard runs.contains(where: { !$0.text.isEmpty }) else { return AttributedString(" ") }
         return runs.reduce(into: AttributedString()) { line, run in
             var part = AttributedString(run.text)
-            if let color = run.token.color(isDark: scheme == .dark) { part.foregroundColor = color }
+            if let look = colors[run.token] {
+                let rgb = look.rgb(isDark: isDark)
+                part.foregroundColor = Color(red: rgb[0], green: rgb[1], blue: rgb[2])
+                var intent: InlinePresentationIntent = []
+                if look.italic == true { intent.insert(.emphasized) }
+                if look.bold == true { intent.insert(.stronglyEmphasized) }
+                if !intent.isEmpty { part.inlinePresentationIntent = intent }
+            }
             line += part
         }
     }
@@ -179,30 +189,4 @@ private extension DiffLine.Op {
     }
 
     var signColor: Color { color?.mix(with: .primary, by: 0.42) ?? .secondary }
-}
-
-private extension CodeToken {
-    /// Those of `--tk-*` in `viewer.css`, so that code looks as it does in the answer
-    /// around the card. Where one had less than 4.5 to 1 on the red or the green of a
-    /// diff, it is moved toward black or white until it has.
-    func color(isDark: Bool) -> Color? {
-        let hex: (light: Int, dark: Int)
-        switch self {
-        case .fg: return nil
-        case .comment: hex = (0x6C6B66, 0x8F8E89)
-        case .doc: hex = (0x6C6B65, 0x8E8E8C)
-        case .kw: hex = (0x5C730A, 0x879A39)
-        case .op: hex = (0xAF3029, 0xD96D63)
-        case .str: hex = (0x217770, 0x3AA99F)
-        case .fn, .entity: hex = (0xB14D14, 0xDA702C)
-        case .type: hex = (0x876601, 0xD0A215)
-        case .prop: hex = (0x205EA6, 0x5892C5)
-        case .num: hex = (0x5E409D, 0x9184CB)
-        case .meta: hex = (0xA02F6F, 0xD26CA0)
-        }
-        let value = isDark ? hex.dark : hex.light
-        return Color(
-            red: Double(value >> 16 & 0xFF) / 255, green: Double(value >> 8 & 0xFF) / 255, blue: Double(value & 0xFF) / 255
-        )
-    }
 }

@@ -59,15 +59,6 @@ data class MarkdownTheme(
     private val raised = pick(0xFFFFFCF0, 0xFF1C1B1A)
     private val recessed = pick(0xFFE6E4D9, 0xFF282726)
 
-    private val red = pick(0xFFAF3029, 0xFFD14D41)
-    private val orange = pick(0xFFBC5215, 0xFFDA702C)
-    private val yellow = pick(0xFFAD8301, 0xFFD0A215)
-    private val green = pick(0xFF66800B, 0xFF879A39)
-    private val cyan = pick(0xFF24837B, 0xFF3AA99F)
-    private val blue = pick(0xFF205EA6, 0xFF4385BE)
-    private val purple = pick(0xFF5E409D, 0xFF8B7EC8)
-    private val magenta = pick(0xFFA02F6F, 0xFFCE5D97)
-
     internal val surface = raised.copy(alpha = 0.72f)
     internal val strongSurface = raised.copy(alpha = if (isDark) 0.82f else 0.84f)
     internal val subtleSurface = recessed.copy(alpha = 0.52f)
@@ -98,19 +89,7 @@ data class MarkdownTheme(
         CalloutKind.CAUTION -> error
     }
 
-    internal fun code(token: CodeToken): Color = when (token) {
-        CodeToken.FOREGROUND -> pick(0xFF100F0F, 0xFFCECDC3)
-        CodeToken.COMMENT -> mutedText
-        CodeToken.DOC -> pick(0xFFB7B5AC, 0xFF575653)
-        CodeToken.KEYWORD -> green
-        CodeToken.OPERATOR -> red
-        CodeToken.STRING -> cyan
-        CodeToken.FUNCTION, CodeToken.ENTITY -> orange
-        CodeToken.TYPE -> yellow
-        CodeToken.PROPERTY -> blue
-        CodeToken.NUMBER -> purple
-        CodeToken.META -> magenta
-    }
+    internal fun code(token: CodeToken): Color = Color(CodeLook.of(token).argb(isDark))
 
     internal val body = TextStyle(
         color = text,

@@ -84,11 +84,23 @@ internal fun CardPiece(node: CardNode, isInRow: Boolean) {
         is CardNode.Count -> CountText(node)
         is CardNode.Field -> CardField(node)
         CardNode.Divider -> HorizontalDivider()
+        is CardNode.Cover -> CoverView(node.cover, listOf(node.cover))
+        is CardNode.Course -> CourseView(node, isInRow)
+        is CardNode.Stepper -> LabeledStepper(node)
         // The plan has places of their own for these.
         is CardNode.Badge, is CardNode.Button, is CardNode.Choice, is CardNode.Disclosure, is CardNode.Grid,
         is CardNode.Item, is CardNode.Option, is CardNode.Row, is CardNode.Rows, is CardNode.Section,
-        is CardNode.Slider, is CardNode.Toggle, is CardNode.Unknown,
+        is CardNode.Slider, is CardNode.Split, is CardNode.Toggle, is CardNode.Unknown,
         -> Unit
+    }
+}
+
+/** Without a heading to stand beside. */
+@Composable
+private fun LabeledStepper(stepper: CardNode.Stepper) {
+    Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(16.dp), Alignment.CenterVertically) {
+        Text(stepper.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        StepperView(stepper)
     }
 }
 

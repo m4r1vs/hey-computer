@@ -8,7 +8,8 @@
 //! (`conductor`), and for a stored one by whoever reads the database for a
 //! client (`store::TurnRecord::fill_views`).
 //! A card of the kind [`AUTHORED_KIND`] is a tree that Computer wrote itself,
-//! checked by [`validate`] when it is written. The other kinds are built in:
+//! checked by [`validate`] when it is written, from what [`reference()`] tells
+//! it. The other kinds are built in:
 //! their trees are made in `kinds`.
 //!
 //! What holds here, and what the code around this module relies on:
@@ -45,14 +46,25 @@
 //!   refuses one that was made for other data.
 //! - **Done.** In a card that is done, inputs are read-only and carry no
 //!   action, and a button works if, and only if, it still has one. `expand`
-//!   takes away what no longer applies (confirming, approving, submitting)
+//!   takes away what no longer applies (confirming, approving)
 //!   and leaves what sends nothing by itself: a link, a prompt, a text for
 //!   the composer, the draft of a message.
+//! - **Nothing goes out that nobody has seen.** In a tree that Computer wrote
+//!   only a button acts, and a `prompt` sends at once only if its short label
+//!   says the same as its text. Any other text goes into the composer with the
+//!   changes on the card (`compose`), and the person sends it. So the daemon
+//!   does nothing for such a card, and it never becomes done. A link has the
+//!   name of its host on the button or the item. `sight` has the details. The
+//!   built-in kinds write their own texts, so this is not about them.
+//! - **`submit` is not sent any more.** The type stays for hosts that talk to
+//!   an older daemon, and for stored trees: it reads as `compose`.
+//! - **What a built-in kind does not know is said.** It reads its data
+//!   leniently and shows what it finds, so `known` names the keys that it
+//!   leaves out, for the answer of the tool.
 //! - **Automated turns.** Content that nobody asked for may have shaped such
-//!   a card, so its `prompt` and its `submit` become `compose`: the text goes
-//!   into the composer and the person sends it, or not. What the inputs hold
-//!   does not go along. Host actions stay as they are, since their arguments
-//!   are not free text that is carried out.
+//!   a card, so its `prompt` becomes `compose`, whatever the label says. Host
+//!   actions stay as they are, since their arguments are not free text that is
+//!   carried out.
 //!
 //! `expand` knows nothing about a card being superseded by a newer one of its
 //! [`Card::group`]. The hosts lock such a card, and whoever carries an action
@@ -64,8 +76,12 @@ pub mod gallery;
 mod host;
 pub mod ids;
 mod kinds;
+mod known;
 pub mod limits;
+mod reading;
+mod reference;
 mod revision;
+mod sight;
 mod tree;
 mod validate;
 mod values;
@@ -81,10 +97,14 @@ pub use change::{CardChange, NewTask, change_data};
 pub(crate) use data::is_note;
 pub use host::{Expanded, HostAction, HueWhat, MemoryHunk, SkillDraft, WARMTH};
 pub use kinds::tasks_journal::{JournalTask, journal_tasks};
+pub use known::ignored;
+#[cfg(test)]
+pub(crate) use known::keys as known_keys;
+pub use reference::reference;
 pub use revision::revision;
 pub use tree::{
-    Action, Aspect, Card, CardState, DiffLine, DiffOp, Icon, InputValue, Node, Run, TextRole,
-    Token, Tone, Values,
+    Action, Aspect, Card, CardState, Cover, DiffLine, DiffOp, Figure, Icon, InputValue, Node,
+    Point, Portion, Run, Scene, Sky, TextRole, Token, Tone, Values,
 };
 pub use validate::{Problem, Rejection, validate};
 pub use values::{
@@ -95,7 +115,7 @@ pub use values::{
 pub const AUTHORED_KIND: &str = "card";
 
 /// The kinds whose trees are made here.
-pub const BUILT_IN_KINDS: [&str; 8] = [
+pub const BUILT_IN_KINDS: [&str; 10] = [
     "calendar_agenda",
     "transit_board",
     "tasks_journal",
@@ -104,7 +124,21 @@ pub const BUILT_IN_KINDS: [&str; 8] = [
     "distill_diff",
     "day_plan",
     "album_of_the_day",
+    "weather",
+    "recipe",
 ];
+
+/// What is wrong with the data for a card of a built-in kind, in words that
+/// Computer can act on. Only for the kinds that have a check of their own;
+/// the data of the others is read as leniently as ever.
+pub fn check_data(kind: &str, data: &Value) -> Result<(), Rejection> {
+    kinds::check(kind, data)
+}
+
+/// The words that the sky of a `weather` card is told in.
+pub fn sky_words() -> String {
+    kinds::sky_words()
+}
 
 /// What `expand` is told besides the stored card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +168,7 @@ pub fn enacts_plan(started_by_action: Option<&str>) -> bool {
 pub fn expand(kind: &str, title: &str, data: &Value, ctx: Ctx) -> Expanded {
     let (mut card, mut host) = if kind == AUTHORED_KIND {
         (authored(title, data, ctx.state), BTreeMap::new())
-    } else if let Some((mut card, host)) = kinds::build(kind, data, ctx.state) {
+    } else if let Some((mut card, host)) = kinds::build(kind, title, data, ctx.state) {
         let reports = || kinds::day_plan::is_activated(data::Obj::of(data));
         if ctx.enacts_plan && kind == "day_plan" && reports() {
             card.group = None;
@@ -169,6 +203,8 @@ fn default_title(kind: &str) -> &'static str {
         "distill_diff" => "Memory Changes",
         "day_plan" => "Day Plan",
         "album_of_the_day" => "Album of the Day",
+        "weather" => "Weather",
+        "recipe" => "Recipe",
         _ => "Card",
     }
 }
@@ -187,7 +223,8 @@ fn plain(state: CardState, text: String) -> Card {
     }
 }
 
-/// A tree that Computer wrote, with its code colored.
+/// A tree that Computer wrote, with its code colored and nothing in it that
+/// goes out unseen.
 fn authored(title: &str, data: &Value, state: CardState) -> Card {
     // It was checked when it was written. It can still fail here: the limits
     // may have been wider then.
@@ -202,6 +239,7 @@ fn authored(title: &str, data: &Value, state: CardState) -> Card {
         return plain(state, "This card can no longer be shown.".to_string());
     };
     card.state = state;
+    sight::show(&mut card);
     let mut paint = kinds::Paint::new();
     card.walk_mut(&mut |node| match node {
         Node::Code { lang, text, lines } => {
@@ -233,7 +271,7 @@ fn authored(title: &str, data: &Value, state: CardState) -> Card {
     card
 }
 
-/// The two rules that hold for every card, whatever made it.
+/// The rules that hold for every card, whatever made it.
 fn finish(card: &mut Card, host: &mut BTreeMap<String, HostAction>, automated: bool) {
     let done = card.state == CardState::Done;
     card.walk_mut(&mut |node| {
@@ -258,11 +296,8 @@ fn finish(card: &mut Card, host: &mut BTreeMap<String, HostAction>, automated: b
                 }
             }
         }
-        if automated && let Some(Action::Prompt { text } | Action::Submit { text }) = action {
-            *action = Some(Action::Compose {
-                text: std::mem::take(text),
-                hint: None,
-            });
+        if automated {
+            sight::into_composer(node);
         }
     });
 }

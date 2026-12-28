@@ -76,7 +76,9 @@ class FakeNode {
     return this.all((n) => n.matches(inner) && n.parentNode.closest(outer));
   }
   focus() {
-    if (this.isConnected && !this.disabled) document.activeElement = this;
+    if (!this.isConnected || this.disabled || document.activeElement === this) return;
+    document.activeElement = this;
+    this.fire("focus");
   }
   setSelectionRange(start, end) {
     this.selectionStart = start;

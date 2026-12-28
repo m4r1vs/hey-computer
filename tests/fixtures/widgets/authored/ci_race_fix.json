@@ -77,7 +77,7 @@
             {
               "action": {
                 "text": "Apply the pool mutex fix with my selected options and push to feat/retry-queue.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "check",
               "label": "Apply fix and push",
@@ -159,15 +159,7 @@
                     "token": "kw"
                   },
                   {
-                    "text": " (",
-                    "token": "fg"
-                  },
-                  {
-                    "text": "p",
-                    "token": "prop"
-                  },
-                  {
-                    "text": " ",
+                    "text": " (p ",
                     "token": "fg"
                   },
                   {
@@ -176,7 +168,7 @@
                   },
                   {
                     "text": "Pool",
-                    "token": "kw"
+                    "token": "type"
                   },
                   {
                     "text": ") ",
@@ -192,7 +184,7 @@
                   },
                   {
                     "text": "bool",
-                    "token": "type"
+                    "token": "prim"
                   },
                   {
                     "text": " {",
@@ -212,19 +204,7 @@
                     "token": "kw"
                   },
                   {
-                    "text": " p",
-                    "token": "fg"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
-                  },
-                  {
-                    "text": "activeCount",
-                    "token": "prop"
-                  },
-                  {
-                    "text": " ",
+                    "text": " p.activeCount ",
                     "token": "fg"
                   },
                   {
@@ -256,19 +236,7 @@
                     "token": "fn"
                   },
                   {
-                    "text": "(p",
-                    "token": "fg"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
-                  },
-                  {
-                    "text": "pending",
-                    "token": "prop"
-                  },
-                  {
-                    "text": ") ",
+                    "text": "(p.pending) ",
                     "token": "fg"
                   },
                   {
@@ -302,15 +270,7 @@
                     "token": "kw"
                   },
                   {
-                    "text": " (",
-                    "token": "fg"
-                  },
-                  {
-                    "text": "p",
-                    "token": "prop"
-                  },
-                  {
-                    "text": " ",
+                    "text": " (p ",
                     "token": "fg"
                   },
                   {
@@ -319,7 +279,7 @@
                   },
                   {
                     "text": "Pool",
-                    "token": "kw"
+                    "token": "type"
                   },
                   {
                     "text": ") ",
@@ -335,7 +295,7 @@
                   },
                   {
                     "text": "bool",
-                    "token": "type"
+                    "token": "prim"
                   },
                   {
                     "text": " {",
@@ -347,20 +307,8 @@
                 "op": "add",
                 "runs": [
                   {
-                    "text": "\tp",
+                    "text": "\tp.mu.",
                     "token": "fg"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
-                  },
-                  {
-                    "text": "mu",
-                    "token": "prop"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
                   },
                   {
                     "text": "Lock",
@@ -384,20 +332,8 @@
                     "token": "kw"
                   },
                   {
-                    "text": " p",
+                    "text": " p.mu.",
                     "token": "fg"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
-                  },
-                  {
-                    "text": "mu",
-                    "token": "prop"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
                   },
                   {
                     "text": "Unlock",
@@ -421,19 +357,7 @@
                     "token": "kw"
                   },
                   {
-                    "text": " p",
-                    "token": "fg"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
-                  },
-                  {
-                    "text": "activeCount",
-                    "token": "prop"
-                  },
-                  {
-                    "text": " ",
+                    "text": " p.activeCount ",
                     "token": "fg"
                   },
                   {
@@ -465,19 +389,7 @@
                     "token": "fn"
                   },
                   {
-                    "text": "(p",
-                    "token": "fg"
-                  },
-                  {
-                    "text": ".",
-                    "token": "op"
-                  },
-                  {
-                    "text": "pending",
-                    "token": "prop"
-                  },
-                  {
-                    "text": ") ",
+                    "text": "(p.pending) ",
                     "token": "fg"
                   },
                   {
@@ -593,7 +505,7 @@
           {
             "action": {
               "text": "Apply the pool mutex fix with my selected options and push to feat/retry-queue.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "check",
             "label": "Apply fix and push",
@@ -604,7 +516,7 @@
           {
             "action": {
               "text": "Audit other methods on Pool in pool.go for unlocked reads of activeCount or pending.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "code",
             "label": "Check other callers",
@@ -617,7 +529,7 @@
               "url": "https://example.org/ci/ledger-service/builds/418"
             },
             "icon": "link",
-            "label": "Open CI log",
+            "label": "Open CI log · example.org",
             "name": "act.ci_log",
             "type": "button"
           }

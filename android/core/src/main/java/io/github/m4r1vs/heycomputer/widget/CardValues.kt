@@ -40,6 +40,7 @@ fun CardNode.initialValue(): InputValue? = when (this) {
     is CardNode.Item -> if (name != null) checked?.let(InputValue::Tick) else null
     is CardNode.Toggle -> InputValue.Tick(checked)
     is CardNode.Slider -> InputValue.Level(nearest(value))
+    is CardNode.Stepper -> InputValue.Level(nearest(value))
     is CardNode.Choice -> value?.takeIf { it in options.map(CardNode.Option::value) }?.let(InputValue::Text)
     is CardNode.Field -> InputValue.Text(fieldText(value.orEmpty()))
     else -> null
@@ -57,6 +58,23 @@ fun CardNode.Slider.textOf(level: Long): String = when (unit) {
     null, "" -> "$level"
     "%" -> "$level%"
     else -> "$level\u00A0$unit"
+}
+
+/** The nearest number the stepper can have. */
+fun CardNode.Stepper.nearest(level: Long): Long = if (max <= min) min else level.coerceIn(min, max)
+
+/** What it shows at [level]. The daemon has worded it: a number and its unit, in the language of the card. */
+fun CardNode.Stepper.textOf(level: Long): String = texts.at(level - min) ?: "$level"
+
+private fun List<String>.at(index: Long): String? = getOrNull(index.coerceIn(-1L, size.toLong()).toInt())
+
+/** How much of an item there is, with its unit if it has one. */
+data class Amount(val number: String, val unit: String?)
+
+/** The [stepper] is the one it goes by, which stands at [level]. */
+fun Portion.at(stepper: CardNode.Stepper?, level: Long): Amount? {
+    val index = if (of == null || stepper == null) 0L else level - stepper.min
+    return amounts.at(index)?.let { Amount(it, units.at(index)?.ifEmpty { null }) }
 }
 
 /** What every input of the card holds before anything is touched, by the name of the input. */
@@ -79,6 +97,7 @@ fun CardNode.accepts(value: InputValue): Boolean = when (this) {
     is CardNode.Toggle -> value is InputValue.Tick
     is CardNode.Slider ->
         value is InputValue.Level && value.level in min..max && (step == 0L || (value.level - min) % step == 0L)
+    is CardNode.Stepper -> value is InputValue.Level && value.level in min..max
     is CardNode.Choice -> value is InputValue.Text && options.any { it.value == value.text }
     is CardNode.Field -> value is InputValue.Text && isFieldText(value.text)
     else -> false
@@ -129,6 +148,7 @@ fun CardNode.words(): String = buildList {
                 is CardNode.Item -> listOf(node.title, node.subtitle, node.meta)
                 is CardNode.Toggle -> listOf(node.label)
                 is CardNode.Slider -> listOf(node.label, node.unit)
+                is CardNode.Stepper -> listOf(node.label) + node.texts
                 is CardNode.Choice -> listOf(node.label)
                 is CardNode.Option -> listOf(node.label)
                 is CardNode.Field -> listOf(node.label)
@@ -142,7 +162,11 @@ fun CardNode.words(): String = buildList {
                 is CardNode.Count -> listOf(node.label)
                 is CardNode.Code -> node.lines.map { line -> line.joinToString("") { it.text } }
                 is CardNode.Diff -> node.lines.map { line -> "${line.op}" + line.runs.joinToString("") { it.text } }
-                is CardNode.Row, is CardNode.Rows, is CardNode.Grid, is CardNode.Unknown, CardNode.Divider -> emptyList()
+                is CardNode.Cover -> with(node.cover) { listOf(over, overNote, figure, title, note) }
+                is CardNode.Course -> node.points.map { it.label }
+                is CardNode.Row, is CardNode.Rows, is CardNode.Grid, is CardNode.Split, is CardNode.Unknown,
+                CardNode.Divider,
+                -> emptyList()
             },
         )
         node.children.forEach(::add)
@@ -168,6 +192,7 @@ fun CardNode.changeText(value: InputValue): String? {
         is CardNode.Item -> tickLine(title, value)
         is CardNode.Toggle -> tickLine(label, value)
         is CardNode.Slider -> (value as? InputValue.Level)?.let { "$label: ${textOf(it.level)}" }
+        is CardNode.Stepper -> (value as? InputValue.Level)?.let { "$label: ${textOf(it.level)}" }
         is CardNode.Choice -> options.firstOrNull { InputValue.Text(it.value) == value }?.let { "$label: ${it.label}" }
         is CardNode.Field -> (value as? InputValue.Text)?.let { "$label: ${it.text}" }
         else -> null

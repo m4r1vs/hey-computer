@@ -127,11 +127,12 @@ final class CardChangesTests: XCTestCase {
             ["type": "slider", "name": "s", "label": "Time", "min": 0, "max": 90, "step": 5, "value": 10, "unit": "min"],
             ["type": "choice", "name": "c", "label": "Flour", "children": [["type": "option", "value": "r", "label": "Rye"]]],
             ["type": "field", "name": "f", "label": "Note", "value": "salt"],
+            ["type": "stepper", "name": "n", "label": "Loaves", "value": 1, "min": 1, "max": 2, "texts": ["1 loaf", "2 loaves"]],
         ]))
-        for (name, value) in [("a", .tick(true)), ("t", .tick(false)), ("s", .level(45)), ("c", .text("r")), ("f", .text("no salt"))] as [(String, InputValue)] {
+        for (name, value) in [("a", .tick(true)), ("t", .tick(false)), ("s", .level(45)), ("c", .text("r")), ("f", .text("no salt")), ("n", .level(2))] as [(String, InputValue)] {
             try set(name, value)
         }
-        let lines = ["✓ Bake bread", "✗ Oven", "Time: 45 min", "Flour: Rye", "Note: no salt"]
+        let lines = ["✓ Bake bread", "✗ Oven", "Time: 45 min", "Flour: Rye", "Note: no salt", "Loaves: 2 loaves"]
         XCTAssertEqual(inputs.lines(beside: ""), lines)
         XCTAssertEqual(inputs.lines(beside: lines.joined(separator: "\n")), [])
     }

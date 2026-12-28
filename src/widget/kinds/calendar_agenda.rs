@@ -4,7 +4,9 @@
 use super::super::data::{Obj, https, join, line, some};
 use super::super::limits::{LABEL_CHARS, SUBTITLE_CHARS, TITLE_CHARS};
 use super::super::tree::{Icon, Node, Tone};
-use super::{Build, Item, icon_button, main_button, more, note, prompt, quoted, shown, status};
+use super::{
+    Build, Item, icon_button, list, main_button, more, note, prompt, quoted, shown, status,
+};
 
 const EVENTS: usize = 30;
 const ATTENDEES: usize = 12;
@@ -71,12 +73,8 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
         });
 
         // Whose calendar it is on, and whether it is certain.
-        let calendar = if event.text("calendar") == "personal" {
-            "Personal"
-        } else {
-            "Work"
-        };
-        item.subtitle = join(&[calendar, &place, &people], " · ");
+        let calendar = super::capital(&line(&event.text("calendar"), LABEL_CHARS));
+        item.subtitle = join(&[&calendar, &place, &people], " · ");
         let certain = line(&event.text("status"), 24).to_lowercase();
         match certain.as_str() {
             "" | "confirmed" => {}
@@ -133,6 +131,6 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
     rows.extend(more(hidden));
     if !rows.is_empty() {
-        build.push(Node::List { children: rows });
+        build.push(list(rows));
     }
 }

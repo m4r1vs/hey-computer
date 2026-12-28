@@ -2,7 +2,7 @@
   "components": {
     "schemas": {
       "Action": {
-        "description": "What a control does. Computer may write the first four. Their text is what\nthe person sees happen, so a host shows it.",
+        "description": "What a control does. Computer may write the first three, on a button.\nTheir text is what the person sees happen, so a host shows it.",
         "discriminator": {
           "mapping": {
             "compose": "#/components/schemas/ActionCompose",
@@ -94,7 +94,7 @@
         "type": "object"
       },
       "ActionSubmit": {
-        "description": "Asks Computer this, together with what the card's inputs hold. Like\n`prompt`, it is `compose` in a card from an automated turn.",
+        "description": "Asks Computer this, together with what the card's inputs hold. Only an\nolder daemon sends it: now it is `compose`, so that the person sees\nwhat goes out.",
         "properties": {
           "text": {
             "type": "string"
@@ -597,6 +597,73 @@
           "failed"
         ],
         "type": "string"
+      },
+      "Cover": {
+        "description": "A picture and what stands on it or below it. Everything may be missing.",
+        "properties": {
+          "alt": {
+            "description": "What the picture of `url` shows.",
+            "type": "string"
+          },
+          "figure": {
+            "description": "The one large number, with its sign.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "figures": {
+            "description": "Below the picture.",
+            "items": {
+              "$ref": "#/components/schemas/Figure"
+            },
+            "type": "array"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "over": {
+            "description": "Small and first: where, or what sort of thing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "over_note": {
+            "description": "Below `over`: when.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scene"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Shown if there is no `url`, or if that picture does not load. Without\neither the head has the color of the theme."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "DeviceRecord": {
         "description": "Enrolled device or host node row from `devices` (schema v11).",
@@ -1169,6 +1236,27 @@
           "silent"
         ],
         "type": "string"
+      },
+      "Figure": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "value"
+        ],
+        "type": "object"
       },
       "GestureStroke": {
         "additionalProperties": false,
@@ -2078,6 +2166,8 @@
             "choice": "#/components/schemas/NodeChoice",
             "code": "#/components/schemas/NodeCode",
             "count": "#/components/schemas/NodeCount",
+            "course": "#/components/schemas/NodeCourse",
+            "cover": "#/components/schemas/NodeCover",
             "diff": "#/components/schemas/NodeDiff",
             "disclosure": "#/components/schemas/NodeDisclosure",
             "divider": "#/components/schemas/NodeDivider",
@@ -2091,6 +2181,8 @@
             "row": "#/components/schemas/NodeRow",
             "section": "#/components/schemas/NodeSection",
             "slider": "#/components/schemas/NodeSlider",
+            "split": "#/components/schemas/NodeSplit",
+            "stepper": "#/components/schemas/NodeStepper",
             "text": "#/components/schemas/NodeText",
             "toggle": "#/components/schemas/NodeToggle"
           },
@@ -2156,6 +2248,18 @@
           },
           {
             "$ref": "#/components/schemas/NodeField"
+          },
+          {
+            "$ref": "#/components/schemas/NodeCover"
+          },
+          {
+            "$ref": "#/components/schemas/NodeCourse"
+          },
+          {
+            "$ref": "#/components/schemas/NodeSplit"
+          },
+          {
+            "$ref": "#/components/schemas/NodeStepper"
           }
         ]
       },
@@ -2858,6 +2962,134 @@
         ],
         "type": "object"
       },
+      "NodeCourse": {
+        "description": "Values over time, from left to right: a sky, a temperature, a bar for\n`amount` and a plain `extra` for each point. A row for which no point\nhas a value is left out.\n\nIf any point has a `low`, the temperatures are ranges, and a point with\nonly one of the two shows that number alone. Otherwise they are a line\nthrough `high`, with a gap where it is missing.",
+        "properties": {
+          "amount_label": {
+            "description": "What the bars are, with their unit. There if a point has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "current": {
+            "description": "The point that the card's cover is about. It is marked, and has no\n`cover` of its own.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "extra_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/Point"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "course",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "points"
+        ],
+        "type": "object"
+      },
+      "NodeCover": {
+        "description": "The head of a card: a picture with a few words, and figures below it.\nIf it is the first child, a host does not draw the card's own `title`\nand `subtitle`. Only the built-in kinds make it, and the three below.\n\n`children` of this one, of `course` and of `stepper` say the same with\nolder elements, for a host that does not know these. One that does\nleaves them out: see [`Node::fallback`].",
+        "properties": {
+          "alt": {
+            "description": "What the picture of `url` shows.",
+            "type": "string"
+          },
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "figure": {
+            "description": "The one large number, with its sign.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "figures": {
+            "description": "Below the picture.",
+            "items": {
+              "$ref": "#/components/schemas/Figure"
+            },
+            "type": "array"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "over": {
+            "description": "Small and first: where, or what sort of thing.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "over_note": {
+            "description": "Below `over`: when.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scene": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scene"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Shown if there is no `url`, or if that picture does not load. Without\neither the head has the color of the theme."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "const": "cover",
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "type": "object"
+      },
       "NodeDiff": {
         "description": "`before` and `after` are what Computer writes. A view has `lines` in\ntheir place: what goes, then what comes.",
         "properties": {
@@ -3102,6 +3334,17 @@
               "null"
             ]
           },
+          "portion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Portion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How much of it, for each value of a stepper. It stands in front of\nthe title, and `meta` says the same for a host that does not know\nit: whoever draws this leaves out `meta`."
+          },
           "subtitle": {
             "type": [
               "string",
@@ -3140,6 +3383,10 @@
               "$ref": "#/components/schemas/Node"
             },
             "type": "array"
+          },
+          "numbered": {
+            "description": "The rows are steps: a host puts 1, 2, 3 in front of them.",
+            "type": "boolean"
           },
           "type": {
             "const": "list",
@@ -4788,6 +5035,76 @@
           "max",
           "step",
           "value"
+        ],
+        "type": "object"
+      },
+      "NodeSplit": {
+        "description": "Two parts, the narrow one first: side by side where there is room, else\nbelow each other.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "split",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "children"
+        ],
+        "type": "object"
+      },
+      "NodeStepper": {
+        "description": "A whole number that goes up and down by one. `texts` has what it shows\nfor each value from `min` to `max`.",
+        "properties": {
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "max": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "min": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "texts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "stepper",
+            "type": "string"
+          },
+          "value": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "type",
+          "name",
+          "label",
+          "value",
+          "min",
+          "max",
+          "texts"
         ],
         "type": "object"
       },
@@ -6998,6 +7315,107 @@
         "required": [
           "op",
           "ms"
+        ],
+        "type": "object"
+      },
+      "Point": {
+        "description": "One time of a `course`. What is missing is not known, which is not 0.",
+        "properties": {
+          "amount": {
+            "description": "How high the bar is, in thousandths of a full one.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "amount_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cover": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Cover"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Takes the place of the card's cover while this point is chosen."
+          },
+          "extra": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "high": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "low": {
+            "description": "Degrees.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sky": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Sky"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tone": {
+            "$ref": "#/components/schemas/Tone",
+            "description": "Of `extra`: `bad` where it is dangerous."
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "type": "object"
+      },
+      "Portion": {
+        "description": "How much of an item there is, for each value of the stepper `of`:\n`amounts[value - min]`, and `units` in the same way. Without `of` both have\none entry, and it stands.",
+        "properties": {
+          "amounts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "units": {
+            "description": "As long as `amounts`, or empty. The unit goes with the amount: 500 g\nand 1 kg, 1 Zweig and 2 Zweige.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "amounts"
         ],
         "type": "object"
       },
@@ -12060,7 +12478,7 @@
       },
       "RequestWidgetAction": {
         "additionalProperties": false,
-        "description": "A person used a control of a card that the daemon acts on (`host` and\n`submit`). The request only names the control: what it does, and every\ntext of that, the daemon takes from its own copy of the card\n(`crate::card_actions`). The reply is one `widget_action_result`, or,\nif the control starts a turn, `accepted` and the stream of that turn.",
+        "description": "A person used a control of a card that the daemon acts on (`host`). The\nrequest only names the control: what it does, and every\ntext of that, the daemon takes from its own copy of the card\n(`crate::card_actions`). The reply is one `widget_action_result`, or,\nif the control starts a turn, `accepted` and the stream of that turn.",
         "properties": {
           "action_id": {
             "description": "Made up anew by the client each time a person uses a control: 8 to\n64 of `A-Z`, `a-z`, `0-9`, `_` and `-`. A request that comes twice\nwith the same one is carried out once.",
@@ -12129,6 +12547,30 @@
           "text"
         ],
         "type": "object"
+      },
+      "Scene": {
+        "description": "The pictures of `assets/scenes`, by the names of their files. `none` is\nwhat an unknown name decodes to: a head without a picture.",
+        "enum": [
+          "sun",
+          "partly",
+          "cloud",
+          "fog",
+          "rain",
+          "storm",
+          "snow",
+          "dusk",
+          "night",
+          "night_cloud",
+          "night_rain",
+          "citrus",
+          "berry",
+          "herb",
+          "grain",
+          "cocoa",
+          "sea",
+          "none"
+        ],
+        "type": "string"
       },
       "ScheduleRecord": {
         "description": "One row from the `schedules` table (schema v3).",
@@ -12254,6 +12696,26 @@
           "down",
           "left",
           "right"
+        ],
+        "type": "string"
+      },
+      "Sky": {
+        "description": "The small drawing of a point. `none`, for an unknown name, is no drawing.",
+        "enum": [
+          "sun",
+          "partly",
+          "cloud",
+          "fog",
+          "drizzle",
+          "rain",
+          "downpour",
+          "sleet",
+          "snow",
+          "thunder",
+          "wind",
+          "night",
+          "partly_night",
+          "none"
         ],
         "type": "string"
       },
@@ -12459,19 +12921,24 @@
         "type": "string"
       },
       "Token": {
-        "description": "The names of [`hc_markdown::highlight::Token`], so that code in a card is\ncolored like code in an answer.",
+        "description": "The names of [`hc_markdown::highlight::Token`], so that code in a card is\ncolored like code in an answer. How each looks is in `assets/code.json`. One\nthat a client does not know is `fg`.",
         "enum": [
           "comment",
-          "doc",
           "kw",
+          "decl",
+          "num",
           "op",
+          "type",
+          "prim",
           "str",
           "fn",
-          "entity",
-          "type",
-          "prop",
-          "num",
+          "const",
           "meta",
+          "module",
+          "del",
+          "title",
+          "strong",
+          "em",
           "fg"
         ],
         "type": "string"

@@ -15,7 +15,7 @@ import kotlinx.serialization.json.booleanOrNull
  *
  * - An element that is not known, or that lacks what it needs, becomes [CardNode.Unknown] and keeps its children.
  * - What is no element at all is left out, and costs its siblings nothing.
- * - An unknown tone, role, aspect, token or icon is the plain one. An unknown action disables its control.
+ * - An unknown tone, role, aspect, token or icon is the plain one, an unknown scene or sky is none. An unknown action disables its control.
  * - Only the word `active` is active.
  */
 internal object CardReader {
@@ -54,7 +54,7 @@ internal object CardReader {
         "section" -> CardNode.Section(node.textOrNull("title"), children)
         "row" -> CardNode.Row(children)
         "grid" -> CardNode.Grid(children)
-        "list" -> CardNode.Rows(children)
+        "list" -> CardNode.Rows(children, isNumbered = node.flag("numbered"))
         "item" -> CardNode.Item(
             title = node.text("title"),
             subtitle = node.textOrNull("subtitle"),
@@ -66,6 +66,7 @@ internal object CardReader {
             checked = node.flagOrNull("checked"),
             action = node.action(),
             children = children,
+            portion = node.objectOrNull("portion")?.let(::portion),
         )
         "disclosure" -> CardNode.Disclosure(node.text("title"), node.flag("open"), children)
         "text" -> CardNode.Text(node.text("text"), node.word("role", TEXT_ROLES, TextRole.BODY), node.tone())
@@ -116,12 +117,70 @@ internal object CardReader {
             value = node.textOrNull("value"),
             action = node.action(),
         )
+        // Their children are for an app that does not know them.
+        "cover" -> CardNode.Cover(cover(node))
+        "course" -> CardNode.Course(
+            amountLabel = node.textOrNull("amount_label"),
+            extraLabel = node.textOrNull("extra_label"),
+            current = node.numberOrNull("current", UNSIGNED)?.toInt(),
+            points = node.list("points", ::point),
+        )
+        "split" -> CardNode.Split(children)
+        "stepper" -> CardNode.Stepper(
+            name = node.text("name"),
+            label = node.text("label"),
+            min = node.number("min", SIGNED),
+            max = node.number("max", SIGNED),
+            value = node.number("value", SIGNED),
+            texts = node.list("texts", ::plainText),
+        )
         else -> null
     }
 
+    private fun cover(cover: Fields) = CardCover(
+        scene = cover.textOrNull("scene")?.let(SCENES::get),
+        url = cover.textOrNull("url"),
+        alt = cover.text("alt", default = ""),
+        over = cover.textOrNull("over"),
+        overNote = cover.textOrNull("over_note"),
+        figure = cover.textOrNull("figure"),
+        title = cover.textOrNull("title"),
+        note = cover.textOrNull("note"),
+        figures = cover.list("figures") { raw ->
+            val figure = fields(raw)
+            Figure(figure.text("label"), figure.text("value"), figure.textOrNull("unit"))
+        },
+    )
+
+    private fun point(raw: JsonElement): CoursePoint {
+        val point = fields(raw)
+        return CoursePoint(
+            label = point.text("label"),
+            sky = point.textOrNull("sky")?.let(SKIES::get),
+            low = point.numberOrNull("low", SIGNED)?.toInt(),
+            high = point.numberOrNull("high", SIGNED)?.toInt(),
+            amount = point.numberOrNull("amount", UNSIGNED)?.coerceAtMost(FULL_AMOUNT)?.toInt(),
+            amountText = point.textOrNull("amount_text"),
+            extra = point.textOrNull("extra"),
+            tone = point.tone(),
+            cover = point.objectOrNull("cover")?.let(::cover),
+        )
+    }
+
+    private fun portion(portion: Fields) = Portion(
+        of = portion.textOrNull("of"),
+        amounts = portion.list("amounts", ::plainText),
+        units = portion.list("units", ::plainText),
+    )
+
+    private fun fields(raw: JsonElement) = Fields(raw as? JsonObject ?: throw Unreadable())
+
+    private fun plainText(raw: JsonElement): String =
+        (raw as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw Unreadable()
+
     private fun Fields.action(): CardAction? {
         val raw = present("action") ?: return null
-        val action = Fields(raw as? JsonObject ?: throw Unreadable())
+        val action = fields(raw)
         return when (action.text("type")) {
             "prompt" -> CardAction.Prompt(action.text("text"))
             "compose" -> CardAction.Compose(action.text("text", default = ""), action.textOrNull("hint"))
@@ -139,12 +198,12 @@ internal object CardReader {
     private fun runs(line: JsonElement): List<Run> = (line as? JsonArray ?: throw Unreadable()).map(::run)
 
     private fun run(raw: JsonElement): Run {
-        val run = Fields(raw as? JsonObject ?: throw Unreadable())
+        val run = fields(raw)
         return Run(TOKENS[run.text("token")] ?: CodeToken.FOREGROUND, run.text("text"))
     }
 
     private fun diffLine(raw: JsonElement): DiffLine {
-        val line = Fields(raw as? JsonObject ?: throw Unreadable())
+        val line = fields(raw)
         return DiffLine(DIFF_OPS[line.text("op")] ?: DiffOp.SAME, line.list("runs", ::run))
     }
 
@@ -169,14 +228,17 @@ internal object CardReader {
             (raw[key] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toLongOrNull()?.takeIf { it in range }
                 ?: throw Unreadable()
 
+        fun numberOrNull(key: String, range: LongRange): Long? = present(key)?.let { number(key, range) }
+
+        fun objectOrNull(key: String): Fields? = present(key)?.let(::fields)
+
         fun <T> word(key: String, words: Map<String, T>, plain: T): T =
             if (key in raw) words[text(key)] ?: plain else plain
 
         fun <T> list(key: String, read: (JsonElement) -> T): List<T> =
             if (key in raw) (raw[key] as? JsonArray ?: throw Unreadable()).map(read) else emptyList()
 
-        private fun asText(value: JsonElement?): String =
-            (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw Unreadable()
+        private fun asText(value: JsonElement?): String = plainText(value ?: throw Unreadable())
 
         private fun asFlag(value: JsonElement?): Boolean =
             (value as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: throw Unreadable()
@@ -191,10 +253,14 @@ internal object CardReader {
     private val SIGNED = Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()
     private val UNSIGNED = 0L..UInt.MAX_VALUE.toLong()
 
+    private const val FULL_AMOUNT = 1000L
+
     private val TONES = Tone.entries.associateBy { it.name.lowercase() }
     private val ASPECTS = Aspect.entries.associateBy { it.name.lowercase() }
     private val TEXT_ROLES = TextRole.entries.associateBy { it.name.lowercase() }
     private val DIFF_OPS = DiffOp.entries.associateBy { it.name.lowercase() }
     private val ICONS = CardIcon.entries.associateBy { it.name.lowercase() }
+    private val SCENES = Scene.entries.associateBy { it.name.lowercase() }
+    private val SKIES = Sky.entries.associateBy { it.name.lowercase() }
     private val TOKENS = CodeToken.serializer().descriptor.elementNames.zip(CodeToken.entries).toMap()
 }

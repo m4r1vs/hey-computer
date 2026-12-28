@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::{Found, What, wants};
+use super::{Found, wants};
 use crate::config::Config;
 use crate::viewer_core::local_now_ymd_hm;
 use crate::widget::{CardChange, HostAction, InputValue, Values};
@@ -33,28 +33,22 @@ pub(super) fn for_action(
     control: &str,
     config: &Config,
 ) -> Result<Option<Turn>, String> {
-    let done = |ticks: &Values| CardChange {
-        done: true,
-        ticks: ticks.clone(),
-        new_task: None,
-    };
     Ok(Some(match &found.what {
-        What::Submit(text) => Turn {
-            text: submit(found, text),
-            profile: None,
-            leaves: Some(done(&Values::new())),
-        },
-        What::Host(HostAction::PlanConfirm { plan, picks }) => Turn {
+        HostAction::PlanConfirm { plan, picks } => Turn {
             text: confirm(plan, picks, &found.values, &local_now_ymd_hm(), found.again)?,
             profile: None,
-            leaves: Some(done(&found.values)),
+            leaves: Some(CardChange {
+                done: true,
+                ticks: found.values.clone(),
+                new_task: None,
+            }),
         },
-        What::Host(HostAction::PlanDraft { nudge }) => Turn {
+        HostAction::PlanDraft { nudge } => Turn {
             text: draft(nudge),
             profile: fast_profile(config),
             leaves: None,
         },
-        What::Host(HostAction::TaskTick { text, id }) => {
+        HostAction::TaskTick { text, id } => {
             let completed = wants(&found.values, control);
             Turn {
                 text: task(text, id.as_deref(), completed),
@@ -65,15 +59,13 @@ pub(super) fn for_action(
                 }),
             }
         }
-        What::Host(
-            HostAction::HueSet { .. }
-            | HostAction::HueScene { .. }
-            | HostAction::HueAllOff { .. }
-            | HostAction::JournalTick { .. }
-            | HostAction::JournalAdd { .. }
-            | HostAction::MemoryApprove { .. }
-            | HostAction::SpotifyPlay { .. },
-        ) => return Ok(None),
+        HostAction::HueSet { .. }
+        | HostAction::HueScene { .. }
+        | HostAction::HueAllOff { .. }
+        | HostAction::JournalTick { .. }
+        | HostAction::JournalAdd { .. }
+        | HostAction::MemoryApprove { .. }
+        | HostAction::SpotifyPlay { .. } => return Ok(None),
     }))
 }
 
@@ -100,24 +92,6 @@ fn quoted(data: &Value) -> String {
         .replace('>', "\\u003e")
         .replace('&', "\\u0026");
     format!("{DATA_RULE}\n\n<card_data>\n{json}\n</card_data>")
-}
-
-fn submit(found: &Found, text: &str) -> String {
-    let inputs: Vec<Value> = {
-        let mut rows = Vec::new();
-        found.card.walk(&mut |node| {
-            if let Some(name) = node.name()
-                && let Some(value) = found.values.get(name)
-            {
-                rows.push(json!({"name": name, "label": node.label(), "value": value}));
-            }
-        });
-        rows
-    };
-    format!(
-        "{text}\n\nI sent this with a button of your card. What I filled in there is under `inputs`.\n\n{}",
-        quoted(&json!({"card": found.card.title, "inputs": inputs}))
-    )
 }
 
 fn task(text: &str, id: Option<&str>, completed: bool) -> String {

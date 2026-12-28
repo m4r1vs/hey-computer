@@ -53,6 +53,21 @@ fn input(node: &Node) -> Option<(&str, Input<'_>)> {
                 value: *value,
             },
         )),
+        Node::Stepper {
+            name,
+            min,
+            max,
+            value,
+            ..
+        } => Some((
+            name,
+            Input::Level {
+                min: *min,
+                max: *max,
+                step: 1,
+                value: *value,
+            },
+        )),
         Node::Choice {
             name,
             value,
@@ -198,23 +213,87 @@ pub fn count_texts(card: &Card, values: &Values) -> Vec<String> {
 }
 
 /// Every piece of text that the card shows, in the order it stands in: the
-/// card's title and subtitle, then for each element its title, subtitle and
-/// meta, or its text, or its label. Code and counts are left out. An unknown
-/// element gives nothing itself, but its children do.
+/// card's title and subtitle, unless a cover comes first, then for each element
+/// its title, subtitle and meta, or its text, or its label. A portion comes
+/// before the title of its item and takes the place of `meta`. Code and counts
+/// are left out. An unknown element gives nothing itself, but its children do.
+///
+/// Of a cover: `over`, `over_note`, `figure`, `title`, `note`, then label,
+/// value and unit of each figure. Of a course: its two labels, then for each
+/// point `label`, `high`, `low`, `amount_text` and `extra`. Of a stepper: its
+/// label, and the text of its value.
 pub fn visible_texts(card: &Card) -> Vec<String> {
-    let mut texts = vec![card.title.clone()];
-    texts.extend(card.subtitle.clone());
+    let mut texts = Vec::new();
+    if !matches!(card.children.first(), Some(Node::Cover { .. })) {
+        texts.push(card.title.clone());
+        texts.extend(card.subtitle.clone());
+    }
+    let steps = |of: &str| match card.control(of) {
+        Some(Node::Stepper { value, min, .. }) => usize::try_from(value - min).unwrap_or(0),
+        _ => 0,
+    };
     card.walk(&mut |node| match node {
         Node::Section { title, .. } => texts.extend(title.clone()),
         Node::Item {
             title,
             subtitle,
             meta,
+            portion,
             ..
         } => {
+            if let Some(portion) = portion {
+                let at = portion.of.as_deref().map_or(0, steps);
+                texts.extend(portion.amounts.get(at).cloned());
+                texts.extend(portion.units.get(at).cloned());
+            }
             texts.push(title.clone());
             texts.extend(subtitle.clone());
-            texts.extend(meta.clone());
+            if portion.is_none() {
+                texts.extend(meta.clone());
+            }
+        }
+        Node::Cover { cover, .. } => {
+            for text in [
+                &cover.over,
+                &cover.over_note,
+                &cover.figure,
+                &cover.title,
+                &cover.note,
+            ] {
+                texts.extend(text.clone());
+            }
+            for figure in &cover.figures {
+                texts.extend([figure.label.clone(), figure.value.clone()]);
+                texts.extend(figure.unit.clone());
+            }
+        }
+        Node::Course {
+            amount_label,
+            extra_label,
+            points,
+            ..
+        } => {
+            texts.extend(amount_label.clone());
+            texts.extend(extra_label.clone());
+            let degrees = |value: i32| format!("{value}°").replace('-', "−");
+            for point in points {
+                texts.push(point.label.clone());
+                texts.extend(point.high.map(degrees));
+                texts.extend(point.low.map(degrees));
+                texts.extend(point.amount_text.clone());
+                texts.extend(point.extra.clone());
+            }
+        }
+        Node::Stepper {
+            label,
+            value,
+            min,
+            texts: shown,
+            ..
+        } => {
+            texts.push(label.clone());
+            let at = usize::try_from(value - min).unwrap_or(0);
+            texts.extend(shown.get(at).cloned());
         }
         Node::Disclosure { title, .. } => texts.push(title.clone()),
         Node::Text { text, .. } | Node::Badge { text, .. } => texts.push(text.clone()),
@@ -228,6 +307,7 @@ pub fn visible_texts(card: &Card) -> Vec<String> {
         | Node::Field { label, .. } => texts.push(label.clone()),
         Node::Row { .. }
         | Node::Grid { .. }
+        | Node::Split { .. }
         | Node::List { .. }
         | Node::Code { .. }
         | Node::Diff { .. }

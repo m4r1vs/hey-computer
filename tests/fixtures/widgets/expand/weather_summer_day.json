@@ -1,0 +1,583 @@
+{
+  "about": "The hours of a dry summer day into the night: no row for rain. The sky of an hour is that of its time of day, with dusk around sunset.",
+  "host": {},
+  "input": {
+    "data": {
+      "facts": [
+        {
+          "label": "UV-Index",
+          "unit": "sehr hoch",
+          "value": 8
+        }
+      ],
+      "hours": [
+        {
+          "gust": 18,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 27.4,
+          "text": "Sonnig",
+          "time": "14:00",
+          "wind": 9
+        },
+        {
+          "gust": 20,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 28.6,
+          "text": "Sonnig",
+          "time": "15:00",
+          "wind": 10
+        },
+        {
+          "gust": 21,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 29.2,
+          "text": "Am wärmsten",
+          "time": "16:00",
+          "wind": 11
+        },
+        {
+          "gust": 22,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 29.0,
+          "text": "Sonnig",
+          "time": "17:00",
+          "wind": 11
+        },
+        {
+          "gust": 20,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 28.1,
+          "text": "Ein paar Wolken",
+          "time": "18:00",
+          "wind": 10
+        },
+        {
+          "gust": 18,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 26.8,
+          "text": "Ein paar Wolken",
+          "time": "19:00",
+          "wind": 9
+        },
+        {
+          "gust": 15,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 25.0,
+          "text": "Warmer Abend",
+          "time": "20:00",
+          "wind": 8
+        },
+        {
+          "gust": 12,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 22.9,
+          "text": "Abendsonne",
+          "time": "21:00",
+          "wind": 6
+        },
+        {
+          "gust": 10,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 20.8,
+          "time": "22:00",
+          "wind": 5
+        },
+        {
+          "gust": 9,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 19.3,
+          "time": "23:00",
+          "wind": 5
+        },
+        {
+          "gust": 9,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 18.2,
+          "time": "00:00",
+          "wind": 4
+        },
+        {
+          "gust": 8,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 17.4,
+          "time": "01:00",
+          "wind": 4
+        }
+      ],
+      "lang": "de",
+      "now": {
+        "gust": 18,
+        "humidity": 38,
+        "note": "Bis 29° um 16 Uhr, kein Regen",
+        "sky": "sun",
+        "sunrise": "5:49",
+        "sunset": "21:22",
+        "temp": 27.4,
+        "text": "Sonnig bis in den Abend",
+        "time": "14:00",
+        "wind": 9
+      },
+      "place": "Freiburg"
+    },
+    "kind": "weather",
+    "title": "Wetter in Freiburg"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "27° · Sonnig bis in den Abend",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Bis 29° um 16 Uhr, kein Regen",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "9 / 18 km/h",
+                "title": "Wind und Böen",
+                "type": "item"
+              },
+              {
+                "meta": "38 %",
+                "title": "Luftfeuchte",
+                "type": "item"
+              },
+              {
+                "meta": "5:49–21:22",
+                "title": "Sonne",
+                "type": "item"
+              },
+              {
+                "meta": "8 sehr hoch",
+                "title": "UV-Index",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "27°",
+        "figures": [
+          {
+            "label": "Wind und Böen",
+            "unit": "km/h",
+            "value": "9 / 18"
+          },
+          {
+            "label": "Luftfeuchte",
+            "unit": "%",
+            "value": "38"
+          },
+          {
+            "label": "Sonne",
+            "value": "5:49–21:22"
+          },
+          {
+            "label": "UV-Index",
+            "unit": "sehr hoch",
+            "value": "8"
+          }
+        ],
+        "note": "Bis 29° um 16 Uhr, kein Regen",
+        "over": "Freiburg",
+        "over_note": "Jetzt, 14 Uhr",
+        "scene": "sun",
+        "title": "Sonnig bis in den Abend",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "27,4°",
+                "subtitle": "Sonnig · Wind und Böen 9 / 18 km/h",
+                "title": "Jetzt",
+                "type": "item"
+              },
+              {
+                "meta": "28,6°",
+                "subtitle": "Sonnig · Wind und Böen 10 / 20 km/h",
+                "title": "15",
+                "type": "item"
+              },
+              {
+                "meta": "29,2°",
+                "subtitle": "Am wärmsten · Wind und Böen 11 / 21 km/h",
+                "title": "16",
+                "type": "item"
+              },
+              {
+                "meta": "29°",
+                "subtitle": "Sonnig · Wind und Böen 11 / 22 km/h",
+                "title": "17",
+                "type": "item"
+              },
+              {
+                "meta": "28,1°",
+                "subtitle": "Ein paar Wolken · Wind und Böen 10 / 20 km/h",
+                "title": "18",
+                "type": "item"
+              },
+              {
+                "meta": "26,8°",
+                "subtitle": "Ein paar Wolken · Wind und Böen 9 / 18 km/h",
+                "title": "19",
+                "type": "item"
+              },
+              {
+                "meta": "25°",
+                "subtitle": "Warmer Abend · Wind und Böen 8 / 15 km/h",
+                "title": "20",
+                "type": "item"
+              },
+              {
+                "meta": "22,9°",
+                "subtitle": "Abendsonne · Wind und Böen 6 / 12 km/h",
+                "title": "21",
+                "type": "item"
+              },
+              {
+                "meta": "20,8°",
+                "subtitle": "Klar · Wind und Böen 5 / 10 km/h",
+                "title": "22",
+                "type": "item"
+              },
+              {
+                "meta": "19,3°",
+                "subtitle": "Klar · Wind und Böen 5 / 9 km/h",
+                "title": "23",
+                "type": "item"
+              },
+              {
+                "meta": "18,2°",
+                "subtitle": "Klar · Wind und Böen 4 / 9 km/h",
+                "title": "0",
+                "type": "item"
+              },
+              {
+                "meta": "17,4°",
+                "subtitle": "Teils klar · Wind und Böen 4 / 8 km/h",
+                "title": "1",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          },
+          {
+            "role": "note",
+            "text": "Kein Regen",
+            "type": "text"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Böen in km/h",
+        "points": [
+          {
+            "extra": "18",
+            "high": 27,
+            "label": "Jetzt",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "29°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "10 / 20"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 15 Uhr",
+              "scene": "sun",
+              "title": "Sonnig"
+            },
+            "extra": "20",
+            "high": 29,
+            "label": "15",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "29°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "11 / 21"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 16 Uhr",
+              "scene": "sun",
+              "title": "Am wärmsten"
+            },
+            "extra": "21",
+            "high": 29,
+            "label": "16",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "29°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "11 / 22"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 17 Uhr",
+              "scene": "sun",
+              "title": "Sonnig"
+            },
+            "extra": "22",
+            "high": 29,
+            "label": "17",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "28°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "10 / 20"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 18 Uhr",
+              "scene": "partly",
+              "title": "Ein paar Wolken"
+            },
+            "extra": "20",
+            "high": 28,
+            "label": "18",
+            "sky": "partly"
+          },
+          {
+            "cover": {
+              "figure": "27°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "9 / 18"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 19 Uhr",
+              "scene": "partly",
+              "title": "Ein paar Wolken"
+            },
+            "extra": "18",
+            "high": 27,
+            "label": "19",
+            "sky": "partly"
+          },
+          {
+            "cover": {
+              "figure": "25°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "8 / 15"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 20 Uhr",
+              "scene": "sun",
+              "title": "Warmer Abend"
+            },
+            "extra": "15",
+            "high": 25,
+            "label": "20",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "23°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "6 / 12"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 21 Uhr",
+              "scene": "dusk",
+              "title": "Abendsonne"
+            },
+            "extra": "12",
+            "high": 23,
+            "label": "21",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "21°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "5 / 10"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 22 Uhr",
+              "scene": "night",
+              "title": "Klar"
+            },
+            "extra": "10",
+            "high": 21,
+            "label": "22",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "19°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "5 / 9"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 23 Uhr",
+              "scene": "night",
+              "title": "Klar"
+            },
+            "extra": "9",
+            "high": 19,
+            "label": "23",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "18°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "4 / 9"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 0 Uhr",
+              "scene": "night",
+              "title": "Klar"
+            },
+            "extra": "9",
+            "high": 18,
+            "label": "0",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "17°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "4 / 8"
+                }
+              ],
+              "over": "Freiburg",
+              "over_note": "Um 1 Uhr",
+              "scene": "night_cloud",
+              "title": "Teils klar"
+            },
+            "extra": "8",
+            "high": 17,
+            "label": "1",
+            "sky": "partly_night"
+          }
+        ],
+        "type": "course"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Jetzt, 14 Uhr",
+    "title": "Wetter in Freiburg"
+  }
+}

@@ -1,6 +1,7 @@
 package io.github.m4r1vs.heycomputer.widget
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -49,6 +50,32 @@ class CardValuesTest {
         assertEquals(lines, card.changes(changed))
         assertEquals("Move it\n\nChanges:\n✗ Water the plants", card.composed("Move it", own + ("task.0" to InputValue.Tick(false)), "Changes:"))
         assertEquals("Changes:\n" + lines.joinToString("\n"), card.composed("", changed, "Changes:"))
+    }
+
+    private val stepper = CardNode.Stepper("servings", "Portionen", 1, 3, 1, listOf("1 Glas", "2 Gläser", "3 Gläser"))
+
+    @Test
+    fun anAmountGoesByItsStepper() {
+        val portion = Portion("servings", listOf("500", "1", "1½"), listOf("g", "kg", ""))
+        assertEquals(
+            listOf(Amount("500", "g"), Amount("1", "kg"), Amount("1½", null)),
+            (1L..3L).map { portion.at(stepper, it) },
+        )
+        val fixed = Portion(null, listOf("etwas"))
+        assertEquals(listOf(Amount("etwas", null)), (1L..3L).map { fixed.at(stepper, it) }.distinct())
+        assertEquals("the stepper is gone", Amount("500", "g"), portion.at(null, 0))
+        assertNull(portion.at(stepper, 9))
+    }
+
+    @Test
+    fun aStepperStaysInItsRangeAndSaysItInWords() {
+        assertTrue(stepper.accepts(InputValue.Level(3)))
+        for (value in listOf(InputValue.Level(0), InputValue.Level(4), InputValue.Tick(true))) {
+            assertFalse("$value", stepper.accepts(value))
+        }
+        assertEquals(InputValue.Level(3), stepper.copy(value = 9).initialValue())
+        assertEquals("Portionen: 2 Gläser", stepper.changeText(InputValue.Level(2)))
+        assertEquals("a text is missing", "3", stepper.copy(texts = listOf("1 Glas")).textOf(3))
     }
 
     @Test

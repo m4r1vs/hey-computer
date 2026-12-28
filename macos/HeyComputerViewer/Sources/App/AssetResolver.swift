@@ -1,4 +1,5 @@
 import Foundation
+import ViewerShared
 
 /// Finds the files of `assets/`.
 enum AssetResolver {
@@ -89,6 +90,12 @@ enum AssetResolver {
     /// What the turns of every app share.
     static func turnLook(bootAssetsDir: String?) -> Data? {
         resolveAsset(relativePath: "turn.json", bootAssetsDir: bootAssetsDir).flatMap { try? Data(contentsOf: $0) }
+    }
+
+    /// How code looks in a card.
+    static func codeColors(bootAssetsDir: String?) -> CodeColors {
+        resolveAsset(relativePath: "code.json", bootAssetsDir: bootAssetsDir)
+            .flatMap { try? CodeColors(data: Data(contentsOf: $0)) } ?? CodeColors()
     }
 
     /// Canonical shared copy from `assets/copy.json`.

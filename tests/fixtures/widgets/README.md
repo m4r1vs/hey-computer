@@ -39,8 +39,8 @@ is about that) and the `reason` it is given, to the letter. Only Rust reads thes
 
 ## `tolerant/`
 
-A `view` as a newer daemon might send it, with elements, names and actions that the host does not
-know. The host must still show the card:
+A `view` as a daemon of another version might send it: a newer one, with elements, names and actions
+that the host does not know, or an older one, with a `submit` that no card has any more. The host must still show the card:
 
 - `texts`: every text it shows, in order. The card's title and subtitle come first. Then, for each
   element: an item's title, subtitle and meta; the text of a `text` or a `badge`; a label; an

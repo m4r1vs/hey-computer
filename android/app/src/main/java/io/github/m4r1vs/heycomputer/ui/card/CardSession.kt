@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import io.github.m4r1vs.heycomputer.widget.Access
+import io.github.m4r1vs.heycomputer.widget.Amount
 import io.github.m4r1vs.heycomputer.widget.Before
 import io.github.m4r1vs.heycomputer.widget.Card
 import io.github.m4r1vs.heycomputer.widget.CardAbilities
@@ -20,6 +21,7 @@ import io.github.m4r1vs.heycomputer.widget.CardRoom
 import io.github.m4r1vs.heycomputer.widget.CardState
 import io.github.m4r1vs.heycomputer.widget.InputValue
 import io.github.m4r1vs.heycomputer.widget.accessTo
+import io.github.m4r1vs.heycomputer.widget.at
 import io.github.m4r1vs.heycomputer.widget.canChange
 import io.github.m4r1vs.heycomputer.widget.countText
 
@@ -51,6 +53,18 @@ internal class CardSession(
     @Composable
     fun countText(count: CardNode.Count): String =
         remember(this, count) { derivedStateOf { card.countText(count, values) } }.value
+
+    private val steppers = buildMap { card.walk { if (it is CardNode.Stepper) put(it.name, it) } }
+
+    /** How much of [item] there is, as the stepper that it goes by stands. */
+    @Composable
+    fun amountOf(item: CardNode.Item): Amount? = remember(this, item) {
+        derivedStateOf {
+            val stepper = item.portion?.of?.let(steppers::get)
+            val level = (values[stepper?.name] as? InputValue.Level)?.level ?: stepper?.value ?: 0L
+            item.portion?.at(stepper, level)
+        }
+    }.value
 
     /** What [control] holds this moment, for a handler. */
     fun held(control: CardNode.Control): InputValue? = values[control.name]

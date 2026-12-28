@@ -22,5 +22,5 @@
       }
     ]
   },
-  "reason": "subtitle: 601 characters; at most 600\nchildren[0].text: 2001 characters; at most 2000\nchildren[1].text: 121 characters; at most 120\nchildren[2].action.text: 2001 characters; at most 2000"
+  "reason": "subtitle: 601 characters; at most 600\nchildren[0].text: 2001 characters; at most 2000\nchildren[1].text: 121 characters; at most 120\nchildren[2].action.text: 2001 characters; at most 600"
 }

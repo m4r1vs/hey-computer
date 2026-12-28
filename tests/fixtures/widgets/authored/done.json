@@ -1,14 +1,10 @@
 {
-  "about": "A tree whose form was submitted. The inputs are read-only and act on nothing, the button that submitted has no action left and is therefore dead, and what sends nothing by itself still works.",
+  "about": "A tree that Computer wrote and that is done, as only an older daemon left one: its form was submitted. The inputs are read-only, and what sends nothing by itself still works.",
   "host": {},
   "input": {
     "data": {
       "children": [
         {
-          "action": {
-            "text": "What is in the soup today?",
-            "type": "prompt"
-          },
           "children": [
             {
               "label": "Soup",
@@ -37,7 +33,7 @@
             {
               "action": {
                 "text": "Order my lunch.",
-                "type": "submit"
+                "type": "compose"
               },
               "label": "Order",
               "name": "order",
@@ -119,6 +115,10 @@
       {
         "children": [
           {
+            "action": {
+              "text": "Order my lunch.",
+              "type": "compose"
+            },
             "label": "Order",
             "name": "order",
             "tone": "accent",
@@ -129,14 +129,14 @@
               "type": "url",
               "url": "https://canteen.example.org/menu"
             },
-            "label": "Menu",
+            "label": "Menu · canteen.example.org",
             "name": "menu",
             "type": "button"
           },
           {
             "action": {
               "text": "Order the same lunch for tomorrow.",
-              "type": "prompt"
+              "type": "compose"
             },
             "label": "Same tomorrow",
             "name": "again",

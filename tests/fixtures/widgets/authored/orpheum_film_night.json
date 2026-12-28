@@ -209,7 +209,7 @@
           {
             "action": {
               "text": "Help me reserve two seats for The Glass Ferry at 19:30 at Orpheum Cinema.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "calendar",
             "label": "Hold 19:30 seats",
@@ -233,7 +233,7 @@
               "url": "https://example.org/orpheum/the-glass-ferry"
             },
             "icon": "link",
-            "label": "Trailer",
+            "label": "Trailer · example.org",
             "name": "watch_trailer",
             "type": "button"
           }

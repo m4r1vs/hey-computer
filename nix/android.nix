@@ -87,6 +87,11 @@
   eulerFont = root + "/assets/fonts/Euler-Math.otf";
   turnLook = root + "/assets/turn.json";
   sharedCopy = root + "/assets/copy.json";
+  codeLook = root + "/assets/code.json";
+  scenes = lib.fileset.toSource {
+    root = root + "/assets/scenes";
+    fileset = lib.fileset.fileFilter (file: file.hasExt "webp") (root + "/assets/scenes");
+  };
 
   # `<abi>/libhc_markdown.so`, the layout of Gradle's `jniLibs`. A plain derivation, because
   # `buildRustPackage` builds for its stdenv's platform only and `pkgsCross` would compile rustc.
@@ -240,10 +245,12 @@
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
       # In git links to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf core/src/main/resources/turn.json core/src/main/resources/copy.json
+      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/assets/scenes/*.webp core/src/main/resources/{turn,copy,code}.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
+      cp --no-preserve=mode ${scenes}/*.webp app/src/main/assets/scenes/
       cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
       cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
+      cp --no-preserve=mode ${codeLook} core/src/main/resources/code.json
     '';
 
     installPhase = ''
@@ -312,9 +319,10 @@
       export ANDROID_USER_HOME="$TMPDIR/android-home"
       mkdir -p "$HOME" "$ANDROID_USER_HOME"
 
-      rm core/src/main/resources/turn.json core/src/main/resources/copy.json
+      rm core/src/main/resources/{turn,copy,code}.json
       cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
       cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
+      cp --no-preserve=mode ${codeLook} core/src/main/resources/code.json
     '';
 
     installPhase = ''

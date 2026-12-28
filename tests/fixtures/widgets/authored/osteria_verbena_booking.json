@@ -103,7 +103,7 @@
             {
               "action": {
                 "text": "Request a Friday dinner table at Osteria Verbena using these reservation preferences.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "calendar",
               "label": "Request table",
@@ -236,7 +236,7 @@
           {
             "action": {
               "text": "Request a Friday dinner table at Osteria Verbena using these reservation preferences.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "calendar",
             "label": "Request table",
@@ -250,7 +250,7 @@
               "url": "https://example.org/osteria-verbena/menu"
             },
             "icon": "link",
-            "label": "Read menu",
+            "label": "Read menu · example.org",
             "name": "booking.menu",
             "type": "button"
           }

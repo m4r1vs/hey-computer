@@ -12,7 +12,7 @@ final class CardSegmentTests: XCTestCase {
 
     override func setUp() async throws {
         calls = []
-        context = CardContext(copy: SharedCopy.fallback.card, accent: .blue)
+        context = CardContext(copy: SharedCopy.fallback.card, code: CodeColors(), accent: .blue)
         context.send = { [self] in calls.append("send \($0)") }
         context.compose = { [self] in calls.append("compose \($0) \($1 ?? "-")") }
         context.open = { [self] in calls.append("open \($0)") }

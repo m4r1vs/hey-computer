@@ -91,7 +91,32 @@ pub const WIDGET_KINDS: &[&str] = &[
     "distill_diff",
     "day_plan",
     "album_of_the_day",
+    "weather",
+    "recipe",
+    crate::widget::AUTHORED_KIND,
 ];
+
+/// What the data of a `calendar_agenda` has. A card leaves out what it does not
+/// know without a word, so a key that Computer guesses loses what it holds.
+const AGENDA_DATA: &str = "{timezone?, conflictNote?, events: [{title, start, end?, calendar: \"work\"|\"personal\", location?, attendees?, meetUrl?, status?, travelNote?}]}";
+
+const ALBUM_DATA: &str = "{artist, album, genre?, location?, pitch?, bandcampUrl?, reviewUrl?, artUrl?, spotifyStatus?, spotifyId?, spotifyUrl?}";
+
+const WEATHER_DATA: &str = "{lang: \"de\"|\"en\", place, now?: {time, temp, feels?, sky, text?, note?, rain?, chance?, wind?, gust?, humidity?, sunrise?, sunset?}, days?: [{date, sky, min, max, rain?, chance?, wind?, gust?, text?, sunrise?, sunset?}], hours?: [{time, sky, temp, rain?, chance?, wind?, gust?, text?}], warning?: {title, text?, level?}, facts?: [{label, value, unit?}], source?, url?}";
+
+const RECIPE_DATA: &str = "{lang: \"de\"|\"en\", title, subtitle?, category, servings: {count, unit?, units?}, facts?: [{label, value, unit?}], ingredients: [{amount?, unit?, name, note?, group?}], steps: [{title?, text, time?}], image?, url?}";
+
+/// What `kind` says: which there are, and the data of those that Computer
+/// writes without a skill that has it.
+fn kinds_reference() -> String {
+    format!(
+        "A built-in kind for what it is made for, or `card`. Data of `calendar_agenda`: `{AGENDA_DATA}`. Data of `album_of_the_day`: `{ALBUM_DATA}`.\n\
+         Data of `weather` (a forecast): `{WEATHER_DATA}`. Numbers in °C, mm, km/h and %, `chance` of rain in %, `now.rain` is what still falls today. `sky` is one word: {sky}; or the `icon` of the forecast as it is, like `partly-cloudy-day`, rather than its condition `dry`; a day that brings more than a little rain is `rain`, also if its icon is `cloudy`. Always give `now.time` with its date, `2026-12-28T14:20`, it marks today; the rest of `now` only if you asked the source for the present and the question is about it, not for a forecast of tomorrow. `min` is the low of a day and `max` its high: of highs \"8 to 10\" take 10 as `max`, never 8 as `min`, and leave out the one the source does not name. `days` for several days, `hours` for one if the source has them. `lang` is the language of the answer; `text` is a headline in it, up to 40 characters.\n\
+         Data of `recipe` (food and drinks): `{RECIPE_DATA}`. `category` is a word like drink, bread, dessert, fish. `unit` and `units` are one and many of what `count` counts (`Glas`, `Gläser`). An ingredient with an amount is `{{\"amount\": 2, \"unit\": \"EL\", \"name\": \"Olivenöl\", \"note\": \"nativ\"}}`, never one text. `amount` is for `count` servings, and the card converts it for others: a number, a range `\"2-3\"` or packs `\"2 x 400 g\"`, and nothing else. So no second amount in `name` or `note` (`240 ml` beside a cup). Steps name ingredients without amounts. If you look a recipe up, take the first page that has all of it, open one or two at most, do not look for a better one, and keep to its amounts and steps, not to a mix or the summary of a search: `url` is that page, `image` the https address of the picture of the dish on it. A recipe that you know yourself has neither.\n\
+         For both: `facts` are for what has no field of its own. Only what you found or know, nothing made up to fill a field; leave out what you do not have. The forecast comes from a source, never from memory; give `source` and `url` if there is one.",
+        sky = crate::widget::sky_words(),
+    )
+}
 
 /// Offered until 2026-12, and still taken, as `propose_widget_template` is: a
 /// skill that was saved then may name it. Only older apps draw such a card.
@@ -116,6 +141,15 @@ pub fn parse_show_widget_args(args: &Value) -> std::result::Result<WidgetSpec, S
     let obj = args
         .as_object()
         .ok_or_else(|| "show_widget arguments must be a JSON object".to_string())?;
+
+    // It happens that every text of a call is lost on its way from the model,
+    // and only the shape arrives. "`kind` is required" was no help then.
+    if ["kind", "title"]
+        .iter()
+        .all(|key| obj.get(*key) == Some(&Value::Null))
+    {
+        return Err("the texts of this call were lost: every one arrived as null. Make the same call once more, with each text as a JSON string; if that fails too, answer without the card".to_string());
+    }
 
     let id = parse_widget_name(obj)?;
 
@@ -157,7 +191,17 @@ pub fn parse_show_widget_args(args: &Value) -> std::result::Result<WidgetSpec, S
             if kind == "album_of_the_day" {
                 validate_album_of_the_day_data(map)?;
             }
-            Value::Object(map.clone())
+            // With every reason and its place, so that one more call is
+            // enough to correct it.
+            let data = Value::Object(map.clone());
+            let checked = match kind {
+                crate::widget::AUTHORED_KIND => crate::widget::validate(title, &data).map(|_| ()),
+                kind => crate::widget::check_data(kind, &data),
+            };
+            checked.map_err(|why| {
+                format!("the card is not shown. Correct this and call once more; if that is refused too, answer without the card:\n{why}")
+            })?;
+            data
         }
         _ => return Err("`data` must be a JSON object".to_string()),
     };
@@ -555,6 +599,10 @@ fn handle_ui_rpc_request(msg: &Value) -> Option<Value> {
                     if !spec.id.is_empty() {
                         ack["id"] = spec.id.as_str().into();
                     }
+                    if let Some(ignored) = crate::widget::ignored(&spec.kind, &spec.data) {
+                        ack["ignored"] = ignored.into();
+                        ack["hint"] = "the card is shown without what is ignored: do not call again, say in the text what matters of it".into();
+                    }
                     let given = arguments.get("id").and_then(Value::as_str);
                     if given.is_some_and(|given| given.trim() != spec.id) {
                         ack["note"] = if spec.id.is_empty() {
@@ -605,7 +653,10 @@ fn ui_tool_schemas() -> Value {
     json!([
         {
             "name": "show_widget",
-            "description": "Show an interactive card in Hey Computer beside the Markdown prose. To place a widget inline at a specific spot in the prose, put `::widget[<kind-or-id>]` on its own line in your Markdown; any widget without a matching slot renders below the answer.",
+            "description": format!(
+                "Show a card in Hey Computer beside the Markdown answer. To place a widget inline at a specific spot in the prose, put `::widget[<kind-or-id>]` on its own line in your Markdown; any widget without a matching slot renders below the answer.\n\n{}",
+                crate::widget::reference()
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -616,7 +667,7 @@ fn ui_tool_schemas() -> Value {
                     "kind": {
                         "type": "string",
                         "enum": WIDGET_KINDS,
-                        "description": "Built-in structured card kind (`calendar_agenda`, `transit_board`, `tasks_journal`, `dev_triage`, `hue_rooms`, `distill_diff`, `day_plan`, `album_of_the_day`). For `album_of_the_day`, pass `{artist, album, genre?, location?, published?, pitch?, bandcampUrl?, reviewUrl?, artUrl?, spotifyStatus?, spotifyId?, spotifyUrl?}`."
+                        "description": kinds_reference()
                     },
                     "title": {
                         "type": "string",
@@ -624,7 +675,7 @@ fn ui_tool_schemas() -> Value {
                     },
                     "data": {
                         "type": "object",
-                        "description": "What the card shows, as a JSON object."
+                        "description": "What the card shows, as a JSON object. For `card`: `{\"subtitle\"?, \"group\"?, \"children\": [...]}`, as the description of this tool says."
                     }
                 },
                 "required": ["kind", "title", "data"]
@@ -5263,6 +5314,161 @@ mod tests {
         ] {
             assert!(parse_propose_template_args(&bad_tmpl).is_err());
         }
+    }
+
+    #[test]
+    fn a_card_of_computers_own_is_taken_or_refused_with_all_its_reasons() {
+        assert_eq!(
+            WIDGET_KINDS
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>(),
+            crate::widget::BUILT_IN_KINDS
+                .into_iter()
+                .chain([crate::widget::AUTHORED_KIND])
+                .collect()
+        );
+        let call = |data: Value| {
+            let arguments = json!({"id": "trip", "kind": "card", "title": " Trip ", "data": data});
+            let reply = handle_ui_rpc_request(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "show_widget", "arguments": arguments}
+            }))
+            .unwrap();
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let refused = reply["result"]["isError"] == true;
+            // The daemon reads the same call, and has to come to the same.
+            assert_eq!(parse_show_widget_args(&arguments).is_err(), refused);
+            (refused, serde_json::from_str::<Value>(text).unwrap())
+        };
+
+        let data = json!({"children": [{"type": "text", "text": "At nine."}]});
+        let (refused, ack) = call(data.clone());
+        assert!(
+            !refused && ack["ok"] == true && ack["id"] == "trip",
+            "{ack}"
+        );
+        // It is stored as Computer wrote it.
+        let spec = parse_show_widget_args(&json!({"kind": "card", "title": "Trip", "data": data}));
+        assert_eq!(spec.unwrap().data, data);
+
+        let (refused, ack) = call(json!({"children": [
+            {"type": "checkbox", "label": "Tickets"},
+            {"type": "text", "text": "At nine.", "tone": "red"},
+            {"type": "button", "name": "go", "label": "Go"},
+        ]}));
+        assert!(refused && ack["ok"] == false, "{ack}");
+        let error = ack["error"].as_str().unwrap();
+        for reason in [
+            "children[0]: unknown element \"checkbox\"; for something to tick use \"item\"",
+            "children[1].tone: unknown tone \"red\"",
+            "children[2]: a button needs an \"action\"",
+        ] {
+            assert!(error.contains(reason), "{reason}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_call_that_lost_its_texts_is_told_so() {
+        let lost = json!({"kind": null, "title": null, "data": {"subtitle": null, "children": [null, null]}});
+        let why = parse_show_widget_args(&lost).unwrap_err();
+        assert!(why.contains("arrived as null"), "{why}");
+        let why = parse_show_widget_args(&json!({"title": "T", "data": {}})).unwrap_err();
+        assert_eq!(why, "`kind` is required");
+    }
+
+    #[test]
+    fn the_data_of_a_kind_is_told_as_it_is_read() {
+        let told = |data: &'static str| -> std::collections::BTreeSet<&str> {
+            data.split(|ch: char| !ch.is_ascii_alphabetic())
+                .filter(|word| !matches!(*word, "" | "work" | "personal" | "de" | "en"))
+                .collect()
+        };
+        // Of these it is said by the kind that they can be given another way.
+        let but = |kind: &str, others: &[&str]| {
+            let mut keys = crate::widget::known_keys(kind);
+            keys.retain(|key| !others.contains(key));
+            keys
+        };
+        assert_eq!(
+            told(AGENDA_DATA),
+            but("calendar_agenda", &["name", "email"])
+        );
+        assert_eq!(told(ALBUM_DATA), but("album_of_the_day", &["title"]));
+        assert_eq!(
+            told(WEATHER_DATA),
+            but(
+                "weather",
+                &[
+                    "low",
+                    "high",
+                    "gusts",
+                    "precipitation",
+                    // As Bright Sky has them.
+                    "timestamp",
+                    "temperature",
+                    "feelsLike",
+                    "relativeHumidity",
+                    "icon",
+                    "condition",
+                    "precipitationProbability",
+                    "windSpeed",
+                    "windSpeedKmh",
+                    "windGustSpeed",
+                    "windGustKmh"
+                ]
+            )
+        );
+        assert_eq!(
+            told(RECIPE_DATA),
+            but("recipe", &["quantity", "ingredient"])
+        );
+        let tools = ui_tool_schemas();
+        let kinds = tools[0]["inputSchema"]["properties"]["kind"]["description"].as_str();
+        for data in [AGENDA_DATA, ALBUM_DATA, WEATHER_DATA, RECIPE_DATA] {
+            assert!(kinds.unwrap().contains(data), "{data}");
+        }
+    }
+
+    #[test]
+    fn what_a_built_in_card_leaves_out_is_said_and_the_card_is_shown() {
+        let ack = |kind: &str, data: Value| {
+            let reply = handle_ui_rpc_request(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "show_widget", "arguments": {"kind": kind, "title": "T", "data": data}}
+            }))
+            .unwrap();
+            assert_ne!(reply["result"]["isError"], true);
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        };
+        let events = |key: &str| json!({"events": [{"title": "Standup", "start": "09:00", key: "https://meet.example.org/a"}]});
+        let said = ack("calendar_agenda", events("joinUrl"));
+        assert_eq!(said["ok"], true);
+        assert_eq!(said["ignored"], "events[0].joinUrl");
+        assert!(
+            ack("calendar_agenda", events("meet_url"))
+                .get("ignored")
+                .is_none()
+        );
+        for kind in crate::widget::BUILT_IN_KINDS {
+            // What some of them cannot do without.
+            let data = json!({"roterFaden": "One thing", "artist": "A", "album": "B", "extra": 1,
+                "hours": [{"time": "15:00"}], "ingredients": [{"name": "Gin"}]});
+            let said = ack(kind, data);
+            assert!(
+                said["ignored"].as_str().unwrap().contains("extra"),
+                "{said}"
+            );
+        }
+    }
+
+    /// The standing instructions send Computer to this text for the elements.
+    #[test]
+    fn the_description_of_show_widget_has_the_elements() {
+        let tools = ui_tool_schemas();
+        let description = tools[0]["description"].as_str().unwrap();
+        assert!(description.contains(&crate::widget::reference()));
     }
 
     #[test]

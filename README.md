@@ -177,10 +177,13 @@ an answer are disarmed before they are rendered. On macOS, `hey-computer-viewer 
 floating prompt over whatever is on the screen. Keys:
 [`docs/VIEWER_SHORTCUTS.md`](docs/VIEWER_SHORTCUTS.md).
 
-An answer can contain **cards**: a day plan, lights, tasks, an agenda, departures, an album, open
-reviews, or proposed changes to memory. The desktop apps and the Android app each draw them in their
-own style, and the daemon carries out what you press on one. Lights need `openhue` and albums
-`random-album-of-the-day`, on the server or on a connected host node.
+An answer can contain **cards**: the weather, a recipe, a day plan, lights, tasks, an agenda,
+departures, an album, open reviews, proposed changes to memory, or one that Computer lays out
+itself, say a packing list to tick off. On such a card a button sends at once only what its label
+says, and a link names its site; a form and any other text go into the composer first. The desktop
+apps and the Android app each draw them in their own style, and the daemon carries out what you
+press on one. Lights need `openhue` and albums `random-album-of-the-day`, on the server or on a
+connected host node.
 
 A floating rule for Hyprland's Lua configuration:
 

@@ -126,7 +126,7 @@
             {
               "action": {
                 "text": "Update my Brinehaven day-trip checklist with these ticked items.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "check",
               "label": "Save checklist",
@@ -293,7 +293,7 @@
           {
             "action": {
               "text": "Update my Brinehaven day-trip checklist with these ticked items.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "check",
             "label": "Save checklist",
@@ -304,7 +304,7 @@
           {
             "action": {
               "text": "Check the afternoon wind forecast for Brinehaven cliffs.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "warning",
             "label": "Check bluff wind",
@@ -317,7 +317,7 @@
               "url": "https://example.org/trails/brinehaven-loop"
             },
             "icon": "link",
-            "label": "Trail map",
+            "label": "Trail map · example.org",
             "name": "trip.map",
             "type": "button"
           }

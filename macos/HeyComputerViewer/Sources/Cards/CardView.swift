@@ -11,6 +11,8 @@ public struct CardView: View {
     private let copy: SharedCopy.Card
     /// What the card begins with, or its cover.
     @State private var picture: CardPicture?
+    /// There is no answer yet about a picture.
+    @State private var isWaiting: Bool
 
     /// `image` gives the picture at an address. Without one, a card shows a symbol in
     /// its place.
@@ -31,7 +33,28 @@ public struct CardView: View {
             standing: CardStanding(isActive: card.isActive, isSuperseded: isSuperseded),
             abilities: abilities, prominent: plan.prominent, image: image, perform: perform
         )
-        _picture = State(initialValue: plan.picture.flatMap { CardPicture(known: $0.url, $0.size) })
+        let wanted = Self.wanted(plan, input.cover(of: card))
+        let picture = wanted.flatMap(Self.known)
+        _picture = State(initialValue: picture)
+        _isWaiting = State(initialValue: wanted != nil && picture?.image == nil)
+    }
+
+    /// The picture that gives the card its colors: the first of these that can be had, and until it is
+    /// there the one after it.
+    private struct Wanted: Equatable {
+        var addresses: [String]
+        var size: PictureSize
+    }
+
+    private static func wanted(_ plan: CardPlan, _ cover: CardNode.Cover?) -> Wanted? {
+        if let cover { return cover.addresses.isEmpty ? nil : Wanted(addresses: cover.addresses, size: .head) }
+        if let hero = plan.hero { return Wanted(addresses: [hero.url], size: .hero) }
+        return plan.headline?.image.map { Wanted(addresses: [$0.url], size: .cover) }
+    }
+
+    private static func known(_ wanted: Wanted) -> CardPicture? {
+        let known = wanted.addresses.compactMap { CardPicture(known: $0, wanted.size) }
+        return known.first { $0.image != nil } ?? known.first
     }
 
     public var body: some View {
@@ -44,19 +67,40 @@ public struct CardView: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 0) { inside }
+        let cover = context.input.cover(of: card), wanted = Self.wanted(plan, cover)
+        return VStack(alignment: .leading, spacing: 0) { inside(cover) }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil) }
-            .task(id: plan.picture?.url) {
-                let wanted = plan.picture
-                picture = wanted.flatMap { CardPicture(known: $0.url, $0.size) }
-                guard let wanted, let image = await context.picture(wanted.url, wanted.size) else { return }
-                let loaded = await CardPicture(image, of: wanted.url)
-                if !Task.isCancelled { picture = loaded }
-            }
+            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil, isWaiting: isWaiting && cover != nil) }
+            .task(id: wanted) { await load(wanted) }
     }
 
-    @ViewBuilder private var inside: some View {
+    private func load(_ wanted: Wanted?) async {
+        let known = wanted.flatMap(Self.known)
+        // The head keeps the one before until there is another.
+        if known?.image != nil || !plan.hasCover || wanted == nil, known?.url != picture?.url || known?.image !== picture?.image {
+            picture = known
+        }
+        isWaiting = wanted != nil && known?.image == nil
+        var addresses = wanted?.addresses ?? [], isThere = false
+        // A photo can take long. A scene is a file of the app, so it is there first and in its place.
+        if known?.image == nil || known?.url != addresses.first { addresses.reverse() } else { addresses = [addresses[0]] }
+        for address in addresses {
+            guard let image = await context.picture(address, wanted?.size ?? .hero) else { continue }
+            let loaded = await CardPicture(image, of: address)
+            guard !Task.isCancelled else { return }
+            picture = loaded
+            isThere = true
+            isWaiting = false
+        }
+        guard !Task.isCancelled else { return }
+        if plan.hasCover, !isThere { picture = nil }
+        isWaiting = false
+    }
+
+    @ViewBuilder private func inside(_ cover: CardNode.Cover?) -> some View {
+        if let cover {
+            CoverView(cover: cover, others: card.covers, picture: picture) { standing }
+        }
         if let hero = plan.hero {
             PictureButton(url: hero.url, alt: hero.alt, image: picture?.image) {
                 HeroSpace {
@@ -84,6 +128,8 @@ public struct CardView: View {
                     }
                     BlocksView(blocks: plan.blocks)
                 }
+            } else if plan.hasCover {
+                BlocksView(blocks: plan.blocks)
             } else {
                 header
                 if !plan.blocks.isEmpty { BlocksView(blocks: plan.blocks, isWholeCard: true) }
@@ -93,7 +139,7 @@ public struct CardView: View {
             }
         }
         .padding(padding)
-        .padding(.top, plan.hero == nil ? 2 : -padding)
+        .padding(.top, plan.hasCover ? 12 : plan.hero == nil ? 2 : -padding)
     }
 
     private var padding: CGFloat { plan.headline == nil ? CardMetrics.padding : CardMetrics.coverPadding }
@@ -122,7 +168,7 @@ public struct CardView: View {
 }
 
 /// Never more than a picture: whoever gives it has loaded it from an https address,
-/// and has limited how much that may be. See `CardImageLoader`.
+/// or from the app's own scenes, and has limited how much that may be. See `CardImageLoader`.
 public typealias CardImage = @MainActor (URL) async -> NSImage?
 
 /// What the views of a card share.
@@ -180,19 +226,13 @@ struct CardScope {
 
 extension EnvironmentValues {
     @Entry var card: CardScope?
+    @Entry public var codeColors = CodeColors()
 }
 
 extension View {
     /// Short and beside the point: a time, a count, a state.
     func cardMeta() -> some View {
         font(.callout).monospacedDigit().foregroundStyle(.smallPrint)
-    }
-}
-
-private extension CardPlan {
-    /// The one that gives the card its colors.
-    var picture: (url: String, size: PictureSize)? {
-        hero.map { ($0.url, .hero) } ?? headline?.image.map { ($0.url, .cover) }
     }
 }
 

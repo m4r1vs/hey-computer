@@ -135,7 +135,7 @@
             {
               "action": {
                 "text": "Save the checked action items and post the recap message to the selected destination.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "mail",
               "label": "Save tasks and post recap",
@@ -311,7 +311,7 @@
           {
             "action": {
               "text": "Save the checked action items and post the recap message to the selected destination.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "mail",
             "label": "Save tasks and post recap",
@@ -332,7 +332,7 @@
           {
             "action": {
               "text": "Propose a 30-minute follow-up slot next Thursday afternoon with Hannah Lind, Omar Haddad, and Priya Nair.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "calendar",
             "label": "Book next sync",

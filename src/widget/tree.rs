@@ -73,6 +73,9 @@ pub enum Node {
     },
     /// Rows below each other, usually of `item`.
     List {
+        /// The rows are steps: a host puts 1, 2, 3 in front of them.
+        #[serde(default, skip_serializing_if = "is_false")]
+        numbered: bool,
         #[serde(default, deserialize_with = "children")]
         children: Vec<Node>,
     },
@@ -94,6 +97,11 @@ pub enum Node {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checked: Option<bool>,
+        /// How much of it, for each value of a stepper. It stands in front of
+        /// the title, and `meta` says the same for a host that does not know
+        /// it: whoever draws this leaves out `meta`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        portion: Option<Portion>,
         /// Runs when the tick changes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<Action>,
@@ -222,6 +230,70 @@ pub enum Node {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action: Option<Action>,
     },
+    /// The head of a card: a picture with a few words, and figures below it.
+    /// If it is the first child, a host does not draw the card's own `title`
+    /// and `subtitle`. Only the built-in kinds make it, and the three below.
+    ///
+    /// `children` of this one, of `course` and of `stepper` say the same with
+    /// older elements, for a host that does not know these. One that does
+    /// leaves them out: see [`Node::fallback`].
+    Cover {
+        #[serde(flatten)]
+        cover: Cover,
+        #[serde(
+            default,
+            deserialize_with = "children",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        children: Vec<Node>,
+    },
+    /// Values over time, from left to right: a sky, a temperature, a bar for
+    /// `amount` and a plain `extra` for each point. A row for which no point
+    /// has a value is left out.
+    ///
+    /// If any point has a `low`, the temperatures are ranges, and a point with
+    /// only one of the two shows that number alone. Otherwise they are a line
+    /// through `high`, with a gap where it is missing.
+    Course {
+        /// What the bars are, with their unit. There if a point has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        amount_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_label: Option<String>,
+        /// The point that the card's cover is about. It is marked, and has no
+        /// `cover` of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<u32>,
+        points: Vec<Point>,
+        #[serde(
+            default,
+            deserialize_with = "children",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        children: Vec<Node>,
+    },
+    /// Two parts, the narrow one first: side by side where there is room, else
+    /// below each other.
+    Split {
+        #[serde(default, deserialize_with = "children")]
+        children: Vec<Node>,
+    },
+    /// A whole number that goes up and down by one. `texts` has what it shows
+    /// for each value from `min` to `max`.
+    Stepper {
+        name: String,
+        label: String,
+        value: i32,
+        min: i32,
+        max: i32,
+        texts: Vec<String>,
+        #[serde(
+            default,
+            deserialize_with = "children",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        children: Vec<Node>,
+    },
     /// An element this program does not know, or could not read. A host draws
     /// its children. Never made here, so not in the schema either.
     #[serde(untagged)]
@@ -233,12 +305,26 @@ pub enum Node {
 }
 
 impl Node {
+    /// What says the same as this element with older ones, for a host that
+    /// does not know it. No part of the card for anybody else, so
+    /// [`Node::children`] and [`Card::walk`] leave it out, and it holds no
+    /// control: that would be there twice.
+    pub fn fallback(&self) -> &[Node] {
+        match self {
+            Node::Cover { children, .. }
+            | Node::Course { children, .. }
+            | Node::Stepper { children, .. } => children,
+            _ => &[],
+        }
+    }
+
     pub fn children(&self) -> &[Node] {
         match self {
             Node::Section { children, .. }
             | Node::Row { children }
             | Node::Grid { children }
-            | Node::List { children }
+            | Node::List { children, .. }
+            | Node::Split { children }
             | Node::Item { children, .. }
             | Node::Disclosure { children, .. }
             | Node::Choice { children, .. }
@@ -255,7 +341,10 @@ impl Node {
             | Node::Toggle { .. }
             | Node::Slider { .. }
             | Node::Opt { .. }
-            | Node::Field { .. } => &[],
+            | Node::Field { .. }
+            | Node::Cover { .. }
+            | Node::Course { .. }
+            | Node::Stepper { .. } => &[],
         }
     }
 
@@ -264,7 +353,8 @@ impl Node {
             Node::Section { children, .. }
             | Node::Row { children }
             | Node::Grid { children }
-            | Node::List { children }
+            | Node::List { children, .. }
+            | Node::Split { children }
             | Node::Item { children, .. }
             | Node::Disclosure { children, .. }
             | Node::Choice { children, .. }
@@ -281,7 +371,10 @@ impl Node {
             | Node::Toggle { .. }
             | Node::Slider { .. }
             | Node::Opt { .. }
-            | Node::Field { .. } => None,
+            | Node::Field { .. }
+            | Node::Cover { .. }
+            | Node::Course { .. }
+            | Node::Stepper { .. } => None,
         }
     }
 
@@ -292,6 +385,7 @@ impl Node {
             Node::Button { name, .. }
             | Node::Toggle { name, .. }
             | Node::Slider { name, .. }
+            | Node::Stepper { name, .. }
             | Node::Choice { name, .. }
             | Node::Field { name, .. } => Some(name),
             _ => None,
@@ -305,6 +399,7 @@ impl Node {
             Node::Button { label, .. }
             | Node::Toggle { label, .. }
             | Node::Slider { label, .. }
+            | Node::Stepper { label, .. }
             | Node::Choice { label, .. }
             | Node::Field { label, .. } => Some(label),
             _ => None,
@@ -373,6 +468,172 @@ impl Card {
         }
         go(&self.children, name)
     }
+}
+
+/// A picture and what stands on it or below it. Everything may be missing.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Cover {
+    /// Shown if there is no `url`, or if that picture does not load. Without
+    /// either the head has the color of the theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Scene>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// What the picture of `url` shows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alt: String,
+    /// Small and first: where, or what sort of thing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
+    /// Below `over`: when.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_note: Option<String>,
+    /// The one large number, with its sign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Below the picture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub figures: Vec<Figure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Figure {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+/// One time of a `course`. What is missing is not known, which is not 0.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Point {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky: Option<Sky>,
+    /// Degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high: Option<i32>,
+    /// How high the bar is, in thousandths of a full one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<String>,
+    /// Of `extra`: `bad` where it is dangerous.
+    #[serde(default, skip_serializing_if = "Tone::is_neutral")]
+    pub tone: Tone,
+    /// Takes the place of the card's cover while this point is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<Cover>,
+}
+
+/// How much of an item there is, for each value of the stepper `of`:
+/// `amounts[value - min]`, and `units` in the same way. Without `of` both have
+/// one entry, and it stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Portion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+    pub amounts: Vec<String>,
+    /// As long as `amounts`, or empty. The unit goes with the amount: 500 g
+    /// and 1 kg, 1 Zweig and 2 Zweige.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<String>,
+}
+
+/// The pictures of `assets/scenes`, by the names of their files. `none` is
+/// what an unknown name decodes to: a head without a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Scene {
+    Sun,
+    Partly,
+    Cloud,
+    Fog,
+    Rain,
+    Storm,
+    Snow,
+    Dusk,
+    Night,
+    NightCloud,
+    NightRain,
+    Citrus,
+    Berry,
+    Herb,
+    Grain,
+    Cocoa,
+    Sea,
+    #[serde(other)]
+    None,
+}
+
+impl Scene {
+    /// Every scene that has a picture.
+    pub const ALL: &'static [Scene] = &[
+        Scene::Sun,
+        Scene::Partly,
+        Scene::Cloud,
+        Scene::Fog,
+        Scene::Rain,
+        Scene::Storm,
+        Scene::Snow,
+        Scene::Dusk,
+        Scene::Night,
+        Scene::NightCloud,
+        Scene::NightRain,
+        Scene::Citrus,
+        Scene::Berry,
+        Scene::Herb,
+        Scene::Grain,
+        Scene::Cocoa,
+        Scene::Sea,
+    ];
+}
+
+/// The small drawing of a point. `none`, for an unknown name, is no drawing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Sky {
+    Sun,
+    Partly,
+    Cloud,
+    Fog,
+    Drizzle,
+    Rain,
+    Downpour,
+    Sleet,
+    Snow,
+    Thunder,
+    Wind,
+    Night,
+    PartlyNight,
+    #[serde(other)]
+    None,
+}
+
+impl Sky {
+    pub const ALL: &'static [Sky] = &[
+        Sky::Sun,
+        Sky::Partly,
+        Sky::Cloud,
+        Sky::Fog,
+        Sky::Drizzle,
+        Sky::Rain,
+        Sky::Downpour,
+        Sky::Sleet,
+        Sky::Snow,
+        Sky::Thunder,
+        Sky::Wind,
+        Sky::Night,
+        Sky::PartlyNight,
+    ];
 }
 
 /// What something means, never a color.
@@ -515,21 +776,27 @@ pub struct Run {
 }
 
 /// The names of [`hc_markdown::highlight::Token`], so that code in a card is
-/// colored like code in an answer.
+/// colored like code in an answer. How each looks is in `assets/code.json`. One
+/// that a client does not know is `fg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Token {
     Comment,
-    Doc,
     Kw,
+    Decl,
+    Num,
     Op,
+    Type,
+    Prim,
     Str,
     Fn,
-    Entity,
-    Type,
-    Prop,
-    Num,
+    Const,
     Meta,
+    Module,
+    Del,
+    Title,
+    Strong,
+    Em,
     #[serde(other)]
     Fg,
 }
@@ -540,16 +807,21 @@ impl From<hc_markdown::highlight::Token> for Token {
         match token {
             T::Fg => Token::Fg,
             T::Comment => Token::Comment,
-            T::Doc => Token::Doc,
             T::Kw => Token::Kw,
+            T::Decl => Token::Decl,
+            T::Num => Token::Num,
             T::Op => Token::Op,
+            T::Type => Token::Type,
+            T::Prim => Token::Prim,
             T::Str => Token::Str,
             T::Fn => Token::Fn,
-            T::Entity => Token::Entity,
-            T::Type => Token::Type,
-            T::Prop => Token::Prop,
-            T::Num => Token::Num,
+            T::Const => Token::Const,
             T::Meta => Token::Meta,
+            T::Module => Token::Module,
+            T::Del => Token::Del,
+            T::Title => Token::Title,
+            T::Strong => Token::Strong,
+            T::Em => Token::Em,
         }
     }
 }
@@ -572,8 +844,8 @@ pub enum DiffOp {
     Same,
 }
 
-/// What a control does. Computer may write the first four. Their text is what
-/// the person sees happen, so a host shows it.
+/// What a control does. Computer may write the first three, on a button.
+/// Their text is what the person sees happen, so a host shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
@@ -589,8 +861,9 @@ pub enum Action {
     },
     /// Opens the page. Always https.
     Url { url: String },
-    /// Asks Computer this, together with what the card's inputs hold. Like
-    /// `prompt`, it is `compose` in a card from an automated turn.
+    /// Asks Computer this, together with what the card's inputs hold. Only an
+    /// older daemon sends it: now it is `compose`, so that the person sees
+    /// what goes out.
     Submit { text: String },
     /// Something the daemon does itself. A client sends the control's name
     /// and the inputs' values and nothing else: what is done, and with which

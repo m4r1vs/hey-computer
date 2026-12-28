@@ -683,8 +683,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<OriginContext>,
     },
-    /// A person used a control of a card that the daemon acts on (`host` and
-    /// `submit`). The request only names the control: what it does, and every
+    /// A person used a control of a card that the daemon acts on (`host`). The
+    /// request only names the control: what it does, and every
     /// text of that, the daemon takes from its own copy of the card
     /// (`crate::card_actions`). The reply is one `widget_action_result`, or,
     /// if the control starts a turn, `accepted` and the stream of that turn.

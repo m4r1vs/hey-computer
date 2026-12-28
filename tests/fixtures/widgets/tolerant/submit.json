@@ -1,0 +1,32 @@
+{
+  "about": "A form as an older daemon sent it: the button sends its text and the inputs at once. A daemon of today sends `compose` in its place.",
+  "view": {
+    "title": "Table",
+    "state": "active",
+    "children": [
+      {
+        "type": "toggle",
+        "name": "outside",
+        "label": "Outside",
+        "checked": true
+      },
+      {
+        "type": "button",
+        "name": "book",
+        "label": "Book",
+        "tone": "accent",
+        "action": {
+          "type": "submit",
+          "text": "Book the table."
+        }
+      }
+    ]
+  },
+  "texts": [
+    "Table",
+    "Outside",
+    "Book"
+  ],
+  "disabled": [],
+  "state": "active"
+}

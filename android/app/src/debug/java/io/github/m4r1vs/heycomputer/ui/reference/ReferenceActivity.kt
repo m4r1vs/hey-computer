@@ -60,7 +60,7 @@ class ReferenceActivity : ComponentActivity() {
         }
         questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
         setMotion()
-        val view = requireNotNull(briefView(assets, name) ?: mainViews()[name]) { "No view \"$name\"" }
+        val view = requireNotNull(briefView(assets, name) ?: designedView(assets, name) ?: mainViews()[name]) { "No view \"$name\"" }
         val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
@@ -111,7 +111,7 @@ class OverlayReferenceActivity : ComponentActivity() {
 
         val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
         var kept: Pair<Long, List<WidgetSpec>>? = null
-        var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name)) { "No overlay \"$name\"" })
+        var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name) ?: designedOverlay(assets, name)) { "No overlay \"$name\"" })
         setContent {
             HeyComputerTheme {
                 AssistantOverlayRoot(

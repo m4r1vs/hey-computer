@@ -141,7 +141,7 @@
             {
               "action": {
                 "text": "Update my week 6 half-marathon training log with these completed sessions.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "check",
               "label": "Log checked runs",
@@ -322,7 +322,7 @@
           {
             "action": {
               "text": "Update my week 6 half-marathon training log with these completed sessions.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "check",
             "label": "Log checked runs",
@@ -333,7 +333,7 @@
           {
             "action": {
               "text": "Move my 14 km long run from Sunday morning to Saturday afternoon.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "calendar",
             "label": "Move long run",

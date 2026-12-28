@@ -35,8 +35,8 @@ public indirect enum CardNode: Equatable, Sendable {
     case row([CardNode])
     /// Cells of equal width.
     case grid([CardNode])
-    /// Below each other, usually items.
-    case list([CardNode])
+    /// Below each other, usually items. If they are steps, they are numbered.
+    case list(numbered: Bool, [CardNode])
     case item(Item)
     /// Folded away until asked for.
     case disclosure(title: String, isOpen: Bool, [CardNode])
@@ -55,6 +55,12 @@ public indirect enum CardNode: Equatable, Sendable {
     case choice(Choice)
     case option(Option)
     case field(Field)
+    /// The head of a card. As its first child it takes the place of the card's title.
+    case cover(Cover)
+    case course(Course)
+    /// Two parts, the narrow one first: side by side where there is room.
+    case split([CardNode])
+    case stepper(Stepper)
     /// An element this app does not know or could not read. Its children are
     /// shown, and nothing of its own.
     case unknown([CardNode])
@@ -72,7 +78,18 @@ public indirect enum CardNode: Equatable, Sendable {
         public var name: String?
         public var checked: Bool?
         public var action: CardAction?
+        /// Stands in front of the title, and says what `meta` says to older apps.
+        public var portion: Portion?
         public var children: [CardNode] = []
+    }
+
+    /// How much of an item there is, for each value of the stepper `of`. Without one, the only
+    /// entry stands.
+    public struct Portion: Equatable, Sendable {
+        public var of: String?
+        public var amounts: [String]
+        /// As many as amounts, or none.
+        public var units: [String] = []
     }
 
     public struct Badge: Equatable, Sendable {
@@ -136,15 +153,79 @@ public indirect enum CardNode: Equatable, Sendable {
         public var action: CardAction?
     }
 
+    /// A picture, and what stands on it or below it. Everything can be missing.
+    public struct Cover: Hashable, Sendable {
+        /// Shown without a `url`, or if that picture does not load.
+        public var scene: CardScene?
+        public var url: String?
+        /// What is on the picture of `url`.
+        public var alt = ""
+        /// Small and first: where, or what sort of thing.
+        public var over: String?
+        /// When.
+        public var overNote: String?
+        /// The one large number, with its sign.
+        public var figure: String?
+        public var title: String?
+        public var note: String?
+        /// Below the picture.
+        public var figures: [Figure] = []
+    }
+
+    public struct Figure: Hashable, Sendable {
+        public var label: String
+        public var value: String
+        public var unit: String?
+    }
+
+    /// Values over time. If any point has a `low`, the temperatures are ranges, else a line.
+    public struct Course: Equatable, Sendable {
+        public var amountLabel: String?
+        public var extraLabel: String?
+        /// The point that the card's cover is about. It has none of its own.
+        public var current: Int?
+        public var points: [Point]
+    }
+
+    /// What is missing is not known, which is not 0.
+    public struct Point: Equatable, Sendable {
+        public var label: String
+        public var sky: Sky?
+        /// Degrees.
+        public var low: Int?
+        public var high: Int?
+        /// In thousandths of a full bar.
+        public var amount: Int?
+        public var amountText: String?
+        public var extra: String?
+        /// Of `extra`.
+        public var tone = Tone.neutral
+        /// Takes the place of the card's cover while this point is chosen.
+        public var cover: Cover?
+    }
+
+    /// A whole number that goes up and down by one.
+    public struct Stepper: Equatable, Sendable {
+        public var name: String
+        public var label: String
+        public var value: Int
+        public var min: Int
+        public var max: Int
+        /// What it shows, for each value from `min` on.
+        public var texts: [String]
+    }
+
+    /// Without the fallback that a cover, a course and a stepper bring for older apps: that is no
+    /// part of the card.
     public var children: [CardNode] {
         switch self {
-        case .section(_, let children), .row(let children), .grid(let children), .list(let children),
+        case .section(_, let children), .row(let children), .grid(let children), .list(_, let children), .split(let children),
              .disclosure(_, _, let children), .unknown(let children):
             children
         case .item(let item): item.children
         case .choice(let choice): choice.options.map(CardNode.option)
         case .text, .badge, .code, .diff, .progress, .image, .divider, .count, .button, .toggle, .slider,
-             .option, .field:
+             .option, .field, .cover, .course, .stepper:
             []
         }
     }
@@ -156,6 +237,7 @@ public indirect enum CardNode: Equatable, Sendable {
         case .button(let button): button.name
         case .toggle(let toggle): toggle.name
         case .slider(let slider): slider.name
+        case .stepper(let stepper): stepper.name
         case .choice(let choice): choice.name
         case .field(let field): field.name
         default: nil
@@ -226,15 +308,28 @@ public enum Icon: String, CaseIterable, Sendable {
     case light, music, play, link, code, branch, memory, note
 }
 
+/// The pictures of `assets/scenes`, by the names of their files.
+public enum CardScene: String, CaseIterable, Sendable {
+    case sun, partly, cloud, fog, rain, storm, snow, dusk, night
+    case nightCloud = "night_cloud", nightRain = "night_rain"
+    case citrus, berry, herb, grain, cocoa, sea
+}
+
+/// The small drawing of a point.
+public enum Sky: String, CaseIterable, Sendable {
+    case sun, partly, cloud, fog, drizzle, rain, downpour, sleet, snow, thunder, wind
+    case night, partlyNight = "partly_night"
+}
+
 /// Neighbouring characters of one line that are colored alike.
 public struct CodeRun: Equatable, Sendable {
     public var token: CodeToken
     public var text: String
 }
 
-/// The names of `hc_markdown::highlight::Token`.
+/// The names of `hc_markdown::highlight::Token`. How each looks: `CodeColors`.
 public enum CodeToken: String, CaseIterable, Sendable {
-    case fg, comment, doc, kw, op, str, fn, entity, type, prop, num, meta
+    case fg, comment, kw, decl, num, op, type, prim, str, fn, const, meta, module, del, title, strong, em
 }
 
 public struct DiffLine: Equatable, Sendable {

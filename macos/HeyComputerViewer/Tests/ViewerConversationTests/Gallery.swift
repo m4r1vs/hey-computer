@@ -16,7 +16,8 @@ import XCTest
 /// is done. The window server puts the pictures together, as only it draws glass,
 /// from a window outside of all screens. The accent of a switch that is on is missing:
 /// AppKit draws that only in the app in front.
-/// `HC_GALLERY_PHOTO=<file>` stands in for the pictures of the cards.
+/// `HC_GALLERY_PHOTO=<file>` stands in for the pictures of the cards. If that is a folder, each has
+/// its own there, by the last part of its address.
 @MainActor
 final class Gallery: XCTestCase {
     /// Nobody sees it, but its controls are drawn as in the window in front.
@@ -86,6 +87,58 @@ final class Gallery: XCTestCase {
         }
     }
 
+    /// The cards that begin with a cover, at three widths.
+    func testDrawTheTemplates() async throws {
+        let repository = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../").standardizedFileURL
+        let folder = repository.appendingPathComponent("tests/fixtures/widgets/expand")
+        let scenes = CardImageLoader(scene: { repository.appendingPathComponent("assets/scenes/\($0.rawValue).webp") })
+        func draw(_ name: String, _ fixture: String, isSuperseded: Bool = false, _ use: (Card, CardInput) -> Void = { _, _ in }) async throws {
+            let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: folder.appendingPathComponent("\(fixture).json")))
+            let card = try XCTUnwrap(Card(view: raw["view"])), input = CardInput()
+            use(card, input)
+            try await self.draw(name, widths: [720, 560, 360], accents: 1) {
+                CardView(
+                    card: card, input: input, isSuperseded: isSuperseded, abilities: CardAbilities(hasDaemonActions: true),
+                    copy: SharedCopy.fallback.card, image: { url in
+                        if let scene = await scenes.image(at: URL(string: url.scheme == "scene" ? url.absoluteString : "none:")!) { return scene }
+                        return Self.photo(url)
+                    }, perform: { _ in .accepted }
+                )
+            }
+        }
+        func courses(_ card: Card) -> [CardNode.Course] {
+            var courses: [CardNode.Course] = []
+            card.walk { if case .course(let course) = $0 { courses.append(course) } }
+            return courses
+        }
+        for file in try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        where file.hasPrefix("weather_") || file.hasPrefix("recipe_") {
+            try await draw(String(file.dropLast(5)), String(file.dropLast(5)))
+        }
+        for day in [2, 5] {
+            try await draw("weather_rain_week-day-\(day)", "weather_rain_week") { $1.choose(day, in: courses($0)[0], of: $0) }
+        }
+        try await draw("weather_days_and_hours-hour", "weather_days_and_hours") {
+            $1.setOpen("Hour by hour", true)
+            $1.choose(2, in: courses($0)[1], of: $0)
+        }
+        try await draw("weather_rain_week-superseded", "weather_rain_week", isSuperseded: true)
+        try await draw("recipe_negroni_photo-superseded", "recipe_negroni_photo", isSuperseded: true)
+        try await draw("recipe_pancakes-changed", "recipe_pancakes") { card, input in
+            card.walk { node in
+                if case .stepper = node { input.set(.level(11), of: node, in: card) }
+                if ["ingredient.1", "ingredient.5"].contains(node.name) { input.set(.tick(true), of: node, in: card) }
+            }
+        }
+    }
+
+    private static func photo(_ url: URL) -> NSImage? {
+        guard let place = ProcessInfo.processInfo.environment["HC_GALLERY_PHOTO"] else { return picture }
+        let own = URL(fileURLWithPath: place).appendingPathComponent(url.lastPathComponent)
+        guard let photo = (try? Data(contentsOf: own)).flatMap({ CardImageLoader.decode($0, as: .head) }) else { return picture }
+        return NSImage(cgImage: photo, size: .zero)
+    }
+
     func testDrawTheTurns() async throws {
         let copy = SharedCopy.fallback
         let notes = [
@@ -141,22 +194,26 @@ final class Gallery: XCTestCase {
         }
     }
 
-    private func draw(_ name: String, @ViewBuilder _ content: () -> some View) async throws {
+    private func draw(
+        _ name: String, widths: [CGFloat] = [720, 340], accents: Int = 3, @ViewBuilder _ content: @escaping () -> some View
+    ) async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let folder = environment["HC_GALLERY"] else { throw XCTSkip("set HC_GALLERY to a folder") }
         if let only = environment["HC_GALLERY_ONLY"], !only.split(separator: ",").contains(where: { $0 == name }) { return }
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         NSApplication.shared.setActivationPolicy(.prohibited)
-        for accent in Self.accents {
+        let colors = try CodeColors(data: Data(contentsOf: URL(fileURLWithPath: #filePath)
+            .appendingPathComponent("../../../../../assets/code.json").standardizedFileURL))
+        for accent in Self.accents.prefix(accents) {
             for isDark in [false, true] {
                 let page = HStack(alignment: .top, spacing: 24) {
-                    content().frame(width: 720)
-                    content().frame(width: 340)
+                    ForEach(widths, id: \.self) { content().frame(width: $0) }
                 }
                 .padding(24)
                 .background(isDark ? Color(red: 15 / 255, green: 10 / 255, blue: 9 / 255) : Color(red: 1, green: 252 / 255, blue: 240 / 255))
                 .cardAccent(isDark ? accent.dark : accent.light)
                 .environment(\.controlActiveState, .key)
+                .environment(\.codeColors, colors)
                 let png = try await picture(of: page, isDark: isDark)
                 try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(
                     "\(name)-\(isDark ? "dark" : "light")-\(accent.name).png"

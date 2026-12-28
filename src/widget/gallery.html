@@ -19,6 +19,7 @@
 "use strict";
 (function () {
   const data = JSON.parse(document.getElementById("gallery-data").textContent);
+  window.galleryScenes = data.scenes;
   const inScript = (text) => text.replace(/<(\/script|!--)/gi, "\\u003c$1");
   const escaped = (text) => text.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 
@@ -34,7 +35,8 @@
       log.push(["send", turnId, widgetId, name, values]);
       done(true);
     };
-    // The gallery loads nothing, so an image is a drawn one.
+    host.sceneUrl = (name) => window.parent.galleryScenes[name];
+    // The gallery loads nothing, so any other image is a drawn one.
     host.imageUrl = () => "data:image/svg+xml," + encodeURIComponent(
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 90" preserveAspectRatio="xMidYMid slice">' +
       '<rect width="160" height="90" fill="#7d93a8"/><circle cx="118" cy="26" r="11" fill="#f3e2b3"/>' +

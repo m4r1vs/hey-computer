@@ -22,7 +22,9 @@ use super::super::data::{self, Obj, join, line, named, para, some, told};
 use super::super::host::HostAction;
 use super::super::limits::{LABEL_CHARS, SUBTITLE_CHARS, TEXT_CHARS, TITLE_CHARS};
 use super::super::tree::{Action, CardState, Icon, Node, TextRole, Tone};
-use super::{Build, Item, button, icon_button, main_button, more, note, section, shown, status};
+use super::{
+    Build, Item, button, icon_button, list, main_button, more, note, section, shown, status,
+};
 
 const NUDGES: usize = 20;
 const TASKS: usize = 30;
@@ -143,7 +145,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
                 .map(|subtask| Item::titled(subtask.clone()).node())
                 .collect();
             rows.extend(more(listed.len().saturating_sub(SUBTASKS)));
-            item.children.push(Node::List { children: rows });
+            item.children.push(list(rows));
         }
         if !exact.0 {
             item.children.extend(inexact());
@@ -412,7 +414,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
             });
         }
         rows.extend(more(hidden));
-        children.push(Node::List { children: rows });
+        children.push(list(rows));
         children
     };
     if !nudge_rows.is_empty() {
@@ -420,9 +422,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
             counted("nudge", "replies", nudge_rows, hidden_nudges)
         } else {
             nudge_rows.extend(more(hidden_nudges));
-            vec![Node::List {
-                children: nudge_rows,
-            }]
+            vec![list(nudge_rows)]
         };
         build.push(section("Replies", children));
     }
@@ -446,9 +446,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
                 label: "check-ins".to_string(),
             });
         }
-        children.push(Node::List {
-            children: setup_rows,
-        });
+        children.push(list(setup_rows));
         build.push(section("Setup and check-ins", children));
     }
 

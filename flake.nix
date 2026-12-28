@@ -472,7 +472,7 @@
           )"
 
           APP_DIR="$out/Applications/Hey Computer.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/fonts" "$out/bin"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/fonts" "$APP_DIR/Contents/Resources/scenes" "$out/bin"
 
           cp "$BIN_DIR/HeyComputerViewer" "$APP_DIR/Contents/MacOS/Hey Computer"
           chmod +x "$APP_DIR/Contents/MacOS/Hey Computer"
@@ -480,10 +480,11 @@
 
           cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
-          for asset in viewer.css markdown.css markdown.js turn.json copy.json; do
+          for asset in viewer.css markdown.css markdown.js turn.json copy.json code.json; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
           cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"
+          cp assets/scenes/*.webp "$APP_DIR/Contents/Resources/scenes/"
 
           /usr/bin/codesign --force --deep --sign - \
             --identifier io.github.m4r1vs.hey-computer-viewer \

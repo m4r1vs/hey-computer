@@ -1,0 +1,19 @@
+{
+  "fg": { "light": "#100f0f", "dark": "#e6e5df" },
+  "comment": { "light": "#6f6e69", "dark": "#abaaa6", "italic": true },
+  "kw": { "light": "#ad8301", "dark": "#c48862" },
+  "decl": { "light": "#ad8301", "dark": "#c48862", "italic": true },
+  "num": { "light": "#ad8301", "dark": "#c48862" },
+  "op": { "light": "#8b7ec8", "dark": "#8170a5" },
+  "type": { "light": "#8b7ec8", "dark": "#8170a5" },
+  "prim": { "light": "#a272b6", "dark": "#a17aaa" },
+  "str": { "light": "#879a39", "dark": "#94a654" },
+  "fn": { "light": "#4385be", "dark": "#7baad2" },
+  "const": { "light": "#ce5d97", "dark": "#dd8eb6" },
+  "meta": { "light": "#24837b", "dark": "#75c3bc" },
+  "module": { "light": "#a02f6f", "dark": "#ac698c" },
+  "del": { "light": "#d14d41", "dark": "#b96d67" },
+  "title": { "light": "#ad8301", "dark": "#c48862", "bold": true },
+  "strong": { "light": "#ce5d97", "dark": "#dd8eb6", "bold": true },
+  "em": { "light": "#4385be", "dark": "#7baad2", "italic": true }
+}

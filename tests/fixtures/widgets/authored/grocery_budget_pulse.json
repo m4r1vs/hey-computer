@@ -65,7 +65,7 @@
           {
             "action": {
               "text": "Break down my October grocery spending by store.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "note",
             "label": "Show store breakdown",

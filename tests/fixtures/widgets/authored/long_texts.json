@@ -355,7 +355,7 @@
           {
             "action": {
               "text": "Reserve the seats",
-              "type": "prompt"
+              "type": "compose"
             },
             "label": "Reserve the seats and tell the two others when and where we meet",
             "name": "go",

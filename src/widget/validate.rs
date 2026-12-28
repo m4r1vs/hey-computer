@@ -16,7 +16,7 @@ use std::fmt;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::data::{line, para, unseen, unseen_reason};
+use super::data::{dense, line, para, unseen, unseen_reason};
 use super::limits::*;
 use super::tree::{Action, Aspect, Card, CardState, Icon, Node, TextRole, Tone};
 
@@ -69,7 +69,9 @@ impl fmt::Display for Rejection {
 
 impl std::error::Error for Rejection {}
 
-const ELEMENTS: &[(&str, &[&str])] = &[
+/// Every element with every field it takes. `super::reference` tells them to
+/// Computer.
+pub(super) const ELEMENTS: &[(&str, &[&str])] = &[
     ("section", &["title", "children"]),
     ("row", &["children"]),
     ("grid", &["children"]),
@@ -77,8 +79,7 @@ const ELEMENTS: &[(&str, &[&str])] = &[
     (
         "item",
         &[
-            "title", "subtitle", "meta", "icon", "tone", "url", "name", "checked", "action",
-            "children",
+            "title", "subtitle", "meta", "icon", "tone", "url", "name", "checked", "children",
         ],
     ),
     ("disclosure", &["title", "open", "children"]),
@@ -91,19 +92,19 @@ const ELEMENTS: &[(&str, &[&str])] = &[
     ("divider", &[]),
     ("count", &["of", "label"]),
     ("button", &["name", "label", "tone", "icon", "action"]),
-    ("toggle", &["name", "label", "checked", "action"]),
+    ("toggle", &["name", "label", "checked"]),
     (
         "slider",
-        &[
-            "name", "label", "min", "max", "step", "value", "unit", "action",
-        ],
+        &["name", "label", "min", "max", "step", "value", "unit"],
     ),
-    ("choice", &["name", "label", "value", "action", "children"]),
+    ("choice", &["name", "label", "value", "children"]),
     ("option", &["value", "label"]),
-    ("field", &["name", "label", "value", "action"]),
+    ("field", &["name", "label", "value"]),
 ];
 
-const AUTHORED_ACTIONS: &str = "prompt, compose, url and submit";
+/// What Computer is told of. `submit` is taken as well, for a call that guesses
+/// it: it reads as `compose` ([`super::sight`]).
+pub(super) const AUTHORED_ACTIONS: &str = "prompt, compose and url";
 
 /// The card that `data` describes, with `title` as its title, or what is
 /// wrong with it. `data` is `{"subtitle"?, "group"?, "children": [...]}`.
@@ -204,7 +205,7 @@ impl Check {
                 format!("\"{group}\" is the group of cards that Hey Computer builds itself; use another name"),
             );
         }
-        card.children = self.children(map, "", 1, false);
+        card.children = self.children(map, "", 1, "card");
         if card.children.is_empty() && self.problems.is_empty() {
             self.problem("", "needs \"children\": a list with at least one element");
         }
@@ -247,7 +248,7 @@ impl Check {
         map: &Map<String, Value>,
         path: &str,
         depth: usize,
-        in_choice: bool,
+        within: &str,
     ) -> Vec<Node> {
         let at = field(path, "children");
         let list = match map.get("children") {
@@ -273,14 +274,15 @@ impl Check {
             }
             self.nodes += 1;
             let at = format!("{at}[{i}]");
-            if let Some(node) = self.node(value, &at, depth, in_choice) {
+            if let Some(node) = self.node(value, &at, depth, within) {
                 out.push(node);
             }
         }
         out
     }
 
-    fn node(&mut self, value: &Value, path: &str, depth: usize, in_choice: bool) -> Option<Node> {
+    fn node(&mut self, value: &Value, path: &str, depth: usize, within: &str) -> Option<Node> {
+        let in_choice = within == "choice";
         let Some(map) = value.as_object() else {
             self.problem(
                 path,
@@ -290,6 +292,10 @@ impl Check {
         };
         let kind = match map.get("type") {
             Some(Value::String(kind)) => kind.as_str(),
+            // Computer leaves it out where only one element is meant, and is
+            // understood there: the quick model did so in three of four cards.
+            None if in_choice => "option",
+            None if matches!(within, "list" | "grid") && map.contains_key("title") => "item",
             _ => {
                 self.problem(path, format!("needs \"type\": one of {}", element_names()));
                 return None;
@@ -321,6 +327,12 @@ impl Check {
                 ("diff", "lines") => {
                     "\"lines\" is worked out for you; give \"before\" and \"after\"".to_string()
                 }
+                ("item", "action") => {
+                    "only a button has an \"action\"; for a link give the item \"url\", and what is ticked goes along with the next message by itself".to_string()
+                }
+                ("toggle" | "slider" | "choice" | "field", "action") => {
+                    "only a button has an \"action\"; leave it out, as what this holds goes along with the next message by itself".to_string()
+                }
                 _ if fields.is_empty() => {
                     format!("unknown field \"{key}\"; \"{kind}\" takes no fields")
                 }
@@ -343,21 +355,21 @@ impl Check {
         match kind {
             "section" => Node::Section {
                 title: self.string(map, path, "title", TITLE_CHARS, false),
-                children: self.children(map, path, depth + 1, false),
+                children: self.children(map, path, depth + 1, kind),
             },
             "row" => Node::Row {
-                children: self.children(map, path, depth + 1, false),
+                children: self.children(map, path, depth + 1, kind),
             },
             "grid" => Node::Grid {
-                children: self.children(map, path, depth + 1, false),
+                children: self.children(map, path, depth + 1, kind),
             },
             "list" => Node::List {
-                children: self.children(map, path, depth + 1, false),
+                numbered: false,
+                children: self.children(map, path, depth + 1, kind),
             },
             "item" => {
                 let name = self.name(map, path, false);
                 let checked = self.boolean(map, path, "checked");
-                let action = self.action(map, path);
                 match (&name, checked) {
                     (Some(_), None) => self.problem(
                         path,
@@ -366,10 +378,6 @@ impl Check {
                     (None, Some(_)) => self.problem(
                         path,
                         "\"checked\" needs a \"name\", so that the tick can be told apart",
-                    ),
-                    (None, None) if action.is_some() => self.problem(
-                        path,
-                        "an item's \"action\" runs when it is ticked: give it \"name\" and \"checked\", or use a button",
                     ),
                     _ => {}
                 }
@@ -387,8 +395,9 @@ impl Check {
                     url: self.url(map, path, false),
                     name,
                     checked,
-                    action,
-                    children: self.children(map, path, depth + 1, false),
+                    portion: None,
+                    action: None,
+                    children: self.children(map, path, depth + 1, kind),
                 }
             }
             "disclosure" => Node::Disclosure {
@@ -396,7 +405,7 @@ impl Check {
                     .string(map, path, "title", TITLE_CHARS, true)
                     .unwrap_or_default(),
                 open: self.boolean(map, path, "open").unwrap_or(false),
-                children: self.children(map, path, depth + 1, false),
+                children: self.children(map, path, depth + 1, kind),
             },
             "text" => Node::Text {
                 text: self.text(map, path, "text", TEXT_CHARS, true),
@@ -500,7 +509,7 @@ impl Check {
                     name,
                     label: self.label(map, path),
                     checked: self.boolean(map, path, "checked").unwrap_or(false),
-                    action: self.action(map, path),
+                    action: None,
                 }
             }
             "slider" => self.slider(map, path),
@@ -516,7 +525,7 @@ impl Check {
                 label: self.label(map, path),
                 // One line, as `check_values` wants it back.
                 value: self.string(map, path, "value", TEXT_CHARS, false),
-                action: self.action(map, path),
+                action: None,
             },
             // `ELEMENTS` has no other name.
             _ => Node::Unknown {
@@ -558,12 +567,12 @@ impl Check {
             step: u32::try_from(step).unwrap_or(1),
             value: i32::try_from(value).unwrap_or(0),
             unit: self.string(map, path, "unit", LABEL_CHARS, false),
-            action: self.action(map, path),
+            action: None,
         }
     }
 
     fn choice(&mut self, map: &Map<String, Value>, path: &str, depth: usize) -> Node {
-        let children = self.children(map, path, depth + 1, true);
+        let children = self.children(map, path, depth + 1, "choice");
         let value = self.string(map, path, "value", LABEL_CHARS, false);
         let mut seen = BTreeSet::new();
         for child in &children {
@@ -599,7 +608,7 @@ impl Check {
             name: self.name(map, path, true).unwrap_or_default(),
             label: self.label(map, path),
             value,
-            action: self.action(map, path),
+            action: None,
             children,
         }
     }
@@ -915,7 +924,19 @@ impl Check {
                 url: self.url(action, &at, true).unwrap_or_default(),
             },
             _ => {
-                let text = self.text(action, &at, "text", TEXT_CHARS, true);
+                let text = dense(&self.text(action, &at, "text", usize::MAX, true));
+                let chars = text.chars().count();
+                if chars > AUTHORED_ACTION_CHARS {
+                    let reason = too_long(chars, AUTHORED_ACTION_CHARS);
+                    self.problem(&field(&at, "text"), reason);
+                }
+                let lines = text.lines().count();
+                if lines > AUTHORED_ACTION_LINES {
+                    let reason = format!(
+                        "{lines} lines, empty ones included; at most {AUTHORED_ACTION_LINES}"
+                    );
+                    self.problem(&field(&at, "text"), reason);
+                }
                 match kind {
                     "prompt" => Action::Prompt { text },
                     "submit" => Action::Submit { text },
@@ -967,6 +988,9 @@ fn unknown_element(kind: &str) -> String {
         "separator" | "hr" | "rule" => "use \"divider\"",
         "meter" | "gauge" => "use \"progress\"",
         "img" | "picture" => "use \"image\"",
+        "cover" | "course" | "split" | "stepper" => {
+            "only the kinds \"weather\" and \"recipe\" make it: call show_widget with one of them as \"kind\", and with its data"
+        }
         _ => "",
     };
     let kind = line(kind, 40);

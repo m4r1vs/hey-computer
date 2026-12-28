@@ -127,7 +127,7 @@
             {
               "action": {
                 "text": "Apply these living room lighting, climate, and audio settings.",
-                "type": "submit"
+                "type": "compose"
               },
               "icon": "check",
               "label": "Apply setup",
@@ -290,7 +290,7 @@
           {
             "action": {
               "text": "Apply these living room lighting, climate, and audio settings.",
-              "type": "submit"
+              "type": "compose"
             },
             "icon": "check",
             "label": "Apply setup",
@@ -301,7 +301,7 @@
           {
             "action": {
               "text": "Turn off all lights and audio in the living room.",
-              "type": "prompt"
+              "type": "compose"
             },
             "icon": "light",
             "label": "Turn room off",

@@ -1,9 +1,10 @@
 import AppKit
 import ImageIO
+import ViewerShared
 
 /// Loads the pictures of cards. Their addresses come from a model that reads
 /// untrusted text, so this takes only https, also after a redirect, sends no cookies
-/// and keeps none, and stops at `maxBytes`.
+/// and keeps none, and stops at `maxBytes`. The scenes are files of the app.
 @MainActor
 public final class CardImageLoader {
     nonisolated static let maxBytes = 8 * 1024 * 1024
@@ -14,28 +15,35 @@ public final class CardImageLoader {
 
     private let session: URLSession
     private let cache = NSCache<NSString, NSImage>()
+    private let scene: @MainActor (CardScene) -> URL?
     private var loading: [NSString: Task<NSImage?, Never>] = [:]
 
-    public convenience init() {
+    /// `scene` finds the file of one.
+    public convenience init(scene: @escaping @MainActor (CardScene) -> URL? = { _ in nil }) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
+        // The one above begins again with every byte.
+        configuration.timeoutIntervalForResource = 30
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
-        self.init(configuration)
+        self.init(configuration, scene: scene)
     }
 
-    init(_ configuration: URLSessionConfiguration) {
+    init(_ configuration: URLSessionConfiguration, scene: @escaping @MainActor (CardScene) -> URL? = { _ in nil }) {
+        self.scene = scene
         session = URLSession(configuration: configuration, delegate: OnlyHTTPS(), delegateQueue: nil)
         cache.totalCostLimit = Self.maxCache
     }
 
     public func image(at url: URL) async -> NSImage? {
-        guard url.scheme?.lowercased() == "https" else { return nil }
+        let file = CardScene(address: url.absoluteString).flatMap(scene)
+        guard file != nil || url.scheme?.lowercased() == "https" else { return nil }
         let size = PictureSize.wanted, key = size.key(url)
         if let image = cache.object(forKey: key) { return image }
         // A card that is scrolled away and back asks again.
         let task = loading[key] ?? Task { [session, cache] in
-            guard let picture = try? await Self.load(url, as: size, with: session) else { return nil }
+            let loaded = if let file { await Self.read(file, as: size) } else { try? await Self.load(url, as: size, with: session) }
+            guard let picture = loaded else { return nil }
             let image = NSImage(cgImage: picture, size: .zero)
             cache.setObject(image, forKey: key, cost: picture.bytesPerRow * picture.height)
             return image
@@ -58,6 +66,10 @@ public final class CardImageLoader {
             if data.count > maxBytes { return nil }
         }
         return decode(data, as: size)
+    }
+
+    nonisolated private static func read(_ file: URL, as size: PictureSize) async -> CGImage? {
+        (try? Data(contentsOf: file)).flatMap { decode($0, as: size) }
     }
 
     nonisolated static func decode(_ data: Data, as size: PictureSize) -> CGImage? {

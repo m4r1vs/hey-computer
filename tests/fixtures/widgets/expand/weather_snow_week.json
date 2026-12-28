@@ -1,0 +1,456 @@
+{
+  "about": "A week far below zero. Nothing is said about the date of now, so the label says which day is today.",
+  "host": {},
+  "input": {
+    "data": {
+      "days": [
+        {
+          "date": "2027-01-12",
+          "gust": 24,
+          "label": "Heute",
+          "max": -1.8,
+          "min": -6.1,
+          "rain": 8.4,
+          "sky": "snow",
+          "sunrise": "8:01",
+          "sunset": "16:42",
+          "text": "Dichter Schneefall",
+          "wind": 12
+        },
+        {
+          "date": "2027-01-13",
+          "gust": 19,
+          "max": -4.2,
+          "min": -8.9,
+          "rain": 5.6,
+          "sky": "snow",
+          "sunrise": "8:00",
+          "sunset": "16:43",
+          "text": "Noch einmal zehn Zentimeter",
+          "wind": 9
+        },
+        {
+          "date": "2027-01-14",
+          "gust": 12,
+          "max": -5.5,
+          "min": -13.4,
+          "rain": 0,
+          "sky": "partly",
+          "sunrise": "8:00",
+          "sunset": "16:45",
+          "text": "Kalt und klar über dem Schnee",
+          "wind": 6
+        },
+        {
+          "date": "2027-01-15",
+          "gust": 10,
+          "max": -4.1,
+          "min": -14.8,
+          "rain": 0,
+          "sky": "sun",
+          "sunrise": "7:59",
+          "sunset": "16:46",
+          "text": "Blauer Himmel, strenger Frost",
+          "wind": 5
+        },
+        {
+          "date": "2027-01-16",
+          "gust": 23,
+          "max": -1.0,
+          "min": -9.7,
+          "rain": 0,
+          "sky": "partly",
+          "sunrise": "7:58",
+          "sunset": "16:47",
+          "text": "Etwas milder",
+          "wind": 11
+        },
+        {
+          "date": "2027-01-17",
+          "gust": 9,
+          "max": 0.4,
+          "min": -3.2,
+          "rain": 0.3,
+          "sky": "fog",
+          "sunrise": "7:57",
+          "sunset": "16:49",
+          "text": "Nebel im Tal, oben Sonne",
+          "wind": 4
+        },
+        {
+          "date": "2027-01-18",
+          "gust": 41,
+          "max": 2.6,
+          "min": -0.8,
+          "rain": 4.7,
+          "sky": "sleet",
+          "sunrise": "7:57",
+          "sunset": "16:50",
+          "text": "Tauwetter",
+          "wind": 18
+        }
+      ],
+      "facts": [
+        {
+          "label": "Schneehöhe",
+          "unit": "cm",
+          "value": 42
+        }
+      ],
+      "lang": "de",
+      "now": {
+        "feels": -9,
+        "gust": 24,
+        "note": "15 bis 20 cm Neuschnee",
+        "sky": "snow",
+        "sunrise": "8:01",
+        "sunset": "16:42",
+        "temp": -4.2,
+        "text": "Es schneit bis morgen früh",
+        "time": "9:10",
+        "wind": 12
+      },
+      "place": "Garmisch-Partenkirchen"
+    },
+    "kind": "weather",
+    "title": "Wetter in Garmisch-Partenkirchen"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "−4° · Es schneit bis morgen früh",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "15 bis 20 cm Neuschnee",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "−9 °C",
+                "title": "Gefühlt",
+                "type": "item"
+              },
+              {
+                "meta": "12 / 24 km/h",
+                "title": "Wind und Böen",
+                "type": "item"
+              },
+              {
+                "meta": "8:01–16:42",
+                "title": "Sonne",
+                "type": "item"
+              },
+              {
+                "meta": "42 cm",
+                "title": "Schneehöhe",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "−4°",
+        "figures": [
+          {
+            "label": "Gefühlt",
+            "unit": "°C",
+            "value": "−9"
+          },
+          {
+            "label": "Wind und Böen",
+            "unit": "km/h",
+            "value": "12 / 24"
+          },
+          {
+            "label": "Sonne",
+            "value": "8:01–16:42"
+          },
+          {
+            "label": "Schneehöhe",
+            "unit": "cm",
+            "value": "42"
+          }
+        ],
+        "note": "15 bis 20 cm Neuschnee",
+        "over": "Garmisch-Partenkirchen",
+        "over_note": "Jetzt, 9:10 Uhr",
+        "scene": "snow",
+        "title": "Es schneit bis morgen früh",
+        "type": "cover"
+      },
+      {
+        "amount_label": "Niederschlag in mm",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "−6,1° bis −1,8°",
+                "subtitle": "Dichter Schneefall · Niederschlag 8,4 mm · Wind und Böen 12 / 24 km/h · Sonne 8:01–16:42",
+                "title": "Heute",
+                "type": "item"
+              },
+              {
+                "meta": "−8,9° bis −4,2°",
+                "subtitle": "Noch einmal zehn Zentimeter · Niederschlag 5,6 mm · Wind und Böen 9 / 19 km/h · Sonne 8:00–16:43",
+                "title": "Mi",
+                "type": "item"
+              },
+              {
+                "meta": "−13,4° bis −5,5°",
+                "subtitle": "Kalt und klar über dem Schnee · Regen 0 mm · Wind und Böen 6 / 12 km/h · Sonne 8:00–16:45",
+                "title": "Do",
+                "type": "item"
+              },
+              {
+                "meta": "−14,8° bis −4,1°",
+                "subtitle": "Blauer Himmel, strenger Frost · Regen 0 mm · Wind und Böen 5 / 10 km/h · Sonne 7:59–16:46",
+                "title": "Fr",
+                "type": "item"
+              },
+              {
+                "meta": "−9,7° bis −1°",
+                "subtitle": "Etwas milder · Regen 0 mm · Wind und Böen 11 / 23 km/h · Sonne 7:58–16:47",
+                "title": "Sa",
+                "type": "item"
+              },
+              {
+                "meta": "−3,2° bis 0,4°",
+                "subtitle": "Nebel im Tal, oben Sonne · Regen 0,3 mm · Wind und Böen 4 / 9 km/h · Sonne 7:57–16:49",
+                "title": "So",
+                "type": "item"
+              },
+              {
+                "meta": "−0,8° bis 2,6°",
+                "subtitle": "Tauwetter · Niederschlag 4,7 mm · Wind und Böen 18 / 41 km/h · Sonne 7:57–16:50",
+                "title": "Mo",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Böen in km/h",
+        "points": [
+          {
+            "amount": 840,
+            "amount_text": "8,4",
+            "extra": "24",
+            "high": -2,
+            "label": "Heute",
+            "low": -6,
+            "sky": "snow"
+          },
+          {
+            "amount": 560,
+            "amount_text": "5,6",
+            "cover": {
+              "figure": "−4°",
+              "figures": [
+                {
+                  "label": "Niederschlag",
+                  "unit": "mm",
+                  "value": "5,6"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "9 / 19"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:00–16:43"
+                }
+              ],
+              "note": "Tiefstwert −8,9°",
+              "over": "Garmisch-Partenkirchen",
+              "over_note": "Mittwoch, 13. Januar",
+              "scene": "snow",
+              "title": "Noch einmal zehn Zentimeter"
+            },
+            "extra": "19",
+            "high": -4,
+            "label": "Mi",
+            "low": -9,
+            "sky": "snow"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "−6°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "6 / 12"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "8:00–16:45"
+                }
+              ],
+              "note": "Tiefstwert −13,4°",
+              "over": "Garmisch-Partenkirchen",
+              "over_note": "Donnerstag, 14. Januar",
+              "scene": "partly",
+              "title": "Kalt und klar über dem Schnee"
+            },
+            "extra": "12",
+            "high": -6,
+            "label": "Do",
+            "low": -13,
+            "sky": "partly"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "−4°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "5 / 10"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:59–16:46"
+                }
+              ],
+              "note": "Tiefstwert −14,8°",
+              "over": "Garmisch-Partenkirchen",
+              "over_note": "Freitag, 15. Januar",
+              "scene": "sun",
+              "title": "Blauer Himmel, strenger Frost"
+            },
+            "extra": "10",
+            "high": -4,
+            "label": "Fr",
+            "low": -15,
+            "sky": "sun"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "−1°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "11 / 23"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:58–16:47"
+                }
+              ],
+              "note": "Tiefstwert −9,7°",
+              "over": "Garmisch-Partenkirchen",
+              "over_note": "Samstag, 16. Januar",
+              "scene": "partly",
+              "title": "Etwas milder"
+            },
+            "extra": "23",
+            "high": -1,
+            "label": "Sa",
+            "low": -10,
+            "sky": "partly"
+          },
+          {
+            "amount": 30,
+            "amount_text": "0,3",
+            "cover": {
+              "figure": "0°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "0,3"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "4 / 9"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:57–16:49"
+                }
+              ],
+              "note": "Tiefstwert −3,2°",
+              "over": "Garmisch-Partenkirchen",
+              "over_note": "Sonntag, 17. Januar",
+              "scene": "fog",
+              "title": "Nebel im Tal, oben Sonne"
+            },
+            "extra": "9",
+            "high": 0,
+            "label": "So",
+            "low": -3,
+            "sky": "fog"
+          },
+          {
+            "amount": 470,
+            "amount_text": "4,7",
+            "cover": {
+              "figure": "3°",
+              "figures": [
+                {
+                  "label": "Niederschlag",
+                  "unit": "mm",
+                  "value": "4,7"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "18 / 41"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:57–16:50"
+                }
+              ],
+              "note": "Tiefstwert −0,8°",
+              "over": "Garmisch-Partenkirchen",
+              "over_note": "Montag, 18. Januar",
+              "scene": "snow",
+              "title": "Tauwetter"
+            },
+            "extra": "41",
+            "high": 3,
+            "label": "Mo",
+            "low": -1,
+            "sky": "sleet"
+          }
+        ],
+        "type": "course"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Jetzt, 9:10 Uhr",
+    "title": "Wetter in Garmisch-Partenkirchen"
+  }
+}

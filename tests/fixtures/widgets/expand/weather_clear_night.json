@@ -1,0 +1,581 @@
+{
+  "about": "A clear night that goes below zero and ends in the morning. Most hours have no words of their own and get those of their sky.",
+  "host": {},
+  "input": {
+    "data": {
+      "facts": [
+        {
+          "label": "Mond",
+          "unit": "% voll",
+          "value": "12"
+        }
+      ],
+      "hours": [
+        {
+          "gust": 8,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 3.1,
+          "time": "23:00",
+          "wind": 4
+        },
+        {
+          "gust": 7,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 1.8,
+          "time": "00:00",
+          "wind": 3
+        },
+        {
+          "gust": 7,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 0.7,
+          "time": "01:00",
+          "wind": 3
+        },
+        {
+          "gust": 6,
+          "rain": 0,
+          "sky": "sun",
+          "temp": -0.2,
+          "text": "Es wird frostig",
+          "time": "02:00",
+          "wind": 3
+        },
+        {
+          "gust": 5,
+          "rain": 0,
+          "sky": "sun",
+          "temp": -0.9,
+          "text": "Leichter Frost",
+          "time": "03:00",
+          "wind": 2
+        },
+        {
+          "gust": 5,
+          "rain": 0,
+          "sky": "sun",
+          "temp": -1.4,
+          "text": "Leichter Frost",
+          "time": "04:00",
+          "wind": 2
+        },
+        {
+          "gust": 5,
+          "rain": 0,
+          "sky": "sun",
+          "temp": -1.8,
+          "text": "Am kältesten",
+          "time": "05:00",
+          "wind": 2
+        },
+        {
+          "gust": 6,
+          "rain": 0,
+          "sky": "partly",
+          "temp": -1.6,
+          "text": "Erste Wolken",
+          "time": "06:00",
+          "wind": 3
+        },
+        {
+          "gust": 9,
+          "rain": 0,
+          "sky": "partly",
+          "temp": -0.6,
+          "text": "Sonnenaufgang um 7:22",
+          "time": "07:00",
+          "wind": 4
+        },
+        {
+          "gust": 12,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 1.5,
+          "text": "Freundlich",
+          "time": "08:00",
+          "wind": 6
+        },
+        {
+          "gust": 14,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 4.2,
+          "time": "09:00",
+          "wind": 7
+        },
+        {
+          "gust": 16,
+          "rain": 0,
+          "sky": "sun",
+          "temp": 7.0,
+          "time": "10:00",
+          "wind": 8
+        }
+      ],
+      "lang": "de",
+      "now": {
+        "humidity": 71,
+        "note": "Bis −2° um 5 Uhr",
+        "sky": "sun",
+        "sunrise": "7:22",
+        "sunset": "17:48",
+        "temp": 3.1,
+        "text": "Sternenklar, gegen Morgen Frost",
+        "time": "23:10",
+        "wind": 4
+      },
+      "place": "Lüneburg"
+    },
+    "kind": "weather",
+    "title": "Wetter in Lüneburg"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "3° · Sternenklar, gegen Morgen Frost",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Bis −2° um 5 Uhr",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "4 km/h",
+                "title": "Wind",
+                "type": "item"
+              },
+              {
+                "meta": "71 %",
+                "title": "Luftfeuchte",
+                "type": "item"
+              },
+              {
+                "meta": "7:22–17:48",
+                "title": "Sonne",
+                "type": "item"
+              },
+              {
+                "meta": "12 % voll",
+                "title": "Mond",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "3°",
+        "figures": [
+          {
+            "label": "Wind",
+            "unit": "km/h",
+            "value": "4"
+          },
+          {
+            "label": "Luftfeuchte",
+            "unit": "%",
+            "value": "71"
+          },
+          {
+            "label": "Sonne",
+            "value": "7:22–17:48"
+          },
+          {
+            "label": "Mond",
+            "unit": "% voll",
+            "value": "12"
+          }
+        ],
+        "note": "Bis −2° um 5 Uhr",
+        "over": "Lüneburg",
+        "over_note": "Jetzt, 23:10 Uhr",
+        "scene": "night",
+        "title": "Sternenklar, gegen Morgen Frost",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "3,1°",
+                "subtitle": "Klar · Wind und Böen 4 / 8 km/h",
+                "title": "Jetzt",
+                "type": "item"
+              },
+              {
+                "meta": "1,8°",
+                "subtitle": "Klar · Wind und Böen 3 / 7 km/h",
+                "title": "0",
+                "type": "item"
+              },
+              {
+                "meta": "0,7°",
+                "subtitle": "Klar · Wind und Böen 3 / 7 km/h",
+                "title": "1",
+                "type": "item"
+              },
+              {
+                "meta": "−0,2°",
+                "subtitle": "Es wird frostig · Wind und Böen 3 / 6 km/h",
+                "title": "2",
+                "type": "item"
+              },
+              {
+                "meta": "−0,9°",
+                "subtitle": "Leichter Frost · Wind und Böen 2 / 5 km/h",
+                "title": "3",
+                "type": "item"
+              },
+              {
+                "meta": "−1,4°",
+                "subtitle": "Leichter Frost · Wind und Böen 2 / 5 km/h",
+                "title": "4",
+                "type": "item"
+              },
+              {
+                "meta": "−1,8°",
+                "subtitle": "Am kältesten · Wind und Böen 2 / 5 km/h",
+                "title": "5",
+                "type": "item"
+              },
+              {
+                "meta": "−1,6°",
+                "subtitle": "Erste Wolken · Wind und Böen 3 / 6 km/h",
+                "title": "6",
+                "type": "item"
+              },
+              {
+                "meta": "−0,6°",
+                "subtitle": "Sonnenaufgang um 7:22 · Wind und Böen 4 / 9 km/h",
+                "title": "7",
+                "type": "item"
+              },
+              {
+                "meta": "1,5°",
+                "subtitle": "Freundlich · Wind und Böen 6 / 12 km/h",
+                "title": "8",
+                "type": "item"
+              },
+              {
+                "meta": "4,2°",
+                "subtitle": "Sonnig · Wind und Böen 7 / 14 km/h",
+                "title": "9",
+                "type": "item"
+              },
+              {
+                "meta": "7°",
+                "subtitle": "Sonnig · Wind und Böen 8 / 16 km/h",
+                "title": "10",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          },
+          {
+            "role": "note",
+            "text": "Kein Regen",
+            "type": "text"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Böen in km/h",
+        "points": [
+          {
+            "extra": "8",
+            "high": 3,
+            "label": "Jetzt",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "2°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "3 / 7"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 0 Uhr",
+              "scene": "night",
+              "title": "Klar"
+            },
+            "extra": "7",
+            "high": 2,
+            "label": "0",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "1°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "3 / 7"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 1 Uhr",
+              "scene": "night",
+              "title": "Klar"
+            },
+            "extra": "7",
+            "high": 1,
+            "label": "1",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "0°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "3 / 6"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 2 Uhr",
+              "scene": "night",
+              "title": "Es wird frostig"
+            },
+            "extra": "6",
+            "high": 0,
+            "label": "2",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "−1°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "2 / 5"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 3 Uhr",
+              "scene": "night",
+              "title": "Leichter Frost"
+            },
+            "extra": "5",
+            "high": -1,
+            "label": "3",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "−1°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "2 / 5"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 4 Uhr",
+              "scene": "night",
+              "title": "Leichter Frost"
+            },
+            "extra": "5",
+            "high": -1,
+            "label": "4",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "−2°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "2 / 5"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 5 Uhr",
+              "scene": "night",
+              "title": "Am kältesten"
+            },
+            "extra": "5",
+            "high": -2,
+            "label": "5",
+            "sky": "night"
+          },
+          {
+            "cover": {
+              "figure": "−2°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "3 / 6"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 6 Uhr",
+              "scene": "night_cloud",
+              "title": "Erste Wolken"
+            },
+            "extra": "6",
+            "high": -2,
+            "label": "6",
+            "sky": "partly_night"
+          },
+          {
+            "cover": {
+              "figure": "−1°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "4 / 9"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 7 Uhr",
+              "scene": "dusk",
+              "title": "Sonnenaufgang um 7:22"
+            },
+            "extra": "9",
+            "high": -1,
+            "label": "7",
+            "sky": "partly"
+          },
+          {
+            "cover": {
+              "figure": "2°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "6 / 12"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 8 Uhr",
+              "scene": "partly",
+              "title": "Freundlich"
+            },
+            "extra": "12",
+            "high": 2,
+            "label": "8",
+            "sky": "partly"
+          },
+          {
+            "cover": {
+              "figure": "4°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "7 / 14"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 9 Uhr",
+              "scene": "sun",
+              "title": "Sonnig"
+            },
+            "extra": "14",
+            "high": 4,
+            "label": "9",
+            "sky": "sun"
+          },
+          {
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm/h",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "8 / 16"
+                }
+              ],
+              "over": "Lüneburg",
+              "over_note": "Um 10 Uhr",
+              "scene": "sun",
+              "title": "Sonnig"
+            },
+            "extra": "16",
+            "high": 7,
+            "label": "10",
+            "sky": "sun"
+          }
+        ],
+        "type": "course"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Jetzt, 23:10 Uhr",
+    "title": "Wetter in Lüneburg"
+  }
+}

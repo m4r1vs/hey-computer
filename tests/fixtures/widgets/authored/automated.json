@@ -1,15 +1,11 @@
 {
-  "about": "A tree from a scheduled turn. Nothing in it sends by itself: a prompt and a submit only fill the composer, also the prompt on an item, and what the inputs hold does not go along. Links are as they were.",
+  "about": "A tree from a scheduled turn. Nothing in it sends by itself: a prompt only fills the composer, whatever its label says, as a submit does in any card. Links are as they were.",
   "host": {},
   "input": {
     "automated": true,
     "data": {
       "children": [
         {
-          "action": {
-            "text": "Show me last night's backup log.",
-            "type": "prompt"
-          },
           "checked": false,
           "name": "seen.0",
           "title": "Backup ran",
@@ -64,10 +60,6 @@
   "view": {
     "children": [
       {
-        "action": {
-          "text": "Show me last night's backup log.",
-          "type": "compose"
-        },
         "checked": false,
         "name": "seen.0",
         "title": "Backup ran",
@@ -103,7 +95,7 @@
               "type": "url",
               "url": "https://status.example.org/"
             },
-            "label": "Status page",
+            "label": "Status page · status.example.org",
             "name": "status",
             "type": "button"
           }

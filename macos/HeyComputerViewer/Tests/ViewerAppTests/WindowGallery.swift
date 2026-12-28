@@ -96,7 +96,7 @@ final class WindowGallery: XCTestCase {
         return CardView(
             card: try XCTUnwrap(Card(view: raw["view"])), input: CardInput(), isSuperseded: false,
             abilities: CardAbilities(hasDaemonActions: true), copy: SharedCopy.fallback.card, perform: { _ in .accepted }
-        )
+        ).environment(\.codeColors, AssetResolver.codeColors(bootAssetsDir: nil))
     }
 
     private static func state(_ palette: URL, _ tab: SidebarTab) -> AppState {

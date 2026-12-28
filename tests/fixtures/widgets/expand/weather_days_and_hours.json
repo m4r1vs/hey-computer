@@ -1,0 +1,391 @@
+{
+  "about": "In English, with days and hours: the hours are folded away. Nothing is said about now, so the cover is about the first day, which is marked, and no point is called today.",
+  "host": {},
+  "input": {
+    "data": {
+      "days": [
+        {
+          "date": "2027-04-09",
+          "gust": 34,
+          "max": 17.6,
+          "min": 9.4,
+          "rain": 0.5,
+          "sky": "partly"
+        },
+        {
+          "date": "2027-04-10",
+          "gust": 52,
+          "max": 15.2,
+          "min": 11,
+          "rain": 12.4,
+          "sky": "rain"
+        },
+        {
+          "date": "2027-04-11",
+          "gust": 22,
+          "max": 19.1,
+          "min": 8.8,
+          "rain": 0,
+          "sky": "sun"
+        }
+      ],
+      "hours": [
+        {
+          "gust": 28,
+          "rain": 0,
+          "sky": "partly",
+          "temp": 15.1,
+          "time": "2027-04-09T12:00"
+        },
+        {
+          "gust": 34,
+          "rain": 0.5,
+          "sky": "partly",
+          "temp": 17.6,
+          "time": "2027-04-09T15:00"
+        },
+        {
+          "gust": 30,
+          "rain": 0,
+          "sky": "cloud",
+          "temp": 15.8,
+          "time": "2027-04-09T18:00"
+        },
+        {
+          "gust": 21,
+          "rain": 0,
+          "sky": "cloud",
+          "temp": 12.9,
+          "time": "2027-04-09T21:00"
+        }
+      ],
+      "lang": "en",
+      "place": "Porto",
+      "source": "Weather Service",
+      "url": "https://weather.example.org/porto"
+    },
+    "kind": "weather",
+    "title": "Weather in Porto"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "18° · Partly cloudy",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Low 9.4°",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "0.5 mm",
+                "title": "Rain",
+                "type": "item"
+              },
+              {
+                "meta": "34 km/h",
+                "title": "Gusts",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "18°",
+        "figures": [
+          {
+            "label": "Rain",
+            "unit": "mm",
+            "value": "0.5"
+          },
+          {
+            "label": "Gusts",
+            "unit": "km/h",
+            "value": "34"
+          }
+        ],
+        "note": "Low 9.4°",
+        "over": "Porto",
+        "over_note": "Friday, 9 April",
+        "scene": "partly",
+        "title": "Partly cloudy",
+        "type": "cover"
+      },
+      {
+        "amount_label": "Rain in mm",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "9.4° to 17.6°",
+                "subtitle": "Partly cloudy · Rain 0.5 mm · Gusts 34 km/h",
+                "title": "Fri",
+                "type": "item"
+              },
+              {
+                "meta": "11° to 15.2°",
+                "subtitle": "Rain · Rain 12.4 mm · Gusts 52 km/h",
+                "title": "Sat",
+                "type": "item"
+              },
+              {
+                "meta": "8.8° to 19.1°",
+                "subtitle": "Sunny · Rain 0 mm · Gusts 22 km/h",
+                "title": "Sun",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Gusts in km/h",
+        "points": [
+          {
+            "amount": 40,
+            "amount_text": "0.5",
+            "extra": "34",
+            "high": 18,
+            "label": "Fri",
+            "low": 9,
+            "sky": "partly"
+          },
+          {
+            "amount": 1000,
+            "amount_text": "12.4",
+            "cover": {
+              "figure": "15°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm",
+                  "value": "12.4"
+                },
+                {
+                  "label": "Gusts",
+                  "unit": "km/h",
+                  "value": "52"
+                }
+              ],
+              "note": "Low 11°",
+              "over": "Porto",
+              "over_note": "Saturday, 10 April",
+              "scene": "rain",
+              "title": "Rain"
+            },
+            "extra": "52",
+            "high": 15,
+            "label": "Sat",
+            "low": 11,
+            "sky": "rain"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "19°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm",
+                  "value": "0"
+                },
+                {
+                  "label": "Gusts",
+                  "unit": "km/h",
+                  "value": "22"
+                }
+              ],
+              "note": "Low 8.8°",
+              "over": "Porto",
+              "over_note": "Sunday, 11 April",
+              "scene": "sun",
+              "title": "Sunny"
+            },
+            "extra": "22",
+            "high": 19,
+            "label": "Sun",
+            "low": 9,
+            "sky": "sun"
+          }
+        ],
+        "type": "course"
+      },
+      {
+        "children": [
+          {
+            "amount_label": "Rain in mm per hour",
+            "children": [
+              {
+                "children": [
+                  {
+                    "meta": "15.1°",
+                    "subtitle": "Partly cloudy · Gusts 28 km/h",
+                    "title": "12",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "17.6°",
+                    "subtitle": "Partly cloudy · Rain 0.5 mm/h · Gusts 34 km/h",
+                    "title": "15",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "15.8°",
+                    "subtitle": "Cloudy · Gusts 30 km/h",
+                    "title": "18",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "12.9°",
+                    "subtitle": "Cloudy · Gusts 21 km/h",
+                    "title": "21",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              }
+            ],
+            "extra_label": "Gusts in km/h",
+            "points": [
+              {
+                "amount": 0,
+                "amount_text": "0",
+                "cover": {
+                  "figure": "15°",
+                  "figures": [
+                    {
+                      "label": "Rain",
+                      "unit": "mm/h",
+                      "value": "0"
+                    },
+                    {
+                      "label": "Gusts",
+                      "unit": "km/h",
+                      "value": "28"
+                    }
+                  ],
+                  "over": "Porto",
+                  "over_note": "Friday, 12:00",
+                  "scene": "partly",
+                  "title": "Partly cloudy"
+                },
+                "extra": "28",
+                "high": 15,
+                "label": "12",
+                "sky": "partly"
+              },
+              {
+                "amount": 125,
+                "amount_text": "0.5",
+                "cover": {
+                  "figure": "18°",
+                  "figures": [
+                    {
+                      "label": "Rain",
+                      "unit": "mm/h",
+                      "value": "0.5"
+                    },
+                    {
+                      "label": "Gusts",
+                      "unit": "km/h",
+                      "value": "34"
+                    }
+                  ],
+                  "over": "Porto",
+                  "over_note": "Friday, 15:00",
+                  "scene": "partly",
+                  "title": "Partly cloudy"
+                },
+                "extra": "34",
+                "high": 18,
+                "label": "15",
+                "sky": "partly"
+              },
+              {
+                "amount": 0,
+                "amount_text": "0",
+                "cover": {
+                  "figure": "16°",
+                  "figures": [
+                    {
+                      "label": "Rain",
+                      "unit": "mm/h",
+                      "value": "0"
+                    },
+                    {
+                      "label": "Gusts",
+                      "unit": "km/h",
+                      "value": "30"
+                    }
+                  ],
+                  "over": "Porto",
+                  "over_note": "Friday, 18:00",
+                  "scene": "cloud",
+                  "title": "Cloudy"
+                },
+                "extra": "30",
+                "high": 16,
+                "label": "18",
+                "sky": "cloud"
+              },
+              {
+                "amount": 0,
+                "amount_text": "0",
+                "cover": {
+                  "figure": "13°",
+                  "figures": [
+                    {
+                      "label": "Rain",
+                      "unit": "mm/h",
+                      "value": "0"
+                    },
+                    {
+                      "label": "Gusts",
+                      "unit": "km/h",
+                      "value": "21"
+                    }
+                  ],
+                  "over": "Porto",
+                  "over_note": "Friday, 21:00",
+                  "scene": "night_cloud",
+                  "title": "Cloudy"
+                },
+                "extra": "21",
+                "high": 13,
+                "label": "21",
+                "sky": "cloud"
+              }
+            ],
+            "type": "course"
+          }
+        ],
+        "title": "Hour by hour",
+        "type": "disclosure"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://weather.example.org/porto"
+            },
+            "label": "Weather Service · weather.example.org",
+            "name": "page",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Friday, 9 April",
+    "title": "Weather in Porto"
+  }
+}

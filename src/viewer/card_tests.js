@@ -39,6 +39,8 @@ function runCardTests(fixtures) {
   function use(root, name, value) {
     const input = controls(root, name).find((n) => n.type !== "radio" || n.value === value);
     if (!input || input.disabled || input.has("hc-value")) return false;
+    // A page holds it there.
+    if (input.type === "range" && (value < Number(input.min) || value > Number(input.max))) return false;
     if (input.tagName === "select") {
       input.value = value;
       input.fire("change");
@@ -77,6 +79,7 @@ function runCardTests(fixtures) {
           const value = values[n.name];
           const option = (n.children || []).find((o) => o.value === value);
           if (typeof value === "boolean") found[n.name] = JSON.parse(COPY_JSON).turn[value ? "yes" : "no"];
+          else if (n.type === "stepper") found[n.name] = n.texts[value - n.min];
           else if (n.type === "slider") found[n.name] = `${value}${n.unit ? (n.unit === "%" ? "" : " ") + n.unit : ""}`;
           else found[n.name] = (option ? option.label : value) || "\u2013";
         } else if (n.type === "choice" || n.type === "field") {
@@ -156,15 +159,21 @@ function runCardTests(fixtures) {
         check(`${at}, shown`, shown(touched), sorted(Object.assign({}, fixture.values, vector.values)));
       }
     }
-    // A replaced card can be read, and its links work.
+    // A replaced card can be read, also from point to point, and its links work.
     const old = render(view, { superseded: true });
-    for (const n of old.all((n) => n.tagName === "input" || n.tagName === "button")) {
+    for (const n of old.all((n) => (n.tagName === "input" || n.tagName === "button") && !n.has("hc-pick"))) {
       check(`${name}: superseded ${n.dataset.control}`, n.disabled, true);
     }
     check(`${name}: links`, old.all((n) => n.tagName === "a").length, root.all((n) => n.tagName === "a").length);
   }
 
-  const every = fixtures["authored/every_element"].view;
+  // With a form as an older daemon sends it, and an input that acts, which is no longer in a card
+  // that Computer wrote.
+  const every = JSON.parse(JSON.stringify(fixtures["authored/every_element"].view));
+  const named = (node, name) =>
+    node.name === name ? node : (node.children || []).reduce((found, child) => found || named(child, name), null);
+  named(every, "book").action = { type: "submit", text: "Book the trip to Lund." };
+  named(every, "pack.2").action = { type: "compose", text: "Remind me tonight to export the slides for Lund." };
 
   // What a control does, with everything that the inputs hold.
   calls = [];
@@ -180,7 +189,7 @@ function runCardTests(fixtures) {
   const held = Object.assign({}, fixtures["authored/every_element"].values, { minutes: 30, seat: "aisle" });
   check("send", [...calls[0].slice(0, 4), sorted(calls[0][4])], ["send", "7", "w", "book", sorted(held)]);
   check("prompt and compose", calls.slice(1), [
-    ["prompt", "What will the weather be in Lund this weekend?"],
+    ["prompt", "Weather in Lund this weekend?"],
     ["compose", [
       "For the Lund trip, change the hotel to", "", JSON.parse(COPY_JSON).card.changes,
       ...said(every, { minutes: 30, seat: "aisle" })
@@ -188,7 +197,10 @@ function runCardTests(fixtures) {
   ]);
   calls = [];
   use(root, "pack.2", true);
-  check("an item's action", calls, [["prompt", "Remind me tonight to export the slides for Lund."]]);
+  check("an item's action", calls, [["compose", [
+    "Remind me tonight to export the slides for Lund.", "", JSON.parse(COPY_JSON).card.changes,
+    ...said(every, { minutes: 30, seat: "aisle" })
+  ].join("\n"), null]]);
 
   // A new render of the same card keeps what was changed. Another turn's card is another card.
   check("kept", shown(render(every, { turnId: "7" })), sorted(Object.assign(held, { "pack.2": true })));
@@ -627,6 +639,11 @@ function runCardTests(fixtures) {
   check("diff", root.all((n) => n.has("hc-diff-line")).map((n) => [n.tagName, n.textContent]),
     [["div", "same"], ["del", "old"], ["ins", "new"], ["div", "odd"]]);
   check("tokens", root.all((n) => n.tagName === "span" && /tk-/.test(n.className)).map((n) => n.className), ["tk-kw", "tk-str"]);
+  const runs = JSON.parse(CODE_JSON);
+  const inCode = render({ title: "C", state: "active", children: [
+    { type: "code", lines: [Object.keys(runs).map((token) => ({ token, text: token }))] }
+  ] });
+  check("every token", inCode.all((n) => /^tk-/.test(n.className)).map((n) => n.className), Object.keys(runs).map((t) => "tk-" + t));
   check("code", root.all((n) => n.tagName === "pre").map((n) => n.textContent), ["ab\nc"]);
   for (const [name, fixture] of Object.entries(fixtures)) {
     for (const n of render(fixture.view).all(() => true)) {
@@ -886,12 +903,253 @@ function runCardTests(fixtures) {
   };
   check("tiles", [1, 2, 3, 4, 5, 6, 7, 8, 9].map(tiles), ["1,1", "2,2", "3,3", "4,2", "3,3", "4,3", "4,4", "4,3", "3,3"]);
 
+  // What a card with a cover shows is all that Rust says it does, each once.
+  const degree = (value) => `${value}\u00b0`.replace("-", "\u2212");
+  const numbers = (cover) => (cover.figures || []).map((f) => f.label + f.value + (f.unit ? "\u00a0" + f.unit : ""));
+  const inHead = (root) => {
+    const says = root.all((n) => n.has("hc-cover-words"))[0];
+    return [
+      says.all((n) => /^(p|h3)$/.test(n.tagName) || n.has("hc-cover-figure")).map((n) => n.textContent),
+      root.all((n) => n.tagName === "dl")[0].childNodes.map((n) => n.textContent)
+    ];
+  };
+  const ofCover = (cover) => [
+    [cover.over, cover.over_note, cover.figure, cover.title, cover.note].filter((text) => text !== undefined), numbers(cover)
+  ];
+  const picture = (root) => {
+    const top = root.all((n) => n.has("hc-cover-top"))[0];
+    return [top.dataset.picture, ...top.all((n) => n.tagName === "img").map((n) => n.src)];
+  };
+  const rowsOf = (root, name) => root.all((n) => n.has(name)).map((line) => line.childNodes.map((n) => n.textContent));
+  const picks = (root) => root.all((n) => n.has("hc-pick"));
+  const chosen = (root) => picks(root).flatMap((n, i) => (n.dataset.chosen === undefined ? [] : [i]));
+  const designed = Object.entries(fixtures).filter(([, fixture]) => ((fixture.view.children || [])[0] || {}).type === "cover");
+  check("covers", designed.length >= 12, true);
+  for (const [name, { view }] of designed) {
+    root = render(view);
+    const [cover] = view.children;
+    check(`${name}: the head`, inHead(root), ofCover(cover));
+    check(`${name}: no other title`, [root.all((n) => n.has("hc-card-title")).length, root.attributes["aria-label"]], [0, view.title]);
+    const [course] = view.children.filter((n) => n.type === "course");
+    if (!course) continue;
+    const temps = root.all((n) => n.has("hc-course-temps"))[0].childNodes.filter((n) => n.has("hc-column"));
+    course.points.forEach(function (point, i) {
+      const wanted = [point.high, point.low].filter((v) => v !== undefined).map(degree);
+      check(`${name}: degrees ${i}`, temps[i].childNodes.map((n) => n.textContent).filter(Boolean), wanted.length ? wanted : ["\u2013"]);
+      const said = picks(root)[i].textContent;
+      for (const text of [point.label, ...wanted, point.amount_text, point.extra]) {
+        if (text !== undefined) check(`${name}: point ${i} says ${text}`, said.includes(text), true);
+      }
+    });
+    const rows = ["amount_text", "extra"].filter((key) => course.points.some((point) => point[key] !== undefined))
+      .map((key) => course.points.map((point) => (point[key] === undefined ? "\u2013" : point[key])));
+    check(`${name}: rows`, rowsOf(root, "hc-course-values").slice(0, rows.length), rows);
+    course.points.forEach(function (point, i) {
+      if (!point.cover) return;
+      picks(root)[i].fire("click");
+      check(`${name}: chosen ${i}`, [inHead(root), chosen(root)[0]], [ofCover(point.cover), i]);
+    });
+  }
+
+  // Only what is known has a picture. Until a photo is there, and when it never comes, its scene is.
+  const headed = (cover, more) => render({ title: "T", state: "active", children: [Object.assign({ type: "cover" }, cover), ...(more || [])] });
+  check("a scene", picture(headed({ scene: "rain" })), ["scene", "scenes/rain.webp"]);
+  check("no picture", [{}, { scene: "none" }, { scene: "../viewer" }, { url: "http://example.org/a.jpg" }].map((c) => picture(headed(c))),
+    [["none"], ["none"], ["none"], ["none"]]);
+  root = headed({ scene: "citrus", url: "https://example.org/a.jpg", alt: "A" });
+  const pictures = (root) => root.all((n) => n.tagName === "img");
+  const seen = (root) => [
+    root.all((n) => n.has("hc-cover-top"))[0].dataset.picture,
+    ...pictures(root).filter((n) => n.dataset.waits === undefined).map((n) => n.src)
+  ];
+  const letAllGo = () => { while (later.length) later.shift()(); };
+  check("a photo on its way", seen(root), ["photo", "scenes/citrus.webp"]);
+  pictures(root)[1].fire("error");
+  check("a photo that is gone", picture(root), ["scene", "scenes/citrus.webp"]);
+  pictures(root)[0].fire("error");
+  check("and its scene too", picture(root), ["none"]);
+  root = headed({ scene: "citrus", url: "https://example.org/a.jpg", alt: "A" });
+  const [standIn, photo] = pictures(root);
+  photo.fire("load");
+  letAllGo();
+  check("a photo that is there", picture(root), ["photo", "https://example.org/a.jpg"]);
+  standIn.fire("load");
+  letAllGo();
+  check("a scene that comes later", seen(root), ["photo", "https://example.org/a.jpg"]);
+  // A copy of a node has no `src` here.
+  const inDocument = (root) => { const copy = cards.staticCopy(root); return [picture(copy).length, ...seen(copy)].slice(0, 2); };
+  check("a photo in a document", inDocument(root), [2, "photo"]);
+  check("one on its way", inDocument(headed({ scene: "citrus", url: "https://example.org/c.jpg", alt: "C" })), [2, "photo"]);
+  root = headed({ url: "https://example.org/b.jpg", alt: "B" });
+  check("a photo without a scene", seen(root), ["none"]);
+  pictures(root)[0].fire("load");
+  check("and when it is there", seen(root), ["photo", "https://example.org/b.jpg"]);
+  root = cards.staticCopy(headed({ scene: "rain", title: "Rain" }));
+  check("in a document without the scenes", [picture(root), inHead(root)[0], root.all((n) => n.has("hc-cover-light")).length], [["none"], ["Rain"], 0]);
+
+  // A point takes the place of the head, and the same point or the current one gives it back. Nobody is told.
+  const week = fixtures["expand/weather_rain_week"].view;
+  const covers = week.children.find((n) => n.type === "course").points.map((point) => point.cover);
+  calls = [];
+  root = render(week, { turnId: "week" });
+  const at = () => [chosen(root), inHead(root)[0][1]];
+  const home = [[0], week.children[0].over_note];
+  check("the current point", at(), home);
+  picks(root)[2].fire("click");
+  check("another", at(), [[2], covers[2].over_note]);
+  root = render(week, { turnId: "week" });
+  check("drawn again", at(), [[2], covers[2].over_note]);
+  picks(root)[2].fire("click");
+  check("the same again", at(), home);
+  picks(root)[4].fire("click");
+  picks(root)[0].fire("click");
+  check("back to the current one", at(), home);
+  picks(root)[4].fire("click");
+  const later2 = JSON.parse(JSON.stringify(week));
+  later2.children.find((n) => n.type === "course").points[4].extra = "99";
+  root = render(later2, { turnId: "week" });
+  check("a point that says something else", at(), home);
+  check("nobody is told", [calls, root.hcUntold()], [[], []]);
+  const turnBox = page.appendChild(document.createElement("div"));
+  const draw = (view) => window.HCWidgets.mountTurnWidgets(turnBox, turnBox, [{ id: "week", kind: "card", title: "Week", view }], null, "31");
+  draw(week);
+  const inBox = () => turnBox.all((n) => n.has("hc-card")).pop();
+  const stops = () => [picks(inBox()).indexOf(document.activeElement), picks(inBox()).map((n) => n.tabIndex).slice(0, 3)];
+  root = inBox();
+  picks(root)[0].focus();
+  picks(root)[0].fire("keydown", { key: "ArrowRight" });
+  check("an arrow goes on", stops(), [1, [-1, 0, -1]]);
+  draw(later2);
+  check("drawn again, a point keeps the focus", [inBox() === root, stops()], [false, [1, [-1, 0, -1]]]);
+  turnBox.remove();
+
+  // From point to point as fast as one likes, there is one picture and its light, and it is the last one's.
+  const lights = (root) => root.all((n) => n.tagName === "canvas");
+  const made = document.createElement;
+  document.createElement = function (tag) {
+    const node = made(tag);
+    if (tag === "canvas") node.getContext = () => ({ drawImage() {}, fillRect() {} });
+    return node;
+  };
+  const storm = fixtures["expand/weather_storm_day"].view;
+  const hours = storm.children.find((n) => n.type === "course").points;
+  root = render(storm, { turnId: "storm" });
+  pictures(root)[0].fire("load");
+  check("one light for each theme", lights(root).length, 2);
+  const all = new Set(pictures(root));
+  for (let i = 0; i < 60; i++) {
+    picks(root)[1 + (i * 5) % (hours.length - 1)].fire("click");
+    pictures(root).forEach((img) => all.add(img));
+    if (pictures(root).length > 2) check("one is seen and one is on its way", pictures(root).length, 2);
+    if (i % 7 === 0) letAllGo();
+  }
+  for (const img of all) img.fire("load");
+  letAllGo();
+  const last = chosen(root)[0];
+  const [{ scene }] = [last ? hours[last].cover : storm.children[0]];
+  check("after many", [seen(root), pictures(root).length, lights(root).length], [["scene", `scenes/${scene}.webp`], 1, 2]);
+  // One that was on its way out is wanted back before it is gone.
+  root = render(week, { turnId: "back" });
+  pictures(root)[0].fire("load");
+  picks(root)[3].fire("click");
+  pictures(root).pop().fire("load");
+  picks(root)[3].fire("click");
+  pictures(root).pop().fire("load");
+  letAllGo();
+  check("back at once", [seen(root), lights(root).length], [["scene", "scenes/rain.webp"], 2]);
+
+  // What the cache has is there with its light, and nothing comes softly. The rest comes softly.
+  const still = (root) => lights(root).map((n) => n.dataset.still !== undefined);
+  check("from the network", still(root), [false, false]);
+  const withCanvas = document.createElement;
+  document.createElement = (tag) => Object.assign(withCanvas(tag), tag === "img" ? { complete: true, naturalWidth: 9 } : {});
+  root = render(week, { turnId: "cache" });
+  check("from the cache", [seen(root), still(root)], [["scene", "scenes/rain.webp"], [true, true]]);
+  pictures(root)[0].fire("load");
+  check("and not twice", lights(root).length, 2);
+  root = headed({ scene: "citrus", url: "https://example.org/a.jpg", alt: "A" });
+  check("a photo from the cache", [picture(root), still(root)], [["photo", "https://example.org/a.jpg"], [true, true]]);
+  document.createElement = made;
+
+  // The hours in the fold are about the same head as the days.
+  const porto = fixtures["expand/weather_days_and_hours"].view;
+  root = render(porto);
+  picks(root)[1].fire("click");
+  picks(root)[4].fire("click");
+  check("one for both", [chosen(root), inHead(root)[0][1]], [[4], "Friday, 15:00"]);
+  picks(root)[0].fire("click");
+  check("and back for both", [chosen(root), inHead(root)[0][1]], [[0], porto.children[0].over_note]);
+
+  // What is not known is a gap in the line and in the band, and never a 0.
+  const course = (points, more) => headed({}, [Object.assign({ type: "course", points }, more)]);
+  root = course([{ label: "a", high: 0, amount: 0 }, { label: "b", high: 2, amount: 500 }, { label: "c" }, { label: "d", high: 3, amount: 1000 }, { label: "e", high: 5 }]);
+  const paths = (name) => root.all((n) => n.has(name) || n.attributes.class === name)[0].childNodes.map((n) => n.attributes.d);
+  const ends = (d) => { const all = d.match(/-?[0-9.]+/g).map(Number); return [all[0], all[all.length - 2]]; };
+  check("the line", paths("hc-course-line").map(ends), [[0.5, 1.5], [3.5, 4.5]]);
+  check("the band", paths("hc-course-band").filter((d) => !d.endsWith("Z")).map(ends), [[0, 2], [3, 4]]);
+  check("nothing to choose", picks(root).map((n) => n.tagName), ["span", "span", "span", "span", "span"]);
+  // Highs in one line and lows in one, and between them the part that a day has of what the course spans.
+  root = course([{ label: "a", low: 0, high: 10 }, { label: "b", low: 5, high: 5 }, { label: "c", high: 10 }, { label: "d", low: 0 }, { label: "e" }]);
+  const daysOf = (root) => root.all((n) => n.has("hc-course-temps"))[0].childNodes.map((cell) => cell.childNodes
+    .map((n) => [n.textContent, n.style.values["--y"], n.style.values["--h"]].filter((v) => v !== undefined && v !== "").join(" ")));
+  check("days", daysOf(root), [
+    ["10\u00b0 0", "21 64", "21 64", "0\u00b0 88"], ["5\u00b0 0", "21 64", "49 8", "5\u00b0 88"],
+    ["10\u00b0 0", "21 64", "21 8"], ["21 64", "77 8", "0\u00b0 88"], ["\u2013"]
+  ]);
+  check("little change looks like little", daysOf(course([{ label: "a", low: 3, high: 4 }, { label: "b", low: 3, high: 3 }]))
+    .map((cell) => cell[2]), ["43.4 19.2", "54.6 8"]);
+
+  // What the head could say is not in the text of the page, and a document does not have it.
+  const uneven = JSON.parse(JSON.stringify(fixtures["expand/weather_rain_week"].view));
+  uneven.children[0].figures = [];
+  root = render(uneven);
+  const unseen = (root) => root.all((n) => n.has("hc-unseen"));
+  check("room for the others", [unseen(root).length > 2, unseen(root).map((n) => n.textContent).join("")], [true, ""]);
+  check("not in a document", unseen(cards.staticCopy(root)).length, 0);
+  check("no room without a choice", unseen(render(fixtures["expand/recipe_bread"].view)).length, 0);
+  root = course([{ label: "a", extra: "1" }, { label: "b", sky: "a new one" }], { extra_label: "E" });
+  check("rows without a value", ["hc-course-temps", "hc-course-skies", "hc-course-bars"].map((c) => rowsOf(root, c).length), [0, 0, 0]);
+  check("no course", texts(headed({ title: "T" }, [{ type: "course", points: [], children: [{ type: "text", text: "old" }] }])).pop(), "old");
+  const every13 = Object.keys({ sun: 1, partly: 1, cloud: 1, fog: 1, drizzle: 1, rain: 1, downpour: 1, sleet: 1, snow: 1, thunder: 1, wind: 1, night: 1, partly_night: 1 });
+  root = course(every13.map((sky) => ({ label: sky, sky })));
+  check("every sky", rowsOf(root, "hc-course-skies")[0].length, 13);
+  check("each is drawn", root.all((n) => n.attributes.class === "hc-sky").map((n) => n.childNodes.length > 1), every13.map(() => true));
+
+  // A stepper picks from what there is, and its number is a change like any other.
+  const bread = fixtures["expand/recipe_bread"].view;
+  const flour = (root) => root.all((n) => n.has("hc-item-portion")).map((n) => n.textContent);
+  const flat = (nodes) => nodes.flatMap((n) => [n, ...flat(n.children || [])]);
+  const parts = flat(bread.children).filter((n) => n.portion).map((n) => n.portion);
+  const wantedAt = (at) => parts.map(({ of, amounts, units }) => {
+    const i = of ? at : 0;
+    return amounts[i] + (units && units[i] ? "\u00a0" + units[i] : "");
+  });
+  const [loaves] = flat(bread.children).filter((n) => n.type === "stepper");
+  root = render(bread, { turnId: "bread" });
+  const steps = () => root.all((n) => n.has("hc-step-btn"));
+  const loavesNow = () => root.all((n) => n.has("hc-stepper-value"))[0].textContent;
+  check("as it is", [flour(root), loavesNow(), steps().map((n) => n.disabled)], [wantedAt(0), loaves.texts[0], [true, false]]);
+  steps()[1].fire("click");
+  steps()[1].fire("click");
+  check("three", [flour(root), loavesNow(), steps().map((n) => n.disabled)], [wantedAt(2), loaves.texts[2], [false, false]]);
+  check("a change", root.hcUntold().map((change) => change.line), [`${loaves.label}: ${loaves.texts[2]}`]);
+  use(root, "servings", 12);
+  check("with the keys", [flour(root), loavesNow(), steps().map((n) => n.disabled)], [wantedAt(11), loaves.texts[11], [false, true]]);
+  check("drawn again", flour(render(bread, { turnId: "bread" })), wantedAt(11));
+  check("no meta beside a portion", root.all((n) => n.has("hc-portions")).flatMap((n) => n.all((m) => m.has("hc-item-meta"))).length, 0);
+  check("steps", root.all((n) => n.has("hc-step-number")).map((n) => n.textContent), ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+  const doneBread = Object.assign({}, bread, { state: "done" });
+  check("done", [render(doneBread).all((n) => n.has("hc-step-btn")).length, shown(render(doneBread)).servings], [0, loaves.texts[0]]);
+  check("an older stepper", texts(headed({}, [{ type: "stepper", name: "s", label: "S", value: 1, min: 1, max: 3, texts: ["1"], children: [{ type: "text", text: "old" }] }])).pop(), "old");
+
   // Any value at all is a card.
   for (const view of [undefined, null, 1, "x", [], {}, { children: [[], null, { type: 3 }] },
     { title: 5, children: { type: "text" } },
     { children: [{ type: "slider", name: "s", label: "S", min: 5, max: 5, step: 0, value: 9 }] },
     { children: [{ type: "progress", value: 5, max: 0 }, { type: "count", of: "x", label: "y" }] },
-    { children: [{ type: "item", title: "a", name: "a", checked: "yes", action: 4 }] }]) {
+    { children: [{ type: "item", title: "a", name: "a", checked: "yes", action: 4, portion: { of: "x", amounts: [] } }] },
+    { children: [{ type: "cover", figures: [null, { label: 1 }], title: "" }, { type: "course", points: [{}, null, { low: "a", cover: 3 }], current: 9 }] },
+    { children: [{ type: "list", numbered: true, children: [{ type: "text", text: "x" }] }, { type: "split", children: [] }] }]) {
     try {
       render(view);
     } catch (err) {

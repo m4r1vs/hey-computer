@@ -1,0 +1,295 @@
+{
+  "about": "Values that are missing leave gaps and are never 0: a day without its night, one with nothing but words, no feeling, no time of sunrise. A long place and long words.",
+  "host": {},
+  "input": {
+    "data": {
+      "days": [
+        {
+          "date": "2026-11-05",
+          "gust": 9,
+          "max": 8.8,
+          "min": 4.1,
+          "sky": "fog",
+          "sunrise": "7:22",
+          "sunset": "16:39",
+          "text": "Hochnebel, örtlich Sprühregen",
+          "wind": 5
+        },
+        {
+          "date": "2026-11-06",
+          "max": 9.4,
+          "rain": 0.4,
+          "sky": "cloud",
+          "sunrise": "7:24",
+          "sunset": "16:37",
+          "text": "Überwiegend stark bewölkt"
+        },
+        {
+          "date": "2026-11-07",
+          "gust": 17,
+          "max": 10.1,
+          "min": 2.2,
+          "rain": 0,
+          "sky": "partly",
+          "sunrise": "7:26",
+          "sunset": "16:35",
+          "text": "Hochdruckwetterlage",
+          "wind": 8
+        },
+        {
+          "date": "2026-11-08",
+          "text": "Noch keine Vorhersage"
+        },
+        {
+          "date": "2026-11-09",
+          "gust": 78,
+          "max": 11.8,
+          "min": 5.0,
+          "rain": 1.1,
+          "sky": "wind",
+          "sunrise": "7:30",
+          "sunset": "16:32",
+          "text": "Stürmische Böen",
+          "wind": 31
+        }
+      ],
+      "facts": [
+        {
+          "label": "Regenwahrscheinlichkeit",
+          "unit": "%",
+          "value": 30
+        }
+      ],
+      "lang": "de",
+      "now": {
+        "humidity": 98,
+        "note": "Sichtweite unter 200 Metern",
+        "sky": "fog",
+        "temp": 5.2,
+        "text": "Hochnebelfelder mit örtlichem Sprühregen",
+        "time": "2026-11-05 07:45",
+        "wind": 5
+      },
+      "place": "Schwäbisch Gmünd-Unterbettringen"
+    },
+    "kind": "weather",
+    "title": "Wetter in Schwäbisch Gmünd-Unterbettringen"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "5° · Hochnebelfelder mit örtlichem Sprühregen",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Sichtweite unter 200 Metern",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "5 km/h",
+                "title": "Wind",
+                "type": "item"
+              },
+              {
+                "meta": "98 %",
+                "title": "Luftfeuchte",
+                "type": "item"
+              },
+              {
+                "meta": "30 %",
+                "title": "Regenwahrscheinlichkeit",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "5°",
+        "figures": [
+          {
+            "label": "Wind",
+            "unit": "km/h",
+            "value": "5"
+          },
+          {
+            "label": "Luftfeuchte",
+            "unit": "%",
+            "value": "98"
+          },
+          {
+            "label": "Regenwahrscheinlichkeit",
+            "unit": "%",
+            "value": "30"
+          }
+        ],
+        "note": "Sichtweite unter 200 Metern",
+        "over": "Schwäbisch Gmünd-Unterbettringen",
+        "over_note": "Jetzt, 7:45 Uhr",
+        "scene": "fog",
+        "title": "Hochnebelfelder mit örtlichem Sprühregen",
+        "type": "cover"
+      },
+      {
+        "amount_label": "Regen in mm",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "4,1° bis 8,8°",
+                "subtitle": "Hochnebel, örtlich Sprühregen · Wind und Böen 5 / 9 km/h · Sonne 7:22–16:39",
+                "title": "Heute",
+                "type": "item"
+              },
+              {
+                "meta": "9,4°",
+                "subtitle": "Überwiegend stark bewölkt · Regen 0,4 mm · Sonne 7:24–16:37",
+                "title": "Fr",
+                "type": "item"
+              },
+              {
+                "meta": "2,2° bis 10,1°",
+                "subtitle": "Hochdruckwetterlage · Regen 0 mm · Wind und Böen 8 / 17 km/h · Sonne 7:26–16:35",
+                "title": "Sa",
+                "type": "item"
+              },
+              {
+                "subtitle": "Noch keine Vorhersage",
+                "title": "So",
+                "type": "item"
+              },
+              {
+                "meta": "5° bis 11,8°",
+                "subtitle": "Stürmische Böen · Regen 1,1 mm · Wind und Böen 31 / 78 km/h · Sonne 7:30–16:32",
+                "title": "Mo",
+                "tone": "bad",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Böen in km/h",
+        "points": [
+          {
+            "extra": "9",
+            "high": 9,
+            "label": "Heute",
+            "low": 4,
+            "sky": "fog"
+          },
+          {
+            "amount": 40,
+            "amount_text": "0,4",
+            "cover": {
+              "figure": "9°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "0,4"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:24–16:37"
+                }
+              ],
+              "over": "Schwäbisch Gmünd-Unterbettringen",
+              "over_note": "Freitag, 6. November",
+              "scene": "cloud",
+              "title": "Überwiegend stark bewölkt"
+            },
+            "high": 9,
+            "label": "Fr",
+            "sky": "cloud"
+          },
+          {
+            "amount": 0,
+            "amount_text": "0",
+            "cover": {
+              "figure": "10°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "0"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "8 / 17"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:26–16:35"
+                }
+              ],
+              "note": "Tiefstwert 2,2°",
+              "over": "Schwäbisch Gmünd-Unterbettringen",
+              "over_note": "Samstag, 7. November",
+              "scene": "partly",
+              "title": "Hochdruckwetterlage"
+            },
+            "extra": "17",
+            "high": 10,
+            "label": "Sa",
+            "low": 2,
+            "sky": "partly"
+          },
+          {
+            "cover": {
+              "over": "Schwäbisch Gmünd-Unterbettringen",
+              "over_note": "Sonntag, 8. November",
+              "title": "Noch keine Vorhersage"
+            },
+            "label": "So"
+          },
+          {
+            "amount": 110,
+            "amount_text": "1,1",
+            "cover": {
+              "figure": "12°",
+              "figures": [
+                {
+                  "label": "Regen",
+                  "unit": "mm",
+                  "value": "1,1"
+                },
+                {
+                  "label": "Wind und Böen",
+                  "unit": "km/h",
+                  "value": "31 / 78"
+                },
+                {
+                  "label": "Sonne",
+                  "value": "7:30–16:32"
+                }
+              ],
+              "note": "Tiefstwert 5°",
+              "over": "Schwäbisch Gmünd-Unterbettringen",
+              "over_note": "Montag, 9. November",
+              "scene": "cloud",
+              "title": "Stürmische Böen"
+            },
+            "extra": "78",
+            "high": 12,
+            "label": "Mo",
+            "low": 5,
+            "sky": "wind",
+            "tone": "bad"
+          }
+        ],
+        "type": "course"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Jetzt, 7:45 Uhr",
+    "title": "Wetter in Schwäbisch Gmünd-Unterbettringen"
+  }
+}

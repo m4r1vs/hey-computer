@@ -149,7 +149,7 @@ final class ConversationViewTests: XCTestCase {
     func testAResultIsForThePageThatAskedForIt() {
         let other = ConversationModel(
             assets: MarkdownAssets(file: { _ in nil }, image: { _ in nil }), look: stage.view.pool.look,
-            cards: CardContext(copy: SharedCopy.fallback.card, accent: .blue), copy: .fallback, name: "detail:"
+            cards: CardContext(copy: SharedCopy.fallback.card, code: CodeColors(), accent: .blue), copy: .fallback, name: "detail:"
         )
         var block = ""
         other.commands.run = { block = $2 }

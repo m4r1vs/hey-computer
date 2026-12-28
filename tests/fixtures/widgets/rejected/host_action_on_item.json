@@ -1,5 +1,5 @@
 {
-  "about": "Nor on something that is ticked.",
+  "about": "Nor on something that is ticked, which has no action at all.",
   "tree": {
     "children": [
       {
@@ -15,5 +15,5 @@
       }
     ]
   },
-  "reason": "children[0].action: \"host\" actions exist only in cards that Hey Computer builds itself; a card you write can use prompt, compose, url and submit"
+  "reason": "children[0]: only a button has an \"action\"; for a link give the item \"url\", and what is ticked goes along with the next message by itself"
 }

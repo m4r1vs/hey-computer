@@ -4,5 +4,19 @@
   (`src/copy.rs`), Linux (`viewer.js`), macOS (`SharedCopy.swift`) and Android
   (`SharedCopy.kt`). Update it here rather than duplicating strings per host.
 - `turn.json`: shared thinking-wave physics of the macOS app and the Android apps (phone and watch).
+- `code.json`: how code looks on every host, by the token of `crates/hc-markdown/src/highlight.rs`.
+  macOS (`CodeColors.swift`) and Android (`CodeToken.kt`) read it; its block in `viewer.css` is
+  what `cargo test --lib code_colors` prints when it differs.
+  - The colors are those of Marius's Neovim: cyberdream.nvim with the palette in its options.
+    Nothing compares the two, nor the Obsidian theme, so a change there is copied by hand. In
+    Neovim `:hi` shows the color of a group: `fg` is `@variable`, `kw` `@keyword`, `decl`
+    `@keyword.type`, `num` `@number`, `op` `@operator`, `prim` `@type.builtin`, `str` `@string`,
+    `fn` `@function`, `const` `@constant`, `meta` `@boolean`, `del` `Removed`, `title`
+    `@markup.heading.1.markdown`, `strong` and `em` `@markup.strong` and `@markup.italic`; the
+    others have the name of their group. Do it in light and in dark.
+  - The grammars are not those of tree-sitter, so some code differs. In Nix, Bash inside of
+    `''…''` is one string, and a function whose argument stands on the next line is a plain
+    name. All headings of Markdown have the color of the first level. In the header of a diff
+    only the signs and the names of the files are told apart.
 - `viewer.css` and `markdown.css` (macOS): a change to how Markdown looks must also go into the
   Obsidian theme, `github.com/m4r1vs/obsidian-hey-computer`.

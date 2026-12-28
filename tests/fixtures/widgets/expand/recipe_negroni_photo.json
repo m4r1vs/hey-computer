@@ -1,0 +1,365 @@
+{
+  "about": "A drink with a photo and its page. The picture of the category is there for a photo that does not load.",
+  "host": {},
+  "input": {
+    "data": {
+      "category": "Drink",
+      "facts": [
+        {
+          "label": "Zeit",
+          "unit": "min",
+          "value": 5
+        },
+        {
+          "label": "Glas",
+          "value": "Tumbler"
+        },
+        {
+          "label": "Stärke",
+          "unit": "% vol",
+          "value": 24
+        }
+      ],
+      "image": "https://img.example.org/negroni.jpg",
+      "ingredients": [
+        {
+          "amount": 30,
+          "name": "Gin",
+          "unit": "ml"
+        },
+        {
+          "amount": 30,
+          "name": "Campari",
+          "unit": "ml"
+        },
+        {
+          "amount": 30,
+          "name": "Roter Wermut",
+          "unit": "ml"
+        }
+      ],
+      "lang": "de",
+      "servings": {
+        "count": 1,
+        "unit": "Glas",
+        "units": "Gläser"
+      },
+      "steps": [
+        {
+          "text": "Gin, Campari und Wermut mit viel Eis 30 Sekunden lang rühren, bis das Glas beschlägt.",
+          "title": "Rühren"
+        },
+        {
+          "text": "In einen Tumbler mit einem großen Eiswürfel gießen.",
+          "title": "Abseihen"
+        },
+        {
+          "text": "Eine Orangenzeste über dem Glas ausdrücken und hineingeben.",
+          "title": "Abschließen"
+        }
+      ],
+      "subtitle": "Bitter, rund und in fünf Minuten fertig.",
+      "title": "Negroni",
+      "url": "https://bar.example.org/negroni"
+    },
+    "kind": "recipe",
+    "title": "Negroni"
+  },
+  "values": {
+    "ingredient.0": false,
+    "ingredient.1": false,
+    "ingredient.2": false,
+    "servings": 1
+  },
+  "vectors": [
+    {
+      "counts": [],
+      "values": {
+        "ingredient.0": true,
+        "servings": 4
+      }
+    },
+    {
+      "refused": "servings: must be from 1 to 12 in steps of 1",
+      "values": {
+        "servings": 13
+      }
+    }
+  ],
+  "view": {
+    "children": [
+      {
+        "alt": "Negroni",
+        "children": [
+          {
+            "alt": "Negroni",
+            "aspect": "wide",
+            "type": "image",
+            "url": "https://img.example.org/negroni.jpg"
+          },
+          {
+            "role": "note",
+            "text": "Bitter, rund und in fünf Minuten fertig.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "5 min",
+                "title": "Zeit",
+                "type": "item"
+              },
+              {
+                "meta": "Tumbler",
+                "title": "Glas",
+                "type": "item"
+              },
+              {
+                "meta": "24 % vol",
+                "title": "Stärke",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Zeit",
+            "unit": "min",
+            "value": "5"
+          },
+          {
+            "label": "Glas",
+            "value": "Tumbler"
+          },
+          {
+            "label": "Stärke",
+            "unit": "% vol",
+            "value": "24"
+          }
+        ],
+        "note": "Bitter, rund und in fünf Minuten fertig.",
+        "over": "Drink · bar.example.org",
+        "scene": "citrus",
+        "title": "Negroni",
+        "type": "cover",
+        "url": "https://img.example.org/negroni.jpg"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Für 1 Glas",
+                    "type": "text"
+                  }
+                ],
+                "label": "Portionen",
+                "max": 12,
+                "min": 1,
+                "name": "servings",
+                "texts": [
+                  "1 Glas",
+                  "2 Gläser",
+                  "3 Gläser",
+                  "4 Gläser",
+                  "5 Gläser",
+                  "6 Gläser",
+                  "7 Gläser",
+                  "8 Gläser",
+                  "9 Gläser",
+                  "10 Gläser",
+                  "11 Gläser",
+                  "12 Gläser"
+                ],
+                "type": "stepper",
+                "value": 1
+              },
+              {
+                "children": [
+                  {
+                    "checked": false,
+                    "meta": "30 ml",
+                    "name": "ingredient.0",
+                    "portion": {
+                      "amounts": [
+                        "30",
+                        "60",
+                        "90",
+                        "120",
+                        "150",
+                        "180",
+                        "210",
+                        "240",
+                        "270",
+                        "300",
+                        "330",
+                        "360"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml"
+                      ]
+                    },
+                    "title": "Gin",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "30 ml",
+                    "name": "ingredient.1",
+                    "portion": {
+                      "amounts": [
+                        "30",
+                        "60",
+                        "90",
+                        "120",
+                        "150",
+                        "180",
+                        "210",
+                        "240",
+                        "270",
+                        "300",
+                        "330",
+                        "360"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml"
+                      ]
+                    },
+                    "title": "Campari",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "30 ml",
+                    "name": "ingredient.2",
+                    "portion": {
+                      "amounts": [
+                        "30",
+                        "60",
+                        "90",
+                        "120",
+                        "150",
+                        "180",
+                        "210",
+                        "240",
+                        "270",
+                        "300",
+                        "330",
+                        "360"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml"
+                      ]
+                    },
+                    "title": "Roter Wermut",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              }
+            ],
+            "title": "Zutaten",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "subtitle": "Gin, Campari und Wermut mit viel Eis 30 Sekunden lang rühren, bis das Glas beschlägt.",
+                    "title": "Rühren",
+                    "type": "item"
+                  },
+                  {
+                    "subtitle": "In einen Tumbler mit einem großen Eiswürfel gießen.",
+                    "title": "Abseihen",
+                    "type": "item"
+                  },
+                  {
+                    "subtitle": "Eine Orangenzeste über dem Glas ausdrücken und hineingeben.",
+                    "title": "Abschließen",
+                    "type": "item"
+                  }
+                ],
+                "numbered": true,
+                "type": "list"
+              }
+            ],
+            "title": "Zubereitung",
+            "type": "section"
+          }
+        ],
+        "type": "split"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Setz die Zutaten für \"Negroni\" (1 Glas) auf die Einkaufsliste, jede Zeile ist eine:\n- 30 ml Gin\n- 30 ml Campari\n- 30 ml Roter Wermut",
+              "type": "compose"
+            },
+            "icon": "task",
+            "label": "Auf die Einkaufsliste",
+            "name": "shop",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://bar.example.org/negroni"
+            },
+            "label": "Zur Seite",
+            "name": "page",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Drink · bar.example.org",
+    "title": "Negroni"
+  }
+}

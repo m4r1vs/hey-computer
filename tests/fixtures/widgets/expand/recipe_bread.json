@@ -1,0 +1,831 @@
+{
+  "about": "Twelve ingredients in two groups, one of them without an amount, and nine steps. Singular and plural of a unit, and g that become kg.",
+  "host": {},
+  "input": {
+    "data": {
+      "category": "Brot",
+      "facts": [
+        {
+          "label": "Arbeit",
+          "unit": "min",
+          "value": 45
+        },
+        {
+          "label": "Mit Ruhe",
+          "unit": "h",
+          "value": 16
+        },
+        {
+          "label": "Backen",
+          "unit": "min",
+          "value": 40
+        },
+        {
+          "label": "Ofen",
+          "unit": "°C",
+          "value": 250
+        }
+      ],
+      "image": "https://img.example.org/olivenbrot.jpg",
+      "ingredients": [
+        {
+          "amount": 100,
+          "group": "Vorteig, am Abend vorher",
+          "name": "Weizenmehl Type 550",
+          "unit": "g"
+        },
+        {
+          "amount": 100,
+          "group": "Vorteig, am Abend vorher",
+          "name": "Wasser",
+          "note": "zimmerwarm",
+          "unit": "g"
+        },
+        {
+          "amount": 1,
+          "group": "Vorteig, am Abend vorher",
+          "name": "Frische Hefe",
+          "unit": "g"
+        },
+        {
+          "amount": 350,
+          "group": "Hauptteig",
+          "name": "Weizenmehl Type 550",
+          "unit": "g"
+        },
+        {
+          "amount": 100,
+          "group": "Hauptteig",
+          "name": "Roggenvollkornmehl",
+          "unit": "g"
+        },
+        {
+          "amount": 260,
+          "group": "Hauptteig",
+          "name": "Wasser",
+          "note": "etwa 30 °C",
+          "unit": "g"
+        },
+        {
+          "amount": 5,
+          "group": "Hauptteig",
+          "name": "Frische Hefe",
+          "unit": "g"
+        },
+        {
+          "amount": 11,
+          "group": "Hauptteig",
+          "name": "Meersalz",
+          "unit": "g"
+        },
+        {
+          "amount": 2,
+          "group": "Hauptteig",
+          "name": "Olivenöl",
+          "unit": "EL"
+        },
+        {
+          "amount": 150,
+          "group": "Hauptteig",
+          "name": "Oliven",
+          "note": "ohne Stein, grob gehackt",
+          "unit": "g"
+        },
+        {
+          "amount": 2,
+          "group": "Hauptteig",
+          "name": "Rosmarin",
+          "unit": "Zweige"
+        },
+        {
+          "group": "Hauptteig",
+          "name": "Mehl für die Arbeitsfläche"
+        }
+      ],
+      "lang": "de",
+      "servings": {
+        "count": 1,
+        "unit": "Laib"
+      },
+      "steps": [
+        {
+          "text": "Mehl, Wasser und Hefe verrühren und abgedeckt stehen lassen.",
+          "time": "12 h",
+          "title": "Vorteig ansetzen"
+        },
+        {
+          "text": "Vorteig, beide Mehle, Wasser und Hefe erst langsam, dann schneller kneten.",
+          "time": "10 min",
+          "title": "Kneten"
+        },
+        {
+          "text": "Beides zugeben und weiterkneten, bis sich der Teig vom Rand löst.",
+          "time": "4 min",
+          "title": "Salz und Öl"
+        },
+        {
+          "text": "Oliven und gehackten Rosmarin von Hand einarbeiten.",
+          "title": "Oliven unterheben"
+        },
+        {
+          "text": "Den Teig alle 30 Minuten einmal dehnen und falten.",
+          "time": "2 h",
+          "title": "Gehen lassen"
+        },
+        {
+          "text": "Auf bemehlter Fläche zu einem länglichen Laib wirken.",
+          "title": "Formen"
+        },
+        {
+          "text": "Mit dem Schluss nach oben im Gärkorb ruhen lassen.",
+          "time": "50 min",
+          "title": "Stückgare"
+        },
+        {
+          "text": "Bei 250 °C mit Dampf anbacken, dann bei 210 °C fertig backen.",
+          "time": "40 min",
+          "title": "Backen"
+        },
+        {
+          "text": "Auf einem Gitter ganz auskühlen lassen, erst dann anschneiden.",
+          "time": "1 h",
+          "title": "Auskühlen"
+        }
+      ],
+      "subtitle": "Knusprige Kruste, saftig für drei Tage.",
+      "title": "Olivenbrot mit Rosmarin",
+      "url": "https://www.backstube.example.org/olivenbrot"
+    },
+    "kind": "recipe",
+    "title": "Olivenbrot mit Rosmarin"
+  },
+  "values": {
+    "ingredient.0": false,
+    "ingredient.1": false,
+    "ingredient.10": false,
+    "ingredient.11": false,
+    "ingredient.2": false,
+    "ingredient.3": false,
+    "ingredient.4": false,
+    "ingredient.5": false,
+    "ingredient.6": false,
+    "ingredient.7": false,
+    "ingredient.8": false,
+    "ingredient.9": false,
+    "servings": 1
+  },
+  "view": {
+    "children": [
+      {
+        "alt": "Olivenbrot mit Rosmarin",
+        "children": [
+          {
+            "alt": "Olivenbrot mit Rosmarin",
+            "aspect": "wide",
+            "type": "image",
+            "url": "https://img.example.org/olivenbrot.jpg"
+          },
+          {
+            "role": "note",
+            "text": "Knusprige Kruste, saftig für drei Tage.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "45 min",
+                "title": "Arbeit",
+                "type": "item"
+              },
+              {
+                "meta": "16 h",
+                "title": "Mit Ruhe",
+                "type": "item"
+              },
+              {
+                "meta": "40 min",
+                "title": "Backen",
+                "type": "item"
+              },
+              {
+                "meta": "250 °C",
+                "title": "Ofen",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Arbeit",
+            "unit": "min",
+            "value": "45"
+          },
+          {
+            "label": "Mit Ruhe",
+            "unit": "h",
+            "value": "16"
+          },
+          {
+            "label": "Backen",
+            "unit": "min",
+            "value": "40"
+          },
+          {
+            "label": "Ofen",
+            "unit": "°C",
+            "value": "250"
+          }
+        ],
+        "note": "Knusprige Kruste, saftig für drei Tage.",
+        "over": "Brot · backstube.example.org",
+        "scene": "grain",
+        "title": "Olivenbrot mit Rosmarin",
+        "type": "cover",
+        "url": "https://img.example.org/olivenbrot.jpg"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Für 1 Laib",
+                    "type": "text"
+                  }
+                ],
+                "label": "Portionen",
+                "max": 12,
+                "min": 1,
+                "name": "servings",
+                "texts": [
+                  "1 Laib",
+                  "2 Laibe",
+                  "3 Laibe",
+                  "4 Laibe",
+                  "5 Laibe",
+                  "6 Laibe",
+                  "7 Laibe",
+                  "8 Laibe",
+                  "9 Laibe",
+                  "10 Laibe",
+                  "11 Laibe",
+                  "12 Laibe"
+                ],
+                "type": "stepper",
+                "value": 1
+              },
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "checked": false,
+                        "meta": "100 g",
+                        "name": "ingredient.0",
+                        "portion": {
+                          "amounts": [
+                            "100",
+                            "200",
+                            "300",
+                            "400",
+                            "500",
+                            "600",
+                            "700",
+                            "800",
+                            "900",
+                            "1",
+                            "1,1",
+                            "1,2"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "kg",
+                            "kg",
+                            "kg"
+                          ]
+                        },
+                        "title": "Weizenmehl Type 550",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "100 g",
+                        "name": "ingredient.1",
+                        "portion": {
+                          "amounts": [
+                            "100",
+                            "200",
+                            "300",
+                            "400",
+                            "500",
+                            "600",
+                            "700",
+                            "800",
+                            "900",
+                            "1",
+                            "1,1",
+                            "1,2"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "kg",
+                            "kg",
+                            "kg"
+                          ]
+                        },
+                        "subtitle": "zimmerwarm",
+                        "title": "Wasser",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "1 g",
+                        "name": "ingredient.2",
+                        "portion": {
+                          "amounts": [
+                            "1",
+                            "2",
+                            "3",
+                            "4",
+                            "5",
+                            "6",
+                            "7",
+                            "8",
+                            "9",
+                            "10",
+                            "11",
+                            "12"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g"
+                          ]
+                        },
+                        "title": "Frische Hefe",
+                        "type": "item"
+                      }
+                    ],
+                    "type": "list"
+                  }
+                ],
+                "title": "Vorteig, am Abend vorher",
+                "type": "section"
+              },
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "checked": false,
+                        "meta": "350 g",
+                        "name": "ingredient.3",
+                        "portion": {
+                          "amounts": [
+                            "350",
+                            "700",
+                            "1,05",
+                            "1,4",
+                            "1,75",
+                            "2,1",
+                            "2,45",
+                            "2,8",
+                            "3,15",
+                            "3,5",
+                            "3,85",
+                            "4,2"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg"
+                          ]
+                        },
+                        "title": "Weizenmehl Type 550",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "100 g",
+                        "name": "ingredient.4",
+                        "portion": {
+                          "amounts": [
+                            "100",
+                            "200",
+                            "300",
+                            "400",
+                            "500",
+                            "600",
+                            "700",
+                            "800",
+                            "900",
+                            "1",
+                            "1,1",
+                            "1,2"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "kg",
+                            "kg",
+                            "kg"
+                          ]
+                        },
+                        "title": "Roggenvollkornmehl",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "260 g",
+                        "name": "ingredient.5",
+                        "portion": {
+                          "amounts": [
+                            "260",
+                            "520",
+                            "780",
+                            "1,05",
+                            "1,3",
+                            "1,55",
+                            "1,8",
+                            "2,1",
+                            "2,35",
+                            "2,6",
+                            "2,85",
+                            "3,1"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg"
+                          ]
+                        },
+                        "subtitle": "etwa 30 °C",
+                        "title": "Wasser",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "5 g",
+                        "name": "ingredient.6",
+                        "portion": {
+                          "amounts": [
+                            "5",
+                            "10",
+                            "15",
+                            "20",
+                            "25",
+                            "30",
+                            "35",
+                            "40",
+                            "45",
+                            "50",
+                            "55",
+                            "60"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g"
+                          ]
+                        },
+                        "title": "Frische Hefe",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "11 g",
+                        "name": "ingredient.7",
+                        "portion": {
+                          "amounts": [
+                            "11",
+                            "22",
+                            "33",
+                            "44",
+                            "55",
+                            "66",
+                            "77",
+                            "88",
+                            "99",
+                            "110",
+                            "120",
+                            "130"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g"
+                          ]
+                        },
+                        "title": "Meersalz",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "2 EL",
+                        "name": "ingredient.8",
+                        "portion": {
+                          "amounts": [
+                            "2",
+                            "4",
+                            "6",
+                            "8",
+                            "10",
+                            "12",
+                            "14",
+                            "16",
+                            "18",
+                            "20",
+                            "22",
+                            "24"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL",
+                            "EL"
+                          ]
+                        },
+                        "title": "Olivenöl",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "150 g",
+                        "name": "ingredient.9",
+                        "portion": {
+                          "amounts": [
+                            "150",
+                            "300",
+                            "450",
+                            "600",
+                            "750",
+                            "900",
+                            "1,05",
+                            "1,2",
+                            "1,35",
+                            "1,5",
+                            "1,65",
+                            "1,8"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "g",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg",
+                            "kg"
+                          ]
+                        },
+                        "subtitle": "ohne Stein, grob gehackt",
+                        "title": "Oliven",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "meta": "2 Zweige",
+                        "name": "ingredient.10",
+                        "portion": {
+                          "amounts": [
+                            "2",
+                            "4",
+                            "6",
+                            "8",
+                            "10",
+                            "12",
+                            "14",
+                            "16",
+                            "18",
+                            "20",
+                            "22",
+                            "24"
+                          ],
+                          "of": "servings",
+                          "units": [
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige",
+                            "Zweige"
+                          ]
+                        },
+                        "title": "Rosmarin",
+                        "type": "item"
+                      },
+                      {
+                        "checked": false,
+                        "name": "ingredient.11",
+                        "title": "Mehl für die Arbeitsfläche",
+                        "type": "item"
+                      }
+                    ],
+                    "type": "list"
+                  }
+                ],
+                "title": "Hauptteig",
+                "type": "section"
+              }
+            ],
+            "title": "Zutaten",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "meta": "12 h",
+                    "subtitle": "Mehl, Wasser und Hefe verrühren und abgedeckt stehen lassen.",
+                    "title": "Vorteig ansetzen",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "10 min",
+                    "subtitle": "Vorteig, beide Mehle, Wasser und Hefe erst langsam, dann schneller kneten.",
+                    "title": "Kneten",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "4 min",
+                    "subtitle": "Beides zugeben und weiterkneten, bis sich der Teig vom Rand löst.",
+                    "title": "Salz und Öl",
+                    "type": "item"
+                  },
+                  {
+                    "subtitle": "Oliven und gehackten Rosmarin von Hand einarbeiten.",
+                    "title": "Oliven unterheben",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "2 h",
+                    "subtitle": "Den Teig alle 30 Minuten einmal dehnen und falten.",
+                    "title": "Gehen lassen",
+                    "type": "item"
+                  },
+                  {
+                    "subtitle": "Auf bemehlter Fläche zu einem länglichen Laib wirken.",
+                    "title": "Formen",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "50 min",
+                    "subtitle": "Mit dem Schluss nach oben im Gärkorb ruhen lassen.",
+                    "title": "Stückgare",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "40 min",
+                    "subtitle": "Bei 250 °C mit Dampf anbacken, dann bei 210 °C fertig backen.",
+                    "title": "Backen",
+                    "type": "item"
+                  },
+                  {
+                    "meta": "1 h",
+                    "subtitle": "Auf einem Gitter ganz auskühlen lassen, erst dann anschneiden.",
+                    "title": "Auskühlen",
+                    "type": "item"
+                  }
+                ],
+                "numbered": true,
+                "type": "list"
+              }
+            ],
+            "title": "Zubereitung",
+            "type": "section"
+          }
+        ],
+        "type": "split"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Setz die Zutaten für \"Olivenbrot mit Rosmarin\" (1 Laib) auf die Einkaufsliste, jede Zeile ist eine:\n- 100 g Weizenmehl Type 550\n- 100 g Wasser\n- 1 g Frische Hefe\n- 350 g Weizenmehl Type 550\n- 100 g Roggenvollkornmehl\n- 260 g Wasser\n- 5 g Frische Hefe\n- 11 g Meersalz\n- 2 EL Olivenöl\n- 150 g Oliven\n- 2 Zweige Rosmarin\n- Mehl für die Arbeitsfläche",
+              "type": "compose"
+            },
+            "icon": "task",
+            "label": "Auf die Einkaufsliste",
+            "name": "shop",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://www.backstube.example.org/olivenbrot"
+            },
+            "label": "Zur Seite",
+            "name": "page",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Brot · backstube.example.org",
+    "title": "Olivenbrot mit Rosmarin"
+  }
+}

@@ -10,13 +10,15 @@ struct CardPlan: Equatable {
     var headline: Headline?
     /// A wide picture that the card begins with.
     var hero: (url: String, alt: String)?
+    /// Whether the card begins with a cover, which says what its title says.
+    var hasCover = false
     var blocks: [CardBlock]
     /// The name of the one button with the most weight, if there is one.
     var prominent: String?
 
     static func == (a: CardPlan, b: CardPlan) -> Bool {
         a.count == b.count && a.headline == b.headline && a.hero?.url == b.hero?.url && a.hero?.alt == b.hero?.alt
-            && a.blocks == b.blocks && a.prominent == b.prominent
+            && a.hasCover == b.hasCover && a.blocks == b.blocks && a.prominent == b.prominent
     }
 
     struct Headline: Equatable {
@@ -34,13 +36,17 @@ struct CardPlan: Equatable {
     init(_ card: Card) {
         var planner = Planner()
         var children = card.children
-        if let headline = Headline(taking: &children) {
+        if card.cover != nil {
+            hasCover = true
+            children.removeFirst()
+        } else if let headline = Headline(taking: &children) {
             self.headline = headline
         } else if case .image(let url, let alt, .wide)? = children.first {
             hero = (url, alt)
             children.removeFirst()
         }
-        count = children.firstCount
+        // Beside a title that is not there, nobody would see it.
+        count = hasCover ? nil : children.firstCount
         blocks = planner.blocks(children, skipping: count, scope: "")
         prominent = blocks.firstAccent?.name
     }
@@ -75,6 +81,10 @@ indirect enum CardBlock: Equatable {
     case rows([CardRow])
     /// Beside each other where there is room.
     case cells([[CardBlock]])
+    /// The same with two parts, the narrow one first.
+    case split([[CardBlock]])
+    /// Entries that are done one after the other.
+    case steps([CardRow])
     /// Badges, in one line.
     case facts([CardNode.Badge])
     case buttons([CardNode.Button])
@@ -85,7 +95,7 @@ indirect enum CardBlock: Equatable {
 indirect enum CardRow: Equatable {
     /// Badges and buttons of an item have places of their own in it, wherever they stood.
     case entry(CardNode.Item, facts: [CardNode.Badge], body: [CardBlock], buttons: [CardNode.Button])
-    /// A toggle, a slider, a choice or a field.
+    /// A toggle, a slider, a stepper, a choice or a field.
     case input(CardNode)
     /// `key` is its name in `CardInput`.
     case fold(key: String, title: String, opensAtFirst: Bool, [CardBlock])
@@ -103,9 +113,9 @@ private extension [CardBlock] {
             let found: CardNode.Button? = switch block {
             case .buttons(let buttons): buttons.first { $0.tone == .accent && $0.action != nil }
             case .part(_, _, let blocks), .highlight(_, let blocks): blocks.firstAccent
-            case .cells(let cells): cells.lazy.compactMap(\.firstAccent).first
+            case .cells(let cells), .split(let cells): cells.lazy.compactMap(\.firstAccent).first
             // A button of one row is about that row, not about the card.
-            case .rows, .facts, .single: nil
+            case .rows, .steps, .facts, .single: nil
             }
             if let found { return found }
         }
@@ -150,15 +160,16 @@ private struct Planner {
                 alone.children = []
                 blocks.append(.highlight(alone, planner.blocks(item.children, scope: "\(scope)\(item.title)/")))
             case .item(let item): open.append(planner.entry(item, scope: scope))
-            case .toggle, .slider, .choice, .field: open.append(.input(node))
+            case .toggle, .slider, .stepper, .choice, .field: open.append(.input(node))
             case .disclosure(let title, let isOpen, let children):
                 let key = planner.foldKey(scope + title)
                 open.append(.fold(
                     key: key, title: title, opensAtFirst: isOpen, planner.blocks(children, scope: key + "/")
                 ))
-            case .list(let children):
+            case .list(let isNumbered, let children):
                 close()
-                blocks += planner.blocks(children, isList: true, scope: scope)
+                let list = planner.blocks(children, isList: true, scope: scope)
+                blocks += isNumbered ? list.map { if case .rows(let rows) = $0 { .steps(rows) } else { $0 } } : list
             case .row(let children):
                 add(facts: children.compactMap(\.badge))
                 for child in children where child.badge == nil && child.button == nil { add(child, &planner) }
@@ -177,13 +188,17 @@ private struct Planner {
                 close()
                 let cells = children.map { planner.blocks([$0], scope: scope) }.filter { !$0.isEmpty }
                 if !cells.isEmpty { blocks.append(.cells(cells)) }
+            case .split(let children):
+                close()
+                let parts = children.map { planner.blocks([$0], scope: scope) }.filter { !$0.isEmpty }
+                if !parts.isEmpty { blocks.append(.split(parts)) }
             case .badge(let badge): add(facts: [badge])
             case .button(let button): add(buttons: [button])
             case .unknown(let children): for child in children { add(child, &planner) }
             // Only a choice has options.
             case .option: break
             case .count(let count) where count == skipped: skipped = nil
-            case .text, .code, .diff, .progress, .image, .count, .divider:
+            case .text, .code, .diff, .progress, .image, .count, .divider, .cover, .course:
                 close()
                 blocks.append(.single(node))
             }

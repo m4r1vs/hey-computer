@@ -27,7 +27,9 @@ class CardPlanTest {
     /** Every text of the plan, where it would be drawn. */
     private fun textsOf(blocks: List<CardBlock>): List<String?> = blocks.flatMap { block ->
         when (block) {
-            is CardBlock.Part -> listOf(block.title, block.count?.label) + textsOf(block.blocks)
+            is CardBlock.Part -> listOf(block.title, block.count?.label, block.stepper?.label) + textsOf(block.blocks)
+            is CardBlock.Steps -> block.steps.map { it.title }
+            is CardBlock.Split -> block.parts.flatMap(::textsOf)
             is CardBlock.Highlight -> textsOf(block.row)
             is CardBlock.Cells -> block.cells.flatMap(::textsOf)
             is CardBlock.Facts -> block.badges.map { it.text }
@@ -61,7 +63,11 @@ class CardPlanTest {
         is CardNode.Image -> node.alt
         is CardNode.Code -> "code of ${node.lines.size}"
         is CardNode.Diff -> "diff of ${node.lines.size}"
-        is CardNode.Row, is CardNode.Grid, is CardNode.Rows, is CardNode.Unknown, CardNode.Divider -> null
+        is CardNode.Cover -> node.cover.title
+        is CardNode.Course -> node.points.joinToString { it.label }
+        is CardNode.Stepper -> node.label
+        is CardNode.Row, is CardNode.Grid, is CardNode.Rows, is CardNode.Split, is CardNode.Unknown, CardNode.Divider,
+        -> null
     }
 
     @Test
@@ -76,13 +82,66 @@ class CardPlanTest {
         for ((name, card) in cards) {
             val written = buildList { card.walk { add(textOf(it)) } }.filterNotNull().sorted()
             val plan = planOf(card)
-            val drawn = (textsOf(plan.blocks) + plan.count?.label).filterNotNull().sorted()
+            val drawn = (textsOf(plan.blocks) + plan.count?.label + plan.cover?.title).filterNotNull().sorted()
             assertEquals(name, written, drawn)
             card.walk { node ->
                 val control = (node as? CardNode.Control)?.takeIf { it.action != null }?.name ?: return@walk
                 assertTrue("$name: $control", plan.blocks.hasPlaceFor(control))
             }
         }
+    }
+
+    @Test
+    fun aCoverIsTheHeadOnlyIfItComesFirst() {
+        val cover = CardNode.Cover(CardCover(title = "Negroni"))
+        val first = planOf(card(cover, text("a")))
+        assertEquals(cover.cover, first.cover)
+        assertEquals(listOf(CardBlock.Single(text("a"))), first.blocks)
+        val later = planOf(card(text("a"), cover))
+        assertNull("the card says its own title", later.cover)
+        assertEquals(CardBlock.Single(cover), later.blocks.last())
+    }
+
+    @Test
+    fun stepsAreLargeUnlessTheyHoldMoreThanWords() {
+        val steps = listOf(CardNode.Item("Stir", "30 seconds", "5 min"), item("Strain"))
+        assertEquals(CardBlock.Steps(steps), planOf(card(CardNode.Rows(steps, isNumbered = true))).blocks.single())
+        assertTrue(planOf(card(CardNode.Rows(steps))).blocks.single() is CardBlock.Rows)
+        val ticks = listOf(CardNode.Item("Stir", name = "a", checked = false), item("Strain"))
+        val rows = planOf(card(CardNode.Rows(ticks, isNumbered = true))).blocks.single() as CardBlock.Rows
+        assertEquals(listOf("1. Stir", "2. Strain"), rows.rows.map { (it as CardRow.Entry).title })
+    }
+
+    @Test
+    fun aStepperStandsBesideTheHeadingOfItsPart() {
+        val stepper = CardNode.Stepper("n", "Portionen", 1, 2, 1, listOf("1 Glas", "2 Gläser"))
+        val part = planOf(card(CardNode.Section("Zutaten", listOf(stepper, item("Gin"))))).blocks.single() as CardBlock.Part
+        assertEquals(stepper, part.stepper)
+        assertEquals(1, part.blocks.size)
+        assertTrue(phone.hasStepperAtEnd("Zutaten", stepper))
+        assertFalse(phone.copy(fontScale = 2f).hasStepperAtEnd("Zutaten", stepper))
+    }
+
+    @Test
+    fun twoPartsStandBesideEachOtherOnlyWhereThereIsRoom() {
+        assertNull(phone.splitWidths())
+        assertNull(CardRoom(700f, 2f).splitWidths())
+        val (narrow, wide) = CardRoom(700f, 1f).splitWidths()!!
+        assertTrue(narrow < wide && narrow + wide < 700f)
+    }
+
+    @Test
+    fun figuresStandBesideEachOtherAndALongOneAlone() {
+        fun cover(vararg labels: String) = CardCover(figures = labels.map { Figure(it, "5", "mm") })
+        fun columns(vararg labels: String) = phone.figureColumns(listOf(cover(*labels)))
+        assertEquals(3, columns("Zeit", "Glas", "Stärke"))
+        assertEquals("not three and one", 2, columns("Regen noch heute", "Wind", "Luftfeuchte", "Sonne"))
+        val long = cover("Wind", "Luftfeuchte", "Regenwahrscheinlichkeit")
+        val columns = phone.figureColumns(listOf(long))
+        assertEquals(listOf(2, 1), phone.figureLines(long.figures, columns).map { it.size })
+        val both = listOf(cover("A", "B", "C"), cover("A", "B", "C", "Regen noch heute"))
+        assertEquals("for all that can stand there", 2, phone.figureColumns(both))
+        assertEquals(1, phone.figureColumns(listOf(cover())))
     }
 
     @Test

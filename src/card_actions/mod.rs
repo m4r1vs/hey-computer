@@ -60,7 +60,7 @@ use crate::protocol::{
 use crate::store::{self, SettledAction, TurnRecord, TurnStatus, WidgetActionRecord};
 use crate::viewer_core::actions::{approve_distill_changes, project_slug_of_memory_path};
 use crate::widget::{
-    self, Action, Card, CardChange, CardState, Ctx, HostAction, InputValue, NewTask, Values,
+    self, Action, CardChange, CardState, Ctx, HostAction, InputValue, NewTask, Values,
 };
 
 /// One use of a card at a time, so that the second of two reads what the first
@@ -101,31 +101,14 @@ impl Press {
     }
 }
 
-/// What a control does. The arguments are the daemon's own.
-#[derive(Debug, PartialEq)]
-enum What {
-    Host(HostAction),
-    /// A form of Computer's own: this text, and what the inputs hold.
-    Submit(String),
-}
-
-impl What {
-    fn id(&self) -> &'static str {
-        match self {
-            What::Host(action) => action.id(),
-            What::Submit(_) => "submit",
-        }
-    }
-}
-
 /// A control that can be used, on the card as it is stored.
 struct Found {
     turn: TurnRecord,
     spec: WidgetSpec,
-    card: Card,
     /// Of every input, held to the card.
     values: Values,
-    what: What,
+    /// What the control does. The arguments are the daemon's own.
+    what: HostAction,
     /// Whether a turn was started for this before and the card can be used
     /// all the same: that turn did not get to the end, or it made this card.
     again: bool,
@@ -229,11 +212,14 @@ fn find(state_dir: &Path, press: &Press) -> Result<std::result::Result<Found, Re
         }
     }
     let what = match card.control(&press.control).and_then(|node| node.action()) {
-        Some(Action::Host { .. }) => host.remove(&press.control).map(What::Host),
-        Some(Action::Submit { text }) => Some(What::Submit(text.clone())),
-        // The client does these itself.
+        Some(Action::Host { .. }) => host.remove(&press.control),
+        // The client does these itself, and no card has a `submit`.
         Some(
-            Action::Prompt { .. } | Action::Compose { .. } | Action::Url { .. } | Action::Unknown,
+            Action::Prompt { .. }
+            | Action::Compose { .. }
+            | Action::Url { .. }
+            | Action::Submit { .. }
+            | Action::Unknown,
         )
         | None => None,
     };
@@ -257,7 +243,6 @@ fn find(state_dir: &Path, press: &Press) -> Result<std::result::Result<Found, Re
         again,
         turn,
         spec,
-        card,
         values,
         what,
     }))
@@ -616,12 +601,10 @@ async fn carry_out(svc: &DaemonServices, press: &Press, trust: &CallerTrust) -> 
     // A lamp or a player may take seconds, and leaves nothing on the card that
     // another use has to see.
     let alone = match &found.what {
-        What::Host(
-            HostAction::JournalTick { .. }
-            | HostAction::JournalAdd { .. }
-            | HostAction::MemoryApprove { .. },
-        ) => Some(alone),
-        What::Host(_) | What::Submit(_) => {
+        HostAction::JournalTick { .. }
+        | HostAction::JournalAdd { .. }
+        | HostAction::MemoryApprove { .. } => Some(alone),
+        _ => {
             drop(alone);
             None
         }
@@ -759,13 +742,11 @@ async fn without_a_turn(
     control: &str,
 ) -> Ended {
     match &found.what {
-        What::Host(
-            action @ (HostAction::HueSet { .. }
-            | HostAction::HueScene { .. }
-            | HostAction::HueAllOff { .. }
-            | HostAction::SpotifyPlay { .. }),
-        ) => with_a_tool(svc, trust, found, action, control).await,
-        What::Host(HostAction::JournalTick { note, index, .. }) => {
+        action @ (HostAction::HueSet { .. }
+        | HostAction::HueScene { .. }
+        | HostAction::HueAllOff { .. }
+        | HostAction::SpotifyPlay { .. }) => with_a_tool(svc, trust, found, action, control).await,
+        HostAction::JournalTick { note, index, .. } => {
             let done = wants(&found.values, control);
             let (note, index, rows) = (
                 note.clone(),
@@ -784,7 +765,7 @@ async fn without_a_turn(
             })
             .await
         }
-        What::Host(HostAction::JournalAdd { note }) => {
+        HostAction::JournalAdd { note } => {
             let text = match found.values.get(control) {
                 Some(InputValue::Text(text)) if !text.trim().is_empty() => text.trim().to_string(),
                 _ => return Ended::not_done(Outcome::Refused, "The task is empty."),
@@ -801,11 +782,11 @@ async fn without_a_turn(
             })
             .await
         }
-        What::Host(HostAction::MemoryApprove {
+        HostAction::MemoryApprove {
             target_file,
             hunks,
             skill,
-        }) => {
+        } => {
             let ticked = |name: &str| wants(&found.values, name);
             let hunks: Vec<_> = hunks
                 .iter()
@@ -863,12 +844,9 @@ async fn without_a_turn(
             ended
         }
         // `prompts::for_action` has a prompt for each of these.
-        What::Host(
-            HostAction::TaskTick { .. }
-            | HostAction::PlanConfirm { .. }
-            | HostAction::PlanDraft { .. },
-        )
-        | What::Submit(_) => Ended::not_done(Outcome::Failed, "This needs a turn."),
+        HostAction::TaskTick { .. }
+        | HostAction::PlanConfirm { .. }
+        | HostAction::PlanDraft { .. } => Ended::not_done(Outcome::Failed, "This needs a turn."),
     }
 }
 
