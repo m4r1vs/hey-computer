@@ -422,13 +422,17 @@ pub struct OAuthProviderConfig {
 
 /// Default Google Workspace OAuth scopes requested when
 /// `server.integrations.google_workspace_scopes` is empty.
+/// They cover every tool of the services `google-workspace-mcp` starts with by default: a narrower
+/// set would take rights away from an account that is reconnected from the dashboard.
 pub const DEFAULT_GOOGLE_WORKSPACE_SCOPES: &[&str] = &[
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
     "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
     "https://www.googleapis.com/auth/calendar",
-    "https://www.googleapis.com/auth/contacts.readonly",
-    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/contacts",
+    "https://www.googleapis.com/auth/drive",
     "https://www.googleapis.com/auth/tasks",
 ];
 

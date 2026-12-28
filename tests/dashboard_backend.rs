@@ -2183,6 +2183,14 @@ async fn google_workspace_web_callback_and_desktop_paste_multi_account_sec10() {
                     let params: HashMap<String, String> = url::form_urlencoded::parse(&body)
                         .into_owned()
                         .collect();
+                    if params.get("refresh_token").map(String::as_str)
+                        == Some("GW_REFRESH_REVOKED_555")
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({ "error": "invalid_grant" })),
+                        );
+                    }
                     let code = params.get("code").cloned().unwrap_or_default();
                     st.exchanges.lock().unwrap().push(params);
                     let (access, refresh) = if code == "GW_CODE_ALICE" {
@@ -2506,6 +2514,37 @@ async fn google_workspace_web_callback_and_desktop_paste_multi_account_sec10() {
         .unwrap();
     assert_eq!(gw2["state"], "ok");
     assert_eq!(gw2["summary"], "2 account(s) authenticated");
+    assert!(gw2.get("expires_at_ms").is_none());
+
+    // A grant Google no longer accepts must not look healthy.
+    let mut revoked: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bob_path).unwrap()).unwrap();
+    revoked["refresh_token"] = "GW_REFRESH_REVOKED_555".into();
+    std::fs::write(&bob_path, revoked.to_string()).unwrap();
+    let h3: serde_json::Value = client
+        .get(format!(
+            "{}/api/v1/integrations/health?refresh=1",
+            h.dash_base
+        ))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gw3 = h3["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "google_workspace")
+        .unwrap();
+    assert_eq!(gw3["state"], "auth_required");
+    assert_eq!(gw3["action_kind"], "google_workspace_oauth");
+    assert_eq!(
+        gw3["summary"],
+        "Sign-in expired or revoked for 1 of 2 account(s)"
+    );
 
     let audit_text = client
         .get(format!("{}/api/v1/audit?limit=100", h.dash_base))

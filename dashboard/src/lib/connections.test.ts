@@ -49,7 +49,7 @@ describe('connections.ts (all 11 integrations action mapping)', () => {
           state: 'warn',
         }),
         expectedAction: { kind: 'google_workspace_oauth' },
-        expectedLabel: 'Connect Account',
+        expectedLabel: 'Add / Reconnect Account',
       },
       {
         item: makeItem({ id: 'linear', action_kind: 'oauth', state: 'auth_required' }),

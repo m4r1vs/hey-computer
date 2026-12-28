@@ -4,8 +4,11 @@
 //! external credentials, bridges, vaults, and MCP servers while strictly
 //! preserving `SEC-10`: zero tokens, secrets, or pairing codes ever appear in
 //! [`IntegrationStatus`] payloads or logs.
+//!
+//! Files alone cannot tell whether Google still accepts a sign-in, so each Google
+//! account's refresh token is tried at its token endpoint, at most every 15 minutes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -16,6 +19,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
@@ -27,13 +31,19 @@ use crate::config::{IntegrationGuideConfig, IntegrationGuideStepConfig, OAuthPro
 use crate::daemon::DaemonServices;
 use crate::lines::{self, Line};
 use crate::protocol::{AgentState, McpOAuthWarningKind};
-use crate::server::oauth::{wipe_bytes, wipe_string};
+use crate::server::oauth::{self, wipe_bytes, wipe_string};
 use crate::store::{self, DeviceRole};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
 const FORCE_REFRESH_FLOOR: Duration = Duration::from_secs(2);
 const SLACK_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// How long Google's answer about a refresh token is reused. A dead one never comes back to life and
+/// a new sign-in brings a new token, so this only delays noticing a revoked one.
+const GOOGLE_GRANT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// The same when Google gave no answer, so that an outage does not stay on the card.
+const GOOGLE_GRANT_RETRY_TTL: Duration = Duration::from_secs(60);
+const MAX_GOOGLE_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const SLACK_AUTH_TEST_URL: &str = "https://slack.com/api/auth.test";
 const MAX_SLACK_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_SLACK_TOKEN_FILE_BYTES: u64 = 16 * 1024;
@@ -136,17 +146,61 @@ enum SlackAuthTestOutcome {
     Warn,
 }
 
+/// What Google said about one stored refresh token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoogleGrantOutcome {
+    Valid,
+    /// `invalid_grant`: expired or revoked, only a new sign-in helps.
+    Rejected,
+    /// No usable answer (network, timeout, any other error).
+    Unknown,
+}
+
+impl GoogleGrantOutcome {
+    fn ttl(self) -> Duration {
+        match self {
+            Self::Valid | Self::Rejected => GOOGLE_GRANT_CACHE_TTL,
+            Self::Unknown => GOOGLE_GRANT_RETRY_TTL,
+        }
+    }
+}
+
+/// The parts of a `google-workspace-mcp` credential file that a token refresh needs.
+#[derive(Deserialize)]
+struct GoogleGrant {
+    refresh_token: String,
+    client_id: String,
+    client_secret: String,
+    #[serde(default)]
+    token_uri: Option<String>,
+}
+
+impl GoogleGrant {
+    fn cache_key(&self) -> [u8; 32] {
+        Sha256::digest(self.refresh_token.as_bytes()).into()
+    }
+}
+
+impl Drop for GoogleGrant {
+    fn drop(&mut self) {
+        wipe_string(&mut self.refresh_token);
+        wipe_string(&mut self.client_secret);
+    }
+}
+
 #[derive(Default)]
 struct HealthCacheInner {
     entry: Option<(Instant, Vec<IntegrationStatus>)>,
     last_forced_refresh: Option<Instant>,
     slack_auth_test: Option<(Instant, SlackAuthTestOutcome)>,
+    /// Keyed by the SHA-256 of the refresh token, so a new sign-in is checked at once.
+    google_grants: HashMap<[u8; 32], (Instant, GoogleGrantOutcome)>,
     spotify_cli_override: Option<bool>,
 }
 
 /// Short-lived TTL cache (10s) around [`probe_all_integrations`], with a 2s
-/// rate floor for `?refresh=1` forced refreshes and a 60s cache for opt-in
-/// Slack `auth.test` checks.
+/// rate floor for `?refresh=1` forced refreshes, a 60s cache for opt-in
+/// Slack `auth.test` checks and a 15min cache for Google refresh tokens.
 pub struct HealthCache {
     ttl: Duration,
     force_floor: Duration,
@@ -239,6 +293,41 @@ impl HealthCache {
         if let Ok(mut guard) = self.inner.lock() {
             guard.slack_auth_test = Some((Instant::now(), outcome));
         }
+    }
+
+    /// Ask Google about each grant whose last answer is too old, all at once.
+    async fn check_google_grants(&self, grants: Vec<GoogleGrant>) -> Vec<GoogleGrantOutcome> {
+        let keys: Vec<[u8; 32]> = grants.iter().map(GoogleGrant::cache_key).collect();
+        let mut known = HashMap::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .google_grants
+                .retain(|key, (at, outcome)| keys.contains(key) && at.elapsed() < outcome.ttl());
+            known.extend(guard.google_grants.iter().map(|(k, (_, o))| (*k, *o)));
+        }
+
+        let mut checks = tokio::task::JoinSet::new();
+        for (key, grant) in keys.iter().copied().zip(grants) {
+            if !known.contains_key(&key) {
+                checks.spawn(async move { (key, check_google_grant(&grant).await) });
+            }
+        }
+        while let Some(done) = checks.join_next().await {
+            let Ok((key, outcome)) = done else { continue };
+            known.insert(key, outcome);
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.google_grants.insert(key, (Instant::now(), outcome));
+            }
+        }
+
+        keys.iter()
+            .map(|key| {
+                known
+                    .get(key)
+                    .copied()
+                    .unwrap_or(GoogleGrantOutcome::Unknown)
+            })
+            .collect()
     }
 }
 
@@ -459,18 +548,24 @@ async fn probe_google_workspace(svc: &DaemonServices, now_ms: i64) -> Integratio
     let guide = configured_guide(&svc.config, IntegrationId::GoogleWorkspace);
     let fallback_guide = guide.clone();
 
-    tokio::task::spawn_blocking(move || {
-        inspect_google_workspace_credentials_dir(
+    let inspected = tokio::task::spawn_blocking(move || {
+        let status = inspect_google_workspace_credentials_dir(
             &creds_dir,
             configured_via_mcp,
             has_client_secret,
             expected_accounts,
             guide,
             now_ms,
-        )
+        );
+        (status, load_google_grants(&creds_dir))
     })
-    .await
-    .unwrap_or_else(|_| IntegrationStatus {
+    .await;
+    if let Ok((mut status, grants)) = inspected {
+        let outcomes = svc.health_cache.check_google_grants(grants).await;
+        apply_google_grant_outcomes(&mut status, &outcomes);
+        return status;
+    }
+    IntegrationStatus {
         id: IntegrationId::GoogleWorkspace,
         name: "Google Workspace".to_string(),
         state: IntegrationState::Warn,
@@ -486,13 +581,107 @@ async fn probe_google_workspace(svc: &DaemonServices, now_ms: i64) -> Integratio
         action_url: None,
         guide: fallback_guide,
         last_checked_ms: now_ms,
-    })
+    }
+}
+
+/// Whether `path` is an account of `google-workspace-mcp`: skips hidden and
+/// temporary files, its transient PKCE state file, symlinks and empty files.
+fn is_google_credential_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') || name == "oauth_states.json" || !name.ends_with(".json") {
+        return false;
+    }
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file() && meta.len() > 0)
+}
+
+/// Read the accounts whose refresh token can be checked with Google.
+fn load_google_grants(dir: &Path) -> Vec<GoogleGrant> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_google_credential_file(path))
+        .filter_map(|path| {
+            if fs::metadata(&path).ok()?.len() > MAX_TOKEN_INSPECT_BYTES {
+                return None;
+            }
+            let mut raw = fs::read(&path).ok()?;
+            let grant = serde_json::from_slice::<GoogleGrant>(&raw).ok();
+            wipe_bytes(&mut raw);
+            grant.filter(|g| !g.refresh_token.trim().is_empty())
+        })
+        .collect()
+}
+
+/// Refresh once, as `google-workspace-mcp` does itself: the only way to learn
+/// whether Google still accepts a refresh token. Google keeps the refresh token
+/// as it is, and the new access token is dropped unread.
+async fn check_google_grant(grant: &GoogleGrant) -> GoogleGrantOutcome {
+    let token_uri = grant
+        .token_uri
+        .as_deref()
+        .unwrap_or(oauth::DEFAULT_GOOGLE_TOKEN_URI);
+    let Ok(token_uri) = oauth::validate_oauth_endpoint_url(token_uri) else {
+        return GoogleGrantOutcome::Unknown;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(PROBE_TIMEOUT)
+        .redirect(RedirectPolicy::none())
+        .build()
+    else {
+        return GoogleGrantOutcome::Unknown;
+    };
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", grant.refresh_token.as_str()),
+        ("client_id", grant.client_id.as_str()),
+        ("client_secret", grant.client_secret.as_str()),
+    ];
+    let Ok(resp) = client.post(token_uri).form(&form).send().await else {
+        return GoogleGrantOutcome::Unknown;
+    };
+    let Ok((status, mut body)) =
+        oauth::read_bounded_http_body(resp, MAX_GOOGLE_TOKEN_RESPONSE_BYTES).await
+    else {
+        return GoogleGrantOutcome::Unknown;
+    };
+    let rejected = !status.is_success()
+        && serde_json::from_slice::<serde_json::Value>(&body)
+            .is_ok_and(|v| v.get("error").and_then(|e| e.as_str()) == Some("invalid_grant"));
+    wipe_bytes(&mut body);
+    if status.is_success() {
+        GoogleGrantOutcome::Valid
+    } else if rejected {
+        GoogleGrantOutcome::Rejected
+    } else {
+        GoogleGrantOutcome::Unknown
+    }
+}
+
+/// Correct what the credential files alone suggest by what Google said.
+fn apply_google_grant_outcomes(status: &mut IntegrationStatus, outcomes: &[GoogleGrantOutcome]) {
+    let count = |wanted| outcomes.iter().filter(|o| **o == wanted).count();
+    let total = outcomes.len();
+    let rejected = count(GoogleGrantOutcome::Rejected);
+    let unknown = count(GoogleGrantOutcome::Unknown);
+    if rejected > 0 {
+        status.state = IntegrationState::AuthRequired;
+        status.summary = format!("Sign-in expired or revoked for {rejected} of {total} account(s)");
+    } else if unknown > 0 && status.state == IntegrationState::Ok {
+        status.state = IntegrationState::Warn;
+        status.summary = format!("Could not check {unknown} of {total} account(s) with Google");
+    }
 }
 
 /// Strictly read-only inspection of a `google-workspace-mcp` credentials
-/// directory. Counts only valid JSON credentials containing a `refresh_token`
-/// and NEVER returns or logs token strings, client secrets, or account email
-/// addresses (`SEC-10`).
+/// directory. Counts only valid JSON credentials containing a `refresh_token`,
+/// reports no expiry (the one in the file is that of the hourly access token,
+/// which renews itself), and NEVER returns or logs token strings, client
+/// secrets, or account email addresses (`SEC-10`).
 fn inspect_google_workspace_credentials_dir(
     dir: &Path,
     configured_via_mcp: bool,
@@ -556,35 +745,19 @@ fn inspect_google_workspace_credentials_dir(
     };
 
     let mut account_count: usize = 0;
-    let mut earliest_expiry_ms: Option<i64> = None;
 
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        // Skip hidden/temp files and google-workspace-mcp's transient PKCE state file.
-        if name.starts_with('.') || name == "oauth_states.json" || !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
-            continue;
-        }
-        if let TokenFileInspection::Json {
-            expires_at_ms,
-            has_refresh_token: true,
-        } = inspect_token_file(&path)
+        if is_google_credential_file(&path)
+            && matches!(
+                inspect_token_file(&path),
+                TokenFileInspection::Json {
+                    has_refresh_token: true,
+                    ..
+                }
+            )
         {
             account_count += 1;
-            if let Some(exp) = expires_at_ms {
-                earliest_expiry_ms = Some(match earliest_expiry_ms {
-                    Some(prev) => prev.min(exp),
-                    None => exp,
-                });
-            }
         }
     }
 
@@ -606,7 +779,7 @@ fn inspect_google_workspace_credentials_dir(
             name: "Google Workspace".to_string(),
             state: IntegrationState::Warn,
             summary: format!("{account_count} of {expected_accounts} accounts authenticated"),
-            expires_at_ms: earliest_expiry_ms,
+            expires_at_ms: None,
             action_kind,
             action_url: None,
             guide,
@@ -618,7 +791,7 @@ fn inspect_google_workspace_credentials_dir(
             name: "Google Workspace".to_string(),
             state: IntegrationState::Ok,
             summary: format!("{account_count} account(s) authenticated"),
-            expires_at_ms: earliest_expiry_ms,
+            expires_at_ms: None,
             action_kind,
             action_url: None,
             guide,
@@ -2462,7 +2635,7 @@ mod tests {
             IntegrationActionKind::GoogleWorkspaceOAuth
         );
 
-        // Two valid credential JSON files -> Ok with account count, earliest expiry, zero leaked secrets/emails.
+        // Two valid credential JSON files -> Ok with account count, no access-token expiry, zero leaked secrets/emails.
         fs::write(
             dir.join("bob@example.com.json"),
             serde_json::json!({
@@ -2483,14 +2656,7 @@ mod tests {
             IntegrationActionKind::GoogleWorkspaceOAuth
         );
 
-        let expected_earliest = (time::OffsetDateTime::parse(
-            "2027-01-10T08:30:00.500000Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap()
-        .unix_timestamp_nanos()
-            / 1_000_000) as i64;
-        assert_eq!(ok_status.expires_at_ms, Some(expected_earliest));
+        assert_eq!(ok_status.expires_at_ms, None);
 
         let serialized = serde_json::to_string(&ok_status).unwrap();
         for forbidden in [
@@ -2509,6 +2675,93 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn google_grants_are_checked_once_and_decide_the_state() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_in_mock = hits.clone();
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move |body: String| {
+                let hits = hits_in_mock.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    assert!(body.contains("grant_type=refresh_token"));
+                    let (code, json) = if body.contains("refresh_token=live") {
+                        (200, r#"{"access_token":"new"}"#)
+                    } else if body.contains("refresh_token=dead") {
+                        (400, r#"{"error":"invalid_grant"}"#)
+                    } else {
+                        (503, "busy")
+                    };
+                    (axum::http::StatusCode::from_u16(code).unwrap(), json)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_uri = format!("http://{}/token", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let grants = |tokens: &[&str]| -> Vec<GoogleGrant> {
+            tokens
+                .iter()
+                .map(|token| GoogleGrant {
+                    refresh_token: token.to_string(),
+                    client_id: "id".to_string(),
+                    client_secret: "secret".to_string(),
+                    token_uri: Some(token_uri.clone()),
+                })
+                .collect()
+        };
+        let healthy = || IntegrationStatus {
+            id: IntegrationId::GoogleWorkspace,
+            name: "Google Workspace".to_string(),
+            state: IntegrationState::Ok,
+            summary: "2 account(s) authenticated".to_string(),
+            expires_at_ms: None,
+            action_kind: IntegrationActionKind::GoogleWorkspaceOAuth,
+            action_url: None,
+            guide: None,
+            last_checked_ms: 0,
+        };
+
+        use GoogleGrantOutcome::{Rejected, Unknown, Valid};
+        let cache = HealthCache::new();
+        let all = ["live", "dead", "busy"];
+        assert_eq!(
+            cache.check_google_grants(grants(&all)).await,
+            [Valid, Rejected, Unknown]
+        );
+        assert_eq!(
+            cache.check_google_grants(grants(&all)).await,
+            [Valid, Rejected, Unknown]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "answers are cached");
+        // A new sign-in brings a new token, which must not inherit the old answer.
+        assert_eq!(
+            cache.check_google_grants(grants(&["live", "live2"])).await,
+            [Valid, Valid]
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        mock.abort();
+
+        let mut status = healthy();
+        apply_google_grant_outcomes(&mut status, &[Valid, Valid]);
+        assert_eq!(status, healthy());
+        apply_google_grant_outcomes(&mut status, &[Valid, Unknown]);
+        assert_eq!(status.state, IntegrationState::Warn);
+        let mut status = healthy();
+        apply_google_grant_outcomes(&mut status, &[Unknown, Rejected]);
+        assert_eq!(status.state, IntegrationState::AuthRequired);
+        assert_eq!(
+            status.summary,
+            "Sign-in expired or revoked for 1 of 2 account(s)"
+        );
     }
 
     #[test]

@@ -27,7 +27,7 @@ export function actionButtonLabel(item: IntegrationStatus): string {
       }
       return item.state === 'ok' ? 'Reconnect OAuth' : 'Connect OAuth';
     case 'google_workspace_oauth':
-      return item.state === 'ok' ? 'Add / Reconnect Account' : 'Connect Account';
+      return 'Add / Reconnect Account';
     case 'spotify_credentials':
       return item.state === 'ok' ? 'Update Credentials' : 'Upload Credentials';
     case 'qr_pair':

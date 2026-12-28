@@ -53,7 +53,7 @@ const MAX_OAUTH_PARAM_LEN: usize = 4096;
 const MAX_CALLBACK_URL_LEN: usize = 8192;
 const MAX_MCP_TOKENS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_GOOGLE_AUTH_URI: &str = "https://accounts.google.com/o/oauth2/auth";
-const DEFAULT_GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+pub(crate) const DEFAULT_GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const DEFAULT_GOOGLE_USERINFO_URI: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 
 /// Supported dashboard OAuth2 providers.
@@ -672,7 +672,7 @@ struct GoogleClientSecretEnvelope {
     installed: Option<GoogleClientSecretInner>,
 }
 
-fn validate_oauth_endpoint_url(raw: &str) -> Result<String> {
+pub(crate) fn validate_oauth_endpoint_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         bail!("OAuth endpoint URL must be non-empty without control characters");
@@ -1174,7 +1174,7 @@ pub(crate) async fn finish_google_workspace_oauth(
     res
 }
 
-async fn read_bounded_http_body(
+pub(crate) async fn read_bounded_http_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> std::result::Result<(StatusCode, Vec<u8>), &'static str> {
