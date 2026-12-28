@@ -13,7 +13,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hc_markdown::{BlockKind, Segment, claim_slots, render_answer};
+use hc_markdown::{BlockKind, Segment, claim_slots, render_answer, without_unfinished_slot};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -96,7 +96,13 @@ impl AnswerRenderer {
         }
     }
 
-    /// The whole HTML of `markdown`.
+    /// The HTML of an answer that is still written, without the line of a card
+    /// that is not complete yet.
+    pub fn render_growing(&mut self, markdown: &str) -> String {
+        self.render(without_unfinished_slot(markdown))
+    }
+
+    /// The whole HTML of `markdown`, which is complete: nothing is held back.
     pub fn render(&mut self, markdown: &str) -> String {
         let Some(parts) = &mut self.parts else {
             return render_markdown_cached(markdown, Some(&mut self.code_cache));
@@ -223,6 +229,40 @@ mod tests {
             ids(&segments(&widgets)),
             ["m0", "c:agenda", "m1", "c:agenda~2", "m3", "c:trains"]
         );
+    }
+
+    /// For every step of an answer: no letter of a line for a card is seen, the
+    /// ids stay, and the last step is what the complete answer is.
+    #[test]
+    fn the_line_of_a_card_is_never_seen_while_it_is_written() {
+        for on in [false, true] {
+            let mut growing = AnswerRenderer::with_segments(on);
+            let mut ids_so_far: Vec<String> = Vec::new();
+            for end in 1..=ANSWER.len() {
+                let html = growing.render_growing(&ANSWER[..end]);
+                // An empty one would have the web view show the raw text.
+                assert!(html.starts_with("<div"), "{html}");
+                assert!(!html.contains(':'), "{end}: {html}");
+                let Some(segments) = growing.segments(&[]) else {
+                    continue;
+                };
+                assert!(!json!(segments).to_string().contains("::"), "{end}");
+                let now: Vec<String> = ids(&segments).into_iter().map(String::from).collect();
+                assert!(
+                    now.starts_with(&ids_so_far),
+                    "{end}: {ids_so_far:?} {now:?}"
+                );
+                ids_so_far = now;
+            }
+            let mut complete = AnswerRenderer::with_segments(on);
+            assert_eq!(growing.render_growing(ANSWER), complete.render(ANSWER));
+            assert_eq!(growing.segments(&[]), complete.segments(&[]));
+        }
+        // Complete, it is what was written.
+        let mut renderer = AnswerRenderer::with_segments(true);
+        assert!(renderer.render("Text.\n\n::wid").contains("::wid"));
+        assert!(!renderer.render_growing("Text.\n\n::wid").contains("::wid"));
+        assert!(renderer.render_growing("```\n::wid").contains("::wid"));
     }
 
     #[test]

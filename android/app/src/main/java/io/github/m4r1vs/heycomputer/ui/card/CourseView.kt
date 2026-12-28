@@ -71,6 +71,7 @@ import io.github.m4r1vs.heycomputer.widget.CoursePoint
 import io.github.m4r1vs.heycomputer.widget.Tone
 import io.github.m4r1vs.heycomputer.widget.canPress
 import io.github.m4r1vs.heycomputer.widget.degrees
+import io.github.m4r1vs.heycomputer.widget.hasBand
 import io.github.m4r1vs.heycomputer.widget.marked
 import io.github.m4r1vs.heycomputer.widget.pressed
 import io.github.m4r1vs.heycomputer.widget.runsOf
@@ -116,9 +117,9 @@ private fun Columns(course: CardNode.Course, isInRow: Boolean) {
             // They stay where they are read while the numbers scroll.
             val heading = Modifier.width(room.width.dp).graphicsLayer { translationX = scroll.value.toFloat() }
             if (course.points.any { it.amount != null || it.amountText != null }) {
-                RowHeading(course.amountLabel, inset, heading.padding(top = 8.dp, bottom = 8.dp))
-                Band(course, columns)
-                Numbers(course, columns, marked, { it.amountText }, Modifier.padding(top = 4.dp))
+                RowHeading(course.amountLabel, inset, heading.padding(top = 8.dp, bottom = if (course.hasBand) 8.dp else 4.dp))
+                if (course.hasBand) Band(course, columns)
+                Numbers(course, columns, marked, { it.amountText }, Modifier.padding(top = if (course.hasBand) 4.dp else 0.dp))
             }
             if (course.points.any { it.extra != null }) {
                 RowHeading(course.extraLabel, inset, heading.padding(top = 14.dp, bottom = 4.dp))
@@ -219,7 +220,7 @@ private val ICON = 34.dp
 /**
  * A groove for each day, from the coldest to the warmest of all of them, and in it what the day has of that. Its numbers
  * stand at the ends of the groove: at those of the bar, a week in which little changes would be full of holes. Or a
- * line from hour to hour with a number above each.
+ * line from hour to hour with a number above each, if there is a change to draw.
  */
 @Composable
 private fun Temperatures(course: CardNode.Course, columns: CourseColumns) {
@@ -233,13 +234,19 @@ private fun Temperatures(course: CardNode.Course, columns: CourseColumns) {
     val groove = colors.onSurface.copy(alpha = 0.1f)
     val scale = LocalCardRoom.current.fontScale.coerceAtLeast(1f)
     val words = (if (course.isRange) HIGH_ROOM else LABEL_ROOM) * scale
-    val below = if (course.isRange) LOW_ROOM * scale else 8.dp
+    val below = when {
+        course.isRange -> LOW_ROOM * scale
+        heights.hasLine -> 8.dp
+        else -> 0.dp
+    }
     Canvas(Modifier.padding(top = 4.dp).width(columns.width.dp).height(words + heights.height.dp + below)) {
         fun x(point: Int) = columns.center(point).dp.toPx()
         fun y(dp: Float) = (words + dp.dp).toPx()
         fun nothing(point: Int) {
             val gap = measurer.measure(NOTHING, lowStyle)
-            val at = Offset(x(point) - gap.size.width / 2, y(heights.height / 2) - gap.size.height / 2)
+            // Without a line it stands among the numbers.
+            val middle = if (heights.height > 0) y(heights.height / 2) else y(0f) - 7.dp.toPx() - capHeight(highStyle) / 2
+            val at = Offset(x(point) - gap.size.width / 2, middle - gap.size.height / 2)
             drawText(gap, alpha = 0.6f, topLeft = at)
         }
         if (course.isRange) {
@@ -260,9 +267,11 @@ private fun Temperatures(course: CardNode.Course, columns: CourseColumns) {
             course.points.forEachIndexed { index, point -> if (point.high == null) nothing(index) }
             for (run in runsOf(course.points.map { it.high })) {
                 val places = run.map { Offset(x(it), y(heights.y(course.points[it].high!!))) }
-                drawPath(smooth(places), accent, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                if (heights.hasLine) {
+                    drawPath(smooth(places), accent, style = Stroke(3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                }
                 run.zip(places) { index, at ->
-                    drawCircle(accent, 4.dp.toPx(), at)
+                    if (heights.hasLine) drawCircle(accent, 4.dp.toPx(), at)
                     degrees(measurer, course.points[index].high!!, highStyle, at.x, above = at.y - 7.dp.toPx())
                 }
             }
@@ -382,7 +391,8 @@ private fun Band(course: CardNode.Course, columns: CourseColumns) {
             }
             val fill = listOf(accent.copy(alpha = 0.5f), accent.copy(alpha = 0.12f))
             drawPath(area, Brush.verticalGradient(fill))
-            drawPath(crest, accent, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            // It ends where the card does.
+            drawPath(crest, accent, style = Stroke(2.dp.toPx(), join = StrokeJoin.Round))
         }
     }
 }

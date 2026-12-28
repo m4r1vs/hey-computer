@@ -68,6 +68,7 @@ private fun brief(assets: AssetManager, plan: String) =
 private val DESIGNED = mapOf(
     "weather" to Triple("weather_rain_week", "Wie wird das Wetter diese Woche?", "Bis zum Wochenende bleibt es nass, am Sonntag kann es schneien."),
     "storm" to Triple("weather_storm_day", "Wie schlimm wird der Sturm?", "Am stärksten ist er gegen 18 Uhr."),
+    "calm" to Triple("weather_calm_evening", "Do I need an umbrella tonight?", "Hardly: a few drops until midnight."),
     "recipe" to Triple("recipe_negroni_photo", "Wie macht man einen Negroni?", "Drei Zutaten zu gleichen Teilen."),
 )
 

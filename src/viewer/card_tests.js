@@ -1099,6 +1099,30 @@ function runCardTests(fixtures) {
   check("little change looks like little", daysOf(course([{ label: "a", low: 3, high: 4 }, { label: "b", low: 3, high: 3 }]))
     .map((cell) => cell[2]), ["43.4 19.2", "54.6 8"]);
 
+  // A calm course is only numbers: no level line that looks like a slider, and no bars that are all alike.
+  const marksOf = (root) => ["hc-dot", "hc-course-line", "hc-bar", "hc-course-band"]
+    .filter((name) => root.all((n) => n.has(name) || n.attributes.class === name).length > 0);
+  const hoursOf = (highs, amounts) => course(highs.map((high, i) => ({ label: String(i), high, amount: amounts[i], amount_text: "r" + i })));
+  root = hoursOf([7, 7, 8], [75, 249, 30]);
+  check("a calm evening", [marksOf(root), daysOf(root), rowsOf(root, "hc-course-values")],
+    [[], [["7\u00b0 0"], ["7\u00b0 0"], ["8\u00b0 0"]], [["r0", "r1", "r2"]]]);
+  check("one hour", marksOf(hoursOf([7], [75])), []);
+  check("two degrees", marksOf(hoursOf([7, 8, 9], [75, 249, 30])), ["hc-dot", "hc-course-line"]);
+  check("a millimeter in an hour", marksOf(hoursOf([7, 7, 7], [75, 250, 30])), ["hc-course-band"]);
+  check("dry", marksOf(hoursOf([7, 7, 7], [0, 0, 0])), ["hc-course-band"]);
+  const dayOf = (amount) => marksOf(course([{ label: "a", low: 7, high: 7, amount }, { label: "b", low: 7, high: 7, amount: 0 }]));
+  check("a millimeter in a day", [dayOf(99), dayOf(100), dayOf(0)], [[], ["hc-bar"], ["hc-bar"]]);
+
+  // No figure is alone in a line: three in one or none, five are three and two.
+  const figuresOf = (...labels) => {
+    const list = headed({ figures: labels.map((label) => ({ label, value: "1" })) }).all((n) => n.tagName === "dl")[0];
+    const [most, two] = ["--most", "--need-of-two"].map((name) => Number(list.style.values[name]));
+    return [most, two < 9999, new Set(list.childNodes.map((n, i) => (i % most) + ":" + n.style.values["--own"])).size === most];
+  };
+  check("figures in lines", [["a"], ["a", "bb"], ["a", "bb", "cccc"], ["a", "bb", "c", "d"], ["a", "bb", "c", "dddd", "e"], ["a", "b", "c", "d", "e", "f"], ["a", "b", "c", "d", "e", "f", "g"]]
+    .map((labels) => figuresOf(...labels)),
+  [[1, false, true], [2, false, true], [3, false, true], [4, true, true], [3, false, true], [3, true, true], [4, false, true]]);
+
   // What the head could say is not in the text of the page, and a document does not have it.
   const uneven = JSON.parse(JSON.stringify(fixtures["expand/weather_rain_week"].view));
   uneven.children[0].figures = [];

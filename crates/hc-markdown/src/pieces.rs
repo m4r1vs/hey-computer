@@ -63,11 +63,13 @@ pub(crate) enum Piece<'a> {
     },
 }
 
+const SLOT_START: &str = "::widget[";
+
 /// Recognize a standalone `::widget[<target>]` placeholder line.
 /// `<target>` matches a widget `id` or `kind` (`1..=64` ASCII `[A-Za-z0-9_-]`).
 pub(crate) fn parse_widget_slot(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    let inner = trimmed.strip_prefix("::widget[")?.strip_suffix(']')?.trim();
+    let inner = trimmed.strip_prefix(SLOT_START)?.strip_suffix(']')?.trim();
     if inner.is_empty()
         || inner.len() > 64
         || !inner
@@ -77,6 +79,34 @@ pub(crate) fn parse_widget_slot(text: &str) -> Option<String> {
         return None;
     }
     Some(inner.to_string())
+}
+
+/// An answer that is still written, without its last line for as long as that
+/// can become a slot, which nobody should read. If it turns out to be something
+/// else, it is there with the next letter. Not for an answer that is complete.
+pub fn without_unfinished_slot(markdown: &str) -> &str {
+    let start = markdown.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+    let (before, line) = markdown.split_at(start);
+    let begun = line.trim_start();
+    // The shortest way to a slot from here.
+    let end = match begun.strip_prefix(SLOT_START) {
+        Some(target) if target.trim().is_empty() => "a]",
+        Some(_) => "]",
+        None if !begun.is_empty() && SLOT_START.starts_with(begun) => {
+            &format!("{}a]", &SLOT_START[begun.len()..])
+        }
+        None => return markdown,
+    };
+    if parse_widget_slot(&format!("{line}{end}")).is_none() {
+        return markdown;
+    }
+    // Whether there can be one here, only the parser knows: not in code, in a
+    // list, or in a paragraph that goes on.
+    let safe_md = prepare(&format!("{before}{line}{end}"));
+    let is_slot = slot_ranges(&safe_md)
+        .last()
+        .is_some_and(|slot| slot.end == safe_md.trim_end().len());
+    if is_slot { before } else { markdown }
 }
 
 #[derive(Clone)]
@@ -423,4 +453,95 @@ fn extract_uri_scheme(s: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_is_not_read_while_it_is_written() {
+        for before in [
+            "",
+            "It stays wet.\n\n",
+            "It stays wet.\r\n\r\n",
+            "# Rain\n",
+            "```\ncode\n```\n",
+            "::widget[weather-1]\n\n",
+            "<details>\n<summary>More</summary>\n\nText.\n\n</details>\n\n",
+        ] {
+            for slot in ["::widget[weather-1]", "  ::widget[ Rain_2 ]"] {
+                let begun = slot.len() - slot.trim_start().len();
+                for end in begun + 1..slot.len() {
+                    let markdown = format!("{before}{}", &slot[..end]);
+                    assert_eq!(without_unfinished_slot(&markdown), before, "{markdown:?}");
+                }
+                let whole = format!("{before}{slot}");
+                assert_eq!(without_unfinished_slot(&whole), whole);
+                assert_eq!(slot_ranges(&prepare(&whole)).last().map(|of| of.end), {
+                    Some(prepare(&whole).trim_end().len())
+                });
+            }
+        }
+        let longest = format!("::widget[{}", "a".repeat(64));
+        assert_eq!(without_unfinished_slot(&longest), "");
+        // Behind a list, and not in it.
+        assert_eq!(without_unfinished_slot("- a\n\n::wid"), "- a\n\n");
+    }
+
+    #[test]
+    fn what_only_looks_like_a_slot_is_read_at_once() {
+        for markdown in [
+            "",
+            "Dry",
+            "It stays wet.\n\n",
+            "It is 7:",
+            "Text ::wid",
+            "- ::wid",
+            "1. ::wid",
+            "> ::wid",
+            "- a\n\n  ::wid",
+            "::warning",
+            "::Widget[",
+            ":::",
+            ": ",
+            "::widget [",
+            "::widget[a b",
+            "::widget[a.b",
+            "::widget[ä",
+            "::widget[]",
+            "::widget[a] Good",
+            "::widget[a]\n",
+            "::widget[a]\n\nTake a coat",
+            // A card has no place in there.
+            "<details>\n<summary>More</summary>\n\n::wid",
+            // It belongs to the paragraph above.
+            "It stays wet.\n::wid",
+            "::widget[a]\n::wid",
+            "| a |\n|---|\n::wid",
+        ] {
+            assert_eq!(without_unfinished_slot(markdown), markdown, "{markdown:?}");
+        }
+        let too_long = format!("::widget[{}", "a".repeat(65));
+        assert_eq!(without_unfinished_slot(&too_long), too_long);
+    }
+
+    #[test]
+    fn in_code_a_slot_is_text_from_its_first_letter() {
+        let slot = "::widget[weather-1]";
+        for before in [
+            "```\n",
+            "```md\nA card:\n\n",
+            "~~~\n",
+            "Text.\n\n    ",
+            "\t",
+            "- a\n\n  ```\n  ",
+            "$$\n",
+        ] {
+            for end in 1..=slot.len() {
+                let markdown = format!("{before}{}", &slot[..end]);
+                assert_eq!(without_unfinished_slot(&markdown), markdown, "{markdown:?}");
+            }
+        }
+    }
 }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -64,6 +65,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.Hyphens
 import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -79,9 +81,12 @@ import io.github.m4r1vs.heycomputer.widget.CardCover
 import io.github.m4r1vs.heycomputer.widget.CardRoom
 import io.github.m4r1vs.heycomputer.widget.FIGURE_GAP
 import io.github.m4r1vs.heycomputer.widget.Figure
+import io.github.m4r1vs.heycomputer.widget.FigureSize
 import io.github.m4r1vs.heycomputer.widget.Scene
 import io.github.m4r1vs.heycomputer.widget.figureColumns
-import io.github.m4r1vs.heycomputer.widget.figureLines
+import io.github.m4r1vs.heycomputer.widget.figureShapes
+import io.github.m4r1vs.heycomputer.widget.figureWidths
+import io.github.m4r1vs.heycomputer.widget.mostOfLine
 
 /** Of words without a container in a card with a cover: they begin where those in its rows and on its picture do. */
 internal val WORD_INSET = 16.dp
@@ -462,36 +467,66 @@ private const val MINUS = '−'
 
 private val MINUS_STYLE = SpanStyle(fontSize = 0.62.em, baselineShift = BaselineShift(0.12f))
 
-/** A few numbers beside each other, each below the word for it. */
+/** A few numbers beside each other, each below the word for it. Where they have no room for that, each has a line. */
 @Composable
 private fun Figures(cover: CardCover, all: List<CardCover>, modifier: Modifier) {
     val room = LocalCardRoom.current.inside(2 * WORD_INSET.value)
-    val columns = remember(all, room) { room.figureColumns(all) }
-    val most = all.maxOf { room.figureLines(it.figures, columns).size }
-    Crossfade(
-        cover.figures,
-        modifier.padding(horizontal = WORD_INSET),
-        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-        label = "figures",
-    ) { figures ->
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            val lines = room.figureLines(figures, columns)
-            for (index in 0 until most) {
-                val line = lines.getOrNull(index) ?: listOf(NO_FIGURE)
-                // Not over all of a wide card: what belongs together would be far apart.
-                val width = ((room.width - (columns - 1) * FIGURE_GAP) / columns).coerceAtMost(MOST_FIGURE)
-                Row(horizontalArrangement = Arrangement.spacedBy(FIGURE_GAP.dp)) {
-                    for (figure in line) FigureView(figure, if (line.size == 1) Modifier else Modifier.width(width.dp))
+    val sizes = figureSizes(all)
+    val widths = remember(sizes) { sizes.map { figures -> figures.map { it.width } } }
+    val columns = remember(widths, room) { widths.map(room::figureColumns) }
+    val figures = @Composable { shown: CardCover ->
+        val index = all.indexOf(shown).coerceAtLeast(0)
+        val own = remember(widths, room, index) { room.figureWidths(widths[index], columns[index]) }
+        FigureGrid(shown.figures, columns[index], own, room.mostOfLine)
+    }
+    Box(modifier.padding(horizontal = WORD_INSET)) {
+        // Whichever of them is shown, what is below stays there: the room is that of the highest.
+        val shapes = remember(sizes, room) { room.figureShapes(sizes) }
+        for (shape in shapes) Box(Modifier.alpha(0f).clearAndSetSemantics {}) { figures(all[shape]) }
+        Crossfade(cover, animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(), label = "figures") { figures(it) }
+    }
+}
+
+@Composable
+private fun FigureGrid(figures: List<Figure>, columns: Int, widths: List<Float>, mostOfLine: Float) {
+    val isListed = columns == 1 && figures.size > 1
+    Column(verticalArrangement = Arrangement.spacedBy(if (isListed) 8.dp else 12.dp)) {
+        for (line in figures.chunked(columns)) {
+            when {
+                isListed -> FigureLine(line.single(), mostOfLine)
+                columns == 1 -> FigureView(line.single(), Modifier)
+                else -> Row(horizontalArrangement = Arrangement.spacedBy(FIGURE_GAP.dp)) {
+                    line.forEachIndexed { index, figure ->
+                        FigureView(figure, Modifier.width(widths[index].dp))
+                    }
                 }
             }
         }
     }
 }
 
-private const val MOST_FIGURE = 176f
+/** Of the figures of each cover, in dp. */
+@Composable
+private fun figureSizes(covers: List<CardCover>): List<List<FigureSize>> {
+    val measurer = rememberTextMeasurer(cacheSize = 0)
+    val density = LocalDensity.current
+    val type = MaterialTheme.typography
+    return remember(covers, measurer, density, type) {
+        covers.map { cover ->
+            cover.figures.map { figure ->
+                val label = measurer.measure(figure.label, type.bodyMedium, softWrap = false)
+                val value = measurer.measure(valueOf(figure, type.bodyMedium.toSpanStyle()), type.titleMediumEmphasized, softWrap = false)
+                // Rounded up, or the last letter would wrap.
+                with(density) { FigureSize(label.size.width.toDp().value + 1, value.size.width.toDp().value + 1) }
+            }
+        }
+    }
+}
 
-/** Keeps the height of its line. */
-private val NO_FIGURE = Figure("", "")
+private fun valueOf(figure: Figure, ofUnit: SpanStyle) = buildAnnotatedString {
+    append(figure.value)
+    figure.unit?.let { withStyle(ofUnit) { append("\u00A0$it") } }
+}
 
 @Composable
 private fun FigureView(figure: Figure, modifier: Modifier) {
@@ -499,12 +534,30 @@ private fun FigureView(figure: Figure, modifier: Modifier) {
     val type = MaterialTheme.typography
     Column(modifier.semantics(mergeDescendants = true) {}) {
         Text(figure.label, color = colors.onSurfaceVariant, style = type.bodyMedium)
-        val text = buildAnnotatedString {
-            append(figure.value)
-            figure.unit?.let {
-                withStyle(type.bodyMedium.toSpanStyle().copy(color = colors.onSurfaceVariant)) { append("\u00A0$it") }
-            }
-        }
-        Text(text, color = colors.onSurface, style = type.titleMediumEmphasized)
+        Text(
+            valueOf(figure, type.bodyMedium.toSpanStyle().copy(color = colors.onSurfaceVariant)),
+            color = colors.onSurface,
+            style = type.titleMediumEmphasized,
+        )
+    }
+}
+
+/** The word at the start of the line, and the number at its end. */
+@Composable
+private fun FigureLine(figure: Figure, mostOfLine: Float) {
+    val colors = MaterialTheme.colorScheme
+    val type = MaterialTheme.typography
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        Arrangement.spacedBy(FIGURE_GAP.dp),
+    ) {
+        Text(figure.label, Modifier.weight(1f).alignByBaseline(), color = colors.onSurfaceVariant, style = type.bodyMedium)
+        Text(
+            valueOf(figure, type.bodyMedium.toSpanStyle().copy(color = colors.onSurfaceVariant)),
+            Modifier.alignByBaseline().widthIn(max = mostOfLine.dp),
+            color = colors.onSurface,
+            textAlign = TextAlign.End,
+            style = type.titleMediumEmphasized,
+        )
     }
 }

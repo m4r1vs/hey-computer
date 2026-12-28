@@ -131,17 +131,42 @@ class CardPlanTest {
     }
 
     @Test
-    fun figuresStandBesideEachOtherAndALongOneAlone() {
-        fun cover(vararg labels: String) = CardCover(figures = labels.map { Figure(it, "5", "mm") })
-        fun columns(vararg labels: String) = phone.figureColumns(listOf(cover(*labels)))
-        assertEquals(3, columns("Zeit", "Glas", "Stärke"))
-        assertEquals("not three and one", 2, columns("Regen noch heute", "Wind", "Luftfeuchte", "Sonne"))
-        val long = cover("Wind", "Luftfeuchte", "Regenwahrscheinlichkeit")
-        val columns = phone.figureColumns(listOf(long))
-        assertEquals(listOf(2, 1), phone.figureLines(long.figures, columns).map { it.size })
-        val both = listOf(cover("A", "B", "C"), cover("A", "B", "C", "Regen noch heute"))
-        assertEquals("for all that can stand there", 2, phone.figureColumns(both))
-        assertEquals(1, phone.figureColumns(listOf(cover())))
+    fun noFigureIsAloneInItsLine() {
+        val room = CardRoom(296f, 1f)
+        fun columns(figures: List<Float>) = room.figureColumns(figures)
+        fun of(count: Int, width: Float) = List(count) { width }
+        assertEquals(3, columns(of(3, 80f)))
+        assertEquals("they fit as wide as each is", 3, columns(listOf(102f, 98f, 54f)))
+        assertEquals("not two and one", 1, columns(listOf(120f, 98f, 54f)))
+        assertEquals("not three and one", 2, columns(of(4, 80f)))
+        assertEquals("three and two", 3, columns(of(5, 40f)))
+        assertEquals("not two, two and one", 1, columns(of(5, 100f)))
+        assertEquals(1, columns(of(1, 80f)))
+        assertEquals(1, columns(emptyList()))
+    }
+
+    @Test
+    fun figuresHaveEqualColumnsWhereTheyFitIntoThem() {
+        val room = CardRoom(296f, 1f)
+        assertEquals(listOf(88f, 88f, 88f), room.figureWidths(listOf(80f, 50f, 60f), 3))
+        val own = room.figureWidths(listOf(102f, 98f, 54f), 3)
+        assertEquals("all of the room", 264f, own.sum(), 0.01f)
+        assertTrue(own[0] > 102f && own[1] > 98f && own[2] > 54f)
+        assertEquals("the widest of a column counts", listOf(150f, 130f), room.figureWidths(listOf(60f, 60f, 145f, 125f), 2))
+        val wide = CardRoom(700f, 1f)
+        assertEquals("not far apart", listOf(176f, 176f), wide.figureWidths(listOf(80f, 90f), 2))
+        assertEquals("but never cut", listOf(240f, 176f), wide.figureWidths(listOf(240f, 90f), 2))
+    }
+
+    @Test
+    fun everyHeightOfTheFiguresIsKeptFree() {
+        val room = CardRoom(200f, 2f)
+        fun rows(label: Float) = listOf(FigureSize(label, 80f), FigureSize(100f, 90f), FigureSize(90f, 60f))
+        val covers = listOf(rows(60f), rows(70f), rows(150f), rows(80f), emptyList(), rows(150f))
+        assertEquals("a long word wraps", listOf(0, 2, 4), room.figureShapes(covers))
+        val long = listOf(FigureSize(40f, 130f), FigureSize(100f, 90f), FigureSize(90f, 60f))
+        assertEquals("a long number does", listOf(0, 1), room.figureShapes(listOf(rows(60f), long)))
+        assertEquals("in a row nothing does", listOf(0), CardRoom(700f, 1f).figureShapes(listOf(rows(60f), rows(150f), long)))
     }
 
     @Test

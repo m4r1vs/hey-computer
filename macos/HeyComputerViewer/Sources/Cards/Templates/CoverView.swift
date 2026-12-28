@@ -60,10 +60,10 @@ struct CoverView<Standing: View>: View {
             }
             let figures = Self.different(others.map(\.figures), by: { $0.map(\.shape) }).filter { !$0.isEmpty }
             if !cover.figures.isEmpty || !figures.isEmpty {
-                let most = figures.map(\.count).max() ?? 0
                 AsHighAsAll {
-                    faded(FiguresView(figures: cover.figures, most: most))
-                    ForEach(figures, id: \.self) { FiguresView(figures: $0, most: most).hidden() }
+                    // Where another day needs a line more, this one stands in the middle of the room.
+                    faded(FiguresView(figures: cover.figures).frame(maxHeight: .infinity, alignment: .leading))
+                    ForEach(figures, id: \.self) { FiguresView(figures: $0).hidden() }
                 }
                 .padding(.horizontal, CardMetrics.padding)
                 .padding(.top, !cover.isOnPicture ? 24 : isDark ? 10 : 22)
@@ -403,62 +403,89 @@ struct CoverPicture: View {
 /// A few numbers beside each other, each below the word for it.
 struct FiguresView: View {
     let figures: [CardNode.Figure]
-    /// How many there are where there are the most. There is room for those, so fewer have as many lines.
-    var most = 0
 
     var body: some View {
-        FiguresLayout(most: most) {
+        FiguresLayout {
             ForEach(figures.indices, id: \.self) { index in
                 let figure = figures[index]
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(figure.label).font(.callout).foregroundStyle(.smallPrint)
-                    Text("\(Text(figure.value).font(.title3.weight(.semibold)))\(Text(figure.unit.map { "\u{A0}\($0)" } ?? "").font(.callout).foregroundStyle(.smallPrint))")
-                        .monospacedDigit()
-                }
-                .accessibilityElement(children: .combine)
+                Text(figure.label).font(.callout).foregroundStyle(.smallPrint).accessibilityHidden(true)
+                Text("\(Text(figure.value).font(.title3.weight(.semibold)))\(Text(figure.unit.map { "\u{A0}\($0)" } ?? "").font(.callout).foregroundStyle(.smallPrint))")
+                    .monospacedDigit()
+                    .accessibilityLabel([figure.label, [figure.value, figure.unit].compactMap(\.self).joined(separator: " ")].joined(separator: ", "))
             }
         }
     }
 }
 
-/// In one line if there is room, else two and two.
-private struct FiguresLayout: Layout {
-    var most = 0
+/// Of each two views, the first is the word for the second. In lines where none is alone in the last
+/// one, or else each is a line of its own, with its number at the end.
+struct FiguresLayout: Layout {
     private let spacing: CGFloat = 20
+    private let lineSpacing: CGFloat = 14
 
-    private func perLine(_ width: CGFloat, _ subviews: Subviews) -> Int {
-        let count = subviews.count, most = max(most, count)
-        let widest = subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
-        let fits = max(1, Int((width + spacing) / (widest + spacing)))
-        if fits >= most { return count }
-        return most == 4 ? min(2, fits) : min(count, fits)
+    /// Of `count` figures, if `fits` have room beside each other.
+    static func perLine(_ count: Int, fits: Int) -> Int {
+        Tiles.perLine(count, most: count == 5 || (count == 6 && fits < 6) ? min(fits, 3) : fits)
     }
 
-    private func lines(_ width: CGFloat, _ subviews: Subviews) -> (each: CGFloat, count: Int, heights: [CGFloat]) {
-        let count = max(1, perLine(width, subviews))
-        // Not over all of a wide card: what belongs together would be far apart.
-        let each = min((width - CGFloat(count - 1) * spacing) / CGFloat(count), 176)
-        let heights = stride(from: 0, to: subviews.count, by: count).map { start in
-            subviews[start..<min(start + count, subviews.count)]
-                .map { $0.sizeThatFits(ProposedViewSize(width: each, height: nil)).height }.max() ?? 0
+    private struct Places {
+        var each: CGFloat
+        var count: Int
+        var heights: [CGFloat]
+        var areRows: Bool
+    }
+
+    private func places(_ width: CGFloat, _ subviews: Subviews) -> Places {
+        let figures = subviews.count / 2
+        let widest = subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+        let count = Self.perLine(figures, fits: max(1, Int((width + spacing) / (widest + spacing))))
+        if count == 1, figures > 1 {
+            return Places(each: width, count: 1, heights: (0..<figures).map { row($0, width, subviews).height }, areRows: true)
         }
-        return (each, count, heights)
+        // Not over all of a wide card: what belongs together would be far apart.
+        let each = min((width - CGFloat(count - 1) * spacing) / CGFloat(max(1, count)), max(176, widest))
+        let whole = ProposedViewSize(width: each, height: nil)
+        let heights = stride(from: 0, to: figures, by: max(1, count)).map { start in
+            (start..<min(start + count, figures))
+                .map { subviews[$0 * 2].sizeThatFits(whole).height + 2 + subviews[$0 * 2 + 1].sizeThatFits(whole).height }.max() ?? 0
+        }
+        return Places(each: each, count: count, heights: heights, areRows: false)
+    }
+
+    /// The number has what it needs, and the word what is left.
+    private func row(_ index: Int, _ width: CGFloat, _ subviews: Subviews) -> (word: ProposedViewSize, number: ProposedViewSize, height: CGFloat) {
+        let word = subviews[index * 2], number = subviews[index * 2 + 1]
+        let own = min(number.sizeThatFits(.unspecified).width, width * 0.6)
+        let sizes = (ProposedViewSize(width: width - own - spacing, height: nil), ProposedViewSize(width: own, height: nil))
+        return (sizes.0, sizes.1, max(word.sizeThatFits(sizes.0).height, number.sizeThatFits(sizes.1).height))
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width.map { $0.isFinite ? $0 : 720 } ?? 720
-        let heights = lines(width, subviews).heights
-        return CGSize(width: width, height: heights.reduce(0, +) + CGFloat(max(0, heights.count - 1)) * 14)
+        let places = places(width, subviews)
+        let between = places.areRows ? lineSpacing / 2 : lineSpacing
+        return CGSize(width: width, height: places.heights.reduce(0, +) + CGFloat(max(0, places.heights.count - 1)) * between)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let (each, count, heights) = lines(bounds.width, subviews)
-        for (index, view) in subviews.enumerated() {
-            let y = heights[..<(index / count)].reduce(0) { $0 + $1 + 14 }
-            view.place(
-                at: CGPoint(x: bounds.minX + CGFloat(index % count) * (each + spacing), y: bounds.minY + y),
-                proposal: ProposedViewSize(width: each, height: nil)
-            )
+        let places = places(bounds.width, subviews)
+        var y = bounds.minY
+        for (line, height) in places.heights.enumerated() {
+            for index in line * places.count..<min((line + 1) * places.count, subviews.count / 2) {
+                let word = subviews[index * 2], number = subviews[index * 2 + 1]
+                if places.areRows {
+                    let row = row(index, bounds.width, subviews)
+                    let drop = number.dimensions(in: row.number)[.firstTextBaseline] - word.dimensions(in: row.word)[.firstTextBaseline]
+                    word.place(at: CGPoint(x: bounds.minX, y: y + max(0, drop)), proposal: row.word)
+                    number.place(at: CGPoint(x: bounds.maxX, y: y + max(0, -drop)), anchor: .topTrailing, proposal: row.number)
+                } else {
+                    let x = bounds.minX + CGFloat(index % places.count) * (places.each + spacing)
+                    let whole = ProposedViewSize(width: places.each, height: nil)
+                    word.place(at: CGPoint(x: x, y: y), proposal: whole)
+                    number.place(at: CGPoint(x: x, y: y + word.sizeThatFits(whole).height + 2), proposal: whole)
+                }
+            }
+            y += height + (places.areRows ? lineSpacing / 2 : lineSpacing)
         }
     }
 }

@@ -108,6 +108,9 @@ internal class CourseHeights(course: CardNode.Course) {
     private val coldest: Float
     private val warmest: Float
 
+    /** Hours that are about as warm have none: straight through the card, it would look like a control to drag. */
+    val hasLine: Boolean
+
     /** For days it is that of the grooves, which are all the same. For a line it is no more than the numbers need. */
     val height: Float
 
@@ -119,7 +122,12 @@ internal class CourseHeights(course: CardNode.Course) {
         val missing = ((if (isRange) 5 else 4) - (high - low)).coerceAtLeast(0f) / 2
         coldest = low - missing
         warmest = high + missing
-        height = if (isRange) GROOVE_HEIGHT else ((high - low) * DEGREE).coerceIn(24f, 88f)
+        hasLine = !isRange && high - low >= 2
+        height = when {
+            isRange -> GROOVE_HEIGHT
+            hasLine -> ((high - low) * DEGREE).coerceIn(24f, 88f)
+            else -> 0f
+        }
     }
 
     /** In a groove, the round ends of a bar are around its degrees. */
@@ -137,3 +145,16 @@ internal class CourseHeights(course: CardNode.Course) {
         private const val DEGREE = 5.5f
     }
 }
+
+/** Whether its amounts are drawn. So little that all of it would be a straight line only has its numbers. */
+internal val CardNode.Course.hasBand: Boolean
+    get() {
+        val most = points.maxOfOrNull { it.amount ?: 0 } ?: 0
+        return most == 0 || most >= if (isRange) LEAST_OF_DAYS else LEAST_OF_HOURS
+    }
+
+/** 1 mm. In the scale of `weather.rs`, 1000 is 10 mm in a day, or more if there is one with more. */
+private const val LEAST_OF_DAYS = 100
+
+/** 1 mm as well. There, 1000 is 4 mm in an hour. */
+private const val LEAST_OF_HOURS = 250

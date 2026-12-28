@@ -226,7 +226,7 @@ async fn drive_stream_loop(
             flush_deadline = None;
             if !pending_delta.is_empty() {
                 let delta = std::mem::take(&mut pending_delta);
-                let html = answer.render(&text_buf);
+                let html = answer.render_growing(&text_buf);
                 last_render = Some(Instant::now());
                 on_event(StreamUiEvent::Chunk {
                     id: pending_chunk_id,
@@ -291,7 +291,7 @@ async fn drive_stream_loop(
                 if should_render_now {
                     flush_deadline = None;
                     let delta = std::mem::take(&mut pending_delta);
-                    let html = answer.render(&text_buf);
+                    let html = answer.render_growing(&text_buf);
                     last_render = Some(Instant::now());
                     on_event(StreamUiEvent::Chunk {
                         id,
@@ -582,7 +582,7 @@ pub fn spawn_attach_stream_with_sink(
         let (html, last_render) = if text_so_far.is_empty() {
             (String::new(), None)
         } else {
-            (answer.render(&text_so_far), Some(Instant::now()))
+            (answer.render_growing(&text_so_far), Some(Instant::now()))
         };
 
         on_event(StreamUiEvent::Snapshot {

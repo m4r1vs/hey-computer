@@ -1793,7 +1793,7 @@ async fn run_ask_stream_with_attachments(
             flush_deadline = None;
             if !pending_delta.is_empty() {
                 let delta = std::mem::take(&mut pending_delta);
-                let html = answer.render(&text_buf);
+                let html = answer.render_growing(&text_buf);
                 last_render = Some(Instant::now());
                 on_event(StreamUiEvent::Chunk {
                     id: pending_chunk_id,
@@ -1858,7 +1858,7 @@ async fn run_ask_stream_with_attachments(
                 if should_render_now {
                     flush_deadline = None;
                     let delta = std::mem::take(&mut pending_delta);
-                    let html = answer.render(&text_buf);
+                    let html = answer.render_growing(&text_buf);
                     last_render = Some(Instant::now());
                     on_event(StreamUiEvent::Chunk {
                         id,

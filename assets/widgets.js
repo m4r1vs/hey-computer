@@ -3155,6 +3155,11 @@
   const OPEN = "M18 19H6c-0.55 0-1-0.45-1-1V6c0-0.55 0.45-1 1-1h5c0.55 0 1-0.45 1-1s-0.45-1-1-1H5c-1.11 0-2 0.9-2 2v14c0 1.1 0.9 2 2 2h14c1.1 0 2-0.9 2-2v-6c0-0.55-0.45-1-1-1s-1 0.45-1 1v5c0 0.55-0.45 1-1 1zM14 4c0 0.55 0.45 1 1 1h2.59l-9.13 9.13c-0.39 0.39-0.39 1.02 0 1.41c0.39 0.39 1.02 0.39 1.41 0L19 6.41V9c0 0.55 0.45 1 1 1s1-0.45 1-1V4c0-0.55-0.45-1-1-1h-5c-0.55 0-1 0.45-1 1z";
   const CLOSE = "M18.3 5.7a1 1 0 0 0-1.4 0L12 10.6 7.1 5.7a1 1 0 0 0-1.4 1.4l4.9 4.9-4.9 4.9a1 1 0 0 0 1.4 1.4l4.9-4.9 4.9 4.9a1 1 0 0 0 1.4-1.4L13.4 12l4.9-4.9a1 1 0 0 0 0-1.4z";
 
+  /* An `amount` is in thousandths of at least 4 mm for an hour and 10 mm for a day (`FULL_HOUR_MM` and
+     `FULL_DAY_MM` in `src/widget/kinds/weather.rs`). Below these, 1 mm each, all bars would be alike. */
+  const TINY_IN_AN_HOUR = 250;
+  const TINY_IN_A_DAY = 100;
+
   /* The addresses of pictures that this page has had. */
   const loaded = new Set();
   const MINUS = "M5 11h14c0.55 0 1 0.45 1 1s-0.45 1-1 1H5c-0.55 0-1-0.45-1-1s0.45-1 1-1z";
@@ -4668,13 +4673,27 @@
       says.setAttribute("aria-live", "polite");
       const row = root.appendChild(el("div", "hc-cover-figures"));
       const figures = row.appendChild(el("dl", "hc-figures"));
-      const counts = all.map((cover) => cover.figures.length);
-      const most = Math.max(...counts);
-      const width = (figure) =>
-        Math.max(figure.label.length * 6.6, figure.value.length * 9 + (figure.unit ? figure.unit.length * 7 + 6 : 0));
-      row.style.setProperty("--most", String(Math.min(4, most) || 1));
-      row.style.setProperty("--fewer", String(most > 4 ? 3 : Math.min(2, most) || 1));
-      row.style.setProperty("--need", String(Math.ceil(Math.max(0, ...all.flatMap((c) => c.figures.map(width))))));
+      // About as wide as Roboto Flex is. A font that is wider breaks a line, and nothing is cut.
+      const inText = (text, size) => size * Array.from(text)
+        .reduce((sum, char) => sum + (/[\sfijlrtI:.,'/()|-]/.test(char) ? 0.33 : /[mwMW%]/.test(char) ? 0.86 : 0.6), 0);
+      const width = ({ label, value, unit }) =>
+        Math.ceil(Math.max(inText(label, 13), inText(value, 17) + (unit ? inText("\u00a0" + unit, 13) : 0)));
+      /* How `count` figures stand, so that none is alone in a line: all in one or in lines of three, else two
+         and two, else each in a line of its own. The stylesheet picks by the room there is, and the same for
+         all covers with as many. */
+      const inLine = (count) => (count <= 4 ? count : count % 3 === 1 ? 4 : 3);
+      const widths = (count) => all.filter((cover) => cover.figures.length === count).map((cover) => cover.figures.map(width));
+      const columns = (count) => Array.from({ length: inLine(count) }, (_, column) =>
+        Math.max(...widths(count).flatMap((line) => line.filter((_, i) => i % inLine(count) === column))));
+      function setUpFigures(parent, count) {
+        if (count === 0) return;
+        const needs = columns(count);
+        const need = Math.max(...needs);
+        for (const [name, value] of [
+          ["--most", needs.length], ["--need", need], ["--sum", needs.reduce((sum, one) => sum + one, 0)],
+          ["--need-of-two", count > 2 && count % 2 === 0 ? need : 9999]
+        ]) parent.style.setProperty(name, String(value));
+      }
       const broken = new Set();
       let now = null;
       // The picture that is seen, and those for what is said now: a scene, then the photo that it stands in for.
@@ -4809,11 +4828,12 @@
       }
 
       function figuresOf(cover, was) {
+        const needs = columns(cover.figures.length);
         return cover.figures.map(function (figure, i) {
           const old = was && was.figures[i];
           const isNew = was && JSON.stringify(old) !== JSON.stringify(figure);
           const cell = el("div", isNew ? "hc-comes" : "");
-          cell.style.setProperty("--own", String(Math.ceil(width(figure))));
+          cell.style.setProperty("--own", String(needs[i % needs.length]));
           cell.appendChild(words("dt", "", figure.label));
           const value = cell.appendChild(words("dd", "", figure.value));
           if (figure.unit) value.appendChild(el("span", "hc-unit", "\u00a0" + figure.unit));
@@ -4826,6 +4846,7 @@
         now = cover;
         showPicture(cover);
         says.replaceChildren(...wordsOf(cover, was));
+        setUpFigures(figures, cover.figures.length);
         figures.replaceChildren(...figuresOf(cover, was));
       }
 
@@ -4846,14 +4867,14 @@
         };
         for (const node of nodes) unseen.appendChild(node);
         empty(unseen);
-        parent.appendChild(unseen);
+        return parent.appendChild(unseen);
       }
       const distinct = (keyOfOne) => [...new Map(all.map((cover) => [JSON.stringify(keyOfOne(cover)), cover])).values()];
       if (all.length > 1) {
         top.dataset.many = "";
         for (const cover of distinct((c) => [c.over, c.overNote, c.figure, c.title, c.note])) reserve(top, "hc-cover-words", wordsOf(cover, null));
-        for (const cover of distinct((c) => c.figures.map((f) => Math.ceil(width(f))))) {
-          if (cover.figures.length) reserve(row, "hc-figures", figuresOf(cover, null));
+        for (const cover of distinct((c) => c.figures.map(width))) {
+          if (cover.figures.length) setUpFigures(reserve(row, "hc-figures", figuresOf(cover, null)), cover.figures.length);
         }
       }
       return { root: root, show: show };
@@ -4934,7 +4955,11 @@
           return put(shown, y);
         };
         let lineAt = [];
-        if (isRange) {
+        if (!isRange && Math.max(...all) - Math.min(...all) < 2) {
+          // A level line would say nothing, and look like a slider.
+          high = 18;
+          row("hc-course-temps", (point) => (point.high === null ? value(null) : text(point.high, 0)));
+        } else if (isRange) {
           // All highs in one line and all lows in one, and between them for each day the span of the whole
           // course with its own part in it. The round ends are around the degrees, so no difference is a dot.
           const [groove, size, half] = [21, 64, 4];
@@ -4954,7 +4979,9 @@
           high = Math.round(Math.max(...lineAt) + 7);
           row("hc-course-temps", function (point, i, cell) {
             if (point.high === null) return value(null);
-            cell.appendChild(text(point.high, lineAt[i] - 24));
+            // Many points are closer than a number is wide, so it is over the line to both sides too.
+            const near = points.length > 12 ? lineAt.slice(Math.max(0, i - 1), i + 2).filter((y) => y !== null) : [lineAt[i]];
+            cell.appendChild(text(point.high, Math.min(...near) - 24));
             return put(el("span", "hc-dot"), lineAt[i]);
           });
         }
@@ -4973,7 +5000,10 @@
         heading(node.amountLabel);
         const amounts = points.map((point) => point.amount);
         const height = (amount) => (amount > 0 ? Math.max(3, (amount / 1000) * 28) : 0);
-        if (isRange) {
+        const largest = Math.max(...amounts);
+        if (largest > 0 && largest < (isRange ? TINY_IN_A_DAY : TINY_IN_AN_HOUR)) {
+          // Only the numbers.
+        } else if (isRange) {
           row("hc-course-bars", function (point) {
             if (point.amount === null) return null;
             const bar = el("span", "hc-bar");

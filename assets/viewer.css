@@ -5966,24 +5966,40 @@ del.hc-diff-line::before {
   animation: hc-comes var(--effects);
 }
 
-/* In one line if there is room, else in lines of two or three, where a long word takes the room of two. */
+/* Lines of `--most` equal columns, else of columns as each needs, else of two, else each in a line of its own
+   with its value at the end. Exactly one of the four `--is-` is 1 and the others are 0. */
 .hc-card .hc-figures {
   --gap: calc(16 * var(--sp));
-  --room: (100cqi - 2 * var(--edge));
-  --each: clamp(
-    (var(--room) - (var(--most) - 1) * var(--gap)) / var(--most) - 0.5px,
-    (var(--most) * var(--need) * var(--sp) + (var(--most) - 1) * var(--gap) - var(--room)) * 999,
-    (var(--room) - (var(--fewer) - 1) * var(--gap)) / var(--fewer) - 0.5px
-  );
+  --room: (100cqi - 2 * var(--edge) - 1px);
+  --spare: (var(--room) - (var(--most) - 1) * var(--gap));
+  --half: ((var(--room) - var(--gap)) / 2);
+  --is-equal: max(0, sign(var(--spare) - var(--most) * var(--need) * var(--sp)));
+  --is-uneven: ((1 - var(--is-equal)) * max(0, sign(var(--spare) - var(--sum) * var(--sp))));
+  --is-two: ((1 - var(--is-equal)) * (1 - var(--is-uneven)) * max(0, sign(var(--half) - var(--need-of-two) * var(--sp))));
+  --is-single: (1 - var(--is-equal) - var(--is-uneven) - var(--is-two));
   display: flex;
   flex-wrap: wrap;
-  gap: calc(12 * var(--sp)) var(--gap);
+  gap: calc((12 - 8 * var(--is-single)) * var(--sp)) var(--gap);
   margin: 0;
   padding: calc(16 * var(--sp)) var(--edge) 0;
 }
 
 .hc-figures > div {
-  width: min(100%, max(var(--each), var(--own) * var(--sp)));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  column-gap: var(--gap);
+  width: calc(
+    var(--is-equal) * var(--spare) / var(--most)
+    + var(--is-uneven) * (var(--own) * var(--sp) + (var(--spare) - var(--sum) * var(--sp)) / var(--most))
+    + var(--is-two) * var(--half)
+    + var(--is-single) * var(--room)
+  );
+}
+
+.hc-figures dt {
+  min-width: calc(100% * (1 - var(--is-single)));
 }
 
 .hc-figures:empty {

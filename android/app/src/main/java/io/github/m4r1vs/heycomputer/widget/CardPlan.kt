@@ -330,40 +330,60 @@ internal fun CardRoom.hasStepperAtEnd(heading: String, stepper: CardNode.Stepper
 internal const val FIGURE_GAP = 16f
 
 /**
- * How many figures stand beside each other, for all [covers] that can come into the same place, so that nothing below
- * them moves.
+ * How many figures of a cover stand beside each other. [figures] are their widths. None is cut off, and none is left
+ * alone in a last line: rather than that, all of them are below each other, which is 1.
  */
-internal fun CardRoom.figureColumns(covers: List<CardCover>): Int {
-    val most = covers.maxOfOrNull { it.figures.size } ?: 0
-    if (most == 0) return 1
-    val widths = covers.flatMap { it.figures }.map { it.width }
-    fun fits(columns: Int, width: Float) = width * fontScale <= (this.width - (columns - 1) * FIGURE_GAP) / columns
-    val fit = (most downTo 1).firstOrNull { fits(it, widths.max()) } ?: 1
-    return when {
-        fit >= most -> most
-        // Two and two, not three and one.
-        fit > 1 -> if (most == 4) 2 else fit
-        // A single long one is no reason to put all of them below each other.
-        most > 1 && widths.count { fits(2, it) } >= 2 -> 2
-        else -> 1
-    }
+internal fun CardRoom.figureColumns(figures: List<Float>): Int {
+    // Three and two are calmer than five.
+    val most = if (figures.size == 5) 3 else figures.size
+    return (most downTo 2).firstOrNull { columns ->
+        val isLonely = figures.size > columns && figures.size % columns == 1
+        !isLonely && figures.columns(columns).sum() + (columns - 1) * FIGURE_GAP <= width
+    } ?: 1
 }
 
-/** The lines in which [figures] stand. One that is too wide for its column has a line for itself. */
-internal fun CardRoom.figureLines(figures: List<Figure>, columns: Int): List<List<Figure>> {
-    val most = (width - (columns - 1) * FIGURE_GAP) / columns
-    val lines = mutableListOf<MutableList<Figure>>()
-    var isOpen = false
-    for (figure in figures) {
-        val isAlone = columns > 1 && figure.width * fontScale > most
-        if (isOpen && !isAlone && lines.last().size < columns) lines.last() += figure else lines += mutableListOf(figure)
-        isOpen = !isAlone
-    }
-    return lines
+/**
+ * How wide each of [columns] is for the [figures]: all the same if they fit into that, else what each needs and a part
+ * of the rest. Not over all of a wide card, unless one needs it: what belongs together would be far apart.
+ */
+internal fun CardRoom.figureWidths(figures: List<Float>, columns: Int): List<Float> {
+    val room = width - (columns - 1) * FIGURE_GAP
+    val needed = figures.columns(columns)
+    val same = room / columns
+    val widths = if (needed.all { it <= same }) needed.map { same } else needed.map { it + (room - needed.sum()) / columns }
+    return widths.zip(needed) { width, least -> width.coerceAtMost(maxOf(MOST_FIGURE, least)) }
 }
 
-private val Figure.width: Float
-    get() = maxOf(label.length * 6.8f, value.length * 9f + (unit?.let { it.length + 1 } ?: 0) * 6.8f)
+private const val MOST_FIGURE = 176f
+
+/** How wide the word and the number of a figure are in one line each. */
+internal data class FigureSize(val label: Float, val value: Float) {
+    val width get() = maxOf(label, value)
+}
+
+/** The widest that the number at the end of a line can be. A long one is no reason to take the room of its word. */
+internal val CardRoom.mostOfLine: Float get() = width * 0.6f
+
+/**
+ * One of [covers] for each height that their figures can have. Those that fit into their lines are as high as any other
+ * with as many of them, but not those that wrap.
+ */
+internal fun CardRoom.figureShapes(covers: List<List<FigureSize>>): List<Int> = covers.indices.distinctBy { index ->
+    val figures = covers[index]
+    val columns = figureColumns(figures.map { it.width })
+    val wrapping = figures.filter {
+        when {
+            columns > 1 -> false
+            figures.size > 1 -> it.value > mostOfLine || it.label + FIGURE_GAP + it.value > width
+            else -> it.width > width
+        }
+    }
+    Triple(figures.size, columns, wrapping)
+}
+
+/** What the widest in each of [count] columns needs. */
+private fun List<Float>.columns(count: Int): List<Float> =
+    List(count) { column -> filterIndexed { index, _ -> index % count == column }.maxOrNull() ?: 0f }
 
 /** Whether an amount that is [amount] wide leaves a title beside it enough room for its words. */
 internal fun CardRoom.hasAmountBeside(amount: Float): Boolean =

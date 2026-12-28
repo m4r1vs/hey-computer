@@ -1,0 +1,369 @@
+{
+  "about": "An evening on which little changes: nearly the same temperature and hardly any rain. Nothing says when the sun sets, but in December it is dark at 18:00. The first hour looks like the present, and its amount is that of the hour.",
+  "host": {},
+  "input": {
+    "data": {
+      "hours": [
+        {
+          "chance": 29,
+          "gust": 34,
+          "rain": 0.3,
+          "sky": "rain",
+          "temp": 7.3,
+          "time": "18:00",
+          "wind": 18
+        },
+        {
+          "chance": 33,
+          "gust": 34,
+          "rain": 0.2,
+          "sky": "rain",
+          "temp": 7.2,
+          "time": "19:00",
+          "wind": 18
+        },
+        {
+          "chance": 33,
+          "gust": 33,
+          "rain": 0.1,
+          "sky": "rain",
+          "temp": 7.0,
+          "time": "20:00",
+          "wind": 17
+        },
+        {
+          "chance": 28,
+          "gust": 32,
+          "rain": 0.1,
+          "sky": "cloud",
+          "temp": 6.9,
+          "time": "21:00",
+          "wind": 17
+        },
+        {
+          "chance": 32,
+          "gust": 31,
+          "rain": 0.2,
+          "sky": "rain",
+          "temp": 6.8,
+          "time": "22:00",
+          "wind": 16
+        },
+        {
+          "chance": 24,
+          "gust": 29,
+          "rain": 0.1,
+          "sky": "partly",
+          "temp": 6.6,
+          "time": "23:00",
+          "wind": 15
+        }
+      ],
+      "lang": "en",
+      "now": {
+        "feels": 4.1,
+        "gust": 31,
+        "humidity": 84,
+        "rain": 1.0,
+        "sky": "partly",
+        "temp": 7.3,
+        "text": "Dry, some clouds",
+        "time": "2026-12-14T18:00",
+        "wind": 17
+      },
+      "place": "Bremen",
+      "source": "DWD"
+    },
+    "kind": "weather",
+    "title": "Weather in Bremen"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "7° · Dry, some clouds",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Feels like 4°",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "1 mm",
+                "title": "Rain left today",
+                "type": "item"
+              },
+              {
+                "meta": "17 / 31 km/h",
+                "title": "Wind and gusts",
+                "type": "item"
+              },
+              {
+                "meta": "84 %",
+                "title": "Humidity",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "7°",
+        "figures": [
+          {
+            "label": "Rain left today",
+            "unit": "mm",
+            "value": "1"
+          },
+          {
+            "label": "Wind and gusts",
+            "unit": "km/h",
+            "value": "17 / 31"
+          },
+          {
+            "label": "Humidity",
+            "unit": "%",
+            "value": "84"
+          }
+        ],
+        "note": "Feels like 4°",
+        "over": "Bremen",
+        "over_note": "Now, 18:00",
+        "scene": "night_cloud",
+        "title": "Dry, some clouds",
+        "type": "cover"
+      },
+      {
+        "amount_label": "Rain in mm per hour",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "7.3°",
+                "subtitle": "Dry, some clouds · Rain 0.3 mm/h · Chance of rain 29 % · Wind and gusts 18 / 34 km/h",
+                "title": "Now",
+                "type": "item"
+              },
+              {
+                "meta": "7.2°",
+                "subtitle": "Rain · Rain 0.2 mm/h · Chance of rain 33 % · Wind and gusts 18 / 34 km/h",
+                "title": "19",
+                "type": "item"
+              },
+              {
+                "meta": "7°",
+                "subtitle": "Rain · Rain 0.1 mm/h · Chance of rain 33 % · Wind and gusts 17 / 33 km/h",
+                "title": "20",
+                "type": "item"
+              },
+              {
+                "meta": "6.9°",
+                "subtitle": "Cloudy · Rain 0.1 mm/h · Chance of rain 28 % · Wind and gusts 17 / 32 km/h",
+                "title": "21",
+                "type": "item"
+              },
+              {
+                "meta": "6.8°",
+                "subtitle": "Rain · Rain 0.2 mm/h · Chance of rain 32 % · Wind and gusts 16 / 31 km/h",
+                "title": "22",
+                "type": "item"
+              },
+              {
+                "meta": "6.6°",
+                "subtitle": "Partly clear · Rain 0.1 mm/h · Chance of rain 24 % · Wind and gusts 15 / 29 km/h",
+                "title": "23",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "extra_label": "Gusts in km/h",
+        "points": [
+          {
+            "amount": 75,
+            "amount_text": "0.3",
+            "extra": "34",
+            "high": 7,
+            "label": "Now",
+            "sky": "partly_night"
+          },
+          {
+            "amount": 50,
+            "amount_text": "0.2",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm/h",
+                  "value": "0.2"
+                },
+                {
+                  "label": "Chance of rain",
+                  "unit": "%",
+                  "value": "33"
+                },
+                {
+                  "label": "Wind and gusts",
+                  "unit": "km/h",
+                  "value": "18 / 34"
+                }
+              ],
+              "over": "Bremen",
+              "over_note": "At 19:00",
+              "scene": "night_rain",
+              "title": "Rain"
+            },
+            "extra": "34",
+            "high": 7,
+            "label": "19",
+            "sky": "rain"
+          },
+          {
+            "amount": 30,
+            "amount_text": "0.1",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm/h",
+                  "value": "0.1"
+                },
+                {
+                  "label": "Chance of rain",
+                  "unit": "%",
+                  "value": "33"
+                },
+                {
+                  "label": "Wind and gusts",
+                  "unit": "km/h",
+                  "value": "17 / 33"
+                }
+              ],
+              "over": "Bremen",
+              "over_note": "At 20:00",
+              "scene": "night_rain",
+              "title": "Rain"
+            },
+            "extra": "33",
+            "high": 7,
+            "label": "20",
+            "sky": "rain"
+          },
+          {
+            "amount": 30,
+            "amount_text": "0.1",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm/h",
+                  "value": "0.1"
+                },
+                {
+                  "label": "Chance of rain",
+                  "unit": "%",
+                  "value": "28"
+                },
+                {
+                  "label": "Wind and gusts",
+                  "unit": "km/h",
+                  "value": "17 / 32"
+                }
+              ],
+              "over": "Bremen",
+              "over_note": "At 21:00",
+              "scene": "night_cloud",
+              "title": "Cloudy"
+            },
+            "extra": "32",
+            "high": 7,
+            "label": "21",
+            "sky": "cloud"
+          },
+          {
+            "amount": 50,
+            "amount_text": "0.2",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm/h",
+                  "value": "0.2"
+                },
+                {
+                  "label": "Chance of rain",
+                  "unit": "%",
+                  "value": "32"
+                },
+                {
+                  "label": "Wind and gusts",
+                  "unit": "km/h",
+                  "value": "16 / 31"
+                }
+              ],
+              "over": "Bremen",
+              "over_note": "At 22:00",
+              "scene": "night_rain",
+              "title": "Rain"
+            },
+            "extra": "31",
+            "high": 7,
+            "label": "22",
+            "sky": "rain"
+          },
+          {
+            "amount": 30,
+            "amount_text": "0.1",
+            "cover": {
+              "figure": "7°",
+              "figures": [
+                {
+                  "label": "Rain",
+                  "unit": "mm/h",
+                  "value": "0.1"
+                },
+                {
+                  "label": "Chance of rain",
+                  "unit": "%",
+                  "value": "24"
+                },
+                {
+                  "label": "Wind and gusts",
+                  "unit": "km/h",
+                  "value": "15 / 29"
+                }
+              ],
+              "over": "Bremen",
+              "over_note": "At 23:00",
+              "scene": "night_cloud",
+              "title": "Partly clear"
+            },
+            "extra": "29",
+            "high": 7,
+            "label": "23",
+            "sky": "partly_night"
+          }
+        ],
+        "type": "course"
+      },
+      {
+        "role": "note",
+        "text": "Source: DWD",
+        "type": "text"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Now, 18:00",
+    "title": "Weather in Bremen"
+  }
+}

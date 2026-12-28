@@ -237,7 +237,7 @@
             "children": [
               {
                 "meta": "11,2°",
-                "subtitle": "Der Wind nimmt zu · Wind und Böen 38 / 62 km/h",
+                "subtitle": "Schwerer Sturm ab 17 Uhr · Wind und Böen 38 / 62 km/h",
                 "title": "Jetzt",
                 "type": "item"
               },
@@ -325,7 +325,7 @@
             "extra": "62",
             "high": 11,
             "label": "Jetzt",
-            "sky": "wind"
+            "sky": "thunder"
           },
           {
             "amount": 81,
@@ -513,7 +513,7 @@
               ],
               "over": "Cuxhaven",
               "over_note": "Um 21 Uhr",
-              "scene": "night_rain",
+              "scene": "rain",
               "title": "Der Regen lässt nach"
             },
             "extra": "70",

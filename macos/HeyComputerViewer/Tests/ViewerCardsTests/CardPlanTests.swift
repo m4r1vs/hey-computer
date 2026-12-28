@@ -82,6 +82,49 @@ final class CardPlanTests: XCTestCase {
         XCTAssertLessThan(still.part(7) - still.part(8), 0.25)
     }
 
+    /// From 2 degrees on there is a line to see.
+    func testHoursThatAreAllTheSameAreOnlyNumbers() throws {
+        func degrees(_ highs: [Int?], low: Int? = nil) throws -> Degrees {
+            try XCTUnwrap(Degrees(CardNode.Course(points: highs.map { CardNode.Point(label: "", low: low, high: $0) })))
+        }
+        for calm in [[7, 7, 7], [7, 8, 7], [0, nil, -1], [7]] {
+            XCTAssertTrue(try degrees(calm).isCalm, "\(calm)")
+            XCTAssertEqual(try degrees(calm).height, Degrees.number)
+        }
+        XCTAssertFalse(try degrees([7, 8, 9]).isCalm)
+        XCTAssertFalse(try degrees([1, nil, -1]).isCalm)
+        XCTAssertFalse(try degrees([7, 7], low: 7).isCalm, "days have their groove")
+    }
+
+    /// As Rust scales them: 1000 is at least 10 mm in a day, and at least 4 mm in an hour.
+    func testAFewDropsAreOnlyNumbers() {
+        XCTAssertTrue(Band.isTooLittle([249, 30, nil], areSums: false))
+        XCTAssertFalse(Band.isTooLittle([250, 0], areSums: false))
+        XCTAssertTrue(Band.isTooLittle([99, 0], areSums: true))
+        XCTAssertFalse(Band.isTooLittle([100], areSums: true))
+        XCTAssertFalse(Band.isTooLittle([0, 0], areSums: true), "nothing is something else")
+    }
+
+    /// All hours have 7 degrees, and none has more than 0.3 mm.
+    func testACalmEveningIsOnlyNumbers() throws {
+        let file = URL(fileURLWithPath: #filePath)
+            .appendingPathComponent("../../../../../tests/fixtures/widgets/expand/weather_calm_evening.json").standardizedFileURL
+        let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file))
+        var courses: [CardNode.Course] = []
+        try XCTUnwrap(Card(view: raw["view"])).walk { if case .course(let course) = $0 { courses.append(course) } }
+        let course = try XCTUnwrap(courses.first)
+        XCTAssertEqual(Degrees(course)?.isCalm, true)
+        XCTAssertTrue(Band.isTooLittle(course.points.map(\.amount), areSums: false))
+    }
+
+    func testNoFigureIsAloneInItsLine() {
+        for (count, fits, expected) in [
+            (1, 1, 1), (2, 1, 1), (2, 3, 2), (3, 3, 3), (3, 2, 1), (4, 4, 4), (4, 3, 2), (5, 5, 3), (5, 3, 3), (5, 2, 1), (6, 6, 6), (6, 5, 3), (6, 2, 2),
+        ] {
+            XCTAssertEqual(FiguresLayout.perLine(count, fits: fits), expected, "\(count) with room for \(fits)")
+        }
+    }
+
     /// On a narrow card not every hour has its words, but the chosen one always does.
     func testTheMarkedHourHasItsWords() {
         for marked in 0..<12 {

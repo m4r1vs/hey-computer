@@ -33,7 +33,7 @@ pub use html::{
 };
 #[cfg(feature = "math")]
 pub use math::{MathItem, MathLayout, layout_math};
-pub use pieces::CalloutKind;
+pub use pieces::{CalloutKind, without_unfinished_slot};
 pub use plain::plain_text;
 pub use slots::{SlotClaims, claim_slots, without_slots};
 pub use split::{BlockKind, OpenHeading};

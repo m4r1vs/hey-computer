@@ -51,6 +51,16 @@ internal fun hasNoText(markdown: String, isGrowing: Boolean = false): Boolean {
     }
 }
 
+/**
+ * A growing [markdown] without its last line while that can still become the place of a card, which nobody should read.
+ * If it turns out to be something else, it is there with the next letter.
+ */
+internal fun withoutUnfinishedSlot(markdown: String): String {
+    val start = markdown.lastIndexOf('\n') + 1
+    val slot = SLOT.matcher(markdown.substring(start))
+    return if (!slot.matches() && slot.hitEnd()) markdown.substring(0, start) else markdown
+}
+
 private val BLANK_LINES = Regex("""\r?\n(?:[ \t]*\r?\n)+""")
 
 // With four spaces before it, it would be code.

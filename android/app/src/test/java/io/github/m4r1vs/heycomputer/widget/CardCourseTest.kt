@@ -4,6 +4,8 @@ import androidx.compose.ui.unit.IntSize
 import io.github.m4r1vs.heycomputer.ui.card.CardScenes
 import io.github.m4r1vs.heycomputer.ui.card.ScenePart
 import java.io.File
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -117,6 +119,44 @@ class CardCourseTest {
         assertEquals(heights.height, heights.y(2), 0.01f)
         val one = CourseHeights(course(CoursePoint("a", high = 4)))
         assertEquals("one value only", one.height / 2, one.y(4), 0.01f)
+    }
+
+    @Test
+    fun hoursThatAreAboutAsWarmHaveNoLine() {
+        fun heights(vararg highs: Int?) = CourseHeights(course(*Array(highs.size) { CoursePoint("$it", high = highs[it]) }))
+        assertFalse(heights(7, 7, null, 7).hasLine)
+        assertFalse(heights(7, 8).hasLine)
+        assertEquals("and no room for one", 0f, heights(7, 8).height, 0f)
+        assertFalse("nor has one hour", heights(4).hasLine)
+        assertTrue(heights(7, 9).hasLine && heights(7, 9).height > 0f)
+        assertFalse("days have grooves", days(5 to 9).hasLine)
+        assertTrue(days(5 to 5).height > 0f)
+    }
+
+    @Test
+    fun aLittleRainHasOnlyItsNumbers() {
+        fun hasBand(vararg amounts: Int?, low: Int? = null) =
+            course(*Array(amounts.size) { CoursePoint("$it", low = low, high = 9, amount = amounts[it]) }).hasBand
+        assertFalse("0.9 mm in an hour", hasBand(75, null, 225, 0))
+        assertTrue("1 mm", hasBand(75, 250))
+        assertFalse("0.9 mm in a day", hasBand(90, 0, low = 2))
+        assertTrue("1 mm", hasBand(100, 0, low = 2))
+        assertTrue("dry", hasBand(0, 0))
+    }
+
+    /** The limits are those of a scale that is made in Rust. */
+    @Test
+    fun theCardsOfTheDaemonAreCalmOrNot() {
+        fun first(name: String): CardNode.Course {
+            val file = File(checkNotNull(System.getProperty("hc.fixtures.path")), "widgets/expand/$name.json")
+            val view = Json.parseToJsonElement(file.readText()).jsonObject["view"]
+            return coursesOf(checkNotNull(Card.of(view))).first()
+        }
+        val calm = first("weather_calm_evening")
+        assertFalse(calm.hasBand || CourseHeights(calm).hasLine)
+        val storm = first("weather_storm_day")
+        assertTrue(storm.hasBand && CourseHeights(storm).hasLine)
+        assertTrue(first("weather_rain_week").hasBand)
     }
 
     @Test

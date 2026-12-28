@@ -41,8 +41,11 @@ struct CourseView: View {
                 DegreesView(points: points, degrees: degrees, columns: columns).frame(height: degrees.height).padding(.top, 12).padding(.bottom, 12)
             }
             if points.contains(where: { $0.amount != nil || $0.amountText != nil }) {
+                let amounts = points.map(\.amount), areSums = degrees?.isRange != false
                 heading(course.amountLabel).padding(.top, 18)
-                Band(amounts: points.map(\.amount), areSums: degrees?.isRange != false, columns: columns).frame(height: Height.band).padding(.top, 7)
+                if !Band.isTooLittle(amounts, areSums: areSums) {
+                    Band(amounts: amounts, areSums: areSums, columns: columns).frame(height: Height.band).padding(.top, 7)
+                }
                 InColumns(columns: columns, height: Height.number) { index in
                     let point = points[index]
                     number(point.amountText, isFaint: (point.amount ?? 0) == 0, isMarked: index == columns.marked)
@@ -155,15 +158,18 @@ private struct InColumns<Cell: View>: View {
 
     var body: some View {
         let width = columns.each * CGFloat(columns.step)
-        ZStack(alignment: .leading) {
-            ForEach((0..<columns.count).filter(columns.hasWords), id: \.self) { index in
-                cell(index)
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(width: width, height: height)
-                    .offset(x: columns.x(index) - width / 2)
+        // On top of the room and not in it: the columns are made for a width that was, and the only one
+        // of a single point would never let the card be narrower again.
+        Color.clear.frame(maxWidth: .infinity).frame(height: height).overlay(alignment: .leading) {
+            ZStack(alignment: .leading) {
+                ForEach((0..<columns.count).filter(columns.hasWords), id: \.self) { index in
+                    cell(index)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(width: width, height: height)
+                        .offset(x: columns.x(index) - width / 2)
+                }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
         // The button of the point says it.
         .accessibilityHidden(true)
     }
@@ -192,19 +198,23 @@ struct Degrees: Equatable {
     let least: Double
     let most: Double
     let isRange: Bool
+    /// One number for each point, and all of them nearly the same: a line through them would be a
+    /// ruler, and say nothing.
+    let isCalm: Bool
 
     /// None if no point has any.
     init?(_ course: CardNode.Course) {
         let all = course.points.flatMap { [$0.low, $0.high].compactMap(\.self) }
         guard let coldest = all.min(), let warmest = all.max() else { return nil }
         isRange = course.points.contains { $0.low != nil }
+        isCalm = !isRange && warmest - coldest <= 1
         // Where little changes, it is to look like that.
         let missing = max(0, (isRange ? 5 : 4) - Double(warmest - coldest)) / 2
         (least, most) = (Double(coldest) - missing, Double(warmest) + missing)
     }
 
     var plot: CGFloat { isRange ? 64 : 50 }
-    var height: CGFloat { Self.number + plot + (isRange ? Self.number : 5) }
+    var height: CGFloat { isCalm ? Self.number : Self.number + plot + (isRange ? Self.number : 5) }
 
     /// How far down: 0 is the warmest.
     func part(_ degrees: Int) -> CGFloat { CGFloat((most - Double(degrees)) / (most - least)) }
@@ -214,7 +224,7 @@ struct Degrees: Equatable {
 /// A groove for each day, from the coldest to the warmest of all, and in it what the day has of that:
 /// the numbers stand at its ends and not at those of the bar, or a mild week would be small bars that
 /// hang in much empty space. Or a line from hour to hour with a number above each. What is not known
-/// is a gap in it.
+/// is a gap in it. Where the hours are all the same, they are only their numbers.
 private struct DegreesView: View {
     let points: [CardNode.Point]
     let degrees: Degrees
@@ -227,6 +237,14 @@ private struct DegreesView: View {
         ZStack(alignment: .topLeading) {
             if degrees.isRange {
                 ForEach(points.indices.filter(columns.hasWords), id: \.self) { range(points[$0], at: columns.x($0), accent) }
+            } else if degrees.isCalm {
+                ForEach(points.indices.filter(columns.hasWords), id: \.self) { index in
+                    if let high = points[index].high {
+                        text(high, .semibold).position(x: columns.x(index), y: degrees.height / 2)
+                    } else {
+                        nothing(at: columns.x(index))
+                    }
+                }
             } else {
                 line(accent)
             }
@@ -333,7 +351,7 @@ extension Path {
 
 /// How much of something there is: a column for each day, which has only its sum, and from hour
 /// to hour water that rises and falls.
-private struct Band: View {
+struct Band: View {
     /// In thousandths of its height.
     let amounts: [Int?]
     let areSums: Bool
@@ -348,6 +366,18 @@ private struct Band: View {
             if areSums { sums(height, accent) } else { water(height, accent) }
         }
         .accessibilityHidden(true)
+    }
+
+    /// 1 mm in a day, whose full height is 10 mm or more (`FULL_DAY_MM` in `src/widget/kinds/weather.rs`).
+    static let leastOfADay = 100
+    /// 1 mm in an hour, whose full height is 4 mm or more (`FULL_HOUR_MM`). Less is a line that is nearly flat.
+    static let leastOfAnHour = 250
+
+    /// If no amount is as much as that, there is nothing to see but a line of dust. Nothing at all is
+    /// something else.
+    static func isTooLittle(_ amounts: [Int?], areSums: Bool) -> Bool {
+        let most = amounts.compactMap(\.self).max() ?? 0
+        return most > 0 && most < (areSums ? leastOfADay : leastOfAnHour)
     }
 
     /// Even a little can be seen.

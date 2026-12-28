@@ -179,7 +179,7 @@ internal fun MarkdownTree(document: MarkdownDocument, theme: MarkdownTheme, modi
 private fun rememberParsedMarkdown(markdown: String, streaming: Boolean): ParsedMarkdown? {
     val latest by rememberUpdatedState(markdown)
     val parsed by produceState(remember { MarkdownDocuments.known(markdown) }, streaming) {
-        snapshotFlow { latest }
+        snapshotFlow { if (streaming) withoutUnfinishedSlot(latest) else latest }
             .parsedAtMostEvery({ if (streaming) PARSE_INTERVAL_MS else 0L }) { source ->
                 MarkdownDocuments.load(source, streaming)
             }

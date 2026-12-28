@@ -62,7 +62,8 @@ final class CardHostTests: XCTestCase {
         for fixture in [
             "expand/day_plan", "expand/album_of_the_day", "expand/hue_rooms", "expand/dev_triage", "authored/every_element",
             "authored/search_backend_decision", "authored/lemon_orzo_dinner", "authored/long_texts",
-            "expand/weather_days_and_hours", "expand/weather_gaps", "expand/recipe_bread", "expand/recipe_long_words",
+            "expand/weather_days_and_hours", "expand/weather_gaps", "expand/weather_calm_evening",
+            "expand/recipe_bread", "expand/recipe_long_words",
         ] {
             for (width, look) in [(900.0, NSAppearance.Name.aqua), (720, .darkAqua), (480, .aqua), (340, .darkAqua), (320, .aqua)] {
                 window.appearance = NSAppearance(named: look)
@@ -365,6 +366,11 @@ final class CardHostTests: XCTestCase {
                 }
             }
         }
+        for count in [1, 2, 3, 24] {
+            let points = (0..<count).map { CardNode.Point(label: "\($0)", high: 7, amount: 30, amountText: "0.1", extra: "33") }
+            let width = await width(of: CourseView(course: CardNode.Course(points: points)), in: 256)
+            XCTAssertLessThanOrEqual(width, 256, "\(count) points")
+        }
         let stepper = CardNode.Stepper(
             name: "servings", label: "Servings", value: 1, min: 1, max: 2, texts: ["1 kleine Gläser zu je zwei", "2 kleine Gläser zu je zwei"]
         )
@@ -439,6 +445,8 @@ final class CardHostTests: XCTestCase {
         defer { useVoiceOver(false) }
         await until("it is said") { labels(in: view).contains(figure) }
         XCTAssertTrue(Set(labels(in: view)).isDisjoint(with: ["−", "4", "°"]))
+        // And each of the small ones with the word for it.
+        XCTAssertTrue(texts(in: view).contains("Gefühlt, −9 °C"), "\(texts(in: view))")
     }
 
     /// Its amounts do not go as far as the stepper.
