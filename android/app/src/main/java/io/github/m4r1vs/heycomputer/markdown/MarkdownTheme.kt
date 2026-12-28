@@ -25,8 +25,8 @@ import io.github.m4r1vs.heycomputer.R
 import io.github.m4r1vs.heycomputer.ui.theme.Reforma1969FontFamily
 
 /*
- * The look of an answer: `assets/viewer.css` as `assets/markdown.css` changes it. Numbers in the
- * markdown package are the ones of those files, in their units. The accent and the color of an error are Android's.
+ * The look of an answer: `assets/viewer.css`, on translucent surfaces. Numbers in the markdown
+ * package are the ones of that file, in its units. The accent and the color of an error are Android's.
  */
 
 /** `html { font-size: 10pt }` */

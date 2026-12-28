@@ -64,7 +64,7 @@ final class BridgeProcessTests: XCTestCase {
                 }}) if $prompt =~ /unheard/;
                 my $turn = number();
                 my $conversation = $cmd->{reply_to} ? conversation($cmd->{reply_to}) : $turn;
-                { open my $f, ">>", "$dir/turns"; print $f "$turn $conversation $prompt\n"; close $f }
+                { open my $f, ">>", "$dir/turns"; print $f "$turn $conversation " . $prompt =~ s/\n.*//sr . "\n"; close $f }
                 my %turn = (turnId => $turn, id => $turn, conversationId => $conversation, prompt => $prompt, localId => "stream-$sid");
                 note("delivered $prompt");
                 # It names the conversation only of a reply.
@@ -74,6 +74,10 @@ final class BridgeProcessTests: XCTestCase {
                     %turn, markdown => "Yes.", html => "<p>Yes.</p>", widgets => [], statusNotes => [],
                 }}) });
             });
+        } elsif ($type eq "queue_prompt") {
+            note("queued $cmd->{prompt}");
+            return say_({id => $id, ok => JSON::PP::false, error => "refused"}) if $cmd->{prompt} =~ /refused/;
+            $reply->({queued => JSON::PP::true});
         } elsif ($type eq "detach") {
             my $lost = delete $waits{$cmd->{stream_id}};
             note($lost ? "lost $lost" : "detached $cmd->{stream_id}");
@@ -87,11 +91,14 @@ final class BridgeProcessTests: XCTestCase {
             return later(0.2, sub { handle({id => $id, cmd => {%$cmd, slow => 1}}) }) if $turn == 405 && !$cmd->{slow};
             my ($runs, $conversation) = (running(), conversation($turn));
             my @turns = grep { $_->[1] == $conversation } turns();
+            my @widgets;
+            if ($turn == 8 && open my $f, "<", "$dir/card") { @widgets = $json->decode(join "", <$f>); @turns = ([8, 8, "p"], @turns) }
             @turns = ([$turn, $turn, "p"]) unless @turns;
             my $active = grep { $_->[0] == $runs } @turns;
             $reply->({id => "thread-$conversation", title => "T", ($turn == 406 ? (projectSlug => "boats") : ()), primaryConversationId => $conversation, ($active ? (activeConversationId => $runs) : ()), turns => [map { {
                 id => "$_->[0]", turnId => $_->[0], conversationId => $conversation, prompt => $_->[2],
                 ($runs == $_->[0] ? (status => "running") : (status => "completed", html => "<p>Yes.</p>", markdown => "Yes.")),
+                ($_->[0] == 8 ? (widgets => \@widgets) : ()),
             } } @turns]});
         } elsif ($type eq "render_markdown_file") {
             $reply->({title => "Knots", filePath => $cmd->{path}, html => "<p>Knots</p>", markdown => "Knots"});
@@ -140,7 +147,7 @@ final class BridgeProcessTests: XCTestCase {
 
     private func launch(isPrompt: Bool = false) async {
         await quit()
-        for file in ["turns", "log"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
+        for file in ["turns", "log", "card"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
         state = AppState(bridge: BridgeClient(binaryOverride: folder.appendingPathComponent("bridge").path), isPrompt: isPrompt)
         await state.boot()
     }
@@ -672,6 +679,142 @@ final class BridgeProcessTests: XCTestCase {
                 try await isAnswered("and here")
             }
         }
+    }
+
+    // MARK: Changes on a card
+
+    /// Turn 8 with a card, on which the bread is ticked.
+    private func openACard() async throws {
+        await launch()
+        let card: AnyCodable = ["id": "plan", "kind": "a", "title": "Day", "rev": "r", "view": [
+            "title": "Day", "state": "active", "children": [["type": "item", "name": "a", "title": "Bake bread", "checked": false]],
+        ]]
+        try JSONEncoder().encode(card).write(to: folder.appendingPathComponent("card"))
+        await state.selectTurn(8)
+        try tick(true)
+        XCTAssertEqual(state.cardChanges, ["✓ Bake bread"])
+    }
+
+    private func tick(_ isOn: Bool) throws {
+        let card = try XCTUnwrap(turns.first?.turn.widgets.first?.card)
+        state.conversation.cards.inputs.input(of: CardKey(turn: .id(8), card: "plan")).set(.tick(isOn), of: card.children[0], in: card)
+    }
+
+    private static let below = "\n\nChanges on the card:\n✓ Bake bread"
+
+    func testChangesGoAlongWithATypedMessage() async throws {
+        for interrupt in [false, true] {
+            try await openACard()
+            // Alone they are nothing to send.
+            state.composerText = " "
+            await state.sendPrompt(interrupt: interrupt)
+            await state.queuePrompt()
+            XCTAssertEqual(sent, [])
+            state.composerText = "Hello"
+            await state.sendPrompt(interrupt: interrupt)
+            XCTAssertEqual(turns.last?.turn.prompt, "Hello" + Self.below)
+            XCTAssertEqual(state.cardChanges, [])
+            try await until("it is answered") { !self.state.isStreaming }
+            try await isAnswered("And now")
+        }
+    }
+
+    func testChangesGoAlongWithAFollowUpThatIsQueued() async throws {
+        for text in ["Later", "refused"] {
+            try await openACard()
+            await ask("hold it")
+            try await until("it streams") { self.state.runningTurn != nil }
+            try tick(false)
+            XCTAssertEqual(state.cardChanges, ["✗ Bake bread"])
+            state.composerText = text
+            await state.queuePrompt()
+            XCTAssertTrue(log.contains("queued \(text)"))
+            XCTAssertTrue(log.contains("✗ Bake bread"), "\(log)")
+            XCTAssertEqual(state.composerText, text == "refused" ? text : "")
+            XCTAssertEqual(state.cardChanges, text == "refused" ? ["✗ Bake bread"] : [])
+        }
+    }
+
+    func testChangesOfAMessageThatIsNotTakenAreNotLost() async throws {
+        for text in ["refused", "not taken"] {
+            try await openACard()
+            await ask(text)
+            try await until("\(text) is there again") { self.state.composerText == text }
+            XCTAssertTrue(log.contains("asked \(text)") && log.contains("✓ Bake bread"), text)
+            XCTAssertEqual(state.cardChanges, ["✓ Bake bread"], text)
+        }
+        // Another conversation is open by then. They stay with their own.
+        try await openACard()
+        await ask("not taken send 200")
+        await state.selectTurn(9)
+        try await until("it is there again") { self.state.composerText == "not taken send 200" }
+        XCTAssertEqual(state.cardChanges, [])
+        try await isAnswered("and here")
+    }
+
+    func testAnAnswerToAQuestionSaysNothingOfTheCard() async throws {
+        try await openACard()
+        await ask("hold it\n✓ Bake bread")
+        try await until("it streams") { self.state.runningTurn != nil }
+        try tick(false)
+        let stream = try XCTUnwrap(state.page.stream)
+        state.handleBridgeEvent(BridgeEvent(event: "stream_question", streamId: stream, data: [
+            "turnId": .uint(try XCTUnwrap(state.runningTurn)), "question": ["question": "Which one?"],
+        ]))
+        XCTAssertTrue(state.isAwaitingAnswer)
+        XCTAssertEqual(state.cardChanges, [])
+        state.composerText = "The first"
+        await state.queuePrompt()
+        XCTAssertTrue(log.contains("queued The first"))
+        // An answer that does not arrive is one again when it is sent again.
+        for _ in 1...2 {
+            state.composerText = "not taken"
+            await state.sendPrompt()
+            try await until("it is there again") { self.state.composerText == "not taken" }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertTrue(state.isAwaitingAnswer)
+            XCTAssertFalse(state.isWorking)
+            XCTAssertEqual(state.cardChanges, [])
+        }
+        XCTAssertEqual(log.count { $0 == "asked not taken" }, 2)
+        XCTAssertFalse(log.contains("Changes on the card:"))
+        state.handleBridgeEvent(BridgeEvent(event: "stream_question_cleared", streamId: stream, data: [
+            "turnId": .uint(try XCTUnwrap(state.runningTurn)), "answer": "The first",
+        ]))
+        XCTAssertFalse(state.isAwaitingAnswer)
+        XCTAssertTrue(state.isWorking)
+        XCTAssertEqual(state.cardChanges, ["✗ Bake bread"])
+    }
+
+    /// Before any stream tells of it.
+    func testAThreadThatIsOpenedWithItsQuestionWaitsForAnAnswer() async throws {
+        try await openACard()
+        var turn = try XCTUnwrap(turns.first?.turn)
+        (turn.status, turn.pendingQuestion) = ("needs_attention", PendingQuestion(question: "Which one?"))
+        state.conversation.receive(.threadLoaded(ViewerThread(id: "thread-8", title: "T", turns: [turn])), stream: nil)
+        XCTAssertTrue(state.isAwaitingAnswer)
+        XCTAssertEqual(state.cardChanges, [])
+        state.startNewThread()
+        XCTAssertFalse(state.isAwaitingAnswer)
+    }
+
+    func testNoChangesGoToAnotherConversation() async throws {
+        // While the other one is loaded, the card is still on screen.
+        try await openACard()
+        let open = Task { await state.selectTurn(405) }
+        try await until("it is loading") { self.state.isLoading }
+        XCTAssertEqual(state.cardChanges, [])
+        await ask("over there")
+        await open.value
+        try await until("it is answered") { !self.state.isStreaming }
+        XCTAssertEqual(turns.last?.turn.prompt, "over there")
+        XCTAssertEqual(numbers.first, 405)
+
+        try await openACard()
+        state.startNewThread()
+        XCTAssertEqual(state.cardChanges, [])
+        try await isAnswered("something new")
+        XCTAssertFalse(log.contains("Changes on the card:"))
     }
 
     func testAStreamThatEndsBeforeItsReplyIsOver() async throws {

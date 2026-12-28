@@ -148,6 +148,8 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         onStopListening = { overlayController.onStopListening() },
                         onDraftChanged = { overlayController.onDraftChanged(it) },
                         onSubmitTyped = { overlayController.onSubmitTyped(it) },
+                        onCardPrompt = { overlayController.onCardPrompt(it) },
+                        answerWithCards = overlayController.answerWithCards(state),
                         onStartFollowUpVoice = { turnId, conversationId ->
                             overlayController.onStartFollowUpVoice(turnId, conversationId)
                         },

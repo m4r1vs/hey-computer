@@ -1,5 +1,7 @@
 /* ==========================================================================
-   Hey Computer — Calm, Low-Clutter Structured MCP & show_widget Renderers (v2)
+   Hey Computer: places the cards of an answer (`mountTurnWidgets`). The renderers
+   per kind are only for a card without a `view`, from an older daemon; the others
+   are drawn by HCCards, below.
    Exports: window.HCWidgets = { renderWidget(widget), mountTurnWidgets(...) }
    ========================================================================== */
 

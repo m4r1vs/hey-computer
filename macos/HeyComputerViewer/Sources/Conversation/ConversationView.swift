@@ -153,6 +153,10 @@ public final class ConversationView: NSView {
     private var memory: [Memory: (width: CGFloat, height: CGFloat)] = [:]
     private var topInset: CGFloat = 24
     private var bottomInset: CGFloat = 120
+    /// See `setInsets`.
+    private var changesHeight: CGFloat = 0
+    /// Where a reader at the end was left when the composer got higher by a change on a card.
+    private var leftAt: CGFloat?
 
     private var isChanging = false
     /// How many heights have turned out to be others, for tests.
@@ -318,19 +322,25 @@ public final class ConversationView: NSView {
     }
 
     /// The parts of the window that something else covers.
-    public func setInsets(top: CGFloat, bottom: CGFloat) {
+    /// `changesHeight` is what of the composer is about changes on a card. While that changes, the reader
+    /// is using the card, and what is in sight stays where it is, also at the end.
+    public func setInsets(top: CGFloat, bottom: CGFloat, changesHeight: CGFloat = 0) {
+        let follows = self.changesHeight == changesHeight
+        self.changesHeight = changesHeight
+        if !follows { (goal, writtenUntil) = (nil, nil) }
         guard topInset != top || bottomInset != bottom else { return }
         let y = visible.minY
         // Exactly, or the text would jump by what is missing. Without a size it is at its end, wherever
         // it is.
-        let wasAtEnd = endY - y <= 1 && !slots.isEmpty && !bounds.isEmpty
+        let wasAtEnd = (endY - y <= 1 || leftAt == y) && !slots.isEmpty && !bounds.isEmpty
+        leftAt = wasAtEnd && !follows ? y : nil
         change {
             self.topInset = top
             self.bottomInset = bottom
             self.scrollView.scrollerInsets = NSEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
         } then: {
             // What is read goes down with the bar above it.
-            wasAtEnd ? self.endY : self.goal == nil ? y : nil
+            wasAtEnd && follows ? self.endY : self.goal == nil ? y : nil
         }
     }
 

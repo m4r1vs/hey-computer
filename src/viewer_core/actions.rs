@@ -1,6 +1,10 @@
-//! Real host actions for the production viewer: bounded code execution, local
-//! Vault Journal appends/task-toggles, `0700`/`0600` skill template writing,
-//! human-gated `distill_diff` application, and `openhue` room/scene control.
+//! What the desktop apps do on their machine: bounded code execution, vault
+//! saves, exports, sending to a reMarkable and the resume state.
+//!
+//! The controls of a card run in the daemon (`crate::card_actions`), which
+//! takes the journal and memory writes from here. The functions for lights,
+//! albums, journal ticks and skill templates are left for the cards of a daemon
+//! that sends no `view`, which only the Linux app still draws.
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};

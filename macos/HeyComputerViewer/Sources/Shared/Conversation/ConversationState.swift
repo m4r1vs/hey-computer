@@ -200,6 +200,16 @@ public struct ConversationNotice: Equatable, Sendable, Identifiable {
     }
 }
 
+public extension ConversationState {
+    /// A turn has asked something and goes on only after an answer, whether or not a stream tells of it.
+    var isAwaitingAnswer: Bool {
+        items.contains {
+            guard case .turn(let turn) = $0 else { return false }
+            return turn.turn.pendingQuestion != nil && !turn.wasPassed && ConversationReducer.isActive(turn.turn.status)
+        }
+    }
+}
+
 /// The stream of the live turn.
 public struct LiveStream: Equatable, Sendable {
     /// The `key` of the live turn.

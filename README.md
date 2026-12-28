@@ -34,7 +34,7 @@ is where it runs and how clients reach it.
 - **Conversations.** Every request runs as its own conversation on the one warm agent process.
   Several run at once (`[threads]`); a new request never cancels a running one.
 - **Answers.** A short plain answer updates the conversation's notification, with Reply, Copy and
-  Open actions. A long or rich one (headings, tables, code, math, widgets) opens the Hey Computer
+  Open actions. A long or rich one (headings, tables, code, math, cards) opens the Hey Computer
   window when it arrives quickly, and otherwise shows a notification that does not steal focus. With
   `[present.speak]`, answers to voice requests are also spoken.
 - **Follow-ups.** `ask --reply-to ID` continues a conversation, on its still-warm session or on a
@@ -159,12 +159,12 @@ Tokens can only be minted on the server's own socket or in the dashboard after a
 audit log, which holds metadata only. A node renews its certificate by itself.
 
 A **host node** executes what the server routes to its machine: notifications, the desktop window,
-the clipboard, opening URLs, speech, desktop context, commands, reading and writing files, and
-coding sessions. Each is a switch under `[node.capabilities]`. With `[node.agent]` a node also keeps
-an agent of its own, on that user's login, which does whole tasks for Computer on the server.
-Quick and spoken answers go back to the machine that asked; long ones, questions and drafts go to
-the desktop you are active on. If no desktop can show a notification, it waits on the server, for up
-to a day, until one is unlocked.
+the clipboard, opening URLs, speech, desktop context, commands, reading and writing files, coding
+sessions, and the music and lights of cards. Each is a switch under `[node.capabilities]`. With
+`[node.agent]` a node also keeps an agent of its own, on that user's login, which does whole tasks
+for Computer on the server. Quick and spoken answers go back to the machine that asked; long ones,
+questions and drafts go to the desktop you are active on. If no desktop can show a notification, it
+waits on the server, for up to a day, until one is unlocked.
 
 ## The desktop app
 
@@ -173,8 +173,14 @@ and `Hey Computer.app` on macOS with SwiftUI) for long and rich answers. It foll
 conversation live, takes follow-ups (**Ask Computer…**), steering and answers when Computer asks
 back, browses Conversations, Projects, Schedules, Memory and Coding Sessions, and exports to
 Markdown, HTML, text or PDF. Closing it never cancels a conversation. Raw HTML and remote images in
-an answer are disarmed before they are rendered. Keys:
+an answer are disarmed before they are rendered. On macOS, `hey-computer-viewer --ask` opens a
+floating prompt over whatever is on the screen. Keys:
 [`docs/VIEWER_SHORTCUTS.md`](docs/VIEWER_SHORTCUTS.md).
+
+An answer can contain **cards**: a day plan, lights, tasks, an agenda, departures, an album, open
+reviews, or proposed changes to memory. The desktop apps and the Android app each draw them in their
+own style, and the daemon carries out what you press on one. Lights need `openhue` and albums
+`random-album-of-the-day`, on the server or on a connected host node.
 
 A floating rule for Hyprland's Lua configuration:
 

@@ -47,7 +47,21 @@ class CardValuesTest {
         )
         val lines = listOf("✗ Water the plants", "✓ Quiet", "Brightness: 70%", "Dish: Cake", "Remark: Window")
         assertEquals(lines, card.changes(changed))
-        assertEquals("Move it\nChanges:\n✗ Water the plants", card.composed("Move it", own + ("task.0" to InputValue.Tick(false)), "Changes:"))
+        assertEquals("Move it\n\nChanges:\n✗ Water the plants", card.composed("Move it", own + ("task.0" to InputValue.Tick(false)), "Changes:"))
         assertEquals("Changes:\n" + lines.joinToString("\n"), card.composed("", changed, "Changes:"))
+    }
+
+    @Test
+    fun aChangeIsOneLine() {
+        val node = CardNode.Field("f", "First\n name", "", null)
+        assertEquals("First name: Ada L.", node.changeText(InputValue.Text(" Ada\u00A0 L. ")))
+        assertEquals("Brightness: 70 lx", slider.copy(unit = "lx").changeText(InputValue.Level(70)))
+    }
+
+    @Test
+    fun whatHasAnActionIsNoChange() {
+        val action = CardAction.Host("hue.set")
+        val lamp = Card("Lamp", isActive = true, children = listOf(CardNode.Toggle("lamp", "Lamp", false, action)))
+        assertEquals("Hello", lamp.composed("Hello", mapOf("lamp" to InputValue.Tick(true)), "Changes:"))
     }
 }

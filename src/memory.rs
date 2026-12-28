@@ -2,8 +2,8 @@
 //!
 //! Reuses [`crate::distill`] path resolution, vault-boundary checks, and
 //! two-tier read-only + mutable budget accounting so `hey-computer memory`,
-//! `hey-computer distill`, the GTK viewer Memory Editor, and `AGENTS.md`
-//! generation share one source of truth.
+//! `hey-computer distill`, the Memory editor of the desktop apps, and
+//! `AGENTS.md` generation share one source of truth.
 //!
 //! Memory contents are personal user data and must NEVER be logged at any
 //! tracing level (`trace` included).

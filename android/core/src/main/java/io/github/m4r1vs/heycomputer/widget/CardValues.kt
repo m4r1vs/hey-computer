@@ -153,27 +153,42 @@ fun CardNode.words(): String = buildList {
 /** A line for each input that holds something else in [values] than the card came with, in the order of the card. */
 fun Card.changes(values: Map<String, InputValue>): List<String> = buildList {
     walk { node ->
-        val name = (node as? CardNode.Control)?.name ?: return@walk
-        val value = values[name] ?: return@walk
-        if (value == node.initialValue()) return@walk
-        val line = when (node) {
-            is CardNode.Item -> tickLine(node.title, value)
-            is CardNode.Toggle -> tickLine(node.label, value)
-            is CardNode.Slider -> (value as? InputValue.Level)?.let { "${node.label}: ${node.textOf(it.level)}" }
-            is CardNode.Choice -> node.options.firstOrNull { InputValue.Text(it.value) == value }
-                ?.let { "${node.label}: ${it.label}" }
-            is CardNode.Field -> (value as? InputValue.Text)?.let { "${node.label}: ${it.text}" }
-            is CardNode.Button -> null
-        }
-        if (line != null) add(line)
+        val value = values[(node as? CardNode.Control)?.name] ?: return@walk
+        if (value != node.initialValue()) node.changeText(value)?.let(::add)
     }
 }
+
+/**
+ * How a message says that this input holds [value]. Null for one with an action: that has done it already, or has a
+ * button for it.
+ */
+fun CardNode.changeText(value: InputValue): String? {
+    if ((this as? CardNode.Control)?.action != null) return null
+    val line = when (this) {
+        is CardNode.Item -> tickLine(title, value)
+        is CardNode.Toggle -> tickLine(label, value)
+        is CardNode.Slider -> (value as? InputValue.Level)?.let { "$label: ${textOf(it.level)}" }
+        is CardNode.Choice -> options.firstOrNull { InputValue.Text(it.value) == value }?.let { "$label: ${it.label}" }
+        is CardNode.Field -> (value as? InputValue.Text)?.let { "$label: ${it.text}" }
+        else -> null
+    }
+    // Always one line, or it could not be found again in a message.
+    return line?.replace(SPACE, " ")?.trim()
+}
+
+/** Java and Android do not agree on whether `\s` is a space that does not break as well. */
+private val SPACE = Regex("[\\s\\p{Z}]+")
 
 private fun tickLine(title: String, value: InputValue): String? =
     (value as? InputValue.Tick)?.let { if (it.isOn) "✓ $title" else "✗ $title" }
 
 /** What a `compose` with [text] puts into the composer. The reader sees what was changed, and can edit it. */
-fun Card.composed(text: String, values: Map<String, InputValue>, heading: String): String {
-    val changes = changes(values)
-    return if (changes.isEmpty()) text else (listOf(text, heading).filter(String::isNotBlank) + changes).joinToString("\n")
+fun Card.composed(text: String, values: Map<String, InputValue>, heading: String): String =
+    withChanges(text, changes(values), heading)
+
+/** [text] with the lines [changes] below it. */
+fun withChanges(text: String, changes: List<String>, heading: String): String {
+    if (changes.isEmpty()) return text
+    val lines = (listOf(heading) + changes).joinToString("\n")
+    return if (text.isBlank()) lines else "$text\n\n$lines"
 }

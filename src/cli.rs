@@ -120,7 +120,7 @@ enum Command {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Cancel the active thread / TTS speech, or a specific turn or conversation ID.
+    /// Stop spoken answers, or cancel a specific turn or conversation.
     Cancel {
         /// Specific turn or conversation ID to cancel.
         #[arg(value_name = "ID", conflicts_with = "id_flag")]

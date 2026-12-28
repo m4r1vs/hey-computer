@@ -1,6 +1,7 @@
 package io.github.m4r1vs.heycomputer.assistant
 
 import io.github.m4r1vs.heycomputer.control.LocalAction
+import androidx.compose.runtime.snapshots.Snapshot
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
@@ -11,7 +12,12 @@ import io.github.m4r1vs.heycomputer.stt.SpeechEvent
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.widget.Card
+import io.github.m4r1vs.heycomputer.widget.CardChanges
+import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardKey
+import io.github.m4r1vs.heycomputer.widget.CardNode
+import io.github.m4r1vs.heycomputer.widget.InputValue
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
@@ -26,13 +32,16 @@ import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 import io.github.m4r1vs.heycomputer.wire.TurnOrigin
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import io.github.m4r1vs.heycomputer.wire.TurnWidget
 import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -40,6 +49,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -696,6 +706,8 @@ class AssistantOverlayControllerTest {
             Result.failure(UnsupportedOperationException("No local executor"))
         },
         haptics: HapticsPlayer = RecordingHapticsPlayer(),
+        cardInputs: CardInputs = CardInputs(),
+        isCardStarting: () -> Boolean = { false },
         block: suspend (AssistantOverlayController) -> Unit,
     ) {
         val controllerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScope.testScheduler))
@@ -707,6 +719,8 @@ class AssistantOverlayControllerTest {
                 hasRecordAudioPermission = { hasPermission },
                 executeLocalAction = executeLocalAction,
                 haptics = haptics,
+                cardInputs = cardInputs,
+                isCardStarting = isCardStarting,
             )
             block(controller)
         } finally {
@@ -1555,6 +1569,196 @@ class AssistantOverlayControllerTest {
         widgets = widgets,
     )
 
+    private val plan = WidgetSpec(
+        id = "plan",
+        kind = "day_plan",
+        title = "Plan",
+        view = Json.parseToJsonElement(
+            """{"title":"Plan","state":"active","children":[
+                {"type":"item","name":"task.0","title":"Water the plants","checked":false}]}""",
+        ),
+    )
+
+    /** An answer with a card on which something was ticked. */
+    private fun withTickedPlan(
+        isCardStarting: () -> Boolean = { false },
+        test: suspend TestScope.(AssistantOverlayController, FakeBackend, FakeSpeechController, waiting: () -> List<String>) -> Unit,
+    ) = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
+        val speech = FakeSpeechController()
+        val inputs = CardInputs()
+        withController(this, backend, speech, hasPermission = true, cardInputs = inputs, isCardStarting = isCardStarting) { controller ->
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 5L,
+                conversationId = 3L,
+                promptText = "Plan my day",
+                widgets = listOf(plan),
+                isStreaming = false,
+                isCompleted = true,
+            )
+            advanceUntilIdle()
+            val card = Card.of(plan.view)!!
+            inputs.set(CardKey(5L, "plan"), card, card.children.single() as CardNode.Control, InputValue.Tick(true))
+            test(controller, backend, speech) {
+                CardChanges(inputs, listOfNotNull(controller.answerWithCards(controller.uiState.value))).waiting("").map { it.line }
+            }
+        }
+    }
+
+    private val planTicked = "\n\nChanges on the card:\n✓ Water the plants"
+
+    @Test
+    fun aTypedFollowUpTellsWhatWasTicked() = withTickedPlan { controller, backend, _, waiting ->
+        assertEquals(listOf("✓ Water the plants"), waiting())
+        controller.onSubmitTyped("Fine ")
+        assertEquals("Fine$planTicked", backend.askCalls.single().text)
+        assertEquals("Fine$planTicked", (controller.uiState.value as OverlayUiState.Streaming).promptText)
+        assertEquals(emptyList<String>(), waiting())
+    }
+
+    @Test
+    fun aSpokenFollowUpShowsWhatWasTickedAndTellsIt() = withTickedPlan { controller, backend, speech, waiting ->
+        controller.onStartFollowUpVoice(5L, 3L)
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value is OverlayUiState.Listening)
+        assertEquals("while it listens", listOf("✓ Water the plants"), waiting())
+        controller.onTapToEdit()
+        assertEquals("while it is edited", listOf("✓ Water the plants"), waiting())
+        controller.onStartVoiceFromEditing()
+        advanceUntilIdle()
+        speech.emit(SpeechEvent.FinalResult("Fine"))
+        assertEquals("Fine$planTicked", backend.askCalls.single().text)
+        assertEquals(InputSource.VOICE, backend.askCalls.single().source)
+    }
+
+    @Test
+    fun anotherConversationHearsNothingOfTheCard() = withTickedPlan { controller, backend, speech, waiting ->
+        controller.onStartNewVoice()
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), waiting())
+        speech.emit(SpeechEvent.FinalResult("Any news"))
+        assertEquals("Any news", backend.askCalls.single().text)
+    }
+
+    @Test
+    fun aPromptOfACardSaysAllByItself() = withTickedPlan { controller, backend, _, waiting ->
+        controller.onCardPrompt("Draft a reply")
+        assertEquals("Draft a reply", backend.askCalls.single().text)
+        backend.lastOnSettled(true)
+        controller.onSwitchToTyping()
+        assertEquals("not told by it", listOf("✓ Water the plants"), waiting())
+    }
+
+    @Test
+    fun aLostNudgeHasToldNothing() = withTickedPlan { controller, backend, _, waiting ->
+        val running = ActiveTurnSnapshot(turnId = 5L, conversationId = 3L, promptText = "Plan my day", widgets = listOf(plan))
+        backend.activeTurnFlow.value = running
+        advanceUntilIdle()
+        controller.onSubmitTyped("Hurry")
+        assertTrue(backend.askCalls.single().isNudge)
+        controller.onSwitchToTyping()
+        assertEquals("on its way", emptyList<String>(), waiting())
+        backend.lastOnSettled(false)
+        assertEquals(listOf("✓ Water the plants"), waiting())
+    }
+
+    @Test
+    fun aCardThatIsDoneByNowSaysNothingWhileAFollowUpIsSpoken() = withTickedPlan { controller, backend, speech, waiting ->
+        controller.onStartFollowUpVoice(5L, 3L)
+        advanceUntilIdle()
+        val read = mutableSetOf<Any>()
+        Snapshot.observe(readObserver = read::add) { controller.answerWithCards(controller.uiState.value) }
+        var isNoticed = false
+        Snapshot.sendApplyNotifications()
+        val observer = Snapshot.registerApplyObserver { changed, _ -> if (changed.any(read::contains)) isNoticed = true }
+        val done = plan.copy(view = Json.parseToJsonElement("""{"title":"Plan","state":"done","children":[]}"""))
+        backend.changedCardsFlow.emit(listOf(TurnWidget(5L, done)))
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), waiting())
+        Snapshot.sendApplyNotifications()
+        observer.dispose()
+        assertTrue("the input bar is drawn again", isNoticed)
+        speech.emit(SpeechEvent.FinalResult("Fine"))
+        assertEquals("Fine", backend.askCalls.single().text)
+    }
+
+    @Test
+    fun nothingRepliesWhileACardIsStartingATurn() {
+        var isStarting = true
+        withTickedPlan(isCardStarting = { isStarting }) { controller, backend, speech, waiting ->
+            controller.onSubmitTyped("Fine")
+            controller.onCardPrompt("Draft a reply")
+            assertTrue("the answer stays", controller.uiState.value is OverlayUiState.Completed)
+            controller.onStartFollowUpVoice(5L, 3L)
+            advanceUntilIdle()
+            speech.emit(SpeechEvent.FinalResult("Fine"))
+            assertEquals(OverlayUiState.Editing("Fine", 3L, 5L), controller.uiState.value)
+            controller.onSubmitTyped("Fine")
+            assertEquals("still written there", OverlayUiState.Editing("Fine", 3L, 5L), controller.uiState.value)
+            assertEquals(emptyList<AskCall>(), backend.askCalls)
+            assertEquals("nothing is told by it", listOf("✓ Water the plants"), waiting())
+            isStarting = false
+            controller.onSubmitTyped("Fine")
+            assertEquals("Fine$planTicked", backend.askCalls.single().text)
+        }
+    }
+
+    @Test
+    fun aNewConversationDoesNotWaitForACard() = withTickedPlan(isCardStarting = { true }) { controller, backend, speech, _ ->
+        controller.onStartNewVoice()
+        advanceUntilIdle()
+        speech.emit(SpeechEvent.FinalResult("Any news"))
+        assertEquals("Any news", backend.askCalls.single().text)
+    }
+
+    @Test
+    fun whatWasBeingWrittenIsStillThereWhenACardStartsATurn() = withTickedPlan { controller, backend, _, _ ->
+        controller.onStartFollowUpVoice(5L, 3L)
+        advanceUntilIdle()
+        controller.onTapToEdit()
+        controller.onDraftChanged("And then")
+        val started = ActiveTurnSnapshot(turnId = 6L, conversationId = 3L, promptText = "Activate plan", startedBy = CardKey(5L, "plan"))
+        backend.activeTurnFlow.value = started
+        advanceUntilIdle()
+        backend.activeTurnFlow.value = started.copy(streamedMarkdown = "Done")
+        advanceUntilIdle()
+        assertEquals("And then", (controller.uiState.value as OverlayUiState.Streaming).draft)
+    }
+
+    @Test
+    fun aRetryTellsWhatTheLostMessageDidNot() = withTickedPlan { controller, backend, _, waiting ->
+        controller.onSubmitTyped("Fine")
+        backend.lastOnSettled(false)
+        backend.activeTurnFlow.value =
+            ActiveTurnSnapshot(promptText = "Fine$planTicked", isStreaming = false, errorMessage = "No connection")
+        advanceUntilIdle()
+        assertTrue(controller.uiState.value is OverlayUiState.Error)
+        assertEquals("not told yet", listOf("✓ Water the plants"), waiting())
+        controller.onRetry()
+        assertEquals("not twice", "Fine$planTicked", backend.askCalls.last().text)
+        assertEquals(2, backend.askCalls.size)
+        controller.onSwitchToTyping()
+        assertEquals("told by now", emptyList<String>(), waiting())
+    }
+
+    @Test
+    fun aNudgeTellsTooButNotAnAnswer() = withTickedPlan { controller, backend, _, waiting ->
+        val running = ActiveTurnSnapshot(turnId = 5L, conversationId = 3L, promptText = "Plan my day", widgets = listOf(plan))
+        backend.activeTurnFlow.value = running.copy(pendingQuestion = PendingQuestion("Which day?", QuestionKind.YES_NO, askedAtMs = 1L))
+        advanceUntilIdle()
+        assertEquals("an answer is no message", emptyList<String>(), waiting())
+        controller.onAnswerQuestion("Today")
+        advanceUntilIdle()
+        assertEquals(listOf(3L to "Today"), backend.answerCalls)
+        backend.activeTurnFlow.value = running
+        advanceUntilIdle()
+        assertEquals("not told by it", listOf("✓ Water the plants"), waiting())
+        controller.onSubmitTyped("Hurry")
+        assertEquals("Hurry$planTicked", backend.askCalls.single().text)
+        assertTrue(backend.askCalls.single().isNudge)
+    }
+
     private class RecordingHapticsPlayer : HapticsPlayer {
         val played = mutableListOf<HapticCue>()
 
@@ -1645,6 +1849,9 @@ class AssistantOverlayControllerTest {
         val activeTurnFlow = MutableStateFlow<ActiveTurnSnapshot?>(null)
         val cachedHistoryFeedFlow = MutableStateFlow<Reply.HistoryFeed?>(null)
 
+        val changedCardsFlow = MutableSharedFlow<List<TurnWidget>>()
+        override val changedCards: SharedFlow<List<TurnWidget>> = changedCardsFlow
+
         val cachedConversations = mutableMapOf<Long, LoadedTurns>()
         var historyFeedResult: Result<Reply.HistoryFeed> = Result.success(
             Reply.HistoryFeed(nowMs = 0L, items = emptyList(), activeThreads = emptyList()),
@@ -1666,6 +1873,8 @@ class AssistantOverlayControllerTest {
         override val activeTurn: StateFlow<ActiveTurnSnapshot?> = activeTurnFlow
         override val cachedHistoryFeed: StateFlow<Reply.HistoryFeed?> = cachedHistoryFeedFlow
 
+        var lastOnSettled: (Boolean) -> Unit = {}
+
         override fun cachedConversation(conversationId: Long): LoadedTurns? =
             cachedConversations[conversationId]
 
@@ -1675,8 +1884,10 @@ class AssistantOverlayControllerTest {
             replyToTurnId: Long?,
             forceNew: Boolean,
             isNudge: Boolean,
+            onSettled: (isAccepted: Boolean) -> Unit,
         ) {
             askCalls += AskCall(text, source, replyToTurnId, forceNew, isNudge)
+            lastOnSettled = onSettled
         }
 
         override fun attachToConversation(conversationId: Long) {

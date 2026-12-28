@@ -114,8 +114,12 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let bad: String
         /// The button of a field.
         public let send: String
-        /// Above what the reader has changed, when that goes into the composer.
+        /// Above what the reader has changed, when that goes into the composer or along with a message.
         public let changes: String
+        /// At the composer, for what goes along with the next message.
+        public let changesChipOne: String
+        public let changesChipMany: String
+        public let changesRemove: String
         public let cut: String
         /// Below the title of a card that this app has nothing to draw of.
         public let unavailable: String
@@ -250,10 +254,26 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             bad: "Problem",
             send: "Send",
             changes: "Changes on the card:",
+            changesChipOne: "1 change on the card",
+            changesChipMany: "{n} changes on the card",
+            changesRemove: "Send without them",
             cut: "The rest of this card is too large to show.",
             unavailable: "This card cannot be shown here."
         )
     )
+}
+
+public extension SharedCopy.Card {
+    /// `text` with what was changed on a card below it, if anything was.
+    func message(_ text: String, changes lines: [String]) -> String {
+        guard !lines.isEmpty else { return text }
+        let below = ([changes] + lines).joined(separator: "\n")
+        return text.isEmpty ? below : text + "\n\n" + below
+    }
+
+    func changesChip(_ count: Int) -> String {
+        count == 1 ? changesChipOne : changesChipMany.replacingOccurrences(of: "{n}", with: "\(count)")
+    }
 }
 
 public extension SharedCopy {

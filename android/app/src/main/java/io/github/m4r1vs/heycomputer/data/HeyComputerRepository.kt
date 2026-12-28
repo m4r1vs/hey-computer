@@ -107,6 +107,8 @@ interface HeyComputerBackend {
         forceNew: Boolean = false,
         /** Steers the turn that runs in the conversation of [replyToTurnId] at once, instead of waiting for its end. */
         isNudge: Boolean = false,
+        /** Called once: when the server accepts it, or when it is over without that, as far as this phone knows. */
+        onSettled: (isAccepted: Boolean) -> Unit = {},
     )
 
     fun attachToConversation(conversationId: Long)
@@ -231,6 +233,7 @@ class HeyComputerRepository(
         replyToTurnId: Long?,
         forceNew: Boolean,
         isNudge: Boolean,
+        onSettled: (isAccepted: Boolean) -> Unit,
     ) {
         activeTurnJob?.cancel()
         val trimmed = text.trim()
@@ -255,8 +258,13 @@ class HeyComputerRepository(
         )
 
         activeTurnJob = applicationScope.launch {
+            var isAccepted = false
             try {
                 wsClient.sendRequest(request, cancelOnFlowClose = false).collect { reply ->
+                    if (reply is Reply.Accepted && !isAccepted) {
+                        isAccepted = true
+                        onSettled(true)
+                    }
                     applyTurnReply(reply)
                 }
             } catch (e: DeviceRevokedException) {
@@ -278,6 +286,8 @@ class HeyComputerRepository(
                         errorMessage = e.message ?: "Request failed",
                     )
                 }
+            } finally {
+                if (!isAccepted) onSettled(false)
             }
         }
     }

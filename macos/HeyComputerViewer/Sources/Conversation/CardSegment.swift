@@ -144,6 +144,16 @@ public final class CardSegment: NSView {
         card == nil ? 0 : host.height(forWidth: width)
     }
 
+    /// The cards that no newer one has replaced, the newest first.
+    static func current(in state: ConversationState) -> [(key: CardKey, widget: WidgetSpec)] {
+        state.items.reversed().flatMap { item -> [(key: CardKey, widget: WidgetSpec)] in
+            guard case .turn(let turn) = item else { return [] }
+            return turn.turn.widgets.reversed().compactMap { widget in
+                isSuperseded(widget, in: turn, of: state) ? nil : (CardKey(turn: turn.cardTurn, card: widget.id), widget)
+            }
+        }
+    }
+
     /// Whether the conversation has a card of the same group further down.
     static func isSuperseded(_ widget: WidgetSpec, in turn: ConversationTurn, of state: ConversationState) -> Bool {
         guard let group = widget.view?["group"]?.stringValue else { return false }

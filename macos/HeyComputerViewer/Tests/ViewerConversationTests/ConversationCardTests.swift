@@ -139,6 +139,74 @@ final class ConversationCardTests: XCTestCase {
         assertHeightsAreRight()
     }
 
+    // MARK: Changes that go along with a message
+
+    func testOnlyAChangeOnACardOfThisConversationThatCanBeUsedGoesAlong() async throws {
+        let plan = try Made.widget("w", "expand/day_plan")
+        func lines() -> [String] { model.cards.inputs.lines(beside: "") }
+        func tick(_ turn: UInt64) throws {
+            let card = try XCTUnwrap(Card(view: plan["view"]))
+            input(turn, "w").set(.tick(false), of: try control("task.0", in: card), in: card)
+        }
+        let line = "✗ Review the exporter fix"
+        // Far below, so that the first card has no view.
+        stage.load([turn(1, plan)] + Made.thread(12).dropFirst(), place: .end)
+        await stage.settle()
+        XCTAssertNil(stage.view.view(of: try id(1, "w")))
+        try tick(1)
+        XCTAssertEqual(lines(), [line])
+
+        // A turn begins, and brings a newer card of the group.
+        model.receive("stream_start", ["localId": "stream-3", "prompt": "Why?"], stream: 3)
+        XCTAssertEqual(lines(), [line])
+        model.receive("stream_start", ["localId": "stream-3", "turnId": 13, "conversationId": 1, "prompt": "Why?"], stream: 3)
+        model.receive("stream_widget", ["turnId": 13, "widgets": [plan], "segments": [Made.card(plan)]], stream: 3)
+        XCTAssertEqual(lines(), [])
+        try tick(13)
+        XCTAssertEqual(lines(), [line])
+        replace(13, try Made.widget("w", "expand/day_plan_activated"))
+        XCTAssertEqual(lines(), [])
+
+        // Another conversation, and an empty page.
+        model.receive("cleared", [:], stream: nil)
+        for leave in [{ self.stage.load([Made.turn(20, segments: [])], id: "b") }, { self.model.receive("cleared", [:], stream: nil) }] {
+            stage.load([turn(1, plan)])
+            XCTAssertEqual(lines(), [line])
+            leave()
+            XCTAssertEqual(lines(), [])
+        }
+    }
+
+    func testTheReaderStaysWhenOnlyTheComposerGetsHigher() async throws {
+        stage.load([turn(1, try Made.widget("w", "expand/day_plan"))], place: .end)
+        await stage.settle()
+        stage.view.setInsets(top: 0, bottom: 120)
+        XCTAssertEqual(stage.y, stage.endY, accuracy: 1)
+        let y = stage.y
+        stage.view.setInsets(top: 0, bottom: 154, changesHeight: 34)
+        XCTAssertEqual(stage.y, y, accuracy: 0.5)
+        XCTAssertEqual(stage.endY, y + 34, accuracy: 1)
+        // The prompt has less room for it.
+        stage.resize(width: 900, height: 390)
+        XCTAssertEqual(stage.y, y, accuracy: 0.5)
+        stage.resize(width: 900, height: 420)
+        // What is typed then is as without the change.
+        stage.view.setInsets(top: 0, bottom: 224, changesHeight: 34)
+        XCTAssertEqual(stage.y, stage.endY, accuracy: 1)
+        stage.view.setInsets(top: 0, bottom: 154, changesHeight: 34)
+        XCTAssertEqual(stage.y, stage.endY, accuracy: 1)
+        stage.view.setInsets(top: 0, bottom: 120)
+        XCTAssertEqual(stage.y, stage.endY, accuracy: 1)
+        stage.view.setInsets(top: 0, bottom: 154)
+        XCTAssertEqual(stage.y, stage.endY, accuracy: 1)
+        // Unless the reader has gone away from the end.
+        stage.view.setInsets(top: 0, bottom: 188, changesHeight: 34)
+        stage.readerScrolls(to: stage.y - 40)
+        let read = stage.y
+        stage.view.setInsets(top: 0, bottom: 288, changesHeight: 34)
+        XCTAssertEqual(stage.y, read, accuracy: 0.5)
+    }
+
     // MARK: Unfolding
 
     func testWhatIsUnfoldedGrowsDownwards() async throws {

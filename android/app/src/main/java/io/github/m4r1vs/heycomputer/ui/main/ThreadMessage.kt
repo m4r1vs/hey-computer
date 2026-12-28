@@ -1,8 +1,15 @@
 package io.github.m4r1vs.heycomputer.ui.main
 
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
+import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.NO_CONNECTION
 import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
+import io.github.m4r1vs.heycomputer.widget.CardChanges
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardMessage
+import io.github.m4r1vs.heycomputer.wire.InputSource
+import io.github.m4r1vs.heycomputer.wire.TurnRecord
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 
 /** What a message does that is sent in an open thread. */
 internal sealed interface ThreadMessage {
@@ -21,6 +28,8 @@ internal fun threadMessage(
     live: ActiveTurnSnapshot?,
     isCancelling: Boolean,
     isConnected: Boolean,
+    /** A card was told to start a turn, and the daemon has not answered yet. */
+    isCardStarting: Boolean,
     lastTurnId: Long?,
 ): ThreadMessage {
     val turnId = live?.turnId
@@ -29,6 +38,9 @@ internal fun threadMessage(
 
         // The server would take it for the answer, although it may have been written before the question came.
         live?.openQuestion != null -> ThreadMessage.NotYet(ANSWER_FIRST)
+
+        // It would run into that turn, and say the same changes again.
+        live?.isStreaming != true && isCardStarting -> ThreadMessage.NotYet()
 
         live?.isStreaming != true -> ThreadMessage.Ask(lastTurnId)
 
@@ -39,4 +51,35 @@ internal fun threadMessage(
 
         else -> ThreadMessage.Nudge(live, turnId)
     }
+}
+
+/** Sends what [message] makes, or makes nothing and returns null if it has to stay in the bar. */
+internal fun HeyComputerBackend.send(to: ThreadMessage, source: InputSource, message: () -> CardMessage): CardMessage? {
+    val replyTo = when (to) {
+        is ThreadMessage.NotYet -> return null
+        is ThreadMessage.Nudge -> to.turnId
+        is ThreadMessage.Ask -> to.replyTo
+    }
+    val sent = message()
+    startAsk(
+        text = sent.text,
+        source = source,
+        replyToTurnId = replyTo,
+        forceNew = replyTo == null,
+        isNudge = to is ThreadMessage.Nudge,
+        onSettled = sent::settle,
+    )
+    return sent
+}
+
+/** What the input bar can tell about the cards of [turns], and of the [live] one if that is shown. */
+internal fun threadChanges(
+    inputs: CardInputs,
+    turns: List<TurnRecord>,
+    live: Pair<Long, List<WidgetSpec>>?,
+    isAsked: Boolean,
+): CardChanges? {
+    // The answer to a question of Computer is no message.
+    if (isAsked) return null
+    return CardChanges(inputs, turns.map { it.id to it.widgets } + listOfNotNull(live))
 }

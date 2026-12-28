@@ -84,10 +84,12 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.assistant.PickerConversation
 import io.github.m4r1vs.heycomputer.assistant.goesOnFrom
+import io.github.m4r1vs.heycomputer.assistant.repliesToATurn
 import io.github.m4r1vs.heycomputer.data.NO_CONNECTION
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
@@ -103,16 +105,19 @@ import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
+import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
 import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 
 @Composable
 fun AssistantOverlayRoot(
@@ -123,6 +128,8 @@ fun AssistantOverlayRoot(
     onStopListening: () -> Unit,
     onDraftChanged: (String) -> Unit,
     onSubmitTyped: (String) -> Unit,
+    /** What a card asks when it is pressed. */
+    onCardPrompt: (String) -> Unit,
     onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
     onSwitchToTyping: () -> Unit,
     onStartVoiceFromEditing: () -> Unit,
@@ -152,6 +159,8 @@ fun AssistantOverlayRoot(
     cardInputs: CardInputs = remember { CardInputs() },
     cardActions: CardActions? = null,
     onCardStartsTurn: () -> Unit = {},
+    /** The turn whose cards the input bar can tell about, although its answer may not be shown any more. */
+    answerWithCards: Pair<Long, List<WidgetSpec>>? = null,
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -208,7 +217,7 @@ fun AssistantOverlayRoot(
 
     // What a card has for the composer.
     var offer by remember(sessionEpoch) { mutableStateOf<ComposerOffer?>(null) }
-    val submit by rememberUpdatedState(onSubmitTyped)
+    val prompt by rememberUpdatedState(onCardPrompt)
     val startTurn by rememberUpdatedState(onCardStartsTurn)
     val turn = when (state) {
         is OverlayUiState.Streaming -> state.turnId to state.widgets
@@ -225,7 +234,7 @@ fun AssistantOverlayRoot(
             conversationId = conversationId,
             actions = cardActions,
             replaced = replacedCards(listOfNotNull(turn?.first?.let { it to turn.second })),
-            onPrompt = { submit(it) },
+            onPrompt = { prompt(it) },
             onCompose = { text, hint ->
                 offer = ComposerOffer(text, hint)
                 focusRequests++
@@ -233,6 +242,9 @@ fun AssistantOverlayRoot(
             onStart = { startTurn() },
         )
     }
+
+    var changesHeight by remember { mutableStateOf(0.dp) }
+    val changes = remember(cardInputs, answerWithCards) { CardChanges(cardInputs, listOfNotNull(answerWithCards)) }
 
     val scrimTarget = when {
         morph.isFlickExpanding -> 0f
@@ -268,7 +280,8 @@ fun AssistantOverlayRoot(
             )
             .watchedBy(mascot, canPoke = false),
     ) {
-        val maxContentHeight = maxHeight * 0.62f
+        // A card that fills it gets lower from below, so that the next row to tick stays under the finger.
+        val maxContentHeight = { maxHeight * 0.62f - changesHeight }
 
         // Below the content, which appears on it.
         EdgeMorph(
@@ -415,11 +428,14 @@ fun AssistantOverlayRoot(
                                 focusRequester = focusRequester,
                                 offer = offer,
                                 onOfferTaken = { offer = null },
+                                changes = changes,
+                                onChangesHeight = { changesHeight = it },
                                 onTapToEdit = onTapToEdit,
                                 onStopListening = onStopListening,
                                 onDraftChanged = onDraftChanged,
                                 onSubmitTyped = onSubmitTyped,
                                 isConnected = isConnected,
+                                isCardStarting = cardActions?.isStarting == true,
                                 onStartFollowUpVoice = onStartFollowUpVoice,
                                 onStartVoiceFromEditing = onStartVoiceFromEditing,
                                 onCancelTurn = onCancelTurn,
@@ -592,11 +608,14 @@ private fun OverlayComposer(
     focusRequester: FocusRequester,
     offer: ComposerOffer?,
     onOfferTaken: () -> Unit,
+    changes: CardChanges,
+    onChangesHeight: (Dp) -> Unit,
     onTapToEdit: () -> Unit,
     onStopListening: () -> Unit,
     onDraftChanged: (String) -> Unit,
     onSubmitTyped: (String) -> Unit,
     isConnected: Boolean,
+    isCardStarting: Boolean,
     onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
     onStartVoiceFromEditing: () -> Unit,
     onCancelTurn: () -> Unit,
@@ -620,7 +639,7 @@ private fun OverlayComposer(
     val last = remember { arrayOf<OverlayUiState?>(null) }
     LaunchedEffect(state) {
         if (!state.goesOnFrom(last[0])) {
-            next = ""
+            next = streaming?.draft.orEmpty()
             hint = null
         }
         last[0] = state
@@ -655,7 +674,7 @@ private fun OverlayComposer(
         modifier = Modifier.pointerInput(Unit) { detectTapGestures { } },
         enabled = streaming == null || streaming.canBeNudged,
         // A nudge that waits for the connection would look as if the turn had stopped.
-        canSend = streaming == null || isConnected,
+        canSend = if (streaming != null) isConnected else !(isCardStarting && state.repliesToATurn),
         listening = listening?.let {
             ComposerListening(
                 transcript = it.partialText,
@@ -680,6 +699,8 @@ private fun OverlayComposer(
             !isConnected -> NO_CONNECTION
             else -> null
         }?.let { ComposerNotice(it, isError = false) },
+        changes = composerChanges(changes, text),
+        onChangesHeight = onChangesHeight,
         focusRequester = focusRequester,
         onCaret = onCaret,
         barModifier = Modifier.onGloballyPositioned { onBarPlaced(it.boundsInRoot().top) },

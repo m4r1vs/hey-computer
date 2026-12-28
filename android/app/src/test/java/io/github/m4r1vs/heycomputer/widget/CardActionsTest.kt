@@ -200,4 +200,21 @@ class CardActionsTest {
         press(lamp)
         assertEquals("other values are another press", "id-2", calls.last().request.actionId)
     }
+
+    /** The daemon gets all values with the press, but not if it refuses. */
+    @Test
+    fun aPressThatStartsATurnTellsTheChanges() {
+        val task = CardNode.Item("Water the plants", name = "task.0", checked = false)
+        val card = card.copy(children = listOf(task, lamp, confirm))
+        fun untoldAfter(control: CardNode.Control, reply: Reply.WidgetActionResult?): Int {
+            answer = CompletableDeferred()
+            actions.run(key, 3, widget, card, control, null)
+            answer.complete(reply)
+            return inputs.untold(key, card).size
+        }
+        inputs.set(key, card, task, InputValue.Tick(true))
+        assertEquals("refused", 1, untoldAfter(confirm, Reply.WidgetActionResult(outcome = "refused")))
+        assertEquals("only about itself", 1, untoldAfter(lamp, Reply.WidgetActionResult(outcome = "done")))
+        assertEquals("a turn has started", 0, untoldAfter(confirm, null))
+    }
 }

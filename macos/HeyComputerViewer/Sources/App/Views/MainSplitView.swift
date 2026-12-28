@@ -34,7 +34,7 @@ public struct MainSplitView: View {
     @State private var keyMonitor = ViewerKeyMonitor()
     @State private var recallFocusTrigger: Int = 0
     @State private var selectedCodingSessionId: String?
-    @State private var composerHeight: CGFloat = 112
+    @State private var composerHeight = ComposerHeight(whole: 112)
     @State private var isExportingPDF: Bool = false
     @State private var lastGKeyTime: Date?
     @State private var waveMotion: WaveMotion?
@@ -62,7 +62,7 @@ public struct MainSplitView: View {
 
     private var computedBottomInset: CGFloat {
         // The end of the text always clears the floating Liquid Glass composer dock.
-        max(120, composerHeight + 34)
+        max(120, composerHeight.whole + 34)
     }
 
     private var hasExportableContent: Bool {
@@ -208,7 +208,10 @@ public struct MainSplitView: View {
 
             // Stays when another tab is shown. Only the safe areas at the top and the bottom are
             // ignored, so that the sidebar of macOS 27 never lies over the text.
-            ConversationHost(model: appState.conversation, topInset: topChromeInset, bottomInset: computedBottomInset)
+            ConversationHost(
+                model: appState.conversation, topInset: topChromeInset, bottomInset: computedBottomInset,
+                changesHeight: composerHeight.changes
+            )
                 .ignoresSafeArea(edges: [.top, .bottom])
                 .opacity(isThreadOrMarkdownActive ? 1 : 0)
                 .allowsHitTesting(isThreadOrMarkdownActive)
@@ -242,7 +245,9 @@ public struct MainSplitView: View {
             // Bottom floating Liquid Glass composer (Threads / Standalone Markdown mode)
             if isThreadOrMarkdownActive {
                 FloatingComposerView(appState: appState) { measured in
-                    if abs(composerHeight - measured) > 1 { composerHeight = measured }
+                    guard abs(composerHeight.whole - measured.whole) > 1 || composerHeight.changes != measured.changes
+                    else { return }
+                    composerHeight = measured
                 }
                 .background {
                     if let waveMotion {

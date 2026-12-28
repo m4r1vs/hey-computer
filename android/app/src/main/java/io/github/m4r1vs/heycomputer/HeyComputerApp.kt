@@ -272,6 +272,8 @@ class AppContainer(context: Context) {
         scope = applicationScope,
         backend = repository,
         speechController = speechController,
+        cardInputs = cardInputs,
+        isCardStarting = cardActions::isStarting,
         hasRecordAudioPermission = {
             ContextCompat.checkSelfPermission(
                 appContext,

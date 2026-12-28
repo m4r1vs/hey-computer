@@ -27,20 +27,25 @@ final class OverlayTests: XCTestCase {
         override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
     }
 
-    private static func card(_ id: String, _ fixture: String) throws -> [String: Any] {
+    private static func card(_ id: String, _ fixture: String, without: [String] = []) throws -> [String: Any] {
         let file = URL(fileURLWithPath: #filePath)
             .appendingPathComponent("../../../../../tests/fixtures/widgets/\(fixture).json").standardizedFileURL
         let all = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         var arguments = try XCTUnwrap(all["input"] as? [String: Any])
         arguments["id"] = id
+        arguments["data"] = (arguments["data"] as? [String: Any])?.filter { !without.contains($0.key) }
         return ["permission": ["server": "mcp-ui", "command": "show_widget", "arguments": arguments]]
     }
 
     private static let words = "The ferry to the island leaves from the **north quay** at nine. It takes the long way when the wind is from the west, and nobody minds.\n\n"
 
     private static func script() throws -> [String: Any] {
+        let plan = try card("plan", "expand/day_plan")
+        let tasks = try card("plan", "expand/day_plan", without: ["calendarBlocks", "checkins", "dailyNote", "preDailySync", "replyNudges"])
         let agenda = try card("agenda", "expand/calendar_agenda"), room = try card("room", "expand/hue_rooms")
         return ["turns": [
+            ["match": "what is today", "steps": [["sleep_ms": 300], plan]],
+            ["match": "only the tasks", "steps": [["sleep_ms": 300], tasks]],
             ["match": "#1 [done", "match_raw": true, "steps": [
                 ["mcp_threads": ["tool": "attach_to_thread", "arguments": ["conversation_id": 1, "caller_turn_id": "$TURN_ID"]]],
                 ["chunk": "never seen"],
@@ -76,7 +81,7 @@ final class OverlayTests: XCTestCase {
         }
     }
 
-    private func launch(isDark: Bool = false, isPrompt: Bool = true, isOpen: Bool = true) async {
+    private func launch(isDark: Bool = false, isPrompt: Bool = true, isOpen: Bool = true, showsWindow: Bool = false) async {
         NSApplication.shared.setActivationPolicy(.prohibited)
         window?.close()
         await state?.bridge.stop()
@@ -104,7 +109,10 @@ final class OverlayTests: XCTestCase {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        let host = NSHostingView(rootView: PromptView(appState: state, presentation: presentation).background { Self.behind(isDark) })
+        let root = showsWindow
+            ? AnyView(MainSplitView(appState: state).background(FlexokiPalette.paperBackground(isDark: isDark)))
+            : AnyView(PromptView(appState: state, presentation: presentation).background { Self.behind(isDark) })
+        let host = NSHostingView(rootView: root)
         host.sizingOptions = []
         window.contentView = host
         if isOpen { window.orderBack(nil) }
@@ -203,6 +211,180 @@ final class OverlayTests: XCTestCase {
                 await closeOverlay()
             }
         }
+    }
+
+    // MARK: Changes on a card
+
+    /// The frame in the window of the line to type in.
+    private func editor() throws -> NSRect {
+        func find(_ view: NSView) -> NSView? { (view as? NSTextView)?.isEditable == true ? view : view.subviews.lazy.compactMap(find).first }
+        let editor = try XCTUnwrap(window?.contentView.flatMap(find)?.enclosingScrollView)
+        return editor.convert(editor.bounds, to: nil)
+    }
+
+    /// Above the line to type in, beginning where that begins.
+    private func click(aboveEditor up: CGFloat, right: CGFloat) throws {
+        let editor = try editor(), window = try XCTUnwrap(window)
+        let point = NSPoint(x: editor.minX + right, y: editor.maxY + up)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            )))
+        }
+    }
+
+    private func set(_ name: String, _ isOn: Bool) throws {
+        let turn = try XCTUnwrap(turns.last?.turn)
+        let card = try XCTUnwrap(turn.widgets.last?.card)
+        var control: CardNode?
+        card.walk { if $0.name == name { control = $0 } }
+        state.conversation.cards.inputs.input(of: CardKey(turn: .id(try XCTUnwrap(turn.turnId)), card: "plan"))
+            .set(.tick(isOn), of: try XCTUnwrap(control), in: card)
+    }
+
+    private func cardTop() throws -> CGFloat {
+        let card = try XCTUnwrap(cards().first)
+        return card.convert(card.bounds, to: nil).maxY
+    }
+
+    /// What the daemon has of the last turn.
+    private func lastPrompt() async throws -> String? {
+        let turn = try XCTUnwrap(state.lastTurnId)
+        return try await state.bridge.send(command: "load_thread", fields: ["turn_id": .uint(turn)], as: ViewerThread.self).turns.last?.prompt
+    }
+
+    /// In the prompt and in the window: tick, look, write, send.
+    func testATickGoesAlongWithATypedMessage() async throws {
+        for (isDark, showsWindow) in [(false, false), (true, false), (false, true), (true, true)] {
+            let name = "\(showsWindow ? "window" : "prompt")-\(isDark ? "dark" : "light")"
+            await launch(isDark: isDark, isPrompt: !showsWindow, showsWindow: showsWindow)
+            await ask("what is today")
+            try await until("its card is there") { self.cards().first?.window != nil && !self.state.isStreaming }
+            try await Task.sleep(for: .milliseconds(600))
+            let before = try cardTop()
+
+            try set("task.0", false)
+            try await Task.sleep(for: .milliseconds(600))
+            XCTAssertEqual(state.cardChanges, ["✗ Review the exporter fix"], name)
+            // The next row to tick is where it was.
+            XCTAssertEqual(try cardTop(), before, accuracy: 0.5, name)
+            try draw("\(name)-one")
+            for row in ["task.1", "block.1"] { try set(row, true) }
+            state.composerText = "And lunch at one, please."
+            try await Task.sleep(for: .milliseconds(600))
+            try draw("\(name)-closed")
+            try click(aboveEditor: 20, right: 40)
+            try await Task.sleep(for: .milliseconds(600))
+            XCTAssertEqual(try cardTop(), before, accuracy: 0.5, name)
+            try draw("\(name)-open")
+            if !showsWindow {
+                // Many lines scroll: the answer still has its room.
+                let height = view.frame.height
+                let others = ["nudge.0", "nudge.1", "nudge.2", "block.0", "checkin.0", "checkin.1"]
+                let card = try XCTUnwrap(turns.last?.turn.widgets.last?.card), was = card.initialValues
+                for other in others { try set(other, was[other] == .tick(false)) }
+                XCTAssertGreaterThan(state.cardChanges.count, 6)
+                try await Task.sleep(for: .milliseconds(600))
+                XCTAssertEqual(height - view.frame.height, 91 - 42, accuracy: 4, name)
+                try draw("\(name)-many")
+                for other in others { try set(other, was[other] == .tick(true)) }
+            }
+
+            await state.sendPrompt()
+            try await until("it is answered") { self.turns.count == 2 && !self.state.isStreaming }
+            let sent = "And lunch at one, please.\n\nChanges on the card:\n✗ Review the exporter fix\n✓ Confirm the delivery date\n✓ Run"
+            XCTAssertEqual(turns.last?.turn.prompt, sent, name)
+            let received = try await lastPrompt()
+            XCTAssertEqual(received, sent, name)
+            XCTAssertEqual(state.cardChanges, [], name)
+            await ask("Thanks")
+            try await until("it is answered") { self.turns.count == 3 && !self.state.isStreaming }
+            let next = try await lastPrompt()
+            XCTAssertEqual(next, "Thanks", name)
+        }
+    }
+
+    /// Only the chip leaves the answer where it is.
+    func testWhatIsTypedBelowTheChipMovesTheAnswerAsWithoutIt() async throws {
+        for showsWindow in [false, true] {
+            await launch(isPrompt: !showsWindow, showsWindow: showsWindow)
+            await ask("what is today")
+            try await until("its card is there") { self.cards().first?.window != nil && !self.state.isStreaming }
+            // Until then, heights still come.
+            try await Task.sleep(for: .milliseconds(2_200))
+            let clip = view.scrollView.contentView
+            func hidden() -> CGFloat { view.scrollView.documentView!.frame.height - clip.bounds.maxY }
+            func type(_ text: String) async throws -> CGFloat {
+                state.composerText = text
+                try await Task.sleep(for: .milliseconds(600))
+                return hidden()
+            }
+            func toTheEnd() {
+                clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY + hidden()))
+                view.scrollView.reflectScrolledClipView(clip)
+            }
+            let lines = "1\n2\n3\n4\n5"
+            toTheEnd()
+            let plain = try await type(lines)
+            _ = try await type("")
+            toTheEnd()
+            XCTAssertEqual(hidden(), 0, accuracy: 1)
+            try set("task.0", false)
+            try await Task.sleep(for: .milliseconds(600))
+            let ticked = hidden()
+            let typed = try await type(lines)
+            XCTAssertEqual(ticked, 30, accuracy: 1)
+            // The prompt never follows what is typed: it has less room, and its page stays.
+            XCTAssertEqual(plain, showsWindow ? 0 : 70, accuracy: 4)
+            XCTAssertEqual(typed, showsWindow ? 0 : plain + ticked, accuracy: 1)
+            _ = try await type("")
+            try set("task.0", true)
+        }
+    }
+
+    /// Where there is room, the prompt grows only down by it.
+    func testTheComposerGrowsDownWithWhatGoesAlong() async throws {
+        await launch()
+        await ask("only the tasks")
+        try await untilShown(1)
+        try await Task.sleep(for: .milliseconds(600))
+        let lines = "1\n2\n3"
+        state.composerText = lines
+        try await Task.sleep(for: .milliseconds(600))
+        let typedTop = try cardTop()
+        state.composerText = ""
+        try await Task.sleep(for: .milliseconds(600))
+        let top = try cardTop(), plain = try editor().maxY
+        XCTAssertGreaterThan(typedTop, top + 5, "in the middle")
+        try set("task.0", false)
+        XCTAssertEqual(state.cardChanges, ["✗ Review the exporter fix"])
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(try cardTop(), top, accuracy: 0.5)
+        // What is typed below the chip counts as without it.
+        state.composerText = lines
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(try cardTop(), typedTop, accuracy: 0.5)
+        state.composerText = ""
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(try cardTop(), top, accuracy: 0.5)
+        let closed = try editor().maxY
+        // The chip and the gap below it.
+        XCTAssertEqual(plain - closed, 30, accuracy: 4)
+        try click(aboveEditor: 20, right: 40)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(try cardTop(), top, accuracy: 0.5)
+        XCTAssertEqual(closed - (try editor().maxY), 20, accuracy: 4)
+        try draw("prompt-short-open")
+        // The cross at its end, which is as far away as the words are long.
+        for right in stride(from: 170, through: 220, by: 5) where !state.cardChanges.isEmpty { try click(aboveEditor: 41, right: CGFloat(right)) }
+        XCTAssertEqual(state.cardChanges, [])
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(try editor().maxY, plain, accuracy: 0.5)
+        XCTAssertEqual(try cardTop(), top, accuracy: 0.5)
+        await ask("Hello")
+        try await until("it is answered") { self.turns.count == 2 && !self.state.isStreaming }
+        XCTAssertEqual(turns.last?.turn.prompt, "Hello")
     }
 
     private var glass: [NSRect] {

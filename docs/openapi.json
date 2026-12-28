@@ -12778,7 +12778,7 @@
         ]
       },
       "WidgetSpec": {
-        "description": "Structured widget card or custom interactive HTML/SVG surface captured from\n`hey-computer mcp-ui` (`show_widget` / `propose_widget_template`).",
+        "description": "A card of an answer, from the `show_widget` tool of `hey-computer mcp-ui`.",
         "properties": {
           "data": {
             "default": null

@@ -22,6 +22,10 @@
 //!   conversation without owning or cancelling it on disconnect.
 //! - `{"type":"answer_question","conversation_id":7,"answer":"yes"}` →
 //!   `ok` (answers an active `needs_attention` runtime question).
+//! - `{"type":"widget_action","turn_id":7,"widget_id":"…",…}` (a control of a
+//!   card was used) → one `widget_action_result`; or, if it starts a turn, the
+//!   lines of a streaming ask, with a `widget_action_result` just before
+//!   `answer` if the card changed (`crate::card_actions`).
 //! - `"new": true` on an ask forces a fresh conversation and opts out of
 //!   automatic `attach_to_thread`.
 //! - `"automated": true` on an ask (or delegate) marks work no person started
@@ -171,8 +175,7 @@ pub struct OriginContext {
     pub ambient_context: Option<String>,
 }
 
-/// Structured widget card or custom interactive HTML/SVG surface captured from
-/// `hey-computer mcp-ui` (`show_widget` / `propose_widget_template`).
+/// A card of an answer, from the `show_widget` tool of `hey-computer mcp-ui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WidgetSpec {
     /// No other card of the turn has it (`widget::ids`).

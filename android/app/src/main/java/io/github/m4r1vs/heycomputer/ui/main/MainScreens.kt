@@ -55,11 +55,14 @@ import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
+import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
 import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
+import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardMessage
 import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import kotlin.math.roundToInt
@@ -214,6 +217,9 @@ internal class ComposerDock {
     /** With the keyboard or the navigation bar below it. */
     var height by mutableStateOf(0.dp)
 
+    /** The part of [height] that tells which changes on a card go along. */
+    var changesHeight by mutableStateOf(0.dp)
+
     /** Where the writing goes on, in the root. */
     var caret by mutableStateOf<Offset?>(null)
 
@@ -247,19 +253,32 @@ internal class ThreadInput(
     val cancel: ComposerCancel?,
     /** Why text cannot go now. */
     val hint: String?,
-    val onSend: (text: String, source: InputSource) -> Unit,
+    /** Null while what is written is no message. */
+    val changes: CardChanges?,
+    /** False if it did not go, so that it has to stay in the bar. */
+    val onSend: (source: InputSource, message: () -> CardMessage) -> Boolean,
 )
 
 /** Lets a list scroll behind the input bar, but end above it. Read while measuring, as it follows the keyboard. */
 internal class AboveDock(
     private val sides: Dp,
     private val top: Dp,
-    private val dockHeight: () -> Dp,
+    private val dock: ComposerDock,
 ) : PaddingValues {
+    /**
+     * [ComposerDock.changesHeight] as of the last measurement of the list. That comes before the one of the bar, so in
+     * a frame that draws the bar higher, the dock is ahead of the list.
+     */
+    var changesHeight = 0.dp
+        private set
+
     override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp = sides
     override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp = sides
     override fun calculateTopPadding(): Dp = top
-    override fun calculateBottomPadding(): Dp = dockHeight() + 8.dp
+    override fun calculateBottomPadding(): Dp {
+        changesHeight = dock.changesHeight
+        return dock.height + 8.dp
+    }
 }
 
 /** What such a list has to scroll to show something: behind the input bar it cannot be seen. */
@@ -358,11 +377,14 @@ private fun DockedComposer(
             onSend = {
                 val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
                 val prompt = draft.text.trim()
-                val send = if (openThread != null) thread?.onSend else onNewThread
-                if (send != null) {
+                val isSent = when {
+                    openThread == null -> true.also { onNewThread(prompt, source) }
+                    thread == null -> false
+                    else -> thread.onSend(source) { thread.changes?.messageOf(prompt) ?: CardMessage(prompt) }
+                }
+                if (isSent) {
                     setDraft(Draft())
                     hint = null
-                    send(prompt, source)
                 }
             },
             onDictate = {
@@ -386,6 +408,8 @@ private fun DockedComposer(
             cancel = thread?.cancel,
             notice = dictation.error?.let { ComposerNotice(it, isError = true) }
                 ?: thread?.hint?.takeIf { draft.text.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
+            changes = composerChanges(thread?.changes, draft.text),
+            onChangesHeight = { dock.changesHeight = it },
             focusRequester = focusRequester,
             onCaret = { dock.caret = it },
         )

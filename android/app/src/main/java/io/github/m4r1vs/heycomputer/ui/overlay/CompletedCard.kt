@@ -36,7 +36,7 @@ internal fun CompletedCard(
     state: OverlayUiState.Completed,
     cards: CardHost,
     answeredHere: List<StatusNote>,
-    maxContentHeight: Dp,
+    maxContentHeight: () -> Dp,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,

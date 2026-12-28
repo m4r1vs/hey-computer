@@ -57,7 +57,7 @@ import kotlinx.coroutines.delay
 
 /**
  * Always-full status pill telling the owner that the assistant controls the phone and what it is
- * doing. The [ComputerEyes] mascot anchors the action thread in [ThreadTool]. A tap offers a red
+ * doing. The [ComputerEyes] mascot anchors the action thread in [ThreadTool]. A tap offers a
  * Stop button for 4 seconds. Leaves when [control] becomes `null`, calling [onReturned] and
  * [onGone].
  */

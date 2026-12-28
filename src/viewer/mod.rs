@@ -8,7 +8,8 @@
 //! fallback), syncs `$HOME/.theme/mode`, GTK `prefer-dark-theme`, and
 //! `$HOME/.theme/palette.json` via GIO `FileMonitor`, renders Schedules
 //! overview/inspector views, streams live follow-up turns over
-//! `hey-computer.sock`, and executes host actions.
+//! `hey-computer.sock`, sends the controls of cards to the daemon, and executes
+//! the actions of this machine (`actions`).
 
 pub mod actions;
 pub mod instance;

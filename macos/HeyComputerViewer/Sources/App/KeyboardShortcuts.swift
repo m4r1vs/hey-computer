@@ -83,6 +83,30 @@ public enum ViewerShortcutRegistry {
                     description: "Jump to top / bottom of document"
                 ),
                 ViewerShortcutItem(
+                    id: "nav-scroll-keys-line",
+                    keys: ["↓", "↑"],
+                    description: "Scroll the conversation down / up by a line",
+                    platforms: "macOS"
+                ),
+                ViewerShortcutItem(
+                    id: "nav-scroll-keys-page",
+                    keys: ["Space", "⇧Space"],
+                    description: "Scroll the conversation down / up by a page",
+                    platforms: "macOS"
+                ),
+                ViewerShortcutItem(
+                    id: "nav-scroll-keys-pgdn",
+                    keys: ["PgDn", "PgUp"],
+                    description: "Scroll the conversation down / up by a page",
+                    platforms: "macOS"
+                ),
+                ViewerShortcutItem(
+                    id: "nav-scroll-keys-ends",
+                    keys: ["Home", "End"],
+                    description: "Go to the start / end of the conversation",
+                    platforms: "macOS"
+                ),
+                ViewerShortcutItem(
                     id: "nav-jump-history",
                     keys: ["Ctrl+o", "Ctrl+i"],
                     description: "Jump back / forward in scroll & view history"
@@ -128,8 +152,14 @@ public enum ViewerShortcutRegistry {
                 ),
                 ViewerShortcutItem(
                     id: "action-copy-md",
-                    keys: ["y", "⌘⇧C"],
+                    keys: ["y"],
                     description: "Copy selected text or latest answer as Markdown"
+                ),
+                ViewerShortcutItem(
+                    id: "action-copy-latest",
+                    keys: ["⌘⇧C"],
+                    description: "Copy latest answer as Markdown",
+                    platforms: "macOS"
                 ),
                 ViewerShortcutItem(
                     id: "action-copy-plain",

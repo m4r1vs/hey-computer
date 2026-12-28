@@ -80,6 +80,7 @@ extension AppState {
         }
         if page == nil {
             cards.isStarting = { [weak self] in self?.isCardStarting = $0 }
+            model.onAwaitingAnswer = { [weak self] in self?.isAwaitingAnswer = $0 }
             model.commands.attach = { [weak self] conversation, _ in try await self?.attach(to: conversation) }
             model.commands.reload = { [weak self] in try await self?.reloadThread(at: $0) }
         } else {
@@ -171,6 +172,8 @@ struct ConversationHost: NSViewRepresentable {
     let model: ConversationModel
     let topInset: CGFloat
     let bottomInset: CGFloat
+    /// See `ConversationView.setInsets`.
+    var changesHeight: CGFloat = 0
 
     func makeNSView(context: Context) -> Holder {
         let holder = Holder()
@@ -181,7 +184,7 @@ struct ConversationHost: NSViewRepresentable {
 
     func updateNSView(_ holder: Holder, context: Context) {
         guard model.view.superview === holder else { return }
-        model.view.setInsets(top: topInset, bottom: bottomInset)
+        model.view.setInsets(top: topInset, bottom: bottomInset, changesHeight: changesHeight)
     }
 }
 

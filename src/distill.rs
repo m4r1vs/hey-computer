@@ -2,9 +2,9 @@
 //!
 //! Reviews recent user-originated turns from `history.db` against configured
 //! read-only and mutable memory files plus installed skills, then asks the
-//! assistant (with `origin = "distill"`) to propose a structured `distill_diff`
-//! widget for manual review in `hey-computer-viewer`—never modifying
-//! `memory.md` or `SKILL.md` automatically.
+//! agent (with `origin = "distill"`) to propose a `distill_diff` card for manual
+//! review in Hey Computer, never modifying `memory.md` or `SKILL.md`
+//! automatically.
 
 use std::collections::BTreeSet;
 use std::ffi::CString;

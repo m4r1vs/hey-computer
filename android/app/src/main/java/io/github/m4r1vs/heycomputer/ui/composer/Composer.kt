@@ -69,7 +69,7 @@ internal const val ANSWER_FIRST = "Answer above first"
 /**
  * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
  * What the bar does comes from there: a color fills it while it listens, and each sound runs around its
- * edge. A [notice] is said above it.
+ * edge. A [notice] is said above it, and the [changes] that go along with the text stand there.
  *
  * Text that is too long to be beside the button gets the whole width above it. Text to send comes
  * first, so that a follow-up can be sent while a turn runs; Enter starts a new line.
@@ -89,6 +89,9 @@ fun Composer(
     listening: ComposerListening? = null,
     cancel: ComposerCancel? = null,
     notice: ComposerNotice? = null,
+    changes: ComposerChanges? = null,
+    /** How much higher the bar is with them. */
+    onChangesHeight: (Dp) -> Unit = {},
     focusRequester: FocusRequester = remember { FocusRequester() },
     /** Where the writing goes on, in the root, for whoever watches it. Null while there is no field. */
     onCaret: ((Offset?) -> Unit)? = null,
@@ -139,6 +142,7 @@ fun Composer(
     val measured = if (isListening) withNewestWord(shown) else AnnotatedString(shown)
 
     Column(modifier.fillMaxWidth()) {
+        Changes(changes.takeIf { hasArrived }, start = speaker?.plus(BESIDE) ?: CHANGES_INSET, onChangesHeight)
         Notice(notice.takeIf { hasArrived }, speaker)
         BoxWithConstraints(barModifier.fillMaxWidth()) {
             val isWrapped = wrapsWithin(maxWidth - TEXT_INSET - BUTTON_INSET - BUTTON_SIZE - TEXT_GAP, measured)
@@ -285,6 +289,7 @@ internal val PILL_HEIGHT = 80.dp
 private val BUTTON_INSET = (PILL_HEIGHT - BUTTON_SIZE) / 2
 private val TEXT_INSET = 24.dp
 private val TEXT_GAP = 12.dp
+private val CHANGES_INSET = 16.dp
 
 /** How much narrower the bar gets for each dp it is pushed down. */
 private const val GIVES = 0.002f

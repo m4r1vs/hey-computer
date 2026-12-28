@@ -145,7 +145,7 @@ During proposal, **never**:
 
 ## Phase 2 — Iterate & Read-Only Drafts
 
-- **Honor live UI toggles:** When the Hey Computer composer appends `[Live Day Plan UI selections: …]`, treat those checked/unchecked states as authoritative—never silently re-enable items the user unchecked.
+- **Honor live UI toggles:** A message can end with the lines `Changes on the card:`, then one line per change: `✓ <title>` for an item the user ticked, `✗ <title>` for one they unticked, `<label>: <value>` for any other input. Treat them as authoritative—never silently re-enable items the user unticked. Items without a line are as the card shows them, or as an earlier message changed them.
 - **Adjust & re-verify:** Re-check calendar conflicts across all relevant calendars, keep work blocks within `work_windows`, recalculate dynamic check-in times if windows or blocks shifted, and emit an updated `show_widget(kind="day_plan")` with `"status": "proposed"` (still zero plan side effects unless the user also explicitly confirms in the same turn).
 - **Read-only `Draft Reply` requests:** When invoked for a reply nudge (`Draft Reply` button or user asking to draft a response), write a concise, ready-to-send reply draft directly in chat in the thread's language. **Never** auto-send the message, **never** re-emit a `day_plan` widget, and **never** activate the plan.
 

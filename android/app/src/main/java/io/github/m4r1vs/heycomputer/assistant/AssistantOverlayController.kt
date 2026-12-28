@@ -1,5 +1,8 @@
 package io.github.m4r1vs.heycomputer.assistant
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import io.github.m4r1vs.heycomputer.control.LocalAction
 import io.github.m4r1vs.heycomputer.control.LocalPhraseRouter
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
@@ -17,6 +20,9 @@ import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.widget.CardChanges
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardMessage
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -83,6 +89,8 @@ sealed interface OverlayUiState {
         val answerError: String? = null,
         val clearedQuestion: ClearedQuestion? = null,
         val isCancelling: Boolean = false,
+        /** What was being written when a card started this turn. */
+        val draft: String = "",
     ) : OverlayUiState {
         /** Not while there is a question: the server would take whatever is said for its answer. */
         val canBeNudged: Boolean get() = turnId != null && pendingQuestion == null && !isCancelling
@@ -143,6 +151,50 @@ private val OverlayUiState.thread: Pair<Long?, Long?>?
         else -> null
     }
 
+/**
+ * The turn whose cards a message from here can tell about. While one is said or written that replies to it, [kept] has
+ * the turn, as its answer is not shown any more.
+ */
+internal fun OverlayUiState.answerWithCards(kept: Pair<Long, List<WidgetSpec>>?): Pair<Long, List<WidgetSpec>>? =
+    when (this) {
+        is OverlayUiState.Completed -> turnId to widgets
+        // The answer to its question is no message.
+        is OverlayUiState.Streaming -> turnId?.takeIf { pendingQuestion == null }?.let { it to widgets }
+        is OverlayUiState.Listening -> kept?.takeIf { it.first == replyToTurnId }
+        is OverlayUiState.Editing -> kept?.takeIf { it.first == replyToTurnId }
+        is OverlayUiState.Error -> kept?.takeIf { it.first == replyToTurnId }
+        OverlayUiState.NotEnrolled,
+        OverlayUiState.PermissionNeeded,
+        is OverlayUiState.ModelDownloading,
+        is OverlayUiState.LocalActionConfirmed,
+        -> null
+    }
+
+/** Whether a message from here would run into a turn that a card is starting. */
+internal val OverlayUiState.repliesToATurn: Boolean
+    get() = when (this) {
+        is OverlayUiState.Completed -> true
+        is OverlayUiState.Listening -> replyToTurnId != null
+        is OverlayUiState.Editing -> replyToTurnId != null
+        is OverlayUiState.Error -> replyToTurnId != null
+        // There is a turn already, and it can be nudged.
+        is OverlayUiState.Streaming,
+        OverlayUiState.NotEnrolled,
+        OverlayUiState.PermissionNeeded,
+        is OverlayUiState.ModelDownloading,
+        is OverlayUiState.LocalActionConfirmed,
+        -> false
+    }
+
+/** What is being said or written there. */
+private val OverlayUiState.draft: String
+    get() = when (this) {
+        is OverlayUiState.Listening -> partialText
+        is OverlayUiState.Editing -> draftText
+        is OverlayUiState.Streaming -> draft
+        else -> ""
+    }
+
 @OptIn(ExperimentalContracts::class)
 private fun OverlayUiState.asks(question: PendingQuestion, conversationId: Long): Boolean {
     contract { returns(true) implies (this@asks is OverlayUiState.Streaming) }
@@ -161,6 +213,9 @@ class AssistantOverlayController(
         Result.failure(UnsupportedOperationException("No local executor"))
     },
     private val haptics: HapticsPlayer = NoOpHapticsPlayer,
+    private val cardInputs: CardInputs = CardInputs(),
+    /** Whether a card was told to start a turn, and the daemon has not answered yet. */
+    private val isCardStarting: () -> Boolean = { false },
 ) {
     private val _uiState = MutableStateFlow<OverlayUiState>(OverlayUiState.NotEnrolled)
     val uiState: StateFlow<OverlayUiState> = _uiState.asStateFlow()
@@ -195,6 +250,9 @@ class AssistantOverlayController(
     private var preparedForCurrentShow: Boolean = false
     private var pendingConversationId: Long? = null
     private var pendingReplyToTurnId: Long? = null
+
+    /** Read while the input bar is drawn. */
+    private var keptCards by mutableStateOf<Pair<Long, List<WidgetSpec>>?>(null)
     private var lastDownloadLanguageTag: String? = null
     private var isSessionVisible: Boolean = false
     val isVisible: Boolean get() = isSessionVisible
@@ -232,6 +290,7 @@ class AssistantOverlayController(
 
         scope.launch {
             backend.changedCards.collect { changed ->
+                keptCards = keptCards?.let { (turnId, widgets) -> turnId to widgets.withCards(turnId, changed) }
                 _uiState.update { state ->
                     when (state) {
                         // The active turn, which has them already, is what a running one shows.
@@ -586,10 +645,24 @@ class AssistantOverlayController(
         }
     }
 
-    /** Computer drops what it does right now, and goes on in the same conversation with [text] in mind. */
-    private fun nudge(running: OverlayUiState.Streaming, text: String) {
+    /** The turn whose cards the input bar can tell about in [state], which is the current one. */
+    fun answerWithCards(state: OverlayUiState): Pair<Long, List<WidgetSpec>>? = state.answerWithCards(keptCards)
+
+    private fun cardChanges(): CardChanges = CardChanges(cardInputs, listOfNotNull(answerWithCards(_uiState.value)))
+
+    /** Before the answer on the screen makes room for a message that replies to it. */
+    private fun keepCards() {
+        val state = _uiState.value
+        if (state is OverlayUiState.Completed || state is OverlayUiState.Streaming) {
+            keptCards = answerWithCards(state) ?: return
+        }
+    }
+
+    /** Computer drops what it does right now, and goes on in the same conversation with [message] in mind. */
+    private fun nudge(running: OverlayUiState.Streaming, message: () -> CardMessage) {
         val turnId = running.turnId ?: return
         if (!running.canBeNudged || !backend.isConnected) return
+        val sent = message()
         // It is a turn of this phone from here on, also if it was only looked at.
         attachedForOverlayView = false
         cancelPickerJobs()
@@ -598,17 +671,31 @@ class AssistantOverlayController(
         pendingConversationId = running.conversationId
         lastReceivedHapticTurnId = -1L
         lastErrorHapticKey = null
-        _uiState.value = OverlayUiState.Streaming(promptText = text, conversationId = running.conversationId)
+        _uiState.value = OverlayUiState.Streaming(promptText = sent.text, conversationId = running.conversationId)
         haptics.play(HapticCue.MESSAGE_SENT)
-        backend.startAsk(text = text, source = InputSource.TYPED, replyToTurnId = turnId, isNudge = true)
+        backend.startAsk(
+            text = sent.text,
+            source = InputSource.TYPED,
+            replyToTurnId = turnId,
+            isNudge = true,
+            onSettled = sent::settle,
+        )
     }
 
-    fun onSubmitTyped(text: String) {
+    /** From the input bar, which shows the changes on a card that go along. */
+    fun onSubmitTyped(text: String) = submit(text) { cardChanges().messageOf(it) }
+
+    /** What a card asks Computer when it is pressed. It says all by itself. */
+    fun onCardPrompt(text: String) = submit(text) { CardMessage(it) }
+
+    private fun submit(text: String, messageOf: (String) -> CardMessage) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
         val current = _uiState.value
-        if (current is OverlayUiState.Streaming) return nudge(current, trimmed)
+        keepCards()
+        if (current is OverlayUiState.Streaming) return nudge(current) { messageOf(trimmed) }
+        if (current.repliesToATurn && isCardStarting()) return
         val replyToTurnId = when (current) {
             is OverlayUiState.Completed -> current.turnId
             is OverlayUiState.Editing -> current.replyToTurnId
@@ -629,21 +716,23 @@ class AssistantOverlayController(
         if (replyToTurnId == null && tryHandleLocalAction(trimmed)) {
             return
         }
+        val message = messageOf(trimmed)
         suppressTerminalSnapshot = false
         pendingReplyToTurnId = replyToTurnId
         pendingConversationId = conversationId
         lastReceivedHapticTurnId = -1L
         lastErrorHapticKey = null
         _uiState.value = OverlayUiState.Streaming(
-            promptText = trimmed,
+            promptText = message.text,
             conversationId = conversationId,
         )
         haptics.play(HapticCue.MESSAGE_SENT)
         backend.startAsk(
-            text = trimmed,
+            text = message.text,
             source = InputSource.TYPED,
             replyToTurnId = replyToTurnId,
             forceNew = replyToTurnId == null,
+            onSettled = message::settle,
         )
     }
 
@@ -777,6 +866,9 @@ class AssistantOverlayController(
         }
         val prompt = current.retryPrompt?.trim()
         if (!prompt.isNullOrEmpty()) {
+            if (current.repliesToATurn && isCardStarting()) return
+            // The changes stand in it already.
+            val message = cardChanges().messageOfOnly(prompt)
             suppressTerminalSnapshot = false
             pendingConversationId = current.conversationId
             pendingReplyToTurnId = current.replyToTurnId
@@ -792,6 +884,7 @@ class AssistantOverlayController(
                 source = InputSource.TYPED,
                 replyToTurnId = current.replyToTurnId,
                 forceNew = current.replyToTurnId == null,
+                onSettled = message::settle,
             )
         } else {
             startVoiceFlow(
@@ -922,6 +1015,7 @@ class AssistantOverlayController(
     }
 
     private fun startVoiceFlow(conversationId: Long?, replyToTurnId: Long?) {
+        keepCards()
         cancelSpeechAndDownload()
         cancelAutoDismiss()
         pendingConversationId = conversationId
@@ -1114,21 +1208,28 @@ class AssistantOverlayController(
                     if (current.replyToTurnId == null && tryHandleLocalAction(trimmed)) {
                         return@startListening
                     }
+                    if (current.repliesToATurn && isCardStarting()) {
+                        _uiState.value = OverlayUiState.Editing(trimmed, current.conversationId, current.replyToTurnId)
+                        return@startListening
+                    }
+                    // What goes along was seen above the words while they were said.
+                    val message = cardChanges().messageOf(trimmed)
                     suppressTerminalSnapshot = false
                     pendingConversationId = current.conversationId
                     pendingReplyToTurnId = current.replyToTurnId
                     lastReceivedHapticTurnId = -1L
                     lastErrorHapticKey = null
                     _uiState.value = OverlayUiState.Streaming(
-                        promptText = trimmed,
+                        promptText = message.text,
                         conversationId = current.conversationId,
                     )
                     haptics.play(HapticCue.MESSAGE_SENT)
                     backend.startAsk(
-                        text = trimmed,
+                        text = message.text,
                         source = InputSource.VOICE,
                         replyToTurnId = current.replyToTurnId,
                         forceNew = current.replyToTurnId == null,
+                        onSettled = message::settle,
                     )
                 }
 
@@ -1249,7 +1350,8 @@ class AssistantOverlayController(
                 if (snapshot.isStreaming) {
                     lastErrorHapticKey = null
                 }
-                val previous = _uiState.value as? OverlayUiState.Streaming
+                val before = _uiState.value
+                val previous = before as? OverlayUiState.Streaming
                 val isSameQuestion =
                     snapshot.pendingQuestion != null && previous?.pendingQuestion == snapshot.pendingQuestion
                 val keepCancelling =
@@ -1283,6 +1385,7 @@ class AssistantOverlayController(
                     answerError = previous?.answerError.takeIf { isSameQuestion },
                     clearedQuestion = snapshot.clearedQuestion,
                     isCancelling = keepCancelling,
+                    draft = if (snapshot.startedBy != null) before.draft else "",
                 )
                 val pending = snapshot.pendingQuestion
                 if (isSessionVisible && pending != null) {

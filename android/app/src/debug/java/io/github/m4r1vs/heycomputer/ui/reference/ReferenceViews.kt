@@ -160,6 +160,7 @@ internal class ReferenceBackend(
         replyToTurnId: Long?,
         forceNew: Boolean,
         isNudge: Boolean,
+        onSettled: (isAccepted: Boolean) -> Unit,
     ) {
         answering?.cancel()
         val turnId = maxOf(turns.maxOfOrNull { it.id } ?: THREAD, activeTurn.value?.turnId ?: THREAD) + 1
@@ -995,6 +996,7 @@ internal class OrbDemoBackend(
         replyToTurnId: Long?,
         forceNew: Boolean,
         isNudge: Boolean,
+        onSettled: (isAccepted: Boolean) -> Unit,
     ) {
         question = null
         script?.let { return ask(text, it) }

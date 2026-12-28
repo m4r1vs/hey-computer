@@ -21,7 +21,7 @@ struct PromptView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var waveMotion: WaveMotion?
     @State private var isPointedAt = false
-    @State private var composerHeight: CGFloat = 80
+    @State private var composerHeight = ComposerHeight(whole: 80)
 
     private var isDark: Bool { colorScheme == .dark }
     private var showsAnswer: Bool { presentation.isOpen && appState.hasThread }
@@ -29,9 +29,13 @@ struct PromptView: View {
     var body: some View {
         GeometryReader { space in
             // At first the page knows only that there will be a question and a line below it.
-            let limit = space.size.height - 2 * Self.margin - Self.gap - composerHeight
+            let limit = space.size.height - 2 * Self.margin - Self.gap - composerHeight.whole
             let page = min(appState.pageHeight > 0 ? appState.pageHeight : 96, limit)
-            let top = Self.top(of: composerHeight + (showsAnswer ? page + Self.gap : 0), in: space.size.height)
+            let rest = showsAnswer ? page + Self.gap : 0
+            // By changes on a card it grows only down where there is room, or the next row to tick would go
+            // away under the mouse.
+            let lowest = max(Self.margin, space.size.height - Self.margin - composerHeight.whole - rest)
+            let top = min(lowest, Self.top(of: composerHeight.plain + rest, in: space.size.height))
             VStack(spacing: Self.gap) {
                 // The answer takes the place of the composer and pushes it down.
                 FloatingComposerView(appState: appState) { composerHeight = $0 }
@@ -46,7 +50,7 @@ struct PromptView: View {
                     .geometryGroup()
                     .padding(.top, showsAnswer ? page + Self.gap : 0)
                     .background(alignment: .top) {
-                        answer(height: showsAnswer ? page : composerHeight, limit: limit)
+                        answer(height: showsAnswer ? page : composerHeight.whole, limit: limit)
                             // Ahead of the movement: there is no hole while the composer leaves.
                             .animation(.easeOut(duration: 0.1)) { $0.opacity(showsAnswer ? 1 : 0) }
                             .allowsHitTesting(showsAnswer)
@@ -91,7 +95,7 @@ struct PromptView: View {
     /// page has all the height there is, and the composer uncovers it. A page that grew with the answer
     /// would scroll with each new line and back again.
     private func answer(height: CGFloat, limit: CGFloat) -> some View {
-        ConversationHost(model: appState.conversation, topInset: 18, bottomInset: 14)
+        ConversationHost(model: appState.conversation, topInset: 18, bottomInset: 14, changesHeight: composerHeight.changes)
             .frame(height: limit + Self.underlap)
             .frame(height: height + Self.underlap, alignment: .top)
             .clipped()

@@ -73,4 +73,10 @@ class ComposerTest {
         assertEquals("when", heard("", "when"))
         assertEquals("Tell me", heard("Tell me", ""))
     }
+
+    @Test
+    fun theChipCountsTheChanges() {
+        assertEquals("1 change on the card", changesLabel(1))
+        assertEquals("12 changes on the card", changesLabel(12))
+    }
 }

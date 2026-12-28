@@ -15,8 +15,9 @@ class ThreadMessageTest {
         live: ActiveTurnSnapshot?,
         isCancelling: Boolean = false,
         isConnected: Boolean = true,
+        isCardStarting: Boolean = false,
         last: Long? = 8L,
-    ) = threadMessage(live, isCancelling, isConnected, last)
+    ) = threadMessage(live, isCancelling, isConnected, isCardStarting, last)
 
     @Test
     fun aRunningTurnIsNudged() = assertEquals(ThreadMessage.Nudge(running, 9L), message(running))
@@ -37,6 +38,12 @@ class ThreadMessageTest {
     fun aNudgeStaysWhileThereIsNoConnectionButAnOrdinaryMessageWaitsForIt() {
         assertEquals(ThreadMessage.NotYet(NO_CONNECTION), message(running, isConnected = false))
         assertEquals(ThreadMessage.Ask(8L), message(null, isConnected = false))
+    }
+
+    @Test
+    fun aMessageDoesNotRunIntoTheTurnThatACardIsStarting() {
+        assertEquals(ThreadMessage.NotYet(), message(null, isCardStarting = true))
+        assertEquals("the turn is there", ThreadMessage.Nudge(running, 9L), message(running, isCardStarting = true))
     }
 
     @Test

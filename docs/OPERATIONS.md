@@ -49,7 +49,7 @@ it from there:
 
 ```sh
 cd ~/NixConfig && nix develop -c ssh brainix \
-  "sudo sqlite3 /var/lib/hey-computer/state/history.db \".backup '/var/lib/hey-computer/state/history-v13.db'\""
+  "sudo sqlite3 /var/lib/hey-computer/state/history.db \".backup '/var/lib/hey-computer/state/history-v<old version>.db'\""
 ```
 
 ## The Android app

@@ -1,7 +1,7 @@
 import Foundation
 
-/// How the wave of a running turn moves: the `wave` of `assets/turn.json`, which the Android app and
-/// the desktop viewers read as well. What the wave is made of is the matter of each app.
+/// How the wave of a running turn moves: the `wave` of `assets/turn.json`, which the Android
+/// apps read as well. What the wave is made of is the matter of each app.
 public struct WaveMotion: Decodable, Equatable, Sendable {
     public struct Jump: Decodable, Equatable, Sendable {
         public let height: Double

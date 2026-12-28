@@ -157,6 +157,9 @@ data class SharedCopy(
         val bad: String,
         val send: String,
         val changes: String,
+        val changesChipOne: String,
+        val changesChipMany: String,
+        val changesRemove: String,
         val cut: String,
     )
 

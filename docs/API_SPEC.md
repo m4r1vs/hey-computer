@@ -263,6 +263,14 @@ A newer one may send elements, actions, icons and tones that the schema does not
 children of an unknown element, disable a control with an unknown action, and decode `view` apart from
 the reply, so that a tree you cannot read costs one card. `tests/fixtures/widgets` has examples.
 
+**Placing cards**: a line `::widget[<name>]` in the Markdown of an answer is the place of a card, not
+text. A card takes the free line with its name (`slot`, or `id` without one), or else the first free
+one with its `kind`. Cards without a line go below the answer, and a line without a card shows
+nothing. `tests/fixtures/widget-slots.json` has the cases.
+
+**Cards that are over**: the inputs are read-only if `state` is not `active`. Of the cards of one
+`group` in a conversation only the newest is live: disable the controls of the older ones.
+
 **Using a card**: a control whose action is `host` or `submit` is `widget_action {turn_id, widget_id,
 rev, control, values, action_id}`. `rev` is the `WidgetSpec.rev` of the card you show, `values` holds
 every input of the card, and `action_id` (8 to 64 of `A-Za-z0-9_-`) is new for each press; send the

@@ -95,13 +95,18 @@ class CardActions(
             if (control !is CardNode.Field || inputs.values(key, card)[name] != values[name]) return
             inputs.restore(key, card, control, null)
         }
+        // The daemon gets all that the card holds.
+        val untold = if (startsTurn) inputs.untold(key, card) else emptyList()
         running[place] = startsTurn
         notices.remove(key)
         scope.launch {
             var isAnswerLost = false
             try {
                 val result = send(CardCall(request, conversationId, control.words().lineSequence().first()))
-                if (result == null || result.isDone) emptyField()
+                if (result == null || result.isDone) {
+                    emptyField()
+                    inputs.tell(untold)
+                }
                 if (result != null) {
                     if (!result.isDone) goBack()
                     // The first attempt may be what the daemon is busy with.

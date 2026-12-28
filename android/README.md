@@ -1,9 +1,9 @@
-# hey-computer Android app
+# Hey Computer Android app
 
 Native Kotlin + Jetpack Compose companion app (`io.github.m4r1vs.heycomputer`). It replaces the
 system assistant on side-button long-press with a voice overlay (on-device EN+DE speech
 recognition), talks to the central server as an enrolled `mobile` mTLS client over `/v1/ws`, and
-can optionally let the agent control the phone (alarms, device settings, notifications, UI).
+can optionally let Computer control the phone (alarms, device settings, notifications, UI).
 
 ## Build and install
 
@@ -110,7 +110,7 @@ change with the network and whenever Wireless debugging is toggled. Do not commi
 5. Optional, for phone control (Setup has shortcuts to each): Accessibility service (UI actions,
    stopwatch, background alarm launches), Notification access, Do Not Disturb access, Modify
    system settings. **Allow remote phone control** in Setup is the kill switch for all of it.
-   While the assistant acts on the display, a pill at the top says what it does, and a tool on a thread
+   While Computer acts on the display, a pill at the top says what it does, and a tool on a thread
    from the camera shows where: a lens looks, a ring closes on a tap, a bead follows a swipe. While it
    thinks, the pill hangs on the thread as a small shape. Tap either for **Stop**, which ends a gesture
    that is under way, refuses all further actions of that request on the phone and cancels it on the

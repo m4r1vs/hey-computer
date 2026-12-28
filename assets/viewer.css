@@ -46,7 +46,7 @@
   --tk-num: #5E409D;
   --tk-meta: #A02F6F;
 
-  /* Aliases exposed to agent-authored show_widget HTML surfaces */
+  /* Aliases for the HTML of old cards (`custom_html` in widgets.js) */
   --font-sans: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   --fg: rgb(var(--primary-text-color));
   --fg-muted: rgb(var(--muted-text-color));
@@ -818,7 +818,7 @@ body.show-turn-info .turn-info-strip {
   margin: 0 0 1.2rem 0;
 }
 
-/* Editorial Drop Cap (always on for Morning Brief; `d` toggles elsewhere) */
+/* Editorial Drop Cap (always on for Morning Brief; `D` toggles elsewhere) */
 body.drop-cap-enabled .turn-card .markdown-content:not(.markdown-content-cont) > p:first-of-type::first-letter,
 .turn-card.always-drop-cap .markdown-content:not(.markdown-content-cont) > p:first-of-type::first-letter {
   float: left;

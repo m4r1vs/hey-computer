@@ -108,6 +108,7 @@ import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardMessage
 import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -376,11 +377,20 @@ internal fun ThreadDetailScreen(
         }.collect { isDue -> if (isDue) loadOlder() }
     }
 
+    val liveCards = matchingActiveTurn?.takeIf { showLiveSnapshot }?.widgets
+    val liveTurnId = matchingActiveTurn?.turnId
+    val isAsked = matchingActiveTurn?.openQuestion != null
+    val changes = remember(cardInputs, turns, liveCards, liveTurnId, isAsked) {
+        val live = if (liveCards != null && liveTurnId != null) liveTurnId to liveCards else null
+        threadChanges(cardInputs, turns, live, isAsked)
+    }
+
     val cancellable = matchingActiveTurn?.takeIf { it.isStreaming }
     val message = threadMessage(
         live = matchingActiveTurn,
         isCancelling = isCancelling,
         isConnected = connectionState is WsConnectionState.Connected,
+        isCardStarting = cardActions?.isStarting == true,
         lastTurnId = turns.lastOrNull()?.id ?: effectiveConversationId,
     )
     val input = ThreadInput(
@@ -392,6 +402,7 @@ internal fun ThreadDetailScreen(
         },
         canSend = message !is ThreadMessage.NotYet,
         hint = (message as? ThreadMessage.NotYet)?.reason,
+        changes = changes,
         cancel = cancellable?.let { running ->
             ComposerCancel(
                 isReady = running.turnId != null && !isCancelling,
@@ -405,30 +416,16 @@ internal fun ThreadDetailScreen(
                 }
             }
         },
-        onSend = send@{ prompt, source ->
-            val replyToId = when (message) {
-                is ThreadMessage.NotYet -> return@send
-
-                is ThreadMessage.Nudge -> {
-                    loaded = loaded.withInterrupted(message.turn)
-                    message.turnId
-                }
-
-                is ThreadMessage.Ask -> message.replyTo
-            }
+        onSend = send@{ source, text ->
+            val sent = repository.send(message, source, text) ?: return@send false
+            if (message is ThreadMessage.Nudge) loaded = loaded.withInterrupted(message.turn)
             questionActionError = null
             startedNewTurnHere = true
-            if (title == null) title = threadTitle(prompt)
+            if (title == null) title = threadTitle(sent.text)
             lastCelebratedTurnId = -1L
             wasStreaming = true
             haptics.play(HapticCue.MESSAGE_SENT)
-            repository.startAsk(
-                text = prompt,
-                source = source,
-                replyToTurnId = replyToId,
-                forceNew = replyToId == null,
-                isNudge = message is ThreadMessage.Nudge,
-            )
+            true
         },
     )
     SideEffect { dock.thread = input }
@@ -448,7 +445,7 @@ internal fun ThreadDetailScreen(
             actions = cardActions,
             startedBy = startedBy,
             replaced = replaced,
-            onPrompt = { latestInput.onSend(it, InputSource.TYPED) },
+            onPrompt = { latestInput.onSend(InputSource.TYPED) { CardMessage(it) } },
             onCompose = { text, hint -> dock.offer = ComposerOffer(text, hint) },
             onStart = {
                 // As for a message that is sent here.
@@ -465,21 +462,27 @@ internal fun ThreadDetailScreen(
 
     // The text moves with the input bar, when the keyboard opens or a request gets longer, and makes room
     // for the banner: the last item on the screen stays as far above the bar as it was. The list only has the room to scroll after it
-    // was laid out with the new padding, and at its end it corrects itself.
-    LaunchedEffect(listState) {
-        var barTop = -1
+    // was laid out with the new padding, and at its end it corrects itself. The changes on a card are left out, or
+    // the next row to tick would move away under the finger.
+    val density = LocalDensity.current
+    val aboveDock = remember(dock) { AboveDock(16.dp, 12.dp, dock) }
+    LaunchedEffect(listState, aboveDock, density) {
+        fun barTop(layout: LazyListLayoutInfo) = layout.viewportEndOffset - layout.afterContentPadding +
+            with(density) { aboveDock.changesHeight.roundToPx() }
+        var lastTop = -1
         var held = -1
         var above = 0
         snapshotFlow { listState.layoutInfo }.collect { layout ->
-            if (barTop >= 0 && layout.barTop != barTop) {
+            val top = barTop(layout)
+            if (lastTop >= 0 && top != lastTop) {
                 val item = layout.visibleItemsInfo.firstOrNull { it.index == held }
-                if (item != null) listState.dispatchRawDelta((item.offset - layout.barTop - above).toFloat())
+                if (item != null) listState.dispatchRawDelta((item.offset - top - above).toFloat())
             }
             val now = listState.layoutInfo
-            barTop = now.barTop
-            now.visibleItemsInfo.lastOrNull { it.offset < now.barTop }?.let {
+            lastTop = barTop(now)
+            now.visibleItemsInfo.lastOrNull { it.offset < lastTop }?.let {
                 held = it.index
-                above = it.offset - now.barTop
+                above = it.offset - lastTop
             }
         }
     }
@@ -574,7 +577,6 @@ internal fun ThreadDetailScreen(
             }
 
             else -> {
-                val density = LocalDensity.current
                 val seen = remember(dock, density) { SeenAboveDock { with(density) { dock.height.toPx() } } }
                 CompositionLocalProvider(LocalBringIntoViewSpec provides seen) {
                     LazyColumn(
@@ -582,7 +584,7 @@ internal fun ThreadDetailScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(top = innerPadding.calculateTopPadding()),
-                        contentPadding = remember(dock) { AboveDock(16.dp, 12.dp) { dock.height } },
+                        contentPadding = aboveDock,
                         verticalArrangement = Arrangement.spacedBy(24.dp),
                     ) {
                         if (loaded.hasMore) {
@@ -905,8 +907,6 @@ private fun UserPromptBubble(text: String) {
         }
     }
 }
-
-private val LazyListLayoutInfo.barTop: Int get() = viewportEndOffset - afterContentPadding
 
 private fun copyTextToClipboard(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return

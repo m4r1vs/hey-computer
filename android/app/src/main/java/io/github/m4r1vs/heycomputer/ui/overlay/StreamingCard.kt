@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -17,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -37,7 +37,7 @@ import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 internal fun StreamingCard(
     state: OverlayUiState.Streaming,
     cards: CardHost,
-    maxContentHeight: Dp,
+    maxContentHeight: () -> Dp,
     onAnswerQuestion: (String) -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
@@ -112,7 +112,8 @@ internal fun AnswerContainer(
     widgets: List<WidgetSpec>,
     streaming: Boolean,
     cards: CardHost,
-    maxHeight: Dp,
+    /** Read while it is measured, which is after the input bar. */
+    maxHeight: () -> Dp,
     onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
     /** With cards it is only for the text. Beside their buttons it would be too easy to touch. */
@@ -121,7 +122,7 @@ internal fun AnswerContainer(
     val scrollState = rememberScrollState()
     val whole = if (onClick != null && widgets.isEmpty()) Modifier.clickable(onClick = onClick) else Modifier
     Surface(
-        modifier = modifier.fillMaxWidth().heightIn(max = maxHeight).then(whole),
+        modifier = modifier.fillMaxWidth().lowerThan(maxHeight).then(whole),
         shape = ShapeDefaults.Large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
@@ -147,3 +148,9 @@ internal val STEPS_HEIGHT = 200.dp
 
 private val SIDE = 16.dp
 private val WIDER = 8.dp
+
+private fun Modifier.lowerThan(maxHeight: () -> Dp) = layout { measurable, constraints ->
+    val max = maxHeight().roundToPx().coerceIn(constraints.minHeight, constraints.maxHeight)
+    val placeable = measurable.measure(constraints.copy(maxHeight = max))
+    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}

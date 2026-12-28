@@ -1,6 +1,9 @@
 package io.github.m4r1vs.heycomputer.widget
 
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -18,11 +21,13 @@ data class CardKey(val turnId: Long, val cardId: String)
  * It holds only what differs from the card. When the daemon changes what an input holds or what stands beside it,
  * that wins, but a card that arrives again unchanged takes nothing back.
  *
+ * Beside that, it knows which of these changes a message has told Computer about: see [untold].
+ *
  * It goes into the saved state of the activity and nowhere else: this can be typed text, so it is not written to a
  * file and not logged.
  */
 class CardInputs {
-    private data class Edit(
+    internal data class Edit(
         val value: InputValue,
         /** What the card held then. */
         val over: InputValue?,
@@ -33,12 +38,35 @@ class CardInputs {
     private data class Entry(
         val edits: Map<String, Edit> = emptyMap(),
         val folds: Map<String, Boolean> = emptyMap(),
+        /** What Computer knows from a message that has arrived. It can differ from the card, or be the same again. */
+        val told: Map<String, Edit> = emptyMap(),
+        /** What the reader did not want to tell. */
+        val left: Map<String, InputValue> = emptyMap(),
         /** The highest one was changed last. */
         val changed: Long,
+    ) {
+        val isEmpty: Boolean get() = edits.isEmpty() && folds.isEmpty() && told.isEmpty() && left.isEmpty()
+    }
+
+    /** What an input holds and no message has told, with the [line] that would. */
+    class Change internal constructor(
+        internal val key: CardKey,
+        internal val name: String,
+        val line: String,
+        internal val now: Edit,
     )
+
+    /** What a message says that the server has not accepted yet. */
+    internal class Sent(val edits: Map<CardKey, Map<String, Edit>>)
 
     private val entries = mutableStateMapOf<CardKey, Entry>()
     private val changes = AtomicLong()
+
+    /**
+     * There is one at most, as the next message cancels the one before it. Without a connection it can take long, and
+     * it ends with the process, so it is not [Entry.told] yet and not saved.
+     */
+    private var onItsWay by mutableStateOf<Sent?>(null)
 
     @Volatile
     private var isUntouched = true
@@ -57,7 +85,10 @@ class CardInputs {
         if (!card.isActive || !control.accepts(value)) return
         val over = control.initialValue()
         change(key) { entry ->
-            entry.copy(edits = if (value == over) entry.edits - name else entry.edits + (name to Edit(value, over, control.words().hashCode())))
+            entry.copy(
+                edits = if (value == over) entry.edits - name else entry.edits + (name to control.edit(value)),
+                left = entry.left - name,
+            )
         }
     }
 
@@ -67,6 +98,53 @@ class CardInputs {
         val name = control.name ?: return
         change(key) { it.copy(edits = it.edits - name) }
     }
+
+    /**
+     * What a message can tell about [card], in its order. An input that was changed, told and changed back is a part
+     * of it, one that has an action of its own is not.
+     */
+    fun untold(key: CardKey, card: Card): List<Change> {
+        val entry = entries[key]
+        val sent = onItsWay?.edits?.get(key)
+        if (!card.isActive || entry == null && sent == null) return emptyList()
+        val values = values(key, card)
+        val known = stillMeant(entry?.told.orEmpty(), card) + stillMeant(sent.orEmpty(), card)
+        return buildList {
+            card.walk { node ->
+                val name = (node as? CardNode.Control)?.name ?: return@walk
+                val value = values[name] ?: return@walk
+                if (value == (known[name]?.value ?: node.initialValue()) || value == entry?.left?.get(name)) return@walk
+                val line = node.changeText(value) ?: return@walk
+                add(Change(key, name, line, node.edit(value)))
+            }
+        }
+    }
+
+    /** Computer has got [changes]. */
+    fun tell(changes: List<Change>) = tell(changes.byCard())
+
+    /** A message with [changes] is on its way. What comes of it goes to [settle]. */
+    internal fun send(changes: List<Change>): Sent = Sent(changes.byCard()).also { onItsWay = it }
+
+    /** Before the next message is made, which cancels the one that is on its way: what that says is untold again. */
+    fun takeBack() {
+        onItsWay = null
+    }
+
+    internal fun settle(sent: Sent, isAccepted: Boolean) {
+        if (onItsWay !== sent) return
+        onItsWay = null
+        if (isAccepted) tell(sent.edits)
+    }
+
+    private fun tell(edits: Map<CardKey, Map<String, Edit>>) =
+        edits.forEach { (key, told) -> change(key) { it.copy(told = it.told + told) } }
+
+    private fun List<Change>.byCard(): Map<CardKey, Map<String, Edit>> =
+        groupBy { it.key }.mapValues { (_, changes) -> changes.associate { it.name to it.now } }
+
+    /** No message tells [change], until the input is changed again. */
+    fun leave(change: Change) = change(change.key) { it.copy(left = it.left + (change.name to change.now.value)) }
 
     /** Null if the reader has not touched the part called [name]. */
     fun isOpen(key: CardKey, name: String): Boolean? = entries[key]?.folds?.get(name)
@@ -81,13 +159,15 @@ class CardInputs {
     fun onCard(key: CardKey, card: Card) {
         val entry = entries[key] ?: return
         val kept = if (card.isActive) valid(entry.edits, card, card.initialValues()) else emptyMap()
-        if (kept.size == entry.edits.size) return
-        if (kept.isEmpty() && entry.folds.isEmpty()) entries.remove(key) else entries[key] = entry.copy(edits = kept)
+        val told = stillMeant(entry.told, card)
+        if (kept.size == entry.edits.size && told.size == entry.told.size) return
+        put(key, entry.copy(edits = kept, told = told))
     }
 
     /** For another server, whose turns have the same numbers. */
     fun clear() {
         isUntouched = false
+        onItsWay = null
         entries.clear()
     }
 
@@ -99,10 +179,10 @@ class CardInputs {
             val card = SavedCard(
                 turn = key.turnId,
                 card = key.cardId,
-                edits = entry.edits.mapValues { (_, edit) ->
-                    SavedEdit(edit.value.toJson(), edit.over?.toJson() ?: JsonNull, edit.beside)
-                },
+                edits = entry.edits.mapValues { it.value.toSaved() },
                 folds = entry.folds,
+                told = entry.told.mapValues { it.value.toSaved() },
+                left = entry.left.mapValues { it.value.toJson() },
             )
             Json.encodeToString(card).takeIf { it.length < room }?.also { room -= it.length + 1 }
         }
@@ -118,29 +198,52 @@ class CardInputs {
         isUntouched = false
         val cards = runCatching { Json.decodeFromString<List<SavedCard>>(saved) }.getOrNull() ?: return
         for (card in cards.asReversed()) {
-            val edits = card.edits.mapNotNull { (name, edit) ->
-                InputValue.of(edit.value)?.let { name to Edit(it, InputValue.of(edit.over), edit.beside) }
-            }
-            entries[CardKey(card.turn, card.card)] = Entry(edits.toMap(), card.folds, changes.incrementAndGet())
+            entries[CardKey(card.turn, card.card)] = Entry(
+                edits = card.edits.toEdits(),
+                folds = card.folds,
+                told = card.told.toEdits(),
+                left = card.left.mapNotNull { (name, value) -> InputValue.of(value)?.let { name to it } }.toMap(),
+                changed = changes.incrementAndGet(),
+            )
         }
     }
 
-    private fun valid(edits: Map<String, Edit>, card: Card, own: Map<String, InputValue>): Map<String, Edit> {
+    private fun CardNode.edit(value: InputValue) = Edit(value, initialValue(), words().hashCode())
+
+    private fun Edit.toSaved() = SavedEdit(value.toJson(), over?.toJson() ?: JsonNull, beside)
+
+    private fun Map<String, SavedEdit>.toEdits(): Map<String, Edit> = mapNotNull { (name, edit) ->
+        InputValue.of(edit.value)?.let { name to Edit(it, InputValue.of(edit.over), edit.beside) }
+    }.toMap()
+
+    private fun valid(edits: Map<String, Edit>, card: Card, own: Map<String, InputValue>): Map<String, Edit> =
+        stillMeant(edits, card, own) { control, edit -> control.accepts(edit.value) }
+
+    /** Of [edits] those whose input still holds what it did in the card, and beside the same words. */
+    private fun stillMeant(
+        edits: Map<String, Edit>,
+        card: Card,
+        own: Map<String, InputValue> = card.initialValues(),
+        fits: (CardNode, Edit) -> Boolean = { _, _ -> true },
+    ): Map<String, Edit> {
         if (edits.isEmpty()) return edits
         val controls = buildMap {
             card.walk { node -> if (node is CardNode.Control) node.name?.let { put(it, node) } }
         }
         return edits.filter { (name, edit) ->
             val control = controls[name] ?: return@filter false
-            edit.over == own[name] && control.accepts(edit.value) && control.words().hashCode() == edit.beside
+            edit.over == own[name] && fits(control, edit) && control.words().hashCode() == edit.beside
         }
     }
 
     private fun change(key: CardKey, change: (Entry) -> Entry) {
         isUntouched = false
         val now = changes.incrementAndGet()
-        val entry = change(entries[key] ?: Entry(changed = now)).copy(changed = now)
-        if (entry.edits.isEmpty() && entry.folds.isEmpty()) entries.remove(key) else entries[key] = entry
+        put(key, change(entries[key] ?: Entry(changed = now)).copy(changed = now))
+    }
+
+    private fun put(key: CardKey, entry: Entry) {
+        if (entry.isEmpty) entries.remove(key) else entries[key] = entry
     }
 
     @Serializable
@@ -149,6 +252,8 @@ class CardInputs {
         val card: String,
         val edits: Map<String, SavedEdit> = emptyMap(),
         val folds: Map<String, Boolean> = emptyMap(),
+        val told: Map<String, SavedEdit> = emptyMap(),
+        val left: Map<String, JsonElement> = emptyMap(),
     )
 
     @Serializable

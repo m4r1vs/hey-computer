@@ -7,7 +7,7 @@ import SwiftUI
 import ViewerConversation
 import ViewerShared
 
-// MARK: - Navigation & UI Models (Consumed by Wave 3A SwiftUI Views)
+// MARK: - Navigation & UI Models
 
 public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
     case threads
@@ -294,8 +294,8 @@ public final class AppState {
     var isCardStarting = false {
         didSet { noteStreaming() }
     }
-    /// The running turn has asked something and goes on only after an answer.
-    public private(set) var isAwaitingAnswer: Bool = false
+    /// See `ConversationState.isAwaitingAnswer`.
+    public internal(set) var isAwaitingAnswer: Bool = false
     /// Counts the steps of all turns.
     public private(set) var stepCount: Int = 0
     private var lastStep: String?
@@ -841,7 +841,6 @@ public final class AppState {
     }
 
     private func noteStreaming() {
-        if !isStreaming, isAwaitingAnswer { isAwaitingAnswer = false }
         conversation.isSending = isStreaming || isCardStarting
     }
 
@@ -915,7 +914,8 @@ public final class AppState {
         if trimmed.isEmpty { trimmed = askContext?.defaultPrompt ?? "" }
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
 
-        let draft = Draft(text: composerText, attachments: attachments, hint: composerHint, context: askContext)
+        var draft = Draft(text: composerText, attachments: attachments, hint: composerHint, context: askContext)
+        let message = withCardChanges(trimmed, &draft)
         let number = open(composerTarget)
 
         composerText = ""
@@ -923,7 +923,7 @@ public final class AppState {
         composerHint = nil
         askContext = nil
 
-        await inOrder(draft) { await self.deliver(trimmed, draft, on: number, interrupt: interrupt) }
+        await inOrder(draft) { [draft] in await self.deliver(message, draft, on: number, interrupt: interrupt) }
     }
 
     /// Text that does not come from the composer. It is there afterwards if it could not be sent.
@@ -938,6 +938,25 @@ public final class AppState {
         var attachments: [ComposerAttachment] = []
         var hint: String?
         var context: AskContext?
+        /// What it tells of the cards, see `CardInputs.tell`.
+        var changes: UUID?
+    }
+
+    /// The lines about changes on a card that go along with what is in the composer. They are of the
+    /// conversation on screen, so none go to one that is still being opened. And an answer to a question
+    /// of Computer, as which the daemon takes a message then, says nothing but itself.
+    var cardChanges: [String] {
+        opening == nil && !isAwaitingAnswer ? conversation.cards.inputs.lines(beside: composerText) : []
+    }
+
+    func leaveCardChanges() { conversation.cards.inputs.leave(beside: composerText) }
+
+    /// `text` as it is sent, with the changes that go along.
+    private func withCardChanges(_ text: String, _ draft: inout Draft) -> String {
+        guard opening == nil, !isAwaitingAnswer else { return text }
+        let (lines, message) = conversation.cards.inputs.tell(with: text)
+        draft.changes = message
+        return copy.card.message(text, changes: lines)
     }
 
     /// What came back and is still in the composer. More comes after it, as it was sent.
@@ -946,6 +965,7 @@ public final class AppState {
     /// Back into the composer with what was not sent, before what was typed since.
     private func keep(_ draft: Draft, after arrival: Arrival, says: Bool = true) {
         guard arrival != .there else { return }
+        if let changes = draft.changes { conversation.cards.inputs.takeBack(changes) }
         var files = draft.attachments
         if arrival == .left {
             // What the prompt was opened for is over.
@@ -1144,8 +1164,10 @@ public final class AppState {
             return
         }
 
+        var draft = Draft(text: trimmed)
+        let message = withCardChanges(trimmed, &draft)
         composerText = ""
-        await inOrder(Draft(text: trimmed)) { await self.queue(trimmed, for: convId) }
+        await inOrder(draft) { await self.queue(message, for: convId) }
     }
 
     private func queue(_ trimmed: String, for convId: UInt64) async -> Arrival {
@@ -1964,22 +1986,11 @@ public final class AppState {
 
     /// What the wave shows of a turn.
     private func noteProgress(of event: String, payload: [String: AnyCodable]) {
-        switch event {
-        case "stream_snapshot":
-            isAwaitingAnswer = payload["pendingQuestion"]?.objectValue != nil
-        case "stream_question":
-            isAwaitingAnswer = true
-        case "stream_progress":
-            // The daemon repeats the step that it is at.
-            let step = payload["status"]?.stringValue
-            if step != lastStep { stepCount += 1 }
-            lastStep = step
-        case "stream_start", "stream_question_cleared", "stream_chunk", "stream_reset",
-             "stream_done", "stream_error", "stream_attach_ended":
-            isAwaitingAnswer = false
-        default:
-            break
-        }
+        guard event == "stream_progress" else { return }
+        // The daemon repeats the step that it is at.
+        let step = payload["status"]?.stringValue
+        if step != lastStep { stepCount += 1 }
+        lastStep = step
     }
 
     func handleBridgeEvent(_ ev: BridgeEvent) {

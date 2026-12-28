@@ -53,7 +53,7 @@ private fun brief(assets: AssetManager, plan: String) =
 /** The morning brief in the conversation, before and after its plan was activated. */
 internal fun briefView(assets: AssetManager, name: String): MainReference? {
     val plan = when (name) {
-        "thread-brief" -> "day_plan"
+        "thread-brief", "thread-plan" -> "day_plan"
         "thread-brief-activated" -> "day_plan_activated"
         else -> return null
     }
@@ -65,8 +65,8 @@ internal fun briefView(assets: AssetManager, name: String): MainReference? {
         conversationId = BRIEF,
         createdAtMs = BRIEF,
         request = REQUEST,
-        answer = ANSWER,
-        widgets = brief(assets, plan),
+        answer = if (name == "thread-plan") "" else ANSWER,
+        widgets = if (name == "thread-plan") listOf(fixture(assets, plan, kind = "day_plan")) else brief(assets, plan),
     )
     return MainReference(MainRoute.ThreadDetail(BRIEF, REQUEST), ReferenceBackend(turns = listOf(turn)))
 }

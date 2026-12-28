@@ -39,6 +39,12 @@ public final class ConversationModel {
     public let view: ConversationView
     public let cards: CardContext
 
+    /// For every change of `ConversationState.isAwaitingAnswer`.
+    public var onAwaitingAnswer: (Bool) -> Void = { _ in }
+    private var isAwaitingAnswer = false {
+        didSet { if isAwaitingAnswer != oldValue { onAwaitingAnswer(isAwaitingAnswer) } }
+    }
+
     /// A message is on its way, which nothing of the state says yet.
     public var isSending = false {
         didSet { if isSending != oldValue { show() } }
@@ -151,6 +157,9 @@ public final class ConversationModel {
         for case .turn(let turn) in state.items {
             if let id = turn.turn.turnId, let local = turn.localId { cards.inputs.move(from: .local(local), to: .id(id)) }
         }
+        isAwaitingAnswer = state.isAwaitingAnswer
+        // Words change no card, and there are many.
+        if case .chunk = event {} else { cards.inputs.show(CardSegment.current(in: state)) }
         let keys = Set(state.items.map(\.key))
         reader.parts = reader.parts.filter { keys.contains($0.key) }
         reader.steps = reader.steps.filter { keys.contains($0.key) }

@@ -2,7 +2,7 @@
 
 Canonical reference for keyboard shortcuts across both the **macOS app** (`Hey Computer.app`) and the **Linux desktop app** (`hey-computer-viewer`).
 
-> **Normal Mode vs. Input Mode:** Single-letter Vim shortcuts (`j`, `k`, `i`, `h`, `y`, `?`, `q`, …) are active only in **Normal Mode**—when no composer, search input, memory editor, or in-page editable widget has focus. Press `Esc` once to leave any text input and return to Normal Mode.
+> **Normal Mode vs. Input Mode:** Single-letter Vim shortcuts (`j`, `k`, `i`, `h`, `y`, `?`, `q`, …) are active only in **Normal Mode**—when no composer, search input, memory editor, or field of a card has focus. Press `Esc` once to leave any text input and return to Normal Mode.
 
 ---
 
@@ -10,7 +10,7 @@ Canonical reference for keyboard shortcuts across both the **macOS app** (`Hey C
 
 Pressing `Esc` peels back one layer at a time in strict order:
 
-1. **Blur active input** — unfocus the bottom composer, search/find field, memory editor, or any editable element inside a rendered widget.
+1. **Blur active input** — unfocus the bottom composer, sidebar search field, memory editor, or a field of a card. In the find field, `Esc` closes the Find bar at once.
 2. **Close active modal overlay or sheet** — dismiss Shortcuts (`?`), Export, or Code Snippet confirmation dialogs.
 3. **Close the sidebar / drawer** — collapse Conversations, Projects, Schedules, Memory, or Coding navigation.
 4. **Close the Find bar** — dismiss in-page search and clear active match highlights.
@@ -28,6 +28,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | `Ctrl+d` / `Ctrl+u` | `Ctrl+d` / `Ctrl+u` | Scroll half-page down / up |
 | `Ctrl+y` | `Ctrl+y` | Scroll one line up |
 | `gg` / `G` | `gg` / `G` | Jump to top / bottom of the document |
+| `↓` / `↑`, `Page Down` / `Page Up`, `Space` / `Shift+Space`, `Home` / `End` | — | Scroll the conversation by a line, by a page, or to its ends |
 | `Ctrl+o` / `Ctrl+i` | `Ctrl+o` / `Ctrl+i` | Jump back / forward in scroll and view history |
 
 ---
@@ -48,11 +49,14 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | :--- | :--- | :--- |
 | `i`, `c`, or `⌘L` | `i` or `c` | Focus the "Ask Computer…" composer |
 | `⌘N` | — | Start a new conversation |
-| `y` or `⌘⇧C` | `y` | Copy current selection (or latest answer) as Markdown |
-| `Y` | `Y` | Copy current selection (or latest answer) as plain text |
+| `y` | `y` | Copy the selection, or else the latest answer (macOS) / the whole conversation (Linux) as Markdown |
+| `⌘⇧C` | — | Copy the latest answer as Markdown |
+| `Y` | — | Copy the selection, or else the latest answer, as plain text |
+| — | `Y` | Copy the whole conversation as Markdown |
 | `#` | `#` | Copy active thread / turn reference (`#<id>`) |
-| `v` | `v` | Save latest answer to the configured Obsidian vault |
+| `v` | `v` | Save the latest answer (macOS) / the whole conversation (Linux) to the configured Obsidian vault |
 | `⌘E` or `Ctrl+e` | `Ctrl+e` | Open Export sheet (`.md`, `.txt`, `.html`, `.pdf`) |
+| — | `s` | Read aloud, or stop reading |
 | `I` | `I` | Toggle per-turn metadata info strip |
 | `D` | `D` | Toggle editorial drop caps |
 | `?` | `?` | Toggle this Keyboard Shortcuts cheat-sheet |
@@ -66,9 +70,9 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
 | `h` | `h` | Toggle Conversations & Recall sidebar / drawer |
-| `p` | `p` | Open Projects view |
-| `s` | `s` | Open Schedules view |
-| `m` or `M` | `m` or `M` | Open durable Memory editor |
+| `p` | `p` (drawer open) | Open Projects view |
+| `s` | `s` (drawer open) | Open Schedules view |
+| `m` or `M` | `M`, or `m` (drawer open) | Open durable Memory editor |
 | `⌘1` – `⌘5` | — | Switch sidebar tab: Conversations (`1`), Projects (`2`), Schedules (`3`), Memory (`4`), Coding (`5`) |
 | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | Move selection down / up in the open sidebar list |
 | `Enter` | `Enter` | Open the selected sidebar item |
@@ -80,8 +84,8 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
 | `Enter` | `Enter` | Send prompt (or queue a follow-up while a turn is streaming) |
-| `Shift+Enter` | `Shift+Enter` | Insert a newline in the composer |
-| `⌥Enter` | `Alt+Enter` | Interrupt and steer the active stream immediately |
+| `Shift+Enter` | `Shift+Enter` or `Ctrl+Enter` | Insert a newline in the composer |
+| `⌥Enter` | `Ctrl+Shift+Enter` | Interrupt and steer the active stream immediately |
 | `⌘A` or `Ctrl+a` | `Ctrl+a` | Select all text in the input |
 | `Ctrl+w` | `Ctrl+w` | Delete word backward inside text inputs |
 | `⌘V` | `Ctrl+v` | Paste text, local files, or clipboard screenshots into the composer |
@@ -91,7 +95,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 ## Platform Notes
 
-- **Appearance:** Hey Computer on macOS automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette.
-- **Floating prompt:** On macOS, `hey-computer-viewer --ask` shows the composer over whatever is open, without making Hey Computer the active app. The answer rises out of it. Called again it starts a new conversation. Other programs can open it for something: `--attach` adds files, which the app copies first, `--reply-to` goes on with the conversation of a turn (`--steer` interrupts it), `--placeholder` says what it is about, and `--default` is what `Return` sends while nothing is typed, announced by `--hint`. `Esc`, or anything else that takes the keyboard, closes it: a running conversation goes on without it, and text that was not sent is there again the next time. `⌘O` opens the conversation in the window. Ctrl works there like `⌘` for `A`, `C`, `O`, `V`, `X` and `Z`, whatever app is below. `Ctrl+W` deletes a word, `Ctrl+K` to the end of the line, and `Ctrl+D`, `E`, `H` and `Y` stay as macOS has them; the other letters do nothing.
+- **Appearance:** Hey Computer on macOS automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette. The theme color is the first color of `~/.theme/palette.json`, as on Linux.
+- **Floating prompt:** On macOS, `hey-computer-viewer --ask` shows the composer over whatever is open, without making Hey Computer the active app. The answer takes its place and pushes it down, with text and cards on separate sheets of glass. A long answer stays in the middle of the screen: what scrolls out fades at the top and goes below the composer. Called again it starts a new conversation. Other programs can open it for something: `--attach` adds files, which the app copies first, `--reply-to` goes on with the conversation of a turn (`--steer` interrupts it), `--placeholder` says what it is about, and `--default` is what `Return` sends while nothing is typed, announced by `--hint`. `Esc`, or anything else that takes the keyboard, closes it: a running conversation goes on without it, and text that was not sent is there again the next time. `⌘O` opens the conversation in the window. Ctrl works there like `⌘` for `A`, `C`, `O`, `V`, `X` and `Z`, whatever app is below. `Ctrl+W` deletes a word, `Ctrl+K` to the end of the line, and `Ctrl+D`, `E`, `H` and `Y` stay as macOS has them; the other letters do nothing.
 - **Window lifecycle:** On macOS, `⌘W`, `q`, `Ctrl+q`, `Ctrl+w`, and step 5 of `Esc` hide the window while keeping Hey Computer resident for instant reopen (`hey-computer-viewer --toggle` or `⌘Q` to quit completely).
 - **Single source of truth:** The macOS `?` Shortcuts sheet renders directly from `macos/HeyComputerViewer/Sources/App/KeyboardShortcuts.swift`, which mirrors this document.

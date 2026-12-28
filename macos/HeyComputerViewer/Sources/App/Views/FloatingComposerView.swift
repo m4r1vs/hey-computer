@@ -324,15 +324,17 @@ private struct ComposerTextView: NSViewRepresentable {
 
 public struct FloatingComposerView: View {
     @Bindable var appState: AppState
-    let onHeightChanged: (CGFloat) -> Void
+    let onHeightChanged: (ComposerHeight) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var editorHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
 
-    public init(
+    private static let spacing: CGFloat = 8
+
+    init(
         appState: AppState,
-        onHeightChanged: @escaping (CGFloat) -> Void
+        onHeightChanged: @escaping (ComposerHeight) -> Void
     ) {
         self.appState = appState
         self.onHeightChanged = onHeightChanged
@@ -373,7 +375,7 @@ public struct FloatingComposerView: View {
 
     public var body: some View {
         GlassEffectContainer(spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: Self.spacing) {
                 // Optional hint banner (e.g. from Day Plan widget "Iterate in Chat")
                 if let hint = appState.composerHint, !hint.isEmpty {
                     HStack(spacing: 8) {
@@ -410,6 +412,12 @@ public struct FloatingComposerView: View {
                         }
                         .padding(.vertical, 2)
                     }
+                }
+
+                let changes = appState.cardChanges
+                if !changes.isEmpty {
+                    CardChangesChip(lines: changes, copy: appState.copy.card) { appState.leaveCardChanges() }
+                        .anchorPreference(key: CardChangesBounds.self, value: .bounds) { $0 }
                 }
 
                 // Multiline editor with placeholder
@@ -534,10 +542,13 @@ public struct FloatingComposerView: View {
         .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.height
-        } action: { newHeight in
-            onHeightChanged(newHeight)
+        .backgroundPreferenceValue(CardChangesBounds.self) { chip in
+            GeometryReader { proxy in
+                let height = ComposerHeight(
+                    whole: proxy.size.height, changes: chip.map { proxy[$0].height + Self.spacing } ?? 0
+                )
+                Color.clear.onChange(of: height, initial: true) { onHeightChanged(height) }
+            }
         }
     }
 

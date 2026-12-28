@@ -140,8 +140,8 @@ internal val Block.Paragraph.image: Inline.Image?
 private val Block.Paragraph.isImage: Boolean get() = image != null
 
 /**
- * The blocks to lay out one below the other. A slot is none until widgets are drawn: even an empty
- * one would keep the margins on its two sides from meeting.
+ * The blocks to lay out one below the other. A slot is none, as `AnswerParts.kt` has already put the
+ * cards in their places: even an empty one would keep the margins on its two sides from meeting.
  */
 internal fun blocksToShow(blocks: List<Block>): List<Block> =
     blocks.filter { it !is Block.WidgetSlot }.flatMap(::splitParagraph)

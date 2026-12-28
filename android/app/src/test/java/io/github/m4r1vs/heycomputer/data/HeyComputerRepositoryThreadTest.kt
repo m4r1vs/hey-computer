@@ -188,6 +188,40 @@ class HeyComputerRepositoryThreadTest {
     }
 
     @Test
+    fun anAskSaysOnceWhetherItWasAccepted() = runBlocking {
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        val settled = LinkedBlockingQueue<Pair<String, Boolean>>()
+        suspend fun ask(text: String) {
+            repository.startAsk(text, InputSource.TYPED, onSettled = { settled.add(text to it) })
+            repository.ended()
+        }
+        stream = listOf(Reply.Accepted(9L))
+        reply = Reply.Failed(id = 9L, reason = FailReason.TIMEOUT, message = "It broke")
+        ask("failed later")
+        stream = emptyList()
+        reply = Reply.Error(message = "queue is full")
+        ask("refused")
+        assertEquals("failed later" to true, settled.poll(5, TimeUnit.SECONDS))
+        assertEquals("refused" to false, settled.poll(5, TimeUnit.SECONDS))
+        assertTrue(settled.isEmpty())
+    }
+
+    @Test
+    fun anAskThatTheNextOneCancelsBeforeItIsAcceptedIsLost() = runBlocking {
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        val settled = LinkedBlockingQueue<Pair<String, Boolean>>()
+        isStuck = true
+        repository.startAsk("first", InputSource.TYPED, onSettled = { settled.add("first" to it) })
+        requests.poll(5, TimeUnit.SECONDS)
+        assertTrue("not known yet", settled.isEmpty())
+        repository.startAsk("next", InputSource.TYPED, onSettled = { settled.add("next" to it) })
+        assertEquals("first" to false, settled.poll(5, TimeUnit.SECONDS))
+        assertTrue(settled.isEmpty())
+    }
+
+    @Test
     fun onlyANudgeInterrupts() = runBlocking {
         val repository = repository()
         withTimeout(10_000) { repository.connected() }

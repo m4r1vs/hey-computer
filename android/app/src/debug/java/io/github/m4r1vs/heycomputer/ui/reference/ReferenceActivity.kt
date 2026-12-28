@@ -23,6 +23,7 @@ import androidx.lifecycle.lifecycleScope
 import io.github.m4r1vs.heycomputer.MainRoute
 import io.github.m4r1vs.heycomputer.assistant.AssistantOverlayController
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
+import io.github.m4r1vs.heycomputer.assistant.answerWithCards
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.notify.TurnNotificationManager
 import io.github.m4r1vs.heycomputer.stt.SpeechController
@@ -33,6 +34,8 @@ import io.github.m4r1vs.heycomputer.ui.main.PairingDialog
 import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
+import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -103,6 +106,8 @@ class OverlayReferenceActivity : ComponentActivity() {
             return
         }
 
+        val inputs = CardInputs()
+        var kept: Pair<Long, List<WidgetSpec>>? = null
         var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name)) { "No overlay \"$name\"" })
         setContent {
             HeyComputerTheme {
@@ -115,7 +120,11 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onStopListening = {},
                     onDraftChanged = { state = OverlayUiState.Editing(it) },
                     onSubmitTyped = { state = OVERLAYS.getValue("overlay-streaming") },
-                    onStartFollowUpVoice = { _, _ -> state = OVERLAYS.getValue("overlay-hearing") },
+                    onCardPrompt = { state = OVERLAYS.getValue("overlay-streaming") },
+                    onStartFollowUpVoice = { turnId, _ ->
+                        kept = state.answerWithCards(kept)
+                        state = (OVERLAYS.getValue("overlay-hearing") as OverlayUiState.Listening).copy(replyToTurnId = turnId)
+                    },
                     onSwitchToTyping = { state = OverlayUiState.Editing() },
                     onStartVoiceFromEditing = { state = OverlayUiState.Listening() },
                     onAnswerQuestion = {},
@@ -126,7 +135,9 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onGrantMicrophone = {},
                     onOpenInApp = {},
                     onOpenLink = {},
+                    cardInputs = inputs,
                     cardActions = referenceActions(),
+                    answerWithCards = state.answerWithCards(kept),
                 )
             }
         }
@@ -177,6 +188,8 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onStopListening = { controller.onStopListening() },
                     onDraftChanged = { controller.onDraftChanged(it) },
                     onSubmitTyped = { controller.onSubmitTyped(it) },
+                    onCardPrompt = { controller.onCardPrompt(it) },
+                    answerWithCards = controller.answerWithCards(state),
                     onStartFollowUpVoice = { turnId, conversationId ->
                         controller.onStartFollowUpVoice(turnId, conversationId)
                     },

@@ -18,17 +18,26 @@ public struct CardKey: Hashable, Sendable {
     }
 }
 
-/// What the reader has done to the cards and not sent yet: ticks, levels, typed
-/// text, unfolded parts. It lives outside of the views, which come and go while
-/// the conversation scrolls. It can be typed text, so it is not written to a file
-/// and not logged.
+/// What the reader has done to the cards: ticks, levels, typed text, unfolded
+/// parts, and what of it a message has told. It lives outside of the views, which
+/// come and go while the conversation scrolls. It can be typed text, so it is not
+/// written to a file and not logged.
 @MainActor
+@Observable
 public final class CardInputs {
-    private var cards: [CardKey: CardInput] = [:]
+    private struct Current: Equatable {
+        var key: CardKey
+        var widget: WidgetSpec
+        var card: Card
+    }
+
+    @ObservationIgnored private var cards: [CardKey: CardInput] = [:]
+    /// Those of the conversation on screen that no newer one has replaced, the newest first.
+    private var current: [Current] = []
 
     /// Whether an answer is on its way in the conversation on screen. The card that
     /// asked for it is locked until it is there.
-    public var isAnswering = false {
+    @ObservationIgnored public var isAnswering = false {
         didSet { for input in cards.values { input.isAnswering = isAnswering } }
     }
 
@@ -55,6 +64,79 @@ public final class CardInputs {
     /// For another server, whose turns have the same numbers.
     public func removeAll() {
         cards = [:]
+        current = []
+    }
+
+    // MARK: Changes that go along with a message
+
+    /// For every change of the conversation on screen: its cards that no newer one has
+    /// replaced, the newest first. Not all of them have a view.
+    public func show(_ widgets: [(key: CardKey, widget: WidgetSpec)]) {
+        let next = widgets.compactMap { key, widget -> Current? in
+            // Reading a tree costs more than comparing it.
+            if let same = current.first(where: { $0.key == key && $0.widget.view == widget.view && $0.widget.rev == widget.rev }) {
+                return same
+            }
+            guard let card = widget.card else { return nil }
+            input(of: key).cardChanged(to: card)
+            return Current(key: key, widget: widget, card: card)
+        }
+        if next != current { current = next }
+    }
+
+    /// The changes that go along with `text`: those on the newest card that has some,
+    /// without what the text says itself.
+    private func waiting(beside text: String) -> (input: CardInput, changes: [CardChange])? {
+        for shown in current {
+            let input = input(of: shown.key)
+            let changes = input.untold(in: shown.card).filter { !$0.stands(in: text) }
+            if !changes.isEmpty { return (input, changes) }
+        }
+        return nil
+    }
+
+    /// The same as the lines that say them.
+    public func lines(beside text: String) -> [String] {
+        waiting(beside: text)?.changes.map(\.line) ?? []
+    }
+
+    /// They go along with no message, unless they are changed again.
+    public func leave(beside text: String) {
+        guard let (input, changes) = waiting(beside: text) else { return }
+        input.leave(changes)
+    }
+
+    /// `text` is sent now, with the lines that this returns below it. What both say has
+    /// been told from here on, so that the next message does not say it again.
+    public func tell(with text: String) -> (lines: [String], message: UUID) {
+        let message = UUID()
+        let along = waiting(beside: text)
+        for shown in current {
+            let input = input(of: shown.key)
+            input.tell(input.untold(in: shown.card).filter { $0.stands(in: text) }, in: message)
+        }
+        along?.input.tell(along?.changes ?? [], in: message)
+        return (along?.changes.map(\.line) ?? [], message)
+    }
+
+    /// The message was not sent, so it has told nothing.
+    public func takeBack(_ message: UUID) {
+        for input in cards.values { input.takeBack(message) }
+    }
+}
+
+/// What an input holds that Computer does not know of.
+struct CardChange {
+    fileprivate var name: String
+    fileprivate var edit: CardInput.Edit
+    /// As the reader sees it, in the composer and in the message.
+    var line: String
+
+    /// Also with something written behind it.
+    func stands(in text: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains {
+            $0.trimmingCharacters(in: .whitespaces) == line || $0.hasPrefix(line + " ")
+        }
     }
 }
 
@@ -90,18 +172,28 @@ public typealias CardPerform = @MainActor (CardRequest) async -> CardOutcome
 @MainActor
 @Observable
 public final class CardInput {
-    private struct Edit {
+    fileprivate struct Edit {
         var value: InputValue
         /// What the card held then.
         var over: InputValue?
         /// What the input was about then.
         var about: [String]
+
+        /// Whether the card still says the same there.
+        func isAbout(_ control: CardNode, _ about: [String]) -> Bool {
+            over == control.initialValue && self.about == about
+        }
     }
 
     private var edits: [String: Edit] = [:]
     private var folds: [String: Bool] = [:]
     /// What the daemon has taken last. A change that it refuses goes back to this.
     @ObservationIgnored private var taken: [String: Edit] = [:]
+    /// What messages have said about an input. The last one counts, and one that does
+    /// not arrive is taken out again.
+    private var told: [String: [(message: UUID, edit: Edit)]] = [:]
+    /// What the reader does not want to say, by the input.
+    private var left: [String: InputValue] = [:]
 
     /// The controls whose action is on its way.
     public private(set) var running: Set<String> = []
@@ -158,6 +250,7 @@ public final class CardInput {
     public func set(_ value: InputValue, of control: CardNode, in card: Card) {
         guard card.isActive, !isLocked(control), control.accepts(value) else { return }
         if problem != nil { problem = nil }
+        if let name = control.name, left[name] != nil, value != self.value(of: control, in: card) { left[name] = nil }
         put(value, of: control, in: card)
     }
 
@@ -178,12 +271,12 @@ public final class CardInput {
     ) {
         guard let name = control.name, var action = control.action, !isLocked(control) else { return }
         if case .compose(let text, let hint) = action {
-            action = .compose(
-                [text, changes(in: card, title: copy.changes)].filter { !$0.isEmpty }.joined(separator: "\n\n"), hint: hint
-            )
+            action = .compose(copy.message(text, changes: changes(in: card)), hint: hint)
         }
         let request = CardRequest(control: name, action: action, values: values(in: card), rev: card.rev)
         let carriesAll = Self.carriesAll(control, action)
+        // The turn that it starts knows them.
+        let changes = carriesAll && action.sends ? untold(in: card) : []
         running.insert(name)
         if carriesAll { carrying.insert(name) }
         problem = nil
@@ -192,6 +285,7 @@ public final class CardInput {
             running.remove(name)
             carrying.remove(name)
             if carriesAll, action.sends, isAnswering, outcome == .accepted { isInTurn = true }
+            if outcome == .accepted { tell(changes, in: UUID()) }
             switch (outcome, control) {
             case (.accepted, .field):
                 // The line has been sent. The next one starts empty.
@@ -212,16 +306,20 @@ public final class CardInput {
     public func cardChanged(to card: Card, from old: Card? = nil) {
         // It was about the card before. The first one of a new view is the same card.
         if old != nil, problem != nil { problem = nil }
-        guard !edits.isEmpty || !taken.isEmpty else { return }
+        guard !edits.isEmpty || !taken.isEmpty || !told.isEmpty else { return }
         var inputs: [String: (control: CardNode, about: [String])] = [:]
         for input in card.inputs { inputs[input.name] = (input.control, input.about) }
         func isKept(_ name: String, _ edit: Edit) -> Bool {
             guard card.isActive, let (control, about) = inputs[name] else { return false }
-            return edit.over == control.initialValue && edit.about == about && control.accepts(edit.value)
+            return edit.isAbout(control, about) && control.accepts(edit.value)
         }
         taken = taken.filter(isKept)
         let kept = edits.filter(isKept)
         if kept.count != edits.count { edits = kept }
+        let known = told.filter { name, all in
+            inputs[name].map { input in all.last?.edit.isAbout(input.control, input.about) == true } ?? false
+        }
+        if known.count != told.count { told = known }
     }
 
     /// `fold` is the name that `CardPlan` gives it.
@@ -229,21 +327,59 @@ public final class CardInput {
 
     public func setOpen(_ fold: String, _ isOpen: Bool) { folds[fold] = isOpen }
 
+    // MARK: What a message says
+
     /// A line for each input that differs from the card. It goes into the composer,
     /// where the reader sees it and can change it.
-    private func changes(in card: Card, title: String) -> String {
-        let lines = card.inputs.compactMap { input -> String? in
-            guard let value = value(of: input.control, in: card), value != input.control.initialValue else { return nil }
-            return switch (input.control, value) {
-            case (.item(let item), .tick(let isOn)): "\(isOn ? "✓" : "✗") \(item.title)"
-            case (.toggle(let toggle), .tick(let isOn)): "\(isOn ? "✓" : "✗") \(toggle.label)"
-            case (.slider(let slider), .level(let level)): "\(slider.label): \(slider.text(level))"
-            case (.choice(let choice), .text(let text)):
-                "\(choice.label): \(choice.options.first { .text($0.value) == value }?.label ?? text)"
-            case (.field(let field), .text(let text)): "\(field.label): \(text)"
-            default: nil
-            }
+    private func changes(in card: Card) -> [String] {
+        card.inputs.compactMap { control, _, _ in
+            guard control.action == nil, let value = value(of: control, in: card), value != control.initialValue else { return nil }
+            return Self.line(control, value)
         }
-        return lines.isEmpty ? "" : ([title] + lines).joined(separator: "\n")
+    }
+
+    /// The changes that no message has told. An input that was changed, told and changed
+    /// back is one of them. One with an action has done its change itself, or sends it.
+    fileprivate func untold(in card: Card) -> [CardChange] {
+        guard card.isActive, !edits.isEmpty || !told.isEmpty else { return [] }
+        return card.inputs.compactMap { control, name, about in
+            guard control.action == nil, let value = value(of: control, in: card), value != left[name] else { return nil }
+            let last = told[name]?.last?.edit
+            let known = last?.isAbout(control, about) == true ? last?.value : control.initialValue
+            guard value != known else { return nil }
+            return CardChange(
+                name: name, edit: Edit(value: value, over: control.initialValue, about: about), line: Self.line(control, value)
+            )
+        }
+    }
+
+    fileprivate func tell(_ changes: [CardChange], in message: UUID) {
+        for change in changes { told[change.name, default: []].append((message, change.edit)) }
+    }
+
+    fileprivate func takeBack(_ message: UUID) {
+        for (name, all) in told where all.contains(where: { $0.message == message }) {
+            let others = all.filter { $0.message != message }
+            told[name] = others.isEmpty ? nil : others
+        }
+    }
+
+    fileprivate func leave(_ changes: [CardChange]) {
+        for change in changes { left[change.name] = change.edit.value }
+    }
+
+    /// One line, or it could not be found again in what the reader has written.
+    private static func line(_ control: CardNode, _ value: InputValue) -> String {
+        let text = switch (control, value) {
+        case (.item(let item), .tick(let isOn)): "\(isOn ? "✓" : "✗") \(item.title)"
+        case (.toggle(let toggle), .tick(let isOn)): "\(isOn ? "✓" : "✗") \(toggle.label)"
+        case (.slider(let slider), .level(let level)): "\(slider.label): \(slider.text(level))"
+        case (.choice(let choice), .text(let text)):
+            "\(choice.label): \(choice.options.first { .text($0.value) == value }?.label ?? text)"
+        case (.field(let field), .text(let text)): "\(field.label): \(text)"
+        // No input holds anything else.
+        default: ""
+        }
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 }
