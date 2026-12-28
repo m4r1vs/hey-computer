@@ -41,7 +41,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * One view of the app in one state, on made-up content, for `android/design-reference/capture.py`.
- * The names are the keys of [mainViews] and [NOTIFICATIONS]; for the other extras see [prepare].
+ * The names are the keys of [mainViews] and [NOTIFICATIONS]; for the other extras see [prepare]. In the views of the
+ * morning brief, here and in the assistant, `--ei ticks 9` changes so many ticks of its plan.
  *
  *     adb root
  *     adb shell am start -S -n io.github.m4r1vs.heycomputer/.ui.reference.ReferenceActivity \
@@ -60,6 +61,7 @@ class ReferenceActivity : ComponentActivity() {
         questionScript = intent.getStringExtra("script") ?: "yes".takeIf { name.endsWith("-question-demo") }.orEmpty()
         setMotion()
         val view = requireNotNull(briefView(assets, name) ?: mainViews()[name]) { "No view \"$name\"" }
+        val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
             HeyComputerTheme {
@@ -67,6 +69,7 @@ class ReferenceActivity : ComponentActivity() {
                     MainView(
                         view = view,
                         initialSearchToken = if (focusSearch) 1 else 0,
+                        cardInputs = inputs,
                     )
                 }
             }
@@ -106,7 +109,7 @@ class OverlayReferenceActivity : ComponentActivity() {
             return
         }
 
-        val inputs = CardInputs()
+        val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
         var kept: Pair<Long, List<WidgetSpec>>? = null
         var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name)) { "No overlay \"$name\"" })
         setContent {
@@ -268,6 +271,7 @@ internal val notifiedTurn = MutableStateFlow<ActiveTurnSnapshot?>(null)
 private fun MainView(
     view: MainReference,
     initialSearchToken: Int = 0,
+    cardInputs: CardInputs = remember { CardInputs() },
 ) {
     val backend = view.backend
     val enrollment by backend.enrollmentState.collectAsState()
@@ -287,6 +291,7 @@ private fun MainView(
         onRequestMicPermission = {},
         haptics = NoOpHapticsPlayer,
         searchRequestToken = initialSearchToken,
+        cardInputs = cardInputs,
         cardActions = referenceActions(),
     ) {
         SetupScreen(

@@ -30,8 +30,6 @@ import io.github.m4r1vs.heycomputer.widget.CardAbilities
 import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardKey
-import io.github.m4r1vs.heycomputer.widget.CardNode
-import io.github.m4r1vs.heycomputer.widget.InputValue
 
 /**
  * Cards of `tests/fixtures/widgets`, as they stand in an answer. `view` names them without `.json`, separated by `,`.
@@ -58,7 +56,7 @@ class CardReferenceActivity : ComponentActivity() {
             hasDaemonActions = intent.getBooleanExtra("actions", true),
         )
         val ticks = intent.getIntExtra("ticks", 0)
-        cards.forEachIndexed { index, card -> tick(CardKey(1, "$index"), card, ticks) }
+        cards.forEachIndexed { index, card -> inputs.tick(CardKey(1, "$index"), card, ticks) }
         setContent {
             HeyComputerTheme {
                 Surface(Modifier.fillMaxSize()) {
@@ -84,11 +82,6 @@ class CardReferenceActivity : ComponentActivity() {
             }
         }
         prepare()
-    }
-
-    private fun tick(key: CardKey, card: Card, count: Int) {
-        val items = buildList { card.walk { if (it is CardNode.Item && it.checked != null) add(it) } }
-        for (item in items.take(count)) inputs.set(key, card, item, InputValue.Tick(item.checked != true))
     }
 
     @Composable

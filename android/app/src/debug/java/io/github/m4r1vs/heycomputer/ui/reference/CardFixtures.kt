@@ -12,7 +12,9 @@ import io.github.m4r1vs.heycomputer.markdown.MarkdownImages
 import io.github.m4r1vs.heycomputer.widget.Card
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.widget.CardNode
+import io.github.m4r1vs.heycomputer.widget.InputValue
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
@@ -95,6 +97,17 @@ private fun completed(answer: String, widgets: List<WidgetSpec>) = OverlayUiStat
     answerMarkdown = answer,
     widgets = widgets,
 )
+
+/** The first [count] ticks of [card] are another way round than the card has them. */
+internal fun CardInputs.tick(key: CardKey, card: Card, count: Int) {
+    val items = buildList { card.walk { if (it is CardNode.Item && it.checked != null) add(it) } }
+    for (item in items.take(count)) set(key, card, item, InputValue.Tick(item.checked != true))
+}
+
+/** On the plan of the morning brief. */
+internal fun tickedBrief(assets: AssetManager, count: Int) = CardInputs().apply {
+    if (count > 0) fixture(assets, "day_plan").let { tick(CardKey(BRIEF, it.id), checkNotNull(Card.of(it.view)), count) }
+}
 
 /** The daemon of the galleries refuses everything. */
 @Composable

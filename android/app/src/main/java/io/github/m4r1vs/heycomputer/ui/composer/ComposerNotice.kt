@@ -109,7 +109,7 @@ private object SpeechBubble : Shape {
 }
 
 /** From the middle of who speaks to the tip of the tail. */
-internal val BESIDE = 30.dp
+private val BESIDE = 30.dp
 private val TAIL = 9.dp
 private val ABOVE = 8.dp
 
