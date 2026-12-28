@@ -40,7 +40,6 @@ class SharedCopyTest {
             FailReason.AGENT_ERROR to "Computer refused the request",
             FailReason.DENIED to "Command refused",
             FailReason.EMPTY to "No answer",
-            FailReason.UNCONFIGURED to "Automation is not set up",
             FailReason.NETWORK_ERROR to "Network error",
             null to "Request failed",
         )

@@ -170,9 +170,6 @@ enum class FailReason {
     @SerialName("empty")
     EMPTY,
 
-    @SerialName("unconfigured")
-    UNCONFIGURED,
-
     @SerialName("network_error")
     NETWORK_ERROR,
 }
@@ -760,8 +757,6 @@ sealed interface Reply {
     @Serializable
     data class Status(
         val agent: AgentState,
-        @SerialName("automated_agent")
-        val automatedAgent: AgentState? = null,
         @SerialName("active_threads")
         val activeThreads: List<ActiveThreadSummary> = emptyList(),
         @SerialName("queued_threads")

@@ -1028,14 +1028,19 @@ in
       test -d "$XDG_STATE_HOME/hey-computer/artifacts" || { echo "missing artifacts dir" >&2; exit 1; }
       settings_json="$XDG_STATE_HOME/hey-computer/agy/antigravity-cli/settings.json"
       test -f "$settings_json" || { echo "missing agy settings.json" >&2; exit 1; }
-      ${pkgs.jq}/bin/jq -e '.toolPermission == "always-proceed"' "$settings_json" > /dev/null
+      # `full` enables notifications, so the single agent enforces request-review.
+      ${pkgs.jq}/bin/jq -e '.toolPermission == "request-review"' "$settings_json" > /dev/null
       ${pkgs.jq}/bin/jq -e '.permissions.deny | index("command(sudo)") != null' "$settings_json" > /dev/null
+      # Without notifications enabled, the agent defaults to always-proceed.
+      XDG_STATE_HOME="$TMPDIR/bare-state" $hc --config ${bareConfig} debug prepare
+      ${pkgs.jq}/bin/jq -e '.toolPermission == "always-proceed"' "$TMPDIR/bare-state/hey-computer/agy/antigravity-cli/settings.json" > /dev/null
       test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md" || { echo "missing managed agent definition" >&2; exit 1; }
       grep -q "name: hey-computer" "$XDG_STATE_HOME/hey-computer/agy/config/agents/hey-computer.md"
       test -f "$XDG_STATE_HOME/hey-computer/agy/config/agents/research.md" || { echo "missing managed research agent definition" >&2; exit 1; }
       grep -q "name: research" "$XDG_STATE_HOME/hey-computer/agy/config/agents/research.md"
       test -d "$XDG_STATE_HOME/hey-computer/session" || { echo "missing empty session workspace" >&2; exit 1; }
       ! test -e "$XDG_STATE_HOME/hey-computer/session/AGENTS.md" || { echo "session workspace must not contain AGENTS.md" >&2; exit 1; }
+      test -f "$XDG_STATE_HOME/hey-computer/automated-workspace/AGENTS.md" || { echo "missing automated-workspace AGENTS.md" >&2; exit 1; }
       test -f "$XDG_STATE_HOME/hey-computer/triage-workspace/AGENTS.md" || { echo "missing triage-workspace AGENTS.md" >&2; exit 1; }
       grep -q "Routing Triage Classifier" "$XDG_STATE_HOME/hey-computer/triage-workspace/AGENTS.md"
       test -f "$XDG_STATE_HOME/hey-computer/restricted-workspace/AGENTS.md" || { echo "missing restricted-workspace AGENTS.md" >&2; exit 1; }

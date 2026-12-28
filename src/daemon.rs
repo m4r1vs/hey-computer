@@ -461,16 +461,6 @@ async fn serve_until(
             return Err(e.context("preparing the agent's directory"));
         }
     };
-    if config.automation_route() == crate::config::AutomationRoute::ApiKey
-        && let Err(e) = environment::prepare_for(
-            &config.automated_config(),
-            environment::Credential::ApiKey,
-            Some(socket),
-        )
-    {
-        let _ = std::fs::remove_file(socket);
-        return Err(e.context("preparing the automated agent's directory"));
-    }
     let (store, initial_last_id) = match Store::open(&paths.state_dir, &config.history) {
         Ok(opened) => opened,
         Err(e) => {
@@ -4598,11 +4588,6 @@ async fn handle_notify_hold(
     if svc.handle.is_locked() {
         return send_reply(reply_tx, show_raw_reply("keyring_locked")).await;
     }
-    // Enrichment is automated work: without an API-key agent the notification
-    // is shown as it came, not held for a turn that would be refused.
-    if svc.handle.automation_unconfigured() {
-        return send_reply(reply_tx, show_raw_reply("automation_unconfigured")).await;
-    }
 
     // Tier 2 deterministic AI-less filter (< 50 us).
     let prepared = match svc.notify_filter.evaluate(&incoming) {
@@ -4663,10 +4648,7 @@ async fn handle_notify_hold(
                         prepared.channel,
                         reason.headline()
                     );
-                } else if !matches!(
-                    reason,
-                    FailReason::Cancelled | FailReason::KeyringLocked | FailReason::Unconfigured
-                ) {
+                } else if !matches!(reason, FailReason::Cancelled | FailReason::KeyringLocked) {
                     svc.presenter.present(Presentation::Error {
                         summary: format!(
                             "{} triage failed ({})",
@@ -4763,10 +4745,7 @@ async fn handle_notify_hold(
                     "{} notification enrichment skipped (network error): {message}",
                     prepared.channel
                 );
-            } else if !matches!(
-                reason,
-                FailReason::Cancelled | FailReason::KeyringLocked | FailReason::Unconfigured
-            ) {
+            } else if !matches!(reason, FailReason::Cancelled | FailReason::KeyringLocked) {
                 svc.presenter.present(Presentation::Error {
                     summary: format!(
                         "{} enrichment failed ({})",

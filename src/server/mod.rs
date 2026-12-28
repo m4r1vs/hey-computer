@@ -41,8 +41,8 @@
 //! - `SEC-6`: a sandbox reaches the VPN Git host and nothing else on the VPN.
 //! - `SEC-7`: a sandbox cannot see the server's state, secrets, user homes or
 //!   other sandboxes; its caller token cannot reach `exec` or admin requests.
-//! - `SEC-8`: the API-key agent has no keyring, and neither agent nor sandbox
-//!   can read the raw API key.
+//! - `SEC-8`: ambient API-key env vars are stripped from every spawned agent
+//!   and sandbox, and server keyring/host secrets stay root-only (`0400`).
 //! - `SEC-9`: the messenger bridge stays read-only, also while pairing.
 //! - `SEC-10`: no token, key, cookie, prompt or answer text, memory content or
 //!   payload in the Nix store, the logs or `audit_log`.

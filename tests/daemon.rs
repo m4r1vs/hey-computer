@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hey_computer::conductor::ConnectivityProbe;
-use hey_computer::config::{AutomationAuth, Config, Context as ContextConfig};
+use hey_computer::config::{Config, Context as ContextConfig};
 use hey_computer::context::{ContextProvider, SystemContext};
 use hey_computer::daemon;
 use hey_computer::ipc::{self, Client};
@@ -92,9 +92,6 @@ impl Harness {
             state_dir: dir.join("state"),
             ..Config::default()
         };
-        // Existing tests run automated work on the one mock agent; the API-key
-        // agent has its own tests.
-        config.automation.auth = AutomationAuth::Oauth;
         config.agent.command = vec![
             env!("CARGO_BIN_EXE_hey-computer").to_string(),
             "debug".to_string(),
@@ -785,9 +782,6 @@ async fn a_config_out_of_range_is_refused_at_start() {
         state_dir: dir.join("state"),
         ..Config::default()
     };
-    // Existing tests run automated work on the one mock agent; the API-key
-    // agent has its own tests.
-    config.automation.auth = AutomationAuth::Oauth;
     config.agent.idle_stop_secs = 1e19;
     let presenter: Arc<dyn Presenter> = Recorder::new();
     let error = daemon::serve(config, &socket, presenter, async {})
@@ -1192,9 +1186,6 @@ async fn ambient_desktop_context_updates_across_follow_ups() {
         state_dir: dir.join("state"),
         ..Config::default()
     };
-    // Existing tests run automated work on the one mock agent; the API-key
-    // agent has its own tests.
-    config.automation.auth = AutomationAuth::Oauth;
     config.agent.command = vec![
         env!("CARGO_BIN_EXE_hey-computer").to_string(),
         "debug".to_string(),
@@ -3840,9 +3831,6 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
         state_dir: dir.join("state"),
         ..Config::default()
     };
-    // Existing tests run automated work on the one mock agent; the API-key
-    // agent has its own tests.
-    config.automation.auth = AutomationAuth::Oauth;
     config.agent.command = vec![
         env!("CARGO_BIN_EXE_hey-computer").to_string(),
         "debug".to_string(),
@@ -4458,9 +4446,6 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
         state_dir: state_dir.clone(),
         ..Config::default()
     };
-    // Existing tests run automated work on the one mock agent; the API-key
-    // agent has its own tests.
-    cfg2.automation.auth = AutomationAuth::Oauth;
     cfg2.agent.command = vec![
         env!("CARGO_BIN_EXE_hey-computer").to_string(),
         "debug".to_string(),
@@ -4653,8 +4638,6 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
 
     let bridge_sock_cfg = bridge_sock.clone();
     let h = Harness::start(script, move |cfg| {
-        // Self-chat and enrichment are automated work: on the API-key agent.
-        with_proxy(cfg);
         cfg.present.tool_icons.enabled = true;
         cfg.messenger.enabled = true;
         cfg.messenger.socket = bridge_sock_cfg.clone();
@@ -4781,10 +4764,19 @@ async fn self_chat_initial_icons_survive_escalation_and_group_notify_hold_uses_g
         })
         .await
         .expect("escalated WhatsApp self-chat ThreadComplete presented");
-    // Both enrichment and automated self-chat ran on the API-key agent;
-    // the OAuth agent got no prompt at all.
-    assert_eq!(h.log_count("prompt mock-"), 0, "{:?}", h.log_lines());
-    assert!(h.log_count("prompt key-") >= 2, "{:?}", h.log_lines());
+    // Both enrichment and automated self-chat ran on the single OAuth agent in
+    // their respective restricted and automated lanes.
+    assert!(h.log_count("prompt mock-") >= 2, "{:?}", h.log_lines());
+    assert!(
+        h.log_count("cwd=restricted-enrich-workspace") >= 1,
+        "{:?}",
+        h.log_lines()
+    );
+    assert!(
+        h.log_count("cwd=automated-workspace") >= 1,
+        "{:?}",
+        h.log_lines()
+    );
 
     let wa_answer = items.iter().find_map(|i| match i {
         Presentation::ThreadComplete {
@@ -5609,7 +5601,7 @@ async fn notify_hold_stage2_failure_releases_raw_and_emits_persistent_error_noti
     h.stop().await;
 }
 
-// ---- Automated work on the API-key agent (`[automation]`) ----
+// ---- Automated work on the single OAuth agent ----
 
 const CRED_SCRIPT: &str = r##"{
   "turns": [
@@ -5618,15 +5610,6 @@ const CRED_SCRIPT: &str = r##"{
   ],
   "default": ["echo"]
 }"##;
-
-/// An invented key: if it ever shows up in a log or a notification, the test
-/// says so.
-const INVENTED_KEY: &str = "invented-test-key-7f3a9c";
-
-fn with_proxy(config: &mut Config) {
-    config.automation.auth = AutomationAuth::ApiKey;
-    config.automation.base_url = "http://127.0.0.1:9".to_string();
-}
 
 fn ask_request(text: &str) -> Request {
     Request::Ask {
@@ -5652,9 +5635,6 @@ fn ask_request(text: &str) -> Request {
         origin: None,
     }
 }
-
-/// Changes `distill`, `automated`, `schedule_id`, `reply_to`.
-type AskMark = fn(&mut bool, &mut bool, &mut Option<u64>, &mut Option<u64>);
 
 fn with_ask(
     mut request: Request,
@@ -5724,7 +5704,7 @@ fn enable_signal_notifications(c: &mut Config) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_is_asked_by_a_person_only_without_any_other_mark() {
     use hey_computer::protocol::CallerKind;
-    let h = Harness::start(CRED_SCRIPT, with_proxy).await;
+    let h = Harness::start(CRED_SCRIPT, |_| {}).await;
     h.wait_log("new mock-1").await;
     let state_dir = h.dir.join("state");
     let asked_by_person = async |request: &Request| {
@@ -5846,7 +5826,7 @@ async fn an_answer_that_is_no_persons_changes_the_cards_after_it() {
         if sends { "prompt" } else { "compose" }
     };
     for (from_person, after) in [(true, "prompt"), (false, "compose")] {
-        let h = Harness::start(&script, with_proxy).await;
+        let h = Harness::start(&script, |_| {}).await;
         h.wait_log("new mock-1").await;
         let mut ask = ask_request("ask me");
         if let Request::Ask { stream, .. } = &mut ask {
@@ -6060,7 +6040,7 @@ fn plan_script() -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_day_plan_is_confirmed_once_from_its_card() {
     use hey_computer::protocol::{WidgetActionOutcome as Outcome, WidgetActionRefusal as Refusal};
-    let h = Harness::start(&plan_script(), with_proxy).await;
+    let h = Harness::start(&plan_script(), |_| {}).await;
     h.wait_log("new mock-1").await;
     let (plan_turn, _) = h.ask_with(&ask_request("plan my day")).await;
     let card = stored_turn(&h, plan_turn).await.widgets.remove(0);
@@ -6221,7 +6201,7 @@ async fn a_day_plan_is_confirmed_once_from_its_card() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_card_that_is_not_the_one_the_person_saw_does_nothing() {
     use hey_computer::protocol::{WidgetActionOutcome as Outcome, WidgetActionRefusal as Refusal};
-    let h = Harness::start(&plan_script(), with_proxy).await;
+    let h = Harness::start(&plan_script(), |_| {}).await;
     h.wait_log("new mock-1").await;
     let (id, _) = h.ask_with(&ask_request("plan my day")).await;
     let card = stored_turn(&h, id).await.widgets.remove(0);
@@ -6330,11 +6310,11 @@ async fn a_card_that_is_not_the_one_the_person_saw_does_nothing() {
     h.stop().await;
 }
 
-/// The morning brief: a person presses the button, and the turn stays with
-/// the API-key agent as a reply there does. A turn that was refused a command
+/// The morning brief: a person presses the button, and the turn stays on the
+/// automated lane as a reply there does. A turn that was refused a command
 /// leaves the card as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_card_of_automated_work_never_reaches_the_login() {
+async fn the_card_of_automated_work_stays_automated_and_preserves_state_on_denial() {
     let script = serde_json::json!({
         "turns": [
             {"match": "Confirm and activate my Day Plan", "steps": [
@@ -6345,7 +6325,13 @@ async fn the_card_of_automated_work_never_reaches_the_login() {
         "default": ["echo"]
     })
     .to_string();
-    let h = Harness::start(&script, with_proxy).await;
+    let h = Harness::start(&script, |c| {
+        c.agent.settings.insert(
+            "toolPermission".to_string(),
+            toml::Value::String("request-review".to_string()),
+        );
+    })
+    .await;
     h.wait_log("new mock-1").await;
     let mut brief = ask_request("plan my day");
     if let Request::Ask { automated, .. } = &mut brief {
@@ -6359,7 +6345,7 @@ async fn the_card_of_automated_work_never_reaches_the_login() {
     else {
         panic!("{all:?}");
     };
-    assert!(text.contains("auth=api_key"), "{text}");
+    assert!(text.contains("auth=oauth"), "{text}");
     assert_eq!(denied.len(), 1, "{denied:?}");
     assert!(
         !all.iter()
@@ -6908,19 +6894,14 @@ async fn a_plan_whose_turn_was_refused_a_command_does_not_wait_and_is_not_done()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one() {
+async fn automated_and_human_work_share_one_oauth_agent_with_distinct_lanes() {
     let h = Harness::start(CRED_SCRIPT, |c| {
-        with_proxy(c);
         enable_signal_notifications(c);
     })
     .await;
     h.wait_log("new mock-1").await;
-    // Only the OAuth agent starts with the daemon; the API-key agent waits for work.
-    assert_eq!(h.log_count("dir=automated/agy"), 0, "{:?}", h.log_lines());
-    assert_eq!(h.status().await.automated_agent, Some(AgentState::Down));
 
     let oauth = "auth=oauth dir=agy actor=human";
-    let api = "auth=api_key dir=automated/agy actor=automated";
 
     // A person's requests, waiting or fire-and-forget.
     assert_eq!(answer(&h.ask("whoami", true).await), oauth);
@@ -6953,38 +6934,43 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
         "{async_items:?}"
     );
 
-    // Automated work, however it is marked.
+    // Automated work, however it is marked, runs on the same OAuth agent on its
+    // own automated session lane.
     let (_, reply) = h
         .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
             *auto = true
         }))
         .await;
-    assert_eq!(answer(&reply), api);
+    assert_eq!(answer(&reply), oauth);
     let (_, reply) = h
         .ask_with(&with_ask(ask_request("whoami"), |distill, _, _, _| {
             *distill = true
         }))
         .await;
-    assert_eq!(answer(&reply), api);
+    assert_eq!(answer(&reply), oauth);
     let (scheduled, reply) = h
         .ask_with(&with_ask(ask_request("whoami"), |_, _, sched, _| {
             *sched = Some(42)
         }))
         .await;
-    assert_eq!(answer(&reply), api);
-    assert_eq!(h.status().await.automated_agent, Some(AgentState::Ready));
+    assert_eq!(answer(&reply), oauth);
 
-    // A person's reply to automated work stays with it.
+    // A person's reply to automated work stays on the automated lane in history.
     let mut reply_req = with_ask(ask_request("whoami"), |_, _, _, reply| {
         *reply = Some(scheduled);
     });
     if let Request::Ask { new, .. } = &mut reply_req {
         *new = false;
     }
-    let (_, reply) = h.ask_with(&reply_req).await;
-    assert_eq!(answer(&reply), api);
+    let (followup_id, reply) = h.ask_with(&reply_req).await;
+    assert_eq!(answer(&reply), oauth);
+    let state_dir = h.dir.join("state");
+    let followup_turn = hey_computer::store::get_turn(&state_dir, followup_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(followup_turn.lane, hey_computer::store::Lane::Automated);
 
-    // Notification enrichment, on the API-key agent's restricted workspace.
+    // Notification enrichment runs on the restricted-enrich lane.
     let mut hold = Client::send(&h.socket, &notify_hold("Are we still on for dinner at 8?"))
         .await
         .unwrap();
@@ -6999,261 +6985,31 @@ async fn automated_work_runs_on_the_api_key_agent_and_a_persons_on_the_oauth_one
         other => panic!("expected a release, got {other:?}"),
     }
 
-    // The agents themselves, as they were started.
+    // Only one OAuth agent started, with no API key or base URL, and automated
+    // + restricted sessions used their dedicated lane workspaces.
     assert_eq!(
         h.log_count("start dir=agy key=absent base_url=absent guard=off actor=human"),
         1,
         "{:?}",
         h.log_lines()
     );
-    assert_eq!(
-        h.log_count(
-            "start dir=automated/agy key=present base_url=present guard=on actor=automated"
-        ),
-        1,
+    assert_eq!(h.log_count("start "), 1, "{:?}", h.log_lines());
+    assert!(
+        h.log_count("cwd=automated-workspace") >= 3,
         "{:?}",
         h.log_lines()
     );
-    // Sessions: the OAuth agent's are `mock-N`, the API-key agent's `key-N`;
-    // automated and restricted enrichment turns ran on the latter only.
-    assert!(h.log_count("new key-") >= 4, "{:?}", h.log_lines());
-    for line in h.log_lines() {
-        if line.contains("cwd=restricted") {
-            assert!(
-                line.starts_with("new key-"),
-                "automated session on OAuth: {line}"
-            );
-        }
-    }
-    // The API-key agent's directory has its provider and request-review policy set.
-    let settings: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            h.dir
-                .join("state/automated/agy/antigravity-cli/settings.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(settings["modelProvider"], "gemini");
+    assert!(
+        h.log_count("cwd=restricted-enrich-workspace") >= 1,
+        "{:?}",
+        h.log_lines()
+    );
     let oauth_settings: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(h.dir.join("state/agy/antigravity-cli/settings.json")).unwrap(),
     )
     .unwrap();
     assert!(oauth_settings.get("modelProvider").is_none());
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automated_agent_falls_back_when_api_key_mode_rejects_model() {
-    let script = r#"{
-        "reject_models_with_key": ["gemini-helium"],
-        "default": ["config_info"]
-    }"#;
-    let h = Harness::start(script, |c| {
-        with_proxy(c);
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-
-    // Interactive OAuth agent uses the default gemini-helium model directly.
-    let human = h.ask("cfg", true).await;
-    assert_eq!(
-        answer(&human),
-        "model=gemini-helium thought=low turn=1 in mock-1"
-    );
-
-    // Automated API-key agent rejects gemini-helium and falls back to
-    // automation.fallback_model (default: gemini-4-hydrogen) instead of
-    // leaving the agent's initial model active.
-    let (_, automated) = h
-        .ask_with(&with_ask(ask_request("cfg"), |_, auto, _, _| *auto = true))
-        .await;
-    assert_eq!(
-        answer(&automated),
-        "model=gemini-4-hydrogen thought=low turn=1 in key-1"
-    );
-    assert_eq!(h.log_count("set-rejected model=gemini-helium (key-1)"), 1);
-    assert_eq!(h.log_count("set model=gemini-4-hydrogen (key-1)"), 1);
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automated_work_is_refused_without_an_api_key_and_never_reaches_the_oauth_agent() {
-    let h = Harness::start(CRED_SCRIPT, |c| {
-        c.automation.auth = AutomationAuth::ApiKey;
-        enable_signal_notifications(c);
-    })
-    .await;
-    h.wait_log("new mock-1").await;
-    assert_eq!(h.status().await.automated_agent, None);
-
-    assert_eq!(
-        answer(&h.ask("whoami", true).await),
-        "auth=oauth dir=agy actor=human"
-    );
-    let marked: [AskMark; 3] = [
-        |_, auto, _, _| *auto = true,
-        |distill, _, _, _| *distill = true,
-        |_, _, sched, _| *sched = Some(42),
-    ];
-    for mark in marked {
-        let (_, reply) = h.ask_with(&with_ask(ask_request("whoami"), mark)).await;
-        let (reason, message) = failure(&reply);
-        assert_eq!(reason, FailReason::Unconfigured);
-        assert!(message.contains("[automation]"), "{message}");
-    }
-    // Async automated work is refused at once too, recorded failed without reaching any agent.
-    let (async_auto_id, _) = ipc::ask_request(&h.socket, &{
-        let mut req = with_ask(ask_request("whoami"), |_, auto, _, _| {
-            *auto = true;
-        });
-        if let Request::Ask { wait, .. } = &mut req {
-            *wait = false;
-        }
-        req
-    })
-    .await
-    .unwrap();
-    let state_dir = h.dir.join("state");
-    h.eventually("async unconfigured failure recorded", || {
-        hey_computer::store::get_turn(&state_dir, async_auto_id)
-            .ok()
-            .flatten()
-            .is_some_and(|t| {
-                t.status == hey_computer::store::TurnStatus::Failed
-                    && t.fail_reason.as_deref() == Some("unconfigured")
-            })
-    })
-    .await;
-
-    // A held notification is shown as it came, not enriched.
-    let mut hold = Client::send(&h.socket, &notify_hold("Are we still on for dinner at 8?"))
-        .await
-        .unwrap();
-    match hold.next(Some(Duration::from_secs(5))).await.unwrap() {
-        Reply::NotifyRelease { reason, .. } => {
-            assert_eq!(reason.as_deref(), Some("automation_unconfigured"));
-        }
-        other => panic!("expected an immediate release, got {other:?}"),
-    }
-
-    // Only the person's one prompt reached any agent; no API-key agent exists.
-    assert_eq!(h.log_count("prompt "), 1, "{:?}", h.log_lines());
-    assert_eq!(h.log_count("start"), 1);
-    assert_eq!(h.log_count("dir=automated"), 0);
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_api_key_agent_reads_its_key_file_and_never_shows_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let key_dir = std::env::temp_dir().join(format!("hc-key{}", std::process::id()));
-    std::fs::create_dir_all(&key_dir).unwrap();
-    let key_file = key_dir.join("key");
-    std::fs::write(&key_file, format!("{INVENTED_KEY}\n")).unwrap();
-    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let file = key_file.clone();
-    let h = Harness::start(CRED_SCRIPT, move |c| {
-        c.automation.auth = AutomationAuth::ApiKey;
-        c.automation.api_key_file = file;
-    })
-    .await;
-    let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
-            *auto = true
-        }))
-        .await;
-    assert_eq!(
-        answer(&reply),
-        "auth=api_key dir=automated/agy actor=automated"
-    );
-    assert_eq!(
-        h.log_count("start dir=automated/agy key=present base_url=absent guard=on"),
-        1,
-        "{:?}",
-        h.log_lines()
-    );
-    let log = std::fs::read_to_string(&h.log).unwrap();
-    assert!(!log.contains(INVENTED_KEY));
-    let shown = format!("{:?}", h.recorder.items());
-    assert!(!shown.contains(INVENTED_KEY));
-    h.stop().await;
-
-    // A key file that is gone: automated work fails, the person's still works.
-    let missing = key_dir.join("missing");
-    let h = Harness::start(CRED_SCRIPT, move |c| {
-        c.automation.auth = AutomationAuth::ApiKey;
-        c.automation.api_key_file = missing;
-    })
-    .await;
-    let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, auto, _, _| {
-            *auto = true
-        }))
-        .await;
-    assert_eq!(failure(&reply).0, FailReason::AgentDown);
-    assert_eq!(
-        answer(&h.ask("whoami", true).await),
-        "auth=oauth dir=agy actor=human"
-    );
-    assert_eq!(h.log_count("dir=automated"), 0);
-    h.stop().await;
-    let _ = std::fs::remove_dir_all(&key_dir);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_slow_api_key_agent_does_not_hold_up_a_persons_request() {
-    // The mock answers `initialize` late only where it holds a key.
-    let script = r##"{
-      "init_delay_ms_with_key": 4000,
-      "turns": [{"match": "whoami", "steps": ["auth_info"]}],
-      "default": ["echo"]
-    }"##;
-    let h = Harness::start(script, with_proxy).await;
-    h.wait_log("new mock-1").await;
-    let sock = h.socket.clone();
-    let automated = tokio::spawn(async move {
-        let (_, mut client) = ipc::ask_request(
-            &sock,
-            &with_ask(ask_request("whoami"), |_, auto, _, _| {
-                *auto = true;
-            }),
-        )
-        .await
-        .unwrap();
-        client.next(Some(Duration::from_secs(20))).await.unwrap()
-    });
-    h.wait_log("dir=automated/agy").await;
-    let started = Instant::now();
-    assert_eq!(
-        answer(&h.ask("whoami", true).await),
-        "auth=oauth dir=agy actor=human"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a person's request waited {:?} for the API-key agent",
-        started.elapsed()
-    );
-    assert_eq!(
-        answer(&automated.await.unwrap()),
-        "auth=api_key dir=automated/agy actor=automated"
-    );
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automation_auth_oauth_keeps_one_agent_for_everything() {
-    let h = Harness::start(CRED_SCRIPT, |_| {}).await;
-    h.wait_log("new mock-1").await;
-    let (_, reply) = h
-        .ask_with(&with_ask(ask_request("whoami"), |_, _, sched, _| {
-            *sched = Some(7)
-        }))
-        .await;
-    assert_eq!(answer(&reply), "auth=oauth dir=agy actor=human");
-    assert_eq!(h.log_count("start"), 1);
-    assert_eq!(h.status().await.automated_agent, None);
+    assert_eq!(oauth_settings["toolPermission"], "request-review");
     h.stop().await;
 }
 
@@ -7266,7 +7022,7 @@ async fn an_automated_request_runs_concurrently_without_replacing_a_persons_runn
       ],
       "default": ["echo"]
     }"##;
-    let h = Harness::start(script, with_proxy).await;
+    let h = Harness::start(script, |_| {}).await;
     h.wait_log("new mock-1").await;
     let (slow_id, mut slow) = h.ask_waiting("slow").await;
     h.wait_log("prompt mock-1 slow").await;
@@ -7276,10 +7032,7 @@ async fn an_automated_request_runs_concurrently_without_replacing_a_persons_runn
             *auto = true;
         }))
         .await;
-    assert_eq!(
-        answer(&reply),
-        "auth=api_key dir=automated/agy actor=automated"
-    );
+    assert_eq!(answer(&reply), "auth=oauth dir=agy actor=human");
 
     // Person's slow thread is still running untouched until explicitly cancelled by id.
     let st = h.status().await;
@@ -7379,7 +7132,6 @@ async fn local_coding_passes_again_however_an_automated_turn_ends() {
       "default": ["echo"]
     }"##;
     let h = Harness::start(script, |c| {
-        with_proxy(c);
         c.threads.max_concurrent = 1;
     })
     .await;
@@ -7452,16 +7204,11 @@ async fn local_coding_passes_again_however_an_automated_turn_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_coding_passes_again_when_the_api_key_agent_cannot_start_or_open_a_session() {
-    // The agent does not start: its key file is gone.
-    let missing = std::env::temp_dir().join(format!(
-        "hc-no-key-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let h = Harness::start(SCRIPT, move |c| {
-        c.automation.auth = AutomationAuth::ApiKey;
-        c.automation.api_key_file = missing;
+async fn local_coding_passes_again_when_the_agent_cannot_start_or_open_a_session() {
+    // The agent cannot start: its command does not exist.
+    let h = Harness::start(SCRIPT, |c| {
+        c.agent.warm_start = false;
+        c.agent.command = vec!["/nonexistent/no-agent-in-this-test".to_string()];
     })
     .await;
     let (_, reply) = h.ask_with(&automated_request("plain")).await;
@@ -7471,7 +7218,10 @@ async fn local_coding_passes_again_when_the_api_key_agent_cannot_start_or_open_a
 
     // The agent starts and refuses every session.
     let script = r#"{"session_error": "Authentication required", "default": ["echo"]}"#;
-    let h = Harness::start(script, with_proxy).await;
+    let h = Harness::start(script, |c| {
+        c.agent.warm_start = false;
+    })
+    .await;
     let (_, reply) = h.ask_with(&automated_request("plain")).await;
     assert!(matches!(reply, Reply::Failed { .. }), "{reply:?}");
     assert_eq!(h.coding_refusal().await, None);
@@ -7481,19 +7231,22 @@ async fn local_coding_passes_again_when_the_api_key_agent_cannot_start_or_open_a
 /// A cancel does not interrupt the start of the agent, so the turn ends, and
 /// stops being in the way, when the start is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_coding_passes_again_after_a_cancel_while_the_api_key_agent_starts() {
+async fn local_coding_passes_again_after_a_cancel_while_the_agent_starts() {
     let script = r##"{
-      "init_gate_with_key": "start-gate",
+      "init_gate": "start-gate",
       "default": ["echo"]
     }"##;
-    let h = Harness::start(script, with_proxy).await;
+    let h = Harness::start(script, |c| {
+        c.agent.warm_start = false;
+    })
+    .await;
     let (id, mut client) = ipc::ask_request(&h.socket, &automated_request("plain"))
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let status = h.status().await;
-        if status.automated_agent == Some(AgentState::Starting) && status.queued_threads == 0 {
+        if status.agent == AgentState::Starting && status.queued_threads == 0 {
             assert!(status.active_threads.iter().all(|t| t.turn_id != id));
             break;
         }
@@ -7517,8 +7270,7 @@ async fn local_coding_passes_again_after_a_cancel_while_the_api_key_agent_starts
     h.stop().await;
 }
 
-/// `[automation] auth = "oauth"`: the one agent runs automated turns too, and
-/// no count of an API-key agent says so.
+/// Automated turns on the single OAuth agent still refuse local coding requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_coding_is_refused_during_an_automated_turn_on_the_shared_agent() {
     let h = Harness::warm().await;
@@ -9457,7 +9209,6 @@ async fn same_as_oauth_with_notifications_keeps_request_review_and_reject_once_r
     .to_string();
 
     let h = Harness::start(&script, |cfg| {
-        cfg.automation.auth = hey_computer::config::AutomationAuth::Oauth;
         cfg.notifications.enabled = true;
     })
     .await;
@@ -14764,7 +14515,7 @@ async fn a_card_has_the_same_tree_wherever_it_is_sent() {
         opens("unblock_nobody", "joined_nobody"),
     ]})
     .to_string();
-    let h = Harness::start(&script, with_proxy).await;
+    let h = Harness::start(&script, |_| {}).await;
     h.wait_log("new mock-1").await;
 
     let job = Request::ScheduleAdd {

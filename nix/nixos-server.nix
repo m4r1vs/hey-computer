@@ -646,7 +646,7 @@ in {
     };
 
     headlessKeyring = {
-      enable = mkEnableOption "boot-unlocked headless `gnome-keyring-daemon` for human OAuth `agy acp` (SEC-8)";
+      enable = mkEnableOption "boot-unlocked headless `gnome-keyring-daemon` for OAuth `agy acp` (SEC-8)";
 
       passwordFile = mkOption {
         type = types.nullOr types.str;

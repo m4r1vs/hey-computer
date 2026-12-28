@@ -43,8 +43,6 @@ nix flake check                           # the gate: every commit passes it
   arguments, desktop and browser context, recall queries and the agent's stderr appear at `debug`
   only. Never, at any level: API keys, tokens, cookies, memory contents, base64 payloads, MCP
   secrets, PTY bytes. `audit_log` holds metadata only.
-- **The OAuth login is for a person's own requests.** Automated work runs on the API-key agent or
-  is refused. Never add a path that falls back to OAuth (Google's terms forbid it).
 - **A trust decision names every `CallerTrust` variant.** No `_ =>` arm, so that a new variant
   fails to compile until each place has decided about it.
 - **The deny list and `NoNewPrivileges` are not boundaries.** Never describe them as one.

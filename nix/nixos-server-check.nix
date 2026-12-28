@@ -125,9 +125,6 @@
         rateLimitPerMin = 20;
       };
       inherit android;
-      settings = {
-        automation.base_url = "http://127.0.0.1:8765";
-      };
     };
   };
 

@@ -1451,10 +1451,6 @@ in {
             desktop = true;
           };
           present.max_chars = 300;
-          # Automated work (scheduled jobs, notification and messenger
-          # enrichment, phone self-chat, distill) on a Gemini API key, here
-          # through a local proxy that holds the key.
-          automation.base_url = "http://127.0.0.1:8765";
         }
       '';
       description = ''
@@ -1465,11 +1461,6 @@ in {
         `present.clipboard` from its own options. The file is checked with the
         package's own binary when it is built, so an unknown key fails the
         build.
-
-        Automated work runs on a second agent signed in with a Gemini API key
-        and is refused until `automation.base_url` (a key-holding proxy) or
-        `automation.api_key_file` is set, or `automation.auth = "oauth"`.
-        Never put the key itself here: this file is in the Nix store.
       '';
     };
 

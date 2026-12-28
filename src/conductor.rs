@@ -7,13 +7,13 @@
 //! transitions (start, restart, idle stop, warm LRU session pool eviction,
 //! queueing, and shutdown) stay serialized inside `Conductor::run`.
 //!
-//! Two conductors run side by side and `Handle` routes by actor: a person's
-//! requests go to the agent signed in with the OAuth login, automated work
-//! (`Actor::Automated`: the scheduler, notification and messenger triage,
-//! phone self-chat, distill, and replies to them) to a second agent with an
-//! API key. Without a configured key automated work fails `Unconfigured`; it
-//! never falls back to the login. The rule is one-way and has to stay so:
-//! Google's terms do not allow the OAuth login for automated use.
+//! One conductor owns the warm OAuth `agy acp` process and serves both a
+//! person's requests (`Actor::Human`, `SessionLane::Main`) and automated work
+//! (`Actor::Automated`, `SessionLane::Automated`: the scheduler, notification
+//! and messenger triage, phone self-chat, distill, and replies to them). `SEC-4`
+//! boundaries are enforced per turn by `LanePolicy`, `thread_turns`, and
+//! `host_auth` so automated and restricted turns never reach `threads`, `hosts`,
+//! or local coding.
 //!
 //! The `select!`s here are `biased` on purpose (completions before inbox and
 //! timers in the run loop; session updates before the prompt response in a
@@ -134,10 +134,8 @@
 //! caller task exists. Each one is in `Shared` by id from the moment it is
 //! registered (`Handle::ask`, and `build_internal_wakeup_ask` for a wakeup)
 //! until it has ended. The counts of queued and running work are not what
-//! decides, because they miss turns: a turn whose agent is still starting is
-//! in none of them, and when the OAuth agent runs automated work as well
-//! (`[automation] auth = "oauth"`) its counts do not tell an automated turn
-//! from a person's.
+//! decides, because they miss turns whose agent is still starting and do not
+//! distinguish an automated turn from a person's.
 //!
 //! Whether a thread turn is automated is in its entry in `thread_turns`. The
 //! mark follows an automated ask in two cases: a turn that takes in an
@@ -146,8 +144,7 @@
 //! person's turn. It does not follow a note that a turn with the mark sends
 //! to another thread (`send_thread_message`): a turn that reads the note
 //! stays what it was, and a turn that the note wakes is registered as what
-//! its thread is. Only a person's turn that carries the mark can send one,
-//! and there is one only where the OAuth agent runs automated work as well.
+//! its thread is. Only a person's turn that carries the mark can send one.
 //!
 //! Whether a person asked for a turn (`AskedByPerson`, `turns.asked_by_person`)
 //! decides what the buttons of its cards do by themselves, and is held more
@@ -184,11 +181,10 @@
 //! that waits until no such turn exists is not stopped by it, and neither is
 //! one whose own `Ask` counts as a person's. For an `Ask` from the socket,
 //! whether it is automated is what its client says
-//! (`protocol::automated_from_env`). Under the API-key agent the client says
-//! so, because that agent's environment does. Under an OAuth agent that runs
-//! automated work as well the environment says `human`, so an ask sent from
-//! within an automated turn is a person's there. The CLI refuses an `ask`
-//! inside an agent turn, and that is a check in the client as well.
+//! (`protocol::automated_from_env`). Under the single OAuth agent the agent's
+//! environment says `human`, while scheduled collector scripts set
+//! `HEY_COMPUTER_SCHEDULE_ID`; the CLI also refuses `ask` inside an agent turn
+//! via `HEY_COMPUTER_AGENT_TURN`.
 //!
 //! A request of `mcp-hosts` from the local socket (`authorize_host_rpc`,
 //! `SEC-4`) runs under a person's thread turn whose agent has a call of that
@@ -273,10 +269,9 @@ use crate::acp::{
     self, CallError, Client as AcpClient, Connection, SessionEvent, SessionSubscription,
 };
 use crate::attachments::{self, LoadedAttachment};
-use crate::config::AutomationRoute;
 use crate::config::{Config, MAX_RESTART_DELAY_SECS, ResolvedProfile, secs};
 use crate::context::{self, ContextProvider, SystemContext};
-use crate::environment::{self, Credential, Paths};
+use crate::environment::{self, Paths};
 use crate::icons::{IconResolver, IconTracker};
 use crate::keyring::{DbusKeyringWatcher, KeyringStatus, KeyringWatcher};
 use crate::mcp::{
@@ -625,16 +620,11 @@ fn is_mock_agent_name(agent: &str) -> bool {
     matches!(agent, "mock-agent" | "sh-mock")
 }
 
-fn expected_remote_mcp_servers(config: &Config, credential: Credential) -> Vec<String> {
+fn expected_remote_mcp_servers(config: &Config) -> Vec<String> {
     config
         .mcp
         .iter()
-        .filter(|(_, s)| {
-            s.enabled
-                && s.command.is_empty()
-                && !s.url.is_empty()
-                && !(credential == Credential::ApiKey && s.oauth.is_some())
-        })
+        .filter(|(_, s)| s.enabled && s.command.is_empty() && !s.url.is_empty())
         .map(|(name, _)| name.clone())
         .collect()
 }
@@ -748,22 +738,6 @@ async fn wait_for_mcp_readiness(
         }
     }
 }
-
-/// Why automated work is refused when `[automation]` names no API key.
-pub const UNCONFIGURED_MESSAGE: &str = "Automated work needs its own API-key agent and is not run \
-    with your Google login: set `[automation] base_url` (a key-holding proxy) or \
-    `api_key_file`, or `auth = \"oauth\"` for an agent whose terms allow it.";
-
-/// The proxy endpoint agy gets for its Cloud Code (OAuth) backend in the
-/// API-key agent: nothing listens there, so no request from that process can
-/// reach Google with the user's login. agy 1.5.13 needs none of it with
-/// `modelProvider = "gemini"` (measured: no request at session/new or prompt).
-const CLOUD_CODE_GUARD: &str = "http://127.0.0.1:9";
-
-/// The key agy gets when `[automation] base_url` points at a proxy that adds
-/// the real one. agy 1.5.13 accepts any non-empty value and sends it as
-/// `x-goog-api-key`, which the proxy replaces.
-const PROXY_PLACEHOLDER_KEY: &str = "hey-computer-proxy";
 
 /// Whether a stored turn was automated work, so a reply to it stays automated.
 fn turn_is_automated(turn: &TurnRecord) -> bool {
@@ -1788,6 +1762,7 @@ struct SharedNeedsAttention {
 /// instant so `status()` and `list_threads()` recompute `elapsed_secs` live on
 /// every read rather than serving a frozen snapshot from the last transition.
 struct SharedActiveThread {
+    actor: Actor,
     summary: ActiveThreadSummary,
     started_at: Instant,
 }
@@ -1827,17 +1802,13 @@ struct Shared {
     /// Active `NeedsAttention` threads keyed by `conversation_id` so `Handle::ask`
     /// with `reply_to` resolves them directly without allocating a competing turn.
     needs_attention: HashMap<u64, SharedNeedsAttention>,
-    /// Active or queued visible thread summaries (OAuth human agent + API-key automated).
-    human_active_threads: Vec<SharedActiveThread>,
-    automated_active_threads: Vec<SharedActiveThread>,
-    human_active_count: usize,
-    automated_active_count: usize,
-    human_queued_threads: usize,
-    automated_queued_threads: usize,
+    /// Active or queued visible thread summaries.
+    active_threads: Vec<SharedActiveThread>,
+    active_count: usize,
+    queued_threads: usize,
     /// Thread asks accepted by `Handle::ask` and still in flight in `inbox`
     /// before `Conductor::run` calls `publish_thread_state`.
-    unaccepted_human_asks: usize,
-    unaccepted_automated_asks: usize,
+    unaccepted_asks: usize,
     /// Active or queued restricted tasks indexed by task id.
     restricted_tasks: HashMap<u64, Arc<CancelToken>>,
     restricted_queued: usize,
@@ -1848,9 +1819,6 @@ struct Shared {
     /// max 1 concurrent callback per orchestrated coding session).
     caller_orchestrated_sessions: HashMap<u64, String>,
     agent: AgentState,
-    /// The API-key agent's state (`[automation]`); `agent` stays the OAuth
-    /// agent's, which keyring handling and the status bar read.
-    automated_agent: AgentState,
     handled: u64,
     /// Optional daemon coding-session manager notified on conductor terminal
     /// aborts (`TurnTimeout`, `DeniedTool`, etc.) to cascade-stop child coding
@@ -1860,60 +1828,28 @@ struct Shared {
     /// tasks there, and a parked turn reads their results from it.
     host_agents: Option<Arc<HostAgentManager>>,
     /// Optional server-side host node registry for `<connected_hosts>` prompt
-    /// injection and cross-device dismissal broadcasts.
+    /// injection and cross-device dismissals.
     node_registry: Option<Arc<crate::server::nodes::NodeRegistry>>,
-    /// Authoritative active turn metadata mirrored from each conductor's
-    /// `self.threads` for synchronous `SEC-4` host RPC authorization.
-    human_host_auth: Vec<ActiveTurnAuth>,
-    automated_host_auth: Vec<ActiveTurnAuth>,
+    /// Authoritative active turn metadata mirrored from `self.threads` for
+    /// synchronous `SEC-4` host RPC authorization.
+    host_auth: Vec<ActiveTurnAuth>,
     /// Shared notifier woken whenever `inflight_hosts_calls` or active host
     /// auth turn tables change, so `Handle::authorize_host_rpc` can bridge
     /// transient MCP-before-ACP IPC ordering races without polling.
     hosts_inflight_notify: Arc<Notify>,
-    /// Total running and `waiting_coding` threads (including hidden) per
-    /// conductor for active-work lockfile maintenance.
-    human_running_all: usize,
-    automated_running_all: usize,
-    human_suspended: usize,
-    automated_suspended: usize,
+    /// Total running and `waiting_coding` threads (including hidden) for
+    /// active-work lockfile maintenance.
+    running_all: usize,
+    suspended: usize,
     /// Optional active-work lockfile (`<runtime_dir>/active-work.lock` or
     /// `<socket_parent>/active-work.lock`) holding the daemon PID while work is active.
     active_work_lock: Option<PathBuf>,
     active_work_lock_held: bool,
-    /// Optional callback invoked when the OAuth agent's [`AgentState`] changes.
+    /// Optional callback invoked when the agent's [`AgentState`] changes.
     on_agent_state_change: Option<Arc<dyn Fn(AgentState) + Send + Sync>>,
 }
 
 static ACTIVE_WORK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn ensure_private_subdir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
-        if !meta.file_type().is_dir() {
-            anyhow::bail!("refusing non-directory at {}", dir.display());
-        }
-    } else {
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
-    }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("setting 0700 permissions on {}", dir.display()))?;
-    Ok(())
-}
-
-/// Create and enforce `0700` permissions on `<state_dir>/automated/runtime` so
-/// automated `agy acp` processes have an isolated `XDG_RUNTIME_DIR` (`SEC-8`).
-fn ensure_automated_runtime_dir(state_dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(state_dir)
-        .with_context(|| format!("creating state_dir {}", state_dir.display()))?;
-    let auto_dir = state_dir.join("automated");
-    ensure_private_subdir(&auto_dir)?;
-    let runtime_dir = auto_dir.join("runtime");
-    ensure_private_subdir(&runtime_dir)?;
-    Ok(runtime_dir)
-}
 
 fn write_active_work_lock(path: &Path) -> std::io::Result<()> {
     use std::io::Write;
@@ -1967,16 +1903,11 @@ fn remove_active_work_lock(path: &Path) {
 
 impl Shared {
     fn has_active_work(&self) -> bool {
-        !self.human_active_threads.is_empty()
-            || !self.automated_active_threads.is_empty()
-            || self.human_running_all > 0
-            || self.automated_running_all > 0
-            || self.human_suspended > 0
-            || self.automated_suspended > 0
-            || self.human_queued_threads > 0
-            || self.automated_queued_threads > 0
-            || self.unaccepted_human_asks > 0
-            || self.unaccepted_automated_asks > 0
+        !self.active_threads.is_empty()
+            || self.running_all > 0
+            || self.suspended > 0
+            || self.queued_threads > 0
+            || self.unaccepted_asks > 0
             || !self.restricted_tasks.is_empty()
             || self.restricted_queued > 0
             || !self.caller_tasks.is_empty()
@@ -2061,7 +1992,7 @@ impl Shared {
     /// request is tied to either. `Waiting` only says that one exists.
     fn sole_human_turn(&self) -> SoleHumanTurn<'_> {
         let (waiting, at_work): (Vec<&ActiveTurnAuth>, Vec<&ActiveTurnAuth>) = self
-            .human_host_auth
+            .host_auth
             .iter()
             .filter(|t| {
                 !t.restricted
@@ -2116,7 +2047,10 @@ impl Shared {
             .thread_turns
             .get(&tid)
             .is_some_and(|entry| entry.actor == Actor::Automated)
-            || self.automated_host_auth.iter().any(|t| t.turn_id == tid)
+            || self
+                .host_auth
+                .iter()
+                .any(|t| t.turn_id == tid && t.actor == Actor::Automated)
         {
             return Err(CodingDenied::on_turn(
                 tid,
@@ -2126,7 +2060,7 @@ impl Shared {
         if let Some(untrusted) = self.untrusted_turn() {
             return Err(untrusted.denial());
         }
-        if let Some(turn) = self.human_host_auth.iter().find(|t| t.turn_id == tid) {
+        if let Some(turn) = self.host_auth.iter().find(|t| t.turn_id == tid) {
             if turn.restricted
                 || turn.is_caller
                 || turn.hidden
@@ -2162,17 +2096,6 @@ impl Shared {
             }
         }
     }
-}
-
-/// Where automated work goes.
-#[derive(Clone)]
-enum AutomatedRoute {
-    /// `[automation] auth = "oauth"`: the OAuth agent's conductor.
-    SameAsOAuth,
-    /// The API-key agent's own conductor.
-    Instance(mpsc::UnboundedSender<Message>),
-    /// No API key configured: refused, never run on the OAuth login.
-    Unconfigured,
 }
 
 /// Grace window for `Handle::authorize_host_rpc` when an eligible interactive
@@ -2406,9 +2329,8 @@ pub struct Handle {
     hosts_inflight_notify: Arc<Notify>,
     /// One permit for each task of `follow_argument_rule`.
     hosts_rule_followers: Arc<Semaphore>,
-    /// The OAuth agent's conductor.
+    /// The conductor's inbox.
     messages: mpsc::UnboundedSender<Message>,
-    automated: AutomatedRoute,
     /// Set at shutdown; interrupts whatever the conductor is waiting on.
     stop: Arc<CancelToken>,
     store: Option<Store>,
@@ -2423,21 +2345,9 @@ impl Handle {
             .unwrap_or(false)
     }
 
-    /// Whether automated work is refused for want of an API-key agent
-    /// (`[automation]`), so callers can skip it instead of queuing a failure.
-    pub fn automation_unconfigured(&self) -> bool {
-        matches!(self.automated, AutomatedRoute::Unconfigured)
-    }
-
-    /// Active compute threads currently running on the agent that serves `actor`.
-    pub fn active_count(&self, actor: Actor) -> usize {
-        let Ok(shared) = self.shared.lock() else {
-            return 0;
-        };
-        match (actor, &self.automated) {
-            (Actor::Automated, AutomatedRoute::Instance(_)) => shared.automated_active_count,
-            _ => shared.human_active_count,
-        }
+    /// Active compute threads currently running on the conductor.
+    pub fn active_count(&self) -> usize {
+        self.shared.lock().map(|s| s.active_count).unwrap_or(0)
     }
 
     /// Validate a requested profile name against the daemon's configuration
@@ -2446,57 +2356,22 @@ impl Handle {
         self.config.resolve_profile(profile).map(|_| ())
     }
 
-    /// The conductor that runs `actor`'s work, or why there is none.
-    fn route(
-        &self,
-        actor: Actor,
-    ) -> std::result::Result<&mpsc::UnboundedSender<Message>, (FailReason, String)> {
-        match (actor, &self.automated) {
-            (Actor::Human, _) | (Actor::Automated, AutomatedRoute::SameAsOAuth) => {
-                Ok(&self.messages)
-            }
-            (Actor::Automated, AutomatedRoute::Instance(tx)) => Ok(tx),
-            (Actor::Automated, AutomatedRoute::Unconfigured) => {
-                Err((FailReason::Unconfigured, UNCONFIGURED_MESSAGE.to_string()))
-            }
-        }
-    }
-
-    /// Send `make()` to every conductor.
-    fn broadcast(&self, make: impl Fn() -> Message) {
-        let _ = self.messages.send(make());
-        if let AutomatedRoute::Instance(tx) = &self.automated {
-            let _ = tx.send(make());
-        }
-    }
-
     /// Wake the conductor loop so newly cancelled queued requests are evicted promptly.
     pub fn wake(&self) {
-        self.broadcast(|| Message::Wake);
+        let _ = self.messages.send(Message::Wake);
     }
 
     /// Reload memory into the agent workspace immediately (or as soon as active
     /// turns drain).
     pub async fn reload_memory(&self) {
-        let mut waiters = Vec::new();
         let (tx, rx) = oneshot::channel();
         if self.messages.send(Message::ReloadMemory(tx)).is_ok() {
-            waiters.push(rx);
-        }
-        if let AutomatedRoute::Instance(auto_tx) = &self.automated {
-            let (tx, rx) = oneshot::channel();
-            if auto_tx.send(Message::ReloadMemory(tx)).is_ok() {
-                waiters.push(rx);
-            }
-        }
-        for rx in waiters {
             let _ = rx.await;
         }
     }
 
     /// Warm-start the OAuth agent immediately (for example, right after a
-    /// headless `agy login` finishes). Strictly targets the OAuth conductor
-    /// and never wakes the automated API-key conductor.
+    /// headless `agy login` finishes).
     pub async fn warm_oauth_agent(&self) {
         let (tx, rx) = oneshot::channel();
         if self.messages.send(Message::WarmStart(Some(tx))).is_ok() {
@@ -2504,8 +2379,8 @@ impl Handle {
         }
     }
 
-    /// Register a callback invoked whenever the OAuth agent's [`AgentState`]
-    /// transitions to a different value (never invoked for the automated agent).
+    /// Register a callback invoked whenever the agent's [`AgentState`]
+    /// transitions to a different value.
     pub fn set_agent_state_callback(&self, callback: Arc<dyn Fn(AgentState) + Send + Sync>) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.on_agent_state_change = Some(callback);
@@ -2549,28 +2424,15 @@ impl Handle {
         &self,
         conversation_id: u64,
     ) -> std::result::Result<(Reply, mpsc::UnboundedReceiver<Reply>), String> {
-        let try_route = async |target: &mpsc::UnboundedSender<Message>| {
-            let (tx, rx) = oneshot::channel();
-            target
-                .send(Message::Attach {
-                    conversation_id,
-                    reply: tx,
-                })
-                .map_err(|_| "Computer stopped.".to_string())?;
-            rx.await
-                .map_err(|_| "Computer dropped the attach reply.".to_string())?
-        };
-        match try_route(&self.messages).await {
-            Ok(res) => Ok(res),
-            Err(err) => {
-                if let AutomatedRoute::Instance(api_tx) = &self.automated
-                    && let Ok(res) = try_route(api_tx).await
-                {
-                    return Ok(res);
-                }
-                Err(err)
-            }
-        }
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::Attach {
+                conversation_id,
+                reply: tx,
+            })
+            .map_err(|_| "Computer stopped.".to_string())?;
+        rx.await
+            .map_err(|_| "Computer dropped the attach reply.".to_string())?
     }
 
     /// Answer an active `NeedsAttention` runtime question (`AnswerQuestion` IPC).
@@ -2805,16 +2667,7 @@ impl Handle {
         token: Arc<CancelToken>,
     ) -> oneshot::Receiver<std::result::Result<bool, (FailReason, String)>> {
         let (tx, rx) = oneshot::channel();
-        // Notification triage is automated work; the keyring only gates it
-        // when it shares the OAuth agent.
-        let target = match self.route(Actor::Automated) {
-            Ok(target) => target,
-            Err(refused) => {
-                let _ = tx.send(Err(refused));
-                return rx;
-            }
-        };
-        if matches!(self.automated, AutomatedRoute::SameAsOAuth) && self.is_locked() {
+        if self.is_locked() {
             let _ = tx.send(Err((
                 FailReason::KeyringLocked,
                 "The login keyring is still locked.".to_string(),
@@ -2822,7 +2675,7 @@ impl Handle {
             return rx;
         }
         if let Err(mpsc::error::SendError(Message::TriageNotification { reply, .. })) =
-            target.send(Message::TriageNotification {
+            self.messages.send(Message::TriageNotification {
                 prompt,
                 token,
                 reply: tx,
@@ -3072,7 +2925,6 @@ impl Handle {
         if effective_restricted {
             actor = Actor::Automated;
         }
-        let target = self.route(actor).cloned();
         let depth_denied = params.depth >= 2;
         let asked_by_person = params.asked_by_person
             && !is_caller
@@ -3090,7 +2942,6 @@ impl Handle {
             && !effective_restricted
             && !params.new
             && let Some(root_cid) = reply_to_root_conv_id
-            && let Ok(target_tx) = &target
         {
             let pending_entry = {
                 let mut shared = self
@@ -3114,7 +2965,8 @@ impl Handle {
                     self.presenter.stop_speech(None);
                 }
                 let (ack_tx, _ack_rx) = oneshot::channel();
-                if target_tx
+                if self
+                    .messages
                     .send(Message::AnswerNeedsAttention {
                         conversation_id: root_cid,
                         expected_turn_id: Some(entry.turn_id),
@@ -3163,7 +3015,7 @@ impl Handle {
                     return Err(CARD_READ_TOO_EARLY.to_string());
                 }
             }
-            if depth_denied || target.is_err() {
+            if depth_denied {
                 shared.next_id += 1;
                 let id = shared.next_id;
                 let cid = reply_to_root_conv_id.unwrap_or(id);
@@ -3210,14 +3062,8 @@ impl Handle {
                 shared.sync_active_work_lock();
                 (id, cid)
             } else {
-                let is_api_auto = actor == Actor::Automated
-                    && matches!(self.automated, AutomatedRoute::Instance(_));
-                let queued_for_actor = if is_api_auto {
-                    shared.automated_queued_threads + shared.unaccepted_automated_asks
-                } else {
-                    shared.human_queued_threads + shared.unaccepted_human_asks
-                };
-                if queued_for_actor >= self.config.threads.max_queued
+                let queued = shared.queued_threads + shared.unaccepted_asks;
+                if queued >= self.config.threads.max_queued
                     && !(params.interrupt && is_reply_to_existing)
                 {
                     return Err(format!(
@@ -3236,11 +3082,7 @@ impl Handle {
                         actor,
                     },
                 );
-                if is_api_auto {
-                    shared.unaccepted_automated_asks += 1;
-                } else {
-                    shared.unaccepted_human_asks += 1;
-                }
+                shared.unaccepted_asks += 1;
                 shared.sync_active_work_lock();
                 (id, cid)
             }
@@ -3442,26 +3284,8 @@ impl Handle {
             );
             return Ok(id);
         }
-        let target = match target {
-            Ok(target) => target,
-            Err((reason, message)) => {
-                tracing::warn!("request {id}: automated work refused: no API-key agent configured");
-                if let Some(store) = &self.store {
-                    store.finish_failed(id, reason, message.clone(), store::unix_timestamp_ms());
-                }
-                deliver(
-                    None,
-                    ask,
-                    Outcome::failed(reason, message),
-                    None,
-                    Vec::new(),
-                    0.0,
-                );
-                return Ok(id);
-            }
-        };
         if let Err(mpsc::error::SendError(Message::Ask(ask))) =
-            target.send(Message::Ask(Box::new(ask)))
+            self.messages.send(Message::Ask(Box::new(ask)))
         {
             let ask = *ask;
             if let Ok(mut shared) = self.shared.lock() {
@@ -3474,15 +3298,7 @@ impl Handle {
                     shared.restricted_queued = shared.restricted_queued.saturating_sub(1);
                 } else {
                     shared.thread_turns.remove(&ask.id);
-                    if ask.actor == Actor::Automated
-                        && matches!(self.automated, AutomatedRoute::Instance(_))
-                    {
-                        shared.unaccepted_automated_asks =
-                            shared.unaccepted_automated_asks.saturating_sub(1);
-                    } else {
-                        shared.unaccepted_human_asks =
-                            shared.unaccepted_human_asks.saturating_sub(1);
-                    }
+                    shared.unaccepted_asks = shared.unaccepted_asks.saturating_sub(1);
                 }
                 shared.sync_active_work_lock();
             }
@@ -3580,9 +3396,9 @@ impl Handle {
     pub fn resolve_unique_running_human_turn(&self) -> Option<u64> {
         let shared = self.shared.lock().ok()?;
         let mut running = shared
-            .human_active_threads
+            .active_threads
             .iter()
-            .filter(|t| t.summary.status == ThreadRunState::Running);
+            .filter(|t| t.actor == Actor::Human && t.summary.status == ThreadRunState::Running);
         let first = running.next()?;
         if running.next().is_none() {
             Some(first.summary.turn_id)
@@ -3642,10 +3458,7 @@ impl Handle {
                 caller_turn_id.is_some_and(|tid| shared.restricted_tasks.contains_key(&tid));
             let is_caller_tid =
                 caller_turn_id.is_some_and(|tid| shared.caller_tasks.contains_key(&tid));
-            let mut turns =
-                Vec::with_capacity(shared.human_host_auth.len() + shared.automated_host_auth.len());
-            turns.extend(shared.human_host_auth.iter().cloned());
-            turns.extend(shared.automated_host_auth.iter().cloned());
+            let turns = shared.host_auth.clone();
             (is_restricted_tid, is_caller_tid, turns)
         };
 
@@ -4212,16 +4025,10 @@ impl Handle {
         let (speak, speaking) = self.presenter.speak_status();
         let speaking_turn_id = self.presenter.active_speech_turn_id();
         let mut active_threads: Vec<ActiveThreadSummary> = shared
-            .human_active_threads
+            .active_threads
             .iter()
             .map(SharedActiveThread::snapshot)
             .collect();
-        active_threads.extend(
-            shared
-                .automated_active_threads
-                .iter()
-                .map(SharedActiveThread::snapshot),
-        );
         active_threads.sort_by_key(|t| (t.conversation_id, t.turn_id));
         let needs_attention_count = active_threads
             .iter()
@@ -4229,13 +4036,8 @@ impl Handle {
             .count();
         Status {
             agent: shared.agent,
-            automated_agent: matches!(self.automated, AutomatedRoute::Instance(_))
-                .then_some(shared.automated_agent),
             active_threads,
-            queued_threads: shared.human_queued_threads
-                + shared.automated_queued_threads
-                + shared.unaccepted_human_asks
-                + shared.unaccepted_automated_asks,
+            queued_threads: shared.queued_threads + shared.unaccepted_asks,
             needs_attention_count,
             handled: shared.handled,
             speak,
@@ -4303,7 +4105,7 @@ impl Handle {
         if let Ok(mut shared) = self.shared.lock() {
             shared.clear_active_work_lock();
         }
-        self.broadcast(|| Message::Shutdown);
+        let _ = self.messages.send(Message::Shutdown);
     }
 }
 
@@ -4420,38 +4222,29 @@ pub fn spawn_with_full_deps(
         thread_turns: HashMap::new(),
         cancelled_convs: HashSet::new(),
         needs_attention: HashMap::new(),
-        human_active_threads: Vec::new(),
-        automated_active_threads: Vec::new(),
-        human_active_count: 0,
-        automated_active_count: 0,
-        human_queued_threads: 0,
-        automated_queued_threads: 0,
-        unaccepted_human_asks: 0,
-        unaccepted_automated_asks: 0,
+        active_threads: Vec::new(),
+        active_count: 0,
+        queued_threads: 0,
+        unaccepted_asks: 0,
         restricted_tasks: HashMap::new(),
         restricted_queued: 0,
         caller_tasks: HashMap::new(),
         caller_queued: 0,
         caller_orchestrated_sessions: HashMap::new(),
         agent: AgentState::Down,
-        automated_agent: AgentState::Down,
         handled: 0,
         coding_manager: None,
         host_agents: None,
         node_registry: None,
-        human_host_auth: Vec::new(),
-        automated_host_auth: Vec::new(),
+        host_auth: Vec::new(),
         hosts_inflight_notify: Arc::clone(&hosts_inflight_notify),
-        human_running_all: 0,
-        automated_running_all: 0,
-        human_suspended: 0,
-        automated_suspended: 0,
+        running_all: 0,
+        suspended: 0,
         active_work_lock,
         active_work_lock_held: false,
         on_agent_state_change: None,
     }));
     let stop = Arc::new(CancelToken::default());
-    let route = config.automation_route();
     let deps = ConductorDeps {
         presenter: Arc::clone(&presenter),
         context,
@@ -4463,56 +4256,8 @@ pub fn spawn_with_full_deps(
         shared: Arc::clone(&shared),
         stop: Arc::clone(&stop),
     };
-    let (oauth, messages) = Conductor::new(
-        Credential::OAuth,
-        route == AutomationRoute::SameAsOAuth,
-        Arc::clone(&config),
-        &deps,
-    );
-    let (automated, task) = if route == AutomationRoute::ApiKey {
-        let (api, api_tx) = Conductor::new(
-            Credential::ApiKey,
-            true,
-            Arc::new(config.automated_config()),
-            &deps,
-        );
-        let stop = Arc::clone(&stop);
-        let task = tokio::spawn(async move {
-            let mut oauth = tokio::spawn(oauth.run());
-            let mut api = tokio::spawn(api.run());
-            let (first, other) = tokio::select! {
-                ended = &mut oauth => (ended, api),
-                ended = &mut api => (ended, oauth),
-            };
-            if stop.reason().is_some() {
-                // Shutting down: the other one stops its agent as well.
-                let _ = other.await;
-            } else {
-                // One died on its own: end both, so the daemon exits and is
-                // restarted rather than answering half its requests.
-                other.abort();
-            }
-            if let Err(e) = first
-                && e.is_panic()
-            {
-                std::panic::resume_unwind(e.into_panic());
-            }
-        });
-        (AutomatedRoute::Instance(api_tx), task)
-    } else {
-        let automated = if route == AutomationRoute::SameAsOAuth {
-            AutomatedRoute::SameAsOAuth
-        } else {
-            AutomatedRoute::Unconfigured
-        };
-        (automated, tokio::spawn(oauth.run()))
-    };
-    if route == AutomationRoute::Unconfigured {
-        tracing::warn!(
-            "no API key for automated work ([automation]); scheduled jobs, notification \
-             enrichment, phone self-chat and distill are refused"
-        );
-    }
+    let (conductor, messages) = Conductor::new(Arc::clone(&config), &deps);
+    let task = tokio::spawn(conductor.run());
     (
         Handle {
             config,
@@ -4522,7 +4267,6 @@ pub fn spawn_with_full_deps(
             hosts_inflight_notify,
             hosts_rule_followers: Arc::new(Semaphore::new(HOSTS_RULE_FOLLOWERS)),
             messages,
-            automated,
             stop,
             store,
         },
@@ -4530,7 +4274,7 @@ pub fn spawn_with_full_deps(
     )
 }
 
-/// What every conductor shares.
+/// What the conductor owns from `spawn`.
 struct ConductorDeps {
     presenter: Arc<dyn Presenter>,
     context: Arc<dyn ContextProvider>,
@@ -4544,12 +4288,7 @@ struct ConductorDeps {
 }
 
 impl Conductor {
-    fn new(
-        credential: Credential,
-        serves_restricted: bool,
-        config: Arc<Config>,
-        deps: &ConductorDeps,
-    ) -> (Self, mpsc::UnboundedSender<Message>) {
+    fn new(config: Arc<Config>, deps: &ConductorDeps) -> (Self, mpsc::UnboundedSender<Message>) {
         let (messages, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let mut known_mcp_servers: Vec<String> = config.mcp.keys().cloned().collect();
@@ -4562,14 +4301,12 @@ impl Conductor {
                 known_mcp_servers.push(internal.to_string());
             }
         }
-        let always_proceed = environment::uses_always_proceed(&config, credential);
+        let always_proceed = environment::uses_always_proceed(&config);
         let conductor = Self {
-            credential,
-            serves_restricted,
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
-                    .with_allow_threads(credential != Credential::ApiKey)
-                    .with_allow_hosts(credential != Credential::ApiKey)
+                    .with_allow_threads(true)
+                    .with_allow_hosts(true)
                     .with_known_mcp_servers(known_mcp_servers)
                     .with_always_proceed(always_proceed),
             ),
@@ -4624,6 +4361,7 @@ struct SpareSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionLane {
     Main,
+    Automated,
     Caller,
     RoutingTriage,
     RestrictedTriage,
@@ -4753,11 +4491,6 @@ impl Drop for TurnAsk {
 }
 
 struct Conductor {
-    /// Which agent this conductor runs: the OAuth login or the API-key agent.
-    credential: Credential,
-    /// Whether notification triage and enrichment come here, so this agent
-    /// keeps a spare restricted session.
-    serves_restricted: bool,
     config: Arc<Config>,
     presenter: Arc<dyn Presenter>,
     context: Arc<dyn ContextProvider>,
@@ -5232,19 +4965,17 @@ impl Conductor {
                         let _ = reply.send(());
                     }
                     Some(Message::WarmStart(reply)) => {
-                        if self.credential == Credential::OAuth {
-                            self.failures = 0;
-                            self.restart_at = None;
-                            if self.live.is_none() {
-                                let ready = tokio::select! {
-                                    ready = self.ensure_keyring_ready() => ready,
-                                    _ = stop.cancelled() => false,
-                                };
-                                if ready && stop.reason().is_none() {
-                                    tokio::select! {
-                                        () = self.start_warm() => {}
-                                        _ = stop.cancelled() => {}
-                                    }
+                        self.failures = 0;
+                        self.restart_at = None;
+                        if self.live.is_none() {
+                            let ready = tokio::select! {
+                                ready = self.ensure_keyring_ready() => ready,
+                                _ = stop.cancelled() => false,
+                            };
+                            if ready && stop.reason().is_none() {
+                                tokio::select! {
+                                    () = self.start_warm() => {}
+                                    _ = stop.cancelled() => {}
                                 }
                             }
                         }
@@ -5800,15 +5531,7 @@ impl Conductor {
             return;
         }
         if let Ok(mut shared) = self.shared.lock() {
-            match self.credential {
-                Credential::OAuth => {
-                    shared.unaccepted_human_asks = shared.unaccepted_human_asks.saturating_sub(1);
-                }
-                Credential::ApiKey => {
-                    shared.unaccepted_automated_asks =
-                        shared.unaccepted_automated_asks.saturating_sub(1);
-                }
-            }
+            shared.unaccepted_asks = shared.unaccepted_asks.saturating_sub(1);
         }
     }
 
@@ -6856,14 +6579,8 @@ impl Conductor {
             Arc::new(
                 self.policy
                     .with_mcp_servers(Some(resolved.mcp_servers.clone()))
-                    .with_allow_threads(
-                        ask.actor == Actor::Human && self.credential != Credential::ApiKey,
-                    )
-                    .with_allow_hosts(
-                        !ask.hidden
-                            && ask.actor == Actor::Human
-                            && self.credential != Credential::ApiKey,
-                    ),
+                    .with_allow_threads(ask.actor == Actor::Human)
+                    .with_allow_hosts(!ask.hidden && ask.actor == Actor::Human),
             )
         };
 
@@ -6931,8 +6648,9 @@ impl Conductor {
                 .shared
                 .lock()
                 .map(|s| {
-                    s.human_active_threads
+                    s.active_threads
                         .iter()
+                        .filter(|t| t.actor == Actor::Human)
                         .map(SharedActiveThread::snapshot)
                         .collect()
                 })
@@ -8387,7 +8105,6 @@ impl Conductor {
             tracing::warn!("rehome_turn_wait({old_id} -> {target_cid}) failed: {e:#}");
         }
 
-        let rehomed_actor = self.registered_actor(target_actor);
         if let Ok(mut shared) = self.shared.lock() {
             if let Some(entry) = shared.thread_turns.get_mut(&old_id) {
                 entry.conv_id = target_cid;
@@ -8395,7 +8112,7 @@ impl Conductor {
                 // refusal that only ever adds: a turn that began as automated
                 // work does not stop being it by moving.
                 if entry.actor != Actor::Automated {
-                    entry.actor = rehomed_actor;
+                    entry.actor = target_actor;
                 }
             }
             if let Some(meta) = shared.turn_meta.get_mut(&old_id) {
@@ -8447,25 +8164,13 @@ impl Conductor {
         self.enqueue_thread_ask(ask).await;
     }
 
-    /// The actor a thread turn of this conductor is registered with for the
-    /// coding refusal (`ThreadTurnEntry::actor`). Everything the API-key agent
-    /// runs is automated work, whatever the ask says, as it is in
-    /// `publish_thread_state`.
-    fn registered_actor(&self, actor: Actor) -> Actor {
-        match self.credential {
-            Credential::ApiKey => Actor::Automated,
-            Credential::OAuth => actor,
-        }
-    }
-
     fn build_internal_wakeup_ask(&self, conv_id: u64, text: String, thread_hop: u8) -> Option<Ask> {
         // The ask below is built as a person's. Registered is what the thread
         // is: a wakeup of an automated thread is automated work.
-        let registered_actor = self.registered_actor(
-            self.threads
-                .get(&conv_id)
-                .map_or(Actor::Human, |thread| thread.actor),
-        );
+        let registered_actor = self
+            .threads
+            .get(&conv_id)
+            .map_or(Actor::Human, |thread| thread.actor);
         let mut shared = self.shared.lock().ok()?;
         shared.next_id += 1;
         let id = shared.next_id;
@@ -8993,7 +8698,7 @@ impl Conductor {
         if self.live.is_none()
             && self.stop.reason().is_none()
             && let Ok(paths) =
-                environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
+                environment::prepare_with_socket(&self.config, self.socket.as_deref())
         {
             self.paths = Some(paths);
         }
@@ -9135,23 +8840,13 @@ impl Conductor {
     }
 
     fn set_agent(&self, state: AgentState) {
-        let on_change = self
-            .shared
-            .lock()
-            .ok()
-            .and_then(|mut shared| match self.credential {
-                Credential::OAuth => {
-                    if shared.agent == state {
-                        return None;
-                    }
-                    shared.agent = state;
-                    shared.on_agent_state_change.clone()
-                }
-                Credential::ApiKey => {
-                    shared.automated_agent = state;
-                    None
-                }
-            });
+        let on_change = self.shared.lock().ok().and_then(|mut shared| {
+            if shared.agent == state {
+                return None;
+            }
+            shared.agent = state;
+            shared.on_agent_state_change.clone()
+        });
         if let Some(callback) = on_change {
             callback(state);
         }
@@ -9173,9 +8868,7 @@ impl Conductor {
                         Lane::Restricted
                     } else if running.is_caller {
                         Lane::Caller
-                    } else if running.actor == Actor::Automated
-                        || self.credential == Credential::ApiKey
-                    {
+                    } else if running.actor == Actor::Automated {
                         Lane::Automated
                     } else {
                         Lane::Thread
@@ -9210,6 +8903,7 @@ impl Conductor {
                     .filter(|i| matches!(i, QueuedItem::UserFollowUp(_)))
                     .count();
                 summaries.push(SharedActiveThread {
+                    actor: running.actor,
                     summary: ActiveThreadSummary {
                         conversation_id: thread.conversation_id,
                         turn_id: running.turn_id,
@@ -9252,6 +8946,7 @@ impl Conductor {
                     .filter(|i| matches!(i, QueuedItem::UserFollowUp(_)))
                     .count();
                 summaries.push(SharedActiveThread {
+                    actor: suspended.ask.actor,
                     summary: ActiveThreadSummary {
                         conversation_id: thread.conversation_id,
                         turn_id: suspended.ask.id,
@@ -9283,6 +8978,7 @@ impl Conductor {
                 })
                 .unwrap_or(0);
             summaries.push(SharedActiveThread {
+                actor: ask.actor,
                 summary: ActiveThreadSummary {
                     conversation_id: ask.conversation_id,
                     turn_id: ask.id,
@@ -9324,24 +9020,12 @@ impl Conductor {
             .count();
 
         let notify = if let Ok(mut shared) = self.shared.lock() {
-            match self.credential {
-                Credential::OAuth => {
-                    shared.human_active_count = active_compute;
-                    shared.human_queued_threads = queued;
-                    shared.human_active_threads = summaries;
-                    shared.human_host_auth = host_auth;
-                    shared.human_running_all = running_all;
-                    shared.human_suspended = suspended_all;
-                }
-                Credential::ApiKey => {
-                    shared.automated_active_count = active_compute;
-                    shared.automated_queued_threads = queued;
-                    shared.automated_active_threads = summaries;
-                    shared.automated_host_auth = host_auth;
-                    shared.automated_running_all = running_all;
-                    shared.automated_suspended = suspended_all;
-                }
-            }
+            shared.active_count = active_compute;
+            shared.queued_threads = queued;
+            shared.active_threads = summaries;
+            shared.host_auth = host_auth;
+            shared.running_all = running_all;
+            shared.suspended = suspended_all;
             shared.sync_active_work_lock();
             Some(Arc::clone(&shared.hosts_inflight_notify))
         } else {
@@ -9964,8 +9648,9 @@ impl Conductor {
             .shared
             .lock()
             .map(|s| {
-                s.human_active_threads
+                s.active_threads
                     .iter()
+                    .filter(|t| t.actor == Actor::Human)
                     .map(SharedActiveThread::snapshot)
                     .collect()
             })
@@ -10988,12 +10673,6 @@ impl Conductor {
         cancel_rx: oneshot::Receiver<()>,
         reply: oneshot::Sender<std::result::Result<PhoneTaskRunResult, String>>,
     ) {
-        if self.credential != Credential::OAuth {
-            let _ = reply.send(Err(
-                "phone_task is only available on the interactive human agent (SEC-4)".to_string(),
-            ));
-            return;
-        }
         let parent = self
             .threads
             .get(&spec.auth.conversation_id)
@@ -11122,7 +10801,7 @@ impl Conductor {
         };
         let client = live.conn.client();
         let sub = client.subscribe(&session);
-        let always_proceed = environment::uses_always_proceed(&self.config, self.credential);
+        let always_proceed = environment::uses_always_proceed(&self.config);
         let artifacts_dir = self.paths.as_ref().map(|p| p.artifacts.clone());
         let agent_dir = self.paths.as_ref().map(|p| p.agent_dir.clone());
         let policy = LanePolicy::phone_agent(artifacts_dir, agent_dir, always_proceed);
@@ -11780,7 +11459,7 @@ impl Conductor {
     }
 
     async fn warm_spare_restricted(&mut self) {
-        if !self.serves_restricted || !self.config.notifications.enabled || self.keyring_locked {
+        if !self.config.notifications.enabled || self.keyring_locked {
             return;
         }
         let Some(triage_prof) = self.config.notifications.triage_profile.clone() else {
@@ -12016,19 +11695,13 @@ impl Conductor {
 
     async fn spawn_agent(&mut self) -> Result<()> {
         let started = Instant::now();
-        let paths = environment::prepare_for(&self.config, self.credential, self.socket.as_deref())
+        let paths = environment::prepare_with_socket(&self.config, self.socket.as_deref())
             .context("preparing the agent's directory")?;
         // The agent is not running, so nothing it has open is deleted.
         environment::prune_history(&paths.agent_dir, self.config.agent.history_days);
         environment::prune_artifacts(&paths.artifacts, self.config.agent.history_days);
-        let mut argv = paths.agent_command(&self.config);
-        let env = self.agent_env()?;
-        if self.credential == Credential::ApiKey {
-            argv.extend([
-                "--cloud_code_endpoint".to_string(),
-                CLOUD_CODE_GUARD.to_string(),
-            ]);
-        }
+        let argv = paths.agent_command(&self.config);
+        let env = self.agent_env();
         let spawn_wall = std::time::SystemTime::now();
         let (conn, mut exited) =
             Connection::spawn_with_env(&argv, &paths.session_workspace, &paths.state_dir, &env)?;
@@ -12071,7 +11744,7 @@ impl Conductor {
             .pointer("/agentInfo/version")
             .and_then(Value::as_str)
             .unwrap_or("?");
-        let expected_remote_mcp = expected_remote_mcp_servers(&self.config, self.credential);
+        let expected_remote_mcp = expected_remote_mcp_servers(&self.config);
         if !expected_remote_mcp.is_empty() && !is_mock_agent_name(agent) {
             let mcp_dir = paths.agent_dir.join("antigravity-cli/mcp");
             let readiness = wait_for_mcp_readiness(
@@ -12127,15 +11800,12 @@ impl Conductor {
         Ok(())
     }
 
-    /// The environment that signs this agent in: the OAuth agent never sees an
-    /// API key or endpoint, whatever the daemon inherited; the API-key agent
-    /// gets the configured endpoint and the key (or the proxy's placeholder).
-    fn agent_env(&self) -> Result<acp::AgentEnv> {
+    /// The environment for the OAuth agent: ambient API-key variables are
+    /// always stripped (`SEC-8`) so stray shell/direnv exports cannot override
+    /// the OAuth subscription.
+    fn agent_env(&self) -> acp::AgentEnv {
         let mut env = acp::AgentEnv {
-            set: vec![(
-                ACTOR_ENV,
-                actor_env_value(self.credential.actor()).to_string(),
-            )],
+            set: vec![(ACTOR_ENV, actor_env_value(Actor::Human).to_string())],
             remove: acp::API_KEY_ENV.to_vec(),
         };
         if self.config.messenger.enabled
@@ -12146,42 +11816,7 @@ impl Conductor {
                 socket.to_string_lossy().into_owned(),
             ));
         }
-        if self.credential == Credential::ApiKey {
-            // SEC-8: strip desktop/headless D-Bus & Secret Service variables and
-            // isolate XDG_RUNTIME_DIR so automated `agy acp` cannot reach the
-            // human OAuth keyring on the server.
-            env.remove.push("DBUS_SESSION_BUS_ADDRESS");
-            env.remove.push("GNOME_KEYRING_CONTROL");
-            let state_dir = match &self.state_dir {
-                Some(sd) => sd.clone(),
-                None => self
-                    .config
-                    .state_dir()
-                    .context("resolving state_dir for automated runtime dir")?,
-            };
-            let runtime_dir = ensure_automated_runtime_dir(&state_dir)?;
-            env.set.push((
-                "XDG_RUNTIME_DIR",
-                runtime_dir.to_string_lossy().into_owned(),
-            ));
-
-            let automation = &self.config.automation;
-            let key = if automation.api_key_file.as_os_str().is_empty() {
-                PROXY_PLACEHOLDER_KEY.to_string()
-            } else {
-                crate::mcp::read_secret_file(&automation.api_key_file)
-                    .context("reading automation.api_key_file")?
-            };
-            if key.is_empty() {
-                anyhow::bail!("automation.api_key_file is empty");
-            }
-            env.set.push(("GEMINI_API_KEY", key));
-            if !automation.base_url.is_empty() {
-                env.set
-                    .push(("GOOGLE_GEMINI_BASE_URL", automation.base_url.clone()));
-            }
-        }
-        Ok(env)
+        env
     }
 
     async fn stop_agent(&mut self) {
@@ -12459,13 +12094,19 @@ impl Conductor {
             );
         }
 
-        let spare_matches = self
-            .live
-            .as_ref()
-            .and_then(|live| live.spare.as_ref())
-            .is_some_and(|spare| {
-                spare.model == resolved.model && spare.thought_level == resolved.thought_level
-            });
+        let session_lane = if ask.actor == Actor::Automated {
+            SessionLane::Automated
+        } else {
+            SessionLane::Main
+        };
+        let spare_matches = session_lane == SessionLane::Main
+            && self
+                .live
+                .as_ref()
+                .and_then(|live| live.spare.as_ref())
+                .is_some_and(|spare| {
+                    spare.model == resolved.model && spare.thought_level == resolved.thought_level
+                });
         let session = if spare_matches {
             self.live
                 .as_mut()
@@ -12473,7 +12114,7 @@ impl Conductor {
                 .expect("checked above")
                 .session
         } else {
-            self.new_session(&resolved, self.policy.allow_mcp).await?
+            self.new_session_for_lane(&resolved, session_lane).await?
         };
         tracing::info!(
             "opened {} session {} for thread #{}",
@@ -12486,20 +12127,6 @@ impl Conductor {
             cid
         );
         Ok((session, resolved, seeded, false))
-    }
-
-    /// Fallback model for the API-key automation agent when the requested
-    /// model is rejected by `session/set_config_option` (e.g. an OAuth-only
-    /// model not yet listed in agy's API-key model catalog).
-    fn automation_fallback_model(&self, failed_model: &str) -> Option<String> {
-        if self.credential != Credential::ApiKey {
-            return None;
-        }
-        let fallback = self.config.automation.fallback_model.trim();
-        if fallback.is_empty() || fallback == failed_model {
-            return None;
-        }
-        Some(fallback.to_string())
     }
 
     #[allow(clippy::result_large_err)]
@@ -12562,45 +12189,6 @@ impl Conductor {
                             .call_failed("session/set_config_option", CallError::Rpc(e))
                             .await);
                     }
-                    if key == "model"
-                        && let Some(fallback) = self.automation_fallback_model(&value)
-                    {
-                        let retry = live
-                            .conn
-                            .call(
-                                "session/set_config_option",
-                                json!({"sessionId": session, "configId": "model", "value": fallback}),
-                                CONFIG_TIMEOUT,
-                            )
-                            .await;
-                        match retry {
-                            Ok(_) => {
-                                tracing::info!(
-                                    "mid-session switch to {value} unavailable on automated agent ({e}); fell back to {fallback}"
-                                );
-                                continue;
-                            }
-                            Err(CallError::Rpc(e2)) => {
-                                if is_auth_required(&e2) {
-                                    return Err(self
-                                        .call_failed(
-                                            "session/set_config_option",
-                                            CallError::Rpc(e2),
-                                        )
-                                        .await);
-                                }
-                                tracing::warn!(
-                                    "cannot switch model to {value} ({e}) or fallback {fallback} mid-session: {e2}"
-                                );
-                                return Ok(false);
-                            }
-                            Err(other) => {
-                                return Err(self
-                                    .call_failed("session/set_config_option", other)
-                                    .await);
-                            }
-                        }
-                    }
                     tracing::warn!("cannot switch {key} to {value} mid-session: {e}");
                     return Ok(false);
                 }
@@ -12650,6 +12238,7 @@ impl Conductor {
         let params = if live.supports_system_prompt_append {
             let append = match lane {
                 SessionLane::Main => &paths.lane_instructions.main,
+                SessionLane::Automated => &paths.lane_instructions.automated,
                 SessionLane::Caller => &paths.lane_instructions.caller,
                 SessionLane::RoutingTriage => &paths.lane_instructions.triage,
                 SessionLane::RestrictedTriage => &paths.lane_instructions.restricted,
@@ -12670,6 +12259,7 @@ impl Conductor {
         } else {
             let legacy_cwd = match lane {
                 SessionLane::Main => &paths.workspace,
+                SessionLane::Automated => &paths.automated_workspace,
                 SessionLane::Caller => &paths.caller_workspace,
                 SessionLane::RoutingTriage => &paths.triage_workspace,
                 SessionLane::RestrictedTriage => &paths.restricted_workspace,
@@ -12726,40 +12316,9 @@ impl Conductor {
                 )
                 .await;
             if let Err(e) = set {
-                let fallback = if key == "model"
-                    && matches!(e, CallError::Rpc(ref rpc) if !is_auth_required(rpc))
-                {
-                    self.automation_fallback_model(&value)
-                } else {
-                    None
-                };
-                if let Some(fallback) = fallback {
-                    let retry = live
-                        .conn
-                        .call(
-                            "session/set_config_option",
-                            json!({"sessionId": session, "configId": "model", "value": fallback}),
-                            CONFIG_TIMEOUT,
-                        )
-                        .await;
-                    match retry {
-                        Ok(_) => {
-                            tracing::info!(
-                                "model {value} unavailable on automated agent ({e}); fell back to {fallback}"
-                            );
-                        }
-                        Err(e2) => {
-                            tracing::warn!(
-                                "cannot set model to {value} ({e}) or fallback {fallback}: {e2}"
-                            );
-                            model_set_failed = true;
-                        }
-                    }
-                } else {
-                    tracing::warn!("cannot set {key} to {value}: {e}");
-                    if key == "model" {
-                        model_set_failed = true;
-                    }
+                tracing::warn!("cannot set {key} to {value}: {e}");
+                if key == "model" {
+                    model_set_failed = true;
                 }
             }
         }
@@ -16707,32 +16266,24 @@ mod tests {
             thread_turns: HashMap::new(),
             cancelled_convs: HashSet::new(),
             needs_attention: HashMap::new(),
-            human_active_threads: Vec::new(),
-            automated_active_threads: Vec::new(),
-            human_active_count: 0,
-            automated_active_count: 0,
-            human_queued_threads: 0,
-            automated_queued_threads: 0,
-            unaccepted_human_asks: 0,
-            unaccepted_automated_asks: 0,
+            active_threads: Vec::new(),
+            active_count: 0,
+            queued_threads: 0,
+            unaccepted_asks: 0,
             restricted_tasks: HashMap::new(),
             restricted_queued: 0,
             caller_tasks: HashMap::new(),
             caller_queued: 0,
             caller_orchestrated_sessions: HashMap::new(),
             agent: AgentState::Down,
-            automated_agent: AgentState::Down,
             handled: 0,
             coding_manager: None,
             host_agents: None,
             node_registry: None,
-            human_host_auth: Vec::new(),
-            automated_host_auth: Vec::new(),
+            host_auth: Vec::new(),
             hosts_inflight_notify: Arc::new(Notify::new()),
-            human_running_all: 0,
-            automated_running_all: 0,
-            human_suspended: 0,
-            automated_suspended: 0,
+            running_all: 0,
+            suspended: 0,
             active_work_lock: None,
             active_work_lock_held: false,
             on_agent_state_change: None,
@@ -16740,8 +16291,6 @@ mod tests {
         let (tx, inbox) = mpsc::unbounded_channel();
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         let conductor = Conductor {
-            credential: Credential::OAuth,
-            serves_restricted: true,
             policy: Arc::new(
                 LanePolicy::standard(&config.permissions.deny)
                     .with_allow_threads(true)
@@ -16945,7 +16494,6 @@ mod tests {
             hosts_inflight_notify,
             hosts_rule_followers: Arc::new(Semaphore::new(HOSTS_RULE_FOLLOWERS)),
             messages: tx,
-            automated: AutomatedRoute::SameAsOAuth,
             stop: Arc::clone(&conductor.stop),
             store: None,
         };
@@ -17028,7 +16576,7 @@ mod tests {
         ));
         let shared = conductor.shared.lock().unwrap();
         assert_eq!(shared.restricted_queued, 0);
-        assert_eq!(shared.human_queued_threads, 1);
+        assert_eq!(shared.queued_threads, 1);
         assert!(shared.thread_turns.contains_key(&th_id));
         assert!(!shared.restricted_tasks.contains_key(&r1_id));
         assert!(!shared.restricted_tasks.contains_key(&r2_id));
@@ -17129,7 +16677,6 @@ done
             hold_flag.to_string_lossy().into_owned(),
             in_flight_flag.to_string_lossy().into_owned(),
         ];
-        cfg.automation.auth = crate::config::AutomationAuth::Oauth;
         cfg.threads.warm_sessions = 1;
         cfg.context.time = true;
         cfg.context.desktop = true;
@@ -17512,11 +17059,11 @@ done
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(t1_up.exists());
-        assert_eq!(handle.active_count(Actor::Human), 1);
+        assert_eq!(handle.active_count(), 1);
 
         // Bare `cancel(None)` never cancels running threads!
         assert_eq!(handle.cancel(None, FailReason::Cancelled), None);
-        assert_eq!(handle.active_count(Actor::Human), 1);
+        assert_eq!(handle.active_count(), 1);
         assert_eq!(handle.control_speak(SpeakAction::Stop), (false, false));
 
         // Submit T2 while `max_concurrent = 1`: T2 queues cleanly without superseding T1.
@@ -17552,7 +17099,7 @@ done
                 .is_ok(),
             "T2 must run immediately once T1 enters NeedsAttention (id={t2})"
         );
-        assert_eq!(handle.active_count(Actor::Human), 0);
+        assert_eq!(handle.active_count(), 0);
         assert_eq!(handle.status().needs_attention_count, 1);
 
         // Answering via `reply_to` resolves the pending question cleanly
@@ -19839,70 +19386,34 @@ done
     }
 
     #[test]
-    fn api_key_agent_env_strips_dbus_and_isolates_xdg_runtime_dir_sec8() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn agent_env_strips_api_keys_preserves_dbus_and_passes_bridge_socket() {
         let dir = std::env::temp_dir().join(format!("hc-sec8-agent-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut cfg = Config {
+        let cfg = Config {
             state_dir: dir.clone(),
             ..Config::default()
         };
-        cfg.automation.base_url = "http://127.0.0.1:8765".to_string();
 
-        // Automated (ApiKey) conductor must strip D-Bus/keyring vars and isolate XDG_RUNTIME_DIR.
-        let (mut api_cond, _tx1) = make_test_conductor(cfg.clone());
-        api_cond.credential = Credential::ApiKey;
-        api_cond.state_dir = Some(dir.clone());
-        let api_env = api_cond.agent_env().expect("api_key agent_env");
-
-        assert!(
-            api_env.remove.contains(&"DBUS_SESSION_BUS_ADDRESS"),
-            "SEC-8: DBUS_SESSION_BUS_ADDRESS must be stripped for Credential::ApiKey"
-        );
-        assert!(
-            api_env.remove.contains(&"GNOME_KEYRING_CONTROL"),
-            "SEC-8: GNOME_KEYRING_CONTROL must be stripped for Credential::ApiKey"
-        );
-        let expected_runtime = dir.join("automated").join("runtime");
-        let xdg_runtime = api_env
-            .set
-            .iter()
-            .find(|(k, _)| *k == "XDG_RUNTIME_DIR")
-            .map(|(_, v)| v.as_str());
-        assert_eq!(xdg_runtime, Some(expected_runtime.to_str().unwrap()));
-        let rt_meta = std::fs::symlink_metadata(&expected_runtime).expect("runtime dir created");
-        assert!(rt_meta.file_type().is_dir());
-        assert_eq!(rt_meta.permissions().mode() & 0o777, 0o700);
-
-        // Human (OAuth) conductor must preserve D-Bus/keyring access and XDG_RUNTIME_DIR.
-        let (oauth_cond, _tx2) = make_test_conductor(cfg.clone());
-        let oauth_env = oauth_cond.agent_env().expect("oauth agent_env");
+        // OAuth conductor must strip ambient API-key vars while preserving D-Bus/keyring access.
+        let (oauth_cond, _tx1) = make_test_conductor(cfg.clone());
+        let oauth_env = oauth_cond.agent_env();
+        for key in acp::API_KEY_ENV {
+            assert!(
+                oauth_env.remove.contains(key),
+                "SEC-8: {key} must be stripped from agent env"
+            );
+        }
         assert!(!oauth_env.remove.contains(&"DBUS_SESSION_BUS_ADDRESS"));
         assert!(!oauth_env.remove.contains(&"GNOME_KEYRING_CONTROL"));
         assert!(!oauth_env.set.iter().any(|(k, _)| *k == "XDG_RUNTIME_DIR"));
 
-        // When `[messenger].enabled = true`, both OAuth and isolated ApiKey agents
-        // receive `HEY_COMPUTER_BRIDGE_SOCKET` so `hey-computer-bridge` CLI calls
-        // reach the configured socket even when `XDG_RUNTIME_DIR` is overridden.
+        // When `[messenger].enabled = true`, the agent receives `HEY_COMPUTER_BRIDGE_SOCKET`.
         let mut bridge_cfg = cfg;
         bridge_cfg.messenger.enabled = true;
         bridge_cfg.messenger.socket = PathBuf::from("/run/hey-computer/bridge.sock");
-        let (mut bridge_api, _tx3) = make_test_conductor(bridge_cfg.clone());
-        bridge_api.credential = Credential::ApiKey;
-        bridge_api.state_dir = Some(dir.clone());
-        let bridge_api_env = bridge_api.agent_env().expect("bridge api_key agent_env");
-        assert_eq!(
-            bridge_api_env
-                .set
-                .iter()
-                .find(|(k, _)| *k == "HEY_COMPUTER_BRIDGE_SOCKET")
-                .map(|(_, v)| v.as_str()),
-            Some("/run/hey-computer/bridge.sock")
-        );
-        let (bridge_oauth, _tx4) = make_test_conductor(bridge_cfg);
-        let bridge_oauth_env = bridge_oauth.agent_env().expect("bridge oauth agent_env");
+        let (bridge_oauth, _tx2) = make_test_conductor(bridge_cfg);
+        let bridge_oauth_env = bridge_oauth.agent_env();
         assert_eq!(
             bridge_oauth_env
                 .set
@@ -19932,7 +19443,7 @@ done
         // Queued thread creates lockfile with current PID.
         {
             let mut shared = cond.shared.lock().unwrap();
-            shared.human_queued_threads = 1;
+            shared.queued_threads = 1;
             shared.sync_active_work_lock();
         }
         assert!(lock_path.exists(), "lock must exist while queued > 0");
@@ -19944,8 +19455,8 @@ done
         // Transitioning to waiting_coding keeps lockfile present.
         {
             let mut shared = cond.shared.lock().unwrap();
-            shared.human_queued_threads = 0;
-            shared.human_suspended = 1;
+            shared.queued_threads = 0;
+            shared.suspended = 1;
             shared.sync_active_work_lock();
         }
         assert!(lock_path.exists(), "lock must remain during waiting_coding");
@@ -19953,7 +19464,7 @@ done
         // Returning to 0 removes the lockfile cleanly.
         {
             let mut shared = cond.shared.lock().unwrap();
-            shared.human_suspended = 0;
+            shared.suspended = 0;
             shared.sync_active_work_lock();
         }
         assert!(!lock_path.exists(), "lock must be removed when idle again");
@@ -19961,7 +19472,7 @@ done
         // Clean shutdown clears lockfile even if counts were still > 0.
         {
             let mut shared = cond.shared.lock().unwrap();
-            shared.automated_running_all = 1;
+            shared.running_all = 1;
             shared.sync_active_work_lock();
             assert!(lock_path.exists());
             shared.clear_active_work_lock();
@@ -20033,10 +19544,6 @@ done
         cfg.agent.warm_start = false;
         cfg.agent.wait_for_keyring = false;
         cfg.agent.idle_stop_secs = 300.0;
-        // Also configure an isolated API-key automated conductor to verify
-        // warm_oauth_agent strictly targets the OAuth conductor only.
-        cfg.automation.base_url = "http://127.0.0.1:9".to_string();
-        cfg.automation.warm_start = false;
 
         struct UnlockedKeyring;
         impl KeyringWatcher for UnlockedKeyring {
@@ -20069,17 +19576,11 @@ done
 
         let initial = handle.status();
         assert_eq!(initial.agent, AgentState::Down);
-        assert_eq!(initial.automated_agent, Some(AgentState::Down));
 
         handle.warm_oauth_agent().await;
 
         let after = handle.status();
         assert_eq!(after.agent, AgentState::Ready);
-        assert_eq!(
-            after.automated_agent,
-            Some(AgentState::Down),
-            "warm_oauth_agent must never wake the automated API-key conductor"
-        );
         assert_eq!(
             *transitions.lock().unwrap(),
             vec![AgentState::Starting, AgentState::Ready]
@@ -20124,7 +19625,6 @@ done
             hosts_inflight_notify,
             hosts_rule_followers: Arc::new(Semaphore::new(HOSTS_RULE_FOLLOWERS)),
             messages: tx,
-            automated: AutomatedRoute::SameAsOAuth,
             stop: Arc::clone(&conductor.stop),
             store: None,
         };
@@ -20182,10 +19682,7 @@ done
             inflight_hosts_calls: Arc::clone(&running.inflight_hosts_calls),
         };
         let mut shared = handle.shared.lock().unwrap();
-        match actor {
-            Actor::Human => shared.human_host_auth.push(entry),
-            Actor::Automated => shared.automated_host_auth.push(entry),
-        }
+        shared.host_auth.push(entry);
     }
 
     #[tokio::test]
@@ -20362,7 +19859,7 @@ done
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 {
                     let mut shared = shared_bg.lock().unwrap();
-                    shared.human_host_auth.clear();
+                    shared.host_auth.clear();
                 }
                 notify_bg.notify_waiters();
             });
@@ -21277,7 +20774,7 @@ done
 
         // The others end with their turns, and have nothing to say.
         let started = Instant::now();
-        rig.handle.shared.lock().unwrap().human_host_auth.clear();
+        rig.handle.shared.lock().unwrap().host_auth.clear();
         rig.handle.hosts_inflight_notify.notify_waiters();
         for note in notes {
             assert_eq!(line_of(note).await, None);
@@ -22060,15 +21557,6 @@ done
         }
     }
 
-    /// The conductor of the API-key agent, and a handle that sends automated
-    /// work to it.
-    fn make_api_key_handle_and_conductor() -> (Handle, Conductor) {
-        let (mut handle, mut conductor) = make_test_handle_and_conductor(Config::default());
-        conductor.credential = Credential::ApiKey;
-        handle.automated = AutomatedRoute::Instance(handle.messages.clone());
-        (handle, conductor)
-    }
-
     fn take_ask(conductor: &mut Conductor) -> Ask {
         loop {
             match conductor.inbox.try_recv() {
@@ -22120,25 +21608,6 @@ done
 
     #[tokio::test]
     async fn coding_is_refused_from_accept_to_finish_of_an_automated_turn() {
-        let (handle, mut conductor) = make_api_key_handle_and_conductor();
-        assert!(!terminal_coding_refused(&handle));
-        let (ask, seen) = coding_refusals_until_launch(&handle, &mut conductor).await;
-        assert_eq!(seen, REFUSED_AT_EVERY_STEP);
-
-        conductor.finish_request(
-            ask,
-            Outcome::failed(FailReason::AgentDown, "Cannot start Computer"),
-            None,
-            false,
-            Vec::new(),
-        );
-        assert!(!terminal_coding_refused(&handle));
-        assert!(conductor.shared.lock().unwrap().thread_turns.is_empty());
-    }
-
-    #[tokio::test]
-    async fn coding_is_refused_for_an_automated_turn_on_the_shared_agent() {
-        // `[automation] auth = "oauth"`: one conductor runs both kinds of turn.
         let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
         assert!(!terminal_coding_refused(&handle));
         let (ask, seen) = coding_refusals_until_launch(&handle, &mut conductor).await;
@@ -22300,7 +21769,7 @@ done
 
     #[tokio::test]
     async fn a_request_in_the_name_of_an_untrusted_turn_names_that_turn() {
-        let (handle, mut conductor) = make_api_key_handle_and_conductor();
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
         // Not running yet: nothing but its registration says what it is.
         let earlier =
             accept_and_enqueue(&handle, &mut conductor, automated_thread_params("a")).await;
@@ -22415,7 +21884,7 @@ done
 
         // An automated turn exists. The phone's own request passes as before;
         // one in the name of a turn is refused as on the local socket.
-        handle.shared.lock().unwrap().human_host_auth.truncate(1);
+        handle.shared.lock().unwrap().host_auth.truncate(1);
         let automated = handle
             .ask(automated_thread_params("job"), Sink::Present)
             .unwrap();
@@ -22433,22 +21902,6 @@ done
 
     #[tokio::test]
     async fn a_wakeup_is_registered_as_what_its_thread_is() {
-        // On the API-key agent every turn is automated work, also the one the
-        // conductor builds itself, as a person's.
-        let (handle, mut conductor) = make_api_key_handle_and_conductor();
-        conductor
-            .threads
-            .insert(7, live_thread(7, Actor::Automated));
-        let wake = conductor
-            .build_internal_wakeup_ask(7, "[Message from thread:#1]: done".to_string(), 1)
-            .unwrap();
-        assert_eq!(wake.actor, Actor::Human);
-        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
-        assert_eq!(denied.blocking_turn_id, Some(wake.id));
-        end(&mut conductor, wake);
-        assert!(!terminal_coding_refused(&handle));
-
-        // On the shared agent it goes by the thread.
         let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
         conductor
             .threads
@@ -22474,7 +21927,7 @@ done
     /// and from there it ends as any queued turn does.
     #[tokio::test]
     async fn a_wakeup_that_is_cancelled_in_the_queue_is_taken_out() {
-        let (handle, mut conductor) = make_api_key_handle_and_conductor();
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
         let mut thread = live_thread(7, Actor::Automated);
         thread.inbox.push_back(QueuedItem::Note {
             message: InboxMessage {
@@ -22540,91 +21993,75 @@ done
 
     #[tokio::test]
     async fn a_cancelled_turn_is_taken_out_wherever_it_waits() {
-        for api_key in [false, true] {
-            let (handle, mut conductor) = if api_key {
-                make_api_key_handle_and_conductor()
-            } else {
-                make_test_handle_and_conductor(Config::default())
-            };
+        let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
 
-            // Cancelled in the inbox, before the conductor has seen it.
-            let id = handle
-                .ask(automated_thread_params("job"), Sink::Present)
-                .unwrap();
-            assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
-            assert!(terminal_coding_refused(&handle));
-            let ask = take_ask(&mut conductor);
-            conductor.mark_ask_accepted_from_inbox(&ask);
-            conductor.enqueue(ask).await;
-            conductor.evict_cancelled_queued();
-            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+        // Cancelled in the inbox, before the conductor has seen it.
+        let id = handle
+            .ask(automated_thread_params("job"), Sink::Present)
+            .unwrap();
+        assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+        assert!(terminal_coding_refused(&handle));
+        let ask = take_ask(&mut conductor);
+        conductor.mark_ask_accepted_from_inbox(&ask);
+        conductor.enqueue(ask).await;
+        conductor.evict_cancelled_queued();
+        assert!(!terminal_coding_refused(&handle));
 
-            // Cancelled in the queue.
-            let id =
-                accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
-            assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
-            conductor.evict_cancelled_queued();
-            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+        // Cancelled in the queue.
+        let id = accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
+        assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+        conductor.evict_cancelled_queued();
+        assert!(!terminal_coding_refused(&handle));
 
-            // Cancelled while parked. No automated ask gets there, but a
-            // person's turn that took in an automated follow-up does, and the
-            // entry is released in the same way.
-            let id =
-                accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
-            let ask = conductor.thread_queue.pop_front().unwrap();
-            let cid = ask.conversation_id;
-            let mut thread = live_thread(cid, ask.actor);
-            thread.suspended = Some(SuspendedTurn {
-                ask,
-                used_profile: None,
-                started: Instant::now(),
-                waiting_for: WaitSet::default(),
-                accumulated_icons: Vec::new(),
-                accumulated_notes: Vec::new(),
-                snapshot: make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify))
-                    .snapshot,
-                watcher_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
-            });
-            conductor.threads.insert(cid, thread);
-            conductor.publish_thread_state();
-            // Parked, it is neither queued nor running, and still in the way.
-            let denied = handle.authorize_coding_turn(None, false).unwrap_err();
-            assert_eq!(denied.blocking_turn_id, Some(id));
-            assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
-            conductor.evict_cancelled_queued();
-            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
+        // Cancelled while parked. No automated ask gets there, but a
+        // person's turn that took in an automated follow-up does, and the
+        // entry is released in the same way.
+        let id = accept_and_enqueue(&handle, &mut conductor, automated_thread_params("job")).await;
+        let ask = conductor.thread_queue.pop_front().unwrap();
+        let cid = ask.conversation_id;
+        let mut thread = live_thread(cid, ask.actor);
+        thread.suspended = Some(SuspendedTurn {
+            ask,
+            used_profile: None,
+            started: Instant::now(),
+            waiting_for: WaitSet::default(),
+            accumulated_icons: Vec::new(),
+            accumulated_notes: Vec::new(),
+            snapshot: make_test_running_handles(Arc::clone(&handle.hosts_inflight_notify)).snapshot,
+            watcher_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+        });
+        conductor.threads.insert(cid, thread);
+        conductor.publish_thread_state();
+        // Parked, it is neither queued nor running, and still in the way.
+        let denied = handle.authorize_coding_turn(None, false).unwrap_err();
+        assert_eq!(denied.blocking_turn_id, Some(id));
+        assert_eq!(handle.cancel(Some(id), FailReason::Cancelled), Some(id));
+        conductor.evict_cancelled_queued();
+        assert!(!terminal_coding_refused(&handle));
 
-            let shared = handle.shared.lock().unwrap();
-            assert!(shared.thread_turns.is_empty(), "api_key={api_key}");
-            assert_eq!(shared.unaccepted_automated_asks, 0);
-            assert_eq!(shared.unaccepted_human_asks, 0);
-        }
+        let shared = handle.shared.lock().unwrap();
+        assert!(shared.thread_turns.is_empty());
+        assert_eq!(shared.unaccepted_asks, 0);
     }
 
     #[tokio::test]
     async fn an_ask_that_does_not_reach_its_conductor_is_not_registered() {
-        for api_key in [false, true] {
-            let (handle, conductor) = if api_key {
-                make_api_key_handle_and_conductor()
-            } else {
-                make_test_handle_and_conductor(Config::default())
-            };
-            // The conductor is gone, as during a shutdown.
-            drop(conductor);
-            let (tx, mut rx) = oneshot::channel();
-            handle
-                .ask(automated_thread_params("job"), Sink::Client(tx))
-                .unwrap();
-            assert!(matches!(
-                rx.try_recv(),
-                Ok(Reply::Failed {
-                    reason: FailReason::AgentDown,
-                    ..
-                })
-            ));
-            assert!(!terminal_coding_refused(&handle), "api_key={api_key}");
-            assert!(registered_turns(&handle).is_empty());
-        }
+        let (handle, conductor) = make_test_handle_and_conductor(Config::default());
+        // The conductor is gone, as during a shutdown.
+        drop(conductor);
+        let (tx, mut rx) = oneshot::channel();
+        handle
+            .ask(automated_thread_params("job"), Sink::Client(tx))
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Reply::Failed {
+                reason: FailReason::AgentDown,
+                ..
+            })
+        ));
+        assert!(!terminal_coding_refused(&handle));
+        assert!(registered_turns(&handle).is_empty());
     }
 
     #[tokio::test]
@@ -22961,7 +22398,7 @@ done
         assert_eq!(warning, None);
 
         // The same with one turn, which waits.
-        handle.shared.lock().unwrap().human_host_auth.truncate(1);
+        handle.shared.lock().unwrap().host_auth.truncate(1);
         assert_eq!(local().unwrap().turn_id, DIRECT_HUMAN_CODING_TURN_ID);
         assert_eq!(device().unwrap().0.turn_id, DIRECT_HUMAN_CODING_TURN_ID);
 
@@ -22973,7 +22410,7 @@ done
 
         // With no turn at all a request from an agent turn has none to be
         // from, on the local socket.
-        handle.shared.lock().unwrap().human_host_auth.clear();
+        handle.shared.lock().unwrap().host_auth.clear();
         let denied = local().unwrap_err();
         assert!(
             denied.message.contains("requires an active interactive"),
@@ -23060,8 +22497,7 @@ done
         assert!(!conductor.has_active_turns());
         assert!(registered_turns(&handle).is_empty());
         assert_eq!(coding_refused_by(&handle), None);
-        assert!(handle.shared.lock().unwrap().automated_host_auth.is_empty());
-        assert!(handle.shared.lock().unwrap().human_host_auth.is_empty());
+        assert!(handle.shared.lock().unwrap().host_auth.is_empty());
     }
 
     #[tokio::test]
@@ -23374,7 +22810,7 @@ done
     }
 
     fn queued_for_a_person(handle: &Handle) -> usize {
-        handle.shared.lock().unwrap().human_queued_threads
+        handle.shared.lock().unwrap().queued_threads
     }
 
     #[tokio::test]

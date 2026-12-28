@@ -196,7 +196,7 @@
         "type": "object"
       },
       "Actor": {
-        "description": "Who a turn is for, which decides the agent process and so the credential\nit runs with: a person's own request uses the OAuth login, automated work\n(scheduled jobs, notification and messenger enrichment, phone self-chat,\nand distill) uses the API-key agent from `[automation]`.\nThere is deliberately no `Default`: every caller has to choose.",
+        "description": "Who a turn is for, which decides its lane instructions and `SEC-4` tool\npermissions: a person's own request (`Human`) may use `threads`, `hosts`,\nand coding orchestration; automated work (`Automated`: scheduled jobs,\nnotification and messenger enrichment, phone self-chat, and distill) cannot.\nThere is deliberately no `Default`: every caller has to choose.",
         "enum": [
           "human",
           "automated"
@@ -1201,7 +1201,7 @@
         "type": "object"
       },
       "FailReason": {
-        "description": "Why a request produced no answer.\n\n- `cancelled`: `cancel`, or the waiting client went away.\n- `timeout`: A latency-SLA turn exceeded its wall-clock deadline.\n- `limit_reached`: A per-turn limit was reached.\n- `agent_down`: The agent could not be started, or exited mid-request.\n- `keyring_locked`: `agent.wait_for_keyring` is enabled and the login keyring is still locked.\n- `agent_error`: The agent refused the request; the message is what it said.\n- `denied`: The only thing the agent tried was refused by the deny list.\n- `empty`: The agent finished without saying anything.\n- `unconfigured`: Automated work with no API-key agent configured (`[automation]`); it is refused rather than run on the OAuth login.\n- `network_error`: Transient upstream network or DNS failure (offline outage or `agy` soft network banner).",
+        "description": "Why a request produced no answer.\n\n- `cancelled`: `cancel`, or the waiting client went away.\n- `timeout`: A latency-SLA turn exceeded its wall-clock deadline.\n- `limit_reached`: A per-turn limit was reached.\n- `agent_down`: The agent could not be started, or exited mid-request.\n- `keyring_locked`: `agent.wait_for_keyring` is enabled and the login keyring is still locked.\n- `agent_error`: The agent refused the request; the message is what it said.\n- `denied`: The only thing the agent tried was refused by the deny list.\n- `empty`: The agent finished without saying anything.\n- `network_error`: Transient upstream network or DNS failure (offline outage or `agy` soft network banner).",
         "enum": [
           "cancelled",
           "timeout",
@@ -1211,7 +1211,6 @@
           "agent_error",
           "denied",
           "empty",
-          "unconfigured",
           "network_error"
         ],
         "type": "string",
@@ -1224,7 +1223,6 @@
           "The agent refused the request; the message is what it said.",
           "The only thing the agent tried was refused by the deny list.",
           "The agent finished without saying anything.",
-          "Automated work with no API-key agent configured (`[automation]`); it is refused rather than run on the OAuth login.",
           "Transient upstream network or DNS failure (offline outage or `agy` soft network banner)."
         ]
       },
@@ -10281,7 +10279,7 @@
             "type": "array"
           },
           "automated": {
-            "description": "Automated work rather than a person's request: runs on the API-key\nagent (`[automation]`), never on the OAuth login.",
+            "description": "Automated work rather than a person's request (`Lane::Automated`,\n`SEC-4` restricted).",
             "type": "boolean"
           },
           "caller": {
@@ -12742,17 +12740,6 @@
           "agent": {
             "$ref": "#/components/schemas/AgentState",
             "description": "`down`, `locked`, `starting` or `ready`."
-          },
-          "automated_agent": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AgentState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "State of the separate API-key agent for automated work, when one is\nconfigured (`[automation]`)."
           },
           "handled": {
             "description": "Requests answered or failed since the daemon started.",

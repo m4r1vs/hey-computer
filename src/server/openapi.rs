@@ -1161,7 +1161,6 @@ mod tests {
             Reply::Cancelled { id: None },
             Reply::Status(Status {
                 agent: AgentState::Ready,
-                automated_agent: None,
                 active_threads: vec![ActiveThreadSummary {
                     conversation_id: 1,
                     turn_id: 2,

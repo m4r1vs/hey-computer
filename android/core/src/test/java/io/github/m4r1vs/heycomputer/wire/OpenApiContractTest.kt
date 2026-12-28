@@ -660,7 +660,6 @@ class OpenApiContractTest {
             "status maximal" to buildJsonObject {
                 put("type", "status")
                 put("agent", "ready")
-                put("automated_agent", "locked")
                 put("active_threads", buildJsonArray { add(sampleActiveSummaryMaximal) })
                 put("queued_threads", 1L)
                 put("needs_attention_count", 1L)

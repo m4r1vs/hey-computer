@@ -28,10 +28,10 @@
 //!   `answer` if the card changed (`crate::card_actions`).
 //! - `"new": true` on an ask forces a fresh conversation and opts out of
 //!   automatic `attach_to_thread`.
-//! - `"automated": true` on an ask (or delegate) marks work no person started
-//!   just now (scheduled jobs, collector scripts, an automated agent's own
-//!   `hey-computer ask`). It runs on the API-key agent (`[automation]`), never on
-//!   the OAuth login, and fails with `unconfigured` when none is set up.
+//! - `"automated": true` on an ask marks work no person started just now
+//!   (scheduled jobs, collector scripts, an automated turn's own ask). It runs
+//!   with automated lane instructions and `SEC-4` restrictions (no `threads`,
+//!   `hosts`, or local coding).
 //! - `{"type":"cancel"}` (or `{"type":"cancel","id":7}`) →
 //!   `{"type":"cancelled","id":1}` (`null` when nothing matched).
 //! - `{"type":"status"}` → `{"type":"status",…}`.
@@ -222,10 +222,10 @@ impl WidgetSpec {
     }
 }
 
-/// Who a turn is for, which decides the agent process and so the credential
-/// it runs with: a person's own request uses the OAuth login, automated work
-/// (scheduled jobs, notification and messenger enrichment, phone self-chat,
-/// and distill) uses the API-key agent from `[automation]`.
+/// Who a turn is for, which decides its lane instructions and `SEC-4` tool
+/// permissions: a person's own request (`Human`) may use `threads`, `hosts`,
+/// and coding orchestration; automated work (`Automated`: scheduled jobs,
+/// notification and messenger enrichment, phone self-chat, and distill) cannot.
 /// There is deliberately no `Default`: every caller has to choose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -248,9 +248,8 @@ impl Actor {
     }
 }
 
-/// Set by the daemon on each agent process, and so inherited by everything the
-/// agent runs (shell tools, MCP servers): `human` for the OAuth agent,
-/// `automated` for the API-key agent.
+/// Set by the daemon on the agent process, and so inherited by everything the
+/// agent runs (shell tools, MCP servers).
 pub const ACTOR_ENV: &str = "HEY_COMPUTER_ACTOR";
 
 /// The `ACTOR_ENV` value for `actor`.
@@ -261,9 +260,9 @@ pub fn actor_env_value(actor: Actor) -> &'static str {
     }
 }
 
-/// Whether a client runs inside automated work: under the API-key agent
-/// (`HEY_COMPUTER_ACTOR=automated`) or a scheduled job's collector script
-/// (`HEY_COMPUTER_SCHEDULE_ID`). Its asks are then automated as well.
+/// Whether a client runs inside automated work (`HEY_COMPUTER_ACTOR=automated`
+/// or a scheduled job's collector script `HEY_COMPUTER_SCHEDULE_ID`). Its asks
+/// are then automated as well.
 pub fn automated_from_env() -> bool {
     std::env::var(ACTOR_ENV).is_ok_and(|v| v == actor_env_value(Actor::Automated))
         || std::env::var_os("HEY_COMPUTER_SCHEDULE_ID").is_some_and(|v| !v.is_empty())
@@ -658,8 +657,8 @@ pub enum Request {
         /// its originating row in `schedules`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule_id: Option<u64>,
-        /// Automated work rather than a person's request: runs on the API-key
-        /// agent (`[automation]`), never on the OAuth login.
+        /// Automated work rather than a person's request (`Lane::Automated`,
+        /// `SEC-4` restricted).
         #[serde(default, skip_serializing_if = "is_false")]
         automated: bool,
         /// Optional project slug to scope this turn to.
@@ -3415,9 +3414,6 @@ pub enum FailReason {
     Denied,
     /// The agent finished without saying anything.
     Empty,
-    /// Automated work with no API-key agent configured (`[automation]`); it is
-    /// refused rather than run on the OAuth login.
-    Unconfigured,
     /// Transient upstream network or DNS failure (offline outage or `agy` soft
     /// network banner).
     NetworkError,
@@ -3436,7 +3432,6 @@ impl FailReason {
             Self::AgentError => fail.agent_error.as_str(),
             Self::Denied => fail.denied.as_str(),
             Self::Empty => fail.empty.as_str(),
-            Self::Unconfigured => fail.unconfigured.as_str(),
             Self::NetworkError => fail.network_error.as_str(),
         }
     }
@@ -3446,10 +3441,6 @@ impl FailReason {
 pub struct Status {
     /// `down`, `locked`, `starting` or `ready`.
     pub agent: AgentState,
-    /// State of the separate API-key agent for automated work, when one is
-    /// configured (`[automation]`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub automated_agent: Option<AgentState>,
     /// Active or queued user threads currently managed by the conductor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_threads: Vec<ActiveThreadSummary>,
@@ -4091,7 +4082,6 @@ mod tests {
             Reply::Cancelled { id: None },
             Reply::Status(Status {
                 agent: AgentState::Ready,
-                automated_agent: None,
                 active_threads: vec![sample_active],
                 queued_threads: 1,
                 needs_attention_count: 1,
@@ -4331,7 +4321,6 @@ mod tests {
 
         let idle_status = Status {
             agent: AgentState::Ready,
-            automated_agent: None,
             active_threads: vec![],
             queued_threads: 0,
             needs_attention_count: 0,
@@ -4346,7 +4335,6 @@ mod tests {
 
         let busy_status = Status {
             agent: AgentState::Ready,
-            automated_agent: Some(AgentState::Ready),
             active_threads: vec![
                 ActiveThreadSummary {
                     conversation_id: 1,

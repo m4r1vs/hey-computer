@@ -41,10 +41,9 @@ is where it runs and how clients reach it.
   fresh one seeded from history. Sent to a conversation that is still running, it is queued for that
   conversation; with `--interrupt` it steers it at once. Computer can ask back in the middle of a
   turn (`ask_user`): the conversation waits for your input without holding a slot.
-- **Automated work has its own agent.** Google's terms do not allow an interactive agy login for
-  automated use. Scheduled jobs, notification and messenger triage, phone self-chat, `distill` and
-  replies to any of them therefore run on a second agent signed in with a Gemini API key
-  (`[automation]`). Without a key they are refused, never run on your login.
+- **Automated work.** Scheduled jobs, notification and messenger triage, phone self-chat, `distill`
+  and replies to any of them run on the same warm agent under automated or restricted lane policies
+  (`SEC-4`), without access to `threads`, `hosts`, or local coding sessions.
 - **The agent has a directory of its own.** agy is started with `--gemini-dir` inside the state
   directory, so its settings, skills and history are separate from an agy you use by hand, and
   nothing is written to `~/.gemini`. A vault you configure is named in the agent's instructions
@@ -98,9 +97,6 @@ thought_level = "low"
 [instructions]
 vault = "/home/alice/Documents/Notes"
 extra = "Prefer metric units."
-
-[automation]
-api_key_file = "/run/secrets/gemini-key"   # or base_url, see the permission model
 
 [profiles.deep]                            # hey-computer ask -p deep
 model = "gemini-4-neon"
@@ -222,11 +218,6 @@ lets it start an application for you also lets it start a command outside the se
   model as text, and an agent that acts without confirmation can be steered by text it reads.
   There is no barrier between reading a note and posting it to the web. Do not point it at vaults,
   folders or pages you do not trust, and keep backups.
-- **The API key.** Your account cannot keep a secret from programs running as your account.
-  `automation.api_key_file` keeps the key out of the configuration, the Nix store and the logs,
-  but any of your programs can read it. A proxy that holds the key and runs as its own user
-  (`automation.base_url`) hides the key itself; your programs can still spend your quota through
-  it.
 - **A real boundary** would be a separate user account or a filtered session bus. Both take away
   what Computer is for, so neither is done.
 

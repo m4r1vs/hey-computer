@@ -490,8 +490,7 @@ async fn handle_event(
             if prompt.trim().is_empty() {
                 return;
             }
-            let saturated =
-                conductor.active_count(Actor::Automated) >= config.threads.max_concurrent;
+            let saturated = conductor.active_count() >= config.threads.max_concurrent;
             let initial_icons = IconResolver::from_config(config, None)
                 .command_icon(match platform {
                     Platform::Whatsapp => "whatsapp",
@@ -566,7 +565,7 @@ async fn handle_event(
             if !config.messenger.prefer_over_notifications {
                 return;
             }
-            if conductor.is_locked() || conductor.automation_unconfigured() {
+            if conductor.is_locked() {
                 return;
             }
             if is_messenger_quiet_now(config) {
@@ -659,9 +658,7 @@ async fn handle_event(
                                 );
                             } else if !matches!(
                                 reason,
-                                FailReason::Cancelled
-                                    | FailReason::KeyringLocked
-                                    | FailReason::Unconfigured
+                                FailReason::Cancelled | FailReason::KeyringLocked
                             ) {
                                 presenter.present(Presentation::Error {
                                     summary: format!("{app_name} triage failed ({display_sender})"),
@@ -745,9 +742,7 @@ async fn handle_event(
                             );
                         } else if !matches!(
                             reason,
-                            FailReason::Cancelled
-                                | FailReason::KeyringLocked
-                                | FailReason::Unconfigured
+                            FailReason::Cancelled | FailReason::KeyringLocked
                         ) {
                             presenter.present(Presentation::Error {
                                 summary: format!("{app_name} enrichment failed ({display_sender})"),

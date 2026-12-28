@@ -2561,10 +2561,7 @@ async fn node_cannot_spoof_coding_events_for_other_sessions() {
 
 #[tokio::test]
 async fn automated_and_restricted_lanes_blocked_from_local_coding() {
-    // The API-key agent is slow to start, so that the automated turn is still
-    // starting when the first check could run: waiting for it is what counts.
     let barrier_script = r#"{
-        "init_delay_ms_with_key": 500,
         "turns": [
             {
                 "match": "BLOCK_AUTO",
@@ -2579,15 +2576,7 @@ async fn automated_and_restricted_lanes_blocked_from_local_coding() {
     }"#;
 
     let (h, api_url, dash_url, ca_cert) =
-        setup_tls_server_with_backends(barrier_script, None, None, |cfg, dir| {
-            // Configure automated API-key mock agent so `automated: true` turns actually run.
-            cfg.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
-            cfg.automation.base_url = "http://127.0.0.1:9".to_string();
-            let key_file = dir.join("dummy-api.key");
-            std::fs::write(&key_file, "dummy-placeholder").unwrap();
-            cfg.automation.api_key_file = key_file;
-        })
-        .await;
+        setup_tls_server_with_backends(barrier_script, None, None, |_, _| {}).await;
 
     let acp_script = write_mock_coding_acp_script(&h.dir, "mock-sec4-acp.sh");
     let work_repo = h.dir.join("repo-sec4");
@@ -3094,21 +3083,17 @@ async fn unattributed_coding_refused(socket: &Path) -> bool {
 }
 
 #[tokio::test]
-async fn local_coding_is_refused_while_the_api_key_agent_starts() {
-    // The API-key agent does not finish its start before the test lets it.
+async fn local_coding_is_refused_while_the_agent_starts() {
+    // The agent does not finish its start before the test lets it.
     // For that long the automated turn is neither queued nor running.
     let script = r#"{
-        "init_gate_with_key": "start-gate",
+        "init_gate": "start-gate",
         "turns": [{"match": "SLOW_START", "steps": [{"chunk": "started late"}]}],
         "default": ["echo"]
     }"#;
     let (h, api_url, dash_url, ca_cert) =
-        setup_tls_server_with_backends(script, None, None, |cfg, dir| {
-            cfg.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
-            cfg.automation.base_url = "http://127.0.0.1:9".to_string();
-            let key_file = dir.join("dummy-api.key");
-            std::fs::write(&key_file, "dummy-placeholder").unwrap();
-            cfg.automation.api_key_file = key_file;
+        setup_tls_server_with_backends(script, None, None, |cfg, _| {
+            cfg.agent.warm_start = false;
         })
         .await;
 
@@ -3170,7 +3155,7 @@ async fn local_coding_is_refused_while_the_api_key_agent_starts() {
     // queue and in no list of running threads. A request sent right after
     // `Accepted` would be refused for the ask that is still in the inbox.
     let in_window = |status: &Status| {
-        status.automated_agent == Some(AgentState::Starting)
+        status.agent == AgentState::Starting
             && status.queued_threads == 0
             && !status
                 .active_threads
@@ -4038,13 +4023,8 @@ async fn historical_turn_id_and_concurrent_untrusted_turn_cannot_authorize_any_c
     let sb_cfg_srv = sb_cfg.clone();
 
     let (h, api_url, dash_url, ca_cert) =
-        setup_tls_server_with_backends(script, None, Some(fake_sb.clone()), move |cfg, dir| {
+        setup_tls_server_with_backends(script, None, Some(fake_sb.clone()), move |cfg, _| {
             cfg.coding.sandbox = sb_cfg_srv;
-            cfg.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
-            cfg.automation.base_url = "http://127.0.0.1:9".to_string();
-            let key_file = dir.join("dummy-api.key");
-            std::fs::write(&key_file, "dummy-placeholder").unwrap();
-            cfg.automation.api_key_file = key_file;
         })
         .await;
 

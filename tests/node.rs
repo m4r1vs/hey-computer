@@ -1022,14 +1022,16 @@ async fn double_enforced_lane_blocking_server_and_node() {
     use hey_computer::policy::{LanePolicy, PermissionDecision};
     use serde_json::json;
 
-    // 1. build_mcp_config includes `hosts` for Human and strictly omits for Automated.
+    // 1. build_mcp_config registers `hosts`, and LanePolicy denies hosts/* on
+    // automated, restricted, and caller lanes.
     let base_cfg = Config::default();
-    let human_mcp = build_mcp_config(&base_cfg, None, None, Actor::Human).unwrap();
-    assert!(human_mcp["mcpServers"].get("hosts").is_some());
-    let auto_mcp = build_mcp_config(&base_cfg, None, None, Actor::Automated).unwrap();
-    assert!(auto_mcp["mcpServers"].get("hosts").is_none());
+    let mcp = build_mcp_config(&base_cfg, None, None).unwrap();
+    assert!(mcp["mcpServers"].get("hosts").is_some());
 
-    // 2. LanePolicy denies hosts/* on restricted and caller lanes.
+    // 2. LanePolicy denies hosts/* on automated, restricted, and caller lanes.
+    let automated = LanePolicy::standard(&base_cfg.permissions.deny)
+        .with_allow_threads(false)
+        .with_allow_hosts(false);
     let restricted = LanePolicy::restricted();
     let caller = LanePolicy::caller(&base_cfg);
     for call in [
@@ -1037,6 +1039,10 @@ async fn double_enforced_lane_blocking_server_and_node() {
         json!({"toolCall": {"kind": "other", "name": "mcp_hosts_host_exec"}}),
         json!({"toolCall": {"kind": "other", "name": "mcp_hosts_host_open_url"}}),
     ] {
+        assert!(matches!(
+            automated.evaluate_permission(&call),
+            PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
+        ));
         assert!(matches!(
             restricted.evaluate_permission(&call),
             PermissionDecision::Deny { ref tag, .. } if tag == "mcp"
@@ -1171,29 +1177,11 @@ async fn double_enforced_lane_blocking_server_and_node() {
 
 #[tokio::test]
 async fn connected_hosts_and_origin_injection_sanitized() {
-    use std::os::unix::fs::PermissionsExt;
-
     const ECHO_SCRIPT: &str = r#"{
         "turns": [],
         "default": ["echo"]
     }"#;
-    let key_dir = std::env::temp_dir().join(format!(
-        "hc-node-auto-key-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&key_dir);
-    std::fs::create_dir_all(&key_dir).unwrap();
-    let key_file = key_dir.join("key");
-    std::fs::write(&key_file, "test-api-key-not-real").unwrap();
-    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let key_for_cfg = key_file.clone();
-    let srv = ServerHarness::start_with_script_and_config(ECHO_SCRIPT, move |c| {
-        c.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
-        c.automation.api_key_file = key_for_cfg;
-    })
-    .await;
+    let srv = ServerHarness::start_with_script_and_config(ECHO_SCRIPT, |_| {}).await;
     let cert_a = srv.dir.join("node-a-pki");
     let dev_a = srv
         .enroll("hostile-node", DeviceRole::HostNode, &cert_a)
@@ -1341,7 +1329,6 @@ async fn connected_hosts_and_origin_injection_sanitized() {
     let _ = sd_a.send(());
     task_a.await.unwrap().unwrap();
     srv.stop().await;
-    let _ = std::fs::remove_dir_all(&key_dir);
 }
 
 #[tokio::test]
@@ -1514,8 +1501,6 @@ async fn b2_1_smart_routing_and_cross_device_dismissal() {
 
 #[tokio::test]
 async fn sec4_concurrent_turn_isolation_requires_inflight_hosts_call() {
-    use std::os::unix::fs::PermissionsExt;
-
     const SCRIPT: &str = r#"{
         "turns": [
             {
@@ -1586,22 +1571,8 @@ async fn sec4_concurrent_turn_isolation_requires_inflight_hosts_call() {
         "default": ["echo"]
     }"#;
 
-    let key_dir = std::env::temp_dir().join(format!(
-        "hc-node-sec4-key-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&key_dir);
-    std::fs::create_dir_all(&key_dir).unwrap();
-    let key_file = key_dir.join("key");
-    std::fs::write(&key_file, "test-api-key-not-real").unwrap();
-    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-    let key_for_cfg = key_file.clone();
-    let srv = ServerHarness::start_with_script_and_config(SCRIPT, move |c| {
+    let srv = ServerHarness::start_with_script_and_config(SCRIPT, |c| {
         c.threads.max_concurrent = 4;
-        c.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
-        c.automation.api_key_file = key_for_cfg;
     })
     .await;
 
@@ -1899,7 +1870,6 @@ async fn sec4_concurrent_turn_isolation_requires_inflight_hosts_call() {
     let _ = sd_a.send(());
     task_a.await.unwrap().unwrap();
     srv.stop().await;
-    let _ = std::fs::remove_dir_all(&key_dir);
 }
 
 #[tokio::test]
@@ -8253,8 +8223,7 @@ async fn a_large_host_result_is_kept_as_a_file_and_returned_as_a_preview() {
 #[tokio::test]
 async fn host_ask_is_refused_outside_a_human_turn() {
     use hey_computer::notify_filter::NotificationAppRule;
-    use hey_computer::protocol::{CallerKind, FailReason, NotifyReleaseAction};
-    use std::os::unix::fs::PermissionsExt;
+    use hey_computer::protocol::{CallerKind, NotifyReleaseAction};
 
     // Each turn tries the tool, and would go on to its answer if it may.
     let sneak = |name: &str, then: serde_json::Value| {
@@ -8284,12 +8253,6 @@ async fn host_ask_is_refused_outside_a_human_turn() {
         ],
         Vec::new(),
         |cfg| {
-            // Automated work needs its own agent with an API key.
-            let key = cfg.state_dir.join("api-key");
-            std::fs::write(&key, "test-api-key-not-real").unwrap();
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-            cfg.automation.auth = hey_computer::config::AutomationAuth::ApiKey;
-            cfg.automation.api_key_file = key;
             // A held notification is looked at by a restricted turn.
             cfg.notifications.enabled = true;
             cfg.notifications.per_sender_cooldown_secs = 0.0;
@@ -8346,13 +8309,19 @@ async fn host_ask_is_refused_outside_a_human_turn() {
         ),
         "{released:?}"
     );
-    let caller_end = turn_end(&mut caller).await;
-    let (reason, message) = caller_end.failure();
-    assert_eq!(reason, FailReason::Denied, "{message}");
-    assert!(message.contains("mcp:hosts/host_ask"), "{message}");
-    match turn_end(&mut auto).await.end {
-        Some(Reply::Answer { denied, .. }) => assert_eq!(denied, ["mcp:hosts/host_ask"]),
-        other => panic!("{other:?}"),
+    // Caller and automated turns run on the single `request-review` agent when
+    // notifications are enabled: `host_ask` is refused via `reject_once` before
+    // execution, recorded in `denied`, and never reaches `mcp_hosts`.
+    for (label, end) in [
+        ("caller", turn_end(&mut caller).await.end),
+        ("auto", turn_end(&mut auto).await.end),
+    ] {
+        match end {
+            Some(Reply::Answer { denied, .. }) => {
+                assert_eq!(denied, ["mcp:hosts/host_ask"], "{label}")
+            }
+            other => panic!("{label}: {other:?}"),
+        }
     }
     assert!(!rig.server_log().contains("mcp_hosts host_ask"));
 

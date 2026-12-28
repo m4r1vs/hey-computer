@@ -49,15 +49,11 @@ use crate::lines::{self, Line};
 pub struct Script {
     /// Answer `initialize` only after this long, like an agent slow to start.
     pub init_delay_ms: u64,
-    /// Like `init_delay_ms`, only for a mock started with `GEMINI_API_KEY`
-    /// (an API-key agent slow to start beside a quick OAuth one).
-    pub init_delay_ms_with_key: u64,
-    /// Answer `initialize` of a mock started with `GEMINI_API_KEY` only once
-    /// a file of this name exists beside the script. The start then lasts
-    /// until the test ends it, where a delay is a race against the clock.
-    /// A mock that never sees the file gives up after `INIT_GATE_LIMIT`
-    /// without an answer.
-    pub init_gate_with_key: Option<String>,
+    /// Answer `initialize` only once a file of this name exists beside the
+    /// script. The start then lasts until the test ends it, where a delay is a
+    /// race against the clock. A mock that never sees the file gives up after
+    /// `INIT_GATE_LIMIT` without an answer.
+    pub init_gate: Option<String>,
     /// Fail `initialize` with this message.
     pub init_error: Option<String>,
     /// Fail every `session/new` with this message, as an expired login does.
@@ -68,10 +64,6 @@ pub struct Script {
     /// active `model` and `session/set_config_option("model", ...)` fails with
     /// `"Unknown model ID"`.
     pub empty_initial_models: bool,
-    /// Model IDs rejected with `"Unknown model ID"` when started with
-    /// `GEMINI_API_KEY` (simulating OAuth-only models unavailable in API-key
-    /// mode).
-    pub reject_models_with_key: Vec<String>,
     /// Advertise `agentCapabilities._meta.antigravity.systemPrompt.append = true`
     /// on `initialize` (matching `agy 1.5.21+`).
     pub advertise_system_prompt_append: bool,
@@ -274,7 +266,7 @@ impl Identity {
     }
 }
 
-/// How long a mock waits for the file of `init_gate_with_key`. The daemon
+/// How long a mock waits for the file of `init_gate`. The daemon
 /// gives up on a start after a minute, so no test waits this long. A mock
 /// whose test was killed does: its task would hold the mock, and with it the
 /// process, for ever.
@@ -295,7 +287,7 @@ async fn gate_opened(gate: &Path, limit: Duration) -> bool {
 struct Mock {
     identity: Identity,
     script: Script,
-    /// `Script::init_gate_with_key` as a path, for a mock it applies to.
+    /// `Script::init_gate` as a path.
     init_gate: Option<PathBuf>,
     log: Logger,
     out: mpsc::UnboundedSender<String>,
@@ -324,11 +316,7 @@ pub async fn run(script: &Path, log: Option<PathBuf>, identity: Identity) -> Res
         }
     });
 
-    let init_gate = script
-        .init_gate_with_key
-        .as_ref()
-        .filter(|_| identity.key)
-        .map(|name| script_dir.join(name));
+    let init_gate = script.init_gate.as_ref().map(|name| script_dir.join(name));
     let mock = Arc::new(Mock {
         identity,
         script,
@@ -420,13 +408,7 @@ impl Mock {
                     self.error(id, -32000, message);
                     return;
                 }
-                let delay = Duration::from_millis(if self.identity.key {
-                    self.script
-                        .init_delay_ms_with_key
-                        .max(self.script.init_delay_ms)
-                } else {
-                    self.script.init_delay_ms
-                });
+                let delay = Duration::from_millis(self.script.init_delay_ms);
                 let id = id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
@@ -543,15 +525,7 @@ impl Mock {
                     self.error(id, -32602, "unknown session");
                     return;
                 }
-                if (self.script.empty_initial_models
-                    || (self.identity.key
-                        && self
-                            .script
-                            .reject_models_with_key
-                            .iter()
-                            .any(|m| m == value)))
-                    && key == "model"
-                {
+                if self.script.empty_initial_models && key == "model" {
                     self.log
                         .line(&format!("set-rejected {key}={value} ({session})"));
                     self.error(id, -32602, &format!("Unknown model ID: {value}"));

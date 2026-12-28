@@ -15,16 +15,9 @@
 //!   workspace/                           fallback for agents without `systemPrompt.append`
 //!     AGENTS.md                          the instructions, generated
 //!   artifacts/                           private (0700) scratch dir for large CLI outputs
-//!   automated/                           the API-key agent for automated work
-//!     agy/, session/, …                  same layout, its own `settings.json`
-//!                                        with `modelProvider = "gemini"`
 //!   node-agent/                          a host node's own agent (`[node.agent]`)
 //!     agy/, session/, artifacts/         no memory, no MCP servers
 //! ```
-//!
-//! agy signs in once per process, so automated work (`[automation]`) runs in a
-//! second agent with its own directory: sharing one would mix its
-//! conversations, caches and settings with the OAuth agent's.
 //!
 //! Why the working directory is empty and the vault is not a workspace
 //! directory: agy reads `AGENTS.md`, `GEMINI.md` and `.agents/` in every
@@ -47,8 +40,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::config::{AutomationRoute, Config, normalize_lexical};
-use crate::protocol::Actor;
+use crate::config::{Config, normalize_lexical};
 
 /// Name of the managed custom agent written to
 /// `<agent_dir>/config/agents/<name>.md` and selected via `--agent`.
@@ -334,6 +326,9 @@ impl fmt::Display for MemoryStatus {
 #[derive(Debug, Clone, Default)]
 pub struct LaneInstructions {
     pub main: String,
+    /// For automated turns (schedules, self-chat, distill), whose policy
+    /// refuses `threads` and `hosts`.
+    pub automated: String,
     /// For `--caller` turns, whose policy refuses most of what `main` offers.
     pub caller: String,
     pub triage: String,
@@ -355,6 +350,8 @@ pub struct Paths {
     /// Legacy main session working directory (`workspace/AGENTS.md`, fallback
     /// for ACP agents without `systemPrompt.append`).
     pub workspace: PathBuf,
+    /// Working directory for automated sessions (fallback).
+    pub automated_workspace: PathBuf,
     /// Working directory for `--caller` sessions (fallback).
     pub caller_workspace: PathBuf,
     /// Minimal isolated working directory for Tier 3 routing triage sessions (fallback).
@@ -378,48 +375,19 @@ pub struct Paths {
     pub lane_instructions: LaneInstructions,
 }
 
-/// Which sign-in an agent process uses. agy signs in per process, so each has
-/// its own agent directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Credential {
-    /// The user's Google login from the keyring, for a person's own requests.
-    OAuth,
-    /// A Gemini API key (`[automation]`), for automated work.
-    ApiKey,
-}
-
-impl Credential {
-    /// The actor whose work this agent runs.
-    pub fn actor(self) -> Actor {
-        match self {
-            Self::OAuth => Actor::Human,
-            Self::ApiKey => Actor::Automated,
-        }
-    }
-}
-
 impl Paths {
-    /// The OAuth agent's layout.
+    /// The agent's directory layout under `state_dir`.
     pub fn new(state_dir: PathBuf) -> Self {
-        Self::for_credential(state_dir, Credential::OAuth)
-    }
-
-    /// The layout for `credential`; `artifacts/` stays shared (it is what the
-    /// agents' tools see as `HEY_COMPUTER_ARTIFACTS_DIR`).
-    pub fn for_credential(state_dir: PathBuf, credential: Credential) -> Self {
-        let base = match credential {
-            Credential::OAuth => state_dir.clone(),
-            Credential::ApiKey => state_dir.join("automated"),
-        };
         Self {
-            agent_dir: base.join("agy"),
-            session_workspace: base.join("session"),
-            workspace: base.join("workspace"),
-            caller_workspace: base.join("caller-workspace"),
-            triage_workspace: base.join("triage-workspace"),
-            restricted_workspace: base.join("restricted-workspace"),
-            restricted_enrich_workspace: base.join("restricted-enrich-workspace"),
-            phone_agent_workspace: base.join("phone-agent-workspace"),
+            agent_dir: state_dir.join("agy"),
+            session_workspace: state_dir.join("session"),
+            workspace: state_dir.join("workspace"),
+            automated_workspace: state_dir.join("automated-workspace"),
+            caller_workspace: state_dir.join("caller-workspace"),
+            triage_workspace: state_dir.join("triage-workspace"),
+            restricted_workspace: state_dir.join("restricted-workspace"),
+            restricted_enrich_workspace: state_dir.join("restricted-enrich-workspace"),
+            phone_agent_workspace: state_dir.join("phone-agent-workspace"),
             artifacts: state_dir.join("artifacts"),
             state_dir,
             memory: MemoryStatus::Disabled,
@@ -452,21 +420,13 @@ pub fn prepare(config: &Config) -> Result<Paths> {
 /// Create or refresh everything the agent reads, propagating the daemon's
 /// bound socket path into `mcp_config.json` (`HEY_COMPUTER_SOCKET`) when set.
 pub fn prepare_with_socket(config: &Config, socket: Option<&Path>) -> Result<Paths> {
-    prepare_for(config, Credential::OAuth, socket)
-}
-
-/// Create or refresh everything the agent signed in with `credential` reads.
-pub fn prepare_for(
-    config: &Config,
-    credential: Credential,
-    socket: Option<&Path>,
-) -> Result<Paths> {
-    let paths = Paths::for_credential(config.state_dir()?, credential);
+    let paths = Paths::new(config.state_dir()?);
     for dir in [
         &paths.state_dir,
         &paths.agent_dir,
         &paths.session_workspace,
         &paths.workspace,
+        &paths.automated_workspace,
         &paths.caller_workspace,
         &paths.triage_workspace,
         &paths.restricted_workspace,
@@ -479,15 +439,8 @@ pub fn prepare_for(
     remove_stray_rules(&paths.session_workspace)?;
 
     let settings_dir = paths.agent_dir.join("antigravity-cli");
-    write_settings(&settings_dir, &settings_for(config, credential)?)?;
-    let preserve_target = (credential == Credential::ApiKey
-        && config.agent.mcp_oauth_tokens_file.as_os_str().is_empty())
-    .then(|| resolve_mcp_oauth_tokens_path(config, &paths.state_dir));
-    link_mcp_oauth_tokens(
-        &settings_dir,
-        &config.agent.mcp_oauth_tokens_file,
-        preserve_target.as_deref(),
-    )?;
+    write_settings(&settings_dir, &settings(config)?)?;
+    link_mcp_oauth_tokens(&settings_dir, &config.agent.mcp_oauth_tokens_file)?;
 
     let config_dir = paths.agent_dir.join("config");
     private_dir(&config_dir)?;
@@ -510,9 +463,7 @@ pub fn prepare_for(
         }
         None
     };
-    if let Some(mcp_cfg) =
-        crate::mcp::build_mcp_config(config, mcp_browser, socket, credential.actor())
-    {
+    if let Some(mcp_cfg) = crate::mcp::build_mcp_config(config, mcp_browser, socket) {
         let json = serde_json::to_string_pretty(&mcp_cfg)?;
         write_file(&mcp_config_path, &json)?;
     } else {
@@ -539,8 +490,13 @@ pub fn prepare_for(
         tracing::info!("loaded memory ({chars} characters)");
     }
     let fingerprint = compute_environment_fingerprint(&memory, user_skills.as_deref());
-    let agents = instructions_with_memory(config, &memory, credential.into());
+    let agents = instructions_with_memory(config, &memory, Lane::Interactive);
     write_file(&paths.workspace.join("AGENTS.md"), &agents)?;
+    let automated_agents = instructions_with_memory(config, &memory, Lane::Automated);
+    write_file(
+        &paths.automated_workspace.join("AGENTS.md"),
+        &automated_agents,
+    )?;
     let caller_agents = instructions_with_memory(config, &memory, Lane::Caller);
     write_file(&paths.caller_workspace.join("AGENTS.md"), &caller_agents)?;
     write_file(
@@ -565,6 +521,7 @@ pub fn prepare_for(
     paths.memory_fingerprint = fingerprint;
     paths.lane_instructions = LaneInstructions {
         main: agents,
+        automated: automated_agents,
         caller: caller_agents,
         triage: ROUTING_TRIAGE_INSTRUCTIONS.to_string(),
         restricted: RESTRICTED_TRIAGE_INSTRUCTIONS.to_string(),
@@ -758,24 +715,10 @@ fn clear_keyring_unavailable(agent_dir: &Path) {
 ///
 /// Used when `agent.mcp_oauth_tokens_file` is unset so the daemon switches
 /// cleanly to its own private `<agent_dir>/antigravity-cli/mcp_oauth_tokens.json`.
-/// When `preserve_target` is `Some(expected)` (for the automated `ApiKey` agent
-/// sharing the daemon's own `agy/antigravity-cli/mcp_oauth_tokens.json`), a
-/// symlink pointing directly at that existing regular non-symlink file is
-/// preserved across restarts while stale external symlinks are still removed.
-fn remove_stale_mcp_oauth_symlink(
-    settings_dir: &Path,
-    preserve_target: Option<&Path>,
-) -> Result<()> {
+fn remove_stale_mcp_oauth_symlink(settings_dir: &Path) -> Result<()> {
     let dest = settings_dir.join("mcp_oauth_tokens.json");
     match std::fs::symlink_metadata(&dest) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            if let Some(expected) = preserve_target
-                && std::fs::read_link(&dest).ok().as_deref() == Some(expected)
-                && std::fs::symlink_metadata(expected)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-            {
-                return Ok(());
-            }
             std::fs::remove_file(&dest)
                 .with_context(|| format!("removing stale symlink {}", dest.display()))?;
             tracing::info!("removed stale mcp_oauth_tokens.json symlink");
@@ -801,9 +744,9 @@ pub fn resolve_mcp_oauth_tokens_path(config: &Config, state_dir: &Path) -> PathB
     }
 }
 
-/// Link `mcp_oauth_tokens.json` into both `agy/antigravity-cli/` and
-/// `automated/agy/antigravity-cli/` so newly saved MCP OAuth tokens (such as
-/// Linear) become immediately visible to both agent processes without a restart.
+/// Link `mcp_oauth_tokens.json` into `agy/antigravity-cli/` so newly saved MCP
+/// OAuth tokens (such as Linear) become immediately visible to the agent
+/// without a restart.
 pub fn ensure_mcp_oauth_tokens_linked(config: &Config, state_dir: &Path) -> Result<()> {
     let source = resolve_mcp_oauth_tokens_path(config, state_dir);
     let meta = match std::fs::symlink_metadata(&source) {
@@ -818,31 +761,24 @@ pub fn ensure_mcp_oauth_tokens_linked(config: &Config, state_dir: &Path) -> Resu
         );
     }
     let source_canon = std::fs::canonicalize(&source).unwrap_or_else(|_| source.clone());
-    for cred in [Credential::OAuth, Credential::ApiKey] {
-        let paths = Paths::for_credential(state_dir.to_path_buf(), cred);
-        let settings_dir = paths.agent_dir.join("antigravity-cli");
-        private_dir(&settings_dir)?;
-        let dest = settings_dir.join("mcp_oauth_tokens.json");
-        if dest == source || std::fs::canonicalize(&dest).ok().as_ref() == Some(&source_canon) {
-            continue;
-        }
-        link_mcp_oauth_tokens(&settings_dir, &source, None)?;
+    let paths = Paths::new(state_dir.to_path_buf());
+    let settings_dir = paths.agent_dir.join("antigravity-cli");
+    private_dir(&settings_dir)?;
+    let dest = settings_dir.join("mcp_oauth_tokens.json");
+    if dest == source || std::fs::canonicalize(&dest).ok().as_ref() == Some(&source_canon) {
+        return Ok(());
     }
+    link_mcp_oauth_tokens(&settings_dir, &source)?;
     Ok(())
 }
 
 /// Share an existing `mcp_oauth_tokens.json` (for example from an interactive
 /// `agy` installation) into `<agent_dir>/antigravity-cli/mcp_oauth_tokens.json`
-/// via symlink for both interactive (`OAuth`) and automated (`ApiKey`) agents.
-/// When `source` is empty, any stale symlink is removed while preserving a
-/// regular private token file (and an authorized `preserve_target` symlink).
-fn link_mcp_oauth_tokens(
-    settings_dir: &Path,
-    source: &Path,
-    preserve_target: Option<&Path>,
-) -> Result<()> {
+/// via symlink. When `source` is empty, any stale symlink is removed while
+/// preserving a regular private token file.
+fn link_mcp_oauth_tokens(settings_dir: &Path, source: &Path) -> Result<()> {
     if source.as_os_str().is_empty() {
-        return remove_stale_mcp_oauth_symlink(settings_dir, preserve_target);
+        return remove_stale_mcp_oauth_symlink(settings_dir);
     }
     if !source.exists() {
         tracing::debug!(
@@ -884,15 +820,13 @@ fn link_mcp_oauth_tokens(
 ///
 /// - `agentMode` empty is agy's "default" mode (agy's own default `auto` uses
 ///   an internal classifier).
-/// - `toolPermission`: `"always-proceed"` on the interactive OAuth agent when
-///   restricted notification lanes are isolated on the API-key agent (or
-///   notifications are disabled) so parallel MCP calls and native subagents run
-///   without `request-review` serialization, paired with native
-///   `permissions.deny` rules (`command(<w>)`, honored by `agy acp` since
-///   v1.5.30). Both the automated API-key agent and an OAuth agent sharing
-///   restricted notification lanes (`SameAsOAuth` with `notifications.enabled`)
-///   enforce `"request-review"` (re-asserted after `agent.settings` merge) so
-///   `LanePolicy::restricted` gates untrusted notifications before execution.
+/// - `toolPermission`: `"always-proceed"` when restricted notification lanes
+///   are disabled so parallel MCP calls and native subagents run without
+///   `request-review` serialization, paired with native `permissions.deny`
+///   rules (`command(<w>)`, honored by `agy acp` since v1.5.30). When
+///   `notifications.enabled` is true, `"request-review"` is enforced
+///   (re-asserted after `agent.settings` merge) so `LanePolicy::restricted`
+///   gates untrusted notifications before execution.
 /// - `enableTerminalSandbox = false`. Where agy's sandbox cannot run (seen on
 ///   NixOS with agy 1.5.13: "connecting to sandbox server … connection reset
 ///   by peer"), a shell command first fails inside it, is retried outside, and
@@ -914,24 +848,17 @@ fn native_deny_rules(words: &[String]) -> Vec<String> {
     seen
 }
 
-/// Whether the agent signed in with `credential` must enforce `"request-review"`
-/// so ACP `session/request_permission` gates restricted notification lanes
-/// before tool execution.
-pub fn requires_request_review(config: &Config, credential: Credential) -> bool {
-    match credential {
-        Credential::ApiKey => true,
-        Credential::OAuth => {
-            config.automation_route() == AutomationRoute::SameAsOAuth
-                && config.notifications.enabled
-        }
-    }
+/// Whether the agent must enforce `"request-review"` so ACP
+/// `session/request_permission` gates restricted notification lanes before tool
+/// execution.
+pub fn requires_request_review(config: &Config) -> bool {
+    config.notifications.enabled
 }
 
-/// Whether the agent signed in with `credential` runs with
-/// `toolPermission = "always-proceed"` (no pre-execution
-/// `session/request_permission` expected).
-pub fn uses_always_proceed(config: &Config, credential: Credential) -> bool {
-    if requires_request_review(config, credential) {
+/// Whether the agent runs with `toolPermission = "always-proceed"` (no
+/// pre-execution `session/request_permission` expected).
+pub fn uses_always_proceed(config: &Config) -> bool {
+    if requires_request_review(config) {
         return false;
     }
     match config.agent.settings.get("toolPermission") {
@@ -941,7 +868,7 @@ pub fn uses_always_proceed(config: &Config, credential: Credential) -> bool {
     }
 }
 
-/// `settings` for the agent signed in with `credential`.
+/// `settings` for the agent.
 ///
 /// After merging `config.agent.settings`:
 /// - `config.permissions.deny` (`native_deny_rules`) is unioned into
@@ -950,20 +877,12 @@ pub fn uses_always_proceed(config: &Config, credential: Credential) -> bool {
 ///   deny rules.
 /// - `"toolPermission": "request-review"` is re-asserted whenever
 ///   [`requires_request_review`] is true.
-/// - `"modelProvider": "gemini"` is re-asserted for `Credential::ApiKey`
-///   (without it agy ignores `GEMINI_API_KEY`).
-fn settings_for(config: &Config, credential: Credential) -> Result<Value> {
-    let mut settings = base_settings(
+fn settings(config: &Config) -> Result<Value> {
+    base_settings(
         config,
         &config.permissions.deny,
-        requires_request_review(config, credential),
-    )?;
-    if credential == Credential::ApiKey
-        && let Value::Object(map) = &mut settings
-    {
-        map.insert("modelProvider".to_string(), json!("gemini"));
-    }
-    Ok(settings)
+        requires_request_review(config),
+    )
 }
 
 /// `settings` for a host node's own agent: always `"request-review"`. With
@@ -1021,11 +940,6 @@ fn base_settings(config: &Config, deny: &[String], request_review_required: bool
         map.insert("toolPermission".to_string(), json!("request-review"));
     }
     Ok(settings)
-}
-
-#[cfg(test)]
-fn settings(config: &Config) -> Result<Value> {
-    settings_for(config, Credential::OAuth)
 }
 
 /// Merge `extra` into `base`, objects key by key, everything else replaced.
@@ -1587,25 +1501,15 @@ fn restricted_enrich_instructions(config: &Config, memory: &LoadedMemory) -> Str
 /// one refused call ends the turn without an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
-    /// A person, through the OAuth agent.
+    /// A person's interactive conversation.
     Interactive,
-    /// Schedules, background tasks and self-chat, through the API-key agent.
+    /// Schedules, background tasks and self-chat (`SEC-4`: no `threads` or `hosts`).
     Automated,
-    /// A coding CLI (`--caller`), through the OAuth agent.
+    /// A coding CLI (`--caller`).
     Caller,
 }
 
-impl From<Credential> for Lane {
-    /// The lane of the sessions that `credential`'s agent mainly runs.
-    fn from(credential: Credential) -> Self {
-        match credential {
-            Credential::OAuth => Self::Interactive,
-            Credential::ApiKey => Self::Automated,
-        }
-    }
-}
-
-/// The instructions the interactive (OAuth) agent finds in its workspace.
+/// The instructions the interactive lane gets.
 pub fn instructions(config: &Config) -> String {
     instructions_for(config, Lane::Interactive)
 }
@@ -1759,8 +1663,8 @@ and say which.
 
 ";
 
-/// Names no `hosts` tool: that MCP server is never registered for the API-key
-/// agent (`SEC-4`).
+/// Names no `hosts` or `threads` tool: both are refused on automated turns by
+/// `LanePolicy` and `SEC-4`.
 const SERVER_AUTOMATED_HEADER: &str = "\
 # Computer — Automated (Hey Computer)
 
@@ -2114,7 +2018,7 @@ fn prune_dir_entries(dir: &Path, cutoff: std::time::SystemTime) -> usize {
 }
 /// Settings keys as a flat map, for `debug prepare`.
 pub fn settings_for_display(config: &Config) -> Result<Map<String, Value>> {
-    match settings_for(config, Credential::OAuth)? {
+    match settings(config)? {
         Value::Object(map) => Ok(map),
         _ => bail!("the settings are not an object"),
     }
@@ -2150,10 +2054,6 @@ mod tests {
                 .iter()
                 .any(|v| v == "command(sudo)")
         );
-
-        let api_settings = settings_for(&config, Credential::ApiKey).unwrap();
-        assert_eq!(api_settings["toolPermission"], "request-review");
-        assert_eq!(api_settings["modelProvider"], "gemini");
     }
 
     #[test]
@@ -2225,8 +2125,6 @@ mod tests {
 
     #[test]
     fn settings_union_permissions_deny_and_enforce_request_review_isolation() {
-        use crate::config::AutomationAuth;
-
         // 1. User-supplied `agent.settings.permissions.deny` unions with
         //    `config.permissions.deny` (deduplicated, preserving user entries).
         let mut config = Config::default();
@@ -2234,7 +2132,7 @@ mod tests {
             "[permissions]\nallow = [\"read_url(example.org)\"]\ndeny = [\"read_url(evil.test)\", \"command(sudo)\", \"read_url(evil.test)\"]\n",
         )
         .unwrap();
-        let merged = settings_for(&config, Credential::OAuth).unwrap();
+        let merged = settings(&config).unwrap();
         assert_eq!(merged["permissions"]["allow"][0], "read_url(example.org)");
         let deny = merged["permissions"]["deny"].as_array().unwrap();
         assert!(deny.iter().any(|v| v == "read_url(evil.test)"));
@@ -2251,56 +2149,32 @@ mod tests {
             "duplicate user deny entries must be deduplicated"
         );
 
-        // 2. `agent.settings.toolPermission = "always-proceed"` cannot override
-        //    `"request-review"` on Credential::ApiKey.
-        let mut override_cfg = Config::default();
-        override_cfg.agent.settings =
+        // 2. `notifications.enabled = true` keeps `"request-review"` on the
+        //    agent (and ignores a user attempt to force `"always-proceed"`).
+        let mut with_notif = Config::default();
+        with_notif.notifications.enabled = true;
+        with_notif.agent.settings =
             toml::from_str("toolPermission = \"always-proceed\"\n").unwrap();
-        let api_settings = settings_for(&override_cfg, Credential::ApiKey).unwrap();
-        assert_eq!(api_settings["toolPermission"], "request-review");
-        assert!(!uses_always_proceed(&override_cfg, Credential::ApiKey));
+        let notif_settings = settings(&with_notif).unwrap();
+        assert_eq!(notif_settings["toolPermission"], "request-review");
+        assert!(requires_request_review(&with_notif));
+        assert!(!uses_always_proceed(&with_notif));
 
-        // 3. `SameAsOAuth` + `notifications.enabled = true` keeps `"request-review"`
-        //    on OAuth (and ignores a user attempt to force `"always-proceed"`).
-        let mut shared_notif = Config::default();
-        shared_notif.automation.auth = AutomationAuth::Oauth;
-        shared_notif.notifications.enabled = true;
-        shared_notif.agent.settings =
-            toml::from_str("toolPermission = \"always-proceed\"\n").unwrap();
-        let oauth_shared = settings_for(&shared_notif, Credential::OAuth).unwrap();
-        assert_eq!(oauth_shared["toolPermission"], "request-review");
-        assert!(requires_request_review(&shared_notif, Credential::OAuth));
-        assert!(!uses_always_proceed(&shared_notif, Credential::OAuth));
+        // 3. With notifications disabled, the agent defaults to `"always-proceed"`.
+        let mut without_notif = Config::default();
+        without_notif.notifications.enabled = false;
+        let no_notif_settings = settings(&without_notif).unwrap();
+        assert_eq!(no_notif_settings["toolPermission"], "always-proceed");
+        assert!(!requires_request_review(&without_notif));
+        assert!(uses_always_proceed(&without_notif));
 
-        // 4. OAuth switches to `"always-proceed"` when notifications are disabled
-        //    under `SameAsOAuth`, or when restricted lanes are isolated on ApiKey.
-        let mut shared_disabled = Config::default();
-        shared_disabled.automation.auth = AutomationAuth::Oauth;
-        shared_disabled.notifications.enabled = false;
-        let oauth_no_notif = settings_for(&shared_disabled, Credential::OAuth).unwrap();
-        assert_eq!(oauth_no_notif["toolPermission"], "always-proceed");
-        assert!(!requires_request_review(
-            &shared_disabled,
-            Credential::OAuth
-        ));
-        assert!(uses_always_proceed(&shared_disabled, Credential::OAuth));
-
-        let mut isolated_api = Config::default();
-        isolated_api.automation.auth = AutomationAuth::ApiKey;
-        isolated_api.automation.base_url = "http://127.0.0.1:9999".to_string();
-        isolated_api.notifications.enabled = true;
-        let oauth_isolated = settings_for(&isolated_api, Credential::OAuth).unwrap();
-        assert_eq!(oauth_isolated["toolPermission"], "always-proceed");
-        assert!(!requires_request_review(&isolated_api, Credential::OAuth));
-        assert!(uses_always_proceed(&isolated_api, Credential::OAuth));
-
-        // 5. On an OAuth agent that does NOT require request-review, a user can
-        //    still explicitly opt into `"request-review"` via `agent.settings`.
+        // 4. When notifications are disabled, a user can still explicitly opt
+        //    into `"request-review"` via `agent.settings`.
         let mut opt_in_rr = Config::default();
         opt_in_rr.agent.settings = toml::from_str("toolPermission = \"request-review\"\n").unwrap();
-        let oauth_opt_in = settings_for(&opt_in_rr, Credential::OAuth).unwrap();
-        assert_eq!(oauth_opt_in["toolPermission"], "request-review");
-        assert!(!uses_always_proceed(&opt_in_rr, Credential::OAuth));
+        let opt_in_settings = settings(&opt_in_rr).unwrap();
+        assert_eq!(opt_in_settings["toolPermission"], "request-review");
+        assert!(!uses_always_proceed(&opt_in_rr));
     }
 
     #[test]
@@ -2436,48 +2310,43 @@ mod tests {
     }
 
     #[test]
-    fn the_api_key_agent_has_its_own_directory_and_provider() {
-        let root = scratch("api-key-dir");
-        let mut config = Config {
+    fn prepare_writes_distinct_interactive_and_automated_lane_instructions() {
+        let root = scratch("lane-instructions");
+        let config = Config {
             state_dir: root.join("state"),
             ..Config::default()
         };
-        // Even a user setting cannot take the provider away from the API-key agent.
-        config.agent.settings.insert(
-            "modelProvider".to_string(),
-            toml::Value::String("other".into()),
+        let paths = prepare(&config).unwrap();
+        assert_eq!(paths.agent_dir, root.join("state/agy"));
+        assert_eq!(paths.workspace, root.join("state/workspace"));
+        assert_eq!(
+            paths.automated_workspace,
+            root.join("state/automated-workspace")
         );
-        let paths = prepare_for(&config, Credential::ApiKey, None).unwrap();
-        assert_eq!(paths.agent_dir, root.join("state/automated/agy"));
-        assert_eq!(paths.workspace, root.join("state/automated/workspace"));
         assert_eq!(paths.artifacts, root.join("state/artifacts"));
-        let read = |p: PathBuf| -> Value {
-            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
-        };
-        let settings = read(paths.agent_dir.join("antigravity-cli/settings.json"));
-        assert_eq!(settings["modelProvider"], "gemini");
-        assert!(paths.workspace.join("AGENTS.md").is_file());
-        let api_agents = std::fs::read_to_string(paths.workspace.join("AGENTS.md")).unwrap();
-        assert!(
-            !api_agents.contains("## Threads, Live Status & Runtime Questions"),
-            "{api_agents}"
-        );
-        assert!(!api_agents.contains("notify_user"), "{api_agents}");
-        assert!(!api_agents.contains("WAIT_CODING"), "{api_agents}");
-        let api_mcp = read(paths.agent_dir.join("config/mcp_config.json"));
-        assert!(api_mcp["mcpServers"].get("threads").is_none());
 
-        let oauth = prepare(&config).unwrap();
-        assert_eq!(oauth.agent_dir, root.join("state/agy"));
-        let settings = read(oauth.agent_dir.join("antigravity-cli/settings.json"));
-        assert_eq!(settings["modelProvider"], "other");
-        let oauth_agents = std::fs::read_to_string(oauth.workspace.join("AGENTS.md")).unwrap();
+        let auto_agents =
+            std::fs::read_to_string(paths.automated_workspace.join("AGENTS.md")).unwrap();
+        assert_eq!(auto_agents, paths.lane_instructions.automated);
         assert!(
-            oauth_agents.contains("## Threads, Live Status & Runtime Questions"),
-            "{oauth_agents}"
+            !auto_agents.contains("## Threads, Live Status & Runtime Questions"),
+            "{auto_agents}"
         );
-        let oauth_mcp = read(oauth.agent_dir.join("config/mcp_config.json"));
-        assert!(oauth_mcp["mcpServers"].get("threads").is_some());
+        assert!(!auto_agents.contains("notify_user"), "{auto_agents}");
+        assert!(!auto_agents.contains("WAIT_CODING"), "{auto_agents}");
+
+        let main_agents = std::fs::read_to_string(paths.workspace.join("AGENTS.md")).unwrap();
+        assert_eq!(main_agents, paths.lane_instructions.main);
+        assert!(
+            main_agents.contains("## Threads, Live Status & Runtime Questions"),
+            "{main_agents}"
+        );
+        let mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(paths.agent_dir.join("config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(mcp["mcpServers"].get("threads").is_some());
+        assert!(mcp["mcpServers"].get("hosts").is_some());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2724,7 +2593,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_oauth_tokens_are_shared_with_both_agents_and_stale_symlinks_are_removed() {
+    fn mcp_oauth_tokens_are_linked_and_stale_symlinks_are_removed() {
         let root = scratch("mcp-oauth-shared");
         let source = root.join("interactive-oauth.json");
         std::fs::write(&source, r#"{"https://mcp.example.test/mcp":{}}"#).unwrap();
@@ -2735,45 +2604,42 @@ mod tests {
         };
         config.agent.mcp_oauth_tokens_file = source.clone();
 
-        for cred in [Credential::OAuth, Credential::ApiKey] {
-            // Both OAuth and automated ApiKey agents symlink the configured file.
-            let paths = prepare_for(&config, cred, None).unwrap();
-            let dest = paths
-                .agent_dir
-                .join("antigravity-cli/mcp_oauth_tokens.json");
-            assert_eq!(std::fs::read_link(&dest).unwrap(), source);
+        let paths = prepare(&config).unwrap();
+        let dest = paths
+            .agent_dir
+            .join("antigravity-cli/mcp_oauth_tokens.json");
+        assert_eq!(std::fs::read_link(&dest).unwrap(), source);
 
-            // Clearing `mcp_oauth_tokens_file` unlinks the stale symlink so the
-            // agent can manage its own private token file.
-            let mut cleared = config.clone();
-            cleared.agent.mcp_oauth_tokens_file = PathBuf::new();
-            prepare_for(&cleared, cred, None).unwrap();
-            assert!(std::fs::symlink_metadata(&dest).is_err());
+        // Clearing `mcp_oauth_tokens_file` unlinks the stale symlink so the
+        // agent can manage its own private token file.
+        let mut cleared = config.clone();
+        cleared.agent.mcp_oauth_tokens_file = PathBuf::new();
+        prepare(&cleared).unwrap();
+        assert!(std::fs::symlink_metadata(&dest).is_err());
 
-            // A regular private token file is preserved when unset or set.
-            std::fs::write(&dest, r#"{"private":true}"#).unwrap();
-            prepare_for(&cleared, cred, None).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&dest).unwrap(),
-                r#"{"private":true}"#
-            );
-            prepare_for(&config, cred, None).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&dest).unwrap(),
-                r#"{"private":true}"#
-            );
-        }
+        // A regular private token file is preserved when unset or set.
+        std::fs::write(&dest, r#"{"private":true}"#).unwrap();
+        prepare(&cleared).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            r#"{"private":true}"#
+        );
+        prepare(&config).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            r#"{"private":true}"#
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn ensure_mcp_oauth_tokens_linked_creates_symlinks_for_both_agents() {
+    fn ensure_mcp_oauth_tokens_linked_links_configured_file_and_rejects_symlinks() {
         let root = scratch("mcp-oauth-ensure-linked");
         let state_dir = root.join("state");
         let external = root.join("shared-mcp-tokens.json");
 
-        // 1. Configured external file: links into both agy/ and automated/agy/.
+        // 1. Configured external file: links into agy/antigravity-cli/.
         let mut cfg = Config {
             state_dir: state_dir.clone(),
             ..Config::default()
@@ -2794,15 +2660,8 @@ mod tests {
                 .unwrap(),
             external
         );
-        assert_eq!(
-            std::fs::read_link(
-                state_dir.join("automated/agy/antigravity-cli/mcp_oauth_tokens.json")
-            )
-            .unwrap(),
-            external
-        );
 
-        // 2. Unset mcp_oauth_tokens_file: agy/ holds the regular file and automated/agy/ symlinks to it.
+        // 2. Unset mcp_oauth_tokens_file: agy/ keeps its own regular file.
         let state_dir_2 = root.join("state2");
         let cfg2 = Config {
             state_dir: state_dir_2.clone(),
@@ -2817,24 +2676,6 @@ mod tests {
                 .unwrap()
                 .file_type()
                 .is_symlink()
-        );
-        assert_eq!(
-            std::fs::read_link(
-                state_dir_2.join("automated/agy/antigravity-cli/mcp_oauth_tokens.json")
-            )
-            .unwrap(),
-            default_path
-        );
-
-        // Restarting the automated ApiKey agent via prepare_for MUST preserve the
-        // symlink to the daemon's own agy/antigravity-cli/mcp_oauth_tokens.json.
-        prepare_for(&cfg2, Credential::ApiKey, None).unwrap();
-        assert_eq!(
-            std::fs::read_link(
-                state_dir_2.join("automated/agy/antigravity-cli/mcp_oauth_tokens.json")
-            )
-            .unwrap(),
-            default_path
         );
 
         // Symlinked source file MUST be refused by ensure_mcp_oauth_tokens_linked.
@@ -3453,89 +3294,92 @@ mod tests {
             ..Config::default()
         };
 
-        for cred in [Credential::OAuth, Credential::ApiKey] {
-            let paths = prepare_for(&config, cred, None).unwrap();
-            let agent_md_path = paths
-                .agent_dir
-                .join(format!("config/agents/{MANAGED_AGENT_NAME}.md"));
-            let agent_md = std::fs::read_to_string(&agent_md_path).unwrap();
-            assert!(agent_md.contains("name: hey-computer"), "{agent_md}");
-            assert!(agent_md.contains("mainAgent: true"), "{agent_md}");
-            assert!(agent_md.contains("subagent: true"), "{agent_md}");
-            assert!(agent_md.contains("  - research.md"), "{agent_md}");
-            for allowed in [
-                "  - read_file",
-                "  - write_file",
-                "  - edit_file",
-                "  - run_command",
-                "  - search_web",
-                "  - invoke_subagent",
-                "  - define_subagent",
-                "  - manage_subagents",
-                "  - send_message",
-                "  - run_workflow",
-            ] {
-                assert!(agent_md.contains(allowed), "missing {allowed}:\n{agent_md}");
-            }
-            for removed in ["swarm", "schedule", "ask_question", "update_steps"] {
-                assert!(
-                    !agent_md.contains(removed),
-                    "disabled tool `{removed}` must not appear in:\n{agent_md}"
-                );
-            }
-            assert!(agent_md.contains("ArtifactMetadata"), "{agent_md}");
-            assert!(agent_md.contains("file://"), "{agent_md}");
-
-            let research_md_path = paths
-                .agent_dir
-                .join(format!("config/agents/{MANAGED_RESEARCH_AGENT_NAME}.md"));
-            let research_md = std::fs::read_to_string(&research_md_path).unwrap();
-            assert!(research_md.contains("name: research"), "{research_md}");
-            assert!(research_md.contains("mainAgent: false"), "{research_md}");
-            assert!(research_md.contains("subagent: true"), "{research_md}");
-
-            // `session_workspace` must be empty of AGENTS.md / GEMINI.md even if
-            // stray files were dropped there before prepare_for().
-            assert!(paths.session_workspace.is_dir());
-            assert!(!paths.session_workspace.join("AGENTS.md").exists());
-            assert!(!paths.session_workspace.join("GEMINI.md").exists());
-            std::fs::write(paths.session_workspace.join("AGENTS.md"), "stale").unwrap();
-            std::fs::write(paths.session_workspace.join("GEMINI.md"), "stale").unwrap();
-            let refreshed = prepare_for(&config, cred, None).unwrap();
-            assert!(!refreshed.session_workspace.join("AGENTS.md").exists());
-            assert!(!refreshed.session_workspace.join("GEMINI.md").exists());
-
-            // Per-lane instructions are populated for `systemPrompt.append`.
-            assert!(!refreshed.lane_instructions.main.is_empty());
+        let paths = prepare(&config).unwrap();
+        let agent_md_path = paths
+            .agent_dir
+            .join(format!("config/agents/{MANAGED_AGENT_NAME}.md"));
+        let agent_md = std::fs::read_to_string(&agent_md_path).unwrap();
+        assert!(agent_md.contains("name: hey-computer"), "{agent_md}");
+        assert!(agent_md.contains("mainAgent: true"), "{agent_md}");
+        assert!(agent_md.contains("subagent: true"), "{agent_md}");
+        assert!(agent_md.contains("  - research.md"), "{agent_md}");
+        for allowed in [
+            "  - read_file",
+            "  - write_file",
+            "  - edit_file",
+            "  - run_command",
+            "  - search_web",
+            "  - invoke_subagent",
+            "  - define_subagent",
+            "  - manage_subagents",
+            "  - send_message",
+            "  - run_workflow",
+        ] {
+            assert!(agent_md.contains(allowed), "missing {allowed}:\n{agent_md}");
+        }
+        for removed in ["swarm", "schedule", "ask_question", "update_steps"] {
             assert!(
-                refreshed
-                    .lane_instructions
-                    .caller
-                    .starts_with(CALLER_HEADER)
-            );
-            assert_eq!(
-                std::fs::read_to_string(refreshed.caller_workspace.join("AGENTS.md")).unwrap(),
-                refreshed.lane_instructions.caller
-            );
-            assert!(
-                refreshed
-                    .lane_instructions
-                    .triage
-                    .contains("# Routing Triage Classifier")
-            );
-            assert!(
-                refreshed
-                    .lane_instructions
-                    .restricted
-                    .contains("# Notification Triage Gate")
-            );
-            assert!(
-                refreshed
-                    .lane_instructions
-                    .restricted_enrich
-                    .contains("# Notification Enrichment")
+                !agent_md.contains(removed),
+                "disabled tool `{removed}` must not appear in:\n{agent_md}"
             );
         }
+        assert!(agent_md.contains("ArtifactMetadata"), "{agent_md}");
+        assert!(agent_md.contains("file://"), "{agent_md}");
+
+        let research_md_path = paths
+            .agent_dir
+            .join(format!("config/agents/{MANAGED_RESEARCH_AGENT_NAME}.md"));
+        let research_md = std::fs::read_to_string(&research_md_path).unwrap();
+        assert!(research_md.contains("name: research"), "{research_md}");
+        assert!(research_md.contains("mainAgent: false"), "{research_md}");
+        assert!(research_md.contains("subagent: true"), "{research_md}");
+
+        // `session_workspace` must be empty of AGENTS.md / GEMINI.md even if
+        // stray files were dropped there before prepare().
+        assert!(paths.session_workspace.is_dir());
+        assert!(!paths.session_workspace.join("AGENTS.md").exists());
+        assert!(!paths.session_workspace.join("GEMINI.md").exists());
+        std::fs::write(paths.session_workspace.join("AGENTS.md"), "stale").unwrap();
+        std::fs::write(paths.session_workspace.join("GEMINI.md"), "stale").unwrap();
+        let refreshed = prepare(&config).unwrap();
+        assert!(!refreshed.session_workspace.join("AGENTS.md").exists());
+        assert!(!refreshed.session_workspace.join("GEMINI.md").exists());
+
+        // Per-lane instructions are populated for `systemPrompt.append`.
+        assert!(!refreshed.lane_instructions.main.is_empty());
+        assert!(!refreshed.lane_instructions.automated.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(refreshed.automated_workspace.join("AGENTS.md")).unwrap(),
+            refreshed.lane_instructions.automated
+        );
+        assert!(
+            refreshed
+                .lane_instructions
+                .caller
+                .starts_with(CALLER_HEADER)
+        );
+        assert_eq!(
+            std::fs::read_to_string(refreshed.caller_workspace.join("AGENTS.md")).unwrap(),
+            refreshed.lane_instructions.caller
+        );
+        assert!(
+            refreshed
+                .lane_instructions
+                .triage
+                .contains("# Routing Triage Classifier")
+        );
+        assert!(
+            refreshed
+                .lane_instructions
+                .restricted
+                .contains("# Notification Triage Gate")
+        );
+        assert!(
+            refreshed
+                .lane_instructions
+                .restricted_enrich
+                .contains("# Notification Enrichment")
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }

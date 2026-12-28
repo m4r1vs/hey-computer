@@ -20,15 +20,6 @@
 //!   model and effort are per session.
 //! - In default mode a tool call arrives as `session/request_permission` with
 //!   `allow_once` / `reject_once`.
-//! - With an API key (`"modelProvider": "gemini"` in `settings.json` plus
-//!   `GEMINI_API_KEY`), an API error comes as an ordinary
-//!   `agent_message_chunk` starting `⚠ agent executor error:` with
-//!   `stopReason: end_turn`, and an unreachable base URL makes the prompt hang
-//!   until it is cancelled. The key travels as an `X-Goog-Api-Key` header,
-//!   never in the URL, and nothing went to the Cloud Code endpoint, which the
-//!   daemon points at a closed port as a guard. The two sign-ins know
-//!   different model ids (API-key mode rejected `gemini-helium` on 1.5.29),
-//!   hence `automation.fallback_model`.
 
 use std::borrow::Cow;
 use std::collections::HashMap;

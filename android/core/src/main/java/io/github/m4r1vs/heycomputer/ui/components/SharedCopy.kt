@@ -106,7 +106,6 @@ data class SharedCopy(
         val agentError: String,
         val denied: String,
         val empty: String,
-        val unconfigured: String,
         val networkError: String,
         val unknown: String,
     ) {
@@ -119,7 +118,6 @@ data class SharedCopy(
             FailReason.AGENT_ERROR -> agentError
             FailReason.DENIED -> denied
             FailReason.EMPTY -> empty
-            FailReason.UNCONFIGURED -> unconfigured
             FailReason.NETWORK_ERROR -> networkError
             null -> unknown
         }

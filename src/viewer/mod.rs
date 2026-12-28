@@ -10412,7 +10412,6 @@ date: 2026-12-07
 
             let reply = Reply::Status(Status {
                 agent: AgentState::Ready,
-                automated_agent: None,
                 active_threads: vec![ActiveThreadSummary {
                     conversation_id: 42,
                     turn_id: 42,
@@ -11780,7 +11779,6 @@ date: 2026-12-07
                     },
                     Request::Status => Reply::Status(Status {
                         agent: AgentState::Ready,
-                        automated_agent: None,
                         active_threads: Vec::new(),
                         queued_threads: 0,
                         needs_attention_count: 0,

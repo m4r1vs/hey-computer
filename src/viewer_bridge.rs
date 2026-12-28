@@ -3803,7 +3803,6 @@ async fn handle_status(state: Arc<BridgeState>) -> Result<Value> {
     match reply {
         Reply::Status(st) => Ok(json!({
             "agent": st.agent,
-            "automatedAgent": st.automated_agent,
             "activeThreads": st.active_threads,
             "queuedThreads": st.queued_threads,
             "needsAttentionCount": st.needs_attention_count,
@@ -4915,7 +4914,6 @@ mod tests {
                         Request::Status => {
                             let rep = Reply::Status(Status {
                                 agent: AgentState::Ready,
-                                automated_agent: None,
                                 active_threads: vec![ActiveThreadSummary {
                                     conversation_id: 10,
                                     turn_id: 11,

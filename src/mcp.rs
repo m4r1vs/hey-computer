@@ -4444,7 +4444,6 @@ fn build_internal_stdio_entry(
     internal_cmd: &str,
     subcommand: &str,
     socket: Option<&Path>,
-    actor: Actor,
 ) -> Value {
     let mut entry = Map::new();
     entry.insert("type".to_string(), json!("stdio"));
@@ -4457,7 +4456,7 @@ fn build_internal_stdio_entry(
             json!(sock.to_string_lossy()),
         );
     }
-    env.insert(ACTOR_ENV.to_string(), json!(actor_env_value(actor)));
+    env.insert(ACTOR_ENV.to_string(), json!(actor_env_value(Actor::Human)));
     entry.insert("env".to_string(), Value::Object(env));
     entry.insert("enabled".to_string(), json!(true));
     Value::Object(entry)
@@ -4470,8 +4469,8 @@ fn build_internal_stdio_entry(
 /// `BROWSER` receive `BROWSER=<mcp_browser>` so OAuth browser launches cannot
 /// inherit the MCP server's JSON-RPC `stdout` pipe and crash the connection.
 ///
-/// When `actor == Actor::Human`, registers the internal `threads` stdio MCP
-/// server (`hey-computer mcp-threads`); `Actor::Automated` strictly omits it.
+/// Registers the internal `mcp-ui`, `threads`, and `hosts` stdio MCP servers
+/// alongside all enabled `[mcp.*]` servers (`LanePolicy` gates them per turn).
 ///
 /// Returns `None` when no enabled servers resolve cleanly. Servers whose secret
 /// files are missing or unreadable are skipped with a warning (never logging
@@ -4480,7 +4479,6 @@ pub fn build_mcp_config(
     config: &Config,
     mcp_browser: Option<&Path>,
     socket: Option<&Path>,
-    actor: Actor,
 ) -> Option<Value> {
     let browser_env = mcp_browser.and_then(usable_browser_path);
     let internal_cmd = resolve_mcp_ui_command();
@@ -4494,26 +4492,18 @@ pub fn build_mcp_config(
             "enabled": true,
         }),
     );
-    if actor == Actor::Human {
-        servers.insert(
-            INTERNAL_THREADS_MCP_SERVER.to_string(),
-            build_internal_stdio_entry(&internal_cmd, "mcp-threads", socket, actor),
-        );
-        let mut hosts = build_internal_stdio_entry(&internal_cmd, "mcp-hosts", socket, actor);
-        // Said outright instead of relying on what agy passes on to its servers.
-        if let Ok(state_dir) = config.state_dir() {
-            hosts["env"]["HEY_COMPUTER_ARTIFACTS_DIR"] = json!(state_dir.join("artifacts"));
-        }
-        servers.insert(INTERNAL_HOSTS_MCP_SERVER.to_string(), hosts);
+    servers.insert(
+        INTERNAL_THREADS_MCP_SERVER.to_string(),
+        build_internal_stdio_entry(&internal_cmd, "mcp-threads", socket),
+    );
+    let mut hosts = build_internal_stdio_entry(&internal_cmd, "mcp-hosts", socket);
+    // Said outright instead of relying on what agy passes on to its servers.
+    if let Ok(state_dir) = config.state_dir() {
+        hosts["env"]["HEY_COMPUTER_ARTIFACTS_DIR"] = json!(state_dir.join("artifacts"));
     }
+    servers.insert(INTERNAL_HOSTS_MCP_SERVER.to_string(), hosts);
     for (name, server) in &config.mcp {
         if !server.enabled {
-            continue;
-        }
-        if actor == Actor::Automated && server.oauth.is_some() {
-            tracing::debug!(
-                "omitting OAuth MCP server `{name}` from automated agent mcp_config.json"
-            );
             continue;
         }
         match build_server_entry(name, server, browser_env) {
@@ -5081,9 +5071,8 @@ mod tests {
         config.validate().unwrap();
 
         let empty = Config::default();
-        let empty_doc =
-            build_mcp_config(&empty, None, Some(Path::new("/tmp/hc.sock")), Actor::Human)
-                .expect("auto-registers mcp-ui, threads, and hosts");
+        let empty_doc = build_mcp_config(&empty, None, Some(Path::new("/tmp/hc.sock")))
+            .expect("auto-registers mcp-ui, threads, and hosts");
         let empty_servers = empty_doc["mcpServers"].as_object().unwrap();
         assert_eq!(empty_servers.len(), 3, "{empty_servers:?}");
         assert_eq!(empty_servers["mcp-ui"]["type"], "stdio");
@@ -5109,15 +5098,8 @@ mod tests {
         assert_eq!(empty_servers["hosts"]["env"]["HEY_COMPUTER_ACTOR"], "human");
         assert_eq!(empty_servers["hosts"]["enabled"], true);
 
-        // `threads` and `hosts` are never registered for `Actor::Automated` (`SEC-4`).
-        let automated_doc = build_mcp_config(&empty, None, None, Actor::Automated).unwrap();
-        assert_eq!(automated_doc["mcpServers"].as_object().unwrap().len(), 1);
-        assert!(automated_doc["mcpServers"].get("threads").is_none());
-        assert!(automated_doc["mcpServers"].get("hosts").is_none());
-
         let browser = Path::new("/tmp/hc-mcp-browser");
-        let doc =
-            build_mcp_config(&config, Some(browser), None, Actor::Human).expect("mcp config built");
+        let doc = build_mcp_config(&config, Some(browser), None).expect("mcp config built");
         let servers = doc["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 5, "{servers:?}");
         assert_eq!(servers["mcp-ui"]["type"], "stdio");
@@ -5179,7 +5161,7 @@ mod tests {
             },
         );
         config.validate().unwrap();
-        let oauth_doc = build_mcp_config(&config, Some(browser), None, Actor::Human).unwrap();
+        let oauth_doc = build_mcp_config(&config, Some(browser), None).unwrap();
         assert_eq!(
             oauth_doc["mcpServers"]["remote-oauth"]["oauth"],
             json!({"clientId": "mcp-cli", "clientSecret": "top-secret"})
@@ -5194,19 +5176,11 @@ mod tests {
             .as_mut()
             .unwrap()
             .client_secret_file = None;
-        let public_oauth_doc =
-            build_mcp_config(&config, Some(browser), None, Actor::Human).unwrap();
+        let public_oauth_doc = build_mcp_config(&config, Some(browser), None).unwrap();
         assert_eq!(
             public_oauth_doc["mcpServers"]["remote-oauth"]["oauth"],
             json!({"clientId": "mcp-cli"})
         );
-
-        // Automated agents omit static OAuth MCP servers while keeping stdio
-        // and header-authenticated HTTP servers.
-        let auto_doc = build_mcp_config(&config, Some(browser), None, Actor::Automated).unwrap();
-        assert!(auto_doc["mcpServers"].get("remote-oauth").is_none());
-        assert!(auto_doc["mcpServers"].get("remote").is_some());
-        assert!(auto_doc["mcpServers"].get("nixos").is_some());
 
         // Explicit user BROWSER wins over the default wrapper; paths with spaces
         // or colons are skipped rather than broken by $BROWSER splitting.
@@ -5216,19 +5190,14 @@ mod tests {
             .unwrap()
             .env
             .insert("BROWSER".to_string(), "/custom/browser".to_string());
-        let doc = build_mcp_config(&config, Some(browser), None, Actor::Human).unwrap();
+        let doc = build_mcp_config(&config, Some(browser), None).unwrap();
         assert_eq!(
             doc["mcpServers"]["nixos"]["env"]["BROWSER"],
             "/custom/browser"
         );
         config.mcp.get_mut("nixos").unwrap().env.remove("BROWSER");
-        let doc = build_mcp_config(
-            &config,
-            Some(Path::new("/tmp/has space/mcp-browser")),
-            None,
-            Actor::Human,
-        )
-        .unwrap();
+        let doc =
+            build_mcp_config(&config, Some(Path::new("/tmp/has space/mcp-browser")), None).unwrap();
         assert!(doc["mcpServers"]["nixos"]["env"].get("BROWSER").is_none());
 
         std::fs::remove_dir_all(&dir).unwrap();

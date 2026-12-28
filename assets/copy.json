@@ -69,7 +69,6 @@
     "agentError": "Computer refused the request",
     "denied": "Command refused",
     "empty": "No answer",
-    "unconfigured": "Automation is not set up",
     "networkError": "Network error",
     "mayHaveArrived": "Connection lost. Your message may have arrived.",
     "unknown": "Request failed"

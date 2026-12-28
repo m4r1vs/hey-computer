@@ -7230,7 +7230,6 @@ mod tests {
     fn status_text_surfaces_warnings_and_active_threads() {
         let ok_status = protocol::Status {
             agent: protocol::AgentState::Ready,
-            automated_agent: Some(protocol::AgentState::Ready),
             active_threads: vec![protocol::ActiveThreadSummary {
                 conversation_id: 56,
                 turn_id: 56,

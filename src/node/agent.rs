@@ -1381,12 +1381,9 @@ fn config_option(session: &Value, id: &str) -> Option<String> {
 
 /// The environment on top of the node's own.
 ///
-/// The credential is chosen here: the user's own login, because everything
-/// that signs in with an API key is removed. Google allows that login only for
-/// a person's own requests, and [`NodeAgentPool::check`] lets only a human turn
-/// this far. Work that nobody asked for must not get here, and must not be
-/// given the automation key either: that key belongs to the server's second
-/// agent.
+/// Always uses the node user's OAuth login by stripping any ambient API-key
+/// environment variables (`acp::API_KEY_ENV`). [`NodeAgentPool::check`] lets
+/// only human turns reach this agent (`SEC-4`).
 fn agent_env(artifacts: &Path) -> AgentEnv {
     AgentEnv {
         set: vec![

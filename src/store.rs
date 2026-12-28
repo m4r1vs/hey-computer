@@ -1691,7 +1691,6 @@ fn fail_reason_str(reason: FailReason) -> &'static str {
         FailReason::AgentError => "agent_error",
         FailReason::Denied => "denied",
         FailReason::Empty => "empty",
-        FailReason::Unconfigured => "unconfigured",
         FailReason::NetworkError => "network_error",
     }
 }

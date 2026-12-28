@@ -58,9 +58,6 @@ final class ScratchDaemon {
         restart_delay_secs = 0.1
         [instructions]
         vault = "\(vault.path)"
-        [automation]
-        auth = "api_key"
-        base_url = "http://127.0.0.1:9"
         [context]
         time = false
         desktop = false

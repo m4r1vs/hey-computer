@@ -2922,11 +2922,7 @@ async fn linear_mcp_dcr_oauth_preserves_siblings_links_agents_and_decouples_mcp_
     let agy_link = h
         .state_dir
         .join("agy/antigravity-cli/mcp_oauth_tokens.json");
-    let auto_link = h
-        .state_dir
-        .join("automated/agy/antigravity-cli/mcp_oauth_tokens.json");
     assert_eq!(std::fs::read_link(&agy_link).unwrap(), shared_tokens);
-    assert_eq!(std::fs::read_link(&auto_link).unwrap(), shared_tokens);
 
     // Linear card is now Ok with action_kind == "oauth" (reconnect), zero secrets leaked.
     let health_text = client
