@@ -12,6 +12,9 @@
 //!   pages of one window that open each other with [`open`] and return with [`End::Back`].
 //! - **The window comes first.** A menu sends its page at once, with `busy`, and asks the daemon
 //!   then. What is on the page stays there when a request fails, with the error above it.
+//! - **What is typed early stays.** Until the program has said something, the window shows the page
+//!   that `nix/menus.nix` registers. It has to be the first page of the program: the shell empties
+//!   the field for one with another id, or for a `query`.
 //! - **Nothing is done twice.** After a change the list is asked again and replaced by `set`; a
 //!   note says that it worked, only if the daemon said so.
 //!
@@ -346,6 +349,8 @@ mod tests {
             let mut window = bench.open((*menu).into(), &tools);
             window.until(|page| page.view.id == menu.name()).await;
             assert_eq!(window.page.view.parent, None);
+            // The window has it already, with what was typed until now
+            assert_eq!(window.page.view.query, None, "{menu:?}");
             window.cancel().await;
             window.closed().await;
         }

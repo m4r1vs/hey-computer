@@ -99,6 +99,8 @@ pub struct Board<T, X> {
     about: Option<String>,
     /// What the window has.
     shown: Option<(View, Vec<Row>)>,
+    /// Whether it had a page of this menu.
+    begun: bool,
 }
 
 impl<T, X> Drop for Board<T, X> {
@@ -122,6 +124,7 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
             acted: false,
             about: None,
             shown: None,
+            begun: false,
         };
         (board, received)
     }
@@ -206,8 +209,10 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
             }
         }
         // Only once, as it would empty the field again, and not on the way back from a submenu,
-        // where the text of the list is still wanted
-        let query = view.query.take();
+        // where the text of the list is still wanted. Nor on the first page: the window was there
+        // before, and has what was typed meanwhile
+        let first = !std::mem::replace(&mut self.begun, true);
+        let query = view.query.take().filter(|_| !first);
         let (old_view, old_rows) = match self.shown.take() {
             Some((view, rows)) => (Some(view), rows),
             None => (None, Vec::new()),

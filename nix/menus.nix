@@ -18,6 +18,46 @@
 
   all = ["ask" "history" "projects" "schedules" "coding"];
 
+  copy = lib.importJSON ../assets/copy.json;
+
+  # What the window shows until the program has said something: the first page of that program, as
+  # `module-check.nix` compares. With another id the shell would empty the field for the page of the
+  # program, and what was typed early would be lost.
+  views = let
+    page = id: icon: more:
+      {
+        inherit id icon;
+        search = "title";
+        sort = "none";
+        accent = "tertiary";
+      }
+      // more;
+    list = id: icon: more:
+      page id {name = icon;} ({
+          inherit (copy.menus.${id}) placeholder;
+          busy = true;
+        }
+        // more);
+  in {
+    ask =
+      page "ask" (
+        if cfg.poses ? default
+        then {path = "${cfg.poses.default}";}
+        else {name = "ask";}
+      ) {
+        inherit (copy.ask) placeholder;
+        input = "text";
+        hint = copy.menus.ask.commands;
+      };
+    history = list "history" "conversation" {};
+    projects = list "projects" "folder" {columns = 2;};
+    schedules = list "schedules" "clock" {
+      layout = "tiles";
+      columns = 3;
+    };
+    coding = list "coding" "code" {};
+  };
+
   # What a caller can say to `ask`, by name: with `HEY_COMPUTER_*` it would also get
   # `HEY_COMPUTER_AGENT_TURN`, with which asking is refused, and a token. The same names are in
   # `VARIABLES` of `src/menus/tools.rs`.
@@ -157,6 +197,7 @@ in {
       lib.genAttrs cfg.names (name: {
         run = ["${hc.package}/bin/hey-computer-menus" name "--settings" "${settings}"];
         env = variables.${name} or ["HEY_COMPUTER_SOCKET"];
+        view = views.${name};
       })
     );
   };

@@ -11,8 +11,8 @@
 //! - **A question without an answer may have been asked.** The daemon can have it although it never
 //!   said so, and asking again costs a second run, so that is said in other words than a refusal.
 //! - **Files of the caller are copied before anything else** ([`Folder`]), because some callers
-//!   delete them as soon as the window is open. What is typed meanwhile only stays if this menu is
-//!   registered with a `view` of the same id: the shell empties the field for any other page.
+//!   delete them as soon as the window is open. What is typed meanwhile stays,
+//!   as the window has the same page already, see `views` in `nix/menus.nix`.
 //! - Without files, a question is about those that a file manager on the screen points at
 //!   ([`context`]). The window does not wait for them, but a question does, for a moment.
 

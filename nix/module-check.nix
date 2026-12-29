@@ -565,6 +565,10 @@
               type = lib.types.listOf lib.types.str;
               default = [];
             };
+            view = lib.mkOption {
+              type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+              default = null;
+            };
           };
         });
       };
@@ -993,6 +997,7 @@
   assert lib.assertMsg (
     menusDefault.programs.hey-computer.menus.enable
     && lib.attrNames (menusOf menusDefault) == lib.naturalSort menuNames
+    && (menusOf menusDefault).ask.view.icon == {name = "ask";}
     && lib.attrNames (menusOf menusSome) == ["ask"]
   )
   "with the shell, all five menus must be registered, or those that menus.names has";
@@ -1003,6 +1008,7 @@
     && lib.all (name: lib.hasPrefix "HEY_COMPUTER_" name && !(lib.hasInfix "*" name)) (menusOf menusAll).ask.env
     && lib.all (name: (menusOf menusAll).${name}.env == ["HEY_COMPUTER_SOCKET"]) (lib.remove "ask" menuNames)
     && lib.all (name: lib.elemAt (menusOf menusAll).${name}.run 1 == name) menuNames
+    && lib.all (name: (menusOf menusAll).${name}.view.id == name) menuNames
   )
   "every menu must be registered under its name, and ask with its twelve variables by name";
   # Darwin mode = "node" launchd assertions
@@ -1190,10 +1196,10 @@ in
       test -x "$(${pkgs.jq}/bin/jq -r .open "$settings")"
       test -x "$(${pkgs.jq}/bin/jq -r '.scope[0]' "$settings")"
       $hc --config "$(${pkgs.jq}/bin/jq -r .config "$settings")" debug config > /dev/null
-      # `opens MENU ARGV…`
+      # `opens MENU VIEW ARGV…`
       opens() {
-        local name=$1
-        shift
+        local name=$1 view=$2
+        shift 2
         test "$1" = "${package}/bin/hey-computer-menus"
         # What is written after `closed` is thrown away, so that waits for the page.
         : > "$TMPDIR/menu"
@@ -1204,12 +1210,20 @@ in
           done
           echo '{"closed":{"reason":"cancelled"}}'
         } | HOME=$TMPDIR XDG_RUNTIME_DIR=$TMPDIR ${pkgs.coreutils}/bin/timeout 20 "$@" > "$TMPDIR/menu"
-        ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" | ${pkgs.jq}/bin/jq -e --arg name "$name" '.view.id == $name' > /dev/null
+        # The window has the registered view until this one, so they have to be the same.
+        ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" | ${pkgs.jq}/bin/jq -e --argjson registered "$view" \
+          '.view as $first | $registered | to_entries | all(.value == $first[.key])' > /dev/null || {
+          echo "the view that nix/menus.nix registers for $name is not the first one of the program:" >&2
+          ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" >&2
+          exit 1
+        }
         # Nobody listens, which is fine, but its configuration must be
         refuse ${pkgs.gnugrep}/bin/grep -q 'reading\|parsing' "$TMPDIR/menu"
       }
-      ${lib.concatMapStrings (name: ''
-          opens ${lib.escapeShellArgs ([name] ++ (menusOf menusAll).${name}.run)}
+      ${lib.concatMapStrings (name: let
+          menu = (menusOf menusAll).${name};
+        in ''
+          opens ${lib.escapeShellArgs ([name (builtins.toJSON menu.view)] ++ menu.run)}
         '')
         menuNames}
 
