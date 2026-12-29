@@ -1,0 +1,9 @@
+[
+  {"address": "0x1", "mapped": true, "hidden": false, "pid": 300, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 3, "class": "terminal"},
+  {"address": "0x2", "mapped": true, "hidden": false, "pid": 100, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 0, "class": "browser"},
+  {"address": "0x3", "mapped": true, "hidden": false, "pid": 200, "workspace": {"id": -98, "name": "special:notes"}, "focusHistoryID": 2, "class": "notes"},
+  {"address": "0x4", "mapped": true, "hidden": false, "pid": 400, "workspace": {"id": 7, "name": "7"}, "focusHistoryID": 1, "class": "terminal"},
+  {"address": "0x5", "mapped": true, "hidden": true, "pid": 500, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 4, "class": "terminal"},
+  {"address": "0x6", "mapped": false, "hidden": false, "pid": 600, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 5, "class": "terminal"},
+  {"address": "0x7", "mapped": true, "hidden": false, "pid": -1, "workspace": {"id": 2, "name": "2"}, "focusHistoryID": 6, "class": ""}
+]

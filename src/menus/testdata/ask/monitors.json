@@ -1,0 +1,4 @@
+[
+  {"id": 0, "name": "LEFT", "focused": false, "activeWorkspace": {"id": 7, "name": "7"}, "specialWorkspace": {"id": 0, "name": ""}},
+  {"id": 1, "name": "RIGHT", "focused": true, "activeWorkspace": {"id": 2, "name": "2"}, "specialWorkspace": {"id": -98, "name": "special:notes"}}
+]
