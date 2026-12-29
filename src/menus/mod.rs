@@ -57,6 +57,7 @@ use self::tools::Tools;
 use crate::config::Config;
 
 /// What the page of a menu says that is not built yet.
+#[cfg(any(test, not(all(feature = "menus-ask", feature = "menus-lists"))))]
 const NOT_BUILT: &str = "Not built yet";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -163,6 +164,7 @@ pub fn open<'a>(
 }
 
 /// The page of a menu that is not built yet.
+#[cfg(any(test, not(all(feature = "menus-ask", feature = "menus-lists"))))]
 async fn stub(menu: Menu, shell: &mut Shell, parent: Option<&str>) -> End {
     shell.view(View {
         parent: parent.map(str::to_string),
