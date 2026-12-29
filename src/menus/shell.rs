@@ -334,14 +334,6 @@ impl Sender {
         self.send(ToShell::Set(rows));
     }
 
-    pub fn update(&self, update: Update) {
-        self.send(ToShell::Update(Box::new(update)));
-    }
-
-    pub fn remove(&self, ids: Vec<String>) {
-        self.send(ToShell::Remove(ids));
-    }
-
     pub fn done(&self) {
         self.send(ToShell::Done(Empty {}));
     }

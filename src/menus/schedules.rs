@@ -146,7 +146,7 @@ impl Schedules {
             &record.schedule_spec,
             times(schedule),
             if record.managed {
-                "managed nixconfig config"
+                "managed config"
             } else {
                 "custom agent"
             },

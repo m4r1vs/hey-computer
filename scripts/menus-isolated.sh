@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Runs a command where it cannot reach the session it is started from: test/isolated.sh [--bind PATH]… CMD…
+# Runs a command where it cannot reach the session it is started from: scripts/menus-isolated.sh [--bind PATH]… CMD…
 # An empty home, no session and system bus but a private one, no network but this machine's own 127.0.0.1, no
 # secrets, and an environment built from nothing. Only this directory and each PATH can be written.
-# Compile before: `cargo test --no-run && test/isolated.sh cargo test --offline`.
+# Compile before: `cargo test --no-run && scripts/menus-isolated.sh cargo test --offline`.
 # Tests refuse to run (exit code 97) without it.
 set -euo pipefail
 
@@ -38,14 +38,12 @@ hide=(--tmpfs "$HOME" --tmpfs /tmp --tmpfs /run --dir "/run/user/$(id -u)")
 [ ! -L /run/current-system ] || hide+=(--symlink "$(readlink /run/current-system)" /run/current-system)
 cargo=${CARGO_HOME:-$HOME/.cargo}
 [ ! -d "$cargo" ] || hide+=(--ro-bind "$cargo" "$cargo")
-# A link to sources next to this repository
-[ ! -L "$root/shell" ] || hide+=(--ro-bind "$(readlink -f "$root/shell")" "$(readlink -f "$root/shell")")
 
 # Below a short path, because that of a socket may only have 107 bytes
 box=/tmp/box
 hide+=(--bind "$work" "$box")
 environment=(
-  ISOLATED=1 "USER=$(id -un)" "LOGNAME=$(id -un)" "PATH=$root/test/fake-bin:$PATH" TERM=dumb LANG=C.UTF-8
+  ISOLATED=1 "USER=$(id -un)" "LOGNAME=$(id -un)" "PATH=$PATH" TERM=dumb LANG=C.UTF-8
   "HOME=$box/home" "XDG_CONFIG_HOME=$box/config" "XDG_CACHE_HOME=$box/cache" "XDG_STATE_HOME=$box/state"
   "XDG_DATA_HOME=$box/data" "XDG_RUNTIME_DIR=$box/runtime" "CARGO_HOME=$cargo"
   # Without it, bash reads /etc/bashrc if its input is a socket, and gets the environment of a login
@@ -54,7 +52,7 @@ environment=(
 # What the compiler of a devShell needs, or cargo would build everything again
 while IFS= read -r -d '' variable; do
   case $variable in
-    NIX_* | PKG_CONFIG* | CARGO_TARGET_DIR=* | RUSTFLAGS=* | LOCALE_ARCHIVE=* | WAYLAND_SHELL_EMOJI=*) environment+=("$variable") ;;
+    NIX_* | PKG_CONFIG* | CARGO_TARGET_DIR=* | RUSTFLAGS=* | LOCALE_ARCHIVE=*) environment+=("$variable") ;;
   esac
 done < <(env -0)
 

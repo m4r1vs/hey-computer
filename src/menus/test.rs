@@ -20,8 +20,7 @@ use tokio::task::JoinHandle;
 use super::daemon::Daemon;
 use super::settings::Settings;
 use super::shell::{
-    Back, Closed, FromShell, MAX_LINE, Opened, Pick, Reason, Row, Shell, State, ToShell, Typed,
-    View,
+    Back, Closed, FromShell, MAX_LINE, Pick, Reason, Row, Shell, State, ToShell, Typed, View,
 };
 use super::tools::Tools;
 use super::{End, Page, open};
@@ -467,12 +466,6 @@ impl Window {
         let events = self.events.as_mut().expect("the window is closed");
         // A menu that ended does not read any more.
         let _ = events.write_all(line.as_bytes()).await;
-    }
-
-    pub async fn opened(&mut self, features: &[&str]) {
-        let features = features.iter().map(|f| f.to_string()).collect();
-        self.send(FromShell::Opened(Opened { v: 1, features }))
-            .await;
     }
 
     /// Picks a row that is there. `action` is empty for Enter if the page has no actions.
