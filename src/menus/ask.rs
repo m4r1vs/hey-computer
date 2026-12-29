@@ -8,8 +8,11 @@
 //!   only a failure is told.
 //! - The field alone submits its text. With an offered question the page searches instead, as only
 //!   then the menu hears when the field is empty again.
+//! - **A question without an answer may have been asked.** The daemon can have it although it never
+//!   said so, and asking again costs a second run, so that is said in other words than a refusal.
 //! - **Files of the caller are copied before anything else** ([`Folder`]), because some callers
-//!   delete them as soon as the window is open.
+//!   delete them as soon as the window is open. What is typed meanwhile only stays if this menu is
+//!   registered with a `view` of the same id: the shell empties the field for any other page.
 //! - Without files, a question is about those that a file manager on the screen points at
 //!   ([`context`]). The window does not wait for them, but a question does, for a moment.
 
@@ -27,10 +30,10 @@ use super::shell::{Accent, FromShell, Icon, Input, Other, Row, Sender, Shell, Vi
 use super::text::{clean, fill, join, trunc};
 use super::tools::Tools;
 use super::{About, End, Menu};
-use crate::attachments::{MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_TOTAL_RAW_BYTES};
+use crate::attachments::{MAX_ATTACHMENTS, MAX_TOTAL_RAW_BYTES};
 use crate::cli::Question;
 use crate::copy;
-use crate::protocol::{AgentState, InputSource, Status};
+use crate::protocol::{AgentState, AttachmentKind, InputSource, Status};
 
 /// Whether the menu is built. The Home Manager module reads this line and registers it then.
 pub const READY: bool = true;
@@ -93,7 +96,7 @@ async fn run_in(
     // Without rows the window would wait for some.
     page.window.done();
     page.offer();
-    if let Some(problem) = &page.subject.problem {
+    if let Some(problem) = page.subject.problem(false) {
         page.window.error(problem);
     }
     page.ask_status();
@@ -175,7 +178,9 @@ struct Subject {
     pose: Option<String>,
     offer: Option<Offer>,
     /// Why no question can be sent.
-    problem: Option<String>,
+    unsendable: Option<String>,
+    /// Why no reply can be sent. A new question can.
+    unknown: Option<String>,
     /// Nothing was said that rules out the files on the screen.
     alone: bool,
     /// Has the copies of the files in it.
@@ -195,6 +200,12 @@ impl From<About> for Subject {
 }
 
 impl Subject {
+    /// Why a question cannot be sent. `new` is one that begins a conversation.
+    fn problem(&self, new: bool) -> Option<&str> {
+        let unknown = self.unknown.as_ref().filter(|_| !new);
+        self.unsendable.as_ref().or(unknown).map(String::as_str)
+    }
+
     /// Copies files.
     fn of_caller(tools: &Tools, places: Option<Places>) -> Self {
         let copy = &copy::shared().menus.ask;
@@ -232,16 +243,16 @@ impl Subject {
             match id.trim().trim_start_matches('#').parse() {
                 Ok(id) => subject.reply_to = Some(id),
                 Err(_) => {
-                    subject.problem = Some(format!("There is no conversation “{}”", trunc(id, 24)))
+                    subject.unknown = Some(format!("There is no conversation “{}”", trunc(id, 24)))
                 }
             }
         }
         if files.len() + images.len() > MAX_ATTACHMENTS {
-            subject.problem = Some(fill(&copy.too_many, "n", MAX_ATTACHMENTS));
+            subject.unsendable = Some(fill(&copy.too_many, "n", MAX_ATTACHMENTS));
         } else if !(files.is_empty() && images.is_empty())
             && let Err(problem) = subject.take(files, images, places)
         {
-            subject.problem = Some(problem);
+            subject.unsendable = Some(problem);
         }
         subject
     }
@@ -254,16 +265,15 @@ impl Subject {
     ) -> Result<(), String> {
         let places = places.ok_or("There is no directory for the attachments")?;
         let folder = Folder::new(&places.runtime).map_err(|error| error.to_string())?;
-        let all = files.iter().map(|path| (path, MAX_FILE_BYTES, false));
-        let all = all.chain(images.iter().map(|path| (path, MAX_IMAGE_BYTES, true)));
+        let all = files.iter().map(|path| (path, AttachmentKind::File));
+        let all = all.chain(images.iter().map(|path| (path, AttachmentKind::Image)));
         let mut size = 0;
-        for (number, (path, limit, image)) in all.enumerate() {
-            let taken = folder.take(number, path, limit)?;
+        for (number, (path, kind)) in all.enumerate() {
+            let taken = folder.take(number, path, kind)?;
             size += std::fs::metadata(&taken).map_or(0, |meta| meta.len());
-            if image {
-                &mut self.images
-            } else {
-                &mut self.files
+            match kind {
+                AttachmentKind::File => &mut self.files,
+                AttachmentKind::Image => &mut self.images,
             }
             .push(taken);
         }
@@ -571,7 +581,7 @@ impl Page {
                 None => return None,
             }
         }
-        if let Some(problem) = &self.subject.problem {
+        if let Some(problem) = self.subject.problem(typing.new) {
             self.window.error(problem);
             return None;
         }
@@ -661,7 +671,7 @@ impl Page {
             }
             News::Sent(Err(failure)) => {
                 self.settle_down();
-                self.tools.fail(&self.window, &failure).await;
+                self.refused(failure).await;
                 // It may have gone just now.
                 self.ask_status();
             }
@@ -672,6 +682,32 @@ impl Page {
             }
         }
         (!self.window.is_open()).then_some(End::Closed)
+    }
+
+    /// Says why a question was not taken, or that nobody knows whether it was.
+    async fn refused(&self, failure: Failure) {
+        let copy = copy::shared();
+        let unsure = &copy.fail.may_have_arrived;
+        let failure = match failure {
+            Failure::Said(words) if words != *unsure => Failure::Said(self.shorter(words)),
+            Failure::Said(_) | Failure::Unanswered => {
+                let what = &copy.menus.failure.unanswered;
+                return self.tools.report(&self.window, what, unsure).await;
+            }
+            other => other,
+        };
+        self.tools.fail(&self.window, &failure).await;
+    }
+
+    /// Files by their names. Where the copies are is nothing that anybody chose.
+    fn shorter(&self, mut words: String) -> String {
+        let (files, images) = self.files();
+        for path in files.iter().chain(&images) {
+            if let Some(name) = path.file_name() {
+                words = words.replace(&*path.to_string_lossy(), &name.to_string_lossy());
+            }
+        }
+        words
     }
 
     /// The text is still in the field.
@@ -714,6 +750,9 @@ mod tests {
         let path = page.view.icon.as_ref().unwrap().path.as_ref().unwrap();
         path.file_stem().unwrap().to_str().unwrap()
     }
+
+    /// Of a question that the daemon may have.
+    const UNSURE: &str = "Computer did not answer: Connection lost. Your message may have arrived.";
 
     /// The made up daemon has one active conversation.
     fn known(page: &Shown) -> bool {
@@ -955,15 +994,45 @@ mod tests {
         for _ in 0..3 {
             window.submit("Is it raining?").await;
         }
-        assert_eq!(window.error().await, "Computer did not answer");
+        assert_eq!(window.error().await, UNSURE);
         assert_eq!(asked(&daemon).len(), 1);
         // The status is asked again, as it may have changed
         let offline = |page: &Shown| page.view.status.as_deref() == Some("Offline");
         window.until(offline).await;
-        assert_eq!(
-            window.page.error.as_deref(),
-            Some("Computer did not answer")
-        );
+        assert_eq!(window.page.error.as_deref(), Some(UNSURE));
+    }
+
+    #[tokio::test]
+    async fn the_connection_can_go_after_the_question_went() {
+        let bench = Bench::new("ask-lost");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.answer(|request| match request {
+            Request::Ask { .. } => Some(Reply::Error {
+                message: crate::node::LOST_IN_FLIGHT.to_string(),
+            }),
+            _ => None,
+        });
+        let mut window = bench.open(Opened::Ask(None), &bench.tools(&daemon));
+        window.until(known).await;
+        window.submit("Is it raining?").await;
+        assert_eq!(window.error().await, UNSURE);
+        window.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn what_is_typed_before_the_page_is_there_counts() {
+        let bench = Bench::new("ask-early");
+        let daemon = FakeDaemon::start(&bench);
+        let offer = ("HEY_COMPUTER_DEFAULT_PROMPT", "What is it?");
+        for variables in [[("", "")], [offer]] {
+            let tools = bench.tools_with(&daemon, bench.settings(), vec![], variables);
+            let (mut shell, mut window) = bench.window();
+            // The registered page is a plain field, which submits
+            window.submit("Is it raining?").await;
+            assert_eq!(run(&tools, &mut shell, None, None).await, End::Closed);
+            assert_eq!(asked(&daemon).pop(), Some(question("Is it raining?")));
+        }
+        assert_eq!(asked(&daemon).len(), 2);
     }
 
     #[tokio::test]
@@ -982,8 +1051,9 @@ mod tests {
         window.cancel().await;
         assert!(!window.closed().await);
         let said = bench.calls("notify").join("\n");
-        assert!(said.contains("Computer did not take the request"), "{said}");
         assert!(said.contains("Computer did not answer"), "{said}");
+        assert!(said.contains("Your message may have arrived"), "{said}");
+        assert!(!said.contains("did not take"), "{said}");
         assert_eq!(asked(&daemon).len(), 1);
     }
 
@@ -1207,10 +1277,8 @@ mod tests {
         // The daemon reads them before it takes the question.
         daemon.answer(|request| match request {
             Request::Ask { attachments, .. } => {
-                let read = attachments
-                    .iter()
-                    .map(|a| std::fs::read_to_string(&a.path).unwrap());
-                assert_eq!(read.collect::<Vec<_>>(), ["a song", "a picture"]);
+                let read = attachments.iter().map(|a| std::fs::read(&a.path).unwrap());
+                assert_eq!(read.collect::<Vec<_>>(), [b"a song", desktop::PNG]);
                 None
             }
             _ => None,
@@ -1220,7 +1288,7 @@ mod tests {
             bench.dir().join("a.png"),
         );
         std::fs::write(&song, "a song").unwrap();
-        std::fs::write(&picture, "a picture").unwrap();
+        std::fs::write(&picture, desktop::PNG).unwrap();
         let list = |path: &PathBuf| format!("{}\n", path.display());
         let tools = bench.tools_with(
             &daemon,
@@ -1256,13 +1324,16 @@ mod tests {
     async fn what_cannot_be_sent_is_said_at_once() {
         let bench = Bench::new("ask-problems");
         let daemon = FakeDaemon::start(&bench);
-        let file = |name: &str, size: u64| {
+        let file = |name: &str, start: &[u8], size: u64| {
             let path = bench.dir().join(name);
-            std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+            std::fs::write(&path, start).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path);
+            file.unwrap().set_len(size).unwrap();
             format!("{}\n", path.display())
         };
-        let large: String = (0..3).map(|i| file(&format!("{i}.png"), 6 << 20)).collect();
-        let many: String = (0..9).map(|i| file(&format!("{i}.md"), 1)).collect();
+        let large = (0..3).map(|i| file(&format!("{i}.png"), desktop::PNG, 6 << 20));
+        let large: String = large.collect();
+        let many: String = (0..9).map(|i| file(&format!("{i}.md"), b"x", 1)).collect();
         let gone = bench.dir().join("gone.md").display().to_string();
         let file_name = "HEY_COMPUTER_ATTACH_FILE";
         for (name, value, problem) in [
@@ -1275,8 +1346,18 @@ mod tests {
             (file_name, gone.as_str(), "gone.md is not there any more"),
             (
                 file_name,
-                file("long.md", MAX_FILE_BYTES as u64 + 1).as_str(),
+                file("long.md", b"x", (512 << 10) + 1).as_str(),
                 "long.md: larger than 512 KiB",
+            ),
+            (
+                "HEY_COMPUTER_ATTACH_IMAGE",
+                file("photo.heic", b"\0\0\0\x18ftypheic", 12).as_str(),
+                "photo.heic: not a PNG, JPEG, WebP or GIF image",
+            ),
+            (
+                file_name,
+                file("empty.md", b"", 0).as_str(),
+                "empty.md: this file is empty",
             ),
             (
                 "HEY_COMPUTER_REPLY_TO",
@@ -1293,6 +1374,65 @@ mod tests {
             window.closed().await;
         }
         assert!(daemon.asked().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_conversation_can_be_left() {
+        let bench = Bench::new("ask-unknown");
+        let daemon = FakeDaemon::start(&bench);
+        let problem = "There is no conversation “the last”";
+        let open = |file: &str| {
+            let args = vec!["the last".to_string()];
+            let variables = [("HEY_COMPUTER_ATTACH_FILE", file)];
+            let tools = bench.tools_with(&daemon, bench.settings(), args, variables);
+            bench.open(Opened::Ask(None), &tools)
+        };
+        let mut window = open("");
+        assert_eq!(window.error().await, problem);
+        window.submit("x").await;
+        assert_eq!(window.error().await, problem);
+        window.submit("/new x").await;
+        assert!(window.closed().await);
+        let new = Asked {
+            new: true,
+            ..question("x")
+        };
+        assert_eq!(asked(&daemon), [new]);
+
+        // But not with files that nobody takes
+        let mut window = open("/nowhere/a.md");
+        window.submit("/new x").await;
+        for _ in 0..2 {
+            assert_eq!(window.error().await, "a.md is not there any more");
+            window.page.error = None;
+        }
+        window.cancel().await;
+        window.closed().await;
+        assert_eq!(asked(&daemon).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reason_names_no_directory() {
+        let bench = Bench::new("ask-named");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.answer(|request| match request {
+            Request::Ask { attachments, .. } => {
+                let path = attachments[0].path.display();
+                let message = format!("checking attachment {path}: too old");
+                Some(Reply::Error { message })
+            }
+            _ => None,
+        });
+        let file = bench.dir().join("note.md");
+        std::fs::write(&file, "a note").unwrap();
+        let file = file.display().to_string();
+        let variables = [("HEY_COMPUTER_ATTACH_FILE", file.as_str())];
+        let tools = bench.tools_with(&daemon, bench.settings(), vec![], variables);
+        let mut window = bench.open(Opened::Ask(None), &tools);
+        window.until(known).await;
+        window.submit("x").await;
+        assert_eq!(window.error().await, "checking attachment note.md: too old");
+        window.cancel().await;
     }
 
     #[tokio::test]
@@ -1527,13 +1667,15 @@ mod tests {
         let daemon = FakeDaemon::start(&bench);
         let (settings, places) = desktop::desktop(&bench);
         desktop::select(&bench, bench.dir(), &[], None);
-        let file = bench.dir().join("a.md");
-        std::fs::write(&file, "a").unwrap();
-        let file = file.display().to_string();
+        let file = |name: &str, content: &[u8]| {
+            let path = bench.dir().join(name);
+            std::fs::write(&path, content).unwrap();
+            path.display().to_string()
+        };
         for (name, value) in [
             ("REPLY_TO", "41"),
-            ("ATTACH_FILE", file.as_str()),
-            ("ATTACH_IMAGE", file.as_str()),
+            ("ATTACH_FILE", file("a.md", b"a").as_str()),
+            ("ATTACH_IMAGE", file("a.png", desktop::PNG).as_str()),
         ] {
             let variables = [(&*format!("HEY_COMPUTER_{name}"), value)];
             let tools = bench.tools_with(&daemon, settings.clone(), vec![], variables);

@@ -33,6 +33,7 @@ use crate::attachments::{
 };
 use crate::config::normalize_lexical;
 use crate::copy;
+use crate::protocol::AttachmentKind;
 
 /// For each program that is asked.
 const LIMIT: Duration = Duration::from_secs(1);
@@ -97,13 +98,23 @@ impl Folder {
     }
 
     /// Copies a file, which its owner may delete at any time, under its own name. `number` is
-    /// another one for each. The error is what a person reads.
-    pub fn take(&self, number: usize, path: &Path, limit: usize) -> Result<PathBuf, String> {
+    /// another one for each. The error is what a person reads. What the daemon would refuse is one
+    /// too, because that would only come after the question was typed, and name the copy.
+    pub fn take(
+        &self,
+        number: usize,
+        path: &Path,
+        kind: AttachmentKind,
+    ) -> Result<PathBuf, String> {
+        let limit = match kind {
+            AttachmentKind::File => MAX_FILE_BYTES,
+            AttachmentKind::Image => MAX_IMAGE_BYTES,
+        };
         let name = path.file_name().unwrap_or(path.as_os_str());
         let shown = trunc(&name.to_string_lossy(), MAX_NAME);
         let copied = (|| {
             // A FIFO would never open otherwise.
-            let mut from = std::fs::OpenOptions::new()
+            let from = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(path)?;
@@ -111,17 +122,35 @@ impl Folder {
             if !meta.is_file() {
                 return Err(io::Error::other("this is not a file"));
             }
-            if meta.len() > limit as u64 {
+            let mut content = Vec::new();
+            // It may grow meanwhile
+            from.take(limit as u64 + 1).read_to_end(&mut content)?;
+            if content.len() > limit {
                 let limit = match limit >> 20 {
                     0 => format!("{} KiB", limit >> 10),
                     mib => format!("{mib} MiB"),
                 };
                 return Err(io::Error::other(format!("larger than {limit}")));
             }
+            let problem = match kind {
+                _ if content.is_empty() => Some("this file is empty"),
+                AttachmentKind::Image if detect_image_mime(&content).is_none() => {
+                    Some("not a PNG, JPEG, WebP or GIF image")
+                }
+                AttachmentKind::File
+                    if content.contains(&0) || std::str::from_utf8(&content).is_err() =>
+                {
+                    Some("this is not a text file")
+                }
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                return Err(io::Error::other(problem));
+            }
             let dir = self.0.join(number.to_string());
             std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
             let to = dir.join(name);
-            io::copy(&mut from, &mut private_file(&to)?)?;
+            private_file(&to)?.write_all(&content)?;
             Ok(to)
         })();
         copied.map_err(|error| match error.kind() {
@@ -492,8 +521,9 @@ fn look(path: &Path, room: usize) -> (Kind, String) {
     let mime = match image {
         Some(mime) => mime,
         None if size == 0 => "inode/x-empty",
-        None if text && read.is_ok() => text_mime_for_path(path),
-        None => "unknown",
+        None if read.is_err() => "unknown",
+        None if text => text_mime_for_path(path),
+        None => other_mime(path, &start),
     };
     let fits = read.is_ok() && !start.is_empty() && size <= room;
     let kind = match image {
@@ -506,6 +536,35 @@ fn look(path: &Path, room: usize) -> (Kind, String) {
         _ => "attached",
     };
     (kind, format!("file: {mime}, {size} B, {done}"))
+}
+
+/// What a file is that is neither an image nor a text that can be sent, for the manifest.
+fn other_mime(path: &Path, start: &[u8]) -> &'static str {
+    // Some have no name that says it
+    const STARTS: [(&[u8], &str); 8] = [
+        (b"%PDF-", "application/pdf"),
+        (b"PK\x03\x04", "application/zip"),
+        (b"\x1f\x8b", "application/gzip"),
+        (b"\x28\xb5\x2f\xfd", "application/zstd"),
+        (b"\xfd7zXZ\0", "application/x-xz"),
+        (b"SQLite format 3\0", "application/vnd.sqlite3"),
+        (b"\x7fELF", "application/x-executable"),
+        (b"OggS", "application/ogg"),
+    ];
+    let found = STARTS.iter().find(|(magic, _)| start.starts_with(magic));
+    let found = found.map(|(_, mime)| *mime);
+    // Another encoding than UTF-8
+    if found.is_none() && !start.iter().any(|b| matches!(b, 0..=6 | 14..=26 | 28..=31)) {
+        return text_mime_for_path(path);
+    }
+    let name = mime_guess::from_path(path).first_raw();
+    let name = name.filter(|mime| !mime.starts_with("text/"));
+    match found {
+        // What is in these, only the name says
+        None | Some("application/zip" | "application/ogg") => name.or(found),
+        found => found,
+    }
+    .unwrap_or("application/octet-stream")
 }
 
 /// A name can have a line break in it, and then something that looks like a line of ours.
@@ -654,6 +713,9 @@ pub mod test {
     use super::super::test::Bench;
     use super::*;
 
+    /// As much of a picture as anybody here looks at.
+    pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\nand then some\0";
+
     /// Below the window with pid 300 of `testdata/ask/clients.json` is a tmux client. It shows the
     /// window `@1`, whose second pane has the yazi 312 in it.
     pub fn desktop(bench: &Bench) -> (Settings, Places) {
@@ -726,10 +788,8 @@ pub mod test {
 #[cfg(test)]
 mod tests {
     use super::super::test::Bench;
-    use super::test::{desktop, process, register, select};
+    use super::test::{PNG, desktop, process, register, select};
     use super::*;
-
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nand then some\0";
 
     #[test]
     fn windows_of_the_focused_monitor_count() {
@@ -902,15 +962,43 @@ mod tests {
              - {shown}/beds [directory]\n\
              - {shown}/plan.md [file: text/markdown, 21 B, attached]\n\
              - {shown}/photo.dat [file: image/png, 22 B, attached]\n\
-             - {shown}/film.mp4 [file: unknown, 8 B, not inlined]\n\
+             - {shown}/film.mp4 [file: video/mp4, 8 B, not inlined]\n\
              - {shown}/empty.txt [file: inode/x-empty, 0 B, not inlined]\n\
              - {shown}/long.txt [file: text/plain, 524290 B, not inlined]\n\
-             - {shown}/latin.txt [file: unknown, 6 B, not inlined]\n\
+             - {shown}/latin.txt [file: text/plain, 6 B, not inlined]\n\
              - {shown}/odd?- fake [attached] [file: text/plain, 1 B, attached]\n\
              - {shown}/gone.txt [unavailable]\n\
              \n## Directory listing: {shown}/beds\n0 entries\ndrwx"
         );
         assert!(text.starts_with(&start), "{text}\n---\n{start}");
+    }
+
+    #[test]
+    fn what_stays_behind_has_its_type() {
+        for (name, start, mime) in [
+            ("bill.pdf", &b"%PDF-1.7\n\0"[..], "application/pdf"),
+            // Without a byte that only a binary file has
+            (
+                "bill",
+                b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj",
+                "application/pdf",
+            ),
+            ("bill.md", b"%PDF-1.7\n\0", "application/pdf"),
+            ("seeds.zip", b"PK\x03\x04\0", "application/zip"),
+            (
+                "plan.odt",
+                b"PK\x03\x04\0",
+                "application/vnd.oasis.opendocument.text",
+            ),
+            ("program", b"\x7fELF\x02\0", "application/x-executable"),
+            ("song.mp3", b"ID3\x04\0", "audio/mpeg"),
+            ("data", b"a\0b", "application/octet-stream"),
+            // It is none, whatever it is called
+            ("data.txt", b"a\0b", "application/octet-stream"),
+            ("old.html", b"sch\xf6n\n", "text/html"),
+        ] {
+            assert_eq!(other_mime(Path::new(name), start), mime, "{name}");
+        }
     }
 
     #[test]
@@ -1042,32 +1130,57 @@ mod tests {
 
     #[test]
     fn a_file_is_taken_as_it_is_now() {
+        use crate::protocol::Attachment;
         let bench = Bench::new("context-take");
         let folder = Folder::new(&bench.dir().join("run")).unwrap();
         let path = bench.dir().join("now.md");
         std::fs::write(&path, "one").unwrap();
-        let taken = folder.take(0, &path, 3).unwrap();
-        let again = folder.take(1, &path, 3).unwrap();
+        let (file, image) = (AttachmentKind::File, AttachmentKind::Image);
+        let taken = folder.take(0, &path, file).unwrap();
+        let again = folder.take(1, &path, file).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_ne!(taken, again);
         assert_eq!(taken.file_name().unwrap(), "now.md");
         assert_eq!(std::fs::read_to_string(&taken).unwrap(), "one");
         assert_eq!(std::fs::metadata(&taken).unwrap().mode() & 0o777, 0o600);
 
-        let said = |path: &Path, limit| folder.take(2, path, limit).unwrap_err();
-        assert_eq!(said(&path, 3), "now.md is not there any more");
+        let said = |path: &Path, kind| folder.take(2, path, kind).unwrap_err();
+        assert_eq!(said(&path, file), "now.md is not there any more");
         assert_eq!(
-            said(bench.dir(), 3).split(": ").nth(1),
+            said(bench.dir(), file).split(": ").nth(1),
             Some("this is not a file")
         );
-        std::fs::write(&path, "x".repeat(2049)).unwrap();
-        assert_eq!(said(&path, 2048), "now.md: larger than 2 KiB");
+        // Each is something that the daemon refuses
+        for (content, kind, why) in [
+            (&b""[..], file, "this file is empty"),
+            (b"", image, "this file is empty"),
+            (b"a\0b", file, "this is not a text file"),
+            (b"sch\xf6n", file, "this is not a text file"),
+            (PNG, file, "this is not a text file"),
+            (b"a picture", image, "not a PNG, JPEG, WebP or GIF image"),
+            (&vec![b'x'; MAX_FILE_BYTES + 1], file, "larger than 512 KiB"),
+            (&vec![0; MAX_IMAGE_BYTES + 1], image, "larger than 10 MiB"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(said(&path, kind), format!("now.md: {why}"));
+            let (kind, path) = (kind, path.clone());
+            let attachment = Attachment {
+                kind,
+                path,
+                name: None,
+                data_base64: None,
+                text: None,
+            };
+            assert!(crate::attachments::load_all(&[attachment]).is_err());
+        }
+        std::fs::write(&path, vec![b'x'; MAX_FILE_BYTES]).unwrap();
+        assert!(folder.take(3, &path, file).is_ok());
         // It would never be opened
         let name = CString::new(bench.dir().join("fifo").as_os_str().as_bytes()).unwrap();
         // SAFETY: the name lives until the call is over.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(
-            said(&bench.dir().join("fifo"), 3),
+            said(&bench.dir().join("fifo"), file),
             "fifo: this is not a file"
         );
     }
