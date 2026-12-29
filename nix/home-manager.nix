@@ -2797,8 +2797,6 @@ in {
       [cfg.package]
       # The icon theme entry `hey-computer`, which notifications name.
       ++ lib.optional isLinux self.packages.${system}.icons
-      # The font of the viewer's cards.
-      ++ lib.optional isLinux pkgs.roboto-flex
       ++ lib.optional (cfg.viewer.package != null) cfg.viewer.package
       ++ lib.optional (isLinux && cfg.messengerBridge.enable && cfg.messengerBridge.package != null) cfg.messengerBridge.package
       ++ lib.optional (cfg.googleWorkspace.enable && cfg.googleWorkspace.authHelper.enable && cfg.googleWorkspace.package != null) googleWorkspaceAuth

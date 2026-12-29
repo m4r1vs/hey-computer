@@ -135,13 +135,14 @@ struct StepperView: View {
 struct StepsView: View {
     let rows: [CardRow]
 
+    private let number = DisplayFont.font(28, .regular, isNumber: true)
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             ForEach(rows.indices, id: \.self) { index in
                 HStack(alignment: .firstTextBaseline, spacing: 14) {
-                    Text("\(index + 1)").font(.display(30)).foregroundStyle(.accentText)
+                    OnItsLine(above: number.capHeight + 4) { Text("\(index + 1)").font(Font(number)).foregroundStyle(.accentText) }
                         .frame(width: rows.count > 9 ? 34 : 20, alignment: .leading)
-                        .padding(.bottom, -8).padding(.top, -3)
                     if case .entry(let item, let facts, let body, let buttons) = rows[index] {
                         EntryView(item: item, facts: facts, blocks: body, buttons: buttons, hasIconColumn: false, isStep: true)
                     } else {

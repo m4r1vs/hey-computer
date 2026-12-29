@@ -15,11 +15,6 @@ enum CoverMetrics {
     static func fade(holdsWords: Bool) -> CGFloat { holdsWords ? 56 : 128 }
 }
 
-extension Font {
-    /// The numbers and the names that a card is about. A serif, as the answers around have one.
-    static func display(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight, design: .serif) }
-}
-
 /// The head of a card: a picture from rim to rim, and what the card says first.
 struct CoverView<Standing: View>: View {
     let cover: CardNode.Cover
@@ -128,7 +123,7 @@ private struct Words<Standing: View>: View {
             VStack(alignment: .leading, spacing: 6) {
                 over
                 title
-                if let note = cover.note { Text(note).font(.title3).foregroundStyle(.smallPrint) }
+                if let note = cover.note { Text(note).font(.title3).foregroundStyle(.smallPrint).padding(.top, 3) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -148,7 +143,7 @@ private struct Words<Standing: View>: View {
                 }
             } else {
                 title
-                if let note = cover.note { Text(note).font(.title3).opacity(0.88).padding(.top, 6) }
+                if let note = cover.note { Text(note).font(.title3).opacity(0.88).padding(.top, 9) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -171,31 +166,38 @@ private struct Words<Standing: View>: View {
 
     /// As large as it can be without breaking a word.
     @ViewBuilder private var title: some View {
-        if let title = cover.title { TitleView(title: title, most: cover.isOnPicture ? 58 : 44) }
+        if let title = cover.title { TitleView(title: title, most: cover.isOnPicture ? 54 : 42) }
     }
 
     /// The sign of a degree is made for text, and too large beside a large number.
     private struct Number: View {
         let text: String
 
+        private let digitFont = DisplayFont.font(116, .regular, isNumber: true)
+        private let minusFont = DisplayFont.font(74, .regular)
+        private let degreeFont = DisplayFont.font(66, .regular)
+
         var body: some View {
             let isDegree = text.hasSuffix("°")
             let digits = isDegree ? String(text.dropLast()) : text
             let isBelowZero = digits.hasPrefix("-") || digits.hasPrefix("−")
-            HStack(alignment: .top, spacing: 2) {
-                // The minus of a number this large is as wide as a dash.
-                if isBelowZero { Text("−").font(.display(76, .regular)).offset(y: 34).padding(.trailing, 3) }
-                Text(isBelowZero ? String(digits.dropFirst()) : digits).font(.display(124, .light)).kerning(-4)
-                if isDegree { Text("°").font(.display(66, .light)).offset(y: 10) }
+            let height = digitFont.capHeight
+            OnItsLine(above: height + 5, below: 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    // As large as the digits it would be a dash. It is at half their height.
+                    if isBelowZero { Text("−").font(Font(minusFont)).offset(y: 0.29 * minusFont.pointSize - height / 2).padding(.trailing, 5) }
+                    Text(isBelowZero ? String(digits.dropFirst()) : digits).font(Font(digitFont)).kerning(-3.5)
+                    // Its top is that of the digits.
+                    if isDegree { Text("°").font(Font(degreeFont)).offset(y: degreeFont.capHeight - height) }
+                }
+                .lineLimit(1)
+                .fixedSize()
             }
-            .lineLimit(1)
-            .fixedSize()
             // It is drawn in three parts, and is one number.
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
-            // Its lines are far higher than its digits.
-            .padding(.top, -26).padding(.bottom, -29)
-            .padding(.leading, -3)
+            // The room that most digits have at their side.
+            .padding(.leading, -2)
         }
     }
 }
@@ -219,8 +221,9 @@ struct TitleView: View {
 
     private func text(_ size: CGFloat) -> some View {
         Text(title)
-            .font(.display(size, .semibold)).kerning(-size * 0.014)
-            .lineSpacing(-size * 0.04)
+            .font(Font(DisplayFont.font(for: title, size, .bold))).kerning(-size * 0.01)
+            // From the dots of an Ü to the tail of a g it is 1.14.
+            .lineHeight(.multiple(factor: 1.15))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -235,8 +238,9 @@ struct TitleView: View {
             LongestWord(least: CGFloat(title.count) * size * 0.5 / lines) {
                 content
                 VStack {
+                    let font = Font(DisplayFont.font(for: title, size, .bold))
                     ForEach(Array(title.replacing("-", with: "- ").split(separator: " ").enumerated()), id: \.offset) { _, word in
-                        Text(word).font(.display(size, .semibold)).fixedSize()
+                        Text(word).font(font).fixedSize()
                     }
                 }
                 .hidden().accessibilityHidden(true)

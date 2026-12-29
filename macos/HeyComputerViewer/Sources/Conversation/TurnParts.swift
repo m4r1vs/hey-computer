@@ -443,7 +443,7 @@ struct DocumentHead: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(document.kind == .markdown ? "Markdown" : "Project Hub").font(.subheadline.weight(.semibold)).foregroundStyle(.accentText)
-            Text(document.title).font(.system(.largeTitle, design: .serif, weight: .bold))
+            Text(document.title).font(.pageTitle(document.title))
             if !document.path.isEmpty { Text(document.path).font(.callout.monospaced()).foregroundStyle(.secondary) }
         }
         .textSelection(.enabled)
@@ -464,7 +464,8 @@ public struct ConversationEmpty: View {
 
     public var body: some View {
         VStack(spacing: 6) {
-            Text(title.isEmpty ? copy.brand.app : title).font(.system(.largeTitle, design: .serif, weight: .bold))
+            let title = title.isEmpty ? copy.brand.app : title
+            Text(title).font(.pageTitle(title))
             Text(subtitle.isEmpty ? copy.ask.emptySubtitle : subtitle).font(.title3).foregroundStyle(.secondary)
         }
         .multilineTextAlignment(.center)

@@ -3637,7 +3637,8 @@ math * {
   display: flex;
   min-width: 0;
   padding-top: calc(4 * var(--sp));
-  font-family: "Roboto Flex", Roboto, system-ui, sans-serif;
+  font-family: system-ui, sans-serif;
+  font-feature-settings: normal;
   font-size: calc(14 * var(--sp));
   line-height: calc(20 / 14);
   font-weight: 500;
@@ -4040,8 +4041,10 @@ math * {
   position: relative;
   display: block;
   color: var(--fg);
-  /* Not the viewer's: a card is controls and short texts, and only code in it is monospaced. */
-  font-family: "Roboto Flex", Roboto, system-ui, sans-serif;
+  /* Not the viewer's: a card is controls and short texts, and only code in it is monospaced. The page's
+     features are for Reforma, and give other fonts other letters, such as an "a" of one storey. */
+  font-family: system-ui, sans-serif;
+  font-feature-settings: normal;
   font-size: calc(14 * var(--sp));
   line-height: calc(20 / 14);
   letter-spacing: 0;
@@ -5647,9 +5650,12 @@ del.hc-diff-line::before {
 
 /* A card with a cover (weather, recipe) is a sheet of its own, with the picture as its head: from edge to
    edge in the dark, where it fades into the sheet, and as an inset tile on light paper, where a fade would be
-   smoke. The large number and the title have the serif of the answers. */
+   smoke. The large number and the title are in the Reforma of the answers. */
 .hc-card[data-look="cover"] {
-  --serif: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
+  /* Never another serif: a card has two fonts, this and that of the system. */
+  --serif: "Reforma 1969", system-ui, sans-serif;
+  /* As the page has them, so that its letters are those of the answers. */
+  --serif-features: "liga", "dlig", "salt", "ss07";
   --sheet: light-dark(var(--md-sys-color-surface-container-lowest), var(--md-sys-color-surface-container));
   /* The sheet has the light of its picture, so what lies on it is a shade of the sheet and no color of its own. */
   --row: color-mix(in srgb, var(--md-sys-color-on-surface) 6%, transparent);
@@ -5882,6 +5888,7 @@ del.hc-diff-line::before {
   --room: (100cqi - 2 * var(--edge));
   margin-bottom: calc(5 * var(--sp));
   font-family: var(--serif);
+  font-feature-settings: var(--serif-features);
   font-size: clamp(
     calc(22 * var(--sp)),
     min(var(--room) / (var(--word) * 0.5), 2 * var(--room) / (var(--chars) * 0.49)),
@@ -5901,6 +5908,8 @@ del.hc-diff-line::before {
   align-items: flex-start;
   margin-inline-start: calc(-2 * var(--sp));
   font-family: var(--serif);
+  /* Its round zero would read as a letter: "2O°". */
+  font-feature-settings: normal;
   font-size: clamp(calc(88 * var(--sp)), 19cqi, calc(112 * var(--sp)));
   line-height: 0.8;
   font-weight: 400;
@@ -6542,6 +6551,7 @@ button.hc-pick:active::after {
 
 .hc-step-number {
   font-family: var(--serif, inherit);
+  font-feature-settings: normal;
   font-size: calc(30 * var(--sp));
   line-height: 0.9;
   font-variant-numeric: lining-nums;

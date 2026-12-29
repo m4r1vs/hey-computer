@@ -359,7 +359,7 @@ final class CardHostTests: XCTestCase {
         let long = String(repeating: "Slowly braised celery ", count: 6), word = String(repeating: "Karamell", count: 5)
         XCTAssertEqual([long.count, word.count], [132, 40])
         for title in ["Negroni", long, long + long, word] {
-            for most in [58, 44] as [CGFloat] {
+            for most in [54, 42] as [CGFloat] {
                 for room in [296, 256, 676] as [CGFloat] {
                     let width = await width(of: TitleView(title: title, most: most), in: room)
                     XCTAssertLessThanOrEqual(width, room, "\(title.count) characters of at most \(most) in \(room)")

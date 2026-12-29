@@ -4673,7 +4673,7 @@
       says.setAttribute("aria-live", "polite");
       const row = root.appendChild(el("div", "hc-cover-figures"));
       const figures = row.appendChild(el("dl", "hc-figures"));
-      // About as wide as Roboto Flex is. A font that is wider breaks a line, and nothing is cut.
+      // About as wide as a usual sans-serif is. A font that is wider breaks a line, and nothing is cut.
       const inText = (text, size) => size * Array.from(text)
         .reduce((sum, char) => sum + (/[\sfijlrtI:.,'/()|-]/.test(char) ? 0.33 : /[mwMW%]/.test(char) ? 0.86 : 0.6), 0);
       const width = ({ label, value, unit }) =>
