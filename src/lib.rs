@@ -60,7 +60,7 @@ pub mod lines;
 pub mod liveness;
 pub mod mcp;
 pub mod memory;
-#[cfg(any(feature = "menus-ask", feature = "menus-lists"))]
+#[cfg(feature = "menus")]
 pub mod menus;
 pub mod messenger;
 pub mod mock;

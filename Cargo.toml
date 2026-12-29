@@ -38,10 +38,8 @@ exclude = ["android/native"]
 [features]
 default = ["viewer", "menus"]
 viewer = ["dep:gtk4", "dep:webkit6"]
-# The menus of the launcher (`src/menus/`). Each half builds without the other.
-menus = ["menus-ask", "menus-lists"]
-menus-ask = []
-menus-lists = []
+# The menus of the launcher (`src/menus/`).
+menus = []
 
 [dependencies]
 anyhow = "1.0.104"

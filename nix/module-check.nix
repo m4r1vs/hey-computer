@@ -573,17 +573,17 @@
   };
   menuNames = ["ask" "history" "projects" "schedules" "coding"];
   menusWithoutShell = evaluate {menus.enable = true;};
-  menusShellOff = evaluateWith (shellModule false) {menus.names = menuNames;};
-  menusAsBuilt = evaluateWith (shellModule true) {};
-  menusOff = evaluateWith (shellModule true) {
-    menus.enable = false;
-    menus.names = menuNames;
-  };
+  menusShellOff = evaluateWith (shellModule false) {};
+  menusDefault = evaluateWith (shellModule true) {};
+  menusSome = evaluateWith (shellModule true) {menus.names = ["ask"];};
+  menusOff = evaluateWith (shellModule true) {menus.enable = false;};
   menusAll = evaluateWith (shellModule true) {
     vault = "/home/alice/Alice's Notes";
     menus = {
-      names = menuNames;
-      poses.sleepy = ./menus.nix;
+      poses = {
+        default = ./menus.nix;
+        sleepy = ./menus.nix;
+      };
       schedules.water-plants = {
         title = "Water the Plants";
         icon = "tablet";
@@ -594,8 +594,6 @@
     };
   };
   menusOf = config: config.programs.wayland-shell.menus;
-  # The marker that a finished menu has in its source
-  menusBuilt = lib.filter (name: lib.hasInfix "READY: bool = true" (builtins.readFile (../src/menus + "/${name}.rs"))) menuNames;
 
   failedAssertionsOf = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
 
@@ -993,17 +991,18 @@
   )
   "no menu may be registered while the shell or menus.enable is off";
   assert lib.assertMsg (
-    menusAsBuilt.programs.hey-computer.menus.enable
-    && lib.naturalSort (lib.attrNames (menusOf menusAsBuilt)) == lib.naturalSort menusBuilt
+    menusDefault.programs.hey-computer.menus.enable
+    && lib.attrNames (menusOf menusDefault) == lib.naturalSort menuNames
+    && lib.attrNames (menusOf menusSome) == ["ask"]
   )
-  "with the shell, exactly the finished menus must be registered";
+  "with the shell, all five menus must be registered, or those that menus.names has";
   assert lib.assertMsg (
     lib.length (lib.attrNames (menusOf menusAll))
     == 5
     && lib.length (menusOf menusAll).ask.env == 12
     && lib.all (name: lib.hasPrefix "HEY_COMPUTER_" name && !(lib.hasInfix "*" name)) (menusOf menusAll).ask.env
     && lib.all (name: (menusOf menusAll).${name}.env == ["HEY_COMPUTER_SOCKET"]) (lib.remove "ask" menuNames)
-    && lib.elemAt (menusOf menusAll).coding.run 1 == "coding"
+    && lib.all (name: lib.elemAt (menusOf menusAll).${name}.run 1 == name) menuNames
   )
   "every menu must be registered under its name, and ask with its twelve variables by name";
   # Darwin mode = "node" launchd assertions
@@ -1183,9 +1182,7 @@ in
       test -f "${package}/share/hey-computer/skills/browser/SKILL.md" || { echo "missing bundled browser skill" >&2; exit 1; }
 
       # A menu starts as it is registered, with its settings, and ends with its window.
-      menu=(${lib.escapeShellArgs (menusOf menusAll).history.run})
-      test "''${menu[0]}" = "${package}/bin/hey-computer-menus"
-      settings=''${menu[3]}
+      settings=${lib.elemAt (menusOf menusAll).history.run 3}
       ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .greeting == "hi" and .tmux == null
         and .hyprctl == "/bin/hyprctl" and .wake == ["/bin/true", "bar"] and (.poses.sleepy | startswith("/nix/store/"))
         and .schedules["water-plants"].icon == "tablet" and (.vault | endswith("Notes"))
@@ -1193,18 +1190,28 @@ in
       test -x "$(${pkgs.jq}/bin/jq -r .open "$settings")"
       test -x "$(${pkgs.jq}/bin/jq -r '.scope[0]' "$settings")"
       $hc --config "$(${pkgs.jq}/bin/jq -r .config "$settings")" debug config > /dev/null
-      # What is written after `closed` is thrown away, so that waits for the page.
-      : > "$TMPDIR/menu"
-      {
-        for _ in {1..100}; do
-          test ! -s "$TMPDIR/menu" || break
-          ${pkgs.coreutils}/bin/sleep 0.1
-        done
-        echo '{"closed":{"reason":"cancelled"}}'
-      } | HOME=$TMPDIR XDG_RUNTIME_DIR=$TMPDIR ${pkgs.coreutils}/bin/timeout 20 "''${menu[@]}" > "$TMPDIR/menu"
-      ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" | ${pkgs.jq}/bin/jq -e '.view.id == "history"' > /dev/null
-      # Nobody listens, which is fine, but its configuration must be
-      refuse ${pkgs.gnugrep}/bin/grep -q 'reading\|parsing' "$TMPDIR/menu"
+      # `opens MENU ARGV…`
+      opens() {
+        local name=$1
+        shift
+        test "$1" = "${package}/bin/hey-computer-menus"
+        # What is written after `closed` is thrown away, so that waits for the page.
+        : > "$TMPDIR/menu"
+        {
+          for _ in {1..100}; do
+            test ! -s "$TMPDIR/menu" || break
+            ${pkgs.coreutils}/bin/sleep 0.1
+          done
+          echo '{"closed":{"reason":"cancelled"}}'
+        } | HOME=$TMPDIR XDG_RUNTIME_DIR=$TMPDIR ${pkgs.coreutils}/bin/timeout 20 "$@" > "$TMPDIR/menu"
+        ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" | ${pkgs.jq}/bin/jq -e --arg name "$name" '.view.id == $name' > /dev/null
+        # Nobody listens, which is fine, but its configuration must be
+        refuse ${pkgs.gnugrep}/bin/grep -q 'reading\|parsing' "$TMPDIR/menu"
+      }
+      ${lib.concatMapStrings (name: ''
+          opens ${lib.escapeShellArgs ([name] ++ (menusOf menusAll).${name}.run)}
+        '')
+        menuNames}
 
       # Host Node (Linux + Darwin TOML) configs and Linux systemd unit.
       $hc --config ${linuxNodeConfig} debug config > /dev/null

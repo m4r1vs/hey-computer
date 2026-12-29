@@ -35,9 +35,6 @@ use crate::cli::Question;
 use crate::copy;
 use crate::protocol::{AgentState, AttachmentKind, InputSource, Status};
 
-/// Whether the menu is built. The Home Manager module reads this line and registers it then.
-pub const READY: bool = true;
-
 /// The row with the question of the caller.
 const OFFER: &str = "offer";
 /// How long a question waits for the files that it is about.
@@ -242,9 +239,7 @@ impl Subject {
         if let Some(id) = reply {
             match id.trim().trim_start_matches('#').parse() {
                 Ok(id) => subject.reply_to = Some(id),
-                Err(_) => {
-                    subject.unknown = Some(format!("There is no conversation “{}”", trunc(id, 24)))
-                }
+                Err(_) => subject.unknown = Some(fill(&copy.no_conversation, "id", trunc(id, 24))),
             }
         }
         if files.len() + images.len() > MAX_ATTACHMENTS {
@@ -677,7 +672,7 @@ impl Page {
             }
             News::Switched(Err(why)) => {
                 self.settle_down();
-                let what = "Spoken answers could not be switched";
+                let what = &copy::shared().menus.ask.speech_not_switched;
                 self.tools.report(&self.window, what, &why).await;
             }
         }
@@ -686,13 +681,12 @@ impl Page {
 
     /// Says why a question was not taken, or that nobody knows whether it was.
     async fn refused(&self, failure: Failure) {
-        let copy = copy::shared();
-        let unsure = &copy.fail.may_have_arrived;
         let failure = match failure {
-            Failure::Said(words) if words != *unsure => Failure::Said(self.shorter(words)),
-            Failure::Said(_) | Failure::Unanswered => {
-                let what = &copy.menus.failure.unanswered;
-                return self.tools.report(&self.window, what, unsure).await;
+            Failure::Said(words) => Failure::Said(self.shorter(words)),
+            Failure::Unsure => {
+                let what = &copy::shared().menus.failure.unanswered;
+                let why = failure.to_string();
+                return self.tools.report(&self.window, what, &why).await;
             }
             other => other,
         };

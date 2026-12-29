@@ -17,9 +17,6 @@
   hasShell = options.programs ? wayland-shell;
 
   all = ["ask" "history" "projects" "schedules" "coding"];
-  # `READY` in the source of each menu, so that finishing one needs no change here. A test of
-  # `src/menus/mod.rs` keeps the line in this form.
-  built = name: lib.hasInfix "\npub const READY: bool = true;\n" (builtins.readFile (../src/menus + "/${name}.rs"));
 
   # What a caller can say to `ask`, by name: with `HEY_COMPUTER_*` it would also get
   # `HEY_COMPUTER_AGENT_TURN`, with which asking is refused, and a token. The same names are in
@@ -73,9 +70,8 @@ in {
 
     names = mkOption {
       type = types.listOf (types.enum all);
-      default = lib.filter built all;
-      defaultText = literalExpression "all that are finished";
-      description = "Which menus are registered. A name that is not finished opens an empty page.";
+      default = all;
+      description = "Which menus are registered.";
     };
 
     poses = mkOption {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::history::list::{self, Answer, Board, List, Next, line, offer};
+use super::list::{self, Answer, Board, List, Next, line, offer};
 use super::settings::ScheduleLook;
 use super::shell::{Action, Icon, Layout, Row, Shell, State, View};
 use super::subject::Subject;
@@ -11,9 +11,6 @@ use super::tools::Tools;
 use super::{End, Menu};
 use crate::cli::ScheduleListEntry;
 use crate::copy;
-
-/// Whether the menu is built. The Home Manager module reads this line and registers it then.
-pub const READY: bool = true;
 
 /// In the field.
 const ICON: &str = "clock";

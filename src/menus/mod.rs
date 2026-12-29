@@ -4,8 +4,9 @@
 //! The launcher is wayland-shell. It starts this program when a menu opens, shows the rows that
 //! come on its standard output and writes on its standard input what the user does (`shell`). Rows
 //! come from the daemon (`daemon`), and what the configuration decides is in a settings file
-//! (`settings`). `tools` starts programs, copies and notifies, `subject` is the block above the
-//! actions of a submenu, `text` how times and lists are written.
+//! (`settings`). `list` is what all menus but `ask` have in common. `tools` starts programs, copies
+//! and notifies, `subject` is the block above the actions of a submenu, `text` how times and lists
+//! are written.
 //!
 //! - **One program for all menus.** Conversations and projects lead to `ask`, so the menus are
 //!   pages of one window that open each other with [`open`] and return with [`End::Back`].
@@ -13,15 +14,20 @@
 //!   then. What is on the page stays there when a request fails, with the error above it.
 //! - **Nothing is done twice.** After a change the list is asked again and replaced by `set`; a
 //!   note says that it worked, only if the daemon said so.
-//! - A menu that is not built yet has `READY = false`. The Home Manager module reads that line
-//!   and does not register it, so that whatever opened the menu before still does.
 //!
 //! The server is built without this module, and its sources are not among those of the server
 //! package (`flake.nix`), so a change here deploys nothing.
 //!
 //! Tests run only below `scripts/menus-isolated.sh`, see `test`.
 
+pub mod ask;
+pub mod coding;
+pub mod context;
 pub mod daemon;
+pub mod history;
+pub mod list;
+pub mod projects;
+pub mod schedules;
 pub mod settings;
 pub mod shell;
 pub mod subject;
@@ -29,19 +35,6 @@ pub mod subject;
 pub mod test;
 pub mod text;
 pub mod tools;
-
-#[cfg(feature = "menus-ask")]
-pub mod ask;
-#[cfg(feature = "menus-lists")]
-pub mod coding;
-#[cfg(feature = "menus-ask")]
-pub mod context;
-#[cfg(feature = "menus-lists")]
-pub mod history;
-#[cfg(feature = "menus-lists")]
-pub mod projects;
-#[cfg(feature = "menus-lists")]
-pub mod schedules;
 
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -55,10 +48,6 @@ use self::settings::Settings;
 use self::shell::{FromShell, Shell, View};
 use self::tools::Tools;
 use crate::config::Config;
-
-/// What the page of a menu says that is not built yet.
-#[cfg(any(test, not(all(feature = "menus-ask", feature = "menus-lists"))))]
-const NOT_BUILT: &str = "Not built yet";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Menu {
@@ -148,31 +137,12 @@ pub fn open<'a>(
     parent: Option<&'a str>,
 ) -> Pin<Box<dyn Future<Output = End> + Send + 'a>> {
     match page {
-        #[cfg(feature = "menus-ask")]
         Page::Ask(about) => Box::pin(ask::run(tools, shell, parent, about)),
-        #[cfg(feature = "menus-lists")]
         Page::History => Box::pin(history::run(tools, shell, parent)),
-        #[cfg(feature = "menus-lists")]
         Page::Projects => Box::pin(projects::run(tools, shell, parent)),
-        #[cfg(feature = "menus-lists")]
         Page::Schedules => Box::pin(schedules::run(tools, shell, parent)),
-        #[cfg(feature = "menus-lists")]
         Page::Coding => Box::pin(coding::run(tools, shell, parent)),
-        #[cfg(not(all(feature = "menus-ask", feature = "menus-lists")))]
-        other => Box::pin(stub(other.menu(), shell, parent)),
     }
-}
-
-/// The page of a menu that is not built yet.
-#[cfg(any(test, not(all(feature = "menus-ask", feature = "menus-lists"))))]
-async fn stub(menu: Menu, shell: &mut Shell, parent: Option<&str>) -> End {
-    shell.view(View {
-        parent: parent.map(str::to_string),
-        empty: Some(NOT_BUILT.to_string()),
-        ..View::list(menu.name(), "")
-    });
-    shell.done();
-    left(shell).await
 }
 
 /// Waits until the user leaves a page that has nothing to pick.
@@ -251,27 +221,10 @@ fn tools(args: &Args) -> anyhow::Result<Tools> {
 
 #[cfg(test)]
 mod tests {
-    use super::test::{Bench, FakeDaemon};
+    use super::context::test as desktop;
+    use super::test::{Bench, FakeDaemon, Shown};
     use super::*;
-
-    /// The Home Manager module looks for exactly this line.
-    #[test]
-    fn the_module_can_read_which_menus_are_built() {
-        let mut menus: Vec<(&str, &str, bool)> = Vec::new();
-        #[cfg(feature = "menus-ask")]
-        menus.push(("ask", include_str!("ask.rs"), ask::READY));
-        #[cfg(feature = "menus-lists")]
-        menus.extend([
-            ("history", include_str!("history.rs"), history::READY),
-            ("projects", include_str!("projects.rs"), projects::READY),
-            ("schedules", include_str!("schedules.rs"), schedules::READY),
-            ("coding", include_str!("coding.rs"), coding::READY),
-        ]);
-        for (name, source, ready) in menus {
-            let line = format!("\npub const READY: bool = {ready};\n");
-            assert_eq!(source.matches(&line).count(), 1, "src/menus/{name}.rs");
-        }
-    }
+    use crate::protocol::{Reply, Request};
 
     #[test]
     fn every_menu_has_its_name_on_the_command_line() {
@@ -283,28 +236,106 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_menu_inside_of_another_returns_to_it() {
-        let bench = Bench::new("mod-nested");
-        let (mut shell, mut window) = bench.window();
-        let menu = tokio::spawn(async move {
-            shell.view(View::list("outer", "Outer…"));
-            let inner = stub(Menu::Schedules, &mut shell, Some("outer")).await;
-            shell.view(View::list("outer", "Outer again…"));
-            (inner, left(&mut shell).await)
+    fn on(id: &'static str) -> impl Fn(&Shown) -> bool {
+        move |page| page.view.id == id && !page.rows.is_empty() && !page.view.busy
+    }
+
+    /// (question, reply to, project), if it takes nothing else along.
+    fn asked(daemon: &FakeDaemon) -> Vec<(String, Option<u64>, Option<String>)> {
+        let asked = daemon.asked().into_iter().filter_map(|request| {
+            let Request::Ask {
+                text,
+                reply_to,
+                project,
+                attachments,
+                ..
+            } = request
+            else {
+                return None;
+            };
+            assert!(attachments.is_empty());
+            Some((text, reply_to, project))
         });
-        window.opened(&["list"]).await;
-        window
-            .until(|page| page.view.id == "schedules" && page.done)
-            .await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("outer"));
-        assert_eq!(window.page.view.empty.as_deref(), Some(NOT_BUILT));
+        asked.collect()
+    }
+
+    /// On a desktop with a file manager, whose files are only for `ask` by its own name.
+    #[tokio::test]
+    async fn a_reply_is_asked_in_the_window_of_the_conversations() {
+        let bench = Bench::new("mod-reply");
+        let daemon = FakeDaemon::start(&bench);
+        let (settings, _) = desktop::desktop(&bench);
+        let tools = bench.tools_with(&daemon, settings, vec![], []);
+        let mut window = bench.open(Page::History, &tools);
+        window.until(on("history")).await;
+        let rows = window.page.ids().join(" ");
+        window.pick("38", "reply").await;
+        window.until(|page| page.view.id == "ask").await;
+        let view = &window.page.view;
+        assert_eq!(view.parent.as_deref(), Some("history"));
+        assert_eq!(view.placeholder.as_deref(), Some("Reply to #40…"));
+        assert!(view.hint.as_ref().unwrap().starts_with("Bread without"));
+
+        // Back to the list, and there again from the page of the conversation
         window.back().await;
-        window
-            .until(|page| page.view.placeholder.as_deref() == Some("Outer again…"))
-            .await;
+        window.until(on("history")).await;
+        assert_eq!(window.page.ids().join(" "), rows);
+        window.pick("38", "more").await;
+        window.until(on("conversation:38")).await;
+        window.pick("reply", "").await;
+        window.until(|page| page.view.id == "ask").await;
+        let parent = window.page.view.parent.as_deref();
+        assert_eq!(parent, Some("conversation:38"));
+        window.back().await;
+        window.until(on("conversation:38")).await;
+        window.pick("reply", "").await;
+        window.until(|page| page.view.id == "ask").await;
+        window.submit("And with rye?").await;
+        assert!(window.closed().await);
+        tools.settle().await;
+        let question = "And with rye?".to_string();
+        assert_eq!(asked(&daemon), [(question, Some(40), None)]);
+        assert!(bench.calls("hyprctl").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_is_asked_about_in_its_window() {
+        let bench = Bench::new("mod-project");
+        let daemon = FakeDaemon::start(&bench);
+        let tools = bench.tools(&daemon);
+        let mut window = bench.open(Page::Projects, &tools);
+        window.until(on("projects")).await;
+        window.pick("garden", "ask").await;
+        window.until(|page| page.view.id == "ask").await;
+        let hint = window.page.view.hint.as_ref().unwrap();
+        assert!(hint.starts_with("Project: garden"), "{hint}");
+        window.submit("What is next?").await;
+        assert!(window.closed().await);
+        let (question, project) = ("What is next?".to_string(), "garden".to_string());
+        assert_eq!(asked(&daemon), [(question, None, Some(project))]);
+    }
+
+    #[tokio::test]
+    async fn without_conversations_there_are_the_schedules() {
+        let bench = Bench::new("mod-schedules");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.answer(|request| {
+            matches!(request, Request::HistoryFeed { .. }).then(|| Reply::HistoryFeed {
+                now_ms: 0,
+                items: vec![],
+                active_threads: vec![],
+            })
+        });
+        let mut window = bench.open(Page::History, &bench.tools(&daemon));
+        window.until(on("history")).await;
+        assert_eq!(window.page.ids(), ["ask", "schedules"]);
+        window.pick("schedules", "").await;
+        window.until(on("schedules")).await;
+        assert_eq!(window.page.view.parent.as_deref(), Some("history"));
+        window.back().await;
+        window.until(on("history")).await;
         window.cancel().await;
-        assert_eq!(menu.await.unwrap(), (End::Back, End::Closed));
+        window.closed().await;
     }
 
     #[tokio::test]

@@ -27,6 +27,8 @@ pub enum Failure {
     /// This machine's node runs, but has no connection to its server.
     Offline,
     Unanswered,
+    /// The daemon may have got it, so doing it again could do it twice.
+    Unsure,
     /// In words of the daemon or of the system.
     Said(String),
 }
@@ -41,6 +43,7 @@ impl std::fmt::Display for Failure {
             Self::Locked => &copy.menus.failure.locked,
             Self::Offline => &copy.menus.failure.offline,
             Self::Unanswered => &copy.menus.failure.unanswered,
+            Self::Unsure => &copy.fail.may_have_arrived,
             Self::Said(words) => words,
         })
     }
@@ -52,7 +55,7 @@ impl Failure {
         if message == crate::node::NOT_CONNECTED {
             Self::Offline
         } else if message == crate::node::LOST_IN_FLIGHT {
-            Self::Said(copy::shared().fail.may_have_arrived.clone())
+            Self::Unsure
         } else {
             Self::Said(message)
         }
@@ -164,7 +167,6 @@ fn unexpected(reply: &Reply) -> Failure {
     Failure::Unanswered
 }
 
-#[cfg(feature = "menus-ask")]
 mod ask {
     use super::*;
     use crate::cli::{Question, submit_ask};
@@ -172,7 +174,7 @@ mod ask {
 
     impl Daemon {
         /// Sends a question and returns the number of its turn once the daemon has taken it.
-        #[allow(dead_code)] // until ask is built
+        /// Without an answer, the daemon may have it all the same.
         pub(crate) async fn ask(&self, question: Question) -> Answer<u64> {
             let transport = self.transport()?;
             let limit = ASK_LIMIT.min(self.limit * 4);
@@ -180,25 +182,21 @@ mod ask {
             // Connecting has no limit of its own.
             let asked = tokio::time::timeout(limit + Duration::from_secs(1), asked).await;
             let error = match asked {
-                Err(_) => return Err(Failure::Unanswered),
+                Err(_) => return Err(Failure::Unsure),
                 Ok(Ok((id, _))) => return Ok(id),
                 Ok(Err(error)) => error,
             };
             if error.is::<NotRunning>() {
                 return Err(Failure::NotRunning);
             }
-            let lost = crate::node::LOST_IN_FLIGHT;
-            match error.downcast_ref::<Unanswered>() {
-                Some(Unanswered(why)) if why == lost => Err(Failure::said(why.clone())),
-                Some(_) => Err(Failure::Unanswered),
-                None => Err(Failure::said(format!("{error:#}"))),
+            if error.is::<Unanswered>() {
+                return Err(Failure::Unsure);
             }
+            Err(Failure::said(format!("{error:#}")))
         }
     }
 }
 
-#[cfg(feature = "menus-lists")]
-#[allow(dead_code)] // until the lists are built
 mod lists {
     use super::*;
     use crate::cli::{
@@ -422,11 +420,6 @@ mod lists {
                 .map(|credentials| credentials.device_id)
         }
 
-        pub(crate) async fn take_over(&self, id: &str) -> Answer<()> {
-            let id = id.to_string();
-            self.acknowledge(Request::CodingTakeover { id }).await
-        }
-
         /// Closes the program in its pane first, where this machine knows it.
         pub(crate) async fn hand_back(&self, id: &str, pane: Option<&str>) -> Answer<()> {
             let transport = self.transport()?;
@@ -476,7 +469,7 @@ mod tests {
             ),
             (
                 crate::node::LOST_IN_FLIGHT,
-                Failure::Said("Connection lost. Your message may have arrived.".to_string()),
+                Failure::Unsure,
                 "Connection lost. Your message may have arrived.",
             ),
             (
@@ -516,7 +509,6 @@ mod tests {
         assert_eq!(said.to_string(), "Computer is not running");
     }
 
-    #[cfg(feature = "menus-ask")]
     #[tokio::test]
     async fn a_question_is_taken_or_the_reason_is_said() {
         use crate::cli::Question;
@@ -569,7 +561,6 @@ mod tests {
         assert_eq!(daemon.ask(question()).await, Err(Failure::NotRunning));
     }
 
-    #[cfg(feature = "menus-lists")]
     #[tokio::test]
     async fn lists_have_what_the_command_line_shows() {
         let bench = Bench::new("daemon-lists");
@@ -605,12 +596,10 @@ mod tests {
         let (sessions, warnings) = daemon.coding(80, None).await.unwrap();
         assert_eq!(sessions.len(), 3);
         assert_eq!(warnings, ["node greenhouse did not answer"]);
-        assert_eq!(daemon.take_over("hc-1").await, Ok(()));
         assert_eq!(daemon.stop_coding("hc-1").await, Ok(()));
         assert_eq!(daemon.device_id(), None);
     }
 
-    #[cfg(feature = "menus-lists")]
     #[tokio::test]
     async fn a_project_is_changed_in_the_vault_of_this_machine_only() {
         use crate::projects::ProjectStatus;

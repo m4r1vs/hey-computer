@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::history::list::{self, Answer, Board, List, Next, offer};
+use super::list::{self, Answer, Board, List, Next, offer};
 use super::shell::{Action, Icon, Row, Shell, State, View};
 use super::subject::Subject;
 use super::text::{clean, fill, join, trunc};
@@ -12,14 +12,8 @@ use crate::cli::ProjectListItem;
 use crate::copy;
 use crate::projects::ProjectStatus;
 
-/// Whether the menu is built. The Home Manager module reads this line and registers it then.
-pub const READY: bool = true;
-
 /// In the field.
 const ICON: &str = "folder";
-
-/// Obsidian can be on another workspace.
-const OPENED: &str = "Opened in Obsidian: {title}";
 
 pub async fn run(tools: &Tools, shell: &mut Shell, parent: Option<&str>) -> End {
     let (board, news) = Board::new(tools, shell);
@@ -334,11 +328,14 @@ impl List for Projects {
                     .and_then(|vault| link(vault, &project.summary.hub_rel_path));
                 match (&settings.open, link) {
                     (Some(open), Some(link)) => {
+                        let words = &copy::shared().menus.projects;
+                        let (tools, window) = (&self.board.tools, &self.board.window);
                         let command = vec![open.into(), link.into()];
-                        self.board.tools.open_program(&self.board.window, command);
-                        // Else it did not start, and the window says so
-                        if !self.board.window.is_open() {
-                            self.board.tell(fill(OPENED, "title", title(project)));
+                        tools.open_program(window, command, &words.note_not_opened);
+                        // Else it did not start, and the window says so. Obsidian can be on
+                        // another workspace
+                        if !window.is_open() {
+                            tools.tell(fill(&words.note_opened, "title", title(project)));
                         }
                     }
                     _ => {

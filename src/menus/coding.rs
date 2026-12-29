@@ -3,7 +3,7 @@
 //! Typing filters the latest sessions. The typed text can also search all of them at the daemon,
 //! whose results are a page of their own, so that Backspace leads back.
 
-use super::history::list::{self, Answer, Board, List, Next, line, offer};
+use super::list::{self, Answer, Board, List, Next, line, offer};
 use super::shell::{Action, Icon, Other, Row, Shell, State, View, When};
 use super::subject::Subject;
 use super::text::{ago, clean, fill, join, trunc};
@@ -14,9 +14,6 @@ use crate::coding::{
 };
 use crate::copy;
 use crate::store::{self, CodingSessionOwner, CodingSessionStatus};
-
-/// Whether the menu is built. The Home Manager module reads this line and registers it then.
-pub const READY: bool = true;
 
 /// In the field.
 const ICON: &str = "code";
@@ -79,7 +76,8 @@ fn place(session: &DiscoveredCodingSession, found: &Found) -> Place {
     }
     let name = session.target_host_name.as_deref().map(clean);
     let name = name.filter(|name| !name.is_empty());
-    Place::Elsewhere(name.unwrap_or_else(|| clean(device.unwrap_or("server"))))
+    let server = &copy::shared().menus.coding.server;
+    Place::Elsewhere(name.unwrap_or_else(|| clean(device.unwrap_or(server))))
 }
 
 /// Every session has its own, also those with one id on two machines.
@@ -440,7 +438,7 @@ impl List for Coding {
             }
             ("copy", _) => {
                 let command = format!("{} --resume {}", session.cli.as_str(), session.session_id);
-                self.board.copy(command);
+                self.board.copy(command, None);
             }
             ("take-over", Some(managed)) => self.take_over(&managed),
             ("hand-back", Some(managed)) => {
@@ -689,7 +687,7 @@ mod tests {
         };
         assert_eq!(at("local:laptop", &found), "here");
         assert_eq!(at("local:other", &found), "other");
-        assert_eq!(at("local", &found), "server");
+        assert_eq!(at("local", &found), "the server");
         assert_eq!(at("sandbox", &found), "sandbox");
         found.server = false;
         found.device = None;

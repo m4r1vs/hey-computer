@@ -96,6 +96,7 @@
       "locked": "Computer is locked",
       "unanswered": "Computer did not answer",
       "notOpened": "Hey Computer could not be opened",
+      "notCopied": "Cannot copy",
       "refused": "Computer did not take the request"
     },
     "ask": {
@@ -117,13 +118,16 @@
       "overview": "Overview",
       "sending": "Sending…",
       "tooMany": "More than {n} attachments",
-      "tooLarge": "The attachments are larger than {n} MiB in all"
+      "tooLarge": "The attachments are larger than {n} MiB in all",
+      "noConversation": "There is no conversation “{id}”",
+      "speechNotSwitched": "Spoken answers could not be switched"
     },
     "row": {
       "untitled": "(untitled)",
       "open": "Open in Hey Computer",
       "more": "More",
       "copy": "Copy",
+      "copyId": "Copy ID",
       "reply": "Reply",
       "ask": "Ask",
       "cancel": "Cancel",
@@ -173,6 +177,8 @@
       "openNote": "Open Obsidian Note",
       "note": "Open Note",
       "noNote": "No Obsidian note found",
+      "noteOpened": "Opened in Obsidian: {title}",
+      "noteNotOpened": "Obsidian could not be opened",
       "pin": "Pin Project",
       "unpin": "Unpin Project",
       "pinned": "Pinned",
@@ -214,10 +220,10 @@
       "liveBackground": "Live, in the background",
       "liveTakenOver": "Live, you took over",
       "elsewhere": "On {host}",
+      "server": "the server",
       "sandbox": "In a sandbox",
       "openInTmux": "Open in tmux",
       "copyResume": "Copy Resume Command",
-      "copied": "Copied",
       "noId": "No session ID to copy",
       "noMetadata": "Session metadata unavailable",
       "stop": "Stop Session",

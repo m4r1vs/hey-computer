@@ -178,6 +178,7 @@ pub struct MenuFailureCopy {
     pub locked: String,
     pub unanswered: String,
     pub not_opened: String,
+    pub not_copied: String,
     pub refused: String,
 }
 
@@ -203,6 +204,8 @@ pub struct MenuAskCopy {
     pub sending: String,
     pub too_many: String,
     pub too_large: String,
+    pub no_conversation: String,
+    pub speech_not_switched: String,
 }
 
 /// What several menus call the same.
@@ -213,6 +216,7 @@ pub struct MenuRowCopy {
     pub open: String,
     pub more: String,
     pub copy: String,
+    pub copy_id: String,
     pub reply: String,
     pub ask: String,
     pub cancel: String,
@@ -268,6 +272,8 @@ pub struct MenuProjectsCopy {
     pub open_note: String,
     pub note: String,
     pub no_note: String,
+    pub note_opened: String,
+    pub note_not_opened: String,
     pub pin: String,
     pub unpin: String,
     pub pinned: String,
@@ -315,10 +321,11 @@ pub struct MenuCodingCopy {
     pub live_background: String,
     pub live_taken_over: String,
     pub elsewhere: String,
+    /// As a `host` of `elsewhere`.
+    pub server: String,
     pub sandbox: String,
     pub open_in_tmux: String,
     pub copy_resume: String,
-    pub copied: String,
     pub no_id: String,
     pub no_metadata: String,
     pub stop: String,

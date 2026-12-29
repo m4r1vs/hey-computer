@@ -16,13 +16,13 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
-use super::daemon::{Daemon, Failure};
+use super::daemon::{ASK_LIMIT, Daemon, Failure};
 use super::settings::Settings;
 use super::shell::Sender;
-use crate::config::Config;
+use crate::config::{Config, Present};
 use crate::copy;
 use crate::notify::{self, compose};
-use crate::present;
+use crate::present::{self, Urgency};
 
 /// The only variables that a caller can give to `ask`, together with `HEY_COMPUTER_SOCKET`. The
 /// module names them one by one: with others, such as `HEY_COMPUTER_AGENT_TURN`, asking is refused,
@@ -43,8 +43,8 @@ pub const VARIABLES: [&str; 11] = [
 
 /// How long a program that was started can fail.
 const WATCHED: Duration = Duration::from_secs(2);
-/// How long the process stays after its window, at most.
-const SETTLE: Duration = Duration::from_secs(15);
+/// How long the process stays after its window, at most. No request takes longer than a question.
+const SETTLE: Duration = Duration::from_secs(ASK_LIMIT.as_secs() + 5);
 
 #[derive(Clone)]
 pub struct Tools {
@@ -118,12 +118,11 @@ impl Tools {
             command.extend(["--config".into(), config.into()]);
         }
         command.extend(args.iter().map(OsString::from));
-        self.open_program(window, command);
+        self.open_program(window, command, &copy::shared().menus.failure.not_opened);
     }
 
-    /// The same for any program with its arguments.
-    pub fn open_program(&self, window: &Sender, command: Vec<OsString>) {
-        let failure = copy::shared().menus.failure.not_opened.clone();
+    /// The same for any program with its arguments. `failure` is what is said if it fails.
+    pub fn open_program(&self, window: &Sender, command: Vec<OsString>, failure: &str) {
         let started = match self.start(command) {
             Ok(started) => started,
             Err(why) => {
@@ -133,6 +132,7 @@ impl Tools {
         };
         window.close();
         let (tools, window) = (self.clone(), window.clone());
+        let failure = failure.to_string();
         self.spawn(async move {
             if let Err(why) = started.watch().await {
                 tools.report(&window, &failure, &why).await;
@@ -164,21 +164,53 @@ impl Tools {
     }
 
     /// Copies a text as it is. The window is up to the menu; that it worked or not is a
-    /// notification.
-    pub fn copy(&self, text: String) {
-        let config = self.config.clone();
+    /// notification. That has the beginning of the text, or only `said` for a text that nobody else
+    /// should read.
+    pub fn copy(&self, text: String, said: Option<&str>) {
+        let (tools, said) = (self.clone(), said.map(str::to_string));
         self.spawn(async move {
-            // It has told the user already.
-            let _ = present::copy_to_clipboard(&config.present, &text).await;
+            let Some(said) = said else {
+                // It has told the user already.
+                let _ = present::copy_to_clipboard(&tools.config.present, &text).await;
+                return;
+            };
+            let silent = Present {
+                notifications: false,
+                ..tools.config.present.clone()
+            };
+            match present::copy_to_clipboard(&silent, &text).await {
+                Ok(()) => tools.show(&said).await,
+                Err(why) => {
+                    let what = &copy::shared().menus.failure.not_copied;
+                    tools.notify_failure(what, &why.to_string()).await;
+                }
+            }
         });
+    }
+
+    /// Says in a notification what was done by an action that closed the window.
+    pub fn tell(&self, said: String) {
+        let tools = self.clone();
+        self.spawn(async move { tools.show(&said).await });
+    }
+
+    async fn show(&self, said: &str) {
+        let notice = compose::notice(&copy::shared().brand.app, said, Urgency::Low);
+        if let Err(error) = notify::show_once(&self.config.present, &notice).await {
+            tracing::warn!("a notification could not be shown: {error}");
+        }
     }
 
     /// Says what went wrong: in the window while there is one, else in a notification.
     pub async fn report(&self, window: &Sender, what: &str, why: &str) {
         if window.is_open() {
             window.error(format!("{what}: {why}"));
-            return;
+        } else {
+            self.notify_failure(what, why).await;
         }
+    }
+
+    async fn notify_failure(&self, what: &str, why: &str) {
         let notification = compose::error(what, why);
         if let Err(error) = notify::show_once(&self.config.present, &notification).await {
             tracing::warn!("a failure could not be shown: {error}");
@@ -293,11 +325,12 @@ mod tests {
         let bench = Bench::new("tools-missing");
         let tools = bench.tools(&FakeDaemon::start(&bench));
         let (shell, mut window) = bench.window();
-        tools.open_program(&shell.sender(), vec![bench.dir().join("nothing").into()]);
+        let command = vec![bench.dir().join("nothing").into()];
+        tools.open_program(&shell.sender(), command, "Obsidian could not be opened");
         assert!(shell.is_open());
         let error = window.error().await;
         assert!(
-            error.starts_with("Hey Computer could not be opened: "),
+            error.starts_with("Obsidian could not be opened: "),
             "{error}"
         );
         assert!(bench.calls("notify").is_empty());
@@ -307,7 +340,7 @@ mod tests {
     async fn a_text_is_copied_as_it_is() {
         let bench = Bench::new("tools-copy");
         let tools = bench.tools(&FakeDaemon::start(&bench));
-        tools.copy("two\nlines".to_string());
+        tools.copy("two\nlines".to_string(), None);
         tools.settle().await;
         assert_eq!(bench.clipboard(), "two\nlines");
     }
