@@ -15,6 +15,9 @@ public struct Card: Equatable, Sendable {
     /// `WidgetSpec.rev`. The names of controls are positions in this one card, so it
     /// goes along with what is drawn, and with each press on it.
     public var rev: String?
+    /// The address of the photo that only the daemon has, which is good in this app alone. No tree has
+    /// one: whoever shows the card and knows its turn makes it.
+    public var stored: String?
 
     /// Every element below the card, parents before their children.
     public func walk(_ visit: (CardNode) -> Void) {
@@ -61,6 +64,11 @@ public indirect enum CardNode: Equatable, Sendable {
     /// Two parts, the narrow one first: side by side where there is room.
     case split([CardNode])
     case stepper(Stepper)
+    /// Entries of a calendar in the order of the day, with the free time between them.
+    case agenda([Entry])
+    /// Who is there, in groups by what they have answered.
+    case people([PeopleGroup])
+    case pages(Pages)
     /// An element this app does not know or could not read. Its children are
     /// shown, and nothing of its own.
     case unknown([CardNode])
@@ -158,7 +166,9 @@ public indirect enum CardNode: Equatable, Sendable {
         /// Shown without a `url`, or if that picture does not load.
         public var scene: CardScene?
         public var url: String?
-        /// What is on the picture of `url`.
+        /// The photo is with a note, and only the daemon has it: see `Card.stored`.
+        public var isStored = false
+        /// What is on the photo.
         public var alt = ""
         /// Small and first: where, or what sort of thing.
         public var over: String?
@@ -170,7 +180,142 @@ public indirect enum CardNode: Equatable, Sendable {
         public var note: String?
         /// Below the picture.
         public var figures: [Figure] = []
+        /// Drawn in the place of a picture, below the words.
+        public var track: Track?
+        /// Time from left to right, and what is planned in it.
+        public var hours: Hours?
     }
+
+    /// How far something has come: a line through its stops. If it goes `into` another line, it
+    /// leaves that one at its beginning and comes back to it at its end.
+    public struct Track: Hashable, Sendable {
+        public var into: String?
+        public var state: EndState
+        /// Not meant to arrive yet.
+        public var isDraft = false
+        public var stops: [Stop]
+    }
+
+    public struct Stop: Hashable, Sendable {
+        public var label: String
+        public var value: String?
+        public var state: StopState
+    }
+
+    public enum EndState: String, CaseIterable, Sendable {
+        /// Nothing is in the way any more.
+        case now
+        /// It has arrived.
+        case done
+        /// It never will.
+        case bad
+        case open
+    }
+
+    public enum StopState: String, CaseIterable, Sendable {
+        /// Nothing to pass, only a place on the way.
+        case plain
+        case done
+        /// Passed, and something about it is worth a look.
+        case warn
+        case now, bad, open
+    }
+
+    /// Minutes count from the midnight that the first row begins with.
+    public struct Hours: Hashable, Sendable {
+        public var from: Int
+        public var to: Int
+        /// When the data was read, and how that is written.
+        public var now: Int?
+        public var nowText: String?
+        public var ticks: [Tick] = []
+        /// One for a day, seven for a week.
+        public var rows: [Row] = []
+        /// Entries that take whole rows.
+        public var panes: [Pane] = []
+
+        public struct Tick: Hashable, Sendable {
+            public var at: Int
+            public var text: String
+        }
+
+        public struct Row: Hashable, Sendable {
+            public var label: String?
+            public var note: String?
+            public var isToday = false
+            public var spans: [Span] = []
+            /// Beside the entries: a birthday takes no time.
+            public var aside: String?
+        }
+
+        public struct Span: Hashable, Sendable {
+            public var from: Int
+            public var to: Int
+            /// Those at one time stand above each other.
+            public var lane = 0
+            public var lanes = 1
+            public var look = Look.solid
+            /// Shown where there is room.
+            public var title: String?
+            /// Nobody knows when it ends.
+            public var isOpen = false
+            /// Over already, or not what the card is about.
+            public var isFaint = false
+        }
+
+        public struct Pane: Hashable, Sendable {
+            public var first: Int
+            public var last: Int
+            public var title: String
+            public var look = Look.clear
+            public var begins = true
+            public var ends = true
+        }
+    }
+
+    /// Whose time it is, without a color: work is solid, private is clear.
+    public enum Look: String, CaseIterable, Sendable {
+        case solid, clear, way, free
+    }
+
+    public struct Entry: Equatable, Sendable {
+        public var when: String?
+        public var whenNote: String?
+        public var look = Look.solid
+        /// 1 if it begins while the one above is not over.
+        public var lane = 0
+        public var isFaint = false
+        /// It is a way itself: a flight, a night on a train.
+        public var isJourney = false
+        public var title: String
+        public var subtitle: String?
+        /// The way there, another time zone, what it is in the way of.
+        public var notes: [Badge] = []
+        public var url: String?
+        public var button: Button?
+    }
+
+    /// One for each row of the cover's `hours`, and one of them is shown.
+    public struct Pages: Equatable, Sendable {
+        /// The one that is shown first.
+        public var current: Int
+        public var pages: [[CardNode]]
+    }
+
+    public struct PeopleGroup: Equatable, Sendable {
+        public var label: String
+        public var answer: Answer
+        public var people: [Person]
+        public var more: String?
+    }
+
+    public struct Person: Equatable, Sendable {
+        public var name: String
+        public var initials: String
+        public var note: String?
+    }
+
+    public enum Answer: String, CaseIterable, Sendable { case yes, maybe, open, no }
 
     public struct Figure: Hashable, Sendable {
         public var label: String
@@ -180,12 +325,16 @@ public indirect enum CardNode: Equatable, Sendable {
 
     /// Values over time. If any point has a `low`, the temperatures are ranges, else a line.
     public struct Course: Equatable, Sendable {
+        /// What a point stands for. An older daemon does not say it.
+        public var per: Per?
         public var amountLabel: String?
         public var extraLabel: String?
         /// The point that the card's cover is about. It has none of its own.
         public var current: Int?
         public var points: [Point]
     }
+
+    public enum Per: String, CaseIterable, Sendable { case day, hour }
 
     /// What is missing is not known, which is not 0.
     public struct Point: Equatable, Sendable {
@@ -215,17 +364,19 @@ public indirect enum CardNode: Equatable, Sendable {
         public var texts: [String]
     }
 
-    /// Without the fallback that a cover, a course and a stepper bring for older apps: that is no
-    /// part of the card.
+    /// Without the fallback that a cover, a course and others bring for older apps: that is no
+    /// part of the card. Of pages all, as each of them can be shown.
     public var children: [CardNode] {
         switch self {
         case .section(_, let children), .row(let children), .grid(let children), .list(_, let children), .split(let children),
              .disclosure(_, _, let children), .unknown(let children):
             children
+        case .pages(let pages): pages.pages.flatMap(\.self)
+        case .agenda(let entries): entries.compactMap(\.button).map(CardNode.button)
         case .item(let item): item.children
         case .choice(let choice): choice.options.map(CardNode.option)
         case .text, .badge, .code, .diff, .progress, .image, .divider, .count, .button, .toggle, .slider,
-             .option, .field, .cover, .course, .stepper:
+             .option, .field, .cover, .course, .stepper, .people:
             []
         }
     }
@@ -306,13 +457,14 @@ public enum Aspect: String, CaseIterable, Sendable {
 public enum Icon: String, CaseIterable, Sendable {
     case calendar, clock, place, person, chat, mail, video, train, bus, task, check, warning, error, info
     case light, music, play, link, code, branch, memory, note
+    case way, bike, car, plane, again, globe
 }
 
 /// The pictures of `assets/scenes`, by the names of their files.
 public enum CardScene: String, CaseIterable, Sendable {
-    case sun, partly, cloud, fog, rain, storm, snow, dusk, night
-    case nightCloud = "night_cloud", nightRain = "night_rain"
-    case citrus, berry, herb, grain, cocoa, sea
+    case sun, partly, fog, rain, storm, snow, dusk, night
+    case drizzle, gale, fogNight = "fog_night", snowSun = "snow_sun", snowNight = "snow_night"
+    case cloud, cloudNight = "cloud_night", rainNight = "rain_night"
 }
 
 /// The small drawing of a point.

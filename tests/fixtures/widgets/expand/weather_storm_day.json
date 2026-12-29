@@ -318,6 +318,7 @@
         ],
         "current": 0,
         "extra_label": "Böen in km/h",
+        "per": "hour",
         "points": [
           {
             "amount": 0,
@@ -373,7 +374,7 @@
               ],
               "over": "Cuxhaven",
               "over_note": "Um 16 Uhr",
-              "scene": "rain",
+              "scene": "gale",
               "title": "Kräftiger Regen"
             },
             "extra": "84",
@@ -485,7 +486,7 @@
               ],
               "over": "Cuxhaven",
               "over_note": "Um 20 Uhr",
-              "scene": "rain",
+              "scene": "gale",
               "title": "Weiter Regen"
             },
             "extra": "88",
@@ -540,7 +541,7 @@
               ],
               "over": "Cuxhaven",
               "over_note": "Um 22 Uhr",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Trocken, noch windig"
             },
             "extra": "58",
@@ -567,7 +568,7 @@
               ],
               "over": "Cuxhaven",
               "over_note": "Um 23 Uhr",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Trocken"
             },
             "extra": "49",
@@ -594,7 +595,7 @@
               ],
               "over": "Cuxhaven",
               "over_note": "Um 0 Uhr",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Ruhiger"
             },
             "extra": "42",

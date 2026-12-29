@@ -74,10 +74,46 @@ final class CardTests: XCTestCase {
         func write(_ cover: CardNode.Cover, type: AnyCodable? = nil) -> AnyCodable {
             object([
                 "type": type, "scene": text(cover.scene?.rawValue), "url": text(cover.url),
+                "stored": cover.isStored ? true : nil,
                 "alt": cover.alt.isEmpty ? nil : .string(cover.alt), "over": text(cover.over), "over_note": text(cover.overNote),
                 "figure": text(cover.figure), "title": text(cover.title), "note": text(cover.note),
                 "figures": cover.figures.isEmpty ? nil : .array(cover.figures.map {
                     object(["label": .string($0.label), "value": .string($0.value), "unit": text($0.unit)])
+                }),
+                "track": cover.track.map { track in
+                    object([
+                        "into": text(track.into), "state": .string(track.state.rawValue), "draft": flag(track.isDraft),
+                        "stops": .array(track.stops.map {
+                            object(["label": .string($0.label), "value": text($0.value), "state": .string($0.state.rawValue)])
+                        }),
+                    ])
+                },
+                "hours": cover.hours.map(write),
+            ])
+        }
+        func flag(_ isSet: Bool) -> AnyCodable? { isSet ? .bool(true) : nil }
+        func write(_ hours: CardNode.Hours) -> AnyCodable {
+            func some(_ list: [AnyCodable]) -> AnyCodable? { list.isEmpty ? nil : .array(list) }
+            return object([
+                "from": number(hours.from), "to": number(hours.to), "now": number(hours.now), "now_text": text(hours.nowText),
+                "ticks": some(hours.ticks.map { object(["at": number($0.at), "text": .string($0.text)]) }),
+                "rows": some(hours.rows.map { row in
+                    object([
+                        "label": text(row.label), "note": text(row.note), "today": flag(row.isToday), "aside": text(row.aside),
+                        "spans": .array(row.spans.map { span in
+                            object([
+                                "from": number(span.from), "to": number(span.to), "lane": span.lane == 0 ? nil : number(span.lane),
+                                "lanes": span.lanes == 1 ? nil : number(span.lanes), "look": .string(span.look.rawValue),
+                                "title": text(span.title), "open": flag(span.isOpen), "faint": flag(span.isFaint),
+                            ])
+                        }),
+                    ])
+                }),
+                "panes": some(hours.panes.map { pane in
+                    object([
+                        "first": number(pane.first), "last": number(pane.last), "title": .string(pane.title), "look": .string(pane.look.rawValue),
+                        "begins": pane.begins ? nil : .bool(false), "ends": pane.ends ? nil : .bool(false),
+                    ])
                 }),
             ])
         }
@@ -86,6 +122,32 @@ final class CardTests: XCTestCase {
             case .section(let title, let children):
                 object(["type": "section", "title": text(title), "children": list(children)])
             case .row(let children): object(["type": "row", "children": list(children)])
+            case .agenda(let entries):
+                object(["type": "agenda", "entries": .array(entries.map { entry in
+                    object([
+                        "when": text(entry.when), "when_note": text(entry.whenNote), "look": .string(entry.look.rawValue),
+                        "lane": entry.lane == 0 ? nil : number(entry.lane), "faint": flag(entry.isFaint), "journey": flag(entry.isJourney),
+                        "title": .string(entry.title), "subtitle": text(entry.subtitle), "url": text(entry.url),
+                        "notes": entry.notes.isEmpty ? nil : .array(entry.notes.map {
+                            object(["text": .string($0.text), "icon": text($0.icon?.rawValue), "tone": tone($0.tone)])
+                        }),
+                        "button": entry.button.map { write(.button($0)) },
+                    ])
+                })])
+            case .people(let groups):
+                object(["type": "people", "groups": .array(groups.map { group in
+                    object([
+                        "label": .string(group.label), "answer": .string(group.answer.rawValue), "more": text(group.more),
+                        "people": .array(group.people.map {
+                            object(["name": .string($0.name), "initials": .string($0.initials), "note": text($0.note)])
+                        }),
+                    ])
+                })])
+            case .pages(let pages):
+                object([
+                    "type": "pages", "current": number(pages.current),
+                    "pages": .array(pages.pages.map { object(["children": list($0)]) }),
+                ])
             case .grid(let children): object(["type": "grid", "children": list(children)])
             case .split(let children): object(["type": "split", "children": list(children)])
             case .list(let isNumbered, let children):
@@ -160,7 +222,7 @@ final class CardTests: XCTestCase {
             case .cover(let cover): write(cover, type: "cover")
             case .course(let course):
                 object([
-                    "type": "course", "amount_label": text(course.amountLabel), "extra_label": text(course.extraLabel),
+                    "type": "course", "per": text(course.per?.rawValue), "amount_label": text(course.amountLabel), "extra_label": text(course.extraLabel),
                     "current": number(course.current), "points": .array(course.points.map { point in
                         object([
                             "label": .string(point.label), "sky": text(point.sky?.rawValue), "low": number(point.low),
@@ -191,11 +253,11 @@ final class CardTests: XCTestCase {
         ])
     }
 
-    /// What a cover, a course and a stepper bring for older apps is not read.
+    /// What a cover, a course, a stepper and those after them bring for older apps is not read.
     private func withoutFallbacks(_ raw: AnyCodable) -> AnyCodable {
         if let list = raw.arrayValue { return .array(list.map(withoutFallbacks)) }
         guard var fields = raw.objectValue else { return raw }
-        if ["cover", "course", "stepper"].contains(fields["type"]?.stringValue) { fields["children"] = nil }
+        if ["cover", "course", "stepper", "agenda", "people", "pages"].contains(fields["type"]?.stringValue) { fields["children"] = nil }
         return .object(fields.mapValues(withoutFallbacks))
     }
 
@@ -295,6 +357,99 @@ final class CardTests: XCTestCase {
         ] as [AnyCodable] {
             XCTAssertEqual(Card(view: ["title": "t", "children": [broken]])?.children, [.unknown([.text("Old", role: .body, tone: .neutral)])])
         }
+    }
+
+    /// Three days, of which the second is shown first. `note` is that of the last one.
+    private static func week(current: AnyCodable = 1, note: String = "6") -> Card {
+        let old: AnyCodable = ["type": "text", "text": "For older apps"]
+        func page(_ day: String, _ entries: [AnyCodable]) -> AnyCodable {
+            ["children": [["type": "section", "title": .string(day), "children": [["type": "agenda", "entries": .array(entries), "children": [old]]]]]]
+        }
+        return Card(view: ["title": "Week 1", "state": "active", "children": [
+            ["type": "cover", "figure": "1", "title": "Quiet", "children": [old], "hours": [
+                "from": 480, "to": 1_200, "now": 600, "ticks": [["at": 540, "text": "9"]], "rows": [
+                    ["label": "Mon", "note": "4", "spans": [["from": 540, "to": 600, "look": "solid", "title": "Stand-up"]]],
+                    ["label": "Tue", "note": "5", "today": true, "aside": "Birthday", "spans": [["from": 700, "to": 760, "look": "sideways"]]],
+                    ["label": "Wed", "note": .string(note), "spans": []],
+                ], "panes": [["first": 1, "last": 2, "title": "Fair", "look": "clear", "ends": false]],
+            ]],
+            ["type": "pages", "current": current, "children": [old], "pages": [
+                page("Monday", [
+                    ["when": "9:00", "when_note": "10:00", "look": "solid", "title": "Stand-up", "subtitle": "Room Elbe", "url": "https://example.org/1",
+                     "notes": [["text": "Moved", "tone": "warn"]],
+                     "button": ["type": "button", "name": "join.0", "label": "Join", "action": ["type": "url", "url": "https://example.org/call"]]],
+                    ["look": "free", "title": "2 h free"],
+                ]),
+                page("Tuesday", [["when": "20:40", "look": "clear", "journey": true, "title": "Night train"]]),
+                ["children": [["type": "text", "text": "Nothing"], ["type": "people", "children": [old], "groups": [
+                    ["label": "Coming", "answer": "yes", "people": [["name": "Ida Falk", "initials": "IF", "note": "from ten"]], "more": "+2"],
+                ]]]],
+            ]],
+        ]])!
+    }
+
+    /// Each page can be shown, so it is all there for copying and searching. The hours are a drawing
+    /// of what the pages say.
+    func testAllPagesHaveTheirWordsAndActions() {
+        let card = Self.week()
+        XCTAssertEqual(card.visibleTexts, [
+            "1", "Quiet", "Monday", "9:00", "10:00", "Stand-up", "Room Elbe", "Moved", "Join", "2 h free", "Tuesday", "20:40", "Night train",
+            "Nothing", "Coming", "Ida Falk", "from ten", "+2",
+        ])
+        XCTAssertEqual(control("join.0", in: card)?.action, .url("https://example.org/call"))
+        XCTAssertEqual(card.cover?.hours?.rows[1].spans.first?.look, .solid, "a word of a newer daemon")
+        XCTAssertEqual(card.cover?.hours?.panes.first?.begins, true)
+        XCTAssertEqual(card.cover?.hours?.panes.first?.ends, false)
+    }
+
+    @MainActor
+    func testARowChoosesItsPage() {
+        let card = Self.week(), input = CardInput()
+        XCTAssertEqual(input.page(of: card), 1)
+        input.choose(row: 0, of: card)
+        XCTAssertEqual(input.page(of: card), 0)
+        input.choose(row: 2, of: card)
+        XCTAssertEqual(input.page(of: card), 2)
+        XCTAssertEqual(input.page(of: Self.week(current: 0)), 2, "a newer card of the same days takes nothing back")
+        XCTAssertEqual(input.page(of: Self.week(note: "13")), 1, "another week does")
+        input.choose(row: 2, of: card)
+        XCTAssertEqual(input.page(of: card), 1, "pressed again")
+        input.choose(row: 1, of: card)
+        XCTAssertEqual(input.page(of: card), 1)
+        input.choose(row: 7, of: card)
+        XCTAssertEqual(input.page(of: card), 1)
+        XCTAssertTrue(input.values(in: card).isEmpty, "it is no change of the card")
+        XCTAssertNil(input.page(of: Self.template()))
+        XCTAssertEqual(input.page(of: Self.week(current: 9)), 0)
+    }
+
+    /// A page may belong to no row.
+    @MainActor
+    func testAPageAfterTheRowsComesBack() throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "children": [
+            ["type": "cover", "title": "a", "hours": ["from": 0, "to": 600, "rows": [["label": "Mon"], ["label": "Tue"]]]],
+            ["type": "pages", "current": 2, "pages": [["children": []], ["children": []], ["children": [["type": "text", "text": "All"]]]]],
+        ]])), input = CardInput()
+        XCTAssertEqual(input.page(of: card), 2)
+        input.choose(row: 2, of: card)
+        input.choose(row: 0, of: card)
+        XCTAssertEqual(input.page(of: card), 0)
+        input.choose(row: 0, of: card)
+        XCTAssertEqual(input.page(of: card), 2)
+    }
+
+    func testAStopIsPassedWithWarnings() throws {
+        let card = try XCTUnwrap(Card(view: ["title": "a", "children": [["type": "cover", "title": "Ready", "figures": [["label": "Files", "value": "3"]], "track": [
+            "into": "main", "state": "sideways",
+            "stops": [["label": "Pipeline", "value": "2 warnings", "state": "warn"], ["label": "Threads", "state": "sideways"]],
+        ]]]]))
+        XCTAssertEqual(card.cover?.track?.stops.map(\.state), [.warn, .plain])
+        XCTAssertEqual(card.cover?.track?.state, .open)
+        for (word, state) in [("done", .done), ("warn", .open), ("plain", .open)] as [(String, CardNode.EndState)] {
+            let card = Card(view: ["title": "a", "children": [["type": "cover", "title": "b", "track": ["state": .string(word), "stops": []]]]])
+            XCTAssertEqual(card?.cover?.track?.state, state, "nothing has arrived that does not say so")
+        }
+        XCTAssertEqual(card.visibleTexts, ["Ready", "main", "Pipeline", "2 warnings", "Threads", "Files", "3"])
     }
 
     private func courses(_ card: Card) throws -> [CardNode.Course] {

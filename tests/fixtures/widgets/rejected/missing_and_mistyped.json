@@ -36,5 +36,5 @@
       }
     ]
   },
-  "reason": "children[0]: needs \"text\"\nchildren[1]: needs \"label\"\nchildren[2].title: must be text\nchildren[3].checked: must be true or false\nchildren[4].tone: unknown tone \"purple\"; use one of neutral, accent, good, warn, bad\nchildren[4].icon: unknown icon \"rocket\"; use one of calendar, clock, place, person, chat, mail, video, train, bus, task, check, warning, error, info, light, music, play, link, code, branch, memory, note\nchildren[5].role: unknown role \"headline\"; use one of body, lead, note, quote"
+  "reason": "children[0]: needs \"text\"\nchildren[1]: needs \"label\"\nchildren[2].title: must be text\nchildren[3].checked: must be true or false\nchildren[4].tone: unknown tone \"purple\"; use one of neutral, accent, good, warn, bad\nchildren[4].icon: unknown icon \"rocket\"; use one of calendar, clock, place, person, chat, mail, video, train, bus, task, check, warning, error, info, light, music, play, link, code, branch, memory, note, way, bike, car, plane, again, globe\nchildren[5].role: unknown role \"headline\"; use one of body, lead, note, quote"
 }

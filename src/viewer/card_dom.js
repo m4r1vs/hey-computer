@@ -75,6 +75,9 @@ class FakeNode {
     if (!inner) return this.all((n) => n.matches(outer));
     return this.all((n) => n.matches(inner) && n.parentNode.closest(outer));
   }
+  blur() {
+    if (document.activeElement === this) document.activeElement = null;
+  }
   focus() {
     if (!this.isConnected || this.disabled || document.activeElement === this) return;
     document.activeElement = this;

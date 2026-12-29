@@ -264,7 +264,7 @@ fn breaks(text: &str) -> Cow<'_, str> {
     )
 }
 
-fn cut(text: String, max: usize) -> (String, bool) {
+pub(super) fn cut(text: String, max: usize) -> (String, bool) {
     match text.char_indices().nth(max.saturating_sub(1)) {
         // The character at `max - 1` is the last that fits, unless more follow.
         Some((at, ch)) if text.len() > at + ch.len_utf8() => {

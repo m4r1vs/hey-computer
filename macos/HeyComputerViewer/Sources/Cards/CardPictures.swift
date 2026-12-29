@@ -64,14 +64,35 @@ extension CardScene {
 
 extension CardNode.Cover {
     /// The best one first. The other is there until that is, and stays if it cannot be had.
-    var addresses: [String] { [url, scene?.address].compactMap(\.self) }
+    func addresses(in card: Card) -> [String] { [photo(in: card), scene?.address].compactMap(\.self) }
+    func photo(in card: Card) -> String? { url ?? (isStored ? card.stored : nil) }
     /// A photo can be anything, so it is left alone and the words stand below it.
-    var isOnPicture: Bool { url == nil }
+    var isOnPicture: Bool { url == nil && !isStored }
+    /// As if there had never been one.
+    var withoutPhoto: Self {
+        var cover = self
+        (cover.url, cover.isStored, cover.alt) = (nil, false, "")
+        return cover
+    }
+    /// It has no picture, which is as good: all of the card is in the color of the theme.
+    var isDrawn: Bool { hasArea || isOnPicture && scene == nil }
+    /// A track and a calendar stand on an area in the color of the theme, which tells them from the
+    /// list below. An entry that takes a whole day has hours too, only nothing in them.
+    var hasArea: Bool { track != nil || hours != nil }
+    /// Nothing at all is drawn behind its words: they stand on the card itself.
+    var isBare: Bool { !hasArea && isDrawn }
+    /// A time in which nothing is planned needs no axis. The days of a week are also there to be chosen.
+    func hasHours(in card: Card?) -> Bool {
+        guard let hours, !hours.rows.isEmpty else { return false }
+        if hours.rows.count > 1, card?.pages != nil { return true }
+        return !hours.panes.isEmpty || hours.rows.contains { $0.aside != nil || $0.spans.contains { $0.look != .free } }
+    }
 }
 
 extension CardScope {
     private static func url(_ address: String) -> URL? {
-        CardLink(address)?.url ?? CardScene(address: address).flatMap { URL(string: $0.address) }
+        if let link = CardLink(address) { return link.url }
+        return CardScene(address: address) != nil || address.hasPrefix("stored:") ? URL(string: address) : nil
     }
 
     static func known(_ address: String, _ size: PictureSize) -> NSImage? {
@@ -80,7 +101,7 @@ extension CardScope {
 
     func picture(_ url: String, _ size: PictureSize) async -> NSImage? {
         guard let url = Self.url(url) else { return nil }
-        let image = await PictureSize.$wanted.withValue(size) { await self.image(url) }
+        let image = await PictureSize.$wanted.withValue(size) { await self.image?(url) }
         if let image { Known.images.setObject(image, forKey: size.key(url)) }
         return image
     }
@@ -95,9 +116,13 @@ struct CardPicture {
     /// More than that of every one before it, so that it is drawn on top of them.
     let order: Int
 
+    /// The addresses at which there was none the last time. Each new view of a card asks again, but stands
+    /// without it until it comes: a conversation that is opened again would jump otherwise.
+    @MainActor static var lacking: Set<String> = []
+
     @MainActor private static var last = 0
 
-    @MainActor private static func next() -> Int {
+    @MainActor static func next() -> Int {
         last += 1
         return last
     }

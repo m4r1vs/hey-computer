@@ -1,0 +1,168 @@
+{
+  "about": "Several days with a time at both ends, and an entry within them.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "calendar": "personal",
+          "end": "2027-02-06T21:00",
+          "start": "2027-02-06T19:00",
+          "title": "Tisch im Berggasthof"
+        }
+      ],
+      "entry": {
+        "calendar": "personal",
+        "end": "2027-02-09T19:40",
+        "people": [
+          {
+            "answer": "yes",
+            "name": "Jonas Reiter"
+          },
+          {
+            "answer": "yes",
+            "name": "Ida Falk"
+          },
+          {
+            "answer": "open",
+            "name": "Emil Hartung"
+          }
+        ],
+        "place": "Gasthof Sonnleitner, Bergdorf 11",
+        "start": "2027-02-05T08:15",
+        "title": "Skitouren im Lesachtal"
+      },
+      "lang": "de",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Skitouren"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "5–9 · Skitouren im Lesachtal",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "5 Tage, Fr 8:15 bis Di 19:40",
+            "type": "text"
+          }
+        ],
+        "figure": "5–9",
+        "hours": {
+          "from": 0,
+          "rows": [
+            {
+              "spans": [
+                {
+                  "from": 495,
+                  "look": "clear",
+                  "to": 6940
+                },
+                {
+                  "from": 2580,
+                  "look": "clear",
+                  "to": 2700
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 720,
+              "text": "Fr 5"
+            },
+            {
+              "at": 2160,
+              "text": "Sa 6"
+            },
+            {
+              "at": 3600,
+              "text": "So 7"
+            },
+            {
+              "at": 5040,
+              "text": "Mo 8"
+            },
+            {
+              "at": 6480,
+              "text": "Di 9"
+            }
+          ],
+          "to": 7200
+        },
+        "note": "5 Tage, Fr 8:15 bis Di 19:40",
+        "over": "Februar 2027",
+        "title": "Skitouren im Lesachtal",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "place",
+            "subtitle": "Bergdorf 11",
+            "title": "Gasthof Sonnleitner",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "person",
+                "subtitle": "Jonas Reiter, Ida Falk",
+                "title": "Zugesagt · 2",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "Emil Hartung",
+                "title": "Noch offen · 1",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "groups": [
+          {
+            "answer": "yes",
+            "label": "Zugesagt · 2",
+            "people": [
+              {
+                "initials": "JR",
+                "name": "Jonas Reiter"
+              },
+              {
+                "initials": "IF",
+                "name": "Ida Falk"
+              }
+            ]
+          },
+          {
+            "answer": "open",
+            "label": "Noch offen · 1",
+            "people": [
+              {
+                "initials": "EH",
+                "name": "Emil Hartung"
+              }
+            ]
+          }
+        ],
+        "type": "people"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Februar 2027",
+    "title": "Skitouren"
+  }
+}

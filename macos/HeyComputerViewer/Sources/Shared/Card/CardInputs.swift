@@ -191,10 +191,18 @@ public final class CardInput {
         var point: Int
     }
 
+    private struct ChosenRow: Equatable {
+        var index: Int
+        /// The words of its day. In the place of a week can come another one.
+        var name: [String?]
+    }
+
     private var edits: [String: Edit] = [:]
     private var folds: [String: Bool] = [:]
     /// The point whose cover is on the card, if that is not the card's own.
     private var chosen: Chosen?
+    /// The row of the cover's `hours` whose page is shown, if that is not the card's own.
+    private var chosenRow: ChosenRow?
     /// What the daemon has taken last. A change that it refuses goes back to this.
     @ObservationIgnored private var taken: [String: Edit] = [:]
     /// What messages have said about an input. The last one counts, and one that does
@@ -360,6 +368,35 @@ public final class CardInput {
         var isThere = false
         card.walk { if case .course(let course) = $0, course == chosen.course { isThere = true } }
         return isThere ? chosen : nil
+    }
+
+    /// Which of the pages of `card` is shown.
+    public func page(of card: Card) -> Int? {
+        guard let pages = card.pages else { return nil }
+        guard let chosenRow, pages.pages.indices.contains(chosenRow.index), Self.name(chosenRow.index, card) == chosenRow.name else {
+            return pages.current
+        }
+        return chosenRow.index
+    }
+
+    /// Shows the page of a row. The row that is shown already gives the card's own one back. Nobody is
+    /// told of this either.
+    public func choose(row: Int, of card: Card) {
+        guard let pages = card.pages, pages.pages.indices.contains(row), let name = Self.name(row, card) else { return }
+        chosenRow = row == pages.current || row == page(of: card) ? nil : ChosenRow(index: row, name: name)
+    }
+
+    /// To the card's own page. False if that is the one that is shown.
+    @discardableResult
+    public func showOwnPage(of card: Card) -> Bool {
+        guard page(of: card) != card.pages?.current else { return false }
+        chosenRow = nil
+        return true
+    }
+
+    private static func name(_ row: Int, _ card: Card) -> [String?]? {
+        guard let rows = card.cover?.hours?.rows, rows.indices.contains(row) else { return nil }
+        return [rows[row].label, rows[row].note]
     }
 
     // MARK: What a message says

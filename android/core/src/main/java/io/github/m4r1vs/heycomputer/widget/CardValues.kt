@@ -164,8 +164,10 @@ fun CardNode.words(): String = buildList {
                 is CardNode.Diff -> node.lines.map { line -> "${line.op}" + line.runs.joinToString("") { it.text } }
                 is CardNode.Cover -> with(node.cover) { listOf(over, overNote, figure, title, note) }
                 is CardNode.Course -> node.points.map { it.label }
-                is CardNode.Row, is CardNode.Rows, is CardNode.Grid, is CardNode.Split, is CardNode.Unknown,
-                CardNode.Divider,
+                is CardNode.Agenda -> node.entries.flatMap { listOf(it.at, it.title, it.subtitle) }
+                is CardNode.People -> node.groups.flatMap { group -> listOf(group.label) + group.people.map { it.name } }
+                is CardNode.Row, is CardNode.Rows, is CardNode.Grid, is CardNode.Split, is CardNode.Pages,
+                is CardNode.Unknown, CardNode.Divider,
                 -> emptyList()
             },
         )

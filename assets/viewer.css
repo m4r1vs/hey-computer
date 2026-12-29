@@ -4497,7 +4497,8 @@ label.hc-item-head:not(:has(:disabled)) {
   white-space: normal;
 }
 
-@container (max-width: 600px) {
+/* 600, 450, 360 and 300 sp, and the last one is a phone with large text. */
+@container (max-width: 45rem) {
   .hc-card .hc-item-meta[data-fits="wide"] {
     grid-area: 3 / 2 / 4 / 4;
     height: auto;
@@ -4507,8 +4508,28 @@ label.hc-item-head:not(:has(:disabled)) {
   }
 }
 
-@container (max-width: 360px) {
+@container (max-width: 33.75rem) {
+  .hc-card .hc-item-meta[data-fits="narrow"] {
+    grid-area: 3 / 2 / 4 / 4;
+    height: auto;
+    padding: 0;
+    font-weight: 400;
+    white-space: normal;
+  }
+}
+
+@container (max-width: 27rem) {
   .hc-card .hc-item-meta[data-fits="phone"] {
+    grid-area: 3 / 2 / 4 / 4;
+    height: auto;
+    padding: 0;
+    font-weight: 400;
+    white-space: normal;
+  }
+}
+
+@container (max-width: 22.5rem) {
+  .hc-card .hc-item-meta[data-fits="large"] {
     grid-area: 3 / 2 / 4 / 4;
     height: auto;
     padding: 0;
@@ -4787,6 +4808,15 @@ label.hc-item-head:not(:has(:disabled)) {
 
 .hc-buttons > .hc-btn[data-look="text"] {
   margin-inline-start: calc(-1 * var(--indent));
+}
+
+/* Words alone have nothing around them that would be seen, so the space there is reads as part of the gap. */
+[data-look="cover"] .hc-buttons:not(:has(> .hc-btn:not([data-look="text"]))) {
+  margin-top: calc(-8 * var(--sp));
+}
+
+[data-look="cover"] .hc-buttons:has(> .hc-btn[data-look="text"]:last-child) {
+  margin-bottom: calc(-4 * var(--sp));
 }
 
 .hc-buttons > .hc-btn:has(+ .hc-btn[data-look="text"]) {
@@ -5706,6 +5736,15 @@ del.hc-diff-line::before {
   opacity: 0.6;
 }
 
+/* A card that is nothing else ends as it begins. */
+.hc-cover:last-child {
+  padding-bottom: var(--rim);
+}
+
+.hc-cover:last-child:has(dd) {
+  padding-bottom: calc(20 * var(--sp));
+}
+
 .hc-cover-top {
   display: grid;
   margin: var(--rim) var(--rim) 0;
@@ -5765,22 +5804,456 @@ del.hc-diff-line::before {
   text-shadow: 0 1px 10px rgb(0 0 0 / 0.35);
 }
 
-/* Without a picture: quiet, in the color of the theme. */
-[data-picture="none"] > .hc-cover-picture {
+/* A track or the hours stand on an area in the color of the theme. */
+[data-area] > .hc-cover-picture {
   background-color: var(--md-sys-color-primary-container);
 }
 
-[data-picture="none"] > .hc-cover-words {
-  min-height: calc(150 * var(--sp));
+[data-area] > .hc-cover-words {
+  --fg-quiet: color-mix(in srgb, var(--md-sys-color-on-primary-container) 96%, transparent);
   color: var(--md-sys-color-on-primary-container);
+}
+
+/* Without a picture the words stand on the card itself, which has a trace of that color. */
+[data-picture="none"]:not([data-area]) > .hc-cover-picture {
+  background-color: transparent;
+}
+
+.hc-cover:has(> [data-picture="none"]:not([data-area])) > .hc-cover-light {
+  background-image: linear-gradient(165deg, color-mix(in srgb, var(--md-sys-color-primary) 15%, transparent), color-mix(in srgb, var(--md-sys-color-primary) 5%, transparent) 420px);
+}
+
+[data-picture="none"]:not([data-area], [data-many]) > .hc-cover-words {
+  padding-bottom: calc(6 * var(--sp));
+}
+
+[data-picture="none"]:not([data-area]) .hc-cover-note,
+[data-picture="none"]:not([data-area]) .hc-cover-when {
+  color: var(--fg-quiet);
+}
+
+.hc-card [data-picture="none"]:not([data-area]) :is(.hc-cover-figure, .hc-cover-main:not([data-figure]) .hc-cover-title) {
+  color: var(--md-sys-color-primary);
 }
 
 :is([data-picture="scene"], [data-picture="none"][data-many]) > .hc-cover-words {
   min-height: clamp(calc(214 * var(--sp)), 42cqi, calc(264 * var(--sp)));
 }
 
+/* The way of a branch, in the place of a picture. Whether its words have room is known where the width is, and
+   the parts of the track ask for it: 1 is to the right, 0 is down. */
+@property --hc-across {
+  syntax: "<integer>";
+  inherits: true;
+  initial-value: 0;
+}
+
+.hc-way {
+  --line: calc(3.5 * var(--sp));
+  --lead: clamp(0px, (100cqi - 340 * var(--sp)) * 0.1, 40 * var(--sp));
+  --out: calc(var(--lead) * 0.5);
+  /* From the first stop to the last one: without the bends, the end, and half a stop at each side. */
+  --free: (100cqi - 2 * var(--edge) - var(--lead) - var(--out) - 204 * var(--sp));
+  --hc-across: max(0, sign(var(--free) - var(--needs) * var(--sp)));
+  --ink: var(--md-sys-color-primary);
+  --ink-on: var(--md-sys-color-on-primary);
+  margin-top: calc(6 * var(--sp));
+}
+
+.hc-way-lane {
+  --hidden: inset(-20px -20px 100% -20px);
+  /* The bends and the stops are whole pixels apart, or each would be moved to its own nearest pixel, and the line
+     would have a step between them. */
+  --from-base: round(34 * var(--sp), 1px);
+  --at-base: round(12 * var(--sp), 1px);
+  position: relative;
+  display: grid;
+  grid-template-columns: calc(var(--from-base) + 24 * var(--sp)) fit-content(50%) minmax(0, 1fr);
+  column-gap: calc(12 * var(--sp));
+}
+
+.hc-way-lane svg {
+  display: block;
+  overflow: visible;
+  fill: none;
+}
+
+.hc-way-lane > svg,
+.hc-way-stop,
+.hc-way-end {
+  grid-column: 1 / -1;
+}
+
+.hc-way-base {
+  position: absolute;
+  top: 0;
+  bottom: calc(40 * var(--sp));
+  left: calc(var(--at-base) - var(--line) / 2);
+  width: var(--line);
+  border-radius: var(--line);
+  background-color: color-mix(in srgb, var(--ink) 30%, transparent);
+}
+
+.hc-way-base[data-after] {
+  display: none;
+}
+
+.hc-way-bend {
+  --unit: 1px;
+  width: calc(var(--from-base) + 12 * var(--sp) - var(--at-base));
+  height: calc(48 * var(--sp));
+  margin-left: var(--at-base);
+}
+
+.hc-way-bend[data-back="false"] {
+  margin-top: calc(10 * var(--sp));
+}
+
+.hc-way-lane [data-to="across"] {
+  display: none;
+}
+
+.hc-way-line {
+  --unit: var(--sp);
+}
+
+.hc-way-line > svg {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+}
+
+:is(.hc-way-line > svg, .hc-way-bend) > * {
+  stroke: var(--ink);
+  stroke-width: calc(3.5 * var(--unit));
+  stroke-linecap: round;
+}
+
+.hc-way-lane [data-kind="ahead"] > * {
+  stroke-dasharray: 0 calc(8 * var(--unit));
+  stroke-dashoffset: calc(-4 * var(--unit));
+  stroke-opacity: 0.6;
+}
+
+.hc-way-lane [data-kind="draft"] > * {
+  stroke-dasharray: calc(6 * var(--unit)) calc(9 * var(--unit));
+  stroke-dashoffset: calc(-4.5 * var(--unit));
+}
+
+.hc-way-stop {
+  --near: calc(5.5 * var(--sp));
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-template-rows: minmax(calc(9 * var(--sp)), 1fr) auto minmax(calc(9 * var(--sp)), 1fr);
+}
+
+.hc-way-stop[data-state="plain"] {
+  --near: calc(-1 * var(--sp));
+}
+
+.hc-way-at,
+.hc-way-words {
+  display: contents;
+}
+
+.hc-way-line,
+.hc-way-stop .hc-way-mark {
+  grid-column: 1;
+  justify-self: end;
+}
+
+/* As wide as a stop, with the line in its middle. */
+.hc-way-line {
+  position: relative;
+  width: calc(24 * var(--sp));
+  height: calc(100% - var(--near));
+}
+
+.hc-way-line:first-child {
+  grid-row: 1;
+}
+
+.hc-way-line:last-child {
+  grid-row: 3;
+  margin-top: var(--near);
+}
+
+.hc-way-mark {
+  width: calc(24 * var(--sp));
+  height: calc(24 * var(--sp));
+}
+
+.hc-way-mark[data-state="bad"] {
+  --ink: var(--md-sys-color-error);
+  --ink-on: var(--md-sys-color-on-error);
+}
+
+.hc-way-disc,
+.hc-way-dot {
+  fill: var(--ink);
+}
+
+.hc-way-sign {
+  fill: var(--ink-on);
+}
+
+.hc-way-ring {
+  stroke: var(--ink);
+  stroke-width: 2.5;
+}
+
+.hc-way-label,
+.hc-way-value {
+  grid-row: 1 / -1;
+  align-self: center;
+  padding-block: calc(2 * var(--sp));
+}
+
+.hc-way-label {
+  grid-column: 2;
+}
+
+.hc-way-value {
+  grid-column: 3;
+  font-weight: 600;
+}
+
+/* With large text there is no room for two columns. */
+@container (max-width: 18rem) {
+  .hc-way-words {
+    display: flex;
+    flex-direction: column;
+    grid-column: 2 / -1;
+    grid-row: 1 / -1;
+    align-self: center;
+    padding-block: calc(4 * var(--sp));
+  }
+
+  .hc-way-label,
+  .hc-way-value {
+    align-self: start;
+    padding: 0;
+  }
+}
+
+.hc-way-end {
+  display: flex;
+  align-items: center;
+  gap: calc(6 * var(--sp));
+  margin-left: calc(-8 * var(--sp));
+}
+
+.hc-way-end > .hc-way-mark {
+  flex: none;
+  width: calc(40 * var(--sp));
+  height: calc(40 * var(--sp));
+}
+
+.hc-way-end > :is([data-state="open"], [data-state="plain"]) {
+  opacity: 0.6;
+}
+
+.hc-way-into {
+  font-weight: 500;
+}
+
+@container style(--hc-across: 1) {
+  .hc-way-lane {
+    --hidden: inset(-20px 100% -20px -20px);
+    --above: 0px;
+    --to-stop: round(28 * var(--sp), 1px);
+    --base: calc(20 * var(--sp));
+    display: flex;
+    align-items: flex-start;
+    column-gap: 0;
+    padding-top: calc(var(--above) + var(--base));
+    padding-inline: var(--lead) var(--out);
+    padding-bottom: calc(8 * var(--sp));
+  }
+
+  .hc-way-lane:has(.hc-way-into) {
+    --above: calc(16 * var(--sp));
+  }
+
+  .hc-way-base {
+    top: calc(var(--above) + var(--base) - var(--line) / 2);
+    bottom: auto;
+    /* To the edges of the tile. */
+    left: calc(var(--rim) - var(--edge));
+    right: calc(var(--out) + 40 * var(--sp));
+    width: auto;
+    height: var(--line);
+    border-radius: 0 var(--line) var(--line) 0;
+  }
+
+  .hc-way-base[data-after] {
+    display: block;
+    left: auto;
+    right: calc(var(--rim) - var(--edge));
+    width: calc(var(--out) + var(--edge) - var(--rim));
+    border-radius: var(--line) 0 0 var(--line);
+  }
+
+  .hc-way-base[data-after="passed"] {
+    background-color: var(--ink);
+  }
+
+  .hc-way-lane [data-to="down"] {
+    display: none;
+  }
+
+  .hc-way-lane [data-to="across"] {
+    display: block;
+  }
+
+  .hc-way-bend[data-to="across"] {
+    flex: none;
+    width: calc(56 * var(--sp));
+    height: calc(var(--to-stop) + 12 * var(--sp));
+    margin: 0;
+  }
+
+  .hc-way-stop {
+    display: flex;
+    flex: 2 1 calc(24 * var(--sp));
+    align-items: center;
+    height: calc(24 * var(--sp));
+    margin-top: var(--to-stop);
+  }
+
+  /* The first and the last one of more are close to the bends, as their words have room below those. */
+  .hc-way-stop:is([data-place="first"], [data-place="last"]) {
+    flex: 1 1 calc(38 * var(--sp));
+  }
+
+  .hc-way-line:nth-child(n) {
+    flex: 1 1 0;
+    width: 0;
+    height: 100%;
+    margin: 0;
+  }
+
+  .hc-way-line:first-child {
+    margin-right: var(--near);
+  }
+
+  .hc-way-line:last-child {
+    margin-left: var(--near);
+  }
+
+  [data-place="first"] > .hc-way-line:first-child,
+  [data-place="last"] > .hc-way-line:last-child {
+    flex: 0 0 calc(14 * var(--sp) - var(--near));
+  }
+
+  [data-place="none"] > .hc-way-line:first-child {
+    flex: 0 0 calc(24 * var(--sp));
+    margin: 0;
+  }
+
+  [data-place="none"] > .hc-way-line:last-child {
+    margin: 0;
+  }
+
+  .hc-way-at {
+    position: relative;
+    display: block;
+    flex: none;
+  }
+
+  .hc-way-words {
+    position: absolute;
+    top: 100%;
+    left: 50%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: max-content;
+    padding-top: calc(6 * var(--sp));
+    white-space: nowrap;
+    transform: translateX(-50%);
+  }
+
+  .hc-way-lane:has(.hc-way-words) {
+    padding-bottom: calc(32 * var(--sp));
+  }
+
+  .hc-way-lane:has(.hc-way-value) {
+    padding-bottom: calc(52 * var(--sp));
+  }
+
+  .hc-way-label,
+  .hc-way-value {
+    align-self: center;
+    padding: 0;
+  }
+
+  .hc-way-label {
+    font-size: calc(13 * var(--sp));
+  }
+
+  .hc-way-end {
+    position: relative;
+    display: block;
+    flex: none;
+    margin: calc(-20 * var(--sp)) 0 0;
+  }
+
+  .hc-way-into {
+    position: absolute;
+    right: 50%;
+    bottom: 100%;
+    max-width: calc(100cqi - 2 * var(--edge));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: calc(13 * var(--sp));
+    /* In the middle above the end, but not nearer to the edge than all other words. */
+    transform: translateX(min(50%, var(--out) + 20 * var(--sp)));
+  }
+}
+
+/* What stands large is ours, and this is a line of somebody else. */
+.hc-cover-words:has(> .hc-way) > .hc-cover-over > .hc-cover-where {
+  font-size: calc(16 * var(--sp));
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+@container (min-width: 45rem) {
+  .hc-cover-words:has(> .hc-way) > .hc-cover-over > .hc-cover-where {
+    display: -webkit-box;
+    /* What a font has above and below its lines is not to be cut. */
+    margin-block: calc(-3 * var(--sp));
+    padding-block: calc(3 * var(--sp));
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+  }
+}
+
+/* It draws itself, and each stop is there when the line is. */
+.hc-way[data-comes] > .hc-way-lane {
+  animation: hc-draws 640ms cubic-bezier(0.3, 0, 0.2, 1) calc(var(--at) * 1ms) backwards;
+}
+
+.hc-way[data-comes] .hc-way-mark {
+  animation: hc-pops var(--fast-spatial) calc(var(--at) * 1ms + 60ms) backwards;
+}
+
+@keyframes hc-draws {
+  from { clip-path: var(--hidden); }
+  to { clip-path: inset(-20px); }
+}
+
+@keyframes hc-pops {
+  from { transform: scale(0); }
+}
+
 /* A photo can be anything, so nothing covers what it shows. */
 [data-picture="photo"] > .hc-cover-picture {
+  /* Until it is there, its room has the color of the card. */
+  background-color: transparent;
   height: clamp(calc(200 * var(--sp)), 52cqi, calc(320 * var(--sp)));
 }
 
@@ -5871,6 +6344,7 @@ del.hc-diff-line::before {
 
 .hc-cover-note {
   font-size: calc(14 * var(--sp));
+  text-wrap: pretty;
 }
 
 .hc-card .hc-cover-title {
@@ -5891,12 +6365,18 @@ del.hc-diff-line::before {
   font-feature-settings: var(--serif-features);
   font-size: clamp(
     calc(22 * var(--sp)),
-    min(var(--room) / (var(--word) * 0.5), 2 * var(--room) / (var(--chars) * 0.49)),
+    min(var(--room) / (var(--word) * 0.5), var(--lines) * var(--room) / (var(--chars) * 0.49)),
     calc(48 * var(--sp))
   );
   line-height: 1.04;
   font-weight: 700;
   letter-spacing: -0.012em;
+}
+
+/* With a letter that Reforma has not. */
+.hc-cover-title[data-sans] {
+  --serif: system-ui, sans-serif;
+  --serif-features: normal;
 }
 
 [data-picture="photo"] > .hc-cover-words .hc-cover-title {
@@ -5910,7 +6390,9 @@ del.hc-diff-line::before {
   font-family: var(--serif);
   /* Its round zero would read as a letter: "2O°". */
   font-feature-settings: normal;
-  font-size: clamp(calc(88 * var(--sp)), 19cqi, calc(112 * var(--sp)));
+  /* Without a picture where others have one, it takes more of the room. */
+  --size: clamp(88 * var(--sp), 19cqi, 112 * var(--sp));
+  font-size: min(var(--size), (100cqi - 2 * var(--edge)) / var(--wide));
   line-height: 0.8;
   font-weight: 400;
   font-variant-numeric: lining-nums;
@@ -5921,6 +6403,21 @@ del.hc-diff-line::before {
 
 [data-picture="none"] .hc-cover-figure {
   text-shadow: none;
+}
+
+@container (min-width: 480px) {
+  [data-picture="none"][data-many] .hc-cover-figure {
+    --size: clamp(112 * var(--sp), 25cqi, 160 * var(--sp));
+  }
+}
+
+/* In the middle of the digits, which are higher here than what these are made for. */
+.hc-cover-colon {
+  transform: translateY(-0.17em);
+}
+
+.hc-cover-dash {
+  transform: translateY(-0.095em);
 }
 
 .hc-cover-minus {
@@ -5947,6 +6444,28 @@ del.hc-diff-line::before {
   }
 }
 
+/* A time or a date is wider than a degree, so whether the words stand beside it is up to what is left. */
+.hc-card .hc-cover-main[data-figure="hours"] {
+  flex-flow: row wrap;
+  align-items: flex-end;
+  gap: calc(12 * var(--sp)) calc(18 * var(--sp));
+}
+
+.hc-cover-main[data-figure="hours"] .hc-cover-note {
+  text-wrap: balance;
+}
+
+.hc-cover-main[data-figure="hours"] > .hc-cover-says {
+  flex: 1 1 calc(160 * var(--sp));
+  min-width: min-content;
+}
+
+.hc-card .hc-cover-main[data-figure="hours"] .hc-cover-title {
+  /* With one word that is wider than the card, all of them are smaller. */
+  font-size: clamp(14 * var(--sp), (100cqi - 2 * var(--edge)) / var(--word) * 18, 18 * var(--sp));
+  min-width: min(var(--word) * var(--sp), 100cqi - 2 * var(--edge));
+}
+
 /* What else can stand here takes its room. */
 .hc-cover-figures {
   display: grid;
@@ -5962,7 +6481,7 @@ del.hc-diff-line::before {
   visibility: hidden;
 }
 
-.hc-unseen [data-text]::before {
+:is(.hc-unseen, .hc-hours) [data-text]::before {
   content: attr(data-text);
 }
 
@@ -6035,6 +6554,618 @@ del.hc-diff-line::before {
 
 .hc-figures .hc-unit {
   font-size: calc(13 * var(--sp));
+}
+
+/* Hours: from left to right, and each thing as long as it takes. A `--gap` is a share of the width, a `--need` is
+   what words take, and what has too little room is not seen. */
+.hc-hours {
+  --ink: var(--md-sys-color-primary);
+  --high: calc(58 * var(--sp));
+  --inset: 0px;
+  --between: calc(3 * var(--sp));
+  --round: calc(10 * var(--sp));
+  --before: calc((var(--names) + var(--notes)) * var(--sp));
+  --track: (100cqi - 2 * var(--edge) - var(--before));
+  position: relative;
+  margin-top: calc(10 * var(--sp));
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 / 13);
+  /* Time goes to the right. */
+  direction: ltr;
+  user-select: none;
+}
+
+.hc-hours[data-week] {
+  margin-top: 0;
+  --high: calc(30 * var(--sp));
+  --inset: calc(5 * var(--sp));
+  --between: calc(2 * var(--sp));
+  --round: calc(6 * var(--sp));
+}
+
+.hc-hours-rows {
+  position: relative;
+  pointer-events: none;
+}
+
+.hc-hours-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: var(--high);
+}
+
+[data-week] .hc-hours-row + .hc-hours-row {
+  box-shadow: 0 -1px color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.hc-hours-track {
+  position: absolute;
+  inset: 0 0 0 var(--before);
+}
+
+.hc-hours-track > * {
+  position: absolute;
+}
+
+.hc-hours-name,
+.hc-hours-note {
+  flex: none;
+  font-size: calc(14 * var(--sp));
+  white-space: nowrap;
+}
+
+.hc-hours-name {
+  width: calc(var(--names) * var(--sp));
+  font-weight: 500;
+}
+
+.hc-hours-note {
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-quiet);
+}
+
+[data-today] > :is(.hc-hours-name, .hc-hours-note) {
+  font-weight: 700;
+  color: inherit;
+}
+
+.hc-hours-span,
+.hc-hours-title {
+  --all: (var(--high) - 2 * var(--inset));
+  --space: min(var(--between), var(--all) / var(--lanes) / 3);
+  --each: ((var(--all) - (var(--lanes) - 1) * var(--space)) / var(--lanes));
+  --top: (var(--inset) + var(--lane) * (var(--each) + var(--space)));
+}
+
+.hc-hours-span {
+  top: calc(var(--top));
+  left: calc(var(--from) * 100%);
+  /* Two after each other are two, also where there is no time between them. */
+  width: max(3px, (var(--to) - var(--from)) * 100% - 1.5px);
+  height: calc(var(--each));
+  border-radius: var(--round);
+}
+
+.hc-hours-span[data-look="solid"] {
+  background-color: var(--ink);
+}
+
+.hc-hours-span[data-look="clear"] {
+  border: 1.5px solid var(--ink);
+  background-color: color-mix(in srgb, var(--ink) 10%, transparent);
+}
+
+/* It leads into the entry that it is the way to. */
+.hc-hours-span[data-look="way"] {
+  --dot: calc(3 * var(--sp));
+  width: max(2 * var(--dot), (var(--to) - var(--from)) * 100%);
+  border-radius: 0;
+  background:
+    radial-gradient(circle at var(--dot) 50%, var(--ink) calc(var(--dot) - 0.5px), transparent var(--dot)),
+    linear-gradient(var(--ink), var(--ink)) var(--dot) 50% / 100% 2px no-repeat;
+}
+
+.hc-hours-span[data-faint] {
+  opacity: 0.4;
+}
+
+.hc-hours :is(.hc-hours-span, .hc-hours-pane)[data-before] {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+}
+
+.hc-hours .hc-hours-span[data-after] {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.hc-hours-span[data-open] {
+  mask-image: linear-gradient(to right, #000 40%, transparent);
+}
+
+.hc-hours-pane {
+  --step: (var(--level) * 6 * var(--sp));
+  --room-of-it: (-7 * var(--sp) + min(var(--step) / 2, 3 * var(--sp)));
+  top: calc(var(--first) * var(--high) + var(--room-of-it));
+  left: calc(-4 * var(--sp) + var(--step));
+  right: calc(-4 * var(--sp) + var(--step));
+  height: calc(var(--count) * var(--high) - 2 * var(--room-of-it));
+  border: 1px solid color-mix(in srgb, var(--ink) 55%, transparent);
+  border-radius: calc(var(--round) + 4 * var(--sp));
+  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+[data-week] .hc-hours-pane {
+  right: calc(var(--step));
+  --room-of-it: (2 * var(--sp) + min(var(--step) / 2, 3 * var(--sp)));
+}
+
+.hc-hours-pane[data-look="solid"] {
+  background-color: color-mix(in srgb, var(--ink) 20%, transparent);
+}
+
+.hc-hours .hc-hours-pane[data-before] {
+  border-radius: 0 0 calc(var(--round) + 4 * var(--sp)) calc(var(--round) + 4 * var(--sp));
+}
+
+.hc-hours .hc-hours-pane[data-after] {
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.hc-hours-title {
+  --lead-gap: 0;
+  --lead-need: 0;
+  --own-gap: 0;
+  --own-need: 1;
+  --lead: (max(0, sign(var(--lead-gap) * var(--track) - var(--lead-need) * var(--sp))) * var(--lead-need));
+  --is-elsewhere: max(0, sign(var(--own-gap) * var(--track) - var(--own-need) * var(--sp)));
+  top: calc(var(--top) + var(--each) / 2);
+  font-weight: 600;
+  white-space: nowrap;
+  opacity: calc((1 - var(--is-elsewhere)) * max(0, sign(var(--gap) * var(--track) - (var(--lead) + var(--need)) * var(--sp))));
+  transform: translateY(-50%);
+}
+
+.hc-hours-title[data-at="right"] {
+  left: calc(var(--from) * 100% + 6 * var(--sp));
+}
+
+.hc-hours-title[data-at="left"] {
+  right: calc((1 - var(--to)) * 100% + 7 * var(--sp));
+}
+
+.hc-hours-title:is([data-at="pane"], [data-at="free"], [data-at="end"], [data-at="start"]) {
+  top: 50%;
+}
+
+.hc-hours-title:is([data-at="free"], [data-at="end"], [data-at="start"]) {
+  font-weight: 500;
+  color: var(--fg-quiet);
+}
+
+.hc-hours-title[data-at="pane"] {
+  left: calc((9 + 6 * var(--level)) * var(--sp));
+  font-size: calc(14 * var(--sp));
+}
+
+.hc-hours-title[data-at="free"] {
+  left: calc(var(--from) * 100%);
+  transform: translate(-50%, -50%);
+}
+
+.hc-hours-title[data-at="end"] {
+  right: calc(2 * var(--sp));
+}
+
+.hc-hours-title[data-at="start"] {
+  left: calc(2 * var(--sp));
+}
+
+.hc-hours-now {
+  top: calc(-10 * var(--sp));
+  bottom: calc(-4 * var(--sp));
+  left: calc(var(--from) * 100% - 1px);
+  width: 2px;
+  border-radius: 1px;
+  background-color: currentColor;
+  /* Seen on an entry too. */
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary-container);
+}
+
+[data-week] .hc-hours-now {
+  top: calc(1 * var(--sp));
+  bottom: 0;
+}
+
+.hc-hours-now::before {
+  content: "";
+  position: absolute;
+  top: calc(-3 * var(--sp));
+  left: calc(1px - 3.5 * var(--sp));
+  width: calc(7 * var(--sp));
+  height: calc(7 * var(--sp));
+  border-radius: 50%;
+  background-color: inherit;
+}
+
+.hc-hours-ticks {
+  position: relative;
+  height: calc(20 * var(--sp));
+  margin-top: calc(7 * var(--sp));
+  font-size: calc(12 * var(--sp));
+  line-height: calc(16 / 12);
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-quiet);
+}
+
+.hc-hours:not([data-week]) > .hc-hours-ticks {
+  box-shadow: 0 -1px color-mix(in srgb, currentColor 24%, transparent);
+}
+
+.hc-hours-tick {
+  top: calc(5 * var(--sp));
+  left: clamp(6 * var(--sp), var(--from) * 100%, 100% - 6 * var(--sp));
+  white-space: nowrap;
+  opacity: calc(max(0, sign(var(--gap) * var(--track) - var(--need) * var(--sp))) * max(0, sign(var(--near) * var(--track) - 34 * var(--sp))));
+  transform: translateX(-50%);
+}
+
+.hc-hours-tick[data-now] {
+  left: clamp(14 * var(--sp), var(--from) * 100%, 100% - 14 * var(--sp));
+  font-weight: 700;
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.hc-hours-midnight {
+  top: 0;
+  left: calc(var(--from) * 100%);
+  width: 1px;
+  height: calc(7 * var(--sp));
+  background-color: currentColor;
+  opacity: 0.5;
+}
+
+/* What is pressed: the whole row, under what is planned in it. */
+.hc-days {
+  position: absolute;
+  top: 0;
+  left: calc(-8 * var(--sp));
+  right: calc(-8 * var(--sp));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hc-day {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: var(--high);
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+button.hc-day {
+  cursor: pointer;
+}
+
+.hc-day::before,
+.hc-day::after {
+  content: "";
+  position: absolute;
+  inset: 1px 0;
+  border-radius: calc(10 * var(--sp));
+  background-color: var(--md-sys-color-on-primary-container);
+  opacity: 0;
+  transition: opacity var(--fast-effects), border-radius var(--fast-spatial);
+}
+
+/* Away from the color of the words, so that the quiet ones can be read on it as well. */
+.hc-day[data-chosen]::before {
+  background-color: var(--md-sys-color-surface);
+  opacity: 0.5;
+}
+
+.hc-hours-row[data-chosen] {
+  isolation: isolate;
+}
+
+/* The name of the day as in a calendar: filled where it is chosen, bold where it is today. */
+.hc-hours-row[data-chosen]::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(3 * var(--sp)) auto calc(3 * var(--sp)) calc(-6 * var(--sp));
+  width: calc(var(--before) - 1 * var(--sp));
+  border-radius: calc(8 * var(--sp));
+  background-color: var(--md-sys-color-on-primary-container);
+}
+
+.hc-hours-row[data-chosen] > :is(.hc-hours-name, .hc-hours-note) {
+  color: var(--md-sys-color-primary-container);
+}
+
+.hc-hours-row[data-chosen] .hc-hours-title {
+  color: var(--md-sys-color-on-primary-container);
+}
+
+button.hc-day:where(:not([data-chosen])):hover::after {
+  background-color: var(--md-sys-color-surface);
+  opacity: 0.25;
+}
+
+button.hc-day:active::before,
+button.hc-day:active::after {
+  border-radius: calc(5 * var(--sp));
+}
+
+.hc-card .hc-day:focus-visible {
+  outline: none;
+}
+
+button.hc-day:focus-visible::after {
+  outline: 3px solid var(--md-sys-color-on-primary-container);
+  outline-offset: -3px;
+  background-color: transparent;
+  opacity: 1;
+}
+
+/* Agenda: the time, a mark, what it is. */
+.hc-agenda {
+  --ink: var(--md-sys-color-primary);
+  --mark: calc(5 * var(--sp));
+  display: grid;
+  grid-template-columns: fit-content(40%) var(--mark) minmax(0, 1fr) auto;
+  column-gap: calc(14 * var(--sp));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* So that the words of two at one time begin in one line. */
+.hc-agenda[data-lanes] {
+  grid-template-columns: fit-content(40%) calc(13 * var(--sp)) minmax(0, 1fr) auto;
+}
+
+.hc-entry {
+  position: relative;
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+
+.hc-entry-free {
+  grid-column: 3 / -1;
+  padding-block: calc(11 * var(--sp));
+  font-size: calc(13 * var(--sp));
+  color: var(--fg-quiet);
+}
+
+.hc-entry-when,
+.hc-entry-main {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1 * var(--sp));
+  min-width: 0;
+  padding-block: calc(7 * var(--sp));
+}
+
+.hc-entry-when {
+  align-items: flex-end;
+  text-align: end;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.hc-entry-note,
+.hc-entry-sub,
+.hc-entry-notes {
+  font-size: calc(13 * var(--sp));
+  line-height: calc(18 / 13);
+  font-weight: 400;
+  color: var(--fg-quiet);
+}
+
+.hc-entry-title {
+  font-weight: 500;
+  color: inherit;
+  text-decoration: none;
+}
+
+a.hc-entry-title:hover {
+  text-decoration: underline;
+}
+
+.hc-entry-notes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(2 * var(--sp)) calc(14 * var(--sp));
+}
+
+.hc-entry-told {
+  display: flex;
+  gap: calc(5 * var(--sp));
+}
+
+.hc-entry-told > .hc-icon {
+  width: calc(16 * var(--sp));
+  height: calc(18 * var(--sp));
+}
+
+.hc-entry-told[data-tone] {
+  color: var(--tone);
+}
+
+.hc-entry-told[data-tone="warn"] {
+  color: var(--fg);
+}
+
+.hc-entry-mark {
+  width: var(--mark);
+  margin-block: calc(4 * var(--sp));
+  border-radius: var(--mark);
+  background-color: var(--ink);
+}
+
+[data-beside] > .hc-entry-mark {
+  margin-inline-start: calc(8 * var(--sp));
+}
+
+[data-look="clear"] > .hc-entry-mark {
+  border: 1.5px solid var(--ink);
+  background-color: transparent;
+}
+
+[data-look="way"] > .hc-entry-mark,
+[data-journey] > .hc-entry-mark {
+  --dot: calc(3 * var(--sp));
+  width: calc(2 * var(--dot));
+  margin-inline-start: calc(-0.5 * var(--sp));
+  border: 0;
+  border-radius: 0;
+  background:
+    radial-gradient(circle at 50% var(--dot), var(--ink) calc(var(--dot) - 0.5px), transparent var(--dot)),
+    linear-gradient(var(--ink), var(--ink)) 50% var(--dot) / 2px 100% no-repeat;
+}
+
+/* Into the mark of what it leads to. */
+[data-look="way"] > .hc-entry-mark {
+  margin-block: calc(14 * var(--sp)) calc(-5 * var(--sp));
+}
+
+[data-journey] > .hc-entry-mark {
+  margin-block: calc(14 * var(--sp)) calc(10 * var(--sp));
+  background:
+    radial-gradient(circle at 50% var(--dot), var(--ink) calc(var(--dot) - 0.5px), transparent var(--dot)),
+    radial-gradient(circle at 50% calc(100% - var(--dot)), var(--ink) calc(var(--dot) - 0.5px), transparent var(--dot)),
+    linear-gradient(var(--ink), var(--ink)) 50% / 2px calc(100% - 2 * var(--dot)) no-repeat;
+}
+
+[data-look="way"] > .hc-entry-when,
+[data-look="way"] > .hc-entry-main > .hc-entry-title {
+  font-weight: 400;
+  color: var(--fg-quiet);
+}
+
+.hc-entry[data-faint] {
+  --fg-quiet: color-mix(in srgb, var(--md-sys-color-on-surface-variant) 78%, transparent);
+  color: var(--fg-quiet);
+}
+
+[data-faint] > .hc-entry-mark {
+  opacity: 0.4;
+}
+
+.hc-entry > .hc-icon-btn {
+  margin: calc(-3 * var(--sp)) calc(-11 * var(--sp)) 0 calc(-8 * var(--sp));
+  color: var(--ink);
+}
+
+/* With large text the time stands above. */
+@container (max-width: 18rem) {
+  .hc-agenda {
+    grid-template-columns: var(--mark) minmax(0, 1fr) auto;
+  }
+
+  .hc-agenda[data-lanes] {
+    grid-template-columns: calc(13 * var(--sp)) minmax(0, 1fr) auto;
+  }
+
+  .hc-entry-mark {
+    grid-area: 1 / 1 / 3 / 2;
+  }
+
+  .hc-entry-when {
+    grid-area: 1 / 2 / 2 / 3;
+    flex-flow: row wrap;
+    align-items: baseline;
+    column-gap: calc(6 * var(--sp));
+    padding-bottom: 0;
+    text-align: start;
+  }
+
+  .hc-entry-main {
+    grid-area: 2 / 2 / 3 / 3;
+    padding-top: 0;
+  }
+
+  .hc-entry > .hc-icon-btn {
+    grid-area: 1 / 3 / 3 / 4;
+  }
+
+  .hc-entry-free {
+    grid-column: 2 / -1;
+  }
+}
+
+/* People: in groups, and two small groups share a line. */
+.hc-people {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(18 * var(--sp)) calc(36 * var(--sp));
+}
+
+.hc-card .hc-people-label {
+  margin-bottom: calc(8 * var(--sp));
+  font-size: calc(13 * var(--sp));
+  color: var(--fg-quiet);
+}
+
+.hc-people-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(9 * var(--sp)) calc(18 * var(--sp));
+}
+
+.hc-person {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--sp));
+}
+
+.hc-person-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: calc(32 * var(--sp));
+  height: calc(32 * var(--sp));
+  border: 1.5px dashed var(--md-sys-color-primary);
+  border-radius: 50%;
+  font-size: calc(12 * var(--sp));
+  font-weight: 600;
+}
+
+[data-answer="yes"] .hc-person-mark {
+  border: 0;
+  background-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+}
+
+[data-answer="no"] .hc-person-mark {
+  border: 1.5px solid var(--md-sys-color-outline-variant);
+}
+
+[data-answer="no"] .hc-person {
+  color: var(--fg-quiet);
+}
+
+.hc-person-words {
+  display: flex;
+  flex-direction: column;
+}
+
+.hc-person-note {
+  font-size: calc(12 * var(--sp));
+  line-height: calc(16 / 12);
+  color: var(--fg-quiet);
+}
+
+.hc-people-more {
+  align-self: center;
+  color: var(--fg-quiet);
 }
 
 /* Course: rows of equal columns. Those at the ends keep enough distance for their words. */
@@ -6315,7 +7446,8 @@ button.hc-pick:active::after {
   gap: calc(28 * var(--sp));
 }
 
-@container (min-width: 540px) {
+/* 540 sp. */
+@container (min-width: 40.5rem) {
   .hc-split:has(> :nth-child(2):last-child) {
     grid-template-columns: minmax(0, min(262 * var(--sp), 48%)) minmax(0, 1fr);
     gap: clamp(calc(18 * var(--sp)), 5cqi, calc(36 * var(--sp)));

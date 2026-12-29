@@ -31,7 +31,7 @@ use crate::config::History as HistoryConfig;
 pub use crate::protocol::{
     DraftAction, PendingQuestion, RecentThreadSummary, StatusNote, StatusNoteKind, WidgetSpec,
 };
-use crate::protocol::{FailReason, InputSource};
+use crate::protocol::{FailReason, InputSource, TakenAs};
 use crate::widget::{CardChange, CardState};
 
 pub const DB_FILE: &str = "history.db";
@@ -299,7 +299,35 @@ pub struct LastAnswer {
     pub profile: String,
 }
 
+/// What is stored as the answer of a message that turn `by` took in while it
+/// ran. The message has an id and a row of its own, and the client that sent
+/// it got that id with everything `by` said ([`TurnRecord::taken_by`]).
+pub fn answer_of_taken(how: TakenAs, by: u64) -> String {
+    let words = match how {
+        TakenAs::Absorbed => "addressed in",
+        TakenAs::Answer => "answered runtime question on active",
+    };
+    format!("({words} turn #{by})")
+}
+
 impl TurnRecord {
+    /// The turn that took this message in, which has the answer and the cards.
+    /// An agent could write the same words, so this may lead to what the
+    /// reader of this turn may read anyway, and to nothing else.
+    pub fn taken_by(&self) -> Option<u64> {
+        let by = self
+            .answer
+            .strip_suffix(')')?
+            .rsplit_once('#')?
+            .1
+            .parse()
+            .ok()?;
+        [TakenAs::Absorbed, TakenAs::Answer]
+            .into_iter()
+            .any(|how| self.answer == answer_of_taken(how, by))
+            .then_some(by)
+    }
+
     /// Makes the trees of the cards (`WidgetSpec::view`), for a record that
     /// this process has read from the database and gives to a client. One that
     /// came over the wire has them already, and not what they are made from.
@@ -11380,5 +11408,29 @@ mod tests {
 
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_message_that_was_taken_in_names_the_turn_that_did() {
+        let mut turn: TurnRecord = serde_json::from_value(serde_json::json!({
+            "id": 8, "lane": "thread", "status": "completed", "conversation_id": 7,
+            "created_at_ms": 0, "request": "", "answer": ""
+        }))
+        .unwrap();
+        for how in [TakenAs::Absorbed, TakenAs::Answer] {
+            turn.answer = answer_of_taken(how, 7);
+            assert_eq!(turn.taken_by(), Some(7), "{how:?}");
+        }
+        // As it is in the histories there are.
+        assert_eq!(turn.answer, "(answered runtime question on active turn #7)");
+        for answer in [
+            "",
+            "(see turn #7)",
+            "(addressed in turn #x)",
+            "Yes (addressed in turn #7)",
+        ] {
+            turn.answer = answer.to_string();
+            assert_eq!(turn.taken_by(), None, "{answer}");
+        }
     }
 }

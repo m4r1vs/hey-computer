@@ -118,6 +118,9 @@ public final class CardHostView: NSView {
     /// Controls are higher outside of a window than in one.
     private static let measure = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
 
+    /// False if no other day than the card's own was looked at.
+    public func showOwnPage() -> Bool { model.card.map(root.input.showOwnPage) ?? false }
+
     /// Lays the whole card out, in a window that is never shown: for a card that has
     /// no remembered height.
     public func height(forWidth width: CGFloat) -> CGFloat {

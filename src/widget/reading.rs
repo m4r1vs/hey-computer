@@ -96,7 +96,7 @@ impl<'a> Row<'a> {
     }
 
     /// The first of `names` that has a value, and the name.
-    fn first(&self, names: &[&'static str]) -> Option<(&'static str, &'a Value)> {
+    pub fn first(&self, names: &[&'static str]) -> Option<(&'static str, &'a Value)> {
         names
             .iter()
             .find_map(|name| Some((*name, self.obj.get(name)?)))
@@ -135,6 +135,40 @@ impl<'a> Row<'a> {
                 None
             }
         }
+    }
+
+    pub fn flag(&self, names: &[&'static str]) -> Option<bool> {
+        let (name, _) = self.first(names)?;
+        let read = self.obj.flag(name);
+        if read.is_none() {
+            self.problem(name, "must be true or false");
+        }
+        read
+    }
+
+    /// The one that the text under the first of `names` stands for in `words`,
+    /// however it is written: `Needs-Action` is `needsaction`.
+    pub fn word<T: Copy>(&self, names: &[&'static str], words: &[(&str, T)]) -> Option<T> {
+        let (name, value) = self.first(names)?;
+        let text = value.as_str().unwrap_or_default();
+        if value.is_string() && says_nothing(text) {
+            return None;
+        }
+        let plain: String = text
+            .to_lowercase()
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .collect();
+        let read = words.iter().find(|(word, _)| *word == plain);
+        if read.is_none() {
+            // The first ones are those that Computer is told of.
+            let mut told: Vec<&str> = Vec::new();
+            for (word, _) in words.iter().take_while(|(word, _)| *word != OTHERS) {
+                told.push(word);
+            }
+            self.problem(name, format!("must be one of {}", told.join(", ")));
+        }
+        read.map(|(_, means)| *means)
     }
 
     /// An https link. Anything else is no link on a card.
@@ -204,6 +238,10 @@ impl<'a> Row<'a> {
         (rows, hidden)
     }
 }
+
+/// In a list of words, what stands behind it is taken and not told of. No text
+/// of the data can be it.
+pub(super) const OTHERS: &str = "|";
 
 /// Text that stands for a value that is not known.
 pub(super) fn says_nothing(text: &str) -> bool {

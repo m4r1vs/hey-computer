@@ -235,6 +235,72 @@ fn views_from_a_newer_daemon_still_decode() {
     }
 }
 
+/// What is planned, as a host can draw it.
+fn hours_fit(hours: &Hours, at: &str) {
+    assert!(hours.from < hours.to, "{at}: hours");
+    for tick in &hours.ticks {
+        assert!((hours.from..=hours.to).contains(&tick.at), "{at}: tick");
+        assert!(!tick.text.is_empty(), "{at}: tick");
+    }
+    if let Some(now) = hours.now {
+        assert!(!hours.rows.is_empty(), "{at}: now on nothing");
+        assert!((hours.from..=hours.to).contains(&now), "{at}: now");
+    }
+    let one_day = hours.to - hours.from <= 26 * 60;
+    for pane in &hours.panes {
+        assert!(pane.first <= pane.last, "{at}: pane");
+        assert!((pane.last as usize) < hours.rows.len(), "{at}: pane");
+        assert!(!pane.title.is_empty(), "{at}: pane");
+    }
+    for row in &hours.rows {
+        for (i, span) in row.spans.iter().enumerate() {
+            assert!(span.from < span.to, "{at}: span");
+            assert!(
+                span.to > hours.from && span.from < hours.to,
+                "{at}: out of sight"
+            );
+            assert!(span.lane < span.lanes, "{at}: lane");
+            assert!(span.title.as_deref() != Some(""), "{at}: span");
+            // Nothing covers another one. A way may, and is drawn below.
+            for other in &row.spans[..i] {
+                let ways = [span, other].iter().any(|span| span.look == Look::Way);
+                let apart = span.to <= other.from || other.to <= span.from;
+                let beside = span.lanes == other.lanes && span.lane != other.lane;
+                assert!(
+                    apart || beside || ways || !one_day,
+                    "{at}: {span:?} on {other:?}"
+                );
+            }
+        }
+    }
+}
+
+fn entry_fits(entry: &Entry, at: &str) {
+    let chars = |text: &str| text.chars().count();
+    assert!(
+        !entry.title.is_empty() && chars(&entry.title) <= TITLE_CHARS,
+        "{at}: entry"
+    );
+    for text in [&entry.when, &entry.when_note, &entry.subtitle]
+        .into_iter()
+        .flatten()
+    {
+        assert!(
+            !text.is_empty() && chars(text) <= SUBTITLE_CHARS,
+            "{at}: entry"
+        );
+    }
+    assert!(entry.lane <= 1, "{at}: lane");
+    assert!(entry.notes.iter().all(|note| !note.text.is_empty()), "{at}");
+    assert!(
+        !matches!(entry.look, Look::Way | Look::Free) || entry.button.is_none(),
+        "{at}: a button for nothing"
+    );
+    if let Some(button) = &entry.button {
+        assert!(matches!(button, Node::Button { .. }), "{at}: {button:?}");
+    }
+}
+
 /// Everything that holds for a card that `expand` made.
 fn check(expanded: &Expanded, authored: bool, at: &str) {
     let card = &expanded.card;
@@ -252,14 +318,15 @@ fn check(expanded: &Expanded, authored: bool, at: &str) {
     );
     assert!(!card.children.is_empty(), "{at}: empty card");
 
-    fn depth(nodes: &[Node]) -> usize {
+    fn depth(nodes: &[&Node]) -> usize {
         nodes
             .iter()
-            .map(|node| 1 + depth(node.children()))
+            .map(|node| 1 + depth(&node.within()))
             .max()
             .unwrap_or(0)
     }
-    assert!(depth(&card.children) <= DEPTH, "{at}: depth");
+    let top: Vec<&Node> = card.children.iter().collect();
+    assert!(depth(&top) <= DEPTH, "{at}: depth");
 
     let (mut nodes, mut code_lines, mut code_chars, mut runs) = (0, 0, 0, 0);
     let mut names = BTreeSet::new();
@@ -382,6 +449,20 @@ fn check(expanded: &Expanded, authored: bool, at: &str) {
                 cover.over.is_some() || cover.title.is_some(),
                 "{at}: a cover that says nothing takes the place of the title"
             );
+            if let Some(track) = &cover.track {
+                assert!(track.into.as_deref() != Some(""), "{at}: track");
+                for stop in &track.stops {
+                    let value = stop.value.as_deref();
+                    assert!(!stop.label.is_empty() && value != Some(""), "{at}: stop");
+                    assert!(
+                        chars(&stop.label).max(value.map_or(0, chars)) <= LABEL_CHARS,
+                        "{at}: stop"
+                    );
+                }
+            }
+            if let Some(hours) = &cover.hours {
+                hours_fit(hours, at);
+            }
             for figure in &cover.figures {
                 assert!(
                     !figure.label.is_empty() && !figure.value.is_empty(),
@@ -428,6 +509,42 @@ fn check(expanded: &Expanded, authored: bool, at: &str) {
                 );
             }
             Node::Split { children } => assert_eq!(children.len(), 2, "{at}: split"),
+            Node::Agenda { entries, children } => {
+                assert!(!entries.is_empty(), "{at}: an empty agenda");
+                let Some(Node::List { children: rows, .. }) = children.first() else {
+                    panic!("{at}: an agenda without a fallback");
+                };
+                assert_eq!(entries.len(), rows.len(), "{at}: the fallback has all rows");
+                for entry in entries {
+                    entry_fits(entry, at);
+                    entry.url.as_deref().into_iter().for_each(https);
+                }
+            }
+            Node::People { groups, children } => {
+                assert!(!groups.is_empty() && !children.is_empty(), "{at}: people");
+                for group in groups {
+                    assert!(!group.people.is_empty(), "{at}: a group of nobody");
+                    assert!(chars(&group.label) <= LABEL_CHARS, "{at}: group");
+                    for person in &group.people {
+                        assert!(!person.name.is_empty(), "{at}: nobody");
+                        assert!((1..=4).contains(&chars(&person.initials)), "{at}: initials");
+                    }
+                }
+            }
+            Node::Pages {
+                current,
+                pages,
+                children,
+            } => {
+                assert!((*current as usize) < pages.len(), "{at}: no such page");
+                assert!(!children.is_empty(), "{at}: pages without a fallback");
+                let Some(Node::Cover { cover, .. }) = card.children.first() else {
+                    panic!("{at}: pages of nothing");
+                };
+                let rows = cover.hours.as_ref().map_or(0, |hours| hours.rows.len());
+                assert!((rows..=rows + 1).contains(&pages.len()), "{at}: pages");
+                assert!(pages.iter().all(|page| !page.children.is_empty()), "{at}");
+            }
             Node::Stepper {
                 value,
                 min,
@@ -863,6 +980,25 @@ fn oversized(kind: &str) -> Value {
             "ingredients": rows(&|i| json!({"amount": i + 1, "unit": "EL", "name": format!("thing ROW{i:04}"),
                 "note": long("note", i), "group": format!("group {i}")})),
             "steps": rows(&|i| json!({"title": long("step", i), "text": long("do", i), "time": long("time", i)})),
+        }),
+        "calendar" => json!({
+            "zone": "Europe/Berlin", "now": "2027-01-12T09:40", "week": "2027-01-12", "text": long("text", 0),
+            "entries": rows(&|i| json!({"title": long("entry", i), "short": long("short", i),
+                "start": format!("2027-01-{:02}T{:02}:00", 11 + i % 7, i % 24), "calendar": "work", "matters": true,
+                "place": long("place", i), "call": format!("https://meet.example.org/ROW{i:04}"),
+                "url": format!("https://calendar.example.org/ROW{i:04}"), "description": long("why", i),
+                "travel": {"minutes": 30, "text": long("way", i)}, "repeats": long("again", i),
+                "people": (0..300).map(|n| format!("person {n} ROW{i:04}")).collect::<Vec<_>>()})),
+        }),
+        "merge_request" => json!({
+            "title": long("title", 0), "number": 7, "repo": long("repo", 0), "url": "https://git.example.org/7",
+            "author": long("author", 0), "source": long("branch", 0), "target": long("target", 0),
+            "turn": long("turn", 0), "added": 99_999_999, "files": 99_999_999, "threads_open": 99_999_999,
+            "conflicts": true, "reviewers": (0..300).map(|n| long("reviewer", n)).collect::<Vec<_>>(),
+            "pipeline": {"state": "failed", "failed": rows(&|i| json!({"name": long("job", i), "allowed": i % 2 == 0}))},
+            "approvals": {"given": 1, "needed": 400, "by": (0..300).map(|n| long("approver", n)).collect::<Vec<_>>()},
+            "tickets": rows(&|i| json!({"key": format!("ABC-{i}"), "title": long("ticket", i), "status": long("status", i),
+                "priority": long("priority", i), "cycle": long("cycle", i), "assignee": long("who", i), "blocks": i % 2 == 0})),
         }),
         "album_of_the_day" => json!({
             "artist": long("artist", 0), "album": long("album", 0), "pitch": long("pitch", 0),
@@ -1497,6 +1633,9 @@ fn every_built_in_kind_and_every_element_has_a_fixture() {
         "course",
         "split",
         "stepper",
+        "agenda",
+        "people",
+        "pages",
     ] {
         assert!(elements.contains(element), "no fixture has a {element}");
     }
@@ -1633,8 +1772,9 @@ fn snake_case_twins_cover_the_keys_that_differ() {
         );
         assert_ne!(camel_keys, snake_keys, "{}", path.display());
     }
-    // `weather` and `recipe` have no key of two words.
-    assert!(twins >= BUILT_IN_KINDS.len() - 2, "only {twins} twins");
+    // `weather` and `recipe` have no key of two words, and those of `calendar`
+    // and `merge_request` are told and written in snake_case.
+    assert!(twins >= BUILT_IN_KINDS.len() - 4, "only {twins} twins");
 }
 
 /// Every text in `value`, at any depth.

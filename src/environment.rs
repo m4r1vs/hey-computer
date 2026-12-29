@@ -1726,9 +1726,12 @@ const ANSWER_RULES: &str = "\
   `<kbd>`), Mermaid and other diagram languages, `==highlight==`, `:emoji:` codes, and \
   `[[wikilinks]]`. Local images show on the desktop only.
 - Markdown is the answer, also for a comparison, an overview, steps, facts or a status. `mcp-ui` \
-  offers `show_widget`. Two of its kinds are made for reading, so use them each time: `weather` \
-  for a forecast and `recipe` for how to make a dish or a drink, beside one or two sentences of \
-  text. What one sentence answers (take an umbrella?, one amount) gets just that. Any other \
+  offers `show_widget`. Four of its kinds are made for reading, so use them each time: `weather` \
+  for a forecast, `recipe` for how to make a dish or a drink, `calendar` for an entry, a day or a \
+  week, and `merge_request` for how one merge or pull request stands, beside one or two short \
+  sentences with what matters most. Beside a `merge_request` it is one sentence with what to do \
+  next, never what the card shows. What one sentence answers (take an umbrella?, one amount, when is the next meeting?) \
+  gets just that. Any other \
   built-in kind is for what it is made for, and a card of your own (`card`) only if the user \
   will operate it (tick, choose, set, fill in, press what they really want next) or asked for a \
   card. A list to tick off (packing, shopping) is one, as check boxes in Markdown cannot be \

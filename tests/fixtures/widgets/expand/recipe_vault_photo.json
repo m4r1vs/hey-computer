@@ -1,0 +1,220 @@
+{
+  "about": "A recipe that is a note of the vault. Its photo is a file there, and the view only says that there is one.",
+  "host": {},
+  "input": {
+    "data": {
+      "category": "Suppe",
+      "facts": [
+        {
+          "label": "Zeit",
+          "unit": "min",
+          "value": 40
+        }
+      ],
+      "image": "![[Kürbissuppe 1.jpg|400]]",
+      "ingredients": [
+        {
+          "amount": 1,
+          "name": "Hokkaidokürbis"
+        },
+        {
+          "amount": 400,
+          "name": "Kokosmilch",
+          "unit": "ml"
+        }
+      ],
+      "lang": "de",
+      "servings": {
+        "count": 4,
+        "unit": "Portion",
+        "units": "Portionen"
+      },
+      "steps": [
+        {
+          "text": "Den Kürbis würfeln und in der Kokosmilch weich kochen."
+        }
+      ],
+      "title": "Kürbissuppe"
+    },
+    "kind": "recipe",
+    "title": "Kürbissuppe"
+  },
+  "values": {
+    "ingredient.0": false,
+    "ingredient.1": false,
+    "servings": 4
+  },
+  "vectors": [],
+  "view": {
+    "children": [
+      {
+        "alt": "Kürbissuppe",
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "40 min",
+                "title": "Zeit",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Zeit",
+            "unit": "min",
+            "value": "40"
+          }
+        ],
+        "over": "Suppe",
+        "stored": true,
+        "title": "Kürbissuppe",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Für 4 Portionen",
+                    "type": "text"
+                  }
+                ],
+                "label": "Portionen",
+                "max": 12,
+                "min": 1,
+                "name": "servings",
+                "texts": [
+                  "1 Portion",
+                  "2 Portionen",
+                  "3 Portionen",
+                  "4 Portionen",
+                  "5 Portionen",
+                  "6 Portionen",
+                  "7 Portionen",
+                  "8 Portionen",
+                  "9 Portionen",
+                  "10 Portionen",
+                  "11 Portionen",
+                  "12 Portionen"
+                ],
+                "type": "stepper",
+                "value": 4
+              },
+              {
+                "children": [
+                  {
+                    "checked": false,
+                    "meta": "1",
+                    "name": "ingredient.0",
+                    "portion": {
+                      "amounts": [
+                        "¼",
+                        "½",
+                        "¾",
+                        "1",
+                        "1¼",
+                        "1½",
+                        "1¾",
+                        "2",
+                        "2¼",
+                        "2½",
+                        "2¾",
+                        "3"
+                      ],
+                      "of": "servings"
+                    },
+                    "title": "Hokkaidokürbis",
+                    "type": "item"
+                  },
+                  {
+                    "checked": false,
+                    "meta": "400 ml",
+                    "name": "ingredient.1",
+                    "portion": {
+                      "amounts": [
+                        "100",
+                        "200",
+                        "300",
+                        "400",
+                        "500",
+                        "600",
+                        "700",
+                        "800",
+                        "900",
+                        "1",
+                        "1,1",
+                        "1,2"
+                      ],
+                      "of": "servings",
+                      "units": [
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "ml",
+                        "l",
+                        "l",
+                        "l"
+                      ]
+                    },
+                    "title": "Kokosmilch",
+                    "type": "item"
+                  }
+                ],
+                "type": "list"
+              }
+            ],
+            "title": "Zutaten",
+            "type": "section"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "title": "Den Kürbis würfeln und in der Kokosmilch weich kochen.",
+                    "type": "item"
+                  }
+                ],
+                "numbered": true,
+                "type": "list"
+              }
+            ],
+            "title": "Zubereitung",
+            "type": "section"
+          }
+        ],
+        "type": "split"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Setz die Zutaten für \"Kürbissuppe\" (4 Portionen) auf die Einkaufsliste, jede Zeile ist eine:\n- 1 Hokkaidokürbis\n- 400 ml Kokosmilch",
+              "type": "compose"
+            },
+            "icon": "task",
+            "label": "Auf die Einkaufsliste",
+            "name": "shop",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Suppe",
+    "title": "Kürbissuppe"
+  }
+}

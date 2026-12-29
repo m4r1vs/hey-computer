@@ -1,0 +1,255 @@
+{
+  "about": "In a zone far away, over midnight, with more people than are shown. The times are given with their offsets.",
+  "host": {},
+  "input": {
+    "data": {
+      "entry": {
+        "calendar": "work",
+        "call": "https://meet.example.org/abc",
+        "description": "Agenda: results, open contracts, the plan for summer.",
+        "end": "2027-03-09T19:30:00-05:00",
+        "people": [
+          {
+            "answer": "yes",
+            "host": true,
+            "name": "Nora Whitfield"
+          },
+          {
+            "answer": "yes",
+            "name": "Samir Haddad"
+          },
+          {
+            "answer": "yes",
+            "name": "Bartholomew Featherstonehaugh"
+          },
+          {
+            "answer": "open",
+            "name": "Ines Duarte"
+          },
+          {
+            "answer": "open",
+            "name": "Kofi Mensah"
+          },
+          {
+            "answer": "open",
+            "name": "Yuki Tanabe"
+          },
+          {
+            "answer": "open",
+            "name": "Priya Raman"
+          },
+          {
+            "answer": "open",
+            "name": "Leo Marchetti"
+          },
+          {
+            "answer": "open",
+            "name": "Astrid Nyberg"
+          },
+          {
+            "answer": "open",
+            "name": "Owen Pryce"
+          },
+          {
+            "answer": "open",
+            "name": "Wanjiru Kamau"
+          },
+          {
+            "answer": "open",
+            "name": "Eli Stone"
+          },
+          {
+            "answer": "open",
+            "name": "Maja Lind"
+          }
+        ],
+        "start": "2027-03-09T18:00:00-05:00",
+        "title": "Quarterly partner review with the New York and Singapore offices",
+        "zone": "America/New_York"
+      },
+      "lang": "en",
+      "now": "2027-03-09T08:15",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Partner review"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "23:00 · Quarterly partner review with the New York and Singapore offices",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "until 0:30",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "1 h 30",
+                "title": "Length",
+                "type": "item"
+              },
+              {
+                "meta": "in 14 h 45",
+                "title": "As of 8:15",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "23:00",
+        "figures": [
+          {
+            "label": "Length",
+            "value": "1 h 30"
+          },
+          {
+            "label": "As of 8:15",
+            "value": "in 14 h 45"
+          }
+        ],
+        "hours": {
+          "from": 1320,
+          "to": 1560
+        },
+        "note": "until 0:30",
+        "over": "Tuesday, 9 March",
+        "title": "Quarterly partner review with the New York and Singapore offices",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "globe",
+            "title": "18:00 in New York",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "role": "quote",
+        "text": "Agenda: results, open contracts, the plan for summer.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "person",
+                "subtitle": "Nora Whitfield (organizer), Samir Haddad, Bartholomew Featherstonehaugh",
+                "title": "Accepted · 3",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "Ines Duarte, Kofi Mensah, Yuki Tanabe, Priya Raman, Leo Marchetti, Astrid Nyberg, Owen Pryce, Wanjiru Kamau, + 2 more",
+                "title": "No answer yet · 10",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "groups": [
+          {
+            "answer": "yes",
+            "label": "Accepted · 3",
+            "people": [
+              {
+                "initials": "NW",
+                "name": "Nora Whitfield",
+                "note": "organizer"
+              },
+              {
+                "initials": "SH",
+                "name": "Samir Haddad"
+              },
+              {
+                "initials": "BF",
+                "name": "Bartholomew Featherstonehaugh"
+              }
+            ]
+          },
+          {
+            "answer": "open",
+            "label": "No answer yet · 10",
+            "more": "+ 2 more",
+            "people": [
+              {
+                "initials": "ID",
+                "name": "Ines Duarte"
+              },
+              {
+                "initials": "KM",
+                "name": "Kofi Mensah"
+              },
+              {
+                "initials": "YT",
+                "name": "Yuki Tanabe"
+              },
+              {
+                "initials": "PR",
+                "name": "Priya Raman"
+              },
+              {
+                "initials": "LM",
+                "name": "Leo Marchetti"
+              },
+              {
+                "initials": "AN",
+                "name": "Astrid Nyberg"
+              },
+              {
+                "initials": "OP",
+                "name": "Owen Pryce"
+              },
+              {
+                "initials": "WK",
+                "name": "Wanjiru Kamau"
+              }
+            ]
+          }
+        ],
+        "type": "people"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://meet.example.org/abc"
+            },
+            "icon": "video",
+            "label": "Join",
+            "name": "join",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Prepare me for my appointment \"Quarterly partner review with the New York and Singapore offices\" on 9 March at 23:00.",
+              "type": "compose"
+            },
+            "icon": "note",
+            "label": "Prepare",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Tuesday, 9 March",
+    "title": "Partner review"
+  }
+}

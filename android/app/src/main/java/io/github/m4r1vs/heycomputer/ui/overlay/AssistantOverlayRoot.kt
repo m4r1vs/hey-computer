@@ -92,6 +92,7 @@ import io.github.m4r1vs.heycomputer.assistant.goesOnFrom
 import io.github.m4r1vs.heycomputer.assistant.repliesToATurn
 import io.github.m4r1vs.heycomputer.data.NO_CONNECTION
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
+import io.github.m4r1vs.heycomputer.ui.card.rememberPhotosWhileShown
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
@@ -113,6 +114,7 @@ import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
@@ -158,6 +160,7 @@ fun AssistantOverlayRoot(
     haptics: HapticsPlayer = NoOpHapticsPlayer,
     cardInputs: CardInputs = remember { CardInputs() },
     cardActions: CardActions? = null,
+    cardPhotos: CardPhotos? = null,
     onCardStartsTurn: () -> Unit = {},
     /** The turn whose cards the input bar can tell about, although its answer may not be shown any more. */
     answerWithCards: Pair<Long, List<WidgetSpec>>? = null,
@@ -227,12 +230,14 @@ fun AssistantOverlayRoot(
     // A turn that is still being loaded has no number to answer to.
     val canSend = state is OverlayUiState.Completed && state.turnId > 0L && !state.isLoadingDetails
     val conversationId = (state as? OverlayUiState.Completed)?.conversationId ?: streaming?.conversationId
-    val cards = remember(cardInputs, cardActions, conversationId, canSend, turn) {
+    val photos = rememberPhotosWhileShown(cardPhotos, sessionEpoch)
+    val cards = remember(cardInputs, cardActions, photos, conversationId, canSend, turn) {
         CardHost(
             inputs = cardInputs,
             isAnswering = !canSend,
             conversationId = conversationId,
             actions = cardActions,
+            photos = photos,
             replaced = replacedCards(listOfNotNull(turn?.first?.let { it to turn.second })),
             onPrompt = { prompt(it) },
             onCompose = { text, hint ->

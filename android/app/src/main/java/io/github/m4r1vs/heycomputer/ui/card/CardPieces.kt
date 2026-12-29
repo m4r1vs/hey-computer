@@ -87,9 +87,11 @@ internal fun CardPiece(node: CardNode, isInRow: Boolean) {
         is CardNode.Cover -> CoverView(node.cover, listOf(node.cover))
         is CardNode.Course -> CourseView(node, isInRow)
         is CardNode.Stepper -> LabeledStepper(node)
+        is CardNode.Agenda -> AgendaView(node, isInRow)
+        is CardNode.People -> PeopleView(node)
         // The plan has places of their own for these.
         is CardNode.Badge, is CardNode.Button, is CardNode.Choice, is CardNode.Disclosure, is CardNode.Grid,
-        is CardNode.Item, is CardNode.Option, is CardNode.Row, is CardNode.Rows, is CardNode.Section,
+        is CardNode.Item, is CardNode.Option, is CardNode.Pages, is CardNode.Row, is CardNode.Rows, is CardNode.Section,
         is CardNode.Slider, is CardNode.Split, is CardNode.Toggle, is CardNode.Unknown,
         -> Unit
     }

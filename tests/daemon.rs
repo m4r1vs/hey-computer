@@ -1213,7 +1213,8 @@ async fn ambient_desktop_context_updates_across_follow_ups() {
     });
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !socket.exists() {
+    // The file is there a moment before anything listens on it.
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
         assert!(Instant::now() < deadline, "socket never appeared");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -3875,7 +3876,8 @@ async fn keyring_wait_blocks_agent_start_until_unlock_and_drains_queued_tasks() 
 
     // 1. Socket binds immediately and reports AgentState::Locked without spawning the agent.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket.exists() {
+    // The file is there a moment before anything listens on it.
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
         assert!(Instant::now() < deadline, "socket never appeared");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -4467,7 +4469,8 @@ async fn notify_hold_enrichment_disconnect_cancel_draft_resume_restart_and_restr
         .await
     });
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !socket2.exists() {
+    // The file is there a moment before anything listens on it.
+    while std::os::unix::net::UnixStream::connect(&socket2).is_err() {
         assert!(Instant::now() < deadline, "restarted socket never appeared");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -10480,6 +10483,17 @@ async fn e2e_silent_attach_to_thread_and_cross_thread_hop_cap() {
         )),
         "{hop_items:?}"
     );
+    // The store has got the turn before it is presented, but writes it on a
+    // thread of its own. What was handed over before that is written then too.
+    h.eventually("the woken turn is written", || {
+        hey_computer::store::conversation_turns(&state_dir, cid3, true, 0).is_ok_and(|turns| {
+            turns.len() > 1
+                && turns
+                    .iter()
+                    .all(|t| t.status == hey_computer::store::TurnStatus::Completed)
+        })
+    })
+    .await;
     // The daemon asked for the woken turn, in a conversation that a person began.
     let cid3_turns = hey_computer::store::conversation_turns(&state_dir, cid3, true, 0).unwrap();
     let asked: Vec<bool> = cid3_turns.iter().map(|t| t.asked_by_person).collect();

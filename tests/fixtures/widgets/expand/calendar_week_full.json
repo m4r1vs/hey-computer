@@ -1,0 +1,1777 @@
+{
+  "about": "Forty-one entries.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "calendar": "work",
+          "end": "2027-03-08T09:00",
+          "start": "2027-03-08T08:45",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-08T10:00",
+          "place": "Room Linden",
+          "start": "2027-03-08T09:00",
+          "title": "Planning"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-08T11:30",
+          "start": "2027-03-08T10:00",
+          "title": "Design review"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-08T12:00",
+          "start": "2027-03-08T11:00",
+          "title": "Interview"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-08T13:15",
+          "start": "2027-03-08T12:30",
+          "title": "Lunch talk"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-08T14:30",
+          "start": "2027-03-08T13:30",
+          "title": "Customer call"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-08T17:30",
+          "start": "2027-03-08T14:30",
+          "title": "Roadmap"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-09T09:00",
+          "start": "2027-03-09T08:45",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-09T10:00",
+          "place": "Room Linden",
+          "start": "2027-03-09T09:00",
+          "title": "Planning"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-09T11:30",
+          "start": "2027-03-09T10:00",
+          "title": "Design review"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-09T12:00",
+          "start": "2027-03-09T11:00",
+          "title": "Interview"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-09T13:15",
+          "start": "2027-03-09T12:30",
+          "title": "Lunch talk"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-09T14:30",
+          "start": "2027-03-09T13:30",
+          "title": "Customer call"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-09T17:00",
+          "start": "2027-03-09T15:00",
+          "title": "Roadmap"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-10T09:00",
+          "start": "2027-03-10T08:45",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-10T10:00",
+          "place": "Room Linden",
+          "start": "2027-03-10T09:00",
+          "title": "Planning"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-10T11:30",
+          "start": "2027-03-10T10:00",
+          "title": "Design review"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-10T12:00",
+          "start": "2027-03-10T11:00",
+          "title": "Interview"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-10T13:15",
+          "start": "2027-03-10T12:30",
+          "title": "Lunch talk"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-10T14:30",
+          "start": "2027-03-10T13:30",
+          "title": "Customer call"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-10T18:00",
+          "start": "2027-03-10T14:30",
+          "title": "Roadmap"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-11T09:00",
+          "start": "2027-03-11T08:45",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-11T10:00",
+          "place": "Room Linden",
+          "start": "2027-03-11T09:00",
+          "title": "Planning"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-11T11:30",
+          "start": "2027-03-11T10:00",
+          "title": "Design review"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-11T12:00",
+          "start": "2027-03-11T11:00",
+          "title": "Interview"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-11T13:15",
+          "start": "2027-03-11T12:30",
+          "title": "Lunch talk"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-11T14:30",
+          "start": "2027-03-11T13:30",
+          "title": "Customer call"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-11T17:30",
+          "start": "2027-03-11T15:30",
+          "title": "Roadmap"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-12T09:00",
+          "start": "2027-03-12T08:45",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-12T10:00",
+          "place": "Room Linden",
+          "start": "2027-03-12T09:00",
+          "title": "Planning"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-12T11:30",
+          "start": "2027-03-12T10:00",
+          "title": "Design review"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-12T12:00",
+          "start": "2027-03-12T11:00",
+          "title": "Interview"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-12T13:15",
+          "start": "2027-03-12T12:30",
+          "title": "Lunch talk"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-03-12T14:30",
+          "start": "2027-03-12T13:30",
+          "title": "Customer call"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-12T16:00",
+          "start": "2027-03-12T14:30",
+          "title": "Roadmap"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-03-08T19:45",
+          "start": "2027-03-08T18:30",
+          "title": "Gym"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-09T18:30",
+          "matters": true,
+          "people": [
+            "Nora Whitfield",
+            "Samir Haddad"
+          ],
+          "place": "Harbour House",
+          "short": "Board",
+          "start": "2027-03-09T16:30",
+          "title": "Board meeting"
+        },
+        {
+          "busy": false,
+          "calendar": "work",
+          "matters": true,
+          "start": "2027-03-10",
+          "title": "Quarter closes"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-03-12T01:00",
+          "matters": true,
+          "place": "Pier 4",
+          "short": "Launch party",
+          "start": "2027-03-11T20:00",
+          "title": "Launch party"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-03-12T21:05",
+          "journey": true,
+          "matters": true,
+          "place": "Terminal 2",
+          "short": "Flight",
+          "start": "2027-03-12T18:10",
+          "title": "Flight to Porto"
+        },
+        {
+          "busy": true,
+          "calendar": "personal",
+          "end": "2027-03-15",
+          "matters": true,
+          "start": "2027-03-13",
+          "title": "Porto"
+        }
+      ],
+      "lang": "en",
+      "now": "2027-03-10T14:10",
+      "text": "Full until Friday, then Porto",
+      "url": "https://calendar.example.org/week",
+      "week": "2027-03-08",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Week 10"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "10 · Full until Friday, then Porto",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "41 events, 38 h 30 of work",
+            "type": "text"
+          }
+        ],
+        "figure": "10",
+        "hours": {
+          "from": 420,
+          "now": 850,
+          "panes": [
+            {
+              "first": 5,
+              "last": 6,
+              "look": "clear",
+              "title": "Porto"
+            }
+          ],
+          "rows": [
+            {
+              "label": "Mon",
+              "note": "8",
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 525,
+                  "look": "solid",
+                  "to": 540
+                },
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 600
+                },
+                {
+                  "faint": true,
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 690
+                },
+                {
+                  "faint": true,
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "faint": true,
+                  "from": 750,
+                  "look": "solid",
+                  "to": 795
+                },
+                {
+                  "faint": true,
+                  "from": 810,
+                  "look": "solid",
+                  "to": 870
+                },
+                {
+                  "faint": true,
+                  "from": 870,
+                  "look": "solid",
+                  "to": 1050
+                },
+                {
+                  "faint": true,
+                  "from": 1110,
+                  "look": "clear",
+                  "to": 1185
+                }
+              ]
+            },
+            {
+              "label": "Tue",
+              "note": "9",
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 525,
+                  "look": "solid",
+                  "to": 540
+                },
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 600
+                },
+                {
+                  "faint": true,
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 690
+                },
+                {
+                  "faint": true,
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "faint": true,
+                  "from": 750,
+                  "look": "solid",
+                  "to": 795
+                },
+                {
+                  "faint": true,
+                  "from": 810,
+                  "look": "solid",
+                  "to": 870
+                },
+                {
+                  "faint": true,
+                  "from": 900,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 1020
+                },
+                {
+                  "faint": true,
+                  "from": 990,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "title": "Board",
+                  "to": 1110
+                }
+              ]
+            },
+            {
+              "aside": "Quarter closes",
+              "label": "Wed",
+              "note": "10",
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 525,
+                  "look": "solid",
+                  "to": 540
+                },
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 600
+                },
+                {
+                  "faint": true,
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 690
+                },
+                {
+                  "faint": true,
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "faint": true,
+                  "from": 750,
+                  "look": "solid",
+                  "to": 795
+                },
+                {
+                  "from": 810,
+                  "look": "solid",
+                  "to": 870
+                },
+                {
+                  "from": 870,
+                  "look": "solid",
+                  "to": 1080
+                }
+              ],
+              "today": true
+            },
+            {
+              "label": "Thu",
+              "note": "11",
+              "spans": [
+                {
+                  "from": 525,
+                  "look": "solid",
+                  "to": 540
+                },
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 600
+                },
+                {
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 690
+                },
+                {
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "from": 750,
+                  "look": "solid",
+                  "to": 795
+                },
+                {
+                  "from": 810,
+                  "look": "solid",
+                  "to": 870
+                },
+                {
+                  "from": 930,
+                  "look": "solid",
+                  "to": 1050
+                },
+                {
+                  "from": 1200,
+                  "look": "clear",
+                  "title": "Launch party",
+                  "to": 1500
+                }
+              ]
+            },
+            {
+              "label": "Fri",
+              "note": "12",
+              "spans": [
+                {
+                  "from": 525,
+                  "look": "solid",
+                  "to": 540
+                },
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 600
+                },
+                {
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 690
+                },
+                {
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "from": 750,
+                  "look": "solid",
+                  "to": 795
+                },
+                {
+                  "from": 810,
+                  "look": "solid",
+                  "to": 870
+                },
+                {
+                  "from": 870,
+                  "look": "solid",
+                  "to": 960
+                },
+                {
+                  "from": 1090,
+                  "look": "clear",
+                  "title": "Flight",
+                  "to": 1265
+                }
+              ]
+            },
+            {
+              "label": "Sat",
+              "note": "13",
+              "spans": []
+            },
+            {
+              "label": "Sun",
+              "note": "14",
+              "spans": []
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            },
+            {
+              "at": 1380,
+              "text": "23"
+            },
+            {
+              "at": 1440,
+              "text": "0"
+            }
+          ],
+          "to": 1440
+        },
+        "note": "41 events, 38 h 30 of work",
+        "over": "Week",
+        "over_note": "8 to 14 March · As of Wed 14:10",
+        "title": "Full until Friday, then Porto",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "text": "What matters",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "Tue 16:30, 2 h",
+                "subtitle": "Harbour House · Nora Whitfield, Samir Haddad",
+                "title": "Board meeting",
+                "type": "item"
+              },
+              {
+                "meta": "Wed, all day",
+                "title": "Quarter closes",
+                "type": "item"
+              },
+              {
+                "meta": "Thu 20:00, 5 h",
+                "subtitle": "Pier 4",
+                "title": "Launch party",
+                "type": "item"
+              },
+              {
+                "meta": "Fri 18:10, 2 h 55",
+                "subtitle": "Terminal 2",
+                "title": "Flight to Porto",
+                "type": "item"
+              },
+              {
+                "meta": "Sat–Sun",
+                "title": "Porto",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 7,
+        "pages": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "8:45–9:00",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:00–10:00",
+                            "subtitle": "Room Linden",
+                            "title": "Planning",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "10:00–11:30",
+                            "title": "Design review",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "11:00–12:00",
+                            "subtitle": "30 min at the same time as Design review",
+                            "title": "Interview",
+                            "tone": "warn",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "12:30–13:15",
+                            "title": "Lunch talk",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "13:30–14:30",
+                            "title": "Customer call",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "14:30–17:30",
+                            "title": "Roadmap",
+                            "type": "item"
+                          },
+                          {
+                            "title": "1 h free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "18:30–19:45",
+                            "title": "Gym",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "8:45",
+                        "when_note": "9:00"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "subtitle": "Room Linden",
+                        "title": "Planning",
+                        "when": "9:00",
+                        "when_note": "10:00"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Design review",
+                        "when": "10:00",
+                        "when_note": "11:30"
+                      },
+                      {
+                        "faint": true,
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min at the same time as Design review",
+                            "tone": "warn"
+                          }
+                        ],
+                        "title": "Interview",
+                        "when": "11:00",
+                        "when_note": "12:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min free"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Lunch talk",
+                        "when": "12:30",
+                        "when_note": "13:15"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Customer call",
+                        "when": "13:30",
+                        "when_note": "14:30"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Roadmap",
+                        "when": "14:30",
+                        "when_note": "17:30"
+                      },
+                      {
+                        "look": "free",
+                        "title": "1 h free"
+                      },
+                      {
+                        "faint": true,
+                        "look": "clear",
+                        "title": "Gym",
+                        "when": "18:30",
+                        "when_note": "19:45"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Monday, 8 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "8:45–9:00",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:00–10:00",
+                            "subtitle": "Room Linden",
+                            "title": "Planning",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "10:00–11:30",
+                            "title": "Design review",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "11:00–12:00",
+                            "subtitle": "30 min at the same time as Design review",
+                            "title": "Interview",
+                            "tone": "warn",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "12:30–13:15",
+                            "title": "Lunch talk",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "13:30–14:30",
+                            "title": "Customer call",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "15:00–17:00",
+                            "title": "Roadmap",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "16:30–18:30",
+                            "subtitle": "Harbour House · Nora Whitfield, Samir Haddad · 30 min at the same time as Roadmap",
+                            "title": "Board meeting",
+                            "tone": "warn",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "8:45",
+                        "when_note": "9:00"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "subtitle": "Room Linden",
+                        "title": "Planning",
+                        "when": "9:00",
+                        "when_note": "10:00"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Design review",
+                        "when": "10:00",
+                        "when_note": "11:30"
+                      },
+                      {
+                        "faint": true,
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min at the same time as Design review",
+                            "tone": "warn"
+                          }
+                        ],
+                        "title": "Interview",
+                        "when": "11:00",
+                        "when_note": "12:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min free"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Lunch talk",
+                        "when": "12:30",
+                        "when_note": "13:15"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Customer call",
+                        "when": "13:30",
+                        "when_note": "14:30"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min free"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Roadmap",
+                        "when": "15:00",
+                        "when_note": "17:00"
+                      },
+                      {
+                        "faint": true,
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min at the same time as Roadmap",
+                            "tone": "warn"
+                          }
+                        ],
+                        "subtitle": "Harbour House · Nora Whitfield, Samir Haddad",
+                        "title": "Board meeting",
+                        "when": "16:30",
+                        "when_note": "18:30"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Tuesday, 9 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day",
+                            "title": "Quarter closes",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "8:45–9:00",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:00–10:00",
+                            "subtitle": "Room Linden",
+                            "title": "Planning",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "10:00–11:30",
+                            "title": "Design review",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "11:00–12:00",
+                            "subtitle": "30 min at the same time as Design review",
+                            "title": "Interview",
+                            "tone": "warn",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "12:30–13:15",
+                            "title": "Lunch talk",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "13:30–14:30",
+                            "title": "Customer call",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "14:30–18:00",
+                            "title": "Roadmap",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Quarter closes",
+                        "when": "all day"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "8:45",
+                        "when_note": "9:00"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "subtitle": "Room Linden",
+                        "title": "Planning",
+                        "when": "9:00",
+                        "when_note": "10:00"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Design review",
+                        "when": "10:00",
+                        "when_note": "11:30"
+                      },
+                      {
+                        "faint": true,
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min at the same time as Design review",
+                            "tone": "warn"
+                          }
+                        ],
+                        "title": "Interview",
+                        "when": "11:00",
+                        "when_note": "12:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min free"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Lunch talk",
+                        "when": "12:30",
+                        "when_note": "13:15"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.19.join",
+                          "type": "button"
+                        },
+                        "look": "solid",
+                        "title": "Customer call",
+                        "when": "13:30",
+                        "when_note": "14:30"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Roadmap",
+                        "when": "14:30",
+                        "when_note": "18:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Wednesday, 10 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "8:45–9:00",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:00–10:00",
+                            "subtitle": "Room Linden",
+                            "title": "Planning",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "10:00–11:30",
+                            "title": "Design review",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "11:00–12:00",
+                            "subtitle": "30 min at the same time as Design review",
+                            "title": "Interview",
+                            "tone": "warn",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "12:30–13:15",
+                            "title": "Lunch talk",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "13:30–14:30",
+                            "title": "Customer call",
+                            "type": "item"
+                          },
+                          {
+                            "title": "1 h free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "15:30–17:30",
+                            "title": "Roadmap",
+                            "type": "item"
+                          },
+                          {
+                            "title": "2 h 30 free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "20:00 → 1:00",
+                            "subtitle": "Pier 4",
+                            "title": "Launch party",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "8:45",
+                        "when_note": "9:00"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Room Linden",
+                        "title": "Planning",
+                        "when": "9:00",
+                        "when_note": "10:00"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.23.join",
+                          "type": "button"
+                        },
+                        "look": "solid",
+                        "title": "Design review",
+                        "when": "10:00",
+                        "when_note": "11:30"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.24.join",
+                          "type": "button"
+                        },
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min at the same time as Design review",
+                            "tone": "warn"
+                          }
+                        ],
+                        "title": "Interview",
+                        "when": "11:00",
+                        "when_note": "12:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min free"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Lunch talk",
+                        "when": "12:30",
+                        "when_note": "13:15"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.26.join",
+                          "type": "button"
+                        },
+                        "look": "solid",
+                        "title": "Customer call",
+                        "when": "13:30",
+                        "when_note": "14:30"
+                      },
+                      {
+                        "look": "free",
+                        "title": "1 h free"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Roadmap",
+                        "when": "15:30",
+                        "when_note": "17:30"
+                      },
+                      {
+                        "look": "free",
+                        "title": "2 h 30 free"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Pier 4",
+                        "title": "Launch party",
+                        "when": "20:00",
+                        "when_note": "→ 1:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Thursday, 11 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "until 1:00",
+                            "subtitle": "Pier 4",
+                            "title": "Launch party",
+                            "type": "item"
+                          },
+                          {
+                            "title": "7 h 45 free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "8:45–9:00",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:00–10:00",
+                            "subtitle": "Room Linden",
+                            "title": "Planning",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "10:00–11:30",
+                            "title": "Design review",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "11:00–12:00",
+                            "subtitle": "30 min at the same time as Design review",
+                            "title": "Interview",
+                            "tone": "warn",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "12:30–13:15",
+                            "title": "Lunch talk",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Join",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "13:30–14:30",
+                            "title": "Customer call",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "14:30–16:00",
+                            "title": "Roadmap",
+                            "type": "item"
+                          },
+                          {
+                            "title": "2 h 10 free",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "18:10–21:05",
+                            "subtitle": "Terminal 2",
+                            "title": "Flight to Porto",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "subtitle": "Pier 4",
+                        "title": "Launch party",
+                        "when": "until 1:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "7 h 45 free"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "8:45",
+                        "when_note": "9:00"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Room Linden",
+                        "title": "Planning",
+                        "when": "9:00",
+                        "when_note": "10:00"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.30.join",
+                          "type": "button"
+                        },
+                        "look": "solid",
+                        "title": "Design review",
+                        "when": "10:00",
+                        "when_note": "11:30"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.31.join",
+                          "type": "button"
+                        },
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min at the same time as Design review",
+                            "tone": "warn"
+                          }
+                        ],
+                        "title": "Interview",
+                        "when": "11:00",
+                        "when_note": "12:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min free"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Lunch talk",
+                        "when": "12:30",
+                        "when_note": "13:15"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Join",
+                          "name": "entry.33.join",
+                          "type": "button"
+                        },
+                        "look": "solid",
+                        "title": "Customer call",
+                        "when": "13:30",
+                        "when_note": "14:30"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Roadmap",
+                        "when": "14:30",
+                        "when_note": "16:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "2 h 10 free"
+                      },
+                      {
+                        "journey": true,
+                        "look": "clear",
+                        "subtitle": "Terminal 2",
+                        "title": "Flight to Porto",
+                        "when": "18:10",
+                        "when_note": "21:05"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Friday, 12 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 1 of 2",
+                            "title": "Porto",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Porto",
+                        "when": "all day",
+                        "when_note": "day 1 of 2"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Saturday, 13 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 2 of 2",
+                            "title": "Porto",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Porto",
+                        "when": "all day",
+                        "when_note": "day 2 of 2"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Sunday, 14 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "Tue 16:30, 2 h",
+                            "subtitle": "Harbour House · Nora Whitfield, Samir Haddad",
+                            "title": "Board meeting",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Wed, all day",
+                            "title": "Quarter closes",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Thu 20:00, 5 h",
+                            "subtitle": "Pier 4",
+                            "title": "Launch party",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Fri 18:10, 2 h 55",
+                            "subtitle": "Terminal 2",
+                            "title": "Flight to Porto",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Sat–Sun",
+                            "title": "Porto",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "subtitle": "Harbour House · Nora Whitfield, Samir Haddad",
+                        "title": "Board meeting",
+                        "when": "Tue 16:30",
+                        "when_note": "2 h"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Quarter closes",
+                        "when": "Wed",
+                        "when_note": "all day"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Pier 4",
+                        "title": "Launch party",
+                        "when": "Thu 20:00",
+                        "when_note": "5 h"
+                      },
+                      {
+                        "journey": true,
+                        "look": "clear",
+                        "subtitle": "Terminal 2",
+                        "title": "Flight to Porto",
+                        "when": "Fri 18:10",
+                        "when_note": "2 h 55"
+                      },
+                      {
+                        "look": "clear",
+                        "title": "Porto",
+                        "when": "Sat–Sun"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "What matters",
+                "type": "section"
+              }
+            ]
+          }
+        ],
+        "type": "pages"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://calendar.example.org/week"
+            },
+            "label": "Open in calendar",
+            "name": "open",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Week · 8 to 14 March · As of Wed 14:10",
+    "title": "Week 10"
+  }
+}

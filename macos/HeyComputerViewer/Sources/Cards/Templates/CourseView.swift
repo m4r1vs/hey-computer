@@ -41,7 +41,7 @@ struct CourseView: View {
                 DegreesView(points: points, degrees: degrees, columns: columns).frame(height: degrees.height).padding(.top, 12).padding(.bottom, 12)
             }
             if points.contains(where: { $0.amount != nil || $0.amountText != nil }) {
-                let amounts = points.map(\.amount), areSums = degrees?.isRange != false
+                let amounts = points.map(\.amount), areSums = course.per.map { $0 == .day } ?? (degrees?.isRange != false)
                 heading(course.amountLabel).padding(.top, 18)
                 if !Band.isTooLittle(amounts, areSums: areSums) {
                     Band(amounts: amounts, areSums: areSums, columns: columns).frame(height: Height.band).padding(.top, 7)

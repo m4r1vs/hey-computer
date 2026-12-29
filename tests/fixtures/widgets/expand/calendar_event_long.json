@@ -1,0 +1,227 @@
+{
+  "about": "Long words, not accepted yet, and an entry before that ends after one has to leave.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "calendar": "work",
+          "end": "2027-01-19T09:00",
+          "start": "2027-01-19T07:30",
+          "title": "Datenschutzfolgenabschätzungsworkshop"
+        }
+      ],
+      "entry": {
+        "answer": "open",
+        "calendar": "work",
+        "end": "2027-01-19T10:00",
+        "people": [
+          {
+            "answer": "yes",
+            "host": true,
+            "name": "Annegret Wiesenthal-Oberkircher"
+          },
+          {
+            "answer": "no",
+            "name": "Maximilian von der Heydenreich"
+          }
+        ],
+        "place": "Besprechungsraum Schleswig-Holstein-Sonderburg-Augustenburg, Verwaltungsgebäudeerweiterungsbau, 3. Obergeschoss",
+        "start": "2027-01-19T09:15",
+        "title": "Störungsnachbesprechung Zahlungsabwicklungsschnittstelle",
+        "travel": {
+          "minutes": 20
+        }
+      },
+      "lang": "de",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Nachbesprechung"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "9:15 · Störungsnachbesprechung Zahlungsabwicklungsschnittstelle",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "bis 10:00",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "45 min",
+                "title": "Dauer",
+                "type": "item"
+              },
+              {
+                "meta": "20 min los um 8:55",
+                "title": "Weg",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "9:15",
+        "figures": [
+          {
+            "label": "Dauer",
+            "value": "45 min"
+          },
+          {
+            "label": "Weg",
+            "unit": "los um 8:55",
+            "value": "20 min"
+          }
+        ],
+        "hours": {
+          "from": 420,
+          "rows": [
+            {
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 450,
+                  "look": "solid",
+                  "title": "Datenschutzfolgenabschätzungsworkshop",
+                  "to": 540
+                },
+                {
+                  "from": 535,
+                  "look": "way",
+                  "to": 555
+                },
+                {
+                  "from": 555,
+                  "look": "solid",
+                  "to": 600
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            }
+          ],
+          "to": 660
+        },
+        "note": "bis 10:00",
+        "over": "Dienstag, 19. Januar",
+        "over_note": "2027",
+        "title": "Störungsnachbesprechung Zahlungsabwicklungsschnittstelle",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "info",
+            "title": "Noch nicht zugesagt",
+            "type": "item"
+          },
+          {
+            "icon": "warning",
+            "subtitle": "7:30–9:00",
+            "title": "Du musst 5 min vor dem Ende von Datenschutzfolgenabschätzungsworkshop los",
+            "tone": "warn",
+            "type": "item"
+          },
+          {
+            "icon": "place",
+            "subtitle": "Verwaltungsgebäudeerweiterungsbau, 3. Obergeschoss",
+            "title": "Besprechungsraum Schleswig-Holstein-Sonderburg-Augustenburg",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "person",
+                "subtitle": "Annegret Wiesenthal-Oberkircher (lädt ein)",
+                "title": "Zugesagt · 1",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "Maximilian von der Heydenreich",
+                "title": "Abgelehnt · 1",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "groups": [
+          {
+            "answer": "yes",
+            "label": "Zugesagt · 1",
+            "people": [
+              {
+                "initials": "AW",
+                "name": "Annegret Wiesenthal-Oberkircher",
+                "note": "lädt ein"
+              }
+            ]
+          },
+          {
+            "answer": "no",
+            "label": "Abgelehnt · 1",
+            "people": [
+              {
+                "initials": "MH",
+                "name": "Maximilian von der Heydenreich"
+              }
+            ]
+          }
+        ],
+        "type": "people"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Bereite mich auf meinen Termin \"Störungsnachbesprechung Zahlungsabwicklungsschnittstelle\" am 19. Januar 2027 um 9:15 Uhr vor.",
+              "type": "compose"
+            },
+            "icon": "note",
+            "label": "Vorbereiten",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Dienstag, 19. Januar · 2027",
+    "title": "Nachbesprechung"
+  }
+}

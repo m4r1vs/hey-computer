@@ -37,6 +37,8 @@
 //!   starts a turn. [`Expanded::host`] has the rest,
 //!   under the control's name, and is never serialized. A control has that
 //!   marker if, and only if, the table has its name.
+//! - **The tree does not say where a picture of the vault is**, only that the
+//!   card has one ([`Cover::stored`]). `picture` has the rest.
 //! - **A tree that Computer wrote has no host action**, whatever it says:
 //!   [`validate`] refuses it, and the table of such a card is empty.
 //! - **Names** are unique in a card and positional: `task.3` is the fourth of
@@ -78,6 +80,7 @@ pub mod ids;
 mod kinds;
 mod known;
 pub mod limits;
+mod picture;
 mod reading;
 mod reference;
 mod revision;
@@ -100,11 +103,15 @@ pub use kinds::tasks_journal::{JournalTask, journal_tasks};
 pub use known::ignored;
 #[cfg(test)]
 pub(crate) use known::keys as known_keys;
+pub(crate) use picture::is_picture_name;
+pub use picture::stored_picture;
 pub use reference::reference;
 pub use revision::revision;
 pub use tree::{
-    Action, Aspect, Card, CardState, Cover, DiffLine, DiffOp, Figure, Icon, InputValue, Node,
-    Point, Portion, Run, Scene, Sky, TextRole, Token, Tone, Values,
+    Action, Answer, Aspect, Card, CardState, Cover, DiffLine, DiffOp, Entry, EntryNote, Figure,
+    Hours, HoursRow, Icon, InputValue, Look, Node, Page, Pane, PeopleGroup, Per, Person, Point,
+    Portion, Run, Scene, Sky, Span, Stop, StopState, TextRole, Tick, Token, Tone, Track,
+    TrackState, Values,
 };
 pub use validate::{Problem, Rejection, validate};
 pub use values::{
@@ -115,7 +122,7 @@ pub use values::{
 pub const AUTHORED_KIND: &str = "card";
 
 /// The kinds whose trees are made here.
-pub const BUILT_IN_KINDS: [&str; 10] = [
+pub const BUILT_IN_KINDS: [&str; 12] = [
     "calendar_agenda",
     "transit_board",
     "tasks_journal",
@@ -126,6 +133,8 @@ pub const BUILT_IN_KINDS: [&str; 10] = [
     "album_of_the_day",
     "weather",
     "recipe",
+    "calendar",
+    "merge_request",
 ];
 
 /// What is wrong with the data for a card of a built-in kind, in words that
@@ -205,6 +214,8 @@ fn default_title(kind: &str) -> &'static str {
         "album_of_the_day" => "Album of the Day",
         "weather" => "Weather",
         "recipe" => "Recipe",
+        "calendar" => "Calendar",
+        "merge_request" => "Merge Request",
         _ => "Card",
     }
 }

@@ -449,6 +449,7 @@ private fun HeyComputerRoot(
             answers = listAnswers,
             cardInputs = container.cardInputs,
             cardActions = container.cardActions,
+            cardPhotos = container.cardPhotos,
         ) {
             SetupScreen(
                 repository = container.repository,

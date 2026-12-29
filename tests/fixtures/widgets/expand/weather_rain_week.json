@@ -230,6 +230,7 @@
         ],
         "current": 0,
         "extra_label": "Böen in km/h",
+        "per": "day",
         "points": [
           {
             "amount": 1000,
@@ -297,7 +298,7 @@
               "note": "Tiefstwert 6,7°",
               "over": "Hamburg",
               "over_note": "Mittwoch, 30. Dezember",
-              "scene": "rain",
+              "scene": "drizzle",
               "title": "Mildester Tag, immer wieder Niesel"
             },
             "extra": "39",

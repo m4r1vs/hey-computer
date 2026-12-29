@@ -1120,6 +1120,12 @@ mod tests {
                 ]),
                 action_id: "6f1c0e1e-7f0b".into(),
             },
+            Request::WidgetPicture {
+                turn_id: 7,
+                widget_id: "recipe".into(),
+                rev: "9f2c4e0a11d37b58".into(),
+                etag: Some("5d41402abc4b2a76".into()),
+            },
         ]
     }
 
@@ -1187,6 +1193,12 @@ mod tests {
                 mcp_oauth_warnings: Vec::new(),
             }),
             Reply::Turn { turn: None },
+            Reply::WidgetPicture {
+                outcome: crate::protocol::WidgetPictureOutcome::Sent,
+                etag: Some("5d41402abc4b2a76".into()),
+                mime: Some("image/jpeg".into()),
+                data_base64: Some(crate::protocol::Base64Data::encode(b"\xFF\xD8\xFF")),
+            },
             Reply::WidgetActionResult {
                 action_id: "6f1c0e1e-7f0b".to_string(),
                 outcome: WidgetActionOutcome::Refused,

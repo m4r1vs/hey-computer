@@ -1,0 +1,203 @@
+{
+  "about": "An entry as Google has it.",
+  "host": {},
+  "input": {
+    "data": {
+      "entry": {
+        "attendees": [
+          {
+            "email": "me@example.org",
+            "responseStatus": "needsAction",
+            "self": true
+          },
+          {
+            "displayName": "Nora Whitfield",
+            "email": "nora@example.org",
+            "organizer": true,
+            "responseStatus": "accepted"
+          },
+          {
+            "email": "samir@example.org",
+            "responseStatus": "tentative"
+          }
+        ],
+        "calendar": "work",
+        "description": "The plan for the new index.",
+        "end": {
+          "dateTime": "2027-01-12T11:00:00Z",
+          "timeZone": "Europe/London"
+        },
+        "hangoutLink": "https://meet.example.org/abc",
+        "htmlLink": "https://calendar.example.org/g/2",
+        "location": "Room Linden, Second floor",
+        "start": {
+          "dateTime": "2027-01-12T10:00:00Z",
+          "timeZone": "Europe/London"
+        },
+        "status": "confirmed",
+        "summary": "Search review"
+      },
+      "lang": "en",
+      "now": "2027-01-12T08:00:00Z",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Search review"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "10:00 · Search review",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "until 11:00",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "1 h",
+                "title": "Length",
+                "type": "item"
+              },
+              {
+                "meta": "in 2 h",
+                "title": "As of 8:00",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "10:00",
+        "figures": [
+          {
+            "label": "Length",
+            "value": "1 h"
+          },
+          {
+            "label": "As of 8:00",
+            "value": "in 2 h"
+          }
+        ],
+        "hours": {
+          "from": 540,
+          "to": 720
+        },
+        "note": "until 11:00",
+        "over": "Tuesday, 12 January",
+        "title": "Search review",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "info",
+            "title": "Not accepted yet",
+            "type": "item"
+          },
+          {
+            "icon": "place",
+            "subtitle": "Second floor",
+            "title": "Room Linden",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "role": "quote",
+        "text": "The plan for the new index.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "person",
+                "subtitle": "Nora Whitfield (organizer)",
+                "title": "Accepted · 1",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "samir@example.org",
+                "title": "Maybe · 1",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "groups": [
+          {
+            "answer": "yes",
+            "label": "Accepted · 1",
+            "people": [
+              {
+                "initials": "NW",
+                "name": "Nora Whitfield",
+                "note": "organizer"
+              }
+            ]
+          },
+          {
+            "answer": "maybe",
+            "label": "Maybe · 1",
+            "people": [
+              {
+                "initials": "S",
+                "name": "samir@example.org"
+              }
+            ]
+          }
+        ],
+        "type": "people"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://meet.example.org/abc"
+            },
+            "icon": "video",
+            "label": "Join",
+            "name": "join",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Prepare me for my appointment \"Search review\" on 12 January at 10:00.",
+              "type": "compose"
+            },
+            "icon": "note",
+            "label": "Prepare",
+            "name": "ask",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://calendar.example.org/g/2"
+            },
+            "label": "Open in calendar",
+            "name": "open",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Tuesday, 12 January",
+    "title": "Search review"
+  }
+}

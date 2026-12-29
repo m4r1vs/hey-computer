@@ -16,8 +16,12 @@ final class PromptController {
     private var openedAt = Date.distantPast
     private var tookFocusBack = false
 
-    init(notifications: NotificationService, openInWindow: @escaping (OpenRequest) -> Void) {
-        appState = AppState(notifications: notifications, isPrompt: true)
+    convenience init(notifications: NotificationService, openInWindow: @escaping (OpenRequest) -> Void) {
+        self.init(appState: AppState(notifications: notifications, isPrompt: true), openInWindow: openInWindow)
+    }
+
+    init(appState: AppState, openInWindow: @escaping (OpenRequest) -> Void) {
+        self.appState = appState
         appState.onOpenInWindow = { [weak self] request in
             self?.close()
             openInWindow(request)
@@ -99,7 +103,10 @@ final class PromptController {
 
     private func makePanel() {
         appState.themeManager.startObservingSystemAppearance()
-        let panel = PromptPanel(onClose: { [weak self] in self?.close() })
+        let panel = PromptPanel(onEscape: { [weak self] in
+            guard let self, self.appState.conversation.view.focusedCard?.showOwnPage() != true else { return }
+            self.close()
+        })
         let host = NSHostingView(rootView: PromptView(appState: appState, presentation: presentation))
         host.sizingOptions = []
         panel.contentView = host
@@ -144,10 +151,10 @@ final class PromptPresentation {
 }
 
 private final class PromptPanel: NSPanel {
-    private let onClose: () -> Void
+    private let onEscape: () -> Void
 
-    init(onClose: @escaping () -> Void) {
-        self.onClose = onClose
+    init(onEscape: @escaping () -> Void) {
+        self.onEscape = onEscape
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = .floating
@@ -163,7 +170,8 @@ private final class PromptPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
 
-    /// Escape closes it from wherever the focus is, unless it ends a composed character.
+    /// Escape closes it from wherever the focus is, unless it ends a composed character or a look at another
+    /// day of a card.
     override func sendEvent(_ event: NSEvent) {
         let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
         guard event.type == .keyDown, !isComposing else {
@@ -171,7 +179,7 @@ private final class PromptPanel: NSPanel {
             return
         }
         if event.keyCode == 53 {
-            onClose()
+            onEscape()
         } else if !handleControl(event) {
             super.sendEvent(event)
         }

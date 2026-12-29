@@ -1,0 +1,639 @@
+{
+  "about": "Fourteen entries, all of them shown.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-01-19",
+      "entries": [
+        {
+          "calendar": "personal",
+          "end": "2027-01-19T07:15",
+          "start": "2027-01-19T06:30",
+          "title": "Laufen"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-19T08:10",
+          "start": "2027-01-19T07:40",
+          "title": "Kinder zur Schule"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-19T09:00",
+          "start": "2027-01-19T08:30",
+          "title": "Posteingang"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-19T09:15",
+          "people": [
+            "Jana Petersen",
+            "Tarek Aydın",
+            "Lea Sommer"
+          ],
+          "start": "2027-01-19T09:00",
+          "title": "Stand-up Plattform"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-19T10:00",
+          "people": [
+            "Jonas Reiter",
+            "Mila Novak",
+            "Ole Brandt",
+            "Ida Falk",
+            "Emil Hartung"
+          ],
+          "place": "Raum Alster",
+          "start": "2027-01-19T09:15",
+          "title": "Störungsnachbesprechung Zahlungsabwicklungsschnittstelle"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-19T11:00",
+          "people": [
+            "Henrike Lorenz"
+          ],
+          "start": "2027-01-19T10:00",
+          "title": "Bewerbungsgespräch"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-19T11:15",
+          "place": "Raum Elbe",
+          "start": "2027-01-19T10:30",
+          "title": "Entwurfsprüfung Einstellungen"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-19T12:00",
+          "start": "2027-01-19T11:15",
+          "title": "Produktabgleich"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-19T13:00",
+          "place": "Praxis am Markt",
+          "start": "2027-01-19T12:15",
+          "title": "Zahnarzt",
+          "travel": {
+            "by": "foot",
+            "minutes": 10
+          }
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-19T14:45",
+          "people": [
+            "Clara Voss",
+            "Tarek Aydın",
+            "Jana Petersen",
+            "Lea Sommer"
+          ],
+          "place": "Raum Alster",
+          "start": "2027-01-19T13:15",
+          "title": "Quartalsplanung"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-19T15:15",
+          "start": "2027-01-19T14:45",
+          "title": "Einzelgespräch Tarek"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-19T16:00",
+          "start": "2027-01-19T15:00",
+          "title": "Sicherheitsschulung"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-19T16:30",
+          "start": "2027-01-19T16:00",
+          "title": "Übergabe Bereitschaft"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-19T20:30",
+          "place": "Aula",
+          "start": "2027-01-19T19:00",
+          "title": "Elternabend"
+        }
+      ],
+      "lang": "de",
+      "now": "2027-01-19T11:20",
+      "text": "Erst ab 16:30 Luft",
+      "url": "https://calendar.example.org/day",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Dienstag"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "19 · Erst ab 16:30 Luft",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "14 Termine, 6 h 45 Arbeit",
+            "type": "text"
+          }
+        ],
+        "figure": "19",
+        "hours": {
+          "from": 360,
+          "now": 680,
+          "now_text": "11:20",
+          "rows": [
+            {
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 390,
+                  "look": "clear",
+                  "to": 435
+                },
+                {
+                  "faint": true,
+                  "from": 460,
+                  "look": "clear",
+                  "to": 490
+                },
+                {
+                  "faint": true,
+                  "from": 510,
+                  "look": "solid",
+                  "to": 540
+                },
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "faint": true,
+                  "from": 555,
+                  "look": "solid",
+                  "to": 600
+                },
+                {
+                  "faint": true,
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 660
+                },
+                {
+                  "faint": true,
+                  "from": 630,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 675
+                },
+                {
+                  "from": 675,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "from": 725,
+                  "look": "way",
+                  "to": 735
+                },
+                {
+                  "from": 735,
+                  "look": "clear",
+                  "to": 780
+                },
+                {
+                  "from": 795,
+                  "look": "solid",
+                  "to": 885
+                },
+                {
+                  "from": 885,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 915
+                },
+                {
+                  "from": 900,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 960
+                },
+                {
+                  "from": 960,
+                  "look": "solid",
+                  "to": 990
+                },
+                {
+                  "from": 1140,
+                  "look": "clear",
+                  "to": 1230
+                },
+                {
+                  "from": 990,
+                  "look": "free",
+                  "title": "2 h 30",
+                  "to": 1140
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 360,
+              "text": "6"
+            },
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            }
+          ],
+          "to": 1260
+        },
+        "note": "14 Termine, 6 h 45 Arbeit",
+        "over": "Dienstag",
+        "over_note": "Januar 2027 · Stand 11:20",
+        "title": "Erst ab 16:30 Luft",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "6:30–7:15",
+                "title": "Laufen",
+                "type": "item"
+              },
+              {
+                "meta": "7:40–8:10",
+                "title": "Kinder zur Schule",
+                "type": "item"
+              },
+              {
+                "meta": "8:30–9:00",
+                "title": "Posteingang",
+                "type": "item"
+              },
+              {
+                "meta": "9:00–9:15",
+                "subtitle": "Jana Petersen, Tarek Aydın, Lea Sommer",
+                "title": "Stand-up Plattform",
+                "type": "item"
+              },
+              {
+                "meta": "9:15–10:00",
+                "subtitle": "Raum Alster · Jonas Reiter, Mila Novak, Ole Brandt +2",
+                "title": "Störungsnachbesprechung Zahlungsabwicklungsschnittstelle",
+                "type": "item"
+              },
+              {
+                "meta": "10:00–11:00",
+                "subtitle": "Henrike Lorenz",
+                "title": "Bewerbungsgespräch",
+                "type": "item"
+              },
+              {
+                "meta": "10:30–11:15",
+                "subtitle": "Raum Elbe · 30 min gleichzeitig mit Bewerbungsgespräch",
+                "title": "Entwurfsprüfung Einstellungen",
+                "tone": "warn",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Beitreten",
+                    "type": "item",
+                    "url": "https://meet.example.org/abc"
+                  }
+                ],
+                "meta": "11:15–12:00",
+                "title": "Produktabgleich",
+                "type": "item"
+              },
+              {
+                "meta": "12:05",
+                "title": "10 min zu Fuß",
+                "type": "item"
+              },
+              {
+                "meta": "12:15–13:00",
+                "subtitle": "Praxis am Markt",
+                "title": "Zahnarzt",
+                "type": "item"
+              },
+              {
+                "meta": "13:15–14:45",
+                "subtitle": "Raum Alster · Clara Voss, Tarek Aydın, Jana Petersen +1",
+                "title": "Quartalsplanung",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Beitreten",
+                    "type": "item",
+                    "url": "https://meet.example.org/abc"
+                  }
+                ],
+                "meta": "14:45–15:15",
+                "title": "Einzelgespräch Tarek",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Beitreten",
+                    "type": "item",
+                    "url": "https://meet.example.org/abc"
+                  }
+                ],
+                "meta": "15:00–16:00",
+                "subtitle": "15 min gleichzeitig mit Einzelgespräch Tarek",
+                "title": "Sicherheitsschulung",
+                "tone": "warn",
+                "type": "item"
+              },
+              {
+                "meta": "16:00–16:30",
+                "title": "Übergabe Bereitschaft",
+                "type": "item"
+              },
+              {
+                "title": "2 h 30 frei",
+                "type": "item"
+              },
+              {
+                "meta": "19:00–20:30",
+                "subtitle": "Aula",
+                "title": "Elternabend",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "entries": [
+          {
+            "faint": true,
+            "look": "clear",
+            "title": "Laufen",
+            "when": "6:30",
+            "when_note": "7:15"
+          },
+          {
+            "faint": true,
+            "look": "clear",
+            "title": "Kinder zur Schule",
+            "when": "7:40",
+            "when_note": "8:10"
+          },
+          {
+            "faint": true,
+            "look": "solid",
+            "title": "Posteingang",
+            "when": "8:30",
+            "when_note": "9:00"
+          },
+          {
+            "faint": true,
+            "look": "solid",
+            "subtitle": "Jana Petersen, Tarek Aydın, Lea Sommer",
+            "title": "Stand-up Plattform",
+            "when": "9:00",
+            "when_note": "9:15"
+          },
+          {
+            "faint": true,
+            "look": "solid",
+            "subtitle": "Raum Alster · Jonas Reiter, Mila Novak, Ole Brandt +2",
+            "title": "Störungsnachbesprechung Zahlungsabwicklungsschnittstelle",
+            "when": "9:15",
+            "when_note": "10:00"
+          },
+          {
+            "faint": true,
+            "look": "solid",
+            "subtitle": "Henrike Lorenz",
+            "title": "Bewerbungsgespräch",
+            "when": "10:00",
+            "when_note": "11:00"
+          },
+          {
+            "faint": true,
+            "lane": 1,
+            "look": "solid",
+            "notes": [
+              {
+                "icon": "warning",
+                "text": "30 min gleichzeitig mit Bewerbungsgespräch",
+                "tone": "warn"
+              }
+            ],
+            "subtitle": "Raum Elbe",
+            "title": "Entwurfsprüfung Einstellungen",
+            "when": "10:30",
+            "when_note": "11:15"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/abc"
+              },
+              "icon": "video",
+              "label": "Beitreten",
+              "name": "entry.7.join",
+              "type": "button"
+            },
+            "look": "solid",
+            "title": "Produktabgleich",
+            "when": "11:15",
+            "when_note": "12:00"
+          },
+          {
+            "look": "way",
+            "title": "10 min zu Fuß",
+            "when": "12:05"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Praxis am Markt",
+            "title": "Zahnarzt",
+            "when": "12:15",
+            "when_note": "13:00"
+          },
+          {
+            "look": "solid",
+            "subtitle": "Raum Alster · Clara Voss, Tarek Aydın, Jana Petersen +1",
+            "title": "Quartalsplanung",
+            "when": "13:15",
+            "when_note": "14:45"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/abc"
+              },
+              "icon": "video",
+              "label": "Beitreten",
+              "name": "entry.10.join",
+              "type": "button"
+            },
+            "look": "solid",
+            "title": "Einzelgespräch Tarek",
+            "when": "14:45",
+            "when_note": "15:15"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/abc"
+              },
+              "icon": "video",
+              "label": "Beitreten",
+              "name": "entry.11.join",
+              "type": "button"
+            },
+            "lane": 1,
+            "look": "solid",
+            "notes": [
+              {
+                "icon": "warning",
+                "text": "15 min gleichzeitig mit Einzelgespräch Tarek",
+                "tone": "warn"
+              }
+            ],
+            "title": "Sicherheitsschulung",
+            "when": "15:00",
+            "when_note": "16:00"
+          },
+          {
+            "look": "solid",
+            "title": "Übergabe Bereitschaft",
+            "when": "16:00",
+            "when_note": "16:30"
+          },
+          {
+            "look": "free",
+            "title": "2 h 30 frei"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Aula",
+            "title": "Elternabend",
+            "when": "19:00",
+            "when_note": "20:30"
+          }
+        ],
+        "type": "agenda"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "In meinem Kalender überschneiden sich am 19. Januar: \"Einzelgespräch Tarek\" und \"Sicherheitsschulung\" (15:00–15:15). Schlag mir eine Lösung vor.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Überschneidung lösen",
+            "name": "ask",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://calendar.example.org/day"
+            },
+            "label": "Im Kalender öffnen",
+            "name": "open",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Dienstag · Januar 2027 · Stand 11:20",
+    "title": "Dienstag"
+  }
+}

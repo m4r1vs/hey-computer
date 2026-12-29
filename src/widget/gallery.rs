@@ -128,7 +128,10 @@ fn scenes(root: &Path, cards: &[Value]) -> Result<Map<String, Value>> {
             continue;
         }
         let path = root.join("assets/scenes").join(format!("{name}.webp"));
-        let picture = std::fs::read(&path).with_context(|| path.display().to_string())?;
+        // One that is not made yet is a head without a picture, as in the apps.
+        let Ok(picture) = std::fs::read(&path) else {
+            continue;
+        };
         let picture = base64::engine::general_purpose::STANDARD.encode(picture);
         scenes.insert(
             name.to_string(),
@@ -317,12 +320,30 @@ mod tests {
         assert_eq!(data["frames"].as_array().unwrap().len(), 3 * 2 * 2);
     }
 
+    /// The apps show a head without a picture for a scene that has none, so
+    /// nothing else would say that one was forgotten.
+    #[test]
+    fn every_scene_has_a_picture() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/scenes");
+        let missing: Vec<String> = Scene::ALL
+            .iter()
+            .map(|scene| serde_json::to_value(scene).unwrap())
+            .map(|name| format!("{}.webp", name.as_str().unwrap()))
+            .filter(|name| !folder.join(name).is_file())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "assets/scenes has no {}",
+            missing.join(", ")
+        );
+    }
+
     #[test]
     fn the_page_has_the_scenes_of_its_cards_and_no_others() {
         let data = data(&gallery(&["weather_days_and_hours"]).page().unwrap());
         let scenes = data["scenes"].as_object().unwrap();
         let names: Vec<&str> = scenes.keys().map(String::as_str).collect();
-        assert_eq!(names, ["cloud", "night_cloud", "partly", "rain", "sun"]);
+        assert_eq!(names, ["cloud", "cloud_night", "partly", "rain", "sun"]);
         for picture in scenes.values() {
             assert!(picture.as_str().unwrap().starts_with("data:image/webp;"));
         }

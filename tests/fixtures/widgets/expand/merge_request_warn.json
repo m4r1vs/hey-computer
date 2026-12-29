@@ -1,0 +1,191 @@
+{
+  "about": "Two jobs failed that may.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 57,
+      "approvals": {
+        "by": [
+          "Lena Voss"
+        ],
+        "given": 1,
+        "needed": 1
+      },
+      "author": "Mira Falk",
+      "changesRequested": [],
+      "commits": 2,
+      "conflicts": false,
+      "created": "2027-01-06T08:00:00Z",
+      "files": 4,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 541,
+      "pipeline": {
+        "failed": [
+          {
+            "allowed": true,
+            "name": "fahrplan:lint-experimentell",
+            "url": "https://git.example.org/jobs/1"
+          },
+          {
+            "allowed": true,
+            "name": "bundle-size"
+          }
+        ],
+        "passed": 12,
+        "state": "success_with_warnings",
+        "total": 14
+      },
+      "removed": 12,
+      "repo": "nordlicht/fahrplan-app",
+      "source": "haltestellen-entfernung",
+      "state": "open",
+      "target": "main",
+      "threads_open": 0,
+      "title": "Haltestellen nach Entfernung sortieren",
+      "turn": "Mira Falk",
+      "url": "https://git.example.org/541"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !541"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Bereit zum Mergen",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Zwei Jobs mit Warnungen. Mira Falk kann mergen.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+57 −12",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "4",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "5 Stunden",
+                "title": "Offen seit",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+57 −12"
+          },
+          {
+            "label": "Dateien",
+            "value": "4"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Stunden",
+            "value": "5"
+          }
+        ],
+        "note": "Zwei Jobs mit Warnungen. Mira Falk kann mergen.",
+        "over": "Haltestellen nach Entfernung sortieren",
+        "over_note": "nordlicht/fahrplan-app !541",
+        "title": "Bereit zum Mergen",
+        "track": {
+          "into": "main",
+          "state": "now",
+          "stops": [
+            {
+              "label": "Pipeline",
+              "state": "warn",
+              "value": "2 Warnungen"
+            },
+            {
+              "label": "Freigaben",
+              "state": "done",
+              "value": "1 von 1"
+            },
+            {
+              "label": "Threads",
+              "state": "done",
+              "value": "alle geklärt"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "warning",
+            "subtitle": "Rot, darf aber fehlschlagen",
+            "title": "fahrplan:lint-experimentell",
+            "tone": "warn",
+            "type": "item",
+            "url": "https://git.example.org/jobs/1"
+          },
+          {
+            "icon": "warning",
+            "subtitle": "Rot, darf aber fehlschlagen",
+            "title": "bundle-size",
+            "tone": "warn",
+            "type": "item"
+          },
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Lena Voss",
+            "title": "Von Mira Falk",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "2 Commits",
+            "title": "haltestellen-entfernung",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/541"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Fasse zusammen, was Merge Request !541 (\"nordlicht/fahrplan-app\") ändert und worauf ich achten soll.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Zusammenfassen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Haltestellen nach Entfernung sortieren · nordlicht/fahrplan-app !541",
+    "title": "Merge Request !541"
+  }
+}

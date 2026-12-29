@@ -140,6 +140,7 @@ pub(crate) struct DaemonServices {
     pub(crate) oauth: Arc<crate::server::oauth::PendingOAuthStore>,
     pub(crate) ca: Arc<tokio::sync::OnceCell<Arc<crate::server::ca::PrivateCa>>>,
     pub(crate) card_memory: Arc<crate::card_actions::Memory>,
+    pub(crate) card_pictures: Arc<crate::card_pictures::Pictures>,
 }
 
 impl DaemonServices {
@@ -227,6 +228,15 @@ impl CallerTrust {
                 | store::DeviceRole::Cli => true,
                 store::DeviceRole::Web => false,
             },
+            Self::SandboxCaller { .. } => false,
+        }
+    }
+
+    /// Whether the caller may read what was said (`turn_get`), of any turn,
+    /// hidden ones too. A sandbox gets the answers to its own asks only.
+    pub(crate) fn may_read_turns(&self) -> bool {
+        match self {
+            Self::LocalUnix | Self::MtlsDevice(_) => true,
             Self::SandboxCaller { .. } => false,
         }
     }
@@ -597,6 +607,7 @@ async fn serve_until(
         oauth: Arc::new(crate::server::oauth::PendingOAuthStore::new()),
         ca: Arc::new(tokio::sync::OnceCell::new()),
         card_memory: Arc::default(),
+        card_pictures: Arc::default(),
     };
     let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::watch::channel(false);
     let server_task = if config.server.enabled {
@@ -2154,7 +2165,27 @@ async fn dispatch_request_inner(
                 };
             send_reply(&reply_tx, reply.clone()).await
         }
+        Request::WidgetPicture {
+            turn_id,
+            widget_id,
+            rev,
+            etag,
+        } => {
+            let wanted = crate::card_pictures::Wanted {
+                turn_id,
+                widget_id,
+                rev,
+                etag,
+            };
+            let reply = crate::card_pictures::serve(svc, wanted, &trust).await;
+            send_reply(&reply_tx, reply).await
+        }
         Request::TurnGet { id } => {
+            // The same question as for the pictures of its cards.
+            if !trust.may_read_turns() {
+                let message = "this caller may not read turns".to_string();
+                return send_reply(&reply_tx, Reply::Error { message }).await;
+            }
             let sd = svc.state_dir.clone();
             let reply = match tokio::task::spawn_blocking(move || {
                 let mut turn = store::get_turn(&sd, id)?;
@@ -5117,6 +5148,12 @@ mod tests {
         ] {
             assert_eq!(trust.can_be_a_person(), expected, "{trust:?}");
             assert_eq!(trust.may_use_cards(), expected, "{trust:?}");
+            // As `turn_get`, whose only refusal is that of the sandbox.
+            let reads = match trust {
+                CallerTrust::LocalUnix | CallerTrust::MtlsDevice(_) => true,
+                CallerTrust::SandboxCaller { .. } => false,
+            };
+            assert_eq!(trust.may_read_turns(), reads, "{trust:?}");
         }
     }
 

@@ -1,0 +1,152 @@
+{
+  "about": "A draft with conflicts and no ticket.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 1204,
+      "author": "Emre Aydın",
+      "commits": 6,
+      "conflicts": 3,
+      "created": "2026-12-18T09:00:00Z",
+      "draft": true,
+      "files": 42,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": "!533",
+      "pipeline": {
+        "state": "success"
+      },
+      "removed": 377,
+      "repo": "nordlicht/karten",
+      "reviewers": [],
+      "source": "kacheln-experiment",
+      "state": "open",
+      "target": "main",
+      "title": "Kartendaten kacheln statt am Stück laden",
+      "turn": "Emre Aydın",
+      "url": "https://git.example.org/533"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !533"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Noch ein Entwurf",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Konflikte mit main in drei Dateien. Emre Aydın ist dran.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+1.204 −377",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "42",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "19 Tagen",
+                "title": "Offen seit",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+1.204 −377"
+          },
+          {
+            "label": "Dateien",
+            "value": "42"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Tagen",
+            "value": "19"
+          }
+        ],
+        "note": "Konflikte mit main in drei Dateien. Emre Aydın ist dran.",
+        "over": "Kartendaten kacheln statt am Stück laden",
+        "over_note": "nordlicht/karten !533",
+        "title": "Noch ein Entwurf",
+        "track": {
+          "draft": true,
+          "into": "main",
+          "state": "open",
+          "stops": [
+            {
+              "label": "Pipeline",
+              "state": "done",
+              "value": "bestanden"
+            },
+            {
+              "label": "Konflikte",
+              "state": "bad",
+              "value": "3 Dateien"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Noch niemand zum Review eingeladen",
+            "title": "Von Emre Aydın",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "6 Commits",
+            "title": "kacheln-experiment",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/533"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Sieh dir die Konflikte von Merge Request !533 (\"nordlicht/karten\") an und schlag mir vor, wie ich sie löse.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Konflikte ansehen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Kartendaten kacheln statt am Stück laden · nordlicht/karten !533",
+    "title": "Merge Request !533"
+  }
+}

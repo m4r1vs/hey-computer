@@ -26,6 +26,12 @@ extension Icon {
         case .branch: "arrow.triangle.branch"
         case .memory: "brain"
         case .note: "note.text"
+        case .way: "figure.walk"
+        case .bike: "bicycle"
+        case .car: "car"
+        case .plane: "airplane"
+        case .again: "arrow.trianglehead.2.clockwise"
+        case .globe: "globe"
         }
     }
 }

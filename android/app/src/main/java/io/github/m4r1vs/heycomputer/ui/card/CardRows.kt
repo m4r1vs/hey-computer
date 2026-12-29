@@ -27,6 +27,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItemShapes
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Slider
@@ -58,6 +59,7 @@ import io.github.m4r1vs.heycomputer.ui.components.expands
 import io.github.m4r1vs.heycomputer.widget.Access
 import io.github.m4r1vs.heycomputer.widget.CardAction
 import io.github.m4r1vs.heycomputer.widget.CardBlock
+import io.github.m4r1vs.heycomputer.widget.CardIcon
 import io.github.m4r1vs.heycomputer.widget.CardNode
 import io.github.m4r1vs.heycomputer.widget.CardRow
 import io.github.m4r1vs.heycomputer.widget.CardState
@@ -213,7 +215,8 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
     val canTick = isTickable && card.canChange(item)
     val canOpen = item.url != null && card.accessTo(CardAction.Url(item.url!!)) == Access.READY
     val meta = if (item.portion == null) item.meta.orEmpty() else ""
-    val isMetaAtEnd = meta.isNotEmpty() && room.hasMetaAtEnd(meta)
+    val shownTitle = if (item.icon == CardIcon.BRANCH) breakable(row.title) else breakingAtHyphens(row.title)
+    val isMetaAtEnd = meta.isNotEmpty() && room.hasMetaAtEnd(meta) && hasRoomBeside(meta, shownTitle, room)
     val isMarked = isOn && card.state == CardState.LIVE && !place.isInRow
 
     val icon = item.icon?.image
@@ -287,18 +290,20 @@ private fun EntryRow(row: CardRow.Entry, place: Place) {
         }
     }
     val title = @Composable {
+        val around = ROW_PADDING + if (leading == null) 0f else LEADING_WIDTH
+        val style = LocalTextStyle.current.hyphenatedIn(shownTitle, room.inside(around))
         if (place.hasPortions) {
             PortionTitle(item, card.amountOf(item), LocalAmountWidth.current)
         } else if (isBesideTitle && (isMetaAtEnd || state != null)) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(row.title, Modifier.weight(1f).alignByBaseline())
+                Text(shownTitle, Modifier.weight(1f).alignByBaseline(), style = style)
                 Column(Modifier.alignByBaseline(), horizontalAlignment = Alignment.End) {
                     if (isMetaAtEnd) MetaText(meta)
                     if (state != null) StateText(state)
                 }
             }
         } else {
-            Text(row.title)
+            Text(shownTitle, style = style)
         }
     }
 

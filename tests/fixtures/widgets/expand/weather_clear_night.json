@@ -288,6 +288,7 @@
         ],
         "current": 0,
         "extra_label": "Böen in km/h",
+        "per": "hour",
         "points": [
           {
             "extra": "8",
@@ -462,7 +463,7 @@
               ],
               "over": "Lüneburg",
               "over_note": "Um 6 Uhr",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Erste Wolken"
             },
             "extra": "6",

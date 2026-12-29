@@ -176,6 +176,7 @@
         ],
         "current": 0,
         "extra_label": "Böen in km/h",
+        "per": "day",
         "points": [
           {
             "extra": "9",
@@ -274,7 +275,7 @@
               "note": "Tiefstwert 5°",
               "over": "Schwäbisch Gmünd-Unterbettringen",
               "over_note": "Montag, 9. November",
-              "scene": "cloud",
+              "scene": "gale",
               "title": "Stürmische Böen"
             },
             "extra": "78",

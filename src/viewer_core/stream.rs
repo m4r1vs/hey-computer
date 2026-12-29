@@ -7,9 +7,9 @@
 //! ~20 Hz with a per-stream [`AnswerRenderer`] and deliver UI events to a
 //! UI-toolkit-agnostic callback sink (`Arc<dyn Fn(...) + Send + Sync>`).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::Speak as SpeakConfig;
 use crate::ipc;
 use crate::protocol::{
-    ActiveThreadSummary, InboxMessage, InputSource, PendingQuestion, Reply, Request, StatusNote,
-    Taken, ThreadRunState, TurnWidget, WidgetActionOutcome, WidgetActionRefusal, WidgetSpec,
+    ActiveThreadSummary, Base64Data, InboxMessage, InputSource, PendingQuestion, Reply, Request,
+    StatusNote, Taken, ThreadRunState, TurnWidget, WidgetActionOutcome, WidgetActionRefusal,
+    WidgetPictureOutcome, WidgetSpec,
 };
 use crate::transport::{self, Transport, TransportStream};
 use crate::viewer_core::loader::load_activated_day_plan_dates;
@@ -190,6 +191,133 @@ pub fn send_rpc_blocking(transport: &Transport, request: &Request) -> Result<Rep
     let t = transport.clone();
     let req = request.clone();
     rt.block_on(async move { t.request(&req).await })
+}
+
+/// A picture of the owner's vault that a card shows, by the card.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CardPictureRequest {
+    #[serde(alias = "turnId")]
+    pub turn_id: u64,
+    #[serde(alias = "widgetId")]
+    pub widget_id: String,
+    pub rev: String,
+    /// Of the picture that the app has already.
+    #[serde(default)]
+    pub etag: Option<String>,
+}
+
+/// What the app gets for it. Without a picture there is only the outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardPicture {
+    pub outcome: WidgetPictureOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<Base64Data>,
+}
+
+/// A photo is up to 14 MB, and the line behind the socket of a workstation can
+/// be a slow one. The request has a connection of its own and holds up nothing.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub async fn card_picture(
+    transport: &Transport,
+    wanted: CardPictureRequest,
+) -> Result<CardPicture> {
+    let request = Request::WidgetPicture {
+        turn_id: wanted.turn_id,
+        widget_id: wanted.widget_id,
+        rev: wanted.rev,
+        etag: wanted.etag,
+    };
+    let reply = match transport {
+        Transport::LocalSocket(_) | Transport::NodeProxySocket(_) => {
+            let mut stream = transport.send(&request).await?;
+            stream.next(Some(PICTURE_TIMEOUT)).await?
+        }
+        // Its limit is longer still.
+        Transport::Remote(_) => transport.request(&request).await?,
+    };
+    match reply {
+        Reply::WidgetPicture {
+            outcome,
+            etag,
+            mime,
+            data_base64,
+        } => Ok(CardPicture {
+            outcome,
+            etag,
+            mime,
+            data_base64,
+        }),
+        Reply::Error { message } => bail!("{message}"),
+        other => bail!("unexpected reply: {}", other.kind_name()),
+    }
+}
+
+/// The pictures that this app had last. Each is asked for again when it is
+/// shown again, as another photo can have taken the place of the file, but only
+/// one that has changed is sent again.
+#[derive(Default)]
+pub struct CardPictures(Mutex<VecDeque<(CardPictureRequest, PictureSlot)>>);
+
+/// Locked while its picture is asked for, so that a card that is there twice
+/// waits for the first answer and does not get the whole file again.
+type PictureSlot = Arc<tokio::sync::Mutex<Option<KeptPicture>>>;
+
+#[derive(Clone)]
+struct KeptPicture {
+    etag: Option<String>,
+    mime: String,
+    bytes: Arc<[u8]>,
+}
+
+impl CardPictures {
+    /// One can be 14 MB.
+    const KEPT: usize = 6;
+
+    /// The type and the bytes of [`card_picture`].
+    pub async fn get(
+        &self,
+        transport: &Transport,
+        mut wanted: CardPictureRequest,
+    ) -> Result<(String, Arc<[u8]>)> {
+        wanted.etag = None;
+        let slot = self.slot(&wanted);
+        let mut kept = slot.lock().await;
+        wanted.etag = kept.as_ref().and_then(|kept| kept.etag.clone());
+        let sent = card_picture(transport, wanted).await?;
+        let picture = match (sent.outcome, sent.mime, sent.data_base64, kept.as_ref()) {
+            (WidgetPictureOutcome::Sent, Some(mime), Some(data), _) => KeptPicture {
+                etag: sent.etag,
+                mime,
+                bytes: crate::browser::base64_decode(&data.0)?.into(),
+            },
+            (WidgetPictureOutcome::Unchanged, _, _, Some(kept)) => kept.clone(),
+            _ => bail!("the card has no picture"),
+        };
+        *kept = Some(picture.clone());
+        Ok((picture.mime, picture.bytes))
+    }
+
+    /// The place of `wanted`, which is then the last one to go.
+    fn slot(&self, wanted: &CardPictureRequest) -> PictureSlot {
+        let mut slots = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let slot = slots
+            .iter()
+            .position(|(of, _)| of == wanted)
+            .and_then(|at| slots.remove(at))
+            .map(|(_, slot)| slot)
+            .unwrap_or_default();
+        slots.push_back((wanted.clone(), Arc::clone(&slot)));
+        if slots.len() > Self::KEPT {
+            slots.pop_front();
+        }
+        slot
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1283,6 +1411,171 @@ mod tests {
         let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         (request, reply)
+    }
+
+    /// Longer than the few seconds that other requests have.
+    #[test]
+    fn a_photo_may_take_its_time() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!("hc-slow-photo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let _ = std::fs::remove_file(&socket);
+        let picture = viewer_runtime().unwrap().block_on(async {
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                stream.read_line(&mut String::new()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5500)).await;
+                let reply = r#"{"type":"widget_picture","outcome":"sent","etag":"e","mime":"image/png","data_base64":"AQID"}"#;
+                stream.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            });
+            let wanted = CardPictureRequest {
+                turn_id: 7,
+                widget_id: "recipe".to_string(),
+                rev: "9f2c".to_string(),
+                etag: None,
+            };
+            let transport = Transport::NodeProxySocket(socket);
+            // As the viewer does it.
+            tokio::spawn(async move { CardPictures::default().get(&transport, wanted).await })
+                .await
+                .unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (mime, bytes) = picture.unwrap();
+        assert_eq!((mime.as_str(), &bytes[..]), ("image/png", &[1, 2, 3][..]));
+    }
+
+    #[test]
+    fn a_photo_is_sent_again_only_when_it_has_changed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!("hc-same-photo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let _ = std::fs::remove_file(&socket);
+        let sent = |etag: &str, data: &str| {
+            format!(
+                r#"{{"type":"widget_picture","outcome":"sent","etag":"{etag}","mime":"image/png","data_base64":"{data}"}}"#
+            )
+        };
+        let outcome = |name: &str| format!(r#"{{"type":"widget_picture","outcome":"{name}"}}"#);
+        let replies = [
+            sent("a", "AQID"),
+            outcome("unchanged"),
+            sent("b", "BAUG"),
+            outcome("missing"),
+            outcome("unchanged"),
+        ];
+        let (asked, shown) = viewer_runtime().unwrap().block_on(async {
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                for reply in replies {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    asked.push(request["etag"].as_str().map(str::to_string));
+                    stream
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                asked
+            });
+            let transport = Transport::NodeProxySocket(socket);
+            let pictures = CardPictures::default();
+            let mut shown = Vec::new();
+            for _ in 0..5 {
+                let wanted = CardPictureRequest {
+                    turn_id: 7,
+                    widget_id: "recipe".to_string(),
+                    rev: "9f2c".to_string(),
+                    etag: None,
+                };
+                let picture = pictures.get(&transport, wanted).await;
+                shown.push(picture.ok().map(|(_, bytes)| bytes.to_vec()));
+            }
+            (daemon.await.unwrap(), shown)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        let [a, b] = ["a", "b"].map(|etag| Some(etag.to_string()));
+        assert_eq!(asked, [None, a.clone(), a, b.clone(), b]);
+        let [first, second] = [Some(vec![1, 2, 3]), Some(vec![4, 5, 6])];
+        assert_eq!(shown, [first.clone(), first, second.clone(), None, second]);
+    }
+
+    /// The same card can be there twice, in the conversation and in an answer.
+    #[test]
+    fn a_photo_that_is_on_its_way_is_not_sent_twice() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = std::env::temp_dir().join(format!("hc-one-photo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let _ = std::fs::remove_file(&socket);
+        let (asked, shown) = viewer_runtime().unwrap().block_on(async {
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                for reply in [
+                    r#"{"type":"widget_picture","outcome":"sent","etag":"e","mime":"image/png","data_base64":"AQID"}"#,
+                    r#"{"type":"widget_picture","outcome":"unchanged"}"#,
+                ] {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    asked.push(request["etag"].as_str().map(str::to_string));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let reply = format!("{reply}\n");
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+                asked
+            });
+            let transport = Transport::NodeProxySocket(socket);
+            let pictures = CardPictures::default();
+            let wanted = CardPictureRequest {
+                turn_id: 7,
+                widget_id: "recipe".to_string(),
+                rev: "9f2c".to_string(),
+                etag: None,
+            };
+            let shown = tokio::join!(
+                pictures.get(&transport, wanted.clone()),
+                pictures.get(&transport, wanted)
+            );
+            (daemon.await.unwrap(), shown)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(asked, [None, Some("e".to_string())]);
+        assert_eq!(shown.0.unwrap(), shown.1.unwrap());
+    }
+
+    #[test]
+    fn only_the_last_photos_are_kept() {
+        let pictures = CardPictures::default();
+        let slot = |turn_id| {
+            pictures.slot(&CardPictureRequest {
+                turn_id,
+                widget_id: "recipe".to_string(),
+                rev: "9f2c".to_string(),
+                etag: None,
+            })
+        };
+        let last = CardPictures::KEPT as u64;
+        let first: Vec<_> = (0..last).map(slot).collect();
+        // The first one is shown again, so the second is the oldest.
+        slot(0);
+        slot(last);
+        assert!(Arc::ptr_eq(&slot(0), &first[0]));
+        assert!(!Arc::ptr_eq(&slot(1), &first[1]));
     }
 
     fn done() -> Reply {

@@ -1,0 +1,672 @@
+{
+  "about": "Whole days from Wednesday on, and a night train that stands in two days.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "calendar": "work",
+          "end": "2027-02-01T09:15",
+          "start": "2027-02-01T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-02-01T14:30",
+          "matters": true,
+          "short": "Übergabe",
+          "start": "2027-02-01T13:00",
+          "title": "Übergabe an Mila"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-02-02T09:15",
+          "start": "2027-02-02T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-02-02T12:00",
+          "start": "2027-02-02T10:00",
+          "title": "Planung Februar"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-02-03T09:00",
+          "start": "2027-02-03T08:15",
+          "title": "Zahnarzt"
+        },
+        {
+          "busy": true,
+          "calendar": "personal",
+          "end": "2027-02-08",
+          "matters": true,
+          "place": "Gasthof Sonnleitner",
+          "start": "2027-02-03",
+          "title": "Skitouren im Lesachtal"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-02-04T07:35",
+          "journey": true,
+          "matters": true,
+          "place": "Gleis 14",
+          "short": "Nachtzug",
+          "start": "2027-02-03T20:40",
+          "title": "Nachtzug nach Villach"
+        }
+      ],
+      "lang": "de",
+      "text": "Drei Tage, dann in die Berge",
+      "week": "2027-02-01",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Kalenderwoche 5"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "5 · Drei Tage, dann in die Berge",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "7 Termine, 4 h Arbeit",
+            "type": "text"
+          }
+        ],
+        "figure": "5",
+        "hours": {
+          "from": 360,
+          "panes": [
+            {
+              "first": 2,
+              "last": 6,
+              "look": "clear",
+              "title": "Skitouren im Lesachtal"
+            }
+          ],
+          "rows": [
+            {
+              "label": "Mo",
+              "note": "1",
+              "spans": [
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "from": 780,
+                  "look": "solid",
+                  "title": "Übergabe",
+                  "to": 870
+                }
+              ]
+            },
+            {
+              "label": "Di",
+              "note": "2",
+              "spans": [
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "from": 600,
+                  "look": "solid",
+                  "to": 720
+                }
+              ]
+            },
+            {
+              "label": "Mi",
+              "note": "3",
+              "spans": [
+                {
+                  "from": 495,
+                  "look": "clear",
+                  "to": 540
+                },
+                {
+                  "from": 1240,
+                  "look": "clear",
+                  "title": "Nachtzug",
+                  "to": 1895
+                }
+              ]
+            },
+            {
+              "label": "Do",
+              "note": "4",
+              "spans": [
+                {
+                  "from": -200,
+                  "look": "clear",
+                  "to": 455
+                }
+              ]
+            },
+            {
+              "label": "Fr",
+              "note": "5",
+              "spans": []
+            },
+            {
+              "label": "Sa",
+              "note": "6",
+              "spans": []
+            },
+            {
+              "label": "So",
+              "note": "7",
+              "spans": []
+            }
+          ],
+          "ticks": [
+            {
+              "at": 360,
+              "text": "6"
+            },
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            },
+            {
+              "at": 1380,
+              "text": "23"
+            },
+            {
+              "at": 1440,
+              "text": "0"
+            }
+          ],
+          "to": 1440
+        },
+        "note": "7 Termine, 4 h Arbeit",
+        "over": "Kalenderwoche",
+        "over_note": "1. bis 7. Februar 2027",
+        "title": "Drei Tage, dann in die Berge",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "text": "Das Wichtigste",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "Mo 13:00, 1 h 30",
+                "title": "Übergabe an Mila",
+                "type": "item"
+              },
+              {
+                "meta": "Mi–So",
+                "subtitle": "Gasthof Sonnleitner",
+                "title": "Skitouren im Lesachtal",
+                "type": "item"
+              },
+              {
+                "meta": "Mi 20:40, 10 h 55",
+                "subtitle": "Gleis 14",
+                "title": "Nachtzug nach Villach",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 7,
+        "pages": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "title": "3 h 45 frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "13:00–14:30",
+                            "title": "Übergabe an Mila",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      },
+                      {
+                        "look": "free",
+                        "title": "3 h 45 frei"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Übergabe an Mila",
+                        "when": "13:00",
+                        "when_note": "14:30"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Montag, 1. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "title": "45 min frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "10:00–12:00",
+                            "title": "Planung Februar",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      },
+                      {
+                        "look": "free",
+                        "title": "45 min frei"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Planung Februar",
+                        "when": "10:00",
+                        "when_note": "12:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Dienstag, 2. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "ganztägig, Tag 1 von 5",
+                            "subtitle": "Gasthof Sonnleitner",
+                            "title": "Skitouren im Lesachtal",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "8:15–9:00",
+                            "title": "Zahnarzt",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "20:40 → 7:35",
+                            "subtitle": "Gleis 14",
+                            "title": "Nachtzug nach Villach",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "subtitle": "Gasthof Sonnleitner",
+                        "title": "Skitouren im Lesachtal",
+                        "when": "ganztägig",
+                        "when_note": "Tag 1 von 5"
+                      },
+                      {
+                        "look": "clear",
+                        "title": "Zahnarzt",
+                        "when": "8:15",
+                        "when_note": "9:00"
+                      },
+                      {
+                        "journey": true,
+                        "look": "clear",
+                        "subtitle": "Gleis 14",
+                        "title": "Nachtzug nach Villach",
+                        "when": "20:40",
+                        "when_note": "→ 7:35"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Mittwoch, 3. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "ganztägig, Tag 2 von 5",
+                            "subtitle": "Gasthof Sonnleitner",
+                            "title": "Skitouren im Lesachtal",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "bis 7:35",
+                            "subtitle": "Gleis 14",
+                            "title": "Nachtzug nach Villach",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "subtitle": "Gasthof Sonnleitner",
+                        "title": "Skitouren im Lesachtal",
+                        "when": "ganztägig",
+                        "when_note": "Tag 2 von 5"
+                      },
+                      {
+                        "journey": true,
+                        "look": "clear",
+                        "subtitle": "Gleis 14",
+                        "title": "Nachtzug nach Villach",
+                        "when": "bis 7:35"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Donnerstag, 4. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "ganztägig, Tag 3 von 5",
+                            "subtitle": "Gasthof Sonnleitner",
+                            "title": "Skitouren im Lesachtal",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "subtitle": "Gasthof Sonnleitner",
+                        "title": "Skitouren im Lesachtal",
+                        "when": "ganztägig",
+                        "when_note": "Tag 3 von 5"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Freitag, 5. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "ganztägig, Tag 4 von 5",
+                            "subtitle": "Gasthof Sonnleitner",
+                            "title": "Skitouren im Lesachtal",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "subtitle": "Gasthof Sonnleitner",
+                        "title": "Skitouren im Lesachtal",
+                        "when": "ganztägig",
+                        "when_note": "Tag 4 von 5"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Samstag, 6. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "ganztägig, Tag 5 von 5",
+                            "subtitle": "Gasthof Sonnleitner",
+                            "title": "Skitouren im Lesachtal",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "subtitle": "Gasthof Sonnleitner",
+                        "title": "Skitouren im Lesachtal",
+                        "when": "ganztägig",
+                        "when_note": "Tag 5 von 5"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Sonntag, 7. Februar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "Mo 13:00, 1 h 30",
+                            "title": "Übergabe an Mila",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Mi–So",
+                            "subtitle": "Gasthof Sonnleitner",
+                            "title": "Skitouren im Lesachtal",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Mi 20:40, 10 h 55",
+                            "subtitle": "Gleis 14",
+                            "title": "Nachtzug nach Villach",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Übergabe an Mila",
+                        "when": "Mo 13:00",
+                        "when_note": "1 h 30"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Gasthof Sonnleitner",
+                        "title": "Skitouren im Lesachtal",
+                        "when": "Mi–So"
+                      },
+                      {
+                        "journey": true,
+                        "look": "clear",
+                        "subtitle": "Gleis 14",
+                        "title": "Nachtzug nach Villach",
+                        "when": "Mi 20:40",
+                        "when_note": "10 h 55"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Das Wichtigste",
+                "type": "section"
+              }
+            ]
+          }
+        ],
+        "type": "pages"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Kalenderwoche · 1. bis 7. Februar 2027",
+    "title": "Kalenderwoche 5"
+  }
+}

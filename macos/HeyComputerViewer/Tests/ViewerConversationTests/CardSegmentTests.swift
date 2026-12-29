@@ -56,6 +56,39 @@ final class CardSegmentTests: XCTestCase {
         XCTAssertFalse(isSuperseded(1, 1))
     }
 
+    /// It is asked for by the turn, and only once there is one that the daemon knows.
+    func testAPhotoOfTheDaemonIsAskedForByTheCard() async throws {
+        var asked: [[String: AnyCodable]] = []
+        context.command = { name, fields in
+            XCTAssertEqual(name, "card_picture")
+            asked.append(fields)
+            return ["outcome": "missing"]
+        }
+        func recipe(rev: String?) -> WidgetSpec {
+            WidgetSpec(id: "a soup", kind: "recipe", title: "a", view: [
+                "title": "a", "state": "active", "children": [["type": "cover", "stored": true, "title": "Pumpkin soup", "alt": "Pumpkin soup"]],
+            ], rev: rev)
+        }
+        let window = NSWindow(contentRect: NSRect(x: -30_000, y: -30_000, width: 720, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for (rev, turn) in [(nil, 7), ("r", nil), ("r", 7)] as [(String?, UInt64?)] {
+            let segment = CardSegment(key: CardKey(turn: .local("a"), card: "a soup"), context: context)
+            segment.frame = NSRect(x: 0, y: 0, width: 720, height: 600)
+            window.contentView?.addSubview(segment)
+            let shown = ConversationTurn(key: 0, turn: ViewerTurn(id: "0", turnId: turn, widgets: [recipe(rev: rev)]))
+            segment.show(recipe(rev: rev), in: shown, of: ConversationState(), isAnswering: false)
+            for _ in 0..<100 where asked.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(asked.isEmpty, rev == nil || turn == nil)
+        }
+        XCTAssertEqual(asked, [["turnId": .uint(7), "widgetId": "a soup", "rev": "r"]])
+        // Another card's photo, by an address that a tree has made up.
+        let other = try XCTUnwrap(URL(string: "stored:/8/r/a%20soup"))
+        let image = await context.stored(other, of: recipe(rev: "r"), turn: 7)
+        XCTAssertNil(image)
+        XCTAssertEqual(asked.count, 1)
+    }
+
     func testEachActionGoesWhereItBelongs() async {
         func perform(_ action: CardAction, _ widget: WidgetSpec, turn: UInt64? = 7) async -> CardOutcome {
             await context.perform(CardRequest(control: "x", action: action, values: [:], rev: widget.rev), on: widget, turn: turn)

@@ -8,6 +8,7 @@ import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.HttpClientProvider
+import io.github.m4r1vs.heycomputer.net.WidgetPictures
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.widget.CardActionException
 import io.github.m4r1vs.heycomputer.widget.CardCall
@@ -173,6 +174,7 @@ class HeyComputerRepository(
     private val httpClientProvider: HttpClientProvider,
     private val enrollmentApi: EnrollmentApi,
     private val wsClient: HeyComputerWsClient,
+    private val widgetPictures: WidgetPictures = WidgetPictures(),
     private val deviceModel: String = "Android",
     private val nowMs: () -> Long = System::currentTimeMillis,
     /** What was known of the server is forgotten, because there is another one now or none. */
@@ -794,6 +796,25 @@ class HeyComputerRepository(
         Result.failure(
             IOException("$apiUrl did not confirm the enrollment ($message). The token is used up; create a new one."),
         )
+
+    /** Null if there was no answer. */
+    suspend fun cardPicture(request: Request.WidgetPicture): Reply.WidgetPicture? {
+        val before = store.state.value
+        cardPicture(request, before)?.let { return it }
+        // A new certificate ends whatever is on its way with the old one.
+        val now = store.state.value
+        val isRenewed = now.activeKeyAlias != before.activeKeyAlias && now.apiBaseUrl == before.apiBaseUrl
+        return if (isRenewed) cardPicture(request, now) else null
+    }
+
+    private suspend fun cardPicture(request: Request.WidgetPicture, state: EnrollmentState): Reply.WidgetPicture? {
+        if (!state.isEnrolled) return null
+        return widgetPictures.ask(
+            state.apiBaseUrl,
+            client = { httpClientProvider.mtlsClientFor(state.activeKeyAlias, state.certPem) },
+            request,
+        )
+    }
 
     override suspend fun verifyConnection(): Result<DeviceRecord> {
         val state = store.state.value

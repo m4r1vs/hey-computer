@@ -160,11 +160,15 @@ class CardCourseTest {
     }
 
     @Test
-    fun aChosenPointIsRestoredOnlyIntoItsOwnCard() {
-        val chosen = ChosenPoint(1, 0)
-        assertEquals(chosen, chosenPointOf(chosen.saved(card), card.copy(title = "Wetter")))
-        assertNull(chosenPointOf(chosen.saved(card), card.copy(children = card.children.take(2))))
-        assertNull(chosenPointOf(listOf(1, 0), card))
+    fun aChosenPointIsFoundInTheNextVersionOfItsCard() {
+        val chosen = ChosenPoint(0, 1)
+        val pick = chosen.picked(courses)!!
+        assertEquals(chosen, pick.pointIn(courses))
+        val course = courses.first()
+        assertEquals("an hour later", ChosenPoint(0, 0), pick.pointIn(listOf(course.copy(points = course.points.drop(1)))))
+        assertNull("it is over", pick.pointIn(listOf(course.copy(points = course.points.drop(2)))))
+        assertNull("nothing to show", pick.pointIn(listOf(course.copy(points = course.points.map { it.copy(cover = null) }))))
+        assertNull(pick.pointIn(emptyList()))
     }
 
     @Test

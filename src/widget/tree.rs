@@ -232,11 +232,11 @@ pub enum Node {
     },
     /// The head of a card: a picture with a few words, and figures below it.
     /// If it is the first child, a host does not draw the card's own `title`
-    /// and `subtitle`. Only the built-in kinds make it, and the three below.
+    /// and `subtitle`. Only the built-in kinds make it, and those below.
     ///
-    /// `children` of this one, of `course` and of `stepper` say the same with
-    /// older elements, for a host that does not know these. One that does
-    /// leaves them out: see [`Node::fallback`].
+    /// `children` of this one, of `course`, `stepper`, `agenda`, `people` and
+    /// `pages` say the same with older elements, for a host that does not know
+    /// these. One that does leaves them out: see [`Node::fallback`].
     Cover {
         #[serde(flatten)]
         cover: Cover,
@@ -255,6 +255,9 @@ pub enum Node {
     /// only one of the two shows that number alone. Otherwise they are a line
     /// through `high`, with a gap where it is missing.
     Course {
+        /// Whether a point is a day or an hour.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        per: Option<Per>,
         /// What the bars are, with their unit. There if a point has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         amount_label: Option<String>,
@@ -294,6 +297,45 @@ pub enum Node {
         )]
         children: Vec<Node>,
     },
+    /// What is planned, in the order of the day, with the free time and the
+    /// ways between.
+    Agenda {
+        entries: Vec<Entry>,
+        #[serde(
+            default,
+            deserialize_with = "children",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        children: Vec<Node>,
+    },
+    /// Who is there, in groups by what they answered.
+    People {
+        groups: Vec<PeopleGroup>,
+        #[serde(
+            default,
+            deserialize_with = "children",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        children: Vec<Node>,
+    },
+    /// One of `pages` is shown. The page at `n` belongs to the row at `n` of
+    /// the `hours` in the card's cover, and is shown while that row is chosen.
+    /// Until then it is the one at `current`, which may be one after those of
+    /// the rows: it belongs to none of them.
+    ///
+    /// Which one is chosen is never sent. Its `children` say what the page at
+    /// `current` says.
+    Pages {
+        #[serde(default)]
+        current: u32,
+        pages: Vec<Page>,
+        #[serde(
+            default,
+            deserialize_with = "children",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        children: Vec<Node>,
+    },
     /// An element this program does not know, or could not read. A host draws
     /// its children. Never made here, so not in the schema either.
     #[serde(untagged)]
@@ -313,7 +355,10 @@ impl Node {
         match self {
             Node::Cover { children, .. }
             | Node::Course { children, .. }
-            | Node::Stepper { children, .. } => children,
+            | Node::Stepper { children, .. }
+            | Node::Agenda { children, .. }
+            | Node::People { children, .. }
+            | Node::Pages { children, .. } => children,
             _ => &[],
         }
     }
@@ -344,11 +389,27 @@ impl Node {
             | Node::Field { .. }
             | Node::Cover { .. }
             | Node::Course { .. }
-            | Node::Stepper { .. } => &[],
+            | Node::Stepper { .. }
+            | Node::Agenda { .. }
+            | Node::People { .. }
+            | Node::Pages { .. } => &[],
         }
     }
 
-    pub(super) fn children_mut(&mut self) -> Option<&mut Vec<Node>> {
+    /// Every element that stands in this one: its children, or the buttons of
+    /// an agenda, or what is on the pages, on all of them.
+    pub fn within(&self) -> Vec<&Node> {
+        match self {
+            Node::Agenda { entries, .. } => entries
+                .iter()
+                .filter_map(|entry| entry.button.as_ref())
+                .collect(),
+            Node::Pages { pages, .. } => pages.iter().flat_map(|page| &page.children).collect(),
+            _ => self.children().iter().collect(),
+        }
+    }
+
+    fn within_mut(&mut self) -> Vec<&mut Node> {
         match self {
             Node::Section { children, .. }
             | Node::Row { children }
@@ -358,7 +419,15 @@ impl Node {
             | Node::Item { children, .. }
             | Node::Disclosure { children, .. }
             | Node::Choice { children, .. }
-            | Node::Unknown { children } => Some(children),
+            | Node::Unknown { children } => children.iter_mut().collect(),
+            Node::Agenda { entries, .. } => entries
+                .iter_mut()
+                .filter_map(|entry| entry.button.as_mut())
+                .collect(),
+            Node::Pages { pages, .. } => pages
+                .iter_mut()
+                .flat_map(|page| &mut page.children)
+                .collect(),
             Node::Text { .. }
             | Node::Badge { .. }
             | Node::Code { .. }
@@ -374,7 +443,8 @@ impl Node {
             | Node::Field { .. }
             | Node::Cover { .. }
             | Node::Course { .. }
-            | Node::Stepper { .. } => None,
+            | Node::Stepper { .. }
+            | Node::People { .. } => Vec::new(),
         }
     }
 
@@ -434,39 +504,38 @@ impl Node {
 impl Card {
     /// Every element below the card, parents before their children.
     pub fn walk(&self, visit: &mut impl FnMut(&Node)) {
-        fn go(nodes: &[Node], visit: &mut impl FnMut(&Node)) {
-            for node in nodes {
-                visit(node);
-                go(node.children(), visit);
+        fn go(node: &Node, visit: &mut impl FnMut(&Node)) {
+            visit(node);
+            for node in node.within() {
+                go(node, visit);
             }
         }
-        go(&self.children, visit);
+        for node in &self.children {
+            go(node, visit);
+        }
     }
 
     pub(super) fn walk_mut(&mut self, visit: &mut impl FnMut(&mut Node)) {
-        fn go(nodes: &mut [Node], visit: &mut impl FnMut(&mut Node)) {
-            for node in nodes {
-                visit(node);
-                if let Some(children) = node.children_mut() {
-                    go(children, visit);
-                }
+        fn go(node: &mut Node, visit: &mut impl FnMut(&mut Node)) {
+            visit(node);
+            for node in node.within_mut() {
+                go(node, visit);
             }
         }
-        go(&mut self.children, visit);
+        for node in &mut self.children {
+            go(node, visit);
+        }
     }
 
     /// The control with this name.
     pub fn control(&self, name: &str) -> Option<&Node> {
-        fn go<'a>(nodes: &'a [Node], name: &str) -> Option<&'a Node> {
-            nodes.iter().find_map(|node| {
-                if node.name() == Some(name) {
-                    Some(node)
-                } else {
-                    go(node.children(), name)
-                }
-            })
+        fn go<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+            if node.name() == Some(name) {
+                return Some(node);
+            }
+            node.within().into_iter().find_map(|node| go(node, name))
         }
-        go(&self.children, name)
+        self.children.iter().find_map(|node| go(node, name))
     }
 }
 
@@ -479,7 +548,12 @@ pub struct Cover {
     pub scene: Option<Scene>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// What the picture of `url` shows.
+    /// The picture is a file of the owner's vault, and there is no `url` then.
+    /// `widget_picture` with the turn and the id of the card brings it. The
+    /// file may be gone: such a card is drawn as one without a picture.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stored: bool,
+    /// What the picture shows.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alt: String,
     /// Small and first: where, or what sort of thing.
@@ -495,9 +569,276 @@ pub struct Cover {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Drawn in the place of a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
+    /// Drawn over the picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<Hours>,
     /// Below the picture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub figures: Vec<Figure>,
+}
+
+/// How far something has come: a line through its stops. If it goes `into`
+/// another line, it leaves that one at its beginning and comes back to it at
+/// its end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Track {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+    #[serde(default)]
+    pub state: TrackState,
+    /// Not meant to arrive yet.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft: bool,
+    #[serde(default)]
+    pub stops: Vec<Stop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stop {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub state: StopState,
+}
+
+/// The end of a track. An unknown word reads as `open`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackState {
+    /// Nothing is in the way any more.
+    Now,
+    /// It has arrived.
+    Done,
+    /// It never will.
+    Bad,
+    #[default]
+    #[serde(other)]
+    Open,
+}
+
+/// An unknown word reads as `plain`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopState {
+    Done,
+    /// Passed, with warnings.
+    Warn,
+    /// What it waits for.
+    Now,
+    /// Still to come.
+    Open,
+    /// In the way.
+    Bad,
+    /// Nothing to pass, only a place on the way.
+    #[default]
+    #[serde(other)]
+    Plain,
+}
+
+/// Time from left to right in the light of its hours, and what is planned in
+/// it. Every number is in minutes from the midnight that a row begins with, and
+/// may be below 0 or above 1440: a row shows what of it is between `from` and
+/// `to`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Hours {
+    pub from: i32,
+    pub to: i32,
+    /// When the data was read, on the row that is `today`, or the only one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ticks: Vec<Tick>,
+    /// One for a day, seven for a week.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<HoursRow>,
+    /// What takes whole rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<Pane>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Tick {
+    pub at: i32,
+    pub text: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HoursRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub today: bool,
+    /// Beside what is planned: a birthday takes no time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside: Option<String>,
+    #[serde(default)]
+    pub spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Span {
+    pub from: i32,
+    pub to: i32,
+    /// Those at one time stand above each other: which of `lanes` it is in.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lane: u32,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub lanes: u32,
+    #[serde(default)]
+    pub look: Look,
+    /// Shown where there is room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Nobody knows when it ends, and `to` is only a place to stop drawing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open: bool,
+    /// Over already, or not what the card is about.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub faint: bool,
+}
+
+impl Default for Span {
+    fn default() -> Self {
+        Span {
+            from: 0,
+            to: 0,
+            lane: 0,
+            lanes: 1,
+            look: Look::default(),
+            title: None,
+            open: false,
+            faint: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Pane {
+    /// The first and the last of the rows it takes.
+    pub first: u32,
+    pub last: u32,
+    pub title: String,
+    #[serde(default)]
+    pub look: Look,
+    /// Not if it began before the first row.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub begins: bool,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub ends: bool,
+}
+
+/// Whose time it is, without a color. An unknown word reads as `solid`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    /// Private.
+    Clear,
+    /// Getting there.
+    Way,
+    /// Nothing is planned.
+    Free,
+    /// Work.
+    #[default]
+    #[serde(other)]
+    Solid,
+}
+
+/// One row of an `agenda`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// Below `when`: the end, or how long it takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_note: Option<String>,
+    #[serde(default)]
+    pub look: Look,
+    /// 1 if it begins while one above it is not over.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lane: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub faint: bool,
+    /// Is a journey itself: a flight, a night train.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub journey: bool,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<EntryNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// A `button` like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<Node>,
+}
+
+/// What it is in the way of, that it is cancelled, the time elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EntryNote {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Icon>,
+    #[serde(default, skip_serializing_if = "Tone::is_neutral")]
+    pub tone: Tone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PeopleGroup {
+    /// With how many there are.
+    pub label: String,
+    #[serde(default)]
+    pub answer: Answer,
+    pub people: Vec<Person>,
+    /// How many are not among `people`, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Person {
+    pub name: String,
+    /// Drawn in the place of a picture. No card has pictures of people.
+    pub initials: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// An unknown word reads as `open`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Yes,
+    Maybe,
+    No,
+    #[default]
+    #[serde(other)]
+    Open,
+}
+
+/// One of the `pages`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Page {
+    #[serde(default, deserialize_with = "children")]
+    pub children: Vec<Node>,
+}
+
+/// What a point of a `course` is. `none` is what an unknown word reads as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Per {
+    Day,
+    Hour,
+    #[serde(other)]
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -549,27 +890,27 @@ pub struct Portion {
 }
 
 /// The pictures of `assets/scenes`, by the names of their files. `none` is
-/// what an unknown name decodes to: a head without a picture.
+/// what an unknown name decodes to: a head without a picture, which is also
+/// what a card has that no picture belongs to. None is there only to fill it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Scene {
     Sun,
     Partly,
-    Cloud,
     Fog,
     Rain,
     Storm,
     Snow,
     Dusk,
     Night,
-    NightCloud,
-    NightRain,
-    Citrus,
-    Berry,
-    Herb,
-    Grain,
-    Cocoa,
-    Sea,
+    Drizzle,
+    Gale,
+    FogNight,
+    SnowSun,
+    SnowNight,
+    Cloud,
+    CloudNight,
+    RainNight,
     #[serde(other)]
     None,
 }
@@ -579,21 +920,20 @@ impl Scene {
     pub const ALL: &'static [Scene] = &[
         Scene::Sun,
         Scene::Partly,
-        Scene::Cloud,
         Scene::Fog,
         Scene::Rain,
         Scene::Storm,
         Scene::Snow,
         Scene::Dusk,
         Scene::Night,
-        Scene::NightCloud,
-        Scene::NightRain,
-        Scene::Citrus,
-        Scene::Berry,
-        Scene::Herb,
-        Scene::Grain,
-        Scene::Cocoa,
-        Scene::Sea,
+        Scene::Drizzle,
+        Scene::Gale,
+        Scene::FogNight,
+        Scene::SnowSun,
+        Scene::SnowNight,
+        Scene::Cloud,
+        Scene::CloudNight,
+        Scene::RainNight,
     ];
 }
 
@@ -691,6 +1031,14 @@ pub enum Icon {
     Branch,
     Memory,
     Note,
+    /// On foot, or getting there in general.
+    Way,
+    Bike,
+    Car,
+    Plane,
+    /// It comes again.
+    Again,
+    Globe,
     #[serde(other)]
     None,
 }
@@ -720,6 +1068,12 @@ impl Icon {
         Icon::Branch,
         Icon::Memory,
         Icon::Note,
+        Icon::Way,
+        Icon::Bike,
+        Icon::Car,
+        Icon::Plane,
+        Icon::Again,
+        Icon::Globe,
     ];
 }
 
@@ -896,6 +1250,26 @@ pub type Values = BTreeMap<String, InputValue>;
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(value: &u32) -> bool {
+    *value == 1
 }
 
 /// `active` only for that word.

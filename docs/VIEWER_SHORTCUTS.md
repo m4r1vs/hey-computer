@@ -10,7 +10,7 @@ Canonical reference for keyboard shortcuts across both the **macOS app** (`Hey C
 
 Pressing `Esc` peels back one layer at a time in strict order:
 
-1. **Blur active input** — unfocus the bottom composer, sidebar search field, memory editor, or a field of a card. In the find field, `Esc` closes the Find bar at once.
+1. **Blur active input** — unfocus the bottom composer, sidebar search field, memory editor, or a card (on Linux: a field of it, or a day of a calendar card). A calendar card that shows another day goes back to its own first. In the find field, `Esc` closes the Find bar at once.
 2. **Close active modal overlay or sheet** — dismiss Shortcuts (`?`), Export, or Code Snippet confirmation dialogs.
 3. **Close the sidebar / drawer** — collapse Conversations, Projects, Schedules, Memory, or Coding navigation.
 4. **Close the Find bar** — dismiss in-page search and clear active match highlights.

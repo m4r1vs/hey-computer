@@ -1,0 +1,212 @@
+{
+  "about": "A job failed that must not, and one that may.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 864,
+      "approvals": {
+        "by": [
+          "Lena Voss",
+          "Emre Aydın"
+        ],
+        "given": 2,
+        "needed": 2
+      },
+      "author": "Jonas Brandt",
+      "commits": 6,
+      "conflicts": false,
+      "created": "2026-12-31T08:00:00Z",
+      "files": 31,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 517,
+      "pipeline": {
+        "failed": [
+          {
+            "at": "2027-01-06T13:08:00Z",
+            "name": "buchung:integrationstest"
+          },
+          {
+            "allowed": true,
+            "name": "spelling"
+          }
+        ],
+        "passed": 12,
+        "state": "failed",
+        "total": 14
+      },
+      "removed": 213,
+      "repo": "nordlicht/buchung",
+      "source": "nor-231-gruppenreservierung",
+      "state": "open",
+      "target": "main",
+      "threads_open": 0,
+      "ticket": {
+        "cycle": 14,
+        "due": "2027-01-07",
+        "key": "NOR-231",
+        "priority": "Urgent",
+        "status": "In Arbeit",
+        "title": "Gruppen können zusammen sitzen",
+        "url": "https://git.example.org/NOR-231"
+      },
+      "title": "Sitzplatzreservierung für Gruppen ab zehn Personen",
+      "turn": "Jonas Brandt",
+      "url": "https://git.example.org/517"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !517"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Ein Job ist rot",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "buchung:integrationstest, vor 12 Minuten. Jonas Brandt ist dran.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+864 −213",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "31",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "6 Tagen",
+                "title": "Offen seit",
+                "type": "item"
+              },
+              {
+                "meta": "morgen",
+                "title": "Fällig",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+864 −213"
+          },
+          {
+            "label": "Dateien",
+            "value": "31"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Tagen",
+            "value": "6"
+          },
+          {
+            "label": "Fällig",
+            "value": "morgen"
+          }
+        ],
+        "note": "buchung:integrationstest, vor 12 Minuten. Jonas Brandt ist dran.",
+        "over": "Sitzplatzreservierung für Gruppen ab zehn Personen",
+        "over_note": "nordlicht/buchung !517",
+        "title": "Ein Job ist rot",
+        "track": {
+          "into": "main",
+          "state": "open",
+          "stops": [
+            {
+              "label": "NOR-231",
+              "state": "plain",
+              "value": "In Arbeit"
+            },
+            {
+              "label": "Freigaben",
+              "state": "done",
+              "value": "2 von 2"
+            },
+            {
+              "label": "Threads",
+              "state": "done",
+              "value": "alle geklärt"
+            },
+            {
+              "label": "Pipeline",
+              "state": "bad",
+              "value": "1 von 14 rot"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "warning",
+            "subtitle": "Rot, darf aber fehlschlagen",
+            "title": "spelling",
+            "tone": "warn",
+            "type": "item"
+          },
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Lena Voss und Emre Aydın",
+            "title": "Von Jonas Brandt",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "6 Commits",
+            "title": "nor-231-gruppenreservierung",
+            "type": "item"
+          },
+          {
+            "icon": "task",
+            "subtitle": "NOR-231 · Dringend · Zyklus 14",
+            "title": "Gruppen können zusammen sitzen",
+            "type": "item",
+            "url": "https://git.example.org/NOR-231"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/517"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Finde heraus, warum \"buchung:integrationstest\" in Merge Request !517 (\"nordlicht/buchung\") fehlgeschlagen ist.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Fehler untersuchen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Sitzplatzreservierung für Gruppen ab zehn Personen · nordlicht/buchung !517",
+    "title": "Merge Request !517"
+  }
+}

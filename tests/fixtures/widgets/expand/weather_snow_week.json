@@ -237,6 +237,7 @@
         ],
         "current": 0,
         "extra_label": "Böen in km/h",
+        "per": "day",
         "points": [
           {
             "amount": 840,
@@ -304,7 +305,7 @@
               "note": "Tiefstwert −13,4°",
               "over": "Garmisch-Partenkirchen",
               "over_note": "Donnerstag, 14. Januar",
-              "scene": "partly",
+              "scene": "snow_sun",
               "title": "Kalt und klar über dem Schnee"
             },
             "extra": "12",
@@ -337,7 +338,7 @@
               "note": "Tiefstwert −14,8°",
               "over": "Garmisch-Partenkirchen",
               "over_note": "Freitag, 15. Januar",
-              "scene": "sun",
+              "scene": "snow_sun",
               "title": "Blauer Himmel, strenger Frost"
             },
             "extra": "10",
@@ -370,7 +371,7 @@
               "note": "Tiefstwert −9,7°",
               "over": "Garmisch-Partenkirchen",
               "over_note": "Samstag, 16. Januar",
-              "scene": "partly",
+              "scene": "snow_sun",
               "title": "Etwas milder"
             },
             "extra": "23",

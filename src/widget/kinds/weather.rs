@@ -14,9 +14,9 @@ use super::super::data::{Obj, join, line, para, some};
 use super::super::limits::{LABEL_CHARS, SUBTITLE_CHARS, TITLE_CHARS};
 use super::super::reading::{Notes, Row, Scale, says_nothing};
 use super::super::sight;
-use super::super::tree::{Cover, Figure, Icon, Node, Point, Scene, Sky, Tone};
+use super::super::tree::{Cover, Figure, Icon, Node, Per, Point, Scene, Sky, Tone};
 use super::words::{self, Clock, Lang};
-use super::{Build, Item, button, link, list, note, text};
+use super::{Build, Item, button, link, list, note, plain_cover};
 
 const DAYS: usize = 14;
 const HOURS: usize = 24;
@@ -114,6 +114,12 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     let lang = told.lang;
     let card = Teller {
         lang,
+        snows: told
+            .now
+            .iter()
+            .map(|now| now.look)
+            .chain(told.days.iter().chain(&told.hours).map(|row| row.look))
+            .any(|look| look.sky == Some(Sky::Snow)),
         over: some(told.top.line(&["place"], LABEL_CHARS))
             .or_else(|| some(line(&build.title, LABEL_CHARS)))
             .unwrap_or_else(|| lang.say(words::WEATHER).to_string()),
@@ -170,9 +176,10 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     let by_hour = days.is_none();
     let mut cover = match about_now {
         true => {
+            let says_no_sky = drawn(now.look.sky).is_none();
             let mut cover = card.now(now);
             // That it is dry has no picture, but the clouds of this hour do.
-            if cover.scene.is_none() {
+            if says_no_sky {
                 cover.scene = hours.as_ref().and_then(Course::scene_now);
             }
             cover
@@ -750,17 +757,23 @@ fn at(sky: Sky, light: Light) -> Sky {
     }
 }
 
-fn scene(sky: Sky, light: Light) -> Option<Scene> {
+/// `snow`: whether snow lies there, as far as the data tells.
+fn scene(sky: Sky, light: Light, snow: bool) -> Option<Scene> {
     Some(match (at(sky, light), light) {
         (Sky::Sun | Sky::Partly, Light::Dusk) => Scene::Dusk,
+        (Sky::Sun | Sky::Partly, Light::Day) if snow => Scene::SnowSun,
         (Sky::Night, _) => Scene::Night,
-        (Sky::PartlyNight, _) | (Sky::Cloud | Sky::Wind, Light::Night) => Scene::NightCloud,
-        (Sky::Drizzle | Sky::Rain | Sky::Downpour, Light::Night) => Scene::NightRain,
+        (Sky::PartlyNight, _) | (Sky::Cloud | Sky::Wind, Light::Night) => Scene::CloudNight,
+        (Sky::Drizzle | Sky::Rain | Sky::Downpour, Light::Night) => Scene::RainNight,
+        (Sky::Fog, Light::Night) => Scene::FogNight,
+        (Sky::Sleet | Sky::Snow, Light::Night) => Scene::SnowNight,
         (Sky::Sun, _) => Scene::Sun,
         (Sky::Partly, _) => Scene::Partly,
-        (Sky::Cloud | Sky::Wind, _) => Scene::Cloud,
         (Sky::Fog, _) => Scene::Fog,
-        (Sky::Drizzle | Sky::Rain | Sky::Downpour, _) => Scene::Rain,
+        (Sky::Drizzle, _) => Scene::Drizzle,
+        (Sky::Rain, _) => Scene::Rain,
+        (Sky::Cloud, _) => Scene::Cloud,
+        (Sky::Downpour | Sky::Wind, _) => Scene::Gale,
         (Sky::Sleet | Sky::Snow, _) => Scene::Snow,
         (Sky::Thunder, _) => Scene::Storm,
         (Sky::None, _) => return None,
@@ -951,6 +964,7 @@ fn warnings(data: &Row<'_>, lang: Lang) -> Vec<Node> {
 
 /// A course before it is an element.
 struct Course {
+    per: Per,
     points: Vec<Point>,
     /// The words of each point for a host without this element.
     plain: Vec<Node>,
@@ -997,6 +1011,7 @@ impl Course {
             children.push(note(lang.say(words::NO_RAIN)));
         }
         Node::Course {
+            per: Some(self.per),
             amount_label: amounts.then_some(self.amount_label),
             extra_label: extras.then(|| lang.say(words::GUSTS_LABEL).to_string()),
             current: self.current,
@@ -1038,18 +1053,6 @@ fn plain_point(point: &Point, words: &[Option<String>], temp: Option<String>) ->
     .node()
 }
 
-/// The same as a cover with older elements. The place and the time are in the
-/// card's subtitle.
-fn plain_cover(cover: &Cover) -> Vec<Node> {
-    let head = [&cover.figure, &cover.title].map(|part| part.as_deref().unwrap_or_default());
-    let mut nodes: Vec<Node> = join(&head, " · ").map(text).into_iter().collect();
-    nodes.extend(cover.note.clone().map(note));
-    if !cover.figures.is_empty() {
-        nodes.push(list(super::plain_figures(&cover.figures)));
-    }
-    nodes
-}
-
 /// What all covers and rows of a card have in common.
 struct Teller {
     lang: Lang,
@@ -1059,9 +1062,18 @@ struct Teller {
     suns: Vec<(Option<Date>, Sun)>,
     /// A day of the card, for the time of the year.
     season: Option<Date>,
+    /// Whether it snows at some time in the data.
+    snows: bool,
 }
 
 impl Teller {
+    /// The picture of a sky. That of snow in the sun only where there is snow
+    /// and it stays: a clear day with frost alone has none.
+    fn scene(&self, sky: Option<Sky>, light: Light, temp: Option<f64>) -> Option<Scene> {
+        let freezes = temp.is_some_and(|temp| temp.round() <= 0.0);
+        scene(sky?, light, self.snows && freezes)
+    }
+
     /// How light it is at `clock` on `date`. `sun` is what the row itself or
     /// the present says of it. That of another day of the card is as good.
     fn light(&self, sun: Sun, clock: Clock, date: Option<Date>) -> Light {
@@ -1108,7 +1120,7 @@ impl Teller {
             None => some(now.time.clone()),
         };
         Cover {
-            scene: sky.and_then(|sky| scene(sky, light)),
+            scene: self.scene(sky, light, now.temp),
             over: Some(self.over.clone()),
             over_note: time,
             figure: now.temp.map(|temp| degrees(lang, temp)),
@@ -1200,7 +1212,7 @@ impl Teller {
                 extra: gust.map(|gust| lang.decimal(gust, 0)),
                 tone: danger(gust),
                 cover: Some(Cover {
-                    scene: sky.and_then(|sky| scene(sky, Light::Day)),
+                    scene: self.scene(sky, Light::Day, high.or(low)),
                     over: Some(self.over.clone()),
                     over_note: date.map(|date| lang.long_day(date)).or(named),
                     figure: high.map(|high| degrees(lang, high)),
@@ -1241,12 +1253,14 @@ impl Teller {
             return None;
         }
         let dry = bars(&mut points, &rain, FULL_DAY_MM, lang);
+        let per = Per::Day;
         let what = if snows {
             words::PRECIPITATION
         } else {
             words::RAIN
         };
         Some(Course {
+            per,
             points,
             plain,
             current,
@@ -1326,7 +1340,7 @@ impl Teller {
                 extra: gust.map(|gust| lang.decimal(gust, 0)),
                 tone: danger(gust),
                 cover: Some(Cover {
-                    scene: sky.and_then(|sky| scene(sky, light)),
+                    scene: self.scene(sky, light, temp),
                     over: Some(self.over.clone()),
                     over_note: match clock {
                         Some(clock) => Some(match name {
@@ -1358,12 +1372,14 @@ impl Teller {
             return None;
         }
         let dry = bars(&mut points, &rain, FULL_HOUR_MM, lang);
+        let per = Per::Hour;
         let what = if snows {
             words::PRECIPITATION
         } else {
             words::RAIN
         };
         Some(Course {
+            per,
             points,
             plain,
             current,
@@ -1531,11 +1547,11 @@ mod tests {
             ),
             (
                 "partly-cloudy-night",
-                own(Sky::PartlyNight, Scene::NightCloud, "Partly clear"),
+                own(Sky::PartlyNight, Scene::CloudNight, "Partly clear"),
             ),
             ("cloudy", own(Sky::Cloud, Scene::Cloud, "Cloudy")),
             ("fog", own(Sky::Fog, Scene::Fog, "Fog")),
-            ("wind", own(Sky::Wind, Scene::Cloud, "Windy")),
+            ("wind", own(Sky::Wind, Scene::Gale, "Windy")),
             ("rain", own(Sky::Rain, Scene::Rain, "Rain")),
             ("sleet", own(Sky::Sleet, Scene::Snow, "Sleet")),
             ("snow", own(Sky::Snow, Scene::Snow, "Snow")),
@@ -1869,7 +1885,7 @@ mod tests {
             cover(&data).scene
         };
         let at = |time: &str, sky: &str| scene(json!({"time": time, "temp": 7, "sky": sky}));
-        assert_eq!(at("2026-12-28T18:00", "partly"), Some(Scene::NightCloud));
+        assert_eq!(at("2026-12-28T18:00", "partly"), Some(Scene::CloudNight));
         assert_eq!(at("2026-12-28T12:00", "partly"), Some(Scene::Partly));
         assert_eq!(at("2027-06-28T18:00", "partly"), Some(Scene::Partly));
         for (time, means) in [
@@ -1890,7 +1906,7 @@ mod tests {
         );
         assert_eq!(
             at("2026-12-28T12:00", "partly-cloudy-night"),
-            Some(Scene::NightCloud)
+            Some(Scene::CloudNight)
         );
         assert_eq!(at("2026-12-28T12:00", "klare Nacht"), Some(Scene::Night));
         // A given time wins over the estimate, also one alone.
@@ -1980,7 +1996,7 @@ mod tests {
         assert!(words(json!({"temp": 7.6})).starts_with("Light rain"));
         assert_eq!(
             cover(&data(json!({"temp": 7.6}))).scene,
-            Some(Scene::NightRain)
+            Some(Scene::RainNight)
         );
         // Dry is no picture, and the clouds of the hour do not contradict it.
         let fog = |now: Value, sky: &str| {
@@ -2000,11 +2016,9 @@ mod tests {
             let words = subtitle.clone().unwrap();
             (points[0].sky, words, head.scene, head.title.unwrap())
         };
-        let (sky, words, scene, title) = fog(
-            json!({"temp": 7, "sky": "dry", "text": "Dry, calm"}),
-            "cloud",
-        );
-        assert_eq!((sky, scene), (Some(Sky::Cloud), Some(Scene::NightCloud)));
+        let (sky, words, scene, title) =
+            fog(json!({"temp": 7, "sky": "dry", "text": "Dry, calm"}), "fog");
+        assert_eq!((sky, scene), (Some(Sky::Fog), Some(Scene::FogNight)));
         assert!(words.starts_with("High fog · "), "{words}");
         assert_eq!(title, "Dry, calm");
         let (sky, words, scene, _) = fog(json!({"temp": 7, "sky": "dry"}), "rain");
@@ -2049,6 +2063,77 @@ mod tests {
         let mut both = data("2026-12-31T23:50", "00:00");
         both["days"] = json!([{"date": "2027-01-01", "max": 5}]);
         assert_eq!(cover(&both).figure.as_deref(), Some("2°"));
+    }
+
+    #[test]
+    fn the_picture_is_that_of_the_weather() {
+        let scene = |sky: &str, hour: u8, temp: i32, later: &str| {
+            let data = json!({
+                "now": {"time": format!("2026-12-28T{hour:02}:00"), "sky": sky, "temp": temp},
+                "days": [{"date": "2026-12-28", "sky": sky, "max": temp}, {"date": "2026-12-30", "sky": later, "max": 3}],
+            });
+            assert_eq!(check_data("weather", &data), Ok(()));
+            cover(&data).scene
+        };
+        for (sky, by_day, by_night) in [
+            ("sun", Scene::Sun, Some(Scene::Night)),
+            ("partly", Scene::Partly, Some(Scene::CloudNight)),
+            ("cloud", Scene::Cloud, Some(Scene::CloudNight)),
+            ("wind", Scene::Gale, Some(Scene::CloudNight)),
+            ("fog", Scene::Fog, Some(Scene::FogNight)),
+            ("drizzle", Scene::Drizzle, Some(Scene::RainNight)),
+            ("rain", Scene::Rain, Some(Scene::RainNight)),
+            ("downpour", Scene::Gale, Some(Scene::RainNight)),
+            ("sleet", Scene::Snow, Some(Scene::SnowNight)),
+            ("snow", Scene::Snow, Some(Scene::SnowNight)),
+            ("thunder", Scene::Storm, Some(Scene::Storm)),
+        ] {
+            assert_eq!(scene(sky, 12, 5, "rain"), Some(by_day), "{sky}");
+            assert_eq!(scene(sky, 23, 5, "rain"), by_night, "{sky} at night");
+        }
+        // What the present says is not taken from the hour beside it.
+        let cloudy = json!({
+            "now": {"time": "2026-12-28T23:00", "sky": "cloud", "temp": 5},
+            "hours": [{"time": "2026-12-28T23:00", "sky": "clear", "temp": 5}, {"time": "2026-12-29T00:00", "sky": "clear", "temp": 5}],
+        });
+        assert_eq!(cover(&cloudy).scene, Some(Scene::CloudNight));
+        // Frost alone is no snow, and snow does not stay where it is warm.
+        for (sky, temp, later, shows) in [
+            ("sun", -3, "cloud", Scene::Sun),
+            ("sun", -3, "snow", Scene::SnowSun),
+            ("partly", 0, "snow", Scene::SnowSun),
+            ("partly", 1, "snow", Scene::Partly),
+            ("sun", -3, "sleet", Scene::Sun),
+            ("cloud", -3, "snow", Scene::Cloud),
+        ] {
+            assert_eq!(
+                scene(sky, 12, temp, later),
+                Some(shows),
+                "{sky}, {temp}, {later}"
+            );
+        }
+        assert_eq!(scene("sun", 23, -3, "snow"), Some(Scene::Night));
+    }
+
+    #[test]
+    fn a_course_says_what_its_points_are() {
+        let per = |data: Value| {
+            let mut found = Vec::new();
+            card(&data).walk(&mut |node| {
+                if let Node::Course { per, .. } = node {
+                    found.extend(*per);
+                }
+            });
+            found
+        };
+        let two = json!([{"date": "2026-12-28", "max": 5}, {"date": "2026-12-29", "max": 5}]);
+        let hours = json!([{"time": "14:00", "temp": 5}, {"time": "15:00", "temp": 5}]);
+        assert_eq!(per(json!({"days": two})), [Per::Day]);
+        assert_eq!(per(json!({"hours": hours})), [Per::Hour]);
+        assert_eq!(
+            per(json!({"days": two, "hours": hours})),
+            [Per::Day, Per::Hour]
+        );
     }
 
     #[test]

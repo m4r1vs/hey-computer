@@ -1,5 +1,10 @@
 package io.github.m4r1vs.heycomputer.ui.card
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,7 +33,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -58,20 +62,24 @@ import io.github.m4r1vs.heycomputer.widget.CardNotice
 import io.github.m4r1vs.heycomputer.widget.CardRoom
 import io.github.m4r1vs.heycomputer.widget.CardRow
 import io.github.m4r1vs.heycomputer.widget.CardState
-import io.github.m4r1vs.heycomputer.widget.ChosenPoint
-import io.github.m4r1vs.heycomputer.widget.chosenPointOf
-import io.github.m4r1vs.heycomputer.widget.saved
+import io.github.m4r1vs.heycomputer.widget.Pick
 import io.github.m4r1vs.heycomputer.widget.ROW_PADDING
+import io.github.m4r1vs.heycomputer.widget.StoredPhoto
 import io.github.m4r1vs.heycomputer.widget.TextRole
 import io.github.m4r1vs.heycomputer.widget.columnsFor
 import io.github.m4r1vs.heycomputer.widget.coursesOf
 import io.github.m4r1vs.heycomputer.widget.coverOf
+import io.github.m4r1vs.heycomputer.widget.dayNames
 import io.github.m4r1vs.heycomputer.widget.hasButton
 import io.github.m4r1vs.heycomputer.widget.hasLaterActions
 import io.github.m4r1vs.heycomputer.widget.hasPlaceFor
 import io.github.m4r1vs.heycomputer.widget.hasStepperAtEnd
 import io.github.m4r1vs.heycomputer.widget.isPlaceFor
+import io.github.m4r1vs.heycomputer.widget.pagesOf
+import io.github.m4r1vs.heycomputer.widget.picked
 import io.github.m4r1vs.heycomputer.widget.planOf
+import io.github.m4r1vs.heycomputer.widget.pointIn
+import io.github.m4r1vs.heycomputer.widget.shown
 import io.github.m4r1vs.heycomputer.widget.shownStateOf
 import io.github.m4r1vs.heycomputer.widget.stacked
 import io.github.m4r1vs.heycomputer.widget.stateOf
@@ -95,6 +103,8 @@ internal fun CardContent(
     isPending: (CardNode.Control) -> Boolean = { false },
     /** What came of the last thing that was done here. */
     notice: CardNotice? = null,
+    /** Where a picture is that the daemon has. */
+    photo: StoredPhoto? = null,
 ) {
     val state = stateOf(card.isActive, isReplaced)
     val shown = shownStateOf(card.isActive, isReplaced)
@@ -112,8 +122,16 @@ internal fun CardContent(
         )
     }
     LaunchedEffect(key, card, inputs) { inputs.onCard(key, card) }
-    val chosen = rememberSaveable(card, stateSaver = remember(card) { choiceSaver(card) }) { mutableStateOf(null) }
-    val choice = remember(card, chosen) { CourseChoice(coursesOf(card), chosen) }
+    val choice = remember(key, card, inputs) {
+        val courses = coursesOf(card)
+        CourseChoice(courses, { inputs.pick(key, POINT)?.pointIn(courses) }) { inputs.setPick(key, POINT, it?.picked(courses)) }
+    }
+    val rows = remember(key, card, inputs) {
+        val days = plan.cover?.hours?.dayNames.orEmpty()
+        RowChoice(pagesOf(card), { inputs.pick(key, DAY)?.placeIn(days) }) { row ->
+            inputs.setPick(key, DAY, row?.let(days::getOrNull)?.let { Pick(0, row, it) })
+        }
+    }
     val fontScale = LocalDensity.current.fontScale
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val room = CardRoom(maxWidth.value, fontScale)
@@ -121,6 +139,8 @@ internal fun CardContent(
             // To measure the amounts, the room has to be known.
             CompositionLocalProvider(
                 LocalCourseChoice provides choice,
+                LocalRowChoice provides rows,
+                LocalStoredPhoto provides photo,
                 LocalAmountWidth provides amountWidthOf(card),
                 LocalWordInset provides if (plan.cover == null) 0.dp else WORD_INSET,
             ) {
@@ -158,8 +178,8 @@ internal fun CardContent(
     }
 }
 
-private fun choiceSaver(card: Card) =
-    Saver<ChosenPoint?, List<Int>>(save = { it?.saved(card) }, restore = { chosenPointOf(it, card) })
+private const val POINT = "point"
+private const val DAY = "day"
 
 /** Where words without a container begin. */
 internal val LocalWordInset = compositionLocalOf { 0.dp }
@@ -317,6 +337,7 @@ internal fun CardBlocks(blocks: List<CardBlock>, isInRow: Boolean = false, isInP
             is CardBlock.Rows -> CardRows(block.rows, isInRow)
             is CardBlock.Facts -> Box(Modifier.padding(horizontal = inset)) { CardFacts(block.badges) }
             is CardBlock.Buttons -> CardButtons(block.buttons, isSmall = isInRow)
+            is CardBlock.Pages -> PageView(block, isInRow)
             is CardBlock.Single -> Box(Modifier.padding(horizontal = if (block.node.isWords) inset else 0.dp)) {
                 CardPiece(block.node, isInRow)
             }
@@ -328,7 +349,28 @@ internal fun CardBlocks(blocks: List<CardBlock>, isInRow: Boolean = false, isInP
 
 /** It stands on the card itself, and not in a container of its own. */
 private val CardNode.isWords: Boolean
-    get() = this is CardNode.Text || this is CardNode.Count || this is CardNode.Progress || this is CardNode.Stepper
+    get() = this is CardNode.Text || this is CardNode.Count || this is CardNode.Progress || this is CardNode.Stepper ||
+        this is CardNode.People
+
+/** The page of the row that is chosen in the head. */
+@Composable
+private fun PageView(block: CardBlock.Pages, isInRow: Boolean) {
+    val choice = LocalRowChoice.current
+    val motion = MaterialTheme.motionScheme
+    AnimatedContent(
+        block.node.shown(choice.chosen.takeIf { choice.pages === block.node }),
+        Modifier.fillMaxWidth().padding(top = if (isInRow) 0.dp else 8.dp),
+        transitionSpec = {
+            fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec()) using
+                SizeTransform(clip = false) { _, _ -> motion.defaultSpatialSpec() }
+        },
+        label = "page",
+    ) { page ->
+        Column(verticalArrangement = Arrangement.spacedBy(BLOCK_GAP)) {
+            CardBlocks(block.pages.getOrNull(page).orEmpty(), isInRow)
+        }
+    }
+}
 
 @Composable
 private fun PartHeading(part: CardBlock.Part, isInRow: Boolean, isInPart: Boolean) {

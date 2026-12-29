@@ -46,7 +46,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.Hyphens
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -191,7 +190,7 @@ internal fun PortionTitle(item: CardNode.Item, amount: Amount?, width: Dp) {
     val isBeside = LocalCardRoom.current.hasAmountBeside(width.value)
     val words = @Composable { modifier: Modifier ->
         Column(modifier) {
-            Text(item.title, style = LocalTextStyle.current.copy(hyphens = Hyphens.Auto))
+            Text(item.title, style = LocalTextStyle.current.hyphenated(item.title))
             if (!item.subtitle.isNullOrEmpty()) {
                 Text(
                     item.subtitle!!,

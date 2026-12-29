@@ -684,6 +684,7 @@ enum BridgeCommand {
     ResolveLocalImage {
         uri: String,
     },
+    CardPicture(stream::CardPictureRequest),
     SaveViewState {
         #[serde(alias = "viewMode")]
         view_mode: String,
@@ -899,6 +900,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
         BridgeCommand::OpenObsidianNote { path } => handle_open_obsidian_note(state, path).await,
         BridgeCommand::OpenPath { path } => handle_open_path(path).await,
         BridgeCommand::ResolveLocalImage { uri } => handle_resolve_local_image(state, uri).await,
+        BridgeCommand::CardPicture(wanted) => handle_card_picture(state, wanted).await,
         BridgeCommand::SaveViewState {
             view_mode,
             turn_id,
@@ -3742,6 +3744,20 @@ async fn handle_resolve_local_image(state: Arc<BridgeState>, uri: String) -> Res
     }))
 }
 
+/// The picture of a card that is in the vault of the daemon, which may be on
+/// another machine. The bytes come with the reply, as nothing else may have
+/// them on this one.
+async fn handle_card_picture(
+    state: Arc<BridgeState>,
+    wanted: stream::CardPictureRequest,
+) -> Result<Value> {
+    let transport = state
+        .effective_transport()
+        .ok_or_else(|| anyhow::anyhow!("no daemon transport configured"))?;
+    let picture = stream::card_picture(&transport, wanted).await?;
+    Ok(serde_json::to_value(picture)?)
+}
+
 async fn handle_save_view_state(
     state: Arc<BridgeState>,
     view_mode: String,
@@ -4150,6 +4166,82 @@ mod tests {
 
         drop(client_in);
         bridge_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_picture_of_a_card_comes_from_the_daemon() {
+        use crate::protocol::{Base64Data, WidgetPictureOutcome};
+        let root = temp_dir("card-picture");
+        let sock_path = root.join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        // More than a pipe or a socket takes at once.
+        let bytes = vec![0xFF; 3_000_000];
+        let data = Base64Data::encode(&bytes);
+        let sent = data.clone();
+        let daemon = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                BufReader::new(r).read_line(&mut line).await.unwrap();
+                let request: Request = serde_json::from_str(&line).unwrap();
+                let Request::WidgetPicture { etag, .. } = &request else {
+                    panic!("{request:?}");
+                };
+                let reply = match etag {
+                    None => Reply::WidgetPicture {
+                        outcome: WidgetPictureOutcome::Sent,
+                        etag: Some("e1".to_string()),
+                        mime: Some("image/jpeg".to_string()),
+                        data_base64: Some(sent.clone()),
+                    },
+                    Some(_) => Reply::WidgetPicture {
+                        outcome: WidgetPictureOutcome::Unchanged,
+                        etag: Some("e1".to_string()),
+                        mime: None,
+                        data_base64: None,
+                    },
+                };
+                let line = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                w.write_all(line.as_bytes()).await.unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let mut cfg = base_test_cfg(&root);
+        cfg.socket = Some(sock_path.clone());
+        cfg.transport = Some(Transport::LocalSocket(sock_path));
+        let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+        let bridge = tokio::spawn(handle_stream(cfg, BufReader::new(server_in), server_out));
+        let mut out = BufReader::new(client_out);
+
+        let wanted =
+            json!({"type": "card_picture", "turnId": 7, "widgetId": "recipe", "rev": "9f2c"});
+        send_cmd(&mut client_in, 1, wanted.clone()).await;
+        assert_eq!(
+            read_json_line(&mut out).await["data"],
+            json!({"outcome": "sent", "etag": "e1", "mime": "image/jpeg", "dataBase64": data.0})
+        );
+        let mut again = wanted;
+        again["etag"] = json!("e1");
+        send_cmd(&mut client_in, 2, again).await;
+        assert_eq!(
+            read_json_line(&mut out).await["data"],
+            json!({"outcome": "unchanged", "etag": "e1"})
+        );
+        let asked = |etag: Option<&str>| Request::WidgetPicture {
+            turn_id: 7,
+            widget_id: "recipe".to_string(),
+            rev: "9f2c".to_string(),
+            etag: etag.map(str::to_string),
+        };
+        assert_eq!(daemon.await.unwrap(), [asked(None), asked(Some("e1"))]);
+
+        drop(client_in);
+        bridge.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

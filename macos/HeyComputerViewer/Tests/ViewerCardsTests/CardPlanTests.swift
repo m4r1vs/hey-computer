@@ -181,6 +181,11 @@ final class CardPlanTests: XCTestCase {
                 environment.cardAccent = accent
                 let ground = ProminentTint.color(in: environment).resolve(in: environment).luminance
                 XCTAssertGreaterThanOrEqual(1.05 / (ground + 0.05), 5.19, "\(accent) \(scheme)")
+                // The quiet ones of a calendar, on the day that is chosen. None is nearer to the light end.
+                let ends = CoverPicture.area(isDrawn: true, in: environment)
+                let area = ends[0].mix(with: ends[1], by: 0.12, in: .device).mix(with: .white, by: HoursPlace.chosen, in: .device)
+                let words = area.mix(with: .white, by: HoursPlace.quiet, in: .device).resolve(in: environment).luminance
+                XCTAssertGreaterThanOrEqual((words + 0.05) / (area.resolve(in: environment).luminance + 0.05), 4.5, "\(accent) \(scheme)")
             }
         }
     }
@@ -254,7 +259,7 @@ final class CardPlanTests: XCTestCase {
                 var nodes: [CardNode] = []
                 card.walk { node in
                     switch node {
-                    case .section, .row, .grid, .split, .list, .option, .unknown, .disclosure: break
+                    case .section, .row, .grid, .split, .list, .option, .unknown, .disclosure, .pages: break
                     case .item(var item):
                         item.children = []
                         nodes.append(.item(item))
@@ -289,11 +294,12 @@ final class CardPlanTests: XCTestCase {
                     case .fold(_, _, _, let blocks): placed(blocks)
                     }
                 }
-            case .cells(let cells), .split(let cells): cells.flatMap(placed)
+            case .cells(let cells), .split(let cells), .pages(let cells): cells.flatMap(placed)
             case .highlight(let item, let blocks): [.item(item)] + placed(blocks)
             case .facts(let badges): badges.map(CardNode.badge)
             case .buttons(let buttons): buttons.map(CardNode.button)
-            case .single(let node): [node]
+            // Of an agenda, the buttons of its entries are drawn with it.
+            case .single(let node): [node] + node.children
             }
         }
     }

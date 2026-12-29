@@ -62,6 +62,7 @@ import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.CardMessage
 import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.InputSource
@@ -88,6 +89,7 @@ internal fun MainScreens(
     answers: ListAnswers = rememberListAnswers(repository),
     cardInputs: CardInputs = remember { CardInputs() },
     cardActions: CardActions? = null,
+    cardPhotos: CardPhotos? = null,
     setup: @Composable () -> Unit,
 ) {
     val dock = remember { ComposerDock() }
@@ -190,6 +192,7 @@ internal fun MainScreens(
                     haptics = haptics,
                     cardInputs = cardInputs,
                     cardActions = cardActions,
+                    cardPhotos = cardPhotos,
                 )
             }
         }

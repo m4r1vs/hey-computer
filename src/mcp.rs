@@ -83,7 +83,8 @@ pub const MAX_THREADS_WAIT_CODING_SECS: f64 = 120.0;
 
 /// The `kind` values that `show_widget` offers.
 pub const WIDGET_KINDS: &[&str] = &[
-    "calendar_agenda",
+    "calendar",
+    "merge_request",
     "transit_board",
     "tasks_journal",
     "dev_triage",
@@ -96,24 +97,30 @@ pub const WIDGET_KINDS: &[&str] = &[
     crate::widget::AUTHORED_KIND,
 ];
 
-/// What the data of a `calendar_agenda` has. A card leaves out what it does not
-/// know without a word, so a key that Computer guesses loses what it holds.
-const AGENDA_DATA: &str = "{timezone?, conflictNote?, events: [{title, start, end?, calendar: \"work\"|\"personal\", location?, attendees?, meetUrl?, status?, travelNote?}]}";
+/// What the data of a `calendar` has. A card leaves out what it does not know
+/// without a word, so a key that Computer guesses loses what it holds.
+const CALENDAR_DATA: &str =
+    "{lang: \"de\"|\"en\", zone, now, date?, week?, entry?: ENTRY, entries?: [ENTRY], text?, url?}";
+const CALENDAR_ENTRY: &str = "{title, start, end?, allDay?, calendar: \"work\"|\"personal\", short?, zone?, place?, people?: [{name, answer?, host?, note?}], answer?, call?, url?, travel?: {minutes, by?, text?}, repeats?, description?, matters?, journey?, busy?, cancelled?}";
+
+const MERGE_REQUEST_DATA: &str = "{lang: \"de\"|\"en\", title, number, url, repo?, now?, zone?, state?, draft?, author?, source?, target?, created?, merged?: {at, by}, added?, removed?, files?, commits?, pipeline?: {state, total?, passed?, failed?: [{name, allowed?, at?, url?}], at?}, approvals?: {given, needed?, by?}, reviewers?, changesRequested?, threadsOpen?, conflicts?, turn?, tickets?: [{key, title?, status?, priority?, assignee?, cycle?, due?, url?, blocks?}]}";
 
 const ALBUM_DATA: &str = "{artist, album, genre?, location?, pitch?, bandcampUrl?, reviewUrl?, artUrl?, spotifyStatus?, spotifyId?, spotifyUrl?}";
 
 const WEATHER_DATA: &str = "{lang: \"de\"|\"en\", place, now?: {time, temp, feels?, sky, text?, note?, rain?, chance?, wind?, gust?, humidity?, sunrise?, sunset?}, days?: [{date, sky, min, max, rain?, chance?, wind?, gust?, text?, sunrise?, sunset?}], hours?: [{time, sky, temp, rain?, chance?, wind?, gust?, text?}], warning?: {title, text?, level?}, facts?: [{label, value, unit?}], source?, url?}";
 
-const RECIPE_DATA: &str = "{lang: \"de\"|\"en\", title, subtitle?, category, servings: {count, unit?, units?}, facts?: [{label, value, unit?}], ingredients: [{amount?, unit?, name, note?, group?}], steps: [{title?, text, time?}], image?, url?}";
+const RECIPE_DATA: &str = "{lang: \"de\"|\"en\", title, subtitle?, category?, servings: {count, unit?, units?}, facts?: [{label, value, unit?}], ingredients: [{amount?, unit?, name, note?, group?}], steps: [{title?, text, time?}], image?, url?}";
 
 /// What `kind` says: which there are, and the data of those that Computer
 /// writes without a skill that has it.
 fn kinds_reference() -> String {
     format!(
-        "A built-in kind for what it is made for, or `card`. Data of `calendar_agenda`: `{AGENDA_DATA}`. Data of `album_of_the_day`: `{ALBUM_DATA}`.\n\
-         Data of `weather` (a forecast): `{WEATHER_DATA}`. Numbers in °C, mm, km/h and %, `chance` of rain in %, `now.rain` is what still falls today. `sky` is one word: {sky}; or the `icon` of the forecast as it is, like `partly-cloudy-day`, rather than its condition `dry`; a day that brings more than a little rain is `rain`, also if its icon is `cloudy`. Always give `now.time` with its date, `2026-12-28T14:20`, it marks today; the rest of `now` only if you asked the source for the present and the question is about it, not for a forecast of tomorrow. `min` is the low of a day and `max` its high: of highs \"8 to 10\" take 10 as `max`, never 8 as `min`, and leave out the one the source does not name. `days` for several days, `hours` for one if the source has them. `sunrise` and `sunset` go into `now` and each day if the source has them. `lang` is the language of the answer; `text` is a headline in it, up to 40 characters.\n\
-         Data of `recipe` (food and drinks): `{RECIPE_DATA}`. `category` is a word like drink, bread, dessert, fish. `unit` and `units` are one and many of what `count` counts (`Glas`, `Gläser`). An ingredient with an amount is `{{\"amount\": 2, \"unit\": \"EL\", \"name\": \"Olivenöl\", \"note\": \"nativ\"}}`, never one text. `amount` is for `count` servings, and the card converts it for others: a number, a range `\"2-3\"` or packs `\"2 x 400 g\"`, and nothing else. So no second amount in `name` or `note` (`240 ml` beside a cup). Steps name ingredients without amounts. If you look a recipe up, take the first page that has all of it, open one or two at most, do not look for a better one, and keep to its amounts and steps, not to a mix or the summary of a search: `url` is that page, `image` the https address of the picture of the dish on it. A recipe that you know yourself has neither.\n\
-         For both: `facts` are for what has no field of its own. Only what you found or know, nothing made up to fill a field; leave out what you do not have. The forecast comes from a source, never from memory; give `source` and `url` if there is one.",
+        "A built-in kind for what it is made for, or `card`. Data of `album_of_the_day`: `{ALBUM_DATA}`.\n\
+         Data of `calendar`: `{CALENDAR_DATA}`, ENTRY is `{CALENDAR_ENTRY}`. One entry: `entry`, and in `entries` what else that day has. A day: `date`. A week: `week`, any day of it. `entries` are all of that time, from every calendar you may read. Always give `now` with its date, `2027-01-12T09:40`, and `zone`, that of the user, like `Europe/Berlin`; an entry has its own only if it was planned in another. Times and names of fields can stay as Google has them. The `end` of a whole day is the day after the last; leave out an end that you do not know. `answer` beside `calendar` is that of the user. `busy`: a private whole day that takes all the time, like a trip, is true. `travel` is the way there, only if you know it; `journey`: the entry is the ride itself, like a flight. In a week `matters` marks the three or four that count, each with a name of one word, `short`. A day and a week have a headline, `text`, up to 40 characters.\n\
+         Data of `merge_request` (or a pull request): `{MERGE_REQUEST_DATA}`. Ask for pipeline, approvals, requested changes, open threads and conflicts, each: what you leave out is not known, and the card calls nothing ready then. No pipeline in the project: `{{\"state\": \"none\"}}`. `failed` are the jobs that failed, `allowed` those that may. `changesRequested` are the names of whose last review asks for changes (GitLab: reviewers with the state `requested_changes`), `[]` if you read the reviews and nobody does. `turn` is who has to act next. `tickets` are those of Linear that belong to it, `blocks` one that has to be done before the merge, like a test by QA. `now` and `zone` as in `calendar`.\n\
+         Data of `weather` (a forecast): `{WEATHER_DATA}`. Numbers in °C, mm, km/h and %, `now.rain` is what still falls today. `sky` is one word: {sky}; or the `icon` of the forecast as it is, not its condition `dry`; a day that brings more than a little rain is `rain`, also if its icon is `cloudy`. Always give `now.time` with its date, it marks today; the rest of `now` only if you asked the source for the present and the question is about it. Of highs \"8 to 10\" take 10 as `max`, never 8 as `min`, and leave out the one the source does not name. `days` for several days, `hours` for one if the source has them. `text` is a headline, up to 40 characters.\n\
+         Data of `recipe` (food and drinks): `{RECIPE_DATA}`. `unit` and `units` are one and many of what `count` counts (`Glas`, `Gläser`). An ingredient is `{{\"amount\": 2, \"unit\": \"EL\", \"name\": \"Olivenöl\", \"note\": \"nativ\"}}`, never one text. `amount` is for `count` servings, and the card converts it: a number, a range `\"2-3\"` or packs `\"2 x 400 g\"`, and nothing else. So no second amount in `name` or `note` (`240 ml` beside a cup), and none in the steps. If you look a recipe up, open the first page that has all of it, one or two at most, and keep to its amounts and steps: what a search tells of several is not a recipe. Then always give `url`, that page. `image` is the photo of this very dish: its https address on that page, or, of a recipe that is a note of the vault, what the note embeds, as it stands there, `![[Dish.jpg]]`. Has the vault more than one file of that name, give its path in the vault, `![[Folder/Dish.jpg]]`. None there, no `image`: never search for one or take one from elsewhere. A recipe that you know yourself has neither.\n\
+         `lang` is the language of the answer. `facts` are for what has no field of its own. Only what you found or know, nothing made up to fill a field. The forecast comes from a source, never from memory; give `source` and `url` if there is one.",
         sky = crate::widget::sky_words(),
     )
 }
@@ -121,6 +128,8 @@ fn kinds_reference() -> String {
 /// Offered until 2026-12, and still taken, as `propose_widget_template` is: a
 /// skill that was saved then may name it. Only older apps draw such a card.
 const CUSTOM_HTML: &str = "custom_html";
+/// The same, but drawn as before. `calendar` took its place.
+const AGENDA: &str = "calendar_agenda";
 
 /// Maximum framed JSON-RPC body size accepted by `mcp-ui` over stdio.
 const MAX_UI_RPC_BYTES: usize = 16 * 1024 * 1024;
@@ -159,7 +168,7 @@ pub fn parse_show_widget_args(args: &Value) -> std::result::Result<WidgetSpec, S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`kind` is required".to_string())?;
-    if kind != CUSTOM_HTML && !WIDGET_KINDS.contains(&kind) {
+    if ![CUSTOM_HTML, AGENDA].contains(&kind) && !WIDGET_KINDS.contains(&kind) {
         return Err(format!(
             "unsupported widget `kind` `{kind}` (expected one of: {})",
             WIDGET_KINDS.join(", ")
@@ -1102,6 +1111,7 @@ impl HostsCallKey {
             Request::Ask { .. }
             | Request::Attach { .. }
             | Request::WidgetAction { .. }
+            | Request::WidgetPicture { .. }
             | Request::AnswerQuestion { .. }
             | Request::ThreadNotify { .. }
             | Request::ThreadList { .. }
@@ -5294,6 +5304,7 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>(),
             crate::widget::BUILT_IN_KINDS
                 .into_iter()
+                .filter(|kind| *kind != AGENDA)
                 .chain([crate::widget::AUTHORED_KIND])
                 .collect()
         );
@@ -5350,7 +5361,7 @@ mod tests {
     fn the_data_of_a_kind_is_told_as_it_is_read() {
         let told = |data: &'static str| -> std::collections::BTreeSet<&str> {
             data.split(|ch: char| !ch.is_ascii_alphabetic())
-                .filter(|word| !matches!(*word, "" | "work" | "personal" | "de" | "en"))
+                .filter(|word| !matches!(*word, "" | "work" | "personal" | "de" | "en" | "ENTRY"))
                 .collect()
         };
         // Of these it is said by the kind that they can be given another way.
@@ -5359,10 +5370,33 @@ mod tests {
             keys.retain(|key| !others.contains(key));
             keys
         };
+        let mut calendar = told(CALENDAR_DATA);
+        calendar.extend(told(CALENDAR_ENTRY));
         assert_eq!(
-            told(AGENDA_DATA),
-            but("calendar_agenda", &["name", "email"])
+            calendar,
+            but(
+                "calendar",
+                &[
+                    // As Google has them.
+                    "summary",
+                    "location",
+                    "attendees",
+                    "hangoutLink",
+                    "htmlLink",
+                    "status",
+                    "transparency",
+                    "dateTime",
+                    "timeZone",
+                    "displayName",
+                    "email",
+                    "responseStatus",
+                    "organizer",
+                    "self",
+                    "resource",
+                ]
+            )
         );
+        assert_eq!(told(MERGE_REQUEST_DATA), but("merge_request", &["ticket"]));
         assert_eq!(told(ALBUM_DATA), but("album_of_the_day", &["title"]));
         assert_eq!(
             told(WEATHER_DATA),
@@ -5394,7 +5428,14 @@ mod tests {
         );
         let tools = ui_tool_schemas();
         let kinds = tools[0]["inputSchema"]["properties"]["kind"]["description"].as_str();
-        for data in [AGENDA_DATA, ALBUM_DATA, WEATHER_DATA, RECIPE_DATA] {
+        for data in [
+            CALENDAR_DATA,
+            CALENDAR_ENTRY,
+            MERGE_REQUEST_DATA,
+            ALBUM_DATA,
+            WEATHER_DATA,
+            RECIPE_DATA,
+        ] {
             assert!(kinds.unwrap().contains(data), "{data}");
         }
     }
@@ -5423,7 +5464,8 @@ mod tests {
         for kind in crate::widget::BUILT_IN_KINDS {
             // What some of them cannot do without.
             let data = json!({"roterFaden": "One thing", "artist": "A", "album": "B", "extra": 1,
-                "hours": [{"time": "15:00"}], "ingredients": [{"name": "Gin"}]});
+                "hours": [{"time": "15:00"}], "ingredients": [{"name": "Gin"}],
+                "date": "2027-01-12", "title": "T", "number": 1, "url": "https://git.example.org/1"});
             let said = ack(kind, data);
             assert!(
                 said["ignored"].as_str().unwrap().contains("extra"),

@@ -26,6 +26,9 @@
 //!   card was used) → one `widget_action_result`; or, if it starts a turn, the
 //!   lines of a streaming ask, with a `widget_action_result` just before
 //!   `answer` if the card changed (`crate::card_actions`).
+//! - `{"type":"widget_picture","turn_id":7,"widget_id":"…","rev":"…"}` → one
+//!   `widget_picture` with the picture of that card, if it is a file of the
+//!   vault (`crate::card_pictures`).
 //! - `"new": true` on an ask forces a fresh conversation and opts out of
 //!   automatic `attach_to_thread`.
 //! - `"automated": true` on an ask marks work no person started just now
@@ -704,6 +707,20 @@ pub enum Request {
         /// with the same one is carried out once.
         action_id: String,
     },
+    /// The picture of a card whose tree says that there is a stored one
+    /// (`Cover::stored`): a file of the owner's vault. The request only names
+    /// the card, and never a file. The reply is one `widget_picture`.
+    WidgetPicture {
+        /// The turn that shows the card.
+        turn_id: u64,
+        widget_id: String,
+        /// `WidgetSpec::rev` of the card that the host shows.
+        rev: String,
+        /// Of the reply that brought the picture before, if the host still has
+        /// it. The bytes come only if they are others now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
+    },
     /// Attach a live streaming client (such as `hey-computer-viewer`) to an
     /// active, `needs_attention`, or `waiting_coding` conversation without
     /// owning/cancelling it on disconnect.
@@ -1283,6 +1300,7 @@ impl Request {
         match self {
             Self::Ask { .. } => "ask",
             Self::WidgetAction { .. } => "widget_action",
+            Self::WidgetPicture { .. } => "widget_picture",
             Self::Attach { .. } => "attach",
             Self::AnswerQuestion { .. } => "answer_question",
             Self::ThreadNotify { .. } => "thread_notify",
@@ -1762,6 +1780,20 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         widgets: Vec<TurnWidget>,
     },
+    /// The picture of a card, at most 10 MiB large.
+    WidgetPicture {
+        outcome: WidgetPictureOutcome,
+        /// Changes with the bytes. With `sent` and `unchanged`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        etag: Option<String>,
+        /// `image/jpeg`, `image/png`, `image/webp` or `image/gif`, as the bytes
+        /// are, whatever the file is called. With `sent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime: Option<String>,
+        /// With `sent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_base64: Option<Base64Data>,
+    },
     Error {
         message: String,
     },
@@ -1786,6 +1818,19 @@ pub enum WidgetActionOutcome {
     /// reads as.
     #[serde(other)]
     Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetPictureOutcome {
+    Sent,
+    /// The picture is still the one of the `etag` in the request.
+    Unchanged,
+    /// There is none: no such card, or it has changed since, or its file is
+    /// gone. The host draws the card without a picture. Also what an outcome
+    /// that this program does not know reads as.
+    #[serde(other)]
+    Missing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1891,6 +1936,7 @@ impl Reply {
             Self::PhoneScreenshot { .. } => "PhoneScreenshot",
             Self::PhoneTaskResult { .. } => "PhoneTaskResult",
             Self::WidgetActionResult { .. } => "WidgetActionResult",
+            Self::WidgetPicture { .. } => "WidgetPicture",
             Self::Error { .. } => "Error",
         }
     }
@@ -3681,6 +3727,12 @@ mod tests {
                 )]),
                 action_id: "6f1c0e1e-7f0b".to_string(),
             },
+            Request::WidgetPicture {
+                turn_id: 7,
+                widget_id: "recipe".to_string(),
+                rev: "9f2c4e0a11d37b58".to_string(),
+                etag: None,
+            },
             Request::AnswerQuestion {
                 conversation_id: 7,
                 answer: "Yes, deploy it".to_string(),
@@ -4122,6 +4174,12 @@ mod tests {
                         data: serde_json::json!({}),
                     },
                 }],
+            },
+            Reply::WidgetPicture {
+                outcome: WidgetPictureOutcome::Sent,
+                etag: Some("5d41402abc4b2a76".to_string()),
+                mime: Some("image/jpeg".to_string()),
+                data_base64: Some(Base64Data::encode(b"\xFF\xD8\xFF")),
             },
             Reply::NotifyAccepted { max_hold_ms: 60000 },
             Reply::NotifyRelease {

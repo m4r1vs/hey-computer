@@ -1,0 +1,200 @@
+{
+  "about": "It waits for a review, and threads are open.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 146,
+      "approvals": {
+        "by": [
+          {
+            "name": "Jonas Brandt"
+          }
+        ],
+        "given": 1,
+        "needed": 2
+      },
+      "author": "Lena Voss",
+      "commits": 1,
+      "conflicts": false,
+      "created": "2027-01-04T09:00:00Z",
+      "files": 9,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 530,
+      "pipeline": {
+        "passed": 14,
+        "state": "success",
+        "total": 14
+      },
+      "removed": 92,
+      "repo": "nordlicht/fahrplan-app",
+      "reviewers": [
+        "Jonas Brandt",
+        "Mira Falk"
+      ],
+      "source": "nor-240-umgebungskarte",
+      "state": "opened",
+      "target": "main",
+      "threads_open": 3,
+      "ticket": {
+        "cycle": "Zyklus 15",
+        "due": "2027-01-15",
+        "key": "NOR-240",
+        "priority": 3,
+        "status": "In Review",
+        "title": "NOR-240: Verspätungen in der Umgebungskarte zusammenfassen",
+        "url": "https://git.example.org/NOR-240"
+      },
+      "title": "Verspätungen in der Umgebungskarte zusammenfassen",
+      "turn": "Mira Falk",
+      "url": "https://git.example.org/530"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !530"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Wartet auf Mira Falk",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Eine Freigabe fehlt, drei Threads sind offen.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+146 −92",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "9",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "2 Tagen",
+                "title": "Offen seit",
+                "type": "item"
+              },
+              {
+                "meta": "15. Januar",
+                "title": "Fällig",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+146 −92"
+          },
+          {
+            "label": "Dateien",
+            "value": "9"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Tagen",
+            "value": "2"
+          },
+          {
+            "label": "Fällig",
+            "value": "15. Januar"
+          }
+        ],
+        "note": "Eine Freigabe fehlt, drei Threads sind offen.",
+        "over": "Verspätungen in der Umgebungskarte zusammenfassen",
+        "over_note": "nordlicht/fahrplan-app !530",
+        "title": "Wartet auf Mira Falk",
+        "track": {
+          "into": "main",
+          "state": "open",
+          "stops": [
+            {
+              "label": "NOR-240",
+              "state": "plain",
+              "value": "In Review"
+            },
+            {
+              "label": "Pipeline",
+              "state": "done",
+              "value": "bestanden"
+            },
+            {
+              "label": "Freigaben",
+              "state": "now",
+              "value": "1 von 2"
+            },
+            {
+              "label": "Threads",
+              "state": "open",
+              "value": "3 offen"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Jonas Brandt, noch offen: Mira Falk",
+            "title": "Von Lena Voss",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "1 Commit",
+            "title": "nor-240-umgebungskarte",
+            "type": "item"
+          },
+          {
+            "icon": "task",
+            "subtitle": "Mittel · Zyklus 15",
+            "title": "NOR-240",
+            "type": "item",
+            "url": "https://git.example.org/NOR-240"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/530"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Fasse die offenen Threads von Merge Request !530 (\"nordlicht/fahrplan-app\") zusammen.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Threads zusammenfassen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Verspätungen in der Umgebungskarte zusammenfassen · nordlicht/fahrplan-app !530",
+    "title": "Merge Request !530"
+  }
+}

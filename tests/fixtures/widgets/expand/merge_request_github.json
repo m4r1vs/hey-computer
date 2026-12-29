@@ -1,0 +1,166 @@
+{
+  "about": "A pull request whose checks run.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 2310,
+      "approvals": {
+        "given": 0,
+        "needed": 1
+      },
+      "author": "Tom Okafor",
+      "commits": 23,
+      "created": "2027-01-06T09:10:00Z",
+      "files": 58,
+      "lang": "en",
+      "now": "2027-01-06T14:20Z",
+      "number": 2098,
+      "pipeline": {
+        "passed": 38,
+        "state": "in_progress",
+        "total": 41
+      },
+      "removed": 845,
+      "repo": "harborline/exporter",
+      "reviewers": [
+        {
+          "name": "Priya Nair"
+        },
+        "the storage team"
+      ],
+      "source": "stream-exports",
+      "state": "open",
+      "target": "main",
+      "threads_open": 1,
+      "title": "Stream large exports instead of buffering them",
+      "turn": "Priya Nair",
+      "url": "https://git.example.org/harborline/exporter/pull/2098"
+    },
+    "kind": "merge_request",
+    "title": "Pull Request #2098"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Checks are running",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "38 of 41 have passed. It is Priya Nair’s turn.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+2,310 −845",
+                "title": "Changes",
+                "type": "item"
+              },
+              {
+                "meta": "58",
+                "title": "Files",
+                "type": "item"
+              },
+              {
+                "meta": "5 hours",
+                "title": "Open for",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Changes",
+            "value": "+2,310 −845"
+          },
+          {
+            "label": "Files",
+            "value": "58"
+          },
+          {
+            "label": "Open for",
+            "unit": "hours",
+            "value": "5"
+          }
+        ],
+        "note": "38 of 41 have passed. It is Priya Nair’s turn.",
+        "over": "Stream large exports instead of buffering them",
+        "over_note": "harborline/exporter #2098",
+        "title": "Checks are running",
+        "track": {
+          "into": "main",
+          "state": "open",
+          "stops": [
+            {
+              "label": "Checks",
+              "state": "now",
+              "value": "38 of 41"
+            },
+            {
+              "label": "Approvals",
+              "state": "open",
+              "value": "0 of 1"
+            },
+            {
+              "label": "Threads",
+              "state": "open",
+              "value": "1 open"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Review requested from Priya Nair and the storage team",
+            "title": "By Tom Okafor",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "23 commits",
+            "title": "stream-exports",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/harborline/exporter/pull/2098"
+            },
+            "label": "Open pull request",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Summarize the open threads of Pull Request #2098 (\"harborline/exporter\").",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Summarize the threads",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Stream large exports instead of buffering them · harborline/exporter #2098",
+    "title": "Pull Request #2098"
+  }
+}

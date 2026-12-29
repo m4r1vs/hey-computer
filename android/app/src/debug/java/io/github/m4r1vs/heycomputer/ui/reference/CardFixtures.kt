@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.ui.reference
 
+import android.content.Intent
 import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -15,19 +16,33 @@ import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.widget.CardNode
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.InputValue
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import io.github.m4r1vs.heycomputer.wire.WidgetSpec
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
-/** The widget of `tests/fixtures/widgets/<dir>/[name].json`. */
+/**
+ * The widget of `tests/fixtures/widgets/<dir>/[name].json`. One that is private,
+ * and so no part of the repository, is read from the device:
+ *
+ *     adb push card.json /data/local/tmp/hc-cards/
+ */
 internal fun fixture(assets: AssetManager, name: String, kind: String = name): WidgetSpec {
-    val dir = listOf("expand", "authored", "tolerant").first { "$name.json" in assets.list("widgets/$it").orEmpty() }
-    val text = assets.open("widgets/$dir/$name.json").bufferedReader().use { it.readText() }
+    val dir = listOf("widgets/expand", "widgets/authored", "widgets/tolerant")
+        .firstOrNull { "$name.json" in assets.list(it).orEmpty() }
+    val file = if (dir == null) File("/data/local/tmp/hc-cards/$name.json").inputStream() else assets.open("$dir/$name.json")
+    val text = file.bufferedReader().use { it.readText() }
     val view = Json.parseToJsonElement(text).jsonObject["view"]
     val card = checkNotNull(Card.of(view)) { "$name is no card" }
     card.walk { node ->
@@ -69,6 +84,12 @@ private val DESIGNED = mapOf(
     "weather" to Triple("weather_rain_week", "Wie wird das Wetter diese Woche?", "Bis zum Wochenende bleibt es nass, am Sonntag kann es schneien."),
     "storm" to Triple("weather_storm_day", "Wie schlimm wird der Sturm?", "Am stärksten ist er gegen 18 Uhr."),
     "calm" to Triple("weather_calm_evening", "Do I need an umbrella tonight?", "Hardly: a few drops until midnight."),
+    "event" to Triple("calendar_event", "Was steht als Nächstes an?", "In 50 Minuten beginnt die Architekturrunde."),
+    "day" to Triple("calendar_day", "Wie sieht mein Tag aus?", "Bis Mittag ist es dicht."),
+    "week" to Triple("calendar_week", "Und die Woche?", "Am Mittwoch ist am meisten los."),
+    "week-full" to Triple("calendar_week_full", "How busy is this week?", "Very, until Friday."),
+    "merge" to Triple("merge_request_warn", "Kann das rein?", "Fast."),
+    "vault" to Triple("recipe_vault_photo", "Wie ging die Suppe noch mal?", "So steht sie in deinem Vault."),
     "recipe" to Triple("recipe_negroni_photo", "Wie macht man einen Negroni?", "Drei Zutaten zu gleichen Teilen."),
 )
 
@@ -150,6 +171,21 @@ internal fun CardInputs.tick(key: CardKey, card: Card, count: Int) {
 /** On the plan of the morning brief. */
 internal fun tickedBrief(assets: AssetManager, count: Int) = CardInputs().apply {
     if (count > 0) fixture(assets, "day_plan").let { tick(CardKey(BRIEF, it.id), checkNotNull(Card.of(it.view)), count) }
+}
+
+/**
+ * Of the cards whose picture the daemon has: `vault.jpg` on the device (see [photo]), or a picture that is made here.
+ * With the extra `photo missing` there is none, and `--ei photoMs 2500` is how long it takes.
+ */
+internal fun referencePhotos(intent: Intent) = CardPhotos { request ->
+    delay(intent.getIntExtra("photoMs", 0).toLong())
+    if (intent.getStringExtra("photo") == "missing") return@CardPhotos Reply.WidgetPicture("missing")
+    val bytes = withContext(Dispatchers.IO) {
+        val file = File("/data/local/tmp/hc-photos/vault.jpg")
+        if (file.exists()) return@withContext file.readBytes()
+        ByteArrayOutputStream().also { picture().bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+    }
+    Reply.WidgetPicture("sent", etag = request.rev, mime = "image/jpeg", dataBase64 = Base64.getEncoder().encodeToString(bytes))
 }
 
 /** The daemon of the galleries refuses everything. */

@@ -83,6 +83,8 @@ indirect enum CardBlock: Equatable {
     case cells([[CardBlock]])
     /// The same with two parts, the narrow one first.
     case split([[CardBlock]])
+    /// One of them is there.
+    case pages([[CardBlock]])
     /// Entries that are done one after the other.
     case steps([CardRow])
     /// Badges, in one line.
@@ -113,7 +115,7 @@ private extension [CardBlock] {
             let found: CardNode.Button? = switch block {
             case .buttons(let buttons): buttons.first { $0.tone == .accent && $0.action != nil }
             case .part(_, _, let blocks), .highlight(_, let blocks): blocks.firstAccent
-            case .cells(let cells), .split(let cells): cells.lazy.compactMap(\.firstAccent).first
+            case .cells(let cells), .split(let cells), .pages(let cells): cells.lazy.compactMap(\.firstAccent).first
             // A button of one row is about that row, not about the card.
             case .rows, .steps, .facts, .single: nil
             }
@@ -192,13 +194,16 @@ private struct Planner {
                 close()
                 let parts = children.map { planner.blocks([$0], scope: scope) }.filter { !$0.isEmpty }
                 if !parts.isEmpty { blocks.append(.split(parts)) }
+            case .pages(let pages):
+                close()
+                blocks.append(.pages(pages.pages.map { planner.blocks($0, scope: scope) }))
             case .badge(let badge): add(facts: [badge])
             case .button(let button): add(buttons: [button])
             case .unknown(let children): for child in children { add(child, &planner) }
             // Only a choice has options.
             case .option: break
             case .count(let count) where count == skipped: skipped = nil
-            case .text, .code, .diff, .progress, .image, .count, .divider, .cover, .course:
+            case .text, .code, .diff, .progress, .image, .count, .divider, .cover, .course, .agenda, .people:
                 close()
                 blocks.append(.single(node))
             }

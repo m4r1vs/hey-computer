@@ -131,6 +131,13 @@ public extension Card {
     /// Its first child, if that is one. It says what the title and the subtitle say.
     var cover: CardNode.Cover? { if case .cover(let cover)? = children.first { cover } else { nil } }
 
+    /// Those that the rows of the cover's `hours` choose from.
+    var pages: CardNode.Pages? {
+        var pages: CardNode.Pages?
+        walk { if pages == nil, case .pages(let own) = $0 { pages = own } }
+        return pages
+    }
+
     /// All that can stand there: its own, and those of the points of its courses.
     var covers: [CardNode.Cover] {
         guard let own = cover else { return [] }
@@ -177,13 +184,17 @@ public extension Card {
     var visibleTexts: [String] {
         var texts = cover == nil ? [title, subtitle].compactMap(\.self) : []
         let steps = steps(with: [:])
-        walk { node in
+        func add(_ node: CardNode) {
             if case .item(let item) = node, let portion = item.portion, let portion = portion.text(at: portion.of.map({ steps[$0] ?? 0 }) ?? 0) {
                 texts += [portion.amount, portion.unit, item.title, item.subtitle].compactMap(\.self)
             } else {
                 texts += node.ownTexts
             }
+            // The buttons of an agenda stand among its other texts.
+            if case .agenda = node { return }
+            node.children.forEach(add)
         }
+        children.forEach(add)
         return texts
     }
 
@@ -252,6 +263,7 @@ private extension CardNode {
         case .stepper(let stepper): [stepper.label, stepper.text(stepper.value)]
         case .cover(let cover):
             [cover.over, cover.overNote, cover.figure, cover.title, cover.note].compactMap(\.self)
+                + (cover.track.map { track in ([track.into] + track.stops.flatMap { [$0.label, $0.value] }).compactMap(\.self) } ?? [])
                 + cover.figures.flatMap { [$0.label, $0.value, $0.unit].compactMap(\.self) }
         case .course(let course):
             [course.amountLabel, course.extraLabel].compactMap(\.self) + course.points.flatMap { point in
@@ -261,7 +273,10 @@ private extension CardNode {
         case .choice(let choice): [choice.label]
         case .option(let option): [option.label]
         case .field(let field): [field.label]
-        case .row, .grid, .split, .list, .code, .diff, .divider, .count, .unknown: []
+        case .agenda(let entries): entries.flatMap { [$0.when, $0.whenNote, $0.title, $0.subtitle].compactMap(\.self) + $0.notes.map(\.text) + [$0.button?.label].compactMap(\.self) }
+        case .people(let groups):
+            groups.flatMap { group in ([group.label] + group.people.flatMap { [$0.name, $0.note] } + [group.more]).compactMap(\.self) }
+        case .row, .grid, .split, .list, .code, .diff, .divider, .count, .unknown, .pages: []
         }
     }
 }

@@ -1,0 +1,508 @@
+{
+  "about": "A trip of two weeks that began before this one and ends after it, and nothing that matters more than the rest.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "busy": true,
+          "calendar": "personal",
+          "end": "2027-04-07",
+          "start": "2027-03-24",
+          "title": "Easter holidays"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-04-02",
+          "place": "Hall 4",
+          "start": "2027-03-30",
+          "title": "Trade fair"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-03-30T12:00",
+          "start": "2027-03-30T11:00",
+          "title": "Talk"
+        },
+        {
+          "calendar": "personal",
+          "start": "2027-04-03T09:00",
+          "title": "Helping Emil move"
+        }
+      ],
+      "lang": "en",
+      "week": "2027-04-02",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Week 13"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "13 · 4 events",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "1 h of work",
+            "type": "text"
+          }
+        ],
+        "figure": "13",
+        "hours": {
+          "from": 420,
+          "panes": [
+            {
+              "begins": false,
+              "ends": false,
+              "first": 0,
+              "last": 6,
+              "look": "clear",
+              "title": "Easter holidays"
+            },
+            {
+              "first": 1,
+              "last": 3,
+              "look": "solid",
+              "title": "Trade fair"
+            }
+          ],
+          "rows": [
+            {
+              "label": "Mon",
+              "note": "29",
+              "spans": []
+            },
+            {
+              "label": "Tue",
+              "note": "30",
+              "spans": [
+                {
+                  "from": 660,
+                  "look": "solid",
+                  "to": 720
+                }
+              ]
+            },
+            {
+              "label": "Wed",
+              "note": "31",
+              "spans": []
+            },
+            {
+              "label": "Thu",
+              "note": "1",
+              "spans": []
+            },
+            {
+              "label": "Fri",
+              "note": "2",
+              "spans": []
+            },
+            {
+              "label": "Sat",
+              "note": "3",
+              "spans": [
+                {
+                  "from": 540,
+                  "look": "clear",
+                  "open": true,
+                  "to": 600
+                }
+              ]
+            },
+            {
+              "label": "Sun",
+              "note": "4",
+              "spans": []
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            }
+          ],
+          "to": 1200
+        },
+        "note": "1 h of work",
+        "over": "Week",
+        "over_note": "29 March to 4 April 2027",
+        "title": "4 events",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "text": "Monday, 29 March",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "all day, day 6 of 14",
+                "title": "Easter holidays",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 0,
+        "pages": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 6 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 6 of 14"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Monday, 29 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 7 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "all day, day 1 of 3",
+                            "subtitle": "Hall 4",
+                            "title": "Trade fair",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "11:00–12:00",
+                            "title": "Talk",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 7 of 14"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Hall 4",
+                        "title": "Trade fair",
+                        "when": "all day",
+                        "when_note": "day 1 of 3"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Talk",
+                        "when": "11:00",
+                        "when_note": "12:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Tuesday, 30 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 8 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "all day, day 2 of 3",
+                            "subtitle": "Hall 4",
+                            "title": "Trade fair",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 8 of 14"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Hall 4",
+                        "title": "Trade fair",
+                        "when": "all day",
+                        "when_note": "day 2 of 3"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Wednesday, 31 March",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 9 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "all day, day 3 of 3",
+                            "subtitle": "Hall 4",
+                            "title": "Trade fair",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 9 of 14"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Hall 4",
+                        "title": "Trade fair",
+                        "when": "all day",
+                        "when_note": "day 3 of 3"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Thursday, 1 April",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 10 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 10 of 14"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Friday, 2 April",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 11 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:00",
+                            "title": "Helping Emil move",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 11 of 14"
+                      },
+                      {
+                        "look": "clear",
+                        "title": "Helping Emil move",
+                        "when": "9:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Saturday, 3 April",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "all day, day 12 of 14",
+                            "title": "Easter holidays",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Easter holidays",
+                        "when": "all day",
+                        "when_note": "day 12 of 14"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Sunday, 4 April",
+                "type": "section"
+              }
+            ]
+          }
+        ],
+        "type": "pages"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Week · 29 March to 4 April 2027",
+    "title": "Week 13"
+  }
+}

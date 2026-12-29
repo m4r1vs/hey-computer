@@ -270,6 +270,17 @@ of a `course` takes the place of the card's while the point is chosen, which is 
 with a `portion` shows `amounts[value - min]` and `units[value - min]` of the stepper named in `of`
 (without `of` the only entry) in front of its title, and no `meta`.
 
+**The picture of a `cover`** is an https address (`url`) that you load yourself, or a file of the
+owner's vault: then there is no `url` but `stored: true`, with `alt`. Ask for it by the card, never by
+a name: `widget_picture {turn_id, widget_id, rev, etag?}` with the `WidgetSpec.rev` of the card you
+show. One `widget_picture` answers, on `POST /v1/rpc` too. `outcome: sent` has `mime`, `data_base64`
+(at most 10 MiB decoded) and `etag`; send that one the next time, and `unchanged` says that your copy
+is still right. `missing`, or an outcome you do not know: there is no such card, it has changed, or the
+file is not there now. Draw the card without a picture then, as you do until the picture is there, and
+do not ask again for this drawing of it. Ask again when the card is opened again: a photo can come
+later than its note. `turn_id` is the id that brought you the card, also that of a message which a
+running turn took in. Keep the picture only in the app's own cache. Who may read the turn may ask; a sandbox may not.
+
 **Placing cards**: a line `::widget[<name>]` in the Markdown of an answer is the place of a card, not
 text. A card takes the free line with its name (`slot`, or `id` without one), or else the first free
 one with its `kind`. Cards without a line go below the answer, and a line without a card shows

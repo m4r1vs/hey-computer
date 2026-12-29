@@ -87,7 +87,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
             let left_out = route.list("stops").len().saturating_sub(STOPS);
             let mut all = stops.join(" · ");
             if left_out > 0 {
-                all.push_str(&format!(" · +{left_out} more"));
+                all.push_str(&format!(" ·\u{a0}+{left_out} more"));
             }
             item.children.push(Node::Disclosure {
                 title: format!("{} stops", stops.len() + left_out),

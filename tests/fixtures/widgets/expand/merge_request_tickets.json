@@ -1,0 +1,211 @@
+{
+  "about": "Two tickets, and the second has to be done first.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 410,
+      "approvals": {
+        "by": [
+          "Lena Voss",
+          "Mira Falk"
+        ],
+        "given": 2,
+        "needed": 2
+      },
+      "author": "Jonas Brandt",
+      "commits": 4,
+      "conflicts": false,
+      "created": "2027-01-05T14:00:00Z",
+      "files": 12,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 552,
+      "pipeline": {
+        "passed": 14,
+        "state": "success",
+        "total": 14
+      },
+      "removed": 35,
+      "repo": "nordlicht/buchung",
+      "source": "nor-260-vorverkauf",
+      "state": "open",
+      "target": "release/2027.1",
+      "threads_open": 0,
+      "tickets": [
+        {
+          "cycle": 14,
+          "due": "2027-01-04",
+          "key": "NOR-260",
+          "priority": "Urgent",
+          "status": "In Review",
+          "title": "Vorverkauf für das neue Tarifjahr",
+          "url": "https://git.example.org/NOR-260"
+        },
+        {
+          "assignee": "Emre Aydın",
+          "blocks": true,
+          "due": "2027-01-08",
+          "key": "QA-88",
+          "status": "In Arbeit",
+          "title": "Vorverkauf auf dem Testsystem prüfen",
+          "url": "https://git.example.org/QA-88"
+        }
+      ],
+      "title": "Fahrkarten im Voraus kaufen",
+      "url": "https://git.example.org/552"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !552"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "QA-88 ist nicht fertig",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+410 −35",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "12",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "23 Stunden",
+                "title": "Offen seit",
+                "type": "item"
+              },
+              {
+                "meta": "seit 2 Tagen",
+                "title": "Fällig",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+410 −35"
+          },
+          {
+            "label": "Dateien",
+            "value": "12"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Stunden",
+            "value": "23"
+          },
+          {
+            "label": "Fällig",
+            "value": "seit 2 Tagen"
+          }
+        ],
+        "over": "Fahrkarten im Voraus kaufen",
+        "over_note": "nordlicht/buchung !552",
+        "title": "QA-88 ist nicht fertig",
+        "track": {
+          "into": "release/2027.1",
+          "state": "open",
+          "stops": [
+            {
+              "label": "NOR-260",
+              "state": "plain",
+              "value": "In Review"
+            },
+            {
+              "label": "Pipeline",
+              "state": "done",
+              "value": "bestanden"
+            },
+            {
+              "label": "Freigaben",
+              "state": "done",
+              "value": "2 von 2"
+            },
+            {
+              "label": "Threads",
+              "state": "done",
+              "value": "alle geklärt"
+            },
+            {
+              "label": "QA-88",
+              "state": "now",
+              "value": "In Arbeit"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Lena Voss und Mira Falk",
+            "title": "Von Jonas Brandt",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "4 Commits",
+            "title": "nor-260-vorverkauf",
+            "type": "item"
+          },
+          {
+            "icon": "task",
+            "subtitle": "NOR-260 · Dringend · Zyklus 14",
+            "title": "Vorverkauf für das neue Tarifjahr",
+            "type": "item",
+            "url": "https://git.example.org/NOR-260"
+          },
+          {
+            "icon": "task",
+            "subtitle": "QA-88 · Emre Aydın · fällig 8. Januar · muss vorher fertig sein",
+            "title": "Vorverkauf auf dem Testsystem prüfen",
+            "type": "item",
+            "url": "https://git.example.org/QA-88"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/552"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Fasse zusammen, was Merge Request !552 (\"nordlicht/buchung\") ändert und worauf ich achten soll.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Zusammenfassen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Fahrkarten im Voraus kaufen · nordlicht/buchung !552",
+    "title": "Merge Request !552"
+  }
+}

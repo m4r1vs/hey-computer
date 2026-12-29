@@ -37,7 +37,7 @@ During proposal (Morning Brief or on-demand *"plan my day"*):
    - Choose check-in times around real schedule transitions (e.g. right after lunch, after a meeting cluster, or before wrap-up) inside active `work_windows`—never hardcoded clock times.
    - Cadence: **0** on days off, **0–1** on short or half-day shifts, and up to **2** on full workdays (e.g. midday `selected: true`, late afternoon `selected: false`).
 5. **Emit a single `day_plan` widget (`status: "proposed"`):**
-   - Call `show_widget(kind="day_plan", title="...", data={...})` **once** (do not stack `calendar_agenda` alongside `day_plan`). Omit the widget completely if there are no qualifying `replyNudges`, `tasks`, or `calendarBlocks`.
+   - Call `show_widget(kind="day_plan", title="...", data={...})` **once** (do not stack `calendar` alongside `day_plan`). Omit the widget completely if there are no qualifying `replyNudges`, `tasks`, or `calendarBlocks`.
    - Every section (`roterFaden`, `replyNudges`, `tasks`, `calendarBlocks`, `dailyNote`, `preDailySync`, `checkins`) is optional — omit any unused field rather than passing placeholders.
    - To mount a widget inline at a specific spot in Markdown prose (such as `album_of_the_day`), place `::widget[<kind-or-id>]` on its own line; any widget without a matching slot renders below the answer.
    - Use this canonical `camelCase` JSON schema (`kind` in `replyNudges`: `"unanswered" | "urgent" | "promised_followup" | "follow_up" | "outreach"`):

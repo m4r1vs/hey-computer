@@ -145,6 +145,22 @@ class OpenApiContractTest {
     }
 
     @Test
+    fun aPictureOfACardIsReadAsTheDaemonSendsIt() {
+        val replies = listOf(
+            """{"type":"widget_picture","outcome":"sent","etag":"5d41","mime":"image/webp","data_base64":"c291cA=="}""",
+            """{"type":"widget_picture","outcome":"unchanged","etag":"5d41"}""",
+            """{"type":"widget_picture","outcome":"missing"}""",
+        ).map { Json.parseToJsonElement(it) }
+        val read = replies.map {
+            validator.assertValid(it, "Reply", "$it")
+            InboundJson.decodeFromJsonElement(Reply.serializer(), it) as Reply.WidgetPicture
+        }
+        assertEquals(listOf("sent", "unchanged", "missing"), read.map { it.outcome })
+        assertEquals("c291cA==", read.first().dataBase64)
+        assertEquals(replies, read.map { InboundJson.encodeToJsonElement(Reply.serializer(), it) })
+    }
+
+    @Test
     fun outboundRequestsAndWsClientFramesMatchOpenApi() {
         val askMinimal = Request.Ask(text = "ping")
         val askMinimalJson = OutboundJson.encodeToJsonElement(Request.serializer(), askMinimal)
@@ -230,6 +246,8 @@ class OpenApiContractTest {
                     .withIndex().associate { (i, value) -> "input.$i" to value.toJson() },
                 actionId = "press-0001",
             ),
+            "WidgetPicture minimal" to Request.WidgetPicture(99L, "recipe", "9f2c0000aaaa1111"),
+            "WidgetPicture maximal" to Request.WidgetPicture(99L, "recipe", "9f2c0000aaaa1111", etag = "5d41402abc4b2a76"),
             "TurnGet" to Request.TurnGet(id = 99L),
             "Status" to Request.Status,
         )

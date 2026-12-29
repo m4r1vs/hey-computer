@@ -35,6 +35,8 @@ fn cards_agree_with_the_shared_fixtures() {
     run("copy", &format!("const COPY_JSON = {copy};"));
     let code = Value::from(include_str!("../../assets/code.json"));
     run("code", &format!("const CODE_JSON = {code};"));
+    let css = Value::from(include_str!("../../assets/viewer.css"));
+    run("css", &format!("const CARD_CSS = {css};"));
     run("card_dom.js", include_str!("card_dom.js"));
     run("widgets.js", include_str!("../../assets/widgets.js"));
     run("card_tests.js", include_str!("card_tests.js"));

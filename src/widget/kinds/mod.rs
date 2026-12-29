@@ -21,15 +21,18 @@
 //! lacks, or repeats).
 
 mod album_of_the_day;
+pub mod calendar;
 mod calendar_agenda;
 pub(super) mod day_plan;
 mod dev_triage;
 pub(super) mod distill_diff;
 mod hue_rooms;
-mod recipe;
+mod merge_request;
+pub mod recipe;
 pub mod tasks_journal;
 mod transit_board;
 mod weather;
+mod when;
 mod words;
 
 use std::collections::BTreeMap;
@@ -41,7 +44,7 @@ use super::host::HostAction;
 use super::limits;
 use super::reading::{Notes, Row};
 use super::tree::{
-    Action, Card, CardState, Figure, Icon, Node, Portion, Run, TextRole, Token, Tone,
+    Action, Card, CardState, Cover, Figure, Icon, Node, Portion, Run, TextRole, Token, Tone,
 };
 use super::validate::Rejection;
 
@@ -114,6 +117,8 @@ pub(super) fn build(
         "album_of_the_day" => album_of_the_day::fill,
         "weather" => weather::fill,
         "recipe" => recipe::fill,
+        "calendar" => calendar::fill,
+        "merge_request" => merge_request::fill,
         _ => return None,
     };
     let mut build = Build {
@@ -153,6 +158,8 @@ pub(super) fn check(kind: &str, data: &Value) -> Result<(), Rejection> {
     match kind {
         "weather" => weather::check(&top),
         "recipe" => recipe::check(&top),
+        "calendar" => calendar::check(&top),
+        "merge_request" => merge_request::check(&top),
         _ => {}
     }
     notes.result()
@@ -457,6 +464,18 @@ fn plain_figures(figures: &[Figure]) -> Vec<Node> {
             .node()
         })
         .collect()
+}
+
+/// The same as a cover with older elements, but for what stands over its
+/// picture: that is in the card's subtitle.
+fn plain_cover(cover: &Cover) -> Vec<Node> {
+    let head = [&cover.figure, &cover.title].map(|part| part.as_deref().unwrap_or_default());
+    let mut nodes: Vec<Node> = join(&head, " · ").map(text).into_iter().collect();
+    nodes.extend(cover.note.clone().map(note));
+    if !cover.figures.is_empty() {
+        nodes.push(list(plain_figures(&cover.figures)));
+    }
+    nodes
 }
 
 /// Code with the line ends it has in a card, and without the one that only

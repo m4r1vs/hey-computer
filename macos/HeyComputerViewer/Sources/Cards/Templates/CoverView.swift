@@ -21,36 +21,54 @@ struct CoverView<Standing: View>: View {
     /// Those that can take its place. It is as high as the highest of all, so that nothing below it
     /// moves when another one does.
     let others: [CardNode.Cover]
+    /// The address of the photo, if it has one.
+    let photo: String?
     let picture: CardPicture?
+    /// See `Crossfade`.
+    let order: Int
     /// What has become of the card, beside its first words.
     @ViewBuilder let standing: Standing
+    @Environment(\.card) private var card
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var isStill
 
     var body: some View {
-        let isDark = scheme == .dark
+        let isDark = scheme == .dark, isTile = !isDark || cover.hasArea
         VStack(alignment: .leading, spacing: 0) {
             if cover.isOnPicture {
-                CoverSpace(holdsWords: true) {
-                    AsHighAsAll {
-                        faded(Words(cover: cover, standing: standing))
-                        ForEach(Self.different(others, by: \.wordsShape), id: \.self) { Words(cover: $0, standing: standing).hidden() }
+                CoverSpace(holdsWords: true, isAsHighAsWords: isAsHighAsWords) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        AsHighAsAll {
+                            faded(Words(cover: cover, hasRoom: !isAsHighAsWords, standing: standing))
+                            ForEach(Self.different(others, by: \.wordsShape), id: \.self) { Words(cover: $0, hasRoom: !isAsHighAsWords, standing: standing).hidden() }
+                        }
+                        .padding(.horizontal, CardMetrics.padding)
+                        // They have a height, and the words the rest of it.
+                        Group {
+                            if let track = cover.track {
+                                TrackView(track: track, rim: isTile ? CoverMetrics.rim : 1)
+                            } else if let hours = cover.hours, cover.hasHours(in: card?.card) {
+                                HoursView(hours: hours).padding(.horizontal, CardMetrics.padding)
+                            }
+                        }
+                        .padding(.top, 24)
+                        .layoutPriority(1)
                     }
-                    .padding(.horizontal, CardMetrics.padding)
+                    .fixedSize(horizontal: false, vertical: isAsHighAsWords)
                     .padding(.top, 20)
-                    .padding(.bottom, isDark ? CoverMetrics.fade(holdsWords: true) - 14 : 24)
-                    .foregroundStyle(.white)
-                    .environment(\.colorScheme, .dark)
+                    .padding(.bottom, isOnCard ? 0 : isTile ? 24 : CoverMetrics.fade(holdsWords: true) - 14)
+                    .foregroundStyle(cover.isBare ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
+                    .environment(\.colorScheme, cover.isBare ? scheme : .dark)
                 }
-                .background { head }
+                .background { if !cover.isBare { head } }
             } else {
                 let under: CGFloat = isDark ? 52 : -20
                 CoverSpace(holdsWords: false, under: under) {
                     // The scene that stands in for a photo is not what it was about.
-                    PictureButton(url: cover.url ?? "", alt: cover.alt, image: picture?.url == cover.url ? picture?.image : nil) { Color.clear }
+                    PictureButton(url: photo ?? "", alt: cover.alt, image: picture?.url == photo ? picture?.image : nil) { Color.clear }
                 }
                 .background { head.padding(.bottom, -under) }
-                Words(cover: cover, standing: standing)
+                Words(cover: cover, hasRoom: !isAsHighAsWords, standing: standing)
                     .padding(.horizontal, CardMetrics.padding)
             }
             let figures = Self.different(others.map(\.figures), by: { $0.map(\.shape) }).filter { !$0.isEmpty }
@@ -61,14 +79,18 @@ struct CoverView<Standing: View>: View {
                     ForEach(figures, id: \.self) { FiguresView(figures: $0).hidden() }
                 }
                 .padding(.horizontal, CardMetrics.padding)
-                .padding(.top, !cover.isOnPicture ? 24 : isDark ? 10 : 22)
+                .padding(.top, !cover.isOnPicture ? 24 : isTile || isOnCard ? 22 : 10)
             }
         }
     }
 
+    /// Room for a picture is left only if there is one, or can be one.
+    private var isAsHighAsWords: Bool { ([cover] + others).allSatisfy(\.isDrawn) }
+    private var isOnCard: Bool { cover.isBare && isAsHighAsWords }
+
     private var head: some View {
-        Crossfade(id: picture?.url, order: picture?.order ?? 0) {
-            CoverPicture(image: picture?.image, isScene: cover.isOnPicture)
+        Crossfade(id: picture?.url, order: order) {
+            CoverPicture(image: picture?.image, isScene: cover.isOnPicture, isDrawn: cover.isDrawn)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -96,7 +118,7 @@ private extension CardNode.Figure {
 }
 
 private extension CardNode.Cover {
-    var wordsShape: [String?] { [over.map { _ in "" }, overNote.map { _ in "" }, figure?.shape, title, note?.shape] }
+    var wordsShape: [String?] { [over.map { _ in "" }, overNote.map { _ in "" }, figure?.shape, title, note?.shape, isDrawn ? "" : nil] }
 }
 
 /// The first is shown. The others only say how much room there has to be.
@@ -114,6 +136,8 @@ private struct AsHighAsAll: Layout {
 
 private struct Words<Standing: View>: View {
     let cover: CardNode.Cover
+    /// For a picture, which this one may not have.
+    let hasRoom: Bool
     let standing: Standing
 
     var body: some View {
@@ -129,13 +153,21 @@ private struct Words<Standing: View>: View {
         }
     }
 
+    private var scales: [CGFloat] {
+        if cover.hours != nil { return [1, 0.8, 0.62, 0.5] }
+        return cover.isBare && hasRoom ? [1.5, 1.25, 1] : [1]
+    }
+
     private var onPicture: some View {
         VStack(alignment: .leading, spacing: 0) {
             over
-            Spacer(minLength: 8)
+            Spacer(minLength: cover.hours != nil ? 20 : cover.figure != nil ? 8 : cover.isDrawn ? 14 : 8)
             if let figure = cover.figure {
-                NumberAndWords {
-                    Number(text: figure)
+                NumberAndWords(least: cover.hours == nil ? nil : 160) {
+                    ViewThatFits(in: .horizontal) {
+                        ForEach(scales, id: \.self) { Number(text: figure, scale: $0) }
+                            .foregroundStyle(cover.isBare ? AnyShapeStyle(.accentText) : AnyShapeStyle(.white))
+                    }
                     VStack(alignment: .leading, spacing: 2) {
                         if let title = cover.title { Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader) }
                         if let note = cover.note { Text(note).font(.body).opacity(0.88) }
@@ -147,7 +179,7 @@ private struct Words<Standing: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .shadow(color: .black.opacity(0.28), radius: 9, y: 1)
+        .shadow(color: .black.opacity(cover.isBare ? 0 : 0.28), radius: 9, y: 1)
     }
 
     private var over: some View {
@@ -155,49 +187,82 @@ private struct Words<Standing: View>: View {
         TitleAndMeta {
             if cover.over != nil || cover.overNote != nil {
                 VStack(alignment: .leading, spacing: 1) {
-                    if let over = cover.over { Text(over).font(cover.figure == nil ? .subheadline.weight(.medium) : .title3.weight(.semibold)) }
+                    if let over = cover.over {
+                        // A line of somebody else's, which can be a long one. What stands large is ours.
+                        Text(over).font(cover.figure == nil && cover.track == nil ? .subheadline.weight(.medium) : .title3.weight(.semibold))
+                            .lineLimit(cover.track == nil ? nil : 3).help(cover.track == nil ? "" : over)
+                    }
                     if let note = cover.overNote { Text(note).font(.callout).opacity(0.85) }
                 }
-                .foregroundStyle(cover.isOnPicture ? AnyShapeStyle(.white) : AnyShapeStyle(.smallPrint))
+                .foregroundStyle(cover.isBare ? AnyShapeStyle(.primary) : cover.isOnPicture ? AnyShapeStyle(.white) : AnyShapeStyle(.smallPrint))
             }
-            standing
+            if cover.isOnPicture, !cover.isBare { standing.opacity(0.88) } else { standing.foregroundStyle(.smallPrint) }
         }
     }
 
     /// As large as it can be without breaking a word.
     @ViewBuilder private var title: some View {
-        if let title = cover.title { TitleView(title: title, most: cover.isOnPicture ? 54 : 42) }
+        if let title = cover.title { TitleView(title: title, most: cover.isDrawn ? 64 : cover.isOnPicture ? 54 : 42, isShort: cover.isDrawn).foregroundStyle(cover.isBare ? AnyShapeStyle(.accentText) : cover.isOnPicture ? AnyShapeStyle(.white) : AnyShapeStyle(.primary)) }
     }
 
     /// The sign of a degree is made for text, and too large beside a large number.
     private struct Number: View {
         let text: String
+        let scale: CGFloat
+        private let digitFont: NSFont
+        private let minusFont: NSFont
+        private let degreeFont: NSFont
 
-        private let digitFont = DisplayFont.font(116, .regular, isNumber: true)
-        private let minusFont = DisplayFont.font(74, .regular)
-        private let degreeFont = DisplayFont.font(66, .regular)
+        init(text: String, scale: CGFloat = 1) {
+            self.text = text
+            self.scale = scale
+            digitFont = DisplayFont.font(116 * scale, .regular, isNumber: true)
+            minusFont = DisplayFont.font(74 * scale, .regular)
+            degreeFont = DisplayFont.font(66 * scale, .regular)
+        }
 
         var body: some View {
             let isDegree = text.hasSuffix("°")
             let digits = isDegree ? String(text.dropLast()) : text
             let isBelowZero = digits.hasPrefix("-") || digits.hasPrefix("−")
             let height = digitFont.capHeight
-            OnItsLine(above: height + 5, below: 1) {
+            OnItsLine(above: height + 5 * scale, below: scale) {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     // As large as the digits it would be a dash. It is at half their height.
-                    if isBelowZero { Text("−").font(Font(minusFont)).offset(y: 0.29 * minusFont.pointSize - height / 2).padding(.trailing, 5) }
-                    Text(isBelowZero ? String(digits.dropFirst()) : digits).font(Font(digitFont)).kerning(-3.5)
+                    if isBelowZero {
+                        Text("−").font(Font(minusFont)).offset(y: 0.29 * minusFont.pointSize - height / 2).padding(.trailing, 5 * scale)
+                    }
+                    let parts = Self.parts(isBelowZero ? String(digits.dropFirst()) : digits)
+                    ForEach(parts.indices, id: \.self) { index in
+                        Text(parts[index]).font(Font(digitFont)).kerning(-3.5 * scale)
+                            .offset(y: Self.isBetween(parts[index]) ? DisplayFont.middle(of: parts[index], digitFont) - height / 2 : 0)
+                            .padding(.horizontal, parts[index] == "–" ? 3 * scale : 0)
+                    }
                     // Its top is that of the digits.
                     if isDegree { Text("°").font(Font(degreeFont)).offset(y: degreeFont.capHeight - height) }
                 }
                 .lineLimit(1)
                 .fixedSize()
             }
-            // It is drawn in three parts, and is one number.
+            // It is drawn in parts, and is one number.
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
             // The room that most digits have at their side.
-            .padding(.leading, -2)
+            .padding(.leading, -2 * scale)
+        }
+
+        /// The colon of a time and the dash from one day to another are made for small letters, and too low
+        /// between digits of this size.
+        private static func isBetween(_ part: String) -> Bool { part == ":" || part == "–" }
+
+        private static func parts(_ digits: String) -> [String] {
+            digits.reduce(into: []) { parts, sign in
+                if let last = parts.last, !isBetween(last), !isBetween(String(sign)) {
+                    parts[parts.count - 1] = last + String(sign)
+                } else {
+                    parts.append(String(sign))
+                }
+            }
         }
     }
 }
@@ -205,16 +270,22 @@ private struct Words<Standing: View>: View {
 struct TitleView: View {
     let title: String
     let most: CGFloat
+    /// Smaller sooner than in two lines.
+    var isShort = false
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            ForEach([1, 0.84, 0.72, 0.6, 0.5], id: \.self) { part in
+            if isShort {
+                // No size is in both lists: they are the names of the views too.
+                ForEach([1, 0.92, 0.84, 0.76, 0.68, 0.62], id: \.self) { text((most * $0).rounded()).fixedSize() }
+            }
+            ForEach(isShort ? [0.6, 0.5, 0.42] : [1, 0.84, 0.72, 0.6, 0.5], id: \.self) { part in
                 let size = (most * part).rounded()
                 text(size).modifier(AsWideAsItsLongestWord(title: title, size: size, lines: part > 0.6 ? 2 : 3))
             }
             // If none fits, this one is taken, so it asks for no more than there is: it has as many
             // lines as it needs, and a word that is too wide is broken.
-            text((most * 0.5).rounded())
+            text((most * (isShort ? 0.42 : 0.5)).rounded())
         }
         .accessibilityAddTraits(.isHeader)
     }
@@ -268,11 +339,16 @@ struct TitleView: View {
 
 /// The large number, and what it means: beside it on its line where there is room, else below it.
 private struct NumberAndWords: Layout {
-    private func isBeside(_ width: CGFloat, _ subviews: Subviews) -> Bool { width >= 470 }
+    /// How much the words need to stand beside the number. Without it, the width of the card decides.
+    var least: CGFloat?
+
+    private func isBeside(_ width: CGFloat, _ subviews: Subviews) -> Bool {
+        least.map { width - subviews[0].sizeThatFits(.unspecified).width - 18 >= $0 } ?? (width >= 470)
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width.map { $0.isFinite ? $0 : 720 } ?? 720
-        let number = subviews[0].sizeThatFits(.unspecified)
+        let number = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
         if isBeside(width, subviews) {
             let words = subviews[1].sizeThatFits(ProposedViewSize(width: width - number.width - 18, height: nil))
             return CGSize(width: width, height: max(number.height, words.height))
@@ -281,13 +357,14 @@ private struct NumberAndWords: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let number = subviews[0].sizeThatFits(.unspecified)
+        let whole = ProposedViewSize(width: bounds.width, height: nil)
+        let number = subviews[0].sizeThatFits(whole)
         if isBeside(bounds.width, subviews) {
             let room = ProposedViewSize(width: bounds.width - number.width - 18, height: nil)
-            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.maxY), anchor: .bottomLeading, proposal: .unspecified)
+            subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.maxY), anchor: .bottomLeading, proposal: whole)
             subviews[1].place(at: CGPoint(x: bounds.minX + number.width + 18, y: bounds.maxY + 3), anchor: .bottomLeading, proposal: room)
         } else {
-            subviews[0].place(at: bounds.origin, proposal: .unspecified)
+            subviews[0].place(at: bounds.origin, proposal: whole)
             subviews[1].place(
                 at: CGPoint(x: bounds.minX, y: bounds.minY + number.height + 12), proposal: ProposedViewSize(width: bounds.width, height: nil)
             )
@@ -300,13 +377,14 @@ struct CoverSpace: Layout {
     let holdsWords: Bool
     /// How much of its end what follows lies on.
     var under: CGFloat = 0
+    var isAsHighAsWords = false
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let width = proposal.width.map { $0.isFinite ? $0 : 720 } ?? 720
         let least = CoverMetrics.height(width, holdsWords: holdsWords) - under
         guard holdsWords else { return CGSize(width: width, height: least) }
         let words = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }.max() ?? 0
-        return CGSize(width: width, height: max(least, words))
+        return CGSize(width: width, height: isAsHighAsWords ? words : max(least, words))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -341,14 +419,16 @@ struct CoverPicture: View {
     /// Without one, the head is a quiet one in the color of the theme.
     let image: NSImage?
     let isScene: Bool
+    var isDrawn = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.self) private var environment
 
     /// Dark goes over into dark as if it were one. Into light it would be smoke, so there the
-    /// picture has an edge, and the light of the card shows all around it.
+    /// picture has an edge, and the light of the card shows all around it. So has an area in one
+    /// color, which is there to tell what is on it from what is below.
     var body: some View {
         GeometryReader { room in
-            if scheme == .dark {
+            if scheme == .dark, !isDrawn {
                 Color.clear.overlay { content(in: room.size) }.clipped()
                     .mask { fading(over: CoverMetrics.fade(holdsWords: isScene) / max(room.size.height, 1)) }
                     .clipShape(.rect(topLeadingRadius: CardMetrics.radius - 1, topTrailingRadius: CardMetrics.radius - 1))
@@ -359,6 +439,13 @@ struct CoverPicture: View {
                     .padding([.horizontal, .top], CoverMetrics.rim)
             }
         }
+    }
+
+    static func area(isDrawn: Bool, in environment: EnvironmentValues) -> [Color] {
+        let color = ProminentTint.color(in: environment)
+        guard isDrawn else { return [color.mix(with: .black, by: 0.12), color.mix(with: .black, by: 0.5)] }
+        // On a dark card it has to be told from that at its dark end too.
+        return [color.mix(with: .black, by: 0.05), color.mix(with: .black, by: environment.colorScheme == .dark ? 0.26 : 0.44)]
     }
 
     private func fading(over part: CGFloat) -> some View {
@@ -372,12 +459,10 @@ struct CoverPicture: View {
     @ViewBuilder private func content(in room: CGSize) -> some View {
         if let image {
             Color.clear.overlay(alignment: .topLeading) { picture(image, in: room) }.overlay { if isScene { scrim } }.clipped()
-        } else {
+        } else if isScene || isDrawn {
+            // For a photo there is only its room until it is there.
             // White words can be read on it, whatever the color.
-            let color = ProminentTint.color(in: environment)
-            LinearGradient(
-                colors: [color.mix(with: .black, by: 0.12), color.mix(with: .black, by: 0.5)], startPoint: .topTrailing, endPoint: .bottomLeading
-            )
+            LinearGradient(colors: Self.area(isDrawn: isDrawn, in: environment), startPoint: .topTrailing, endPoint: .bottomLeading)
         }
     }
 

@@ -1,0 +1,277 @@
+{
+  "about": "Whole days, one without an end, one that is cancelled, one that goes on after midnight.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-03-11",
+      "entries": [
+        {
+          "calendar": "work",
+          "start": "2027-03-11",
+          "title": "Porto office visit"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-03-11T13:45",
+          "people": [
+            {
+              "answer": "yes",
+              "name": "Nora Whitfield"
+            }
+          ],
+          "place": "Canal Kitchen",
+          "start": "2027-03-11T12:30",
+          "title": "Lunch with Nora"
+        },
+        {
+          "calendar": "work",
+          "place": "by phone",
+          "start": "2027-03-11T17:00",
+          "title": "Contract call"
+        },
+        {
+          "calendar": "personal",
+          "cancelled": true,
+          "end": "2027-03-11T19:15",
+          "start": "2027-03-11T18:15",
+          "title": "Yoga"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-03-12T01:00",
+          "place": "Pier 4",
+          "start": "2027-03-11T20:00",
+          "title": "Launch party"
+        }
+      ],
+      "lang": "en",
+      "text": "Quiet day, late night",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Thursday"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "11 · Quiet day, late night",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "4 events",
+            "type": "text"
+          }
+        ],
+        "figure": "11",
+        "hours": {
+          "from": 420,
+          "panes": [
+            {
+              "first": 0,
+              "last": 0,
+              "look": "solid",
+              "title": "Porto office visit"
+            }
+          ],
+          "rows": [
+            {
+              "spans": [
+                {
+                  "from": 750,
+                  "look": "clear",
+                  "to": 825
+                },
+                {
+                  "from": 1020,
+                  "look": "solid",
+                  "open": true,
+                  "to": 1080
+                },
+                {
+                  "from": 1200,
+                  "look": "clear",
+                  "to": 1500
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            },
+            {
+              "at": 1380,
+              "text": "23"
+            },
+            {
+              "at": 1440,
+              "text": "0"
+            },
+            {
+              "at": 1500,
+              "text": "1"
+            },
+            {
+              "at": 1560,
+              "text": "2"
+            }
+          ],
+          "to": 1560
+        },
+        "note": "4 events",
+        "over": "Thursday",
+        "over_note": "March 2027",
+        "title": "Quiet day, late night",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "all day",
+                "title": "Porto office visit",
+                "type": "item"
+              },
+              {
+                "meta": "12:30–13:45",
+                "subtitle": "Canal Kitchen · Nora Whitfield",
+                "title": "Lunch with Nora",
+                "type": "item"
+              },
+              {
+                "meta": "17:00",
+                "subtitle": "by phone",
+                "title": "Contract call",
+                "type": "item"
+              },
+              {
+                "meta": "18:15–19:15",
+                "subtitle": "Cancelled",
+                "title": "Yoga",
+                "tone": "bad",
+                "type": "item"
+              },
+              {
+                "meta": "20:00 → 1:00",
+                "subtitle": "Pier 4",
+                "title": "Launch party",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "entries": [
+          {
+            "look": "solid",
+            "title": "Porto office visit",
+            "when": "all day"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Canal Kitchen · Nora Whitfield",
+            "title": "Lunch with Nora",
+            "when": "12:30",
+            "when_note": "13:45"
+          },
+          {
+            "look": "solid",
+            "subtitle": "by phone",
+            "title": "Contract call",
+            "when": "17:00"
+          },
+          {
+            "faint": true,
+            "look": "clear",
+            "notes": [
+              {
+                "text": "Cancelled",
+                "tone": "bad"
+              }
+            ],
+            "title": "Yoga",
+            "when": "18:15",
+            "when_note": "19:15"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Pier 4",
+            "title": "Launch party",
+            "when": "20:00",
+            "when_note": "→ 1:00"
+          }
+        ],
+        "type": "agenda"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Thursday · March 2027",
+    "title": "Thursday"
+  }
+}

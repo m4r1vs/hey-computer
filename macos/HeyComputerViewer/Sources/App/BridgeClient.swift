@@ -356,14 +356,18 @@ public actor BridgeClient {
             while !Task.isCancelled {
                 let n = Darwin.read(stdoutReadFd, &chunk, chunk.count)
                 if n > 0 {
-                    pendingBytes.append(contentsOf: chunk[0..<n])
-                    while let nlIndex = pendingBytes.firstIndex(of: 0x0A) {
-                        let line = Data(pendingBytes[pendingBytes.startIndex..<nlIndex])
-                        pendingBytes.removeSubrange(pendingBytes.startIndex...nlIndex)
+                    // Only what is new is searched: a line with a photo in it has many megabytes.
+                    var rest = chunk[0..<n]
+                    while let end = rest.firstIndex(of: 0x0A) {
+                        pendingBytes.append(contentsOf: rest[..<end])
+                        rest = rest[(end + 1)...]
+                        let line = pendingBytes
+                        pendingBytes = Data()
                         if !line.isEmpty {
                             await self?.handleStdoutLine(line, generation: currentGen)
                         }
                     }
+                    pendingBytes.append(contentsOf: rest)
                 } else if n == 0 {
                     if !pendingBytes.isEmpty {
                         let remaining = pendingBytes

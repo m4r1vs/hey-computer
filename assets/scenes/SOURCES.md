@@ -2,26 +2,37 @@
 
 The pictures a card can name in `cover.scene`. 1456 × 760, WebP, the same files on every host.
 
-The skies are views of panoramas from [Poly Haven](https://polyhaven.com/hdris), all
-[CC0](https://polyhaven.com/license), graded by `source/skies.py`. What is said to be drawn, the
-script draws.
+© Marius Niveri, all rights reserved. Not covered by the licence of anything else in this
+repository.
 
-| Scene | Panorama | Drawn |
-| --- | --- | --- |
-| sun | kloofendal_43d_clear_puresky | |
-| partly | kloofendal_48d_partly_cloudy_puresky | |
-| cloud | cedar_bridge | |
-| fog | misty_pines | |
-| dusk | belfast_sunset_puresky | |
-| rain | overcast_soil_puresky | the lights of a street, drops on a window |
-| storm | overcast_soil_puresky | lightning |
-| snow | snowy_park_01 | flakes |
-| night | rogland_clear_night | |
-| night_cloud | solitude_night | |
-| night_rain | vignaioli_night | drops on a window |
+| Scene | Photo |
+| --- | --- |
+| sun | clear-sky.jpg |
+| partly | party-cloudy.heif |
+| dusk | dusk.heif |
+| night | clear-sky-nights-stars.jpg |
+| fog | fog.jpg |
+| fog_night | fog-night.heif |
+| drizzle | drizzle.heif |
+| rain | rain.JPG |
+| gale | storm.heif |
+| storm | thunder.jpg |
+| snow | snow.jpg |
+| snow_sun | snow-clear-sky.png |
+| snow_night | snowstorm-night.png |
+| cloud | overcast.jpg |
+| cloud_night | overcast-night.jpg |
+| rain_night | rain-night |
 
-`citrus`, `berry`, `herb`, `grain`, `cocoa` and `sea`, for a recipe without a photo, are drawn
-entirely by `source/kitchen.py`: the light of a window on a painted wall.
+`source/photos.py` changes crop, light, contrast and color only, and leaves out all metadata. The
+photos themselves are not in the repository.
 
-To make them again (Python with numpy, scipy and pillow), put the tonemapped JPGs into
-`$SCENES_WORK/pano`, run both scripts and convert with `cwebp -q 80`.
+## No others
+
+A card has a picture only if it is the picture of what the card shows: no stock photos, and nothing
+that only fills the head. A recipe has the photo of its page or none.
+
+## To make them again
+
+Python with numpy, pillow and pillow-heif, then
+`source/photos.py <folder of the photos> assets/scenes`.

@@ -30,6 +30,7 @@ import io.github.m4r1vs.heycomputer.widget.CardAbilities
 import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardKey
+import io.github.m4r1vs.heycomputer.widget.StoredPhoto
 
 /**
  * Cards of `tests/fixtures/widgets`, as they stand in an answer. `view` names them without `.json`, separated by `,`.
@@ -56,6 +57,7 @@ class CardReferenceActivity : ComponentActivity() {
             hasDaemonActions = intent.getBooleanExtra("actions", true),
         )
         val ticks = intent.getIntExtra("ticks", 0)
+        val photos = referencePhotos(intent).open()
         cards.forEachIndexed { index, card -> inputs.tick(CardKey(1, "$index"), card, ticks) }
         setContent {
             HeyComputerTheme {
@@ -73,6 +75,7 @@ class CardReferenceActivity : ComponentActivity() {
                                     onAction = { _, _, _ -> },
                                     isReplaced = isReplaced,
                                     abilities = abilities,
+                                    photo = StoredPhoto(photos, CardKey(1, "$index"), "reference"),
                                 )
                             }
                         }

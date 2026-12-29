@@ -59,6 +59,15 @@ class CardFixturesTest {
         }
     }
 
+    @Test
+    fun aPhotoFromTheVaultIsAnnounced() {
+        fun isStored(name: String) = fixtures("expand").single { it.first == "expand/$name.json" }.let { (name, fixture) ->
+            card(name, fixture).children.filterIsInstance<CardNode.Cover>().single().cover.stored
+        }
+        assertTrue(isStored("recipe_vault_photo"))
+        assertFalse(isStored("recipe_negroni"))
+    }
+
     /** All words of the tree that somebody can read or that mean something, so that no field is left behind. */
     private fun texts(view: JsonElement): List<String> = buildList {
         fun go(raw: JsonElement) {
@@ -74,12 +83,17 @@ class CardFixturesTest {
 
     /** What these say with elements of their own, they say again in older ones. */
     private fun isForOlderClients(key: String, element: JsonObject): Boolean =
-        key == "children" && element["type"]?.jsonPrimitive?.content in setOf("cover", "course", "stepper")
+        key == "children" && element["type"]?.jsonPrimitive?.content in setOf("cover", "course", "stepper", "agenda", "people", "pages")
 
     private fun textsOf(cover: CardCover): List<String?> = with(cover) {
         listOf(url, alt.ifEmpty { null }, over, overNote, figure, title, note) +
-            figures.flatMap { listOf(it.label, it.value, it.unit) }
+            figures.flatMap { listOf(it.label, it.value, it.unit) } + track?.into +
+            track?.stops.orEmpty().flatMap { listOf(it.label, it.value) } + hours?.let(::textsOf).orEmpty()
     }
+
+    private fun textsOf(hours: Hours): List<String?> = listOf(hours.nowText) + hours.ticks.map { it.text } +
+        hours.panes.map { it.title } +
+        hours.rows.flatMap { row -> listOf(row.label, row.note, row.aside) + row.spans.map { it.title } }
 
     private fun read(card: Card): List<String> = buildList {
         fun say(vararg texts: String?) = addAll(texts.filterNotNull())
@@ -112,6 +126,13 @@ class CardFixturesTest {
                     }
                 }
                 is CardNode.Stepper -> say(node.label, *node.texts.toTypedArray())
+                is CardNode.Agenda -> for (entry in node.entries) {
+                    with(entry) { say(at, atNote, title, subtitle, url, *notes.map { it.text }.toTypedArray()) }
+                }
+                is CardNode.People -> for (group in node.groups) {
+                    say(group.label, group.more)
+                    for (person in group.people) say(person.name, person.initials, person.note)
+                }
                 is CardNode.Disclosure -> say(node.title)
                 is CardNode.Text -> say(node.text)
                 is CardNode.Badge -> say(node.text)
@@ -133,7 +154,7 @@ class CardFixturesTest {
                 is CardNode.Option -> say(node.value, node.label)
                 is CardNode.Field -> say(node.label, node.value)
                 is CardNode.Row, is CardNode.Grid, is CardNode.Rows, is CardNode.Split, CardNode.Divider,
-                is CardNode.Unknown,
+                is CardNode.Pages, is CardNode.Unknown,
                 -> Unit
             }
         }
@@ -156,8 +177,18 @@ class CardFixturesTest {
                     is CardNode.Image -> seen.add(node.aspect)
                     is CardNode.Code -> node.lines.flatten().mapTo(seen) { it.token }
                     is CardNode.Diff -> node.lines.mapTo(seen) { it.op }
-                    is CardNode.Cover -> node.cover.scene?.let(seen::add)
+                    is CardNode.Cover -> with(node.cover) {
+                        scene?.let(seen::add)
+                        track?.stops?.mapTo(seen) { it.state }
+                        hours?.rows?.flatMap { it.spans }?.mapTo(seen) { it.look }
+                    }
+                    is CardNode.Agenda -> node.entries.forEach { entry ->
+                        seen.add(entry.look)
+                        entry.notes.forEach { seen.addAll(listOfNotNull(it.tone, it.icon)) }
+                    }
+                    is CardNode.People -> node.groups.mapTo(seen) { it.answer }
                     is CardNode.Course -> node.points.forEach { point ->
+                        node.per?.let(seen::add)
                         seen.addAll(listOfNotNull(point.sky, point.cover?.scene))
                     }
                     else -> Unit
@@ -177,12 +208,18 @@ class CardFixturesTest {
                     if (tone != Tone.NEUTRAL) readTones++
                     if (icon != null) readIcons++
                     if (node is CardNode.Course) readTones += node.points.count { it.tone != Tone.NEUTRAL }
+                    if (node is CardNode.Agenda) {
+                        val notes = node.entries.flatMap { it.notes }
+                        readTones += notes.count { it.tone != Tone.NEUTRAL }
+                        readIcons += notes.count { it.icon != null }
+                    }
                 }
                 assertEquals("$name: tones", tones, readTones)
                 assertEquals("$name: icons", icons, readIcons)
             }
         }
-        for (some in listOf(Tone.GOOD, TextRole.LEAD, DiffOp.DEL, DiffOp.ADD, CodeToken.KEYWORD) + Sky.entries) {
+        for (some in listOf(Tone.GOOD, TextRole.LEAD, DiffOp.DEL, DiffOp.ADD, CodeToken.KEYWORD) + Sky.entries +
+            StopState.entries + Look.entries + Answer.entries + Per.entries) {
             assertTrue("$some is in no fixture", some in seen)
         }
     }
@@ -337,7 +374,52 @@ class CardFixturesTest {
         ) as CardNode.Course
         assertEquals(listOf(CoursePoint("Mo", high = 0, amount = 0, amountText = "0"), CoursePoint("Di")), course.points)
         assertEquals("the older elements are not drawn as well", emptyList<CardNode>(), course.children)
-        assertFalse(course.isRange)
+        assertFalse(course.isOfDays)
+    }
+
+    @Test
+    fun aCourseSaysWhatItsPointsAre() {
+        fun course(more: String) =
+            only("""{"type":"course","points":[{"label":"Mo","high":3$more}""") as CardNode.Course
+        assertTrue("a day of which only one number is known", course("""}],"per":"day"""").isOfDays)
+        assertFalse(course(""","low":1}],"per":"hour"""").isOfDays)
+        assertTrue("an older server does not say it", course(""","low":1}]""").isOfDays)
+        assertTrue("nor is this known", course(""","low":1}],"per":"moon"""").isOfDays)
+    }
+
+    @Test
+    fun whatIsPlannedIsReadForgivingly() {
+        val hours = (
+            only(
+                """{"type":"cover","hours":{"from":-60,"to":1500,"rows":[{"spans":[{"from":-90,"to":30,"look":"frogs"},
+                {"from":60,"to":90,"lane":7,"lanes":2},{"from":60,"to":90,"lanes":0}]}],
+                "panes":[{"first":0,"last":0,"title":"A","ends":false}]}}""",
+            ) as CardNode.Cover
+        ).cover.hours!!
+        val expected = listOf(Span(-90, 30), Span(60, 90, lane = 1, lanes = 2), Span(60, 90))
+        assertEquals("in one of the lanes that there are", expected, hours.rows.single().spans)
+        assertEquals(listOf(Pane(0, 0, "A", ends = false)), hours.panes)
+    }
+
+    @Test
+    fun aButtonOfAnEntryIsAControlOfTheCard() {
+        val agenda = only(
+            """{"type":"agenda","entries":[{"title":"A","button":{"type":"button","name":"a","label":"Join"}},
+                {"title":"B","button":{"type":"button"}},{"title":"C","look":"free"}],"children":[{"type":"divider"}]}""",
+        ) as CardNode.Agenda
+        assertEquals(listOf("A", "B", "C"), agenda.entries.map { it.title })
+        assertEquals("one that cannot be read costs only itself", listOf("a"), agenda.children.map { (it as CardNode.Button).name })
+    }
+
+    @Test
+    fun whatIsOnAllPagesIsPartOfTheCard() {
+        val pages = only(
+            """{"type":"pages","current":2,"pages":[{"children":[{"type":"text","text":"A"}]},{},{"children":[{"type":"frogs"}]}],
+                "children":[{"type":"text","text":"older"}]}""",
+        ) as CardNode.Pages
+        assertEquals(2, pages.current)
+        assertEquals(listOf(1, 0, 1), pages.pages.map { it.size })
+        assertEquals(listOf(CardNode.Text("A", TextRole.BODY, Tone.NEUTRAL), CardNode.Unknown(emptyList())), pages.children)
     }
 
     @Test
@@ -396,7 +478,8 @@ class CardFixturesTest {
 
     private companion object {
         /** Keys whose text is not shown but means something. */
-        val WORDS = setOf("type", "state", "tone", "icon", "role", "aspect", "token", "op", "scene", "sky")
+        val WORDS = setOf("type", "state", "tone", "icon", "role", "aspect", "token", "op", "scene", "sky", "look",
+            "answer", "per")
     }
 
     @Test

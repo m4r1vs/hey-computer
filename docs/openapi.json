@@ -263,6 +263,16 @@
           "Waiting for `org.freedesktop.secrets` default collection to unlock before starting the ACP agent (`agent.wait_for_keyring = true`)."
         ]
       },
+      "Answer": {
+        "description": "An unknown word reads as `open`.",
+        "enum": [
+          "yes",
+          "maybe",
+          "no",
+          "open"
+        ],
+        "type": "string"
+      },
       "Aspect": {
         "enum": [
           "wide",
@@ -602,7 +612,7 @@
         "description": "A picture and what stands on it or below it. Everything may be missing.",
         "properties": {
           "alt": {
-            "description": "What the picture of `url` shows.",
+            "description": "What the picture shows.",
             "type": "string"
           },
           "figure": {
@@ -618,6 +628,17 @@
               "$ref": "#/components/schemas/Figure"
             },
             "type": "array"
+          },
+          "hours": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Hours"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Drawn over the picture."
           },
           "note": {
             "type": [
@@ -650,11 +671,26 @@
             ],
             "description": "Shown if there is no `url`, or if that picture does not load. Without\neither the head has the color of the theme."
           },
+          "stored": {
+            "description": "The picture is a file of the owner's vault, and there is no `url` then.\n`widget_picture` with the turn and the id of the card brings it. The\nfile may be gone: such a card is drawn as one without a picture.",
+            "type": "boolean"
+          },
           "title": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "track": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Track"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Drawn in the place of a picture."
           },
           "url": {
             "type": [
@@ -1200,6 +1236,103 @@
         ],
         "type": "object"
       },
+      "Entry": {
+        "description": "One row of an `agenda`.",
+        "properties": {
+          "button": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Node"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A `button` like any other."
+          },
+          "faint": {
+            "type": "boolean"
+          },
+          "journey": {
+            "description": "Is a journey itself: a flight, a night train.",
+            "type": "boolean"
+          },
+          "lane": {
+            "description": "1 if it begins while one above it is not over.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "look": {
+            "$ref": "#/components/schemas/Look",
+            "default": "solid"
+          },
+          "notes": {
+            "items": {
+              "$ref": "#/components/schemas/EntryNote"
+            },
+            "type": "array"
+          },
+          "subtitle": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "when": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "when_note": {
+            "description": "Below `when`: the end, or how long it takes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "look",
+          "title"
+        ],
+        "type": "object"
+      },
+      "EntryNote": {
+        "description": "What it is in the way of, that it is cancelled, the time elsewhere.",
+        "properties": {
+          "icon": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Icon"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "tone": {
+            "$ref": "#/components/schemas/Tone"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
       "FailReason": {
         "description": "Why a request produced no answer.\n\n- `cancelled`: `cancel`, or the waiting client went away.\n- `timeout`: A latency-SLA turn exceeded its wall-clock deadline.\n- `limit_reached`: A per-turn limit was reached.\n- `agent_down`: The agent could not be started, or exited mid-request.\n- `keyring_locked`: `agent.wait_for_keyring` is enabled and the login keyring is still locked.\n- `agent_error`: The agent refused the request; the message is what it said.\n- `denied`: The only thing the agent tried was refused by the deny list.\n- `empty`: The agent finished without saying anything.\n- `network_error`: Transient upstream network or DNS failure (offline outage or `agy` soft network banner).",
         "enum": [
@@ -1702,8 +1835,97 @@
         ],
         "type": "object"
       },
+      "Hours": {
+        "description": "Time from left to right in the light of its hours, and what is planned in\nit. Every number is in minutes from the midnight that a row begins with, and\nmay be below 0 or above 1440: a row shows what of it is between `from` and\n`to`.",
+        "properties": {
+          "from": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "now": {
+            "description": "When the data was read, on the row that is `today`, or the only one.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "now_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "panes": {
+            "description": "What takes whole rows.",
+            "items": {
+              "$ref": "#/components/schemas/Pane"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "One for a day, seven for a week.",
+            "items": {
+              "$ref": "#/components/schemas/HoursRow"
+            },
+            "type": "array"
+          },
+          "ticks": {
+            "items": {
+              "$ref": "#/components/schemas/Tick"
+            },
+            "type": "array"
+          },
+          "to": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "HoursRow": {
+        "properties": {
+          "aside": {
+            "description": "Beside what is planned: a birthday takes no time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spans": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Span"
+            },
+            "type": "array"
+          },
+          "today": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "spans"
+        ],
+        "type": "object"
+      },
       "Icon": {
-        "description": "Each host has its own drawing for every name. `none` is what an unknown\nname decodes to.",
+        "description": "Each host has its own drawing for every name. `none` is what an unknown\nname decodes to.\n\n- `way`: On foot, or getting there in general.\n- `again`: It comes again.",
         "enum": [
           "calendar",
           "clock",
@@ -1727,9 +1949,46 @@
           "branch",
           "memory",
           "note",
-          "none"
+          "bike",
+          "car",
+          "plane",
+          "globe",
+          "none",
+          "way",
+          "again"
         ],
-        "type": "string"
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "",
+          "On foot, or getting there in general.",
+          "It comes again."
+        ]
       },
       "InboxMessage": {
         "description": "Queued follow-up or peer-thread message waiting in a thread's runtime inbox.",
@@ -1999,6 +2258,22 @@
         ],
         "type": "object"
       },
+      "Look": {
+        "description": "Whose time it is, without a color. An unknown word reads as `solid`.\n\n- `clear`: Private.\n- `way`: Getting there.\n- `free`: Nothing is planned.\n- `solid`: Work.",
+        "enum": [
+          "clear",
+          "way",
+          "free",
+          "solid"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "Private.",
+          "Getting there.",
+          "Nothing is planned.",
+          "Work."
+        ]
+      },
       "ManagedSessionMeta": {
         "description": "Managed orchestration metadata merged from `hey-computer`'s `coding_sessions` table.",
         "properties": {
@@ -2159,6 +2434,7 @@
       "Node": {
         "discriminator": {
           "mapping": {
+            "agenda": "#/components/schemas/NodeAgenda",
             "badge": "#/components/schemas/NodeBadge",
             "button": "#/components/schemas/NodeButton",
             "choice": "#/components/schemas/NodeChoice",
@@ -2175,6 +2451,8 @@
             "item": "#/components/schemas/NodeItem",
             "list": "#/components/schemas/NodeList",
             "option": "#/components/schemas/NodeOption",
+            "pages": "#/components/schemas/NodePages",
+            "people": "#/components/schemas/NodePeople",
             "progress": "#/components/schemas/NodeProgress",
             "row": "#/components/schemas/NodeRow",
             "section": "#/components/schemas/NodeSection",
@@ -2258,8 +2536,43 @@
           },
           {
             "$ref": "#/components/schemas/NodeStepper"
+          },
+          {
+            "$ref": "#/components/schemas/NodeAgenda"
+          },
+          {
+            "$ref": "#/components/schemas/NodePeople"
+          },
+          {
+            "$ref": "#/components/schemas/NodePages"
           }
         ]
+      },
+      "NodeAgenda": {
+        "description": "What is planned, in the order of the day, with the free time and the\nways between.",
+        "properties": {
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/Entry"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "agenda",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "entries"
+        ],
+        "type": "object"
       },
       "NodeAgentEvent": {
         "description": "What the node's agent reports about a task. Every kind but `Progress` is\nfinal and comes once.",
@@ -2991,6 +3304,17 @@
               "null"
             ]
           },
+          "per": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Per"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether a point is a day or an hour."
+          },
           "points": {
             "items": {
               "$ref": "#/components/schemas/Point"
@@ -3009,10 +3333,10 @@
         "type": "object"
       },
       "NodeCover": {
-        "description": "The head of a card: a picture with a few words, and figures below it.\nIf it is the first child, a host does not draw the card's own `title`\nand `subtitle`. Only the built-in kinds make it, and the three below.\n\n`children` of this one, of `course` and of `stepper` say the same with\nolder elements, for a host that does not know these. One that does\nleaves them out: see [`Node::fallback`].",
+        "description": "The head of a card: a picture with a few words, and figures below it.\nIf it is the first child, a host does not draw the card's own `title`\nand `subtitle`. Only the built-in kinds make it, and those below.\n\n`children` of this one, of `course`, `stepper`, `agenda`, `people` and\n`pages` say the same with older elements, for a host that does not know\nthese. One that does leaves them out: see [`Node::fallback`].",
         "properties": {
           "alt": {
-            "description": "What the picture of `url` shows.",
+            "description": "What the picture shows.",
             "type": "string"
           },
           "children": {
@@ -3034,6 +3358,17 @@
               "$ref": "#/components/schemas/Figure"
             },
             "type": "array"
+          },
+          "hours": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Hours"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Drawn over the picture."
           },
           "note": {
             "type": [
@@ -3066,11 +3401,26 @@
             ],
             "description": "Shown if there is no `url`, or if that picture does not load. Without\neither the head has the color of the theme."
           },
+          "stored": {
+            "description": "The picture is a file of the owner's vault, and there is no `url` then.\n`widget_picture` with the turn and the id of the card brings it. The\nfile may be gone: such a card is drawn as one without a picture.",
+            "type": "boolean"
+          },
           "title": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "track": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Track"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Drawn in the place of a picture."
           },
           "type": {
             "const": "cover",
@@ -3414,6 +3764,65 @@
           "type",
           "value",
           "label"
+        ],
+        "type": "object"
+      },
+      "NodePages": {
+        "description": "One of `pages` is shown. The page at `n` belongs to the row at `n` of\nthe `hours` in the card's cover, and is shown while that row is chosen.\nUntil then it is the one at `current`, which may be one after those of\nthe rows: it belongs to none of them.\n\nWhich one is chosen is never sent. Its `children` say what the page at\n`current` says.",
+        "properties": {
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "current": {
+            "default": 0,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pages": {
+            "items": {
+              "$ref": "#/components/schemas/Page"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "pages",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "current",
+          "pages"
+        ],
+        "type": "object"
+      },
+      "NodePeople": {
+        "description": "Who is there, in groups by what they answered.",
+        "properties": {
+          "children": {
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          },
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/PeopleGroup"
+            },
+            "type": "array"
+          },
+          "type": {
+            "const": "people",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "groups"
         ],
         "type": "object"
       },
@@ -5271,6 +5680,58 @@
         },
         "type": "object"
       },
+      "Page": {
+        "description": "One of the `pages`.",
+        "properties": {
+          "children": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Node"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "children"
+        ],
+        "type": "object"
+      },
+      "Pane": {
+        "properties": {
+          "begins": {
+            "description": "Not if it began before the first row.",
+            "type": "boolean"
+          },
+          "ends": {
+            "type": "boolean"
+          },
+          "first": {
+            "description": "The first and the last of the rows it takes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "look": {
+            "$ref": "#/components/schemas/Look",
+            "default": "solid"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "first",
+          "last",
+          "title",
+          "look"
+        ],
+        "type": "object"
+      },
       "PendingQuestion": {
         "description": "Unanswered runtime clarification question pausing a `needs_attention` thread.",
         "properties": {
@@ -5289,6 +5750,68 @@
           "question",
           "kind",
           "asked_at_ms"
+        ],
+        "type": "object"
+      },
+      "PeopleGroup": {
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/Answer",
+            "default": "open"
+          },
+          "label": {
+            "description": "With how many there are.",
+            "type": "string"
+          },
+          "more": {
+            "description": "How many are not among `people`, in words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "people": {
+            "items": {
+              "$ref": "#/components/schemas/Person"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "label",
+          "answer",
+          "people"
+        ],
+        "type": "object"
+      },
+      "Per": {
+        "description": "What a point of a `course` is. `none` is what an unknown word reads as.",
+        "enum": [
+          "day",
+          "hour",
+          "none"
+        ],
+        "type": "string"
+      },
+      "Person": {
+        "properties": {
+          "initials": {
+            "description": "Drawn in the place of a picture. No card has pictures of people.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "initials"
         ],
         "type": "object"
       },
@@ -8094,7 +8617,8 @@
             "thread_transcript": "#/components/schemas/ReplyThreadTranscript",
             "turn": "#/components/schemas/ReplyTurn",
             "widget": "#/components/schemas/ReplyWidget",
-            "widget_action_result": "#/components/schemas/ReplyWidgetActionResult"
+            "widget_action_result": "#/components/schemas/ReplyWidgetActionResult",
+            "widget_picture": "#/components/schemas/ReplyWidgetPicture"
           },
           "propertyName": "type"
         },
@@ -8275,6 +8799,9 @@
           },
           {
             "$ref": "#/components/schemas/ReplyWidgetActionResult"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyWidgetPicture"
           },
           {
             "$ref": "#/components/schemas/ReplyError"
@@ -9947,6 +10474,48 @@
         ],
         "type": "object"
       },
+      "ReplyWidgetPicture": {
+        "description": "The picture of a card, at most 10 MiB large.",
+        "properties": {
+          "data_base64": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Base64Data"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `sent`."
+          },
+          "etag": {
+            "description": "Changes with the bytes. With `sent` and `unchanged`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mime": {
+            "description": "`image/jpeg`, `image/png`, `image/webp` or `image/gif`, as the bytes\nare, whatever the file is called. With `sent`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/WidgetPictureOutcome"
+          },
+          "type": {
+            "const": "widget_picture",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "outcome"
+        ],
+        "type": "object"
+      },
       "Request": {
         "discriminator": {
           "mapping": {
@@ -10021,7 +10590,8 @@
             "thread_send_message": "#/components/schemas/RequestThreadSendMessage",
             "thread_wait_coding": "#/components/schemas/RequestThreadWaitCoding",
             "turn_get": "#/components/schemas/RequestTurnGet",
-            "widget_action": "#/components/schemas/RequestWidgetAction"
+            "widget_action": "#/components/schemas/RequestWidgetAction",
+            "widget_picture": "#/components/schemas/RequestWidgetPicture"
           },
           "propertyName": "type"
         },
@@ -10031,6 +10601,9 @@
           },
           {
             "$ref": "#/components/schemas/RequestWidgetAction"
+          },
+          {
+            "$ref": "#/components/schemas/RequestWidgetPicture"
           },
           {
             "$ref": "#/components/schemas/RequestAttach"
@@ -12521,6 +13094,43 @@
         ],
         "type": "object"
       },
+      "RequestWidgetPicture": {
+        "additionalProperties": false,
+        "description": "The picture of a card whose tree says that there is a stored one\n(`Cover::stored`): a file of the owner's vault. The request only names\nthe card, and never a file. The reply is one `widget_picture`.",
+        "properties": {
+          "etag": {
+            "description": "Of the reply that brought the picture before, if the host still has\nit. The bytes come only if they are others now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rev": {
+            "description": "`WidgetSpec::rev` of the card that the host shows.",
+            "type": "string"
+          },
+          "turn_id": {
+            "description": "The turn that shows the card.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "widget_picture",
+            "type": "string"
+          },
+          "widget_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "turn_id",
+          "widget_id",
+          "rev"
+        ],
+        "type": "object"
+      },
       "RingerMode": {
         "description": "Android ringer mode.",
         "enum": [
@@ -12547,25 +13157,24 @@
         "type": "object"
       },
       "Scene": {
-        "description": "The pictures of `assets/scenes`, by the names of their files. `none` is\nwhat an unknown name decodes to: a head without a picture.",
+        "description": "The pictures of `assets/scenes`, by the names of their files. `none` is\nwhat an unknown name decodes to: a head without a picture, which is also\nwhat a card has that no picture belongs to. None is there only to fill it.",
         "enum": [
           "sun",
           "partly",
-          "cloud",
           "fog",
           "rain",
           "storm",
           "snow",
           "dusk",
           "night",
-          "night_cloud",
-          "night_rain",
-          "citrus",
-          "berry",
-          "herb",
-          "grain",
-          "cocoa",
-          "sea",
+          "drizzle",
+          "gale",
+          "fog_night",
+          "snow_sun",
+          "snow_night",
+          "cloud",
+          "cloud_night",
+          "rain_night",
           "none"
         ],
         "type": "string"
@@ -12717,6 +13326,54 @@
         ],
         "type": "string"
       },
+      "Span": {
+        "properties": {
+          "faint": {
+            "description": "Over already, or not what the card is about.",
+            "type": "boolean"
+          },
+          "from": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "lane": {
+            "description": "Those at one time stand above each other: which of `lanes` it is in.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lanes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "look": {
+            "$ref": "#/components/schemas/Look",
+            "default": "solid"
+          },
+          "open": {
+            "description": "Nobody knows when it ends, and `to` is only a place to stop drawing.",
+            "type": "boolean"
+          },
+          "title": {
+            "description": "Shown where there is room.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "look"
+        ],
+        "type": "object"
+      },
       "SpeakAction": {
         "description": "Control action for runtime spoken-answer (`present.speak`) state.",
         "enum": [
@@ -12839,6 +13496,48 @@
         ],
         "type": "string"
       },
+      "Stop": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StopState",
+            "default": "plain"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "label",
+          "state"
+        ],
+        "type": "object"
+      },
+      "StopState": {
+        "description": "An unknown word reads as `plain`.\n\n- `warn`: Passed, with warnings.\n- `now`: What it waits for.\n- `open`: Still to come.\n- `bad`: In the way.\n- `plain`: Nothing to pass, only a place on the way.",
+        "enum": [
+          "done",
+          "warn",
+          "now",
+          "open",
+          "bad",
+          "plain"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "Passed, with warnings.",
+          "What it waits for.",
+          "Still to come.",
+          "In the way.",
+          "Nothing to pass, only a place on the way."
+        ]
+      },
       "StopwatchCommand": {
         "description": "Stopwatch control sub-command for [`PhoneClockAction::Stopwatch`].",
         "enum": [
@@ -12907,6 +13606,22 @@
         ],
         "type": "string"
       },
+      "Tick": {
+        "properties": {
+          "at": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "text"
+        ],
+        "type": "object"
+      },
       "Token": {
         "description": "The names of [`hc_markdown::highlight::Token`], so that code in a card is\ncolored like code in an answer. How each looks is in `assets/code.json`. One\nthat a client does not know is `fg`.",
         "enum": [
@@ -12946,6 +13661,53 @@
           "",
           "",
           "Stands out: the main button, the thing to look at."
+        ]
+      },
+      "Track": {
+        "description": "How far something has come: a line through its stops. If it goes `into`\nanother line, it leaves that one at its beginning and comes back to it at\nits end.",
+        "properties": {
+          "draft": {
+            "description": "Not meant to arrive yet.",
+            "type": "boolean"
+          },
+          "into": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/TrackState",
+            "default": "open"
+          },
+          "stops": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/Stop"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "state",
+          "stops"
+        ],
+        "type": "object"
+      },
+      "TrackState": {
+        "description": "The end of a track. An unknown word reads as `open`.\n\n- `now`: Nothing is in the way any more.\n- `done`: It has arrived.\n- `bad`: It never will.",
+        "enum": [
+          "open",
+          "now",
+          "done",
+          "bad"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "Nothing is in the way any more.",
+          "It has arrived.",
+          "It never will."
         ]
       },
       "TurnOrigin": {
@@ -13229,6 +13991,20 @@
           "The conversation is answering, or the same action is under way.",
           "The `action_id` was used for another action before.",
           "A reason that this program does not know."
+        ]
+      },
+      "WidgetPictureOutcome": {
+        "description": "- `unchanged`: The picture is still the one of the `etag` in the request.\n- `missing`: There is none: no such card, or it has changed since, or its file is gone. The host draws the card without a picture. Also what an outcome that this program does not know reads as.",
+        "enum": [
+          "sent",
+          "unchanged",
+          "missing"
+        ],
+        "type": "string",
+        "x-enum-descriptions": [
+          "",
+          "The picture is still the one of the `etag` in the request.",
+          "There is none: no such card, or it has changed since, or its file is gone. The host draws the card without a picture. Also what an outcome that this program does not know reads as."
         ]
       },
       "WidgetSpec": {

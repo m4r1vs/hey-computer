@@ -1,0 +1,125 @@
+{
+  "about": "No end is known, and the way there has a means.",
+  "host": {},
+  "input": {
+    "data": {
+      "entry": {
+        "calendar": "personal",
+        "place": "Kleiner Saal der Hafenphilharmonie, Am Alten Speicher 4",
+        "start": "2027-01-14T19:30",
+        "title": "Nordwind-Quartett: Streichquartette von Schubert",
+        "travel": {
+          "by": "bike",
+          "minutes": 35
+        }
+      },
+      "lang": "de",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Konzert"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "19:30 · Nordwind-Quartett: Streichquartette von Schubert",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Ende offen",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "35 min los um 18:55",
+                "title": "Weg",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "19:30",
+        "figures": [
+          {
+            "label": "Weg",
+            "unit": "los um 18:55",
+            "value": "35 min"
+          }
+        ],
+        "hours": {
+          "from": 1080,
+          "rows": [
+            {
+              "spans": [
+                {
+                  "from": 1135,
+                  "look": "way",
+                  "to": 1170
+                },
+                {
+                  "from": 1170,
+                  "look": "clear",
+                  "open": true,
+                  "to": 1230
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            }
+          ],
+          "to": 1320
+        },
+        "note": "Ende offen",
+        "over": "Donnerstag, 14. Januar",
+        "over_note": "2027",
+        "title": "Nordwind-Quartett: Streichquartette von Schubert",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "place",
+            "subtitle": "Am Alten Speicher 4",
+            "title": "Kleiner Saal der Hafenphilharmonie",
+            "type": "item"
+          },
+          {
+            "icon": "bike",
+            "title": "Mit dem Rad",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Donnerstag, 14. Januar · 2027",
+    "title": "Konzert"
+  }
+}

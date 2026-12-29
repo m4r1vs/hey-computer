@@ -1,0 +1,201 @@
+{
+  "about": "Everything is passed, and the ticket is called like the merge request.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 312,
+      "approvals": {
+        "by": [
+          "Jonas Brandt",
+          "Mira Falk"
+        ],
+        "given": 2,
+        "needed": 2
+      },
+      "author": "Lena Voss",
+      "changesRequested": [],
+      "commits": 6,
+      "conflicts": false,
+      "created": "2027-01-03T10:00:00Z",
+      "files": 14,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 482,
+      "pipeline": {
+        "at": "2027-01-06T12:50:00Z",
+        "passed": 14,
+        "state": "success",
+        "total": 14
+      },
+      "removed": 48,
+      "repo": "nordlicht/fahrplan-app",
+      "reviewers": [
+        "Jonas Brandt",
+        "Mira Falk"
+      ],
+      "source": "nor-218-offline-fahrplan",
+      "state": "open",
+      "target": "main",
+      "threads_open": 0,
+      "ticket": {
+        "cycle": 14,
+        "due": "2027-01-08",
+        "key": "NOR-218",
+        "priority": "High",
+        "status": "In Review",
+        "title": "Fahrpläne auch ohne Netz anzeigen",
+        "url": "https://git.example.org/NOR-218"
+      },
+      "title": "Fahrpläne auch ohne Netz anzeigen",
+      "turn": "Lena Voss",
+      "url": "https://git.example.org/482"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !482"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Bereit zum Mergen",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Alles bestanden, nichts mehr offen. Lena Voss kann mergen.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+312 −48",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "14",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "3 Tagen",
+                "title": "Offen seit",
+                "type": "item"
+              },
+              {
+                "meta": "8. Januar",
+                "title": "Fällig",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+312 −48"
+          },
+          {
+            "label": "Dateien",
+            "value": "14"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Tagen",
+            "value": "3"
+          },
+          {
+            "label": "Fällig",
+            "value": "8. Januar"
+          }
+        ],
+        "note": "Alles bestanden, nichts mehr offen. Lena Voss kann mergen.",
+        "over": "Fahrpläne auch ohne Netz anzeigen",
+        "over_note": "nordlicht/fahrplan-app !482",
+        "title": "Bereit zum Mergen",
+        "track": {
+          "into": "main",
+          "state": "now",
+          "stops": [
+            {
+              "label": "NOR-218",
+              "state": "plain",
+              "value": "In Review"
+            },
+            {
+              "label": "Pipeline",
+              "state": "done",
+              "value": "bestanden"
+            },
+            {
+              "label": "Freigaben",
+              "state": "done",
+              "value": "2 von 2"
+            },
+            {
+              "label": "Threads",
+              "state": "done",
+              "value": "alle geklärt"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Jonas Brandt und Mira Falk",
+            "title": "Von Lena Voss",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "6 Commits",
+            "title": "nor-218-offline-fahrplan",
+            "type": "item"
+          },
+          {
+            "icon": "task",
+            "subtitle": "Hoch · Zyklus 14",
+            "title": "NOR-218",
+            "type": "item",
+            "url": "https://git.example.org/NOR-218"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/482"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Fasse zusammen, was Merge Request !482 (\"nordlicht/fahrplan-app\") ändert und worauf ich achten soll.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Zusammenfassen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Fahrpläne auch ohne Netz anzeigen · nordlicht/fahrplan-app !482",
+    "title": "Merge Request !482"
+  }
+}

@@ -1,0 +1,910 @@
+{
+  "about": "A usual week, with a page for each day and one for what matters.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "calendar": "work",
+          "end": "2027-01-11T09:15",
+          "start": "2027-01-11T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-11T11:00",
+          "place": "Raum Alster",
+          "start": "2027-01-11T10:00",
+          "title": "Wochenplanung"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-11T14:30",
+          "start": "2027-01-11T14:00",
+          "title": "Einzelgespräch Lea"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-12T09:15",
+          "start": "2027-01-12T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-12T16:00",
+          "matters": true,
+          "people": [
+            "Henrike Lorenz",
+            "Clara Voss"
+          ],
+          "place": "Raum Elbe",
+          "short": "Lenkungskreis",
+          "start": "2027-01-12T14:00",
+          "title": "Vorstellung im Lenkungskreis"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-13T09:15",
+          "start": "2027-01-13T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-13T12:30",
+          "matters": true,
+          "people": [
+            "Tarek Aydın",
+            "Mila Novak"
+          ],
+          "place": "Raum Alster",
+          "short": "Workshop",
+          "start": "2027-01-13T09:30",
+          "title": "Workshop Suchdienst"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-13T15:00",
+          "start": "2027-01-13T13:00",
+          "title": "Einarbeitung Ole"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-13T16:00",
+          "start": "2027-01-13T14:30",
+          "title": "Entwurfsprüfung"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-13T17:30",
+          "start": "2027-01-13T16:00",
+          "title": "Kundengespräch"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-14T09:15",
+          "start": "2027-01-14T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-14T11:45",
+          "place": "Praxis am Markt",
+          "start": "2027-01-14T11:00",
+          "title": "Zahnarzt"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-14T22:00",
+          "matters": true,
+          "place": "Kleiner Saal",
+          "short": "Konzert",
+          "start": "2027-01-14T19:30",
+          "title": "Konzert Nordwind-Quartett"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-15T09:15",
+          "start": "2027-01-15T09:00",
+          "title": "Stand-up"
+        },
+        {
+          "busy": false,
+          "calendar": "personal",
+          "matters": true,
+          "short": "Geburtstag Oma",
+          "start": "2027-01-16",
+          "title": "Geburtstag Oma Hilde"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-16T18:00",
+          "place": "Lüneburg",
+          "start": "2027-01-16T15:00",
+          "title": "Kaffee bei Oma Hilde"
+        }
+      ],
+      "lang": "de",
+      "now": "2027-01-12T09:40",
+      "text": "Mittwoch ist voll, Freitag leicht",
+      "url": "https://calendar.example.org/week",
+      "week": "2027-01-12",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Kalenderwoche 2"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "2 · Mittwoch ist voll, Freitag leicht",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "16 Termine, 12 h 15 Arbeit",
+            "type": "text"
+          }
+        ],
+        "figure": "2",
+        "hours": {
+          "from": 420,
+          "now": 580,
+          "rows": [
+            {
+              "label": "Mo",
+              "note": "11",
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "faint": true,
+                  "from": 600,
+                  "look": "solid",
+                  "to": 660
+                },
+                {
+                  "faint": true,
+                  "from": 840,
+                  "look": "solid",
+                  "to": 870
+                }
+              ]
+            },
+            {
+              "label": "Di",
+              "note": "12",
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "from": 840,
+                  "look": "solid",
+                  "title": "Lenkungskreis",
+                  "to": 960
+                }
+              ],
+              "today": true
+            },
+            {
+              "label": "Mi",
+              "note": "13",
+              "spans": [
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "from": 570,
+                  "look": "solid",
+                  "title": "Workshop",
+                  "to": 750
+                },
+                {
+                  "from": 780,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 900
+                },
+                {
+                  "from": 870,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 960
+                },
+                {
+                  "from": 960,
+                  "look": "solid",
+                  "to": 1050
+                }
+              ]
+            },
+            {
+              "label": "Do",
+              "note": "14",
+              "spans": [
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "from": 660,
+                  "look": "clear",
+                  "to": 705
+                },
+                {
+                  "from": 1170,
+                  "look": "clear",
+                  "title": "Konzert",
+                  "to": 1320
+                }
+              ]
+            },
+            {
+              "label": "Fr",
+              "note": "15",
+              "spans": [
+                {
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                }
+              ]
+            },
+            {
+              "aside": "Geburtstag Oma",
+              "label": "Sa",
+              "note": "16",
+              "spans": [
+                {
+                  "from": 900,
+                  "look": "clear",
+                  "to": 1080
+                }
+              ]
+            },
+            {
+              "label": "So",
+              "note": "17",
+              "spans": []
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            },
+            {
+              "at": 1380,
+              "text": "23"
+            }
+          ],
+          "to": 1380
+        },
+        "note": "16 Termine, 12 h 15 Arbeit",
+        "over": "Kalenderwoche",
+        "over_note": "11. bis 17. Januar · Stand Di 9:40",
+        "title": "Mittwoch ist voll, Freitag leicht",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "text": "Das Wichtigste",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "Di 14:00, 2 h",
+                "subtitle": "Raum Elbe · Henrike Lorenz, Clara Voss",
+                "title": "Vorstellung im Lenkungskreis",
+                "type": "item"
+              },
+              {
+                "meta": "Mi 9:30, 3 h",
+                "subtitle": "Raum Alster · Tarek Aydın, Mila Novak",
+                "title": "Workshop Suchdienst",
+                "type": "item"
+              },
+              {
+                "meta": "Do 19:30, 2 h 30",
+                "subtitle": "Kleiner Saal",
+                "title": "Konzert Nordwind-Quartett",
+                "type": "item"
+              },
+              {
+                "meta": "Sa, ganztägig",
+                "title": "Geburtstag Oma Hilde",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "current": 7,
+        "pages": [
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "title": "45 min frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "10:00–11:00",
+                            "subtitle": "Raum Alster",
+                            "title": "Wochenplanung",
+                            "type": "item"
+                          },
+                          {
+                            "title": "3 h frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "14:00–14:30",
+                            "title": "Einzelgespräch Lea",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      },
+                      {
+                        "look": "free",
+                        "title": "45 min frei"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "subtitle": "Raum Alster",
+                        "title": "Wochenplanung",
+                        "when": "10:00",
+                        "when_note": "11:00"
+                      },
+                      {
+                        "look": "free",
+                        "title": "3 h frei"
+                      },
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Einzelgespräch Lea",
+                        "when": "14:00",
+                        "when_note": "14:30"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Montag, 11. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "title": "4 h 45 frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "14:00–16:00",
+                            "subtitle": "Raum Elbe · Henrike Lorenz, Clara Voss",
+                            "title": "Vorstellung im Lenkungskreis",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "faint": true,
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      },
+                      {
+                        "look": "free",
+                        "title": "4 h 45 frei"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Raum Elbe · Henrike Lorenz, Clara Voss",
+                        "title": "Vorstellung im Lenkungskreis",
+                        "when": "14:00",
+                        "when_note": "16:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Dienstag, 12. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "9:30–12:30",
+                            "subtitle": "Raum Alster · Tarek Aydın, Mila Novak",
+                            "title": "Workshop Suchdienst",
+                            "type": "item"
+                          },
+                          {
+                            "title": "30 min frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "13:00–15:00",
+                            "title": "Einarbeitung Ole",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "14:30–16:00",
+                            "subtitle": "30 min gleichzeitig mit Einarbeitung Ole",
+                            "title": "Entwurfsprüfung",
+                            "tone": "warn",
+                            "type": "item"
+                          },
+                          {
+                            "children": [
+                              {
+                                "icon": "video",
+                                "title": "Beitreten",
+                                "type": "item",
+                                "url": "https://meet.example.org/abc"
+                              }
+                            ],
+                            "meta": "16:00–17:30",
+                            "title": "Kundengespräch",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Raum Alster · Tarek Aydın, Mila Novak",
+                        "title": "Workshop Suchdienst",
+                        "when": "9:30",
+                        "when_note": "12:30"
+                      },
+                      {
+                        "look": "free",
+                        "title": "30 min frei"
+                      },
+                      {
+                        "look": "solid",
+                        "title": "Einarbeitung Ole",
+                        "when": "13:00",
+                        "when_note": "15:00"
+                      },
+                      {
+                        "lane": 1,
+                        "look": "solid",
+                        "notes": [
+                          {
+                            "icon": "warning",
+                            "text": "30 min gleichzeitig mit Einarbeitung Ole",
+                            "tone": "warn"
+                          }
+                        ],
+                        "title": "Entwurfsprüfung",
+                        "when": "14:30",
+                        "when_note": "16:00"
+                      },
+                      {
+                        "button": {
+                          "action": {
+                            "type": "url",
+                            "url": "https://meet.example.org/abc"
+                          },
+                          "icon": "video",
+                          "label": "Beitreten",
+                          "name": "entry.9.join",
+                          "type": "button"
+                        },
+                        "look": "solid",
+                        "title": "Kundengespräch",
+                        "when": "16:00",
+                        "when_note": "17:30"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Mittwoch, 13. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          },
+                          {
+                            "title": "1 h 45 frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "11:00–11:45",
+                            "subtitle": "Praxis am Markt",
+                            "title": "Zahnarzt",
+                            "type": "item"
+                          },
+                          {
+                            "title": "7 h 45 frei",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "19:30–22:00",
+                            "subtitle": "Kleiner Saal",
+                            "title": "Konzert Nordwind-Quartett",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      },
+                      {
+                        "look": "free",
+                        "title": "1 h 45 frei"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Praxis am Markt",
+                        "title": "Zahnarzt",
+                        "when": "11:00",
+                        "when_note": "11:45"
+                      },
+                      {
+                        "look": "free",
+                        "title": "7 h 45 frei"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Kleiner Saal",
+                        "title": "Konzert Nordwind-Quartett",
+                        "when": "19:30",
+                        "when_note": "22:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Donnerstag, 14. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "9:00–9:15",
+                            "title": "Stand-up",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "title": "Stand-up",
+                        "when": "9:00",
+                        "when_note": "9:15"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Freitag, 15. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "ganztägig",
+                            "title": "Geburtstag Oma Hilde",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "15:00–18:00",
+                            "subtitle": "Lüneburg",
+                            "title": "Kaffee bei Oma Hilde",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "clear",
+                        "title": "Geburtstag Oma Hilde",
+                        "when": "ganztägig"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Lüneburg",
+                        "title": "Kaffee bei Oma Hilde",
+                        "when": "15:00",
+                        "when_note": "18:00"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Samstag, 16. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "role": "note",
+                    "text": "Nichts im Kalender",
+                    "type": "text"
+                  }
+                ],
+                "title": "Sonntag, 17. Januar",
+                "type": "section"
+              }
+            ]
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [
+                          {
+                            "meta": "Di 14:00, 2 h",
+                            "subtitle": "Raum Elbe · Henrike Lorenz, Clara Voss",
+                            "title": "Vorstellung im Lenkungskreis",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Mi 9:30, 3 h",
+                            "subtitle": "Raum Alster · Tarek Aydın, Mila Novak",
+                            "title": "Workshop Suchdienst",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Do 19:30, 2 h 30",
+                            "subtitle": "Kleiner Saal",
+                            "title": "Konzert Nordwind-Quartett",
+                            "type": "item"
+                          },
+                          {
+                            "meta": "Sa, ganztägig",
+                            "title": "Geburtstag Oma Hilde",
+                            "type": "item"
+                          }
+                        ],
+                        "type": "list"
+                      }
+                    ],
+                    "entries": [
+                      {
+                        "look": "solid",
+                        "subtitle": "Raum Elbe · Henrike Lorenz, Clara Voss",
+                        "title": "Vorstellung im Lenkungskreis",
+                        "when": "Di 14:00",
+                        "when_note": "2 h"
+                      },
+                      {
+                        "look": "solid",
+                        "subtitle": "Raum Alster · Tarek Aydın, Mila Novak",
+                        "title": "Workshop Suchdienst",
+                        "when": "Mi 9:30",
+                        "when_note": "3 h"
+                      },
+                      {
+                        "look": "clear",
+                        "subtitle": "Kleiner Saal",
+                        "title": "Konzert Nordwind-Quartett",
+                        "when": "Do 19:30",
+                        "when_note": "2 h 30"
+                      },
+                      {
+                        "look": "clear",
+                        "title": "Geburtstag Oma Hilde",
+                        "when": "Sa",
+                        "when_note": "ganztägig"
+                      }
+                    ],
+                    "type": "agenda"
+                  }
+                ],
+                "title": "Das Wichtigste",
+                "type": "section"
+              }
+            ]
+          }
+        ],
+        "type": "pages"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://calendar.example.org/week"
+            },
+            "label": "Im Kalender öffnen",
+            "name": "open",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Kalenderwoche · 11. bis 17. Januar · Stand Di 9:40",
+    "title": "Kalenderwoche 2"
+  }
+}

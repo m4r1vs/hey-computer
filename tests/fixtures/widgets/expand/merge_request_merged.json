@@ -1,0 +1,161 @@
+{
+  "about": "It is merged.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 528,
+      "approvals": {
+        "by": [
+          "Lena Voss",
+          "Jonas Brandt"
+        ],
+        "given": 2,
+        "needed": 2
+      },
+      "author": "Mira Falk",
+      "created": "2027-01-01T09:00:00Z",
+      "files": 17,
+      "lang": "de",
+      "merged": {
+        "at": "2027-01-05T16:42:00Z",
+        "by": "Lena Voss"
+      },
+      "now": "2027-01-06T14:20+01:00",
+      "number": 471,
+      "pipeline": {
+        "state": "success"
+      },
+      "removed": 61,
+      "repo": "nordlicht/karten",
+      "state": "merged",
+      "target": "main",
+      "ticket": {
+        "cycle": 13,
+        "key": "NOR-197",
+        "priority": "high",
+        "status": "Fertig",
+        "title": "Barrierefreie Wege im Bahnhofsplan",
+        "url": "https://git.example.org/NOR-197"
+      },
+      "title": "Barrierefreie Wege im Bahnhofsplan",
+      "url": "https://git.example.org/471"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !471"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Gemergt",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Gestern um 17:42 von Lena Voss",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+528 −61",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "17",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "4 Tage",
+                "title": "War offen",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+528 −61"
+          },
+          {
+            "label": "Dateien",
+            "value": "17"
+          },
+          {
+            "label": "War offen",
+            "unit": "Tage",
+            "value": "4"
+          }
+        ],
+        "note": "Gestern um 17:42 von Lena Voss",
+        "over": "Barrierefreie Wege im Bahnhofsplan",
+        "over_note": "nordlicht/karten !471",
+        "title": "Gemergt",
+        "track": {
+          "into": "main",
+          "state": "done",
+          "stops": [
+            {
+              "label": "NOR-197",
+              "state": "plain",
+              "value": "Fertig"
+            },
+            {
+              "label": "Pipeline",
+              "state": "done",
+              "value": "bestanden"
+            },
+            {
+              "label": "Freigaben",
+              "state": "done",
+              "value": "2 von 2"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Lena Voss und Jonas Brandt",
+            "title": "Von Mira Falk",
+            "type": "item"
+          },
+          {
+            "icon": "task",
+            "subtitle": "Hoch · Zyklus 13",
+            "title": "NOR-197",
+            "type": "item",
+            "url": "https://git.example.org/NOR-197"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/471"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Barrierefreie Wege im Bahnhofsplan · nordlicht/karten !471",
+    "title": "Merge Request !471"
+  }
+}

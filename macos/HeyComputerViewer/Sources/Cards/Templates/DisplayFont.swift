@@ -32,6 +32,12 @@ enum DisplayFont {
             .allSatisfy { !$0.properties.isAlphabetic || letters.contains($0) }
         return hasAll ? font : .systemFont(ofSize: size, weight: weight)
     }
+
+    /// How far above its line the middle of what is drawn is.
+    static func middle(of sign: String, _ font: NSFont) -> CGFloat {
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: sign, attributes: [.font: font]))
+        return CTLineGetBoundsWithOptions(line, .useGlyphPathBounds).midY
+    }
 }
 
 extension Font {

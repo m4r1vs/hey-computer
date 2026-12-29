@@ -1541,6 +1541,11 @@ enum Message {
         project_slug: Option<String>,
         reply: oneshot::Sender<Result<(u64, usize)>>,
     },
+    LiveCard {
+        turn_id: u64,
+        widget_id: String,
+        reply: oneshot::Sender<Option<WidgetSpec>>,
+    },
     Attach {
         conversation_id: u64,
         reply:
@@ -2433,6 +2438,20 @@ impl Handle {
             .map_err(|_| "Computer stopped.".to_string())?;
         rx.await
             .map_err(|_| "Computer dropped the attach reply.".to_string())?
+    }
+
+    /// The card `widget_id` of turn `turn_id`, as long as that is not over and
+    /// if others may watch it ([`Handle::attach`]).
+    pub(crate) async fn live_card(&self, turn_id: u64, widget_id: &str) -> Option<WidgetSpec> {
+        let (tx, rx) = oneshot::channel();
+        self.messages
+            .send(Message::LiveCard {
+                turn_id,
+                widget_id: widget_id.to_string(),
+                reply: tx,
+            })
+            .ok()?;
+        rx.await.ok()?
     }
 
     /// Answer an active `NeedsAttention` runtime question (`AnswerQuestion` IPC).
@@ -5042,6 +5061,13 @@ impl Conductor {
                         };
                         let _ = reply.send(result);
                     }
+                    Some(Message::LiveCard {
+                        turn_id,
+                        widget_id,
+                        reply,
+                    }) => {
+                        let _ = reply.send(self.live_card(turn_id, &widget_id));
+                    }
                     Some(Message::Attach {
                         conversation_id,
                         reply,
@@ -5387,6 +5413,9 @@ impl Conductor {
                 Message::TagConversationProject { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("The daemon is shutting down.")));
                 }
+                Message::LiveCard { reply, .. } => {
+                    let _ = reply.send(None);
+                }
                 Message::Attach { reply, .. } => {
                     let _ = reply.send(Err("The daemon is shutting down.".to_string()));
                 }
@@ -5585,7 +5614,7 @@ impl Conductor {
                 );
                 if let Some(store) = &self.store {
                     let msg = expected_turn_id
-                        .map(|t| format!("(answered runtime question on active turn #{t})"))
+                        .map(|t| store::answer_of_taken(TakenAs::Answer, t))
                         .unwrap_or_else(|| "(answered runtime question)".to_string());
                     store.finish_completed_with_details(
                         ask_id,
@@ -9162,13 +9191,13 @@ impl Conductor {
                         if let Some(store) = &self.store {
                             store.finish_completed_with_details(
                                 follow.id,
-                                format!(
-                                    "(addressed in turn #{})",
+                                store::answer_of_taken(
+                                    TakenAs::Absorbed,
                                     thread
                                         .running
                                         .as_ref()
                                         .map(|r| r.turn_id)
-                                        .unwrap_or(conv_id)
+                                        .unwrap_or(conv_id),
                                 ),
                                 Vec::new(),
                                 Vec::new(),
@@ -9211,14 +9240,10 @@ impl Conductor {
         out
     }
 
-    fn handle_attach(
-        &self,
-        conversation_id: u64,
-    ) -> std::result::Result<(Reply, mpsc::UnboundedReceiver<Reply>), String> {
-        let thread = self
-            .threads
-            .get(&conversation_id)
-            .ok_or_else(|| format!("thread #{conversation_id} is not active"))?;
+    /// The turn of `thread` that is not over, for one who watches it.
+    fn watchable(
+        thread: &LiveThread,
+    ) -> std::result::Result<(u64, &Arc<Mutex<LiveTurnBuffer>>), &'static str> {
         let (turn_id, hidden, restricted, is_caller, snapshot) =
             if let Some(running) = thread.running.as_ref() {
                 (
@@ -9237,13 +9262,34 @@ impl Conductor {
                     &suspended.snapshot,
                 )
             } else {
-                return Err(format!(
-                    "thread #{conversation_id} is not currently running"
-                ));
+                return Err("is not currently running");
             };
         if hidden || restricted || is_caller {
-            return Err(format!("thread #{conversation_id} cannot be observed"));
+            return Err("cannot be observed");
         }
+        Ok((turn_id, snapshot))
+    }
+
+    fn live_card(&self, turn_id: u64, widget_id: &str) -> Option<WidgetSpec> {
+        let (_, snapshot) = self
+            .threads
+            .values()
+            .filter_map(|thread| Self::watchable(thread).ok())
+            .find(|(id, _)| *id == turn_id)?;
+        let snap = snapshot.lock().ok()?;
+        snap.widgets.iter().find(|w| w.id == widget_id).cloned()
+    }
+
+    fn handle_attach(
+        &self,
+        conversation_id: u64,
+    ) -> std::result::Result<(Reply, mpsc::UnboundedReceiver<Reply>), String> {
+        let thread = self
+            .threads
+            .get(&conversation_id)
+            .ok_or_else(|| format!("thread #{conversation_id} is not active"))?;
+        let (turn_id, snapshot) = Self::watchable(thread)
+            .map_err(|reason| format!("thread #{conversation_id} {reason}"))?;
         let mut snap = snapshot
             .lock()
             .map_err(|_| "failed to lock thread snapshot".to_string())?;
@@ -22997,6 +23043,64 @@ done
         assert_eq!((next.id, next.text.as_str()), (steering, "now this"));
         end(&mut conductor, ask);
         end(&mut conductor, next);
+    }
+
+    #[tokio::test]
+    async fn the_card_of_a_live_turn_is_there_for_those_who_may_watch_it() {
+        let card = WidgetSpec {
+            id: "soup".to_string(),
+            slot: None,
+            kind: "recipe".to_string(),
+            title: "Soup".to_string(),
+            data: json!({}),
+            view: None,
+            rev: None,
+        };
+        // What the turn is, and whether others may watch it.
+        type Make = fn(&mut Ask);
+        let turns: [(&str, Make, bool); 4] = [
+            ("a person's", |_| {}, true),
+            ("hidden", |ask| ask.hidden = true, false),
+            ("restricted", |ask| ask.restricted = true, false),
+            (
+                "a caller's",
+                |ask| ask.caller = Some(CallerKind::Claude),
+                false,
+            ),
+        ];
+        for (name, make, is_open) in turns {
+            let (handle, mut conductor) = make_test_handle_and_conductor(Config::default());
+            let (mut ask, handles) = running_human_turn(&handle, &mut conductor).await;
+            let (turn, cid) = (ask.id, ask.conversation_id);
+            handles.snapshot.lock().unwrap().widgets.push(card.clone());
+            make(&mut ask);
+            let thread = running_thread(&ask, handles.clone());
+            conductor.threads.insert(cid, thread);
+            let is_there =
+                |conductor: &Conductor, turn, id| conductor.live_card(turn, id).is_some();
+            assert_eq!(is_there(&conductor, turn, "soup"), is_open, "{name}");
+            assert_eq!(conductor.handle_attach(cid).is_ok(), is_open, "{name}");
+            assert!(!is_there(&conductor, turn, "stew"));
+            assert!(!is_there(&conductor, turn + 1, "soup"));
+
+            let thread = conductor.threads.get_mut(&cid).unwrap();
+            thread.running = None;
+            thread.suspended = Some(SuspendedTurn {
+                ask,
+                used_profile: None,
+                started: Instant::now(),
+                waiting_for: WaitSet::default(),
+                accumulated_icons: Vec::new(),
+                accumulated_notes: Vec::new(),
+                snapshot: handles.snapshot,
+                watcher_abort: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            });
+            assert_eq!(
+                is_there(&conductor, turn, "soup"),
+                is_open,
+                "{name}, parked"
+            );
+        }
     }
 
     #[tokio::test]

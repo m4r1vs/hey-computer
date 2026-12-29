@@ -1,0 +1,80 @@
+{
+  "about": "Nothing but a title and a time.",
+  "host": {},
+  "input": {
+    "data": {
+      "entry": {
+        "calendar": "work",
+        "end": "2027-03-10T14:20",
+        "start": "2027-03-10T14:00",
+        "title": "Call Sam"
+      },
+      "lang": "en",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Call Sam"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "14:00 · Call Sam",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "until 14:20",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "20 min",
+                "title": "Length",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "14:00",
+        "figures": [
+          {
+            "label": "Length",
+            "value": "20 min"
+          }
+        ],
+        "hours": {
+          "from": 780,
+          "to": 960
+        },
+        "note": "until 14:20",
+        "over": "Wednesday, 10 March",
+        "over_note": "2027",
+        "title": "Call Sam",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "Prepare me for my appointment \"Call Sam\" on 10 March 2027 at 14:00.",
+              "type": "compose"
+            },
+            "icon": "note",
+            "label": "Prepare",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Wednesday, 10 March · 2027",
+    "title": "Call Sam"
+  }
+}

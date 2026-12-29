@@ -1,0 +1,311 @@
+{
+  "about": "The entries as Google has them.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-01-12",
+      "entries": [
+        {
+          "calendar": "personal",
+          "end": {
+            "date": "2027-01-16"
+          },
+          "htmlLink": "https://calendar.example.org/g/1",
+          "start": {
+            "date": "2027-01-11"
+          },
+          "summary": "School holidays",
+          "transparency": "transparent"
+        },
+        {
+          "attendees": [
+            {
+              "email": "me@example.org",
+              "responseStatus": "needsAction",
+              "self": true
+            },
+            {
+              "displayName": "Nora Whitfield",
+              "email": "nora@example.org",
+              "organizer": true,
+              "responseStatus": "accepted"
+            },
+            {
+              "email": "room-linden@example.org",
+              "resource": true,
+              "responseStatus": "accepted"
+            },
+            {
+              "email": "samir@example.org",
+              "responseStatus": "tentative"
+            }
+          ],
+          "calendar": "work",
+          "end": {
+            "dateTime": "2027-01-12T11:00:00Z",
+            "timeZone": "Europe/London"
+          },
+          "hangoutLink": "https://meet.example.org/abc",
+          "htmlLink": "https://calendar.example.org/g/2",
+          "location": "Room Linden",
+          "start": {
+            "dateTime": "2027-01-12T10:00:00Z",
+            "timeZone": "Europe/London"
+          },
+          "status": "confirmed",
+          "summary": "Search review"
+        },
+        {
+          "calendar": "work",
+          "end": {
+            "dateTime": "2027-01-12T12:00:00-05:00",
+            "timeZone": "America/New_York"
+          },
+          "start": {
+            "dateTime": "2027-01-12T11:30:00-05:00",
+            "timeZone": "America/New_York"
+          },
+          "status": "tentative",
+          "summary": "Call with the New York office"
+        },
+        {
+          "calendar": "personal",
+          "end": {
+            "dateTime": "2027-01-12T21:00:00Z"
+          },
+          "location": "https://meet.example.org/dinner",
+          "start": {
+            "dateTime": "2027-01-12T19:00:00Z"
+          },
+          "status": "cancelled",
+          "summary": "Dinner"
+        }
+      ],
+      "lang": "en",
+      "zone": "Europe/London"
+    },
+    "kind": "calendar",
+    "title": "Tuesday"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "12 · 3 events",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "1 h 30 of work",
+            "type": "text"
+          }
+        ],
+        "figure": "12",
+        "hours": {
+          "from": 420,
+          "rows": [
+            {
+              "spans": [
+                {
+                  "from": 600,
+                  "look": "solid",
+                  "to": 660
+                },
+                {
+                  "from": 990,
+                  "look": "solid",
+                  "to": 1020
+                },
+                {
+                  "from": 660,
+                  "look": "free",
+                  "title": "5 h 30",
+                  "to": 990
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            }
+          ],
+          "to": 1140
+        },
+        "note": "1 h 30 of work",
+        "over": "Tuesday",
+        "over_note": "January 2027",
+        "title": "3 events",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "all day, day 2 of 5",
+                "title": "School holidays",
+                "type": "item",
+                "url": "https://calendar.example.org/g/1"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Join",
+                    "type": "item",
+                    "url": "https://meet.example.org/abc"
+                  }
+                ],
+                "meta": "10:00–11:00",
+                "subtitle": "Room Linden · Nora Whitfield, samir@example.org · Not accepted yet",
+                "title": "Search review",
+                "type": "item",
+                "url": "https://calendar.example.org/g/2"
+              },
+              {
+                "title": "5 h 30 free",
+                "type": "item"
+              },
+              {
+                "meta": "16:30–17:00",
+                "subtitle": "Accepted as maybe · 11:30 in New York",
+                "title": "Call with the New York office",
+                "type": "item"
+              },
+              {
+                "meta": "19:00–21:00",
+                "subtitle": "Cancelled",
+                "title": "Dinner",
+                "tone": "bad",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "entries": [
+          {
+            "look": "clear",
+            "title": "School holidays",
+            "url": "https://calendar.example.org/g/1",
+            "when": "all day",
+            "when_note": "day 2 of 5"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/abc"
+              },
+              "icon": "video",
+              "label": "Join",
+              "name": "entry.1.join",
+              "type": "button"
+            },
+            "look": "solid",
+            "notes": [
+              {
+                "icon": "info",
+                "text": "Not accepted yet"
+              }
+            ],
+            "subtitle": "Room Linden · Nora Whitfield, samir@example.org",
+            "title": "Search review",
+            "url": "https://calendar.example.org/g/2",
+            "when": "10:00",
+            "when_note": "11:00"
+          },
+          {
+            "look": "free",
+            "title": "5 h 30 free"
+          },
+          {
+            "look": "solid",
+            "notes": [
+              {
+                "icon": "info",
+                "text": "Accepted as maybe"
+              },
+              {
+                "icon": "globe",
+                "text": "11:30 in New York"
+              }
+            ],
+            "title": "Call with the New York office",
+            "when": "16:30",
+            "when_note": "17:00"
+          },
+          {
+            "faint": true,
+            "look": "clear",
+            "notes": [
+              {
+                "text": "Cancelled",
+                "tone": "bad"
+              }
+            ],
+            "title": "Dinner",
+            "when": "19:00",
+            "when_note": "21:00"
+          }
+        ],
+        "type": "agenda"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Tuesday · January 2027",
+    "title": "Tuesday"
+  }
+}

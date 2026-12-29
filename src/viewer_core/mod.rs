@@ -1527,6 +1527,26 @@ pub fn parse_hc_local_image_uri(uri: &str) -> Option<String> {
     percent_decode_uri_component(rest)
 }
 
+/// Reads `hc://local/card?turn=7&widget=recipe&rev=9f2c`, which the page of the
+/// Linux app has for the picture of a card that is in the vault. It names no
+/// file: the daemon knows which one it is.
+pub fn parse_card_picture_uri(uri: &str) -> Option<stream::CardPictureRequest> {
+    let query = uri.strip_prefix("hc://local/card?")?;
+    let value = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(name, _)| *name == key)
+            .and_then(|(_, encoded)| percent_decode_uri_component(encoded))
+    };
+    Some(stream::CardPictureRequest {
+        turn_id: value("turn")?.parse().ok()?,
+        widget_id: value("widget")?,
+        rev: value("rev")?,
+        etag: None,
+    })
+}
+
 pub fn local_image_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
@@ -1860,6 +1880,25 @@ mod tests {
             Some("/tmp/my chart.png")
         );
         assert!(parse_hc_local_image_uri("hc://app/viewer.css").is_none());
+
+        let picture = "hc://local/card?turn=7&widget=my%20recipe&rev=9f2c&view=2";
+        assert!(parse_hc_local_image_uri(picture).is_none());
+        assert_eq!(
+            parse_card_picture_uri(picture),
+            Some(stream::CardPictureRequest {
+                turn_id: 7,
+                widget_id: "my recipe".to_string(),
+                rev: "9f2c".to_string(),
+                etag: None,
+            })
+        );
+        for other in [
+            "hc://local/file?path=a.jpg",
+            "hc://local/card?turn=7&widget=recipe",
+            "hc://local/card?turn=x&widget=recipe&rev=9f2c",
+        ] {
+            assert!(parse_card_picture_uri(other).is_none(), "{other}");
+        }
 
         let base = Path::new("/tmp/hc-assets");
         assert_eq!(

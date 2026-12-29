@@ -133,7 +133,7 @@
         "note": "Feels like 4°",
         "over": "Bremen",
         "over_note": "Now, 18:00",
-        "scene": "night_cloud",
+        "scene": "cloud_night",
         "title": "Dry, some clouds",
         "type": "cover"
       },
@@ -184,6 +184,7 @@
         ],
         "current": 0,
         "extra_label": "Gusts in km/h",
+        "per": "hour",
         "points": [
           {
             "amount": 75,
@@ -217,7 +218,7 @@
               ],
               "over": "Bremen",
               "over_note": "At 19:00",
-              "scene": "night_rain",
+              "scene": "rain_night",
               "title": "Rain"
             },
             "extra": "34",
@@ -249,7 +250,7 @@
               ],
               "over": "Bremen",
               "over_note": "At 20:00",
-              "scene": "night_rain",
+              "scene": "rain_night",
               "title": "Rain"
             },
             "extra": "33",
@@ -281,7 +282,7 @@
               ],
               "over": "Bremen",
               "over_note": "At 21:00",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Cloudy"
             },
             "extra": "32",
@@ -313,7 +314,7 @@
               ],
               "over": "Bremen",
               "over_note": "At 22:00",
-              "scene": "night_rain",
+              "scene": "rain_night",
               "title": "Rain"
             },
             "extra": "31",
@@ -345,7 +346,7 @@
               ],
               "over": "Bremen",
               "over_note": "At 23:00",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Partly clear"
             },
             "extra": "29",

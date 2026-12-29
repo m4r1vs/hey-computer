@@ -61,7 +61,7 @@ struct BlocksView: View {
         case .part: true
         case .cells(let cells), .split(let cells): cells.haveHeadings
         case .rows(let rows): isWholeCard && rows.areFolds
-        case .highlight, .steps, .facts, .buttons, .single: false
+        case .highlight, .steps, .facts, .buttons, .single, .pages: false
         }
     }
 
@@ -75,6 +75,7 @@ struct BlocksView: View {
         case .rows(let rows): RowsView(rows: rows, areHeadings: hasHeading(block))
         case .cells(let cells): TilesView(cells: cells)
         case .split(let parts): SplitView(parts: parts)
+        case .pages(let pages): PagesView(pages: pages)
         case .steps(let rows): StepsView(rows: rows)
         case .facts(let badges): FactsView(badges: badges)
         case .buttons(let buttons): ButtonsView(buttons: buttons).controlSize(isInRow ? .small : .large)
@@ -107,20 +108,20 @@ private extension CardBlock {
             return shown.isEmpty ? nil : .split(shown)
         case .part(_, let count, let blocks):
             return count != nil || blocks.isEmpty || blocks.contains { $0.shown(in: card) != nil } ? self : nil
-        case .highlight, .rows, .steps, .facts, .single: return self
+        case .highlight, .rows, .steps, .facts, .single, .pages: return self
         }
     }
 
     var isList: Bool {
         switch self {
         case .rows, .steps, .cells: true
-        case .part, .split, .highlight, .facts, .buttons, .single: false
+        case .part, .split, .highlight, .facts, .buttons, .single, .pages: false
         }
     }
 
     var standsApart: Bool {
         switch self {
-        case .part, .rows, .steps, .cells, .split, .highlight, .buttons: true
+        case .part, .rows, .steps, .cells, .split, .highlight, .buttons, .pages: true
         case .facts, .single: false
         }
     }
@@ -245,10 +246,12 @@ struct SingleView: View {
         case .code(_, let lines): CodeView(lines: lines.map { DiffLine(op: .same, runs: $0) }, isDiff: false)
         case .diff(_, let lines): CodeView(lines: lines, isDiff: true)
         case .course(let course): CourseView(course: course)
+        case .agenda(let entries): AgendaView(entries: entries)
+        case .people(let groups): PeopleView(groups: groups)
         // Only the first child of a card is on its picture.
         case .cover(let cover): FiguresView(figures: cover.figures)
         case .section, .row, .grid, .split, .list, .item, .disclosure, .badge, .button, .toggle, .slider, .stepper, .choice, .field,
-             .option, .unknown:
+             .option, .unknown, .pages:
             // `CardPlan` gives each of these a place of its own.
             EmptyView()
         }

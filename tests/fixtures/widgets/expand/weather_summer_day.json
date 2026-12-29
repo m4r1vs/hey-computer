@@ -290,6 +290,7 @@
         ],
         "current": 0,
         "extra_label": "Böen in km/h",
+        "per": "hour",
         "points": [
           {
             "extra": "18",
@@ -564,7 +565,7 @@
               ],
               "over": "Freiburg",
               "over_note": "Um 1 Uhr",
-              "scene": "night_cloud",
+              "scene": "cloud_night",
               "title": "Teils klar"
             },
             "extra": "8",

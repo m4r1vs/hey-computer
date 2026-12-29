@@ -1,0 +1,134 @@
+{
+  "about": "Nothing at all, and over the end of a month.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [],
+      "lang": "de",
+      "week": "2027-07-26",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Kalenderwoche 30"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "30 · Nichts im Kalender",
+            "type": "text"
+          }
+        ],
+        "figure": "30",
+        "hours": {
+          "from": 420,
+          "rows": [
+            {
+              "label": "Mo",
+              "note": "26",
+              "spans": []
+            },
+            {
+              "label": "Di",
+              "note": "27",
+              "spans": []
+            },
+            {
+              "label": "Mi",
+              "note": "28",
+              "spans": []
+            },
+            {
+              "label": "Do",
+              "note": "29",
+              "spans": []
+            },
+            {
+              "label": "Fr",
+              "note": "30",
+              "spans": []
+            },
+            {
+              "label": "Sa",
+              "note": "31",
+              "spans": []
+            },
+            {
+              "label": "So",
+              "note": "1",
+              "spans": []
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            }
+          ],
+          "to": 1200
+        },
+        "over": "Kalenderwoche",
+        "over_note": "26. Juli bis 1. August 2027",
+        "title": "Nichts im Kalender",
+        "type": "cover"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Kalenderwoche · 26. Juli bis 1. August 2027",
+    "title": "Kalenderwoche 30"
+  }
+}

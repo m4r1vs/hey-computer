@@ -12,9 +12,10 @@ use super::super::data::{Obj, join, line, number, para, some};
 use super::super::limits::{
     LABEL_CHARS, SLIDER_STEPS, SUBTITLE_CHARS, TEXT_CHARS, TITLE_CHARS, URL_CHARS,
 };
+use super::super::picture::Picture;
 use super::super::reading::{Notes, Row, says_nothing};
 use super::super::sight;
-use super::super::tree::{Action, Aspect, Cover, Icon, Node, Portion, Scene};
+use super::super::tree::{Action, Aspect, Cover, Icon, Node, Portion};
 use super::words::{self, Lang, is_unit, plural};
 use super::{Build, Item, button, link, list, main_button, note, quoted, section, text};
 
@@ -50,7 +51,7 @@ const DO: &str = "{\"title\"?, \"text\"}";
 
 pub(super) fn check(top: &Row<'_>) {
     let lang = Lang::of(top.obj);
-    top.link("image");
+    top.picture("image");
     top.link("url");
     super::facts(top, FIGURES, lang);
     let servings = Servings::of(top, lang);
@@ -79,7 +80,7 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
         .unwrap_or_else(|| lang.say(words::RECIPE).to_string());
 
     let page = top.link("url");
-    let image = top.link("image");
+    let image = photo(&top, page.as_ref());
     // Beside it stands the host of the page. It must not pass for one.
     let category = some(line(&data.text("category"), LABEL_CHARS))
         .filter(|category| !sight::names_any_host(category))
@@ -89,15 +90,14 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
         .and_then(sight::host_of)
         .map(|host| line(sight::without_www(&host), LABEL_CHARS))
         .unwrap_or_default();
-    // A word that only picks the picture is not for reading.
-    let kind = match drawn(&category) {
-        Some(_) => String::new(),
-        None => lang.category(&category),
-    };
+    let kind = lang.category(&category);
     let cover = Cover {
-        scene: scene(&category),
         alt: image.as_ref().map(|_| title.clone()).unwrap_or_default(),
-        url: image,
+        stored: matches!(image, Some(Picture::Stored(_))),
+        url: image.and_then(|image| match image {
+            Picture::Web(url) => Some(url),
+            Picture::Stored(_) => None,
+        }),
         over: join(&[&kind, &host], " · "),
         title: Some(title.clone()),
         note: some(line(&data.text("subtitle"), SUBTITLE_CHARS)),
@@ -165,95 +165,22 @@ pub(super) fn fill(build: &mut Build, data: Obj<'_>) {
     }
 }
 
-/// The picture that `category` names itself.
-fn drawn(category: &str) -> Option<Scene> {
-    Some(match category.to_lowercase().as_str() {
-        "citrus" => Scene::Citrus,
-        "berry" => Scene::Berry,
-        "herb" => Scene::Herb,
-        "grain" => Scene::Grain,
-        "cocoa" => Scene::Cocoa,
-        "sea" => Scene::Sea,
-        _ => return None,
-    })
+/// The photo of the dish: that on the page of the recipe, or that in its own
+/// note. Without the page nobody could tell whose dish one from the web shows.
+fn photo(top: &Row<'_>, page: Option<&String>) -> Option<Picture> {
+    top.picture("image")
+        .filter(|picture| page.is_some() || matches!(picture, Picture::Stored(_)))
 }
 
-/// The picture for a recipe without a photo. The first line that has a part
-/// of the category wins, so the narrow ones come first.
-fn scene(category: &str) -> Option<Scene> {
-    const SCENES: &[(Scene, &[&str])] = &[
-        (
-            Scene::Cocoa,
-            &[
-                "choc", "schoko", "cocoa", "kakao", "coffee", "kaffee", "brownie",
-            ],
-        ),
-        (
-            Scene::Sea,
-            &[
-                "fish", "fisch", "seafood", "meer", "sushi", "shrimp", "garnele",
-            ],
-        ),
-        (
-            Scene::Citrus,
-            &[
-                "drink", "cocktail", "getränk", "limo", "lemon", "zitr", "aperitif", "saft",
-                "juice", "smoothie",
-            ],
-        ),
-        (
-            Scene::Grain,
-            &[
-                "bread",
-                "brot",
-                "brötchen",
-                "bak",
-                "back",
-                "pasta",
-                "nudel",
-                "noodle",
-                "pizza",
-                "rice",
-                "reis",
-                "breakfast",
-                "frühstück",
-                "grain",
-            ],
-        ),
-        (
-            Scene::Berry,
-            &[
-                "dessert",
-                "nachtisch",
-                "nachspeise",
-                "cake",
-                "kuchen",
-                "torte",
-                "sweet",
-                "süß",
-                "beere",
-                "berr",
-                "fruit",
-                "frucht",
-                "obst",
-                " jam ",
-                "marmelade",
-                " eis ",
-            ],
-        ),
-    ];
-    let word = format!(" {} ", category.to_lowercase());
-    if category.is_empty() {
-        return None;
-    }
-    drawn(category).or_else(|| {
-        SCENES
-            .iter()
-            .find(|(_, parts)| parts.iter().any(|part| word.contains(part)))
-            .map(|(scene, _)| *scene)
-            // Whatever else is cooked has something green in it.
-            .or(Some(Scene::Herb))
-    })
+/// What Computer is told of a photo that the card leaves out.
+pub fn stray_photo(data: Obj<'_>) -> Option<&'static str> {
+    let notes = Notes::default();
+    let top = Row::top(data, &notes);
+    let page = top.link("url");
+    let is_stray = top.picture("image").is_some() && photo(&top, page.as_ref()).is_none();
+    is_stray.then_some(
+        "image (a recipe has a picture from the web only if it is the photo on the page at `url`; none from elsewhere)",
+    )
 }
 
 /// For how many the recipe is, and for how many it can be made.
@@ -1539,7 +1466,7 @@ mod tests {
     use serde_json::json;
 
     use super::super::super::tree::Card;
-    use super::super::super::{Ctx, check_data, expand, ignored};
+    use super::super::super::{Ctx, check_data, expand, ignored, stored_picture};
     use super::super::CardState;
     use super::*;
 
@@ -2356,6 +2283,29 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_of_the_vault_is_only_said_to_be_there() {
+        let data = json!({"title": "Buns", "image": "![[Buns 1.jpg]]", "ingredients": [{"name": "Flour"}]});
+        let view = serde_json::to_value(card(&data)).unwrap();
+        let cover = &view["children"][0];
+        assert_eq!(cover["stored"], true);
+        assert_eq!(cover["alt"], "Buns");
+        assert_eq!(cover.get("url"), None);
+        assert!(!view.to_string().contains("Buns 1"), "{view}");
+        assert_eq!(
+            stored_picture("recipe", &data).as_deref(),
+            Some("Buns 1.jpg")
+        );
+        assert_eq!(stored_picture("weather", &data), None);
+        for image in ["https://example.org/a.jpg", "../a.jpg", "a.svg"] {
+            assert_eq!(stored_picture("recipe", &json!({"image": image})), None);
+        }
+        assert!(
+            why(json!({"image": "/home/a.jpg", "ingredients": [{"name": "Flour"}]}))
+                .starts_with("image: must name a file of the vault as the note does")
+        );
+    }
+
+    #[test]
     fn everything_that_is_wrong_is_said_in_one_go() {
         let data = json!({"image": "http://example.org/a.jpg", "servings": "a few",
             "ingredients": [{"amount": "a 400 g tin", "name": "Beans"}, {"amount": "1.000", "unit": "g", "name": "Flour"},
@@ -2379,21 +2329,36 @@ mod tests {
         }
     }
 
+    /// Never one that only looks like it.
     #[test]
-    fn a_category_picks_a_picture() {
-        for (category, picture) in [
-            ("Drink", Some(Scene::Citrus)),
-            ("Alkoholfreier Cocktail", Some(Scene::Citrus)),
-            ("Brot", Some(Scene::Grain)),
-            ("Nachtisch", Some(Scene::Berry)),
-            ("Schokoladenkuchen", Some(Scene::Cocoa)),
-            ("Fischgericht", Some(Scene::Sea)),
-            ("Fleisch", Some(Scene::Herb)),
-            ("Hauptgericht", Some(Scene::Herb)),
-            ("grain", Some(Scene::Grain)),
-            ("", None),
+    fn the_picture_is_that_of_the_page_or_there_is_none() {
+        let head = |data: Value| match card(&data).children.remove(0) {
+            Node::Cover { cover, children } => (cover, children.len()),
+            other => panic!("{other:?}"),
+        };
+        let image = "https://img.example.org/negroni.jpg";
+        let page = "https://bar.example.org/negroni";
+        let rows = json!([{"name": "Gin"}]);
+        for (data, url) in [
+            (json!({"image": image, "url": page}), Some(image)),
+            (json!({"image": image}), None),
+            (json!({"url": page}), None),
+            (json!({}), None),
         ] {
-            assert_eq!(scene(category), picture, "{category}");
+            let mut data = data;
+            data["category"] = json!("Drink");
+            data["ingredients"] = rows.clone();
+            data["title"] = json!("Negroni");
+            assert_eq!(check_data("recipe", &data), Ok(()));
+            let (cover, plain) = head(data.clone());
+            assert_eq!((cover.url.as_deref(), cover.scene), (url, None));
+            assert_eq!(cover.alt.is_empty(), url.is_none());
+            assert_eq!(plain, 1 + usize::from(url.is_some()));
+            let told = ignored("recipe", &data);
+            assert_eq!(
+                told.is_some_and(|told| told.contains("only if it is the photo on the page")),
+                data.get("image").is_some() && data.get("url").is_none()
+            );
         }
     }
 
@@ -2405,7 +2370,6 @@ mod tests {
         assert_eq!(over("de", "bread").as_deref(), Some("Brot"));
         assert_eq!(over("en", "bread").as_deref(), Some("Bread"));
         assert_eq!(over("de", "eintopf").as_deref(), Some("Eintopf"));
-        assert_eq!(over("de", "citrus"), None);
         // Next to it stands the host of the page.
         assert_eq!(over("de", "chefkoch.de"), None);
         assert_eq!(over("de", "z.B. Brot").as_deref(), Some("Z.B. Brot"));

@@ -1,0 +1,61 @@
+{
+  "about": "A whole day that takes no time, and comes again.",
+  "host": {},
+  "input": {
+    "data": {
+      "entry": {
+        "busy": false,
+        "calendar": "personal",
+        "repeats": "Jedes Jahr",
+        "start": "2027-01-16",
+        "title": "Geburtstag Oma Hilde"
+      },
+      "lang": "de",
+      "now": "2027-01-12T09:40",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Geburtstag Oma Hilde"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "16 · Geburtstag Oma Hilde",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "Ganztägig",
+            "type": "text"
+          }
+        ],
+        "figure": "16",
+        "hours": {
+          "from": 480,
+          "to": 960
+        },
+        "note": "Ganztägig",
+        "over": "Samstag",
+        "over_note": "Januar 2027",
+        "title": "Geburtstag Oma Hilde",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "again",
+            "title": "Jedes Jahr",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Samstag · Januar 2027",
+    "title": "Geburtstag Oma Hilde"
+  }
+}

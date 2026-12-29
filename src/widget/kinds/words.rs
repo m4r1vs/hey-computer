@@ -13,7 +13,7 @@ pub(super) enum Lang {
 }
 
 /// Every fixed word: `(English, German)`.
-type Word = (&'static str, &'static str);
+pub(super) type Word = (&'static str, &'static str);
 
 pub(super) const WEATHER: Word = ("Weather", "Wetter");
 pub(super) const FEELS: Word = ("Feels like", "Fühlt sich an wie");
@@ -148,6 +148,63 @@ impl Lang {
         }
     }
 
+    /// `28 December`, `28. Dezember`
+    pub fn day_and_month(self, date: Date) -> String {
+        let month = self.month(date.month());
+        match self {
+            Lang::En => format!("{} {month}", date.day()),
+            Lang::De => format!("{}. {month}", date.day()),
+        }
+    }
+
+    /// The first twelve as words, as they stand in a sentence. The one in
+    /// German is that of `ein Job`; who needs `eine` writes it.
+    pub fn count(self, number: u64) -> String {
+        const WORDS: [Word; 13] = [
+            ("no", "kein"),
+            ("one", "ein"),
+            ("two", "zwei"),
+            ("three", "drei"),
+            ("four", "vier"),
+            ("five", "fünf"),
+            ("six", "sechs"),
+            ("seven", "sieben"),
+            ("eight", "acht"),
+            ("nine", "neun"),
+            ("ten", "zehn"),
+            ("eleven", "elf"),
+            ("twelve", "zwölf"),
+        ];
+        match usize::try_from(number).ok().and_then(|at| WORDS.get(at)) {
+            Some(word) => self.say(*word).to_string(),
+            None => self.grouped(number),
+        }
+    }
+
+    /// `48.213`, `48,213`
+    pub fn grouped(self, number: u64) -> String {
+        let digits = number.to_string();
+        let mut text = String::new();
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                text.push_str(self.say((",", ".")));
+            }
+            text.push(digit);
+        }
+        text
+    }
+
+    /// `A`, `A and B`, `A, B and C`
+    pub fn all(self, names: &[String]) -> String {
+        match names {
+            [] => String::new(),
+            [one] => one.clone(),
+            [first @ .., last] => {
+                format!("{} {} {last}", first.join(", "), self.say(("and", "und")))
+            }
+        }
+    }
+
     /// `Mon`, `Mo`
     pub fn short_day(self, date: Date) -> String {
         let letters = if self == Lang::De { 2 } else { 3 };
@@ -166,7 +223,7 @@ impl Lang {
         })
     }
 
-    fn month(self, month: Month) -> &'static str {
+    pub fn month(self, month: Month) -> &'static str {
         self.say(match month {
             Month::January => ("January", "Januar"),
             Month::February => ("February", "Februar"),
@@ -210,7 +267,7 @@ pub(super) fn date(text: &str) -> Option<Date> {
 }
 
 /// The day that `text` begins with, and what stands behind it.
-fn dated(text: &str) -> Option<(Date, &str)> {
+pub(super) fn dated(text: &str) -> Option<(Date, &str)> {
     let (day, rest) = text.split_once(['T', ' ']).unwrap_or((text, ""));
     // `28.12.2026, 14:20` and `28.12.2026 um 14:20`
     let day = day.trim_end_matches(',');

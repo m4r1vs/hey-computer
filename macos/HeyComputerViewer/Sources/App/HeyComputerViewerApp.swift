@@ -651,7 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.setActivationPolicy(.regular)
         }
 
-        let window = ensureMainWindow()
+        let isNew = mainWindow == nil, window = ensureMainWindow()
         if window.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             window.title = Self.defaultWindowTitle
         }
@@ -661,6 +661,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        // A new one gives the focus to the first view that can have it.
+        if isNew, appState.visibleConversation?.view.focusedCard != nil { window.makeFirstResponder(nil) }
         appState.setWindowVisible(true)
     }
 

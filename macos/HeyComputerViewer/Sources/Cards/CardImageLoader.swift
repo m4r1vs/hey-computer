@@ -14,9 +14,26 @@ public final class CardImageLoader {
     nonisolated static let maxCache = 96 * 1024 * 1024
 
     private let session: URLSession
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache: NSCache<NSString, NSImage>
     private let scene: @MainActor (CardScene) -> URL?
     private var loading: [NSString: Task<NSImage?, Never>] = [:]
+    private let photos: Photos
+
+    /// Those that came from the daemon. The window and the prompt can show the same card at the same time,
+    /// and its photo is large, so that they share them.
+    @MainActor
+    final class Photos {
+        static let shared = Photos()
+
+        fileprivate let cache: NSCache<NSString, NSImage>
+        fileprivate var loading: [NSString: Task<NSImage?, Never>] = [:]
+        fileprivate var etags: [NSString: String] = [:]
+
+        init(cache: NSCache<NSString, NSImage> = NSCache()) {
+            self.cache = cache
+            cache.totalCostLimit = CardImageLoader.maxCache
+        }
+    }
 
     /// `scene` finds the file of one.
     public convenience init(scene: @escaping @MainActor (CardScene) -> URL? = { _ in nil }) {
@@ -29,8 +46,13 @@ public final class CardImageLoader {
         self.init(configuration, scene: scene)
     }
 
-    init(_ configuration: URLSessionConfiguration, scene: @escaping @MainActor (CardScene) -> URL? = { _ in nil }) {
+    init(
+        _ configuration: URLSessionConfiguration, cache: NSCache<NSString, NSImage> = NSCache(), photos: Photos = .shared,
+        scene: @escaping @MainActor (CardScene) -> URL? = { _ in nil }
+    ) {
         self.scene = scene
+        self.cache = cache
+        self.photos = photos
         session = URLSession(configuration: configuration, delegate: OnlyHTTPS(), delegateQueue: nil)
         cache.totalCostLimit = Self.maxCache
     }
@@ -52,6 +74,34 @@ public final class CardImageLoader {
         let image = await task.value
         loading[key] = nil
         return image
+    }
+
+    /// A photo that only the daemon has. `ask` gets the `etag` of the one that is still here, and gives
+    /// the `data` of the reply.
+    public func stored(at url: URL, ask: @escaping @MainActor (_ etag: String?) async throws -> AnyCodable?) async -> NSImage? {
+        let size = PictureSize.wanted, key = size.key(url)
+        let task = photos.loading[key] ?? Task { [photos] in
+            let cache = photos.cache, kept = cache.object(forKey: key), etag = kept == nil ? nil : photos.etags[key]
+            // A lost connection takes away no photo that is here.
+            guard let reply = try? await ask(etag), let outcome = reply["outcome"]?.stringValue else { return kept }
+            if outcome == "unchanged", let kept { return kept }
+            guard outcome == "sent", let text = reply["dataBase64"]?.stringValue, let picture = await Self.read(base64: text, as: size) else {
+                cache.removeObject(forKey: key)
+                return nil
+            }
+            let image = NSImage(cgImage: picture, size: .zero)
+            cache.setObject(image, forKey: key, cost: picture.bytesPerRow * picture.height)
+            photos.etags[key] = reply["etag"]?.stringValue
+            return image
+        }
+        photos.loading[key] = task
+        let image = await task.value
+        photos.loading[key] = nil
+        return image
+    }
+
+    nonisolated private static func read(base64 text: String, as size: PictureSize) async -> CGImage? {
+        Data(base64Encoded: text).flatMap { decode($0, as: size) }
     }
 
     /// Decodes it too, which can take half a second, and so has no place on the main thread.

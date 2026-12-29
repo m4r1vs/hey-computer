@@ -1,0 +1,510 @@
+{
+  "about": "A full day with two at one time, ways and free time.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-01-12",
+      "entries": [
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-12T09:15",
+          "people": [
+            "Jana Petersen",
+            "Tarek Aydın",
+            "Lea Sommer",
+            "Ole Brandt"
+          ],
+          "start": "2027-01-12T09:00",
+          "title": "Stand-up Plattform"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-12T11:30",
+          "people": [
+            "Tarek Aydın",
+            "Mila Novak",
+            "Jonas Reiter",
+            "Ida Falk"
+          ],
+          "place": "Raum Alster",
+          "short": "Architekturrunde",
+          "start": "2027-01-12T10:00",
+          "title": "Architekturrunde Suchdienst"
+        },
+        {
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-12T12:00",
+          "people": [
+            "Henrike Lorenz"
+          ],
+          "place": "Raum Elbe",
+          "short": "Budgetabstimmung",
+          "start": "2027-01-12T11:00",
+          "title": "Budgetabstimmung Quartal 1"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-12T13:30",
+          "place": "Kantine",
+          "start": "2027-01-12T12:30",
+          "title": "Mittag mit Ida"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-12T15:30",
+          "people": [
+            "Clara Voss",
+            "Emil Hartung"
+          ],
+          "place": "Speicherstraße 12",
+          "short": "Nordlicht",
+          "start": "2027-01-12T14:30",
+          "title": "Kundentermin Nordlicht Logistik",
+          "travel": {
+            "by": "transit",
+            "minutes": 25
+          }
+        },
+        {
+          "answer": "open",
+          "calendar": "work",
+          "call": "https://meet.example.org/abc",
+          "end": "2027-01-12T17:00",
+          "start": "2027-01-12T16:30",
+          "title": "Einzelgespräch Lea"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-12T21:30",
+          "place": "Gemeindehaus St. Annen",
+          "start": "2027-01-12T19:30",
+          "title": "Chorprobe",
+          "travel": {
+            "by": "bike",
+            "minutes": 20
+          }
+        }
+      ],
+      "lang": "de",
+      "now": "2027-01-12T09:40",
+      "text": "Dicht bis Mittag, ab 17:00 frei",
+      "url": "https://calendar.example.org/day",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Dienstag"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "12 · Dicht bis Mittag, ab 17:00 frei",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "7 Termine, 3 h 45 Arbeit",
+            "type": "text"
+          }
+        ],
+        "figure": "12",
+        "hours": {
+          "from": 420,
+          "now": 580,
+          "now_text": "9:40",
+          "rows": [
+            {
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 540,
+                  "look": "solid",
+                  "to": 555
+                },
+                {
+                  "from": 600,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 690
+                },
+                {
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 720
+                },
+                {
+                  "from": 750,
+                  "look": "clear",
+                  "to": 810
+                },
+                {
+                  "from": 845,
+                  "look": "way",
+                  "to": 870
+                },
+                {
+                  "from": 870,
+                  "look": "solid",
+                  "to": 930
+                },
+                {
+                  "from": 990,
+                  "look": "solid",
+                  "to": 1020
+                },
+                {
+                  "from": 1150,
+                  "look": "way",
+                  "to": 1170
+                },
+                {
+                  "from": 1170,
+                  "look": "clear",
+                  "to": 1290
+                },
+                {
+                  "from": 555,
+                  "look": "free",
+                  "title": "45 min",
+                  "to": 600
+                },
+                {
+                  "from": 930,
+                  "look": "free",
+                  "title": "1 h",
+                  "to": 990
+                },
+                {
+                  "from": 1020,
+                  "look": "free",
+                  "title": "2 h 10",
+                  "to": 1150
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            }
+          ],
+          "to": 1320
+        },
+        "note": "7 Termine, 3 h 45 Arbeit",
+        "over": "Dienstag",
+        "over_note": "Januar 2027 · Stand 9:40",
+        "title": "Dicht bis Mittag, ab 17:00 frei",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "9:00–9:15",
+                "subtitle": "Jana Petersen, Tarek Aydın, Lea Sommer +1",
+                "title": "Stand-up Plattform",
+                "type": "item"
+              },
+              {
+                "title": "45 min frei",
+                "type": "item"
+              },
+              {
+                "meta": "10:00–11:30",
+                "subtitle": "Raum Alster · Tarek Aydın, Mila Novak, Jonas Reiter +1",
+                "title": "Architekturrunde Suchdienst",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Beitreten",
+                    "type": "item",
+                    "url": "https://meet.example.org/abc"
+                  }
+                ],
+                "meta": "11:00–12:00",
+                "subtitle": "Raum Elbe · Henrike Lorenz · 30 min gleichzeitig mit Architekturrunde",
+                "title": "Budgetabstimmung Quartal 1",
+                "tone": "warn",
+                "type": "item"
+              },
+              {
+                "title": "30 min frei",
+                "type": "item"
+              },
+              {
+                "meta": "12:30–13:30",
+                "subtitle": "Kantine",
+                "title": "Mittag mit Ida",
+                "type": "item"
+              },
+              {
+                "title": "35 min frei",
+                "type": "item"
+              },
+              {
+                "meta": "14:05",
+                "title": "25 min mit Bus und Bahn",
+                "type": "item"
+              },
+              {
+                "meta": "14:30–15:30",
+                "subtitle": "Speicherstraße 12 · Clara Voss, Emil Hartung",
+                "title": "Kundentermin Nordlicht Logistik",
+                "type": "item"
+              },
+              {
+                "title": "1 h frei",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Beitreten",
+                    "type": "item",
+                    "url": "https://meet.example.org/abc"
+                  }
+                ],
+                "meta": "16:30–17:00",
+                "subtitle": "Noch nicht zugesagt",
+                "title": "Einzelgespräch Lea",
+                "type": "item"
+              },
+              {
+                "title": "2 h 10 frei",
+                "type": "item"
+              },
+              {
+                "meta": "19:10",
+                "title": "20 min mit dem Rad",
+                "type": "item"
+              },
+              {
+                "meta": "19:30–21:30",
+                "subtitle": "Gemeindehaus St. Annen",
+                "title": "Chorprobe",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "entries": [
+          {
+            "faint": true,
+            "look": "solid",
+            "subtitle": "Jana Petersen, Tarek Aydın, Lea Sommer +1",
+            "title": "Stand-up Plattform",
+            "when": "9:00",
+            "when_note": "9:15"
+          },
+          {
+            "look": "free",
+            "title": "45 min frei"
+          },
+          {
+            "look": "solid",
+            "subtitle": "Raum Alster · Tarek Aydın, Mila Novak, Jonas Reiter +1",
+            "title": "Architekturrunde Suchdienst",
+            "when": "10:00",
+            "when_note": "11:30"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/abc"
+              },
+              "icon": "video",
+              "label": "Beitreten",
+              "name": "entry.2.join",
+              "type": "button"
+            },
+            "lane": 1,
+            "look": "solid",
+            "notes": [
+              {
+                "icon": "warning",
+                "text": "30 min gleichzeitig mit Architekturrunde",
+                "tone": "warn"
+              }
+            ],
+            "subtitle": "Raum Elbe · Henrike Lorenz",
+            "title": "Budgetabstimmung Quartal 1",
+            "when": "11:00",
+            "when_note": "12:00"
+          },
+          {
+            "look": "free",
+            "title": "30 min frei"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Kantine",
+            "title": "Mittag mit Ida",
+            "when": "12:30",
+            "when_note": "13:30"
+          },
+          {
+            "look": "free",
+            "title": "35 min frei"
+          },
+          {
+            "look": "way",
+            "title": "25 min mit Bus und Bahn",
+            "when": "14:05"
+          },
+          {
+            "look": "solid",
+            "subtitle": "Speicherstraße 12 · Clara Voss, Emil Hartung",
+            "title": "Kundentermin Nordlicht Logistik",
+            "when": "14:30",
+            "when_note": "15:30"
+          },
+          {
+            "look": "free",
+            "title": "1 h frei"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/abc"
+              },
+              "icon": "video",
+              "label": "Beitreten",
+              "name": "entry.5.join",
+              "type": "button"
+            },
+            "look": "solid",
+            "notes": [
+              {
+                "icon": "info",
+                "text": "Noch nicht zugesagt"
+              }
+            ],
+            "title": "Einzelgespräch Lea",
+            "when": "16:30",
+            "when_note": "17:00"
+          },
+          {
+            "look": "free",
+            "title": "2 h 10 frei"
+          },
+          {
+            "look": "way",
+            "title": "20 min mit dem Rad",
+            "when": "19:10"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Gemeindehaus St. Annen",
+            "title": "Chorprobe",
+            "when": "19:30",
+            "when_note": "21:30"
+          }
+        ],
+        "type": "agenda"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "In meinem Kalender überschneiden sich am 12. Januar: \"Architekturrunde Suchdienst\" und \"Budgetabstimmung Quartal 1\" (11:00–11:30). Schlag mir eine Lösung vor.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Überschneidung lösen",
+            "name": "ask",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://calendar.example.org/day"
+            },
+            "label": "Im Kalender öffnen",
+            "name": "open",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Dienstag · Januar 2027 · Stand 9:40",
+    "title": "Dienstag"
+  }
+}

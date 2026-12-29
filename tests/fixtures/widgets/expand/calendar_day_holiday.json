@@ -1,0 +1,179 @@
+{
+  "about": "A birthday beside the hours, and a long way.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-01-16",
+      "entries": [
+        {
+          "busy": false,
+          "calendar": "personal",
+          "start": "2027-01-16",
+          "title": "Geburtstag Oma Hilde"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-16T18:00",
+          "place": "Lüneburg, Rosenweg 3",
+          "start": "2027-01-16T15:00",
+          "title": "Kaffee bei Oma Hilde",
+          "travel": {
+            "minutes": 50,
+            "text": "50 min mit dem Regionalzug"
+          }
+        }
+      ],
+      "lang": "de",
+      "text": "Viel Zeit bis zum Kaffee",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Samstag"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "16 · Viel Zeit bis zum Kaffee",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "2 Termine",
+            "type": "text"
+          }
+        ],
+        "figure": "16",
+        "hours": {
+          "from": 420,
+          "rows": [
+            {
+              "spans": [
+                {
+                  "from": 850,
+                  "look": "way",
+                  "to": 900
+                },
+                {
+                  "from": 900,
+                  "look": "clear",
+                  "to": 1080
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            }
+          ],
+          "to": 1140
+        },
+        "note": "2 Termine",
+        "over": "Samstag",
+        "over_note": "Januar 2027",
+        "title": "Viel Zeit bis zum Kaffee",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "ganztägig",
+                "title": "Geburtstag Oma Hilde",
+                "type": "item"
+              },
+              {
+                "meta": "14:10",
+                "title": "50 min mit dem Regionalzug",
+                "type": "item"
+              },
+              {
+                "meta": "15:00–18:00",
+                "subtitle": "Lüneburg, Rosenweg 3",
+                "title": "Kaffee bei Oma Hilde",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "entries": [
+          {
+            "look": "clear",
+            "title": "Geburtstag Oma Hilde",
+            "when": "ganztägig"
+          },
+          {
+            "look": "way",
+            "title": "50 min mit dem Regionalzug",
+            "when": "14:10"
+          },
+          {
+            "look": "clear",
+            "subtitle": "Lüneburg, Rosenweg 3",
+            "title": "Kaffee bei Oma Hilde",
+            "when": "15:00",
+            "when_note": "18:00"
+          }
+        ],
+        "type": "agenda"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Samstag · Januar 2027",
+    "title": "Samstag"
+  }
+}

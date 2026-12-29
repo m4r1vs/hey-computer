@@ -44,6 +44,24 @@ public final class CardContext {
         self.accent = accent
     }
 
+    /// Of the photo that the daemon has for this card. It is another one with each `rev`.
+    static func address(of widget: WidgetSpec, turn: UInt64?) -> String? {
+        guard let turn, let rev = widget.rev else { return nil }
+        var address = URLComponents()
+        address.scheme = "stored"
+        address.path = "/\(turn)/\(rev)/\(widget.id)"
+        return address.string
+    }
+
+    func stored(_ url: URL, of widget: WidgetSpec?, turn: UInt64?) async -> NSImage? {
+        guard let widget, let turn, let rev = widget.rev, Self.address(of: widget, turn: turn) == url.absoluteString else { return nil }
+        return await images.stored(at: url) { [command] etag in
+            var fields: [String: AnyCodable] = ["turnId": .uint(turn), "widgetId": .string(widget.id), "rev": .string(rev)]
+            if let etag { fields["etag"] = .string(etag) }
+            return try await command("card_picture", fields)
+        }
+    }
+
     func perform(_ request: CardRequest, on widget: WidgetSpec, turn: UInt64?) async -> CardOutcome {
         switch request.action {
         case .prompt(let text):
@@ -102,7 +120,10 @@ public final class CardSegment: NSView {
         self.context = context
         host = CardHostView(
             input: context.inputs.input(of: key), copy: context.copy, code: context.code,
-            image: { [images = context.images] in await images.image(at: $0) },
+            image: { [context, shown] url in
+                guard url.scheme == "stored" else { return await context.images.image(at: url) }
+                return await context.stored(url, of: shown.widget, turn: shown.turn)
+            },
             perform: { [context, shown] request in
                 guard let widget = shown.widget else { return .refused(context.copy.bad) }
                 return await context.perform(request, on: widget, turn: shown.turn)
@@ -132,7 +153,8 @@ public final class CardSegment: NSView {
         shown.widget = widget
         shown.turn = turn.turn.turnId
         context.inputs.isAnswering = isAnswering
-        guard let card else { return }
+        guard var card else { return }
+        card.stored = CardContext.address(of: widget, turn: shown.turn)
         host.show(
             card, isSuperseded: Self.isSuperseded(widget, in: turn, of: state),
             abilities: CardAbilities(
@@ -141,6 +163,9 @@ public final class CardSegment: NSView {
             accent: context.accent
         )
     }
+
+    /// False if no other day than the card's own was looked at.
+    public func showOwnPage() -> Bool { host.showOwnPage() }
 
     /// 0 until a card was shown.
     public func height(forWidth width: CGFloat) -> CGFloat {

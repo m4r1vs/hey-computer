@@ -1563,3 +1563,278 @@ async fn openapi_paths_are_routed() {
 
     h.stop().await;
 }
+
+/// A phone behind the proxy that checks its certificate.
+struct Phone {
+    client: reqwest::Client,
+    api_base: String,
+    cert: String,
+}
+
+impl Phone {
+    fn config(cfg: &mut Config) {
+        cfg.server.api_listen = "127.0.0.1:0".to_string();
+        cfg.server.trust_proxy_mtls_headers = true;
+        cfg.server.dashboard_listen = "127.0.0.1:0".to_string();
+        cfg.server.rp_id = "localhost".to_string();
+        cfg.server.rp_origin = "http://localhost".to_string();
+        cfg.server.cookie_secure = false;
+    }
+
+    async fn enroll(h: &ServerHarness) -> Self {
+        let client = reqwest::Client::new();
+        let mint = Request::DeviceCreateEnrollToken {
+            name: "phone".to_string(),
+            role: DeviceRole::Mobile,
+            capabilities: vec![],
+            ttl_secs: Some(300),
+        };
+        let token = match ipc::request(&h.socket, &mint).await.unwrap() {
+            Reply::EnrollToken { token, .. } => token,
+            other => panic!("{other:?}"),
+        };
+        let (_, csr) = generate_client_csr("phone").unwrap();
+        let dashboard = h.handles.dashboard_addr.unwrap().port();
+        let enrolled: serde_json::Value = client
+            .post(format!("http://127.0.0.1:{dashboard}/api/v1/enroll"))
+            .json(&serde_json::json!({ "token": token, "csr_pem": csr }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        Self {
+            client,
+            api_base: format!("http://127.0.0.1:{}", h.handles.api_addr.unwrap().port()),
+            cert: percent_encode_pem(enrolled["cert_pem"].as_str().unwrap()),
+        }
+    }
+
+    async fn asks(&self, request: &Request) -> Reply {
+        self.client
+            .post(format!("{}/v1/rpc", self.api_base))
+            .header(HEADER_SSL_CLIENT_VERIFY, "SUCCESS")
+            .header(HEADER_SSL_CLIENT_CERT, &self.cert)
+            .json(request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+/// The picture of a recipe of the vault, from the card to a device, while the
+/// answer is written and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_gets_the_picture_of_a_card_and_nothing_else_of_the_vault() {
+    use hey_computer::protocol::WidgetPictureOutcome as Outcome;
+
+    const PHOTO: &[u8] = b"\xFF\xD8\xFFthe photo of a soup";
+    let h = ServerHarness::start(|cfg, dir| {
+        Phone::config(cfg);
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(vault.join("Attachments")).unwrap();
+        // As a Mac writes the name.
+        std::fs::write(vault.join("Attachments/Ku\u{308}rbissuppe 1.jpg"), PHOTO).unwrap();
+        cfg.instructions.vault = vault;
+        let card = |id: &str, image: &str| {
+            serde_json::json!({"permission": {"server": "mcp-ui", "command": "show_widget",
+                "arguments": {"id": id, "kind": "recipe", "title": "Kürbissuppe", "data": {
+                    "title": "Kürbissuppe", "image": image, "ingredients": [{"name": "Kürbis"}]}}}})
+        };
+        let script = serde_json::json!({"turns": [{"match": "soup", "steps": [
+            card("soup", "![[Kürbissuppe 1.jpg]]"),
+            card("web", "https://example.org/soup.jpg"),
+            card("gone", "![[Gone.jpg]]"),
+            {"wait_for": "go"},
+            {"chunk": "Here."}
+        ]}, {"match": "go on", "steps": [{"signal": "go"}, {"chunk": "Yes."}]}], "default": ["echo"]});
+        std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    })
+    .await;
+    let phone = Phone::enroll(&h).await;
+    let from_phone = async |request: &Request| phone.asks(request).await;
+
+    let ask: Request =
+        serde_json::from_value(serde_json::json!({"type": "ask", "text": "soup", "stream": true}))
+            .unwrap();
+    let (turn_id, mut stream) = ipc::ask_request(&h.socket, &ask).await.unwrap();
+    let mut revs = std::collections::HashMap::new();
+    while revs.len() < 3 {
+        let reply = stream.next(Some(Duration::from_secs(20))).await.unwrap();
+        if let Reply::Widget { widget, .. } = reply {
+            let view = widget.view.unwrap();
+            let cover = &view["children"][0];
+            assert_eq!(cover["stored"] == true, widget.id != "web", "{cover}");
+            assert!(!view.to_string().contains(".jpg]]"), "{view}");
+            revs.insert(widget.id, widget.rev.unwrap());
+        }
+    }
+    let wanted = |id: &str, etag: Option<&str>| Request::WidgetPicture {
+        turn_id,
+        widget_id: id.to_string(),
+        rev: revs[id].clone(),
+        etag: etag.map(str::to_string),
+    };
+    let photo = |reply: Reply| match reply {
+        Reply::WidgetPicture {
+            outcome: Outcome::Sent,
+            etag: Some(etag),
+            mime: Some(mime),
+            data_base64: Some(data),
+        } => {
+            assert_eq!(mime, "image/jpeg");
+            let bytes = hey_computer::browser::base64_decode(&data.0).unwrap();
+            assert_eq!(bytes, PHOTO);
+            etag
+        }
+        other => panic!("{other:?}"),
+    };
+    let without = |reply: Reply| match reply {
+        Reply::WidgetPicture {
+            outcome,
+            etag,
+            mime: None,
+            data_base64: None,
+        } => (outcome, etag),
+        other => panic!("{other:?}"),
+    };
+    let missing = (Outcome::Missing, None);
+
+    // The answer is still written, and its cards are in no store yet.
+    let etag = photo(from_phone(&wanted("soup", None)).await);
+    let go_on = serde_json::json!({"type": "ask", "text": "go on", "new": true});
+    let go_on: Request = serde_json::from_value(go_on).unwrap();
+    ipc::ask_request(&h.socket, &go_on).await.unwrap();
+    while !matches!(
+        stream.next(Some(Duration::from_secs(20))).await.unwrap(),
+        Reply::Answer { .. }
+    ) {}
+
+    assert_eq!(photo(from_phone(&wanted("soup", None)).await), etag);
+    let on_socket = ipc::request(&h.socket, &wanted("soup", None)).await;
+    assert_eq!(photo(on_socket.unwrap()), etag);
+    assert_eq!(
+        without(from_phone(&wanted("soup", Some(&etag))).await),
+        (Outcome::Unchanged, Some(etag))
+    );
+    photo(from_phone(&wanted("soup", Some("another"))).await);
+
+    let other = |turn_id: u64, widget_id: &str, rev: &str| Request::WidgetPicture {
+        turn_id,
+        widget_id: widget_id.to_string(),
+        rev: rev.to_string(),
+        etag: None,
+    };
+    for request in [
+        wanted("web", None),
+        wanted("gone", None),
+        other(turn_id, "soup", "an older one"),
+        other(turn_id, "none", &revs["soup"]),
+        other(turn_id + 99, "soup", &revs["soup"]),
+    ] {
+        assert_eq!(without(from_phone(&request).await), missing, "{request:?}");
+    }
+
+    // Whoever gets the picture may read the turn, and the other way round.
+    let turn = from_phone(&Request::TurnGet { id: turn_id }).await;
+    assert!(matches!(turn, Reply::Turn { turn: Some(_) }), "{turn:?}");
+
+    // Nobody without a certificate.
+    let nobody = phone
+        .client
+        .post(format!("{}/v1/rpc", phone.api_base))
+        .json(&wanted("soup", None))
+        .send();
+    assert_eq!(nobody.await.unwrap().status(), 401);
+
+    std::fs::remove_dir_all(h.dir.join("vault/Attachments")).unwrap();
+    assert_eq!(without(from_phone(&wanted("soup", None)).await), missing);
+    h.stop().await;
+}
+
+/// A message that a running turn takes in has an id of its own, and its client
+/// gets the cards of that turn under it. The daemon knows which turn is meant,
+/// while it runs and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_picture_is_found_by_the_id_of_a_message_that_was_taken_in() {
+    use hey_computer::protocol::WidgetPictureOutcome as Outcome;
+
+    let h = ServerHarness::start(|cfg, dir| {
+        Phone::config(cfg);
+        cfg.agent
+            .command
+            .extend(["--gemini-dir".to_string(), "{agent_dir}".to_string()]);
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("Soup.jpg"), b"\xFF\xD8\xFFa soup").unwrap();
+        cfg.instructions.vault = vault;
+        let reads = serde_json::json!({"mcp_threads": {
+            "tool": "check_inbox", "arguments": {"caller_turn_id": "$TURN_ID"}}});
+        let card = serde_json::json!({"permission": {"server": "mcp-ui", "command": "show_widget",
+            "arguments": {"id": "soup", "kind": "recipe", "title": "Soup", "data": {
+                "title": "Soup", "image": "Soup.jpg", "ingredients": [{"name": "Water"}]}}}});
+        let script = serde_json::json!({"turns": [
+            {"match": "cook", "steps": [{"wait_for": "queued"}, reads, card, {"wait_for": "seen"}, {"chunk": "Here."}]},
+            {"match": "it is queued", "steps": [{"signal": "queued"}, {"chunk": "Yes."}]},
+            {"match": "it is seen", "steps": [{"signal": "seen"}, {"chunk": "Yes."}]}
+        ], "default": ["echo"]});
+        std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    })
+    .await;
+    let phone = Phone::enroll(&h).await;
+    let ask = |fields: serde_json::Value| -> Request {
+        let mut ask = serde_json::json!({"type": "ask", "stream": true});
+        ask.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(ask).unwrap()
+    };
+    let begin = ask(serde_json::json!({"text": "cook"}));
+    let (turn_id, _first) = ipc::ask_request(&h.socket, &begin).await.unwrap();
+    let more = ask(serde_json::json!({"text": "for two", "reply_to": turn_id}));
+    let (message_id, mut stream) = ipc::ask_request(&h.socket, &more).await.unwrap();
+    assert_ne!(turn_id, message_id);
+    let go_on = async |text: &str| {
+        let request = ask(serde_json::json!({"text": text, "new": true}));
+        ipc::ask_request(&h.socket, &request).await.unwrap()
+    };
+    let _queued = go_on("it is queued").await;
+
+    let rev = loop {
+        let reply = stream.next(Some(Duration::from_secs(20))).await.unwrap();
+        if let Reply::Widget { id, widget } = reply {
+            assert_eq!(id, message_id);
+            break widget.rev.unwrap();
+        }
+    };
+    let outcome = async |turn_id: u64, widget_id: &str| {
+        let request = Request::WidgetPicture {
+            turn_id,
+            widget_id: widget_id.to_string(),
+            rev: rev.clone(),
+            etag: None,
+        };
+        match phone.asks(&request).await {
+            Reply::WidgetPicture { outcome, .. } => outcome,
+            other => panic!("{other:?}"),
+        }
+    };
+    let both_find_it = async |when: &str| {
+        for id in [turn_id, message_id] {
+            assert_eq!(outcome(id, "soup").await, Outcome::Sent, "#{id} {when}");
+            assert_eq!(outcome(id, "stew").await, Outcome::Missing);
+        }
+    };
+    both_find_it("live").await;
+    let _seen = go_on("it is seen").await;
+    while !matches!(
+        stream.next(Some(Duration::from_secs(20))).await.unwrap(),
+        Reply::Answer { .. }
+    ) {}
+    both_find_it("after the end").await;
+    h.stop().await;
+}

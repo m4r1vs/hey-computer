@@ -1,0 +1,107 @@
+{
+  "about": "It was closed, and jobs with a page of their own had failed.",
+  "host": {},
+  "input": {
+    "data": {
+      "author": "Tom Okafor",
+      "conflicts": 2,
+      "created": "2026-12-01T09:10:00Z",
+      "lang": "en",
+      "now": "2027-01-06T14:20Z",
+      "number": 77,
+      "pipeline": {
+        "failed": [
+          {
+            "name": "test (linux)",
+            "url": "https://git.example.org/jobs/7"
+          }
+        ],
+        "state": "failure"
+      },
+      "repo": "harborline/exporter",
+      "source": "queue",
+      "state": "closed",
+      "threads_open": 2,
+      "title": "Try another queue",
+      "url": "https://git.example.org/harborline/exporter/pull/77"
+    },
+    "kind": "merge_request",
+    "title": "Pull Request #77"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Closed",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "1 December 2026",
+                "title": "Created",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Created",
+            "value": "1 December 2026"
+          }
+        ],
+        "over": "Try another queue",
+        "over_note": "harborline/exporter #77",
+        "title": "Closed",
+        "track": {
+          "state": "bad",
+          "stops": [
+            {
+              "label": "Checks",
+              "state": "bad",
+              "value": "1 failed"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "title": "By Tom Okafor",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "title": "queue",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/harborline/exporter/pull/77"
+            },
+            "label": "Open pull request",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Try another queue · harborline/exporter #77",
+    "title": "Pull Request #77"
+  }
+}

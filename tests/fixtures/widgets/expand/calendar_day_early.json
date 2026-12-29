@@ -1,0 +1,336 @@
+{
+  "about": "A day whose first way begins the evening before, while another entry still runs, and with the same meeting in two calendars.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-01-13",
+      "entries": [
+        {
+          "calendar": "personal",
+          "end": "2027-01-12T23:45",
+          "short": "Abendessen",
+          "start": "2027-01-12T20:00",
+          "title": "Abendessen mit Freunden"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-13T08:10",
+          "journey": true,
+          "place": "Hauptbahnhof, Gleis 7",
+          "start": "2027-01-13T00:25",
+          "title": "Nachtzug nach Wien",
+          "travel": {
+            "by": "transit",
+            "minutes": 60
+          }
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-13T11:00",
+          "people": [
+            "Jana Petersen"
+          ],
+          "start": "2027-01-13T10:00",
+          "title": "Planung Frühjahr"
+        },
+        {
+          "answer": "yes",
+          "calendar": "work",
+          "call": "https://meet.example.org/planung",
+          "end": "2027-01-13T11:00",
+          "people": [
+            {
+              "answer": "yes",
+              "name": "Jana Petersen"
+            },
+            {
+              "name": "Tarek Aydın"
+            }
+          ],
+          "start": "2027-01-13T10:00",
+          "title": "Planung Frühjahr"
+        },
+        {
+          "calendar": "personal",
+          "end": "2027-01-13T17:00",
+          "start": "2027-01-13T17:00",
+          "title": "Paket abholen"
+        }
+      ],
+      "lang": "de",
+      "now": "2027-01-12T18:30",
+      "text": "Der Nachtzug fährt kurz nach Mitternacht",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Wednesday"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "13 · Der Nachtzug fährt kurz nach Mitternacht",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "3 Termine, 1 h Arbeit",
+            "type": "text"
+          }
+        ],
+        "figure": "13",
+        "hours": {
+          "from": 0,
+          "rows": [
+            {
+              "spans": [
+                {
+                  "from": -35,
+                  "look": "way",
+                  "to": 25
+                },
+                {
+                  "from": 25,
+                  "look": "clear",
+                  "to": 490
+                },
+                {
+                  "from": 600,
+                  "look": "solid",
+                  "to": 660
+                },
+                {
+                  "from": 1020,
+                  "look": "clear",
+                  "to": 1030
+                },
+                {
+                  "from": 490,
+                  "look": "free",
+                  "title": "1 h 50",
+                  "to": 600
+                },
+                {
+                  "from": 660,
+                  "look": "free",
+                  "title": "6 h",
+                  "to": 1020
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 0,
+              "text": "0"
+            },
+            {
+              "at": 60,
+              "text": "1"
+            },
+            {
+              "at": 120,
+              "text": "2"
+            },
+            {
+              "at": 180,
+              "text": "3"
+            },
+            {
+              "at": 240,
+              "text": "4"
+            },
+            {
+              "at": 300,
+              "text": "5"
+            },
+            {
+              "at": 360,
+              "text": "6"
+            },
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            }
+          ],
+          "to": 1140
+        },
+        "note": "3 Termine, 1 h Arbeit",
+        "over": "Mittwoch",
+        "over_note": "Januar 2027 · Stand Di 18:30",
+        "title": "Der Nachtzug fährt kurz nach Mitternacht",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "meta": "Di 23:25",
+                "title": "1 h mit Bus und Bahn",
+                "type": "item"
+              },
+              {
+                "meta": "0:25–8:10",
+                "subtitle": "Hauptbahnhof, Gleis 7 · Du musst 20 min vor dem Ende von Abendessen los",
+                "title": "Nachtzug nach Wien",
+                "tone": "warn",
+                "type": "item"
+              },
+              {
+                "title": "1 h 50 frei",
+                "type": "item"
+              },
+              {
+                "children": [
+                  {
+                    "icon": "video",
+                    "title": "Beitreten",
+                    "type": "item",
+                    "url": "https://meet.example.org/planung"
+                  }
+                ],
+                "meta": "10:00–11:00",
+                "subtitle": "Jana Petersen, Tarek Aydın",
+                "title": "Planung Frühjahr",
+                "type": "item"
+              },
+              {
+                "title": "6 h frei",
+                "type": "item"
+              },
+              {
+                "meta": "17:00",
+                "title": "Paket abholen",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "entries": [
+          {
+            "look": "way",
+            "title": "1 h mit Bus und Bahn",
+            "when": "Di 23:25"
+          },
+          {
+            "journey": true,
+            "look": "clear",
+            "notes": [
+              {
+                "icon": "warning",
+                "text": "Du musst 20 min vor dem Ende von Abendessen los",
+                "tone": "warn"
+              }
+            ],
+            "subtitle": "Hauptbahnhof, Gleis 7",
+            "title": "Nachtzug nach Wien",
+            "when": "0:25",
+            "when_note": "8:10"
+          },
+          {
+            "look": "free",
+            "title": "1 h 50 frei"
+          },
+          {
+            "button": {
+              "action": {
+                "type": "url",
+                "url": "https://meet.example.org/planung"
+              },
+              "icon": "video",
+              "label": "Beitreten",
+              "name": "entry.2.join",
+              "type": "button"
+            },
+            "look": "solid",
+            "subtitle": "Jana Petersen, Tarek Aydın",
+            "title": "Planung Frühjahr",
+            "when": "10:00",
+            "when_note": "11:00"
+          },
+          {
+            "look": "free",
+            "title": "6 h frei"
+          },
+          {
+            "look": "clear",
+            "title": "Paket abholen",
+            "when": "17:00"
+          }
+        ],
+        "type": "agenda"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "text": "In meinem Kalender überschneiden sich am 13. Januar: \"Abendessen mit Freunden\" (bis Di 23:45) und der Weg zu \"Nachtzug nach Wien\" (ab Di 23:25). Schlag mir eine Lösung vor.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Überschneidung lösen",
+            "name": "ask",
+            "tone": "accent",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Mittwoch · Januar 2027 · Stand Di 18:30",
+    "title": "Wednesday"
+  }
+}

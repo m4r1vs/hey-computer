@@ -253,4 +253,7 @@ commands and opens files as the node's user.
 ## Development
 
 `nix develop`, then `nix flake check` before every commit. [`AGENTS.md`](AGENTS.md) has the
-commands and the rules, [`docs/OPERATIONS.md`](docs/OPERATIONS.md) the deployment. Licence: MIT.
+commands and the rules, [`docs/OPERATIONS.md`](docs/OPERATIONS.md) the deployment.
+
+Licence: MIT, except for the photos in `assets/scenes`, which are © Marius Niveri, all rights reserved
+([`SOURCES.md`](assets/scenes/SOURCES.md) names them).

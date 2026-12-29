@@ -16,6 +16,8 @@ import kotlinx.serialization.json.booleanOrNull
  * - An element that is not known, or that lacks what it needs, becomes [CardNode.Unknown] and keeps its children.
  * - What is no element at all is left out, and costs its siblings nothing.
  * - An unknown tone, role, aspect, token or icon is the plain one, an unknown scene or sky is none. An unknown action disables its control.
+ * - A stop whose state is unknown is a plain one, and the end of such a track is open. An unknown look is solid, and
+ *   an unknown answer is none yet.
  * - Only the word `active` is active.
  */
 internal object CardReader {
@@ -45,12 +47,12 @@ internal object CardReader {
         return raw.mapNotNull { element ->
             (element as? JsonObject)?.let { fields ->
                 val children = nodes(fields["children"], depth + 1)
-                readOrNull { node(Fields(fields), children) } ?: CardNode.Unknown(children)
+                readOrNull { node(Fields(fields), children, depth) } ?: CardNode.Unknown(children)
             }
         }
     }
 
-    private fun node(node: Fields, children: List<CardNode>): CardNode? = when (node.text("type")) {
+    private fun node(node: Fields, children: List<CardNode>, depth: Int): CardNode? = when (node.text("type")) {
         "section" -> CardNode.Section(node.textOrNull("title"), children)
         "row" -> CardNode.Row(children)
         "grid" -> CardNode.Grid(children)
@@ -124,6 +126,7 @@ internal object CardReader {
             extraLabel = node.textOrNull("extra_label"),
             current = node.numberOrNull("current", UNSIGNED)?.toInt(),
             points = node.list("points", ::point),
+            per = node.textOrNull("per")?.let(PERS::get),
         )
         "split" -> CardNode.Split(children)
         "stepper" -> CardNode.Stepper(
@@ -134,23 +137,120 @@ internal object CardReader {
             value = node.number("value", SIGNED),
             texts = node.list("texts", ::plainText),
         )
+        "agenda" -> CardNode.Agenda(node.list("entries", ::entry))
+        "people" -> CardNode.People(node.list("groups", ::group))
+        "pages" -> CardNode.Pages(
+            current = node.wholeOrNull("current", UNSIGNED) ?: 0,
+            pages = node.list("pages") { nodes((it as? JsonObject ?: throw Unreadable())["children"], depth + 1) },
+        )
         else -> null
     }
 
     private fun cover(cover: Fields) = CardCover(
         scene = cover.textOrNull("scene")?.let(SCENES::get),
         url = cover.textOrNull("url"),
+        stored = cover.flag("stored"),
         alt = cover.text("alt", default = ""),
         over = cover.textOrNull("over"),
         overNote = cover.textOrNull("over_note"),
         figure = cover.textOrNull("figure"),
         title = cover.textOrNull("title"),
         note = cover.textOrNull("note"),
+        track = cover.objectOrNull("track")?.let(::track),
+        hours = cover.objectOrNull("hours")?.let(::hours),
         figures = cover.list("figures") { raw ->
             val figure = fields(raw)
             Figure(figure.text("label"), figure.text("value"), figure.textOrNull("unit"))
         },
     )
+
+    private fun track(track: Fields) = Track(
+        into = track.textOrNull("into"),
+        state = track.word("state", TRACK_STATES, StopState.OPEN),
+        isDraft = track.flag("draft"),
+        stops = track.list("stops") { raw ->
+            val stop = fields(raw)
+            Stop(stop.text("label"), stop.textOrNull("value"), stop.word("state", STOP_STATES, StopState.PLAIN))
+        },
+    )
+
+    private fun hours(hours: Fields) = Hours(
+        from = hours.whole("from"),
+        to = hours.whole("to"),
+        now = hours.wholeOrNull("now"),
+        nowText = hours.textOrNull("now_text"),
+        ticks = hours.list("ticks") { raw -> with(fields(raw)) { Tick(whole("at"), text("text")) } },
+        rows = hours.list("rows") { raw ->
+            val row = fields(raw)
+            HoursRow(
+                label = row.textOrNull("label"),
+                note = row.textOrNull("note"),
+                isToday = row.flag("today"),
+                aside = row.textOrNull("aside"),
+                spans = row.list("spans", ::span),
+            )
+        },
+        panes = hours.list("panes") { raw ->
+            val pane = fields(raw)
+            Pane(
+                first = pane.whole("first", UNSIGNED),
+                last = pane.whole("last", UNSIGNED),
+                title = pane.text("title"),
+                look = pane.look(),
+                begins = pane.flagOrNull("begins") ?: true,
+                ends = pane.flagOrNull("ends") ?: true,
+            )
+        },
+    )
+
+    private fun span(raw: JsonElement): Span {
+        val span = fields(raw)
+        val lanes = (span.wholeOrNull("lanes", UNSIGNED) ?: 1).coerceAtLeast(1)
+        return Span(
+            from = span.whole("from"),
+            to = span.whole("to"),
+            lane = (span.wholeOrNull("lane", UNSIGNED) ?: 0).coerceAtMost(lanes - 1),
+            lanes = lanes,
+            look = span.look(),
+            title = span.textOrNull("title"),
+            isOpen = span.flag("open"),
+            isFaint = span.flag("faint"),
+        )
+    }
+
+    private fun entry(raw: JsonElement): Entry {
+        val entry = fields(raw)
+        return Entry(
+            title = entry.text("title"),
+            at = entry.textOrNull("when"),
+            atNote = entry.textOrNull("when_note"),
+            look = entry.look(),
+            lane = entry.wholeOrNull("lane", UNSIGNED) ?: 0,
+            isFaint = entry.flag("faint"),
+            isJourney = entry.flag("journey"),
+            subtitle = entry.textOrNull("subtitle"),
+            notes = entry.list("notes") { note -> with(fields(note)) { EntryNote(text("text"), icon(), tone()) } },
+            url = entry.textOrNull("url"),
+            // One that cannot be read costs only itself.
+            button = (entry.present("button") as? JsonObject)?.let { button ->
+                readOrNull { node(Fields(button), emptyList(), MAX_DEPTH) } as? CardNode.Button
+            },
+        )
+    }
+
+    private fun group(raw: JsonElement): PeopleGroup {
+        val group = fields(raw)
+        return PeopleGroup(
+            label = group.text("label"),
+            answer = group.word("answer", ANSWERS, Answer.OPEN),
+            people = group.list("people") { person ->
+                with(fields(person)) { Person(text("name"), text("initials"), textOrNull("note")) }
+            },
+            more = group.textOrNull("more"),
+        )
+    }
+
+    private fun Fields.look(): Look = word("look", LOOKS, Look.SOLID)
 
     private fun point(raw: JsonElement): CoursePoint {
         val point = fields(raw)
@@ -230,6 +330,11 @@ internal object CardReader {
 
         fun numberOrNull(key: String, range: LongRange): Long? = present(key)?.let { number(key, range) }
 
+        /** One that is too large for this is as far away as it can be. */
+        fun whole(key: String, range: LongRange = SIGNED): Int = number(key, range).coerceAtMost(SIGNED.last).toInt()
+
+        fun wholeOrNull(key: String, range: LongRange = SIGNED): Int? = present(key)?.let { whole(key, range) }
+
         fun objectOrNull(key: String): Fields? = present(key)?.let(::fields)
 
         fun <T> word(key: String, words: Map<String, T>, plain: T): T =
@@ -261,6 +366,11 @@ internal object CardReader {
     private val DIFF_OPS = DiffOp.entries.associateBy { it.name.lowercase() }
     private val ICONS = CardIcon.entries.associateBy { it.name.lowercase() }
     private val SCENES = Scene.entries.associateBy { it.name.lowercase() }
+    private val STOP_STATES = StopState.entries.associateBy { it.name.lowercase() }
+    private val TRACK_STATES = STOP_STATES - listOf("plain", "warn")
+    private val LOOKS = Look.entries.associateBy { it.name.lowercase() }
+    private val ANSWERS = Answer.entries.associateBy { it.name.lowercase() }
+    private val PERS = Per.entries.associateBy { it.name.lowercase() }
     private val SKIES = Sky.entries.associateBy { it.name.lowercase() }
     private val TOKENS = CodeToken.serializer().descriptor.elementNames.zip(CodeToken.entries).toMap()
 }

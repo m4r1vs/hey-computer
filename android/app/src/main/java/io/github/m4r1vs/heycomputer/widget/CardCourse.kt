@@ -1,5 +1,7 @@
 package io.github.m4r1vs.heycomputer.widget
 
+import kotlinx.serialization.Serializable
+
 /*
  * The course of a card, without drawing it: which of its points is chosen, and where they stand. All measures are in
  * dp. `ui/card/CourseView.kt` draws it.
@@ -8,14 +10,22 @@ package io.github.m4r1vs.heycomputer.widget
 /** The point that the reader has chosen: there is one for all courses of a card. It is never sent. */
 internal data class ChosenPoint(val course: Int, val point: Int)
 
-/** [card] is remembered with it: another card can have come into its place by the time this is restored. */
-internal fun ChosenPoint.saved(card: Card): List<Int> = listOf(card.fingerprint, course, point)
+/**
+ * What the reader looks at in a card, as [CardInputs] keeps it. The next version of the card can have it at another
+ * place or not at all, so it goes by its [name].
+ */
+@Serializable
+internal data class Pick(val part: Int, val at: Int, val name: String) {
+    fun placeIn(names: List<String>): Int? = at.takeIf { names.getOrNull(it) == name } ?: names.indexOf(name).takeIf { it >= 0 }
+}
 
-internal fun chosenPointOf(saved: List<Int>, card: Card): ChosenPoint? =
-    if (saved.size == 3 && saved[0] == card.fingerprint) ChosenPoint(saved[1], saved[2]) else null
+internal fun ChosenPoint.picked(courses: List<CardNode.Course>): Pick? =
+    courses.getOrNull(course)?.points?.getOrNull(point)?.let { Pick(course, point, it.label) }
 
-/** The same in another process, which `hashCode` is not: that of an enum is not. */
-private val Card.fingerprint: Int get() = toString().hashCode()
+internal fun Pick.pointIn(courses: List<CardNode.Course>): ChosenPoint? {
+    val points = courses.getOrNull(part)?.points ?: return null
+    return placeIn(points.map { it.label })?.takeIf { points[it].cover != null }?.let { ChosenPoint(part, it) }
+}
 
 internal fun coursesOf(card: Card): List<CardNode.Course> = buildList {
     card.walk { if (it is CardNode.Course) add(it) }
@@ -104,7 +114,7 @@ private const val MAX_COLUMN = 90f
 
 /** From the warmest to the coldest of all points, from the top down. */
 internal class CourseHeights(course: CardNode.Course) {
-    private val isRange = course.isRange
+    private val isOfDays = course.isOfDays
     private val coldest: Float
     private val warmest: Float
 
@@ -119,12 +129,12 @@ internal class CourseHeights(course: CardNode.Course) {
         val low = (all.minOrNull() ?: 0).toFloat()
         val high = (all.maxOrNull() ?: 0).toFloat()
         // Where little changes, it is to look like that.
-        val missing = ((if (isRange) 5 else 4) - (high - low)).coerceAtLeast(0f) / 2
+        val missing = ((if (isOfDays) 5 else 4) - (high - low)).coerceAtLeast(0f) / 2
         coldest = low - missing
         warmest = high + missing
-        hasLine = !isRange && high - low >= 2
+        hasLine = !isOfDays && high - low >= 2
         height = when {
-            isRange -> GROOVE_HEIGHT
+            isOfDays -> GROOVE_HEIGHT
             hasLine -> ((high - low) * DEGREE).coerceIn(24f, 88f)
             else -> 0f
         }
@@ -132,7 +142,7 @@ internal class CourseHeights(course: CardNode.Course) {
 
     /** In a groove, the round ends of a bar are around its degrees. */
     fun y(value: Int): Float {
-        val end = if (isRange) GROOVE_WIDTH / 2 else 0f
+        val end = if (isOfDays) GROOVE_WIDTH / 2 else 0f
         return end + (warmest - value) * (height - 2 * end) / (warmest - coldest)
     }
 
@@ -150,7 +160,7 @@ internal class CourseHeights(course: CardNode.Course) {
 internal val CardNode.Course.hasBand: Boolean
     get() {
         val most = points.maxOfOrNull { it.amount ?: 0 } ?: 0
-        return most == 0 || most >= if (isRange) LEAST_OF_DAYS else LEAST_OF_HOURS
+        return most == 0 || most >= if (isOfDays) LEAST_OF_DAYS else LEAST_OF_HOURS
     }
 
 /** 1 mm. In the scale of `weather.rs`, 1000 is 10 mm in a day, or more if there is one with more. */

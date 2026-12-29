@@ -34,7 +34,9 @@ class CardPlanTest {
             is CardBlock.Cells -> block.cells.flatMap(::textsOf)
             is CardBlock.Facts -> block.badges.map { it.text }
             is CardBlock.Buttons -> block.buttons.map { it.label }
-            is CardBlock.Single -> listOf(textOf(block.node))
+            is CardBlock.Pages -> block.pages.flatMap(::textsOf)
+            // The buttons of what is planned are in it.
+            is CardBlock.Single -> listOf(textOf(block.node)) + (block.node as? CardNode.Agenda)?.children.orEmpty().map(::textOf)
             is CardBlock.Rows -> block.rows.flatMap { row ->
                 when (row) {
                     is CardRow.Entry -> textsOf(row)
@@ -66,7 +68,10 @@ class CardPlanTest {
         is CardNode.Cover -> node.cover.title
         is CardNode.Course -> node.points.joinToString { it.label }
         is CardNode.Stepper -> node.label
-        is CardNode.Row, is CardNode.Grid, is CardNode.Rows, is CardNode.Split, is CardNode.Unknown, CardNode.Divider,
+        is CardNode.Agenda -> node.entries.joinToString { it.title }
+        is CardNode.People -> node.groups.joinToString { it.label }
+        is CardNode.Row, is CardNode.Grid, is CardNode.Rows, is CardNode.Split, is CardNode.Pages, is CardNode.Unknown,
+        CardNode.Divider,
         -> null
     }
 

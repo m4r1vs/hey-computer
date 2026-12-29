@@ -159,9 +159,9 @@ function runCardTests(fixtures) {
         check(`${at}, shown`, shown(touched), sorted(Object.assign({}, fixture.values, vector.values)));
       }
     }
-    // A replaced card can be read, also from point to point, and its links work.
+    // A replaced card can be read, also from point to point and from day to day, and its links work.
     const old = render(view, { superseded: true });
-    for (const n of old.all((n) => (n.tagName === "input" || n.tagName === "button") && !n.has("hc-pick"))) {
+    for (const n of old.all((n) => (n.tagName === "input" || n.tagName === "button") && !n.has("hc-pick") && !n.has("hc-day"))) {
       check(`${name}: superseded ${n.dataset.control}`, n.disabled, true);
     }
     check(`${name}: links`, old.all((n) => n.tagName === "a").length, root.all((n) => n.tagName === "a").length);
@@ -909,7 +909,7 @@ function runCardTests(fixtures) {
   const inHead = (root) => {
     const says = root.all((n) => n.has("hc-cover-words"))[0];
     return [
-      says.all((n) => /^(p|h3)$/.test(n.tagName) || n.has("hc-cover-figure")).map((n) => n.textContent),
+      says.all((n) => (/^(p|h3)$/.test(n.tagName) && !n.has("hc-spoken")) || n.has("hc-cover-figure")).map((n) => n.textContent),
       root.all((n) => n.tagName === "dl")[0].childNodes.map((n) => n.textContent)
     ];
   };
@@ -956,19 +956,22 @@ function runCardTests(fixtures) {
   check("a scene", picture(headed({ scene: "rain" })), ["scene", "scenes/rain.webp"]);
   check("no picture", [{}, { scene: "none" }, { scene: "../viewer" }, { url: "http://example.org/a.jpg" }].map((c) => picture(headed(c))),
     [["none"], ["none"], ["none"], ["none"]]);
-  root = headed({ scene: "citrus", url: "https://example.org/a.jpg", alt: "A" });
+  root = headed({ scene: "dusk", url: "https://example.org/a.jpg", alt: "A" });
   const pictures = (root) => root.all((n) => n.tagName === "img");
   const seen = (root) => [
     root.all((n) => n.has("hc-cover-top"))[0].dataset.picture,
     ...pictures(root).filter((n) => n.dataset.waits === undefined).map((n) => n.src)
   ];
   const letAllGo = () => { while (later.length) later.shift()(); };
-  check("a photo on its way", seen(root), ["photo", "scenes/citrus.webp"]);
+  check("a photo on its way", seen(root), ["photo", "scenes/dusk.webp"]);
+  cards.openAgain();
   pictures(root)[1].fire("error");
-  check("a photo that is gone", picture(root), ["scene", "scenes/citrus.webp"]);
+  check("a photo that is gone", picture(root), ["scene", "scenes/dusk.webp"]);
   pictures(root)[0].fire("error");
   check("and its scene too", picture(root), ["none"]);
-  root = headed({ scene: "citrus", url: "https://example.org/a.jpg", alt: "A" });
+  check("asked for once", picture(headed({ scene: "dusk", url: "https://example.org/a.jpg", alt: "A" })), ["none"]);
+  cards.openAgain();
+  root = headed({ scene: "dusk", url: "https://example.org/a.jpg", alt: "A" });
   const [standIn, photo] = pictures(root);
   photo.fire("load");
   letAllGo();
@@ -976,16 +979,74 @@ function runCardTests(fixtures) {
   standIn.fire("load");
   letAllGo();
   check("a scene that comes later", seen(root), ["photo", "https://example.org/a.jpg"]);
+  // A photo of the vault is asked for by the card, and only where the page can.
+  const vaulted = () => cards.render({ id: "soup", kind: "recipe", title: "T", rev: "9f2c",
+    view: { title: "T", state: "active", children: [{ type: "cover", scene: "dusk", stored: true, alt: "Soup" }] } }, { turnId: "7" });
+  const drawStored = vaulted();
+  check("a photo that the page cannot get", picture(drawStored), ["scene", "scenes/dusk.webp"]);
+  const askedFor = [];
+  cards.host.storedUrl = (card) => { askedFor.push(card); return "hc://local/card?turn=7"; };
+  let ofVault = vaulted();
+  check("whose photo is asked for", [askedFor[0].turnId, askedFor[0].widgetId, askedFor[0].rev], ["7", "soup", "9f2c"]);
+  pictures(ofVault)[1].fire("load");
+  letAllGo();
+  check("a photo of the vault", [picture(ofVault), pictures(ofVault)[0].alt], [["photo", "hc://local/card?turn=7"], "Soup"]);
+  check("which no document has", pictures(cards.staticCopy(ofVault)).length, 0);
+  ofVault = vaulted();
+  pictures(ofVault).find((n) => n.dataset.stored !== undefined).fire("error");
+  check("a photo that the vault has no more", picture(ofVault), ["scene", "scenes/dusk.webp"]);
+  cards.openAgain();
+  // Its room is there before it is, and if none comes the card is one without a picture.
+  const plain = () => cards.render({ id: "stew", kind: "recipe", title: "T", rev: "9f2c",
+    view: { title: "T", state: "active", children: [{ type: "cover", stored: true, title: "Soup" }] } }, { turnId: "7" });
+  ofVault = plain();
+  check("a photo of the vault on its way", [seen(ofVault), pictures(ofVault).length], [["photo"], 1]);
+  pictures(ofVault)[0].fire("error");
+  check("and none that comes", [picture(ofVault), pictures(ofVault).length], [["none"], 0]);
+  check("also when the card is drawn again", seen(plain()), ["none"]);
+  const { view } = askedFor[askedFor.length - 1];
+  cards.openAgain();
+  ofVault = plain();
+  check("which is asked for again when the conversation is opened again, without room", [seen(ofVault), pictures(ofVault).length, askedFor[askedFor.length - 1].view - view], [["none"], 1, 1]);
+  // Whoever has scrolled into the card reads on where they were.
+  const head = ofVault.all((n) => n.has("hc-cover"))[0];
+  const size = () => (picture(ofVault)[0] === "photo" ? 400 : 100);
+  document.documentElement.appendChild(ofVault);
+  head.getBoundingClientRect = () => ({ top: -20, bottom: size() - 20, height: size() });
+  const { scrollY, scrollTo } = window;
+  let wentTo = null;
+  window.scrollY = 50;
+  window.scrollTo = ({ top }) => { wentTo = top; };
+  document.documentElement.scrollHeight = 5000;
+  const [slow] = pictures(ofVault);
+  slow.fire("load");
+  letAllGo();
+  check("one that comes after all, above what is read", [picture(ofVault)[0], wentTo], ["photo", 350]);
+  wentTo = null;
+  window.scrollY = 350;
+  const inTime = plain();
+  document.documentElement.appendChild(inTime);
+  check("the next time it has its room", seen(inTime), ["photo"]);
+  pictures(inTime)[0].fire("load");
+  letAllGo();
+  check("and moves nothing", [picture(inTime)[0], wentTo], ["photo", null]);
+  inTime.remove();
+  slow.fire("error");
+  check("and one that goes above what is read", [picture(ofVault)[0], wentTo], ["none", 50]);
+  Object.assign(window, { scrollY, scrollTo });
+  delete document.documentElement.scrollHeight;
+  ofVault.remove();
+  cards.host.storedUrl = () => null;
   // A copy of a node has no `src` here.
   const inDocument = (root) => { const copy = cards.staticCopy(root); return [picture(copy).length, ...seen(copy)].slice(0, 2); };
   check("a photo in a document", inDocument(root), [2, "photo"]);
-  check("one on its way", inDocument(headed({ scene: "citrus", url: "https://example.org/c.jpg", alt: "C" })), [2, "photo"]);
+  check("one on its way", inDocument(headed({ scene: "dusk", url: "https://example.org/c.jpg", alt: "C" })), [2, "photo"]);
   root = headed({ url: "https://example.org/b.jpg", alt: "B" });
-  check("a photo without a scene", seen(root), ["none"]);
+  check("a photo without a scene", seen(root), ["photo"]);
   pictures(root)[0].fire("load");
   check("and when it is there", seen(root), ["photo", "https://example.org/b.jpg"]);
   root = cards.staticCopy(headed({ scene: "rain", title: "Rain" }));
-  check("in a document without the scenes", [picture(root), inHead(root)[0], root.all((n) => n.has("hc-cover-light")).length], [["none"], ["Rain"], 0]);
+  check("in a document without the scenes", [picture(root), inHead(root)[0], root.all((n) => n.has("hc-cover-light"))[0].childNodes.length], [["none"], ["Rain"], 0]);
 
   // A point takes the place of the head, and the same point or the current one gives it back. Nobody is told.
   const week = fixtures["expand/weather_rain_week"].view;
@@ -1046,8 +1107,16 @@ function runCardTests(fixtures) {
   for (const img of all) img.fire("load");
   letAllGo();
   const last = chosen(root)[0];
-  const [{ scene }] = [last ? hours[last].cover : storm.children[0]];
-  check("after many", [seen(root), pictures(root).length, lights(root).length], [["scene", `scenes/${scene}.webp`], 1, 2]);
+  const { scene } = last ? hours[last].cover : storm.children[0];
+  check("after many", [seen(root), pictures(root).length, lights(root).length],
+    scene ? [["scene", `scenes/${scene}.webp`], 1, 2] : [["none"], 0, 0]);
+  check("a point without a picture keeps the room", (function () {
+    const bare = JSON.parse(JSON.stringify(storm));
+    delete bare.children.find((n) => n.type === "course").points[2].cover.scene;
+    root = render(bare);
+    picks(root)[2].fire("click");
+    return [seen(root), root.all((n) => n.has("hc-cover-top"))[0].dataset.many];
+  })(), [["none"], ""]);
   // One that was on its way out is wanted back before it is gone.
   root = render(week, { turnId: "back" });
   pictures(root)[0].fire("load");
@@ -1067,7 +1136,7 @@ function runCardTests(fixtures) {
   check("from the cache", [seen(root), still(root)], [["scene", "scenes/rain.webp"], [true, true]]);
   pictures(root)[0].fire("load");
   check("and not twice", lights(root).length, 2);
-  root = headed({ scene: "citrus", url: "https://example.org/a.jpg", alt: "A" });
+  root = headed({ scene: "dusk", url: "https://example.org/a.jpg", alt: "A" });
   check("a photo from the cache", [picture(root), still(root)], [["photo", "https://example.org/a.jpg"], [true, true]]);
   document.createElement = made;
 
@@ -1112,6 +1181,9 @@ function runCardTests(fixtures) {
   check("dry", marksOf(hoursOf([7, 7, 7], [0, 0, 0])), ["hc-course-band"]);
   const dayOf = (amount) => marksOf(course([{ label: "a", low: 7, high: 7, amount }, { label: "b", low: 7, high: 7, amount: 0 }]));
   check("a millimeter in a day", [dayOf(99), dayOf(100), dayOf(0)], [[], ["hc-bar"], ["hc-bar"]]);
+  const perOf = (per, amount) => marksOf(course([{ label: "a", high: 7, amount }, { label: "b", high: 7, amount: 0 }], { per }));
+  check("days with one number each", [perOf("day", 100), perOf("hour", 100), perOf("hour", 250), perOf("year", 250)],
+    [["hc-bar"], [], ["hc-course-band"], ["hc-course-band"]]);
 
   // No figure is alone in a line: three in one or none, five are three and two.
   const figuresOf = (...labels) => {
@@ -1166,12 +1238,288 @@ function runCardTests(fixtures) {
   check("done", [render(doneBread).all((n) => n.has("hc-step-btn")).length, shown(render(doneBread)).servings], [0, loaves.texts[0]]);
   check("an older stepper", texts(headed({}, [{ type: "stepper", name: "s", label: "S", value: 1, min: 1, max: 3, texts: ["1"], children: [{ type: "text", text: "old" }] }])).pop(), "old");
 
+  // The way of a branch is drawn as far as it has come: up to the first stop that holds it up.
+  const tracked = (track, more) => headed(Object.assign({ title: "T", track }, more));
+  const wayOf = (root) => root.all((n) => n.has("hc-way"))[0];
+  const kindsOf = (root) => wayOf(root).all((n) => n.attributes["data-kind"] && n.attributes["data-to"] !== "down")
+    .map((n) => n.attributes["data-kind"][0]).join("");
+  const stopsOf = (root) => wayOf(root).all((n) => n.has("hc-way-stop")).map((n) => n.dataset.state);
+  const endOf = (root) => wayOf(root).all((n) => n.has("hc-way-end"))[0].childNodes[0].attributes["data-state"];
+  const saysOfWay = (root) => wayOf(root).all((n) => n.has("hc-spoken")).map((n) => n.textContent);
+  const stop = (label, state, value) => ({ label, state, value });
+  const passed = [stop("Ticket", "plain", "In review"), stop("Checks", "done", "12 of 12")];
+  root = tracked({ into: "release/2.1", state: "open", stops: [...passed, stop("Review", "bad", "1 of 2"), stop("Threads", "open")] });
+  check("the stops", [stopsOf(root), endOf(root)], [["plain", "done", "bad", "open"], "open"]);
+  check("held up", kindsOf(root), "ppppppaaaa");
+  check("one sentence", saysOfWay(root), [`Ticket In review, Checks 12 of 12, ${JSON.parse(COPY_JSON).card.bad}: Review 1 of 2, Threads, release/2.1`]);
+  check("what is drawn is not read", wayOf(root).childNodes[1].attributes["aria-hidden"], "true");
+  check("nothing holds it", ["now", "done", "open", "bad"].map((state) => kindsOf(tracked({ state, stops: passed }))),
+    ["pppppp", "pppppp", "ppppaa", "ppppaa"]);
+  root = tracked({ state: "now", stops: [stop("Checks", "warn", "2 warnings"), stop("Review", "done")] });
+  check("a warning is passed, and said", [stopsOf(root), kindsOf(root), saysOfWay(root)],
+    [["warn", "done"], "pppppp", [`${JSON.parse(COPY_JSON).card.warn}: Checks 2 warnings, Review`]]);
+  check("an end that only warns is none", endOf(tracked({ state: "warn", stops: passed })), "open");
+  check("a draft", kindsOf(tracked({ state: "open", draft: true, stops: passed })), "ddddaa");
+  check("no stops", [{}, { state: "done" }, { stops: "x" }].map((track) => kindsOf(tracked(track))), ["ppaa", "pppp", "ppaa"]);
+  root = tracked({ into: 4, state: "queued", draft: "yes", stops: [null, 3, { label: "" }, { label: "A", state: "skipped", value: 1 }, stop("B", "done")] });
+  check("words that are not known", [stopsOf(root), endOf(root), saysOfWay(root), kindsOf(root)], [["plain", "done"], "open", ["A, B"], "ppppaa"]);
+  check("no track", [null, 1, "x", []].map((track) => Boolean(wayOf(tracked(track)))), [false, false, false, false]);
+  check("instead of a picture", picture(tracked({}, { scene: "rain", url: "https://example.org/a.jpg" })), ["none"]);
+  const needsOf = (stops) => Number(wayOf(tracked({ stops })).style.values["--needs"]);
+  check("room for the words", [needsOf([]), needsOf([stop("Checks", "done")]), needsOf(passed) > 0,
+    needsOf([...passed, ...passed]) > 2 * needsOf(passed), needsOf([stop("A name that has no room below any stop", "now"), ...passed])],
+  [0, 0, true, true, 9999]);
+  root = tracked({ into: "<b>main</b>", stops: [stop("<img src=x>", "done", "<i>1</i>")] }, { over: "<u>x</u>" });
+  check("only text", [saysOfWay(root), root.all((n) => ["B", "I", "U", "IMG", "b", "i", "u", "img"].includes(n.tagName)).length],
+    [["<img src=x> <i>1</i>, <b>main</b>"], 0]);
+  check("the whole title", root.all((n) => n.has("hc-cover-where"))[0].title, "<u>x</u>");
+  // It comes in once, and a copy for a document does not at all.
+  const once = { title: "T", state: "active", children: [{ type: "cover", title: "T", track: { stops: passed } }] };
+  const comes = (root) => wayOf(root).dataset.comes !== undefined;
+  const realNow = Date.now;
+  let clock = 1000;
+  Date.now = () => clock;
+  const sameTurn = { turnId: "a way" };
+  root = render(once, sameTurn);
+  check("it comes in", [comes(root), comes(cards.staticCopy(root))], [true, false]);
+  clock += 200;
+  root = render(once, sameTurn);
+  check("and goes on", [comes(root), wayOf(root).childNodes[1].style.values["--at"]], [true, "-200"]);
+  clock += 5000;
+  check("but only once", comes(render(once, sameTurn)), false);
+  Date.now = realNow;
+
+  // The hours: where everything is, as shares of the width.
+  const hoursIn = (hours, more) => headed(Object.assign({ figure: "10:30", hours }, more));
+  const havingClass = (root, name) => root.all((n) => n.has(name));
+  const shares = (node, ...names) => names.map((name) => Number(node.style.values["--" + name]));
+  const spansOf = (root) => havingClass(root, "hc-hours-span");
+  const span = (from, to, more) => Object.assign({ from, to }, more);
+  root = hoursIn({ from: 600, to: 1200, now: 900, now_text: "15:00", ticks: [{ at: 600, text: "10" }, { at: 1200, text: "20" }, { at: 1300, text: "x" }], rows: [{ spans: [
+    span(480, 720), span(720, 900, { lane: 1, lanes: 2, look: "clear", faint: true }), span(900, 1300, { look: "way" }), span(960, 1080, { look: "new", open: true }),
+    span(0, 600), span(1200, 1260), span(700, 650), span(780, 840, { look: "free", title: "1 h" })
+  ] }] });
+  check("cut off at the edge", spansOf(root).map((n) => [...shares(n, "from", "to"), n.dataset.before !== undefined, n.dataset.after !== undefined]),
+    [[0, 0.2, true, false], [0.2, 0.5, false, false], [0.5, 1, false, true], [0.6, 0.8, false, true]]);
+  check("how they look", spansOf(root).map((n) => n.dataset.look), ["solid", "clear", "way", "solid"]);
+  check("in its lane", shares(spansOf(root)[1], "lane", "lanes"), [1, 2]);
+  check("over", spansOf(root).map((n) => n.dataset.faint !== undefined), [false, true, false, false]);
+  const toldOf = (hours) => [havingClass(hoursIn(hours), "hc-hours-now").length, havingClass(hoursIn(hours), "hc-hours-tick").map((n) => n.textContent)];
+  check("now is not in these hours", [599, 1201].map((now) => toldOf({ from: 600, to: 1200, now, now_text: "x", rows: [{ spans: [span(700, 800)] }] })), [[0, []], [0, []]]);
+  root = hoursIn({ from: 0, to: 9, now: 3, rows: [{ label: "Mon" }, { label: "Tue", today: true }, { label: "Wed" }] });
+  check("today", havingClass(root, "hc-hours-row").map((n) => [n.dataset.today !== undefined, havingClass(n, "hc-hours-now").length]), [[false, 0], [true, 1], [false, 0]]);
+  root = hoursIn({ from: 600, to: 1200, now: 900, now_text: "15:00", ticks: [{ at: 600, text: "10" }, { at: 1200, text: "20" }], rows: [{ spans: [span(700, 800)] }] });
+  check("now, and the hours", [shares(havingClass(root, "hc-hours-now")[0], "from"), havingClass(root, "hc-hours-tick").map((n) => n.textContent)], [[0.5], ["10", "20", "15:00"]]);
+  check("for the eye only", [havingClass(root, "hc-hours-rows")[0], havingClass(root, "hc-hours-ticks")[0]].map((n) => n.attributes["aria-hidden"]), ["true", "true"]);
+  const areaOf = (root) => havingClass(root, "hc-cover-top")[0].attributes["data-area"];
+  check("on an area", [picture(root), areaOf(root), picture(hoursIn({ from: 0, to: 9 }, { scene: "sun" })), areaOf(tracked({})), areaOf(headed({ title: "T" }))],
+    [["none"], "", ["none"], "", undefined]);
+  const drawnHours = (hours) => havingClass(hoursIn(hours), "hc-hours").length;
+  check("no axis for nothing", [drawnHours({ from: 0, to: 9 }), drawnHours({ from: 0, to: 9, rows: [{ spans: [] }] }), drawnHours({ from: 9, to: 9, rows: [{ spans: [span(1, 2)] }] }),
+    drawnHours({ from: 0, to: 9, rows: [{}, {}] }), drawnHours({ from: 0, to: 9, rows: [{}], panes: [{ first: 0, last: 0, title: "P" }] })], [0, 0, 0, 1, 1]);
+  root = hoursIn({ from: 0, to: 4320, rows: [{ spans: [span(0, 9)] }] });
+  check("midnights of some days", havingClass(root, "hc-hours-midnight").map((n) => shares(n, "from")[0]), [0.3333, 0.6667]);
+  root = hoursIn({ from: 0, to: 100, rows: [{}, {}, {}], panes: [{ first: 0, last: 2, title: "A", begins: false }, { first: 1, last: 9, title: "B", look: "clear", ends: false }, { first: 5, last: 6, title: "C" }] });
+  check("whole days", havingClass(root, "hc-hours-pane").map((n) => [...shares(n, "first", "count", "level"), n.dataset.look, n.dataset.before !== undefined, n.dataset.after !== undefined]),
+    [[0, 3, 0, "solid", true, false], [1, 2, 1, "clear", false, true]]);
+
+  // What the rule of the stylesheet makes of the shares of a title, on a track of so many sp. Whether a web view
+  // reads the rule as this does, and whether the words are as wide as they are said to be, is not tested.
+  const titleRule = Object.fromEntries(CARD_CSS.match(/\n\.hc-hours-title \{([^}]*opacity[^}]*)\}/)[1].split(";")
+    .map((line) => line.split(/:(.*)/s).map((part) => part.trim())).filter(([name]) => name));
+  const isShown = (node, track) => {
+    const given = Object.assign({}, titleRule, node.style.values, { "--track": track, "--sp": 1 });
+    const inFull = (text) => String(text).replace(/var\((--[a-z-]+)\)/g, (_, name) => `(${inFull(given[name])})`);
+    const sum = inFull(titleRule.opacity).replace(/calc/g, "").replace(/max|sign/g, "Math.$&");
+    return new Function(`return ${sum}`)() === 1;
+  };
+  const dayButtons = (root) => havingClass(root, "hc-day");
+  const titlesAt = (row, track, more) => havingClass(hoursIn(Object.assign({ from: 0, to: 1000, rows: [row, {}] }, more)), "hc-hours-title")
+    .filter((n) => isShown(n, track)).map((n) => n.dataset.at + " " + n.dataset.text);
+  check("beside an entry where there is room", [
+    titlesAt({ spans: [span(100, 200, { title: "Board" })] }, 300),
+    titlesAt({ spans: [span(800, 990, { title: "Board" })] }, 300),
+    titlesAt({ spans: [span(100, 200, { title: "Board" }), span(210, 990)] }, 300),
+    titlesAt({ spans: [span(100, 200, { title: "Board" }), span(700, 990, { title: "Lunch" })] }, 300),
+    titlesAt({ spans: [span(100, 200, { title: "Board" }), span(400, 990, { title: "Lunch" })] }, 300),
+    titlesAt({ aside: "Easter", spans: [span(300, 400)] }, 300),
+    titlesAt({ aside: "Easter", spans: [span(300, 990)] }, 300),
+    titlesAt({ aside: "Easter", spans: [span(10, 990)] }, 300)
+  ], [["right Board"], ["left Board"], [], ["right Board", "left Lunch"], ["right Board"], ["end Easter"], ["start Easter"], []]);
+  check("two that end together have one place", titlesAt({ spans: [span(100, 200, { title: "Board", lanes: 2 }), span(150, 200, { title: "Lunch", lane: 1, lanes: 2 })] }, 300), ["right Board"]);
+  check("not over what takes the whole day", titlesAt({ spans: [span(400, 990, { title: "Lunch" })] }, 200, { panes: [{ first: 0, last: 1, title: "Porto" }] }), ["pane Porto"]);
+  check("not over the time that it is", titlesAt({ today: true, spans: [span(100, 200, { title: "Board" })] }, 300, { now: 250 }), []);
+  root = hoursIn({ from: 0, to: 1000, rows: [{ aside: "Easter", spans: [span(100, 200, { title: "Board" })] }, {}], panes: [{ first: 0, last: 1, title: "Porto" }] });
+  check("no title is there twice for a search", havingClass(root, "hc-hours-title").map((n) => n.textContent).join(""), "");
+  check("what a day without a page says", havingClass(dayButtons(root)[0], "hc-spoken")[0].textContent, "Porto, Easter, Board");
+  check("whole days say it once", [0, 3].map((day) => titlesAt({ spans: day ? [span(day, 900)] : [] }, 300, { panes: [{ first: 0, last: 1, title: "Porto" }] })), [["pane Porto"], ["pane Porto"]]);
+
+  // Each day of a week, which nobody is told either.
+  const dayAt = (root) => dayButtons(root).flatMap((n, i) => (n.dataset.chosen === undefined ? [] : [i]));
+  const pageOf = (root) => [dayAt(root), texts(havingClass(root, "hc-pages")[0])[0]];
+  const weekPlan = fixtures["expand/calendar_week"].view;
+  const headingOf = (i) => weekPlan.children.find((n) => n.type === "pages").pages[i].children[0].title;
+  calls = [];
+  root = render(weekPlan, { turnId: "plan" });
+  const important = [[], headingOf(7)];
+  check("what matters first", pageOf(root), important);
+  check("seven days", dayButtons(root).map((n) => n.tabIndex), [0, -1, -1, -1, -1, -1, -1]);
+  const planned = weekPlan.children.find((n) => n.type === "pages").pages[2].children
+    .flatMap((n) => [n, ...(n.children || [])]).find((n) => n.type === "agenda").entries;
+  check("what a day says", dayButtons(root)[2].attributes["aria-label"].split(", "),
+    [...headingOf(2).split(", "), ...planned.filter((entry) => !["free", "way"].includes(entry.look)).map((entry) => entry.title)]);
+  // All of a week can be cancelled, and its days are there to be read all the same.
+  const cancelled = JSON.parse(JSON.stringify(weekPlan));
+  for (const row of cancelled.children[0].hours.rows) row.spans = [];
+  cancelled.children[0].hours.panes = [];
+  check("a week of nothing that stands", dayButtons(render(cancelled, { turnId: "cancelled" })).filter((n) => n.type === "button").length, 7);
+  dayButtons(root)[2].fire("click");
+  check("a day", [pageOf(root), dayButtons(root)[2].attributes["aria-pressed"]], [[[2], headingOf(2)], "true"]);
+  check("and its row", havingClass(root, "hc-hours-row").map((n) => n.dataset.chosen !== undefined), [0, 1, 2, 3, 4, 5, 6].map((i) => i === 2));
+  const planCopy = cards.staticCopy(root);
+  check("a document has all days", havingClass(planCopy, "hc-pages")[0].childNodes.map((n) => texts(n)[0]), [7, 0, 1, 2, 3, 4, 5, 6].map(headingOf));
+  check("and nothing to choose", [planCopy.all((n) => n.tagName === "button").length, planCopy.all((n) => n.dataset.chosen !== undefined).length,
+    dayButtons(planCopy).map((n) => n.tagName + " " + n.textContent.startsWith(headingOf(dayButtons(planCopy).indexOf(n))))], [0, 0, Array(7).fill("span true")]);
+  check("and the card stays", pageOf(root), [[2], headingOf(2)]);
+  root = render(weekPlan, { turnId: "plan" });
+  check("drawn again, the day stays", pageOf(root), [[2], headingOf(2)]);
+  const replacedPlan = render(weekPlan, { turnId: "old plan", superseded: true });
+  dayButtons(replacedPlan)[4].fire("click");
+  check("replaced, it can be read", pageOf(replacedPlan), [[4], headingOf(4)]);
+  dayButtons(root)[2].fire("click");
+  check("the same day again", pageOf(root), important);
+  dayButtons(root)[2].fire("click");
+  const otherPlan = JSON.parse(JSON.stringify(weekPlan));
+  otherPlan.children[0].hours.rows[2].note = "99";
+  check("another day in its place", pageOf(render(otherPlan, { turnId: "plan" })), important);
+  check("only on this page", [calls, root.hcUntold()], [[], []]);
+  check("the whole name of a day", dayButtons(root)[5].attributes["aria-label"].startsWith(headingOf(5)), true);
+  const planBox = page.appendChild(document.createElement("div"));
+  root = planBox.appendChild(render(weekPlan, { turnId: "keys" }));
+  const dayNow = () => dayButtons(root).indexOf(document.activeElement);
+  dayButtons(root)[0].focus();
+  for (const key of ["ArrowDown", "ArrowDown", "ArrowUp", "ArrowRight"]) dayButtons(root)[dayNow()].fire("keydown", { key });
+  check("with the arrows", [dayNow(), dayButtons(root).map((n) => n.tabIndex).slice(0, 3)], [1, [-1, 0, -1]]);
+  dayButtons(root)[1].fire("keydown", { key: "End" });
+  check("to the last", dayNow(), 6);
+  const stopsAt = () => dayButtons(root).flatMap((n, i) => (n.tabIndex === 0 ? [i] : []));
+  dayButtons(root)[6].fire("click");
+  dayButtons(root)[6].fire("click");
+  check("back, and still on the day", [pageOf(root), dayNow(), stopsAt()], [important, 6, [6]]);
+  dayButtons(root)[6].fire("click");
+  let stopped = 0;
+  const escape = () => dayButtons(root)[6].fire("keydown", { key: "Escape", stopPropagation: () => { stopped += 1; } });
+  escape();
+  check("Escape goes back first", [pageOf(root), dayNow(), stopped], [important, 6, 1]);
+  escape();
+  check("then it leaves the card, and the window stays", [dayNow(), stopped], [-1, 2]);
+  planBox.remove();
+  check("nothing to choose in an empty week", dayButtons(render(fixtures["expand/calendar_week_empty"].view)).map((n) => n.tagName), Array(7).fill("span"));
+
+  // What a card has on its other pages counts, and works when it is there.
+  const paged = (more) => ({ title: "T", state: "active", children: [
+    { type: "cover", hours: { from: 0, to: 9, rows: [{ label: "Mon" }, { label: "Tue" }] } },
+    Object.assign({ type: "pages", current: 0, pages: [{ children: [{ type: "text", text: "one" }] },
+      { children: [{ type: "toggle", name: "t", label: "T", checked: false }] }], children: [{ type: "text", text: "old" }] }, more)
+  ] });
+  root = render(paged(), { turnId: "paged" });
+  dayButtons(root)[1].fire("click");
+  use(root, "t", true);
+  root = render(paged(), { turnId: "paged" });
+  check("a page keeps what was done on it", [shown(root), root.hcUntold().length], [{ t: true }, 1]);
+  // What was on a page that is gone is not written any more, and what is on this one is.
+  const buttonOf = (name, more) => Object.assign({ type: "button", name, label: name, tone: "accent", action: { type: "prompt", text: name } }, more);
+  const onPages = (...pages) => ({ title: "T", state: "active", children: [
+    { type: "toggle", name: "t", label: "T", checked: false },
+    { type: "cover", hours: { from: 0, to: 9, rows: pages.map((_, i) => ({ label: "Day " + i })) } },
+    { type: "pages", current: 0, pages: pages.map((children) => ({ children })) }
+  ] });
+  const countOf = { type: "count", of: "t", label: "done" };
+  const countView = onPages([countOf], [countOf], [countOf]);
+  countView.children.unshift(countView.children.splice(1, 1)[0]);
+  root = render(countView, { turnId: "counted" });
+  const [countBefore, onFirst] = [counts(root), havingClass(root, "hc-count")[0]];
+  dayButtons(root)[1].fire("click");
+  check("a count on another page", counts(root), countBefore);
+  use(root, "t", true);
+  check("goes on, and the old one does not", [same(counts(root), countBefore), [onFirst.textContent]], [false, countBefore]);
+  const drawnForCopy = havingClass(root, "hc-pages")[0].hcAll();
+  const inCopy = drawnForCopy.map((page) => counts(page));
+  use(root, "t", false);
+  check("nor what was drawn for a document", [counts(root), drawnForCopy.map((page) => counts(page))], [countBefore, inCopy]);
+  const looksOn = (root) => root.all((n) => n.tagName === "button" && n.dataset.look !== undefined).map((n) => n.dataset.control + " " + n.dataset.look);
+  const buttonView = onPages([{ type: "text", text: "x" }], [buttonOf("a")], [buttonOf("b"), buttonOf("c")]);
+  buttonView.children.shift();
+  root = render(buttonView, { turnId: "weights" });
+  const weights = [looksOn(root)];
+  for (const day of [1, 2]) {
+    dayButtons(root)[day].fire("click");
+    weights.push(looksOn(root));
+  }
+  check("the button with the most weight on each page", weights, [[], ["a filled"], ["b filled", "c tonal"]]);
+  buttonView.children.push(buttonOf("all"));
+  root = render(buttonView, { turnId: "weights 2" });
+  dayButtons(root)[1].fire("click");
+  check("or that of the card", looksOn(root), ["a tonal", "all filled"]);
+  check("pages that are none", [{ pages: [] }, { pages: 4 }, { current: 9 }, { current: "1" }]
+    .map((more) => texts(havingClass(render(paged(more)), "hc-card-body")[0])), [["old"], ["old"], ["one"], ["one"]]);
+
+  // An agenda with its buttons, and who comes.
+  root = headed({}, [{ type: "agenda", entries: [
+    { title: "<b>Call</b>", when: "9:00", when_note: "9:15", url: "https://example.org/x", faint: true, notes: [{ text: "late", tone: "warn" }, 4],
+      button: { type: "button", name: "join", label: "Join", icon: "video", action: { type: "url", url: "https://example.org/a" } } },
+    { title: "Ask", lane: 2, look: "clear", button: { type: "button", name: "ask2", label: "Ask", action: { type: "prompt", text: "Go" } } },
+    { title: "free", look: "free" }, { when: "10:00" }, { title: "Bad", url: "http://example.org", button: { type: "text", text: "x" }, journey: true }
+  ], children: [{ type: "text", text: "old" }] }]);
+  check("entries", texts(havingClass(root, "hc-agenda")[0]), ["9:00", "9:15", "<b>Call</b>", "late", "Ask", "free", "Bad"]);
+  check("their looks", havingClass(root, "hc-entry").map((n) => [n.dataset.look, n.dataset.beside !== undefined, n.dataset.journey !== undefined]),
+    [["solid", false, false], ["clear", true, false], ["free", false, false], ["solid", false, true]]);
+  check("their links", root.all((n) => n.tagName === "a").map((n) => [n.href, n.attributes["aria-label"] || ""]), [["https://example.org/x", ""], ["https://example.org/a", "Join"]]);
+  check("over in the agenda", havingClass(root, "hc-entry").map((n) => n.dataset.faint !== undefined), [true, false, false, false]);
+  const [note] = havingClass(root, "hc-entry-told");
+  check("a note with its tone", [note.dataset.tone, havingClass(note, "hc-spoken").length, note.all((n) => n.tagName === "svg").length], ["warn", 1, 1]);
+  calls = [];
+  control(root, "ask2").fire("click");
+  check("a button of an entry", calls, [["prompt", "Go"]]);
+  const entriesWith = (options) => render({ title: "T", state: "active", children: [{ type: "agenda", entries: [
+    { title: "Call", button: buttonOf("url", { action: { type: "url", url: "https://example.org/a" } }) },
+    { title: "Mail", button: buttonOf("write", { action: { type: "compose", text: "Late" } }) },
+    { title: "Ask", button: buttonOf("go") }] }] }, options);
+  const lookOf = (root) => root.all((n) => n.dataset.look !== undefined && n.dataset.control !== undefined).map((n) => n.dataset.control + " " + n.dataset.look);
+  check("buttons of entries are light", lookOf(entriesWith()), ["url text", "write text", "go text"]);
+  check("replaced, only a link is left", lookOf(entriesWith({ superseded: true })), ["url text"]);
+  check("an agenda that is none", texts(headed({}, [{ type: "agenda", entries: "x", children: [{ type: "text", text: "old" }] }])).pop(), "old");
+  root = headed({}, [{ type: "people", groups: [{ label: "Yes", answer: "yes", people: [{ name: "Ida", initials: "I", note: "host" }, {}], more: "+ 2" }, { label: "New", answer: "later" }] }]);
+  check("people", [texts(havingClass(root, "hc-people")[0]), havingClass(root, "hc-people-group").map((n) => n.dataset.answer)], [["Yes", "I", "Ida", "host", "+ 2", "New"], ["yes", "open"]]);
+
+  // Of a time or of some days, the sign between is in the middle of the digits.
+  const partsOf = (figure) => havingClass(headed({ figure }), "hc-cover-figure")[0].childNodes.map((n) => n.className.slice(9) + " " + n.textContent);
+  check("large shares", ["10:30", "5\u20139", "-7\u00b0"].map(partsOf),
+    [["digits 10", "colon :", "digits 30"], ["digits 5", "dash \u2013", "digits 9"], ["minus \u2212", "digits 7", "sign \u00b0"]]);
+
+  // A word that cannot be broken takes the room that the words at the end of a row would have.
+  const fitsOf = (title) => havingClass(render({ title: "T", children: [{ type: "item", title, meta: "main" }] }), "hc-item-meta")[0].dataset.fits;
+  check("beside a long word", ["Branch", "feature/zones", "feature/tariff_zones", "feature/fahrpreisberechnung", "feature/new_fahrpreisberechnung_2027", "feature/new_fahrpreisberechnung_uebergangstarife_2027_final", "a branch with many words"].map(fitsOf),
+    ["always", "large", "phone", "narrow", "wide", "never", "always"]);
+
+  // A title with a letter that Reforma has not is in one other font, not in two.
+  const titleOf = (title) => headed({ title }).all((n) => n.has("hc-cover-title"))[0];
+  const isSans = (title) => titleOf(title).dataset.sans !== undefined;
+  check("in Reforma", ["Großes Frühstück \u2192 3 \u00d7 \u20ac5 \ud83c\udf4b\ufe0f", "Œuf à la coque, Łódź".slice(0, 14), "Cre\u0300me bru\u0302le\u0301e", "Žižka"].map(isSans),
+    [false, false, false, false]);
+  check("in the sans", ["Łódź", "Iğdır", "Dvořák", "Pięć", "Őr", "Ελλάδα", "\u5bff\u53f8", "g\u0306"].map(isSans), Array(8).fill(true));
+  check("wider letters", [titleOf("Dvorak"), titleOf("Dvořák")].map((n) => Number(n.style.values["--chars"]).toFixed(1)), ["6.0", "7.2"]);
+
   // Any value at all is a card.
   for (const view of [undefined, null, 1, "x", [], {}, { children: [[], null, { type: 3 }] },
     { title: 5, children: { type: "text" } },
     { children: [{ type: "slider", name: "s", label: "S", min: 5, max: 5, step: 0, value: 9 }] },
     { children: [{ type: "progress", value: 5, max: 0 }, { type: "count", of: "x", label: "y" }] },
     { children: [{ type: "item", title: "a", name: "a", checked: "yes", action: 4, portion: { of: "x", amounts: [] } }] },
+    { children: [{ type: "cover", figure: 3, hours: { from: 0, to: 9, now: "x", ticks: {}, rows: [null, { spans: 3 }, { label: 4, aside: [], spans: [null, { from: 1, to: 2, lane: -1, lanes: 0, title: {} }] }], panes: [1, {}] } }] },
+    { children: [{ type: "pages", pages: [null, 1, { children: 4 }], current: -1 }, { type: "agenda", entries: [null, 3, {}] }, { type: "people", groups: [{ label: "x", people: 4 }] }] },
+    { children: [{ type: "cover", hours: { from: -5, to: 1e9, rows: [{ spans: [{ from: -1e9, to: 1e9, lanes: 1e9, lane: 1e9 }] }] } }, { type: "pages", pages: [{ children: [{ type: "pages", pages: [{}] }] }] }] },
+    { children: [{ type: "cover", over: 1, track: { stops: {}, into: [], state: {} } }] },
     { children: [{ type: "cover", figures: [null, { label: 1 }], title: "" }, { type: "course", points: [{}, null, { low: "a", cover: 3 }], current: 9 }] },
     { children: [{ type: "list", numbered: true, children: [{ type: "text", text: "x" }] }, { type: "split", children: [] }] }]) {
     try {

@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -45,8 +46,9 @@ use hey_computer::viewer_core::{
     escape_json_for_inline_script, format_day_plan_confirm_prompt,
     format_day_plan_draft_reply_prompt, format_window_title, generate_random_hex_token,
     invalid_ipc_payload_events, local_now_ymd_hm, memory_snapshot_payload, mime_for_path,
-    parse_hc_local_image_uri, parse_optional_u64, query_history_feed_with_live_status_transport,
-    resolve_assets_dir, resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
+    parse_card_picture_uri, parse_hc_local_image_uri, parse_optional_u64,
+    query_history_feed_with_live_status_transport, resolve_assets_dir,
+    resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
     thread_run_state_as_str, verify_ipc_envelope,
 };
 use serde::Deserialize as _;
@@ -1077,8 +1079,16 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let glass = state.cli.snapshot.is_none();
     let first_index_load = Cell::new(true);
     let asset_cache: RefCell<HashMap<String, glib::Bytes>> = RefCell::new(HashMap::new());
+    let state_for_pictures = Rc::clone(state);
+    let pictures = Arc::new(stream::CardPictures::default());
 
     web_context.register_uri_scheme("hc", move |request| {
+        let uri = request.uri().map(|uri| uri.to_string()).unwrap_or_default();
+        if let Some(wanted) = parse_card_picture_uri(&uri) {
+            let transport = state_for_pictures.effective_transport();
+            serve_card_picture(request, wanted, transport, Arc::clone(&pictures));
+            return;
+        }
         serve_hc_scheme_request(
             request,
             &assets_dir,
@@ -6937,6 +6947,36 @@ fn finish_gbytes(request: &URISchemeRequest, gbytes: &glib::Bytes, content_type:
     let len = gbytes.len() as i64;
     let stream = gio::MemoryInputStream::from_bytes(gbytes);
     request.finish(&stream, len, Some(content_type));
+}
+
+/// The picture of a card that is in the vault of the daemon, which may be on
+/// another machine.
+fn serve_card_picture(
+    request: &URISchemeRequest,
+    wanted: stream::CardPictureRequest,
+    transport: Option<hey_computer::transport::Transport>,
+    pictures: Arc<stream::CardPictures>,
+) {
+    let request = request.clone();
+    glib::spawn_future_local(async move {
+        // Not on one of the few threads for what blocks: it can take minutes.
+        let picture = match (stream::viewer_runtime(), transport) {
+            (Ok(runtime), Some(transport)) => runtime
+                .spawn(async move { pictures.get(&transport, wanted).await })
+                .await
+                .ok()
+                .and_then(Result::ok),
+            _ => None,
+        };
+        match picture {
+            Some((mime, bytes)) => finish_gbytes(&request, &glib::Bytes::from_owned(bytes), &mime),
+            // The page then draws the card without one.
+            None => {
+                let mut err = glib::Error::new(gio::IOErrorEnum::NotFound, "No picture");
+                request.finish_error(&mut err);
+            }
+        }
+    });
 }
 
 fn serve_local_image_request(

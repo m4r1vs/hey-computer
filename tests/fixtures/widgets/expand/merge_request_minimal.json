@@ -1,0 +1,63 @@
+{
+  "about": "Only what has to be there.",
+  "host": {},
+  "input": {
+    "data": {
+      "lang": "de",
+      "number": 12,
+      "title": "Tippfehler in der Anleitung",
+      "url": "https://git.example.org/12"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !12"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Offen",
+            "type": "text"
+          }
+        ],
+        "over": "Tippfehler in der Anleitung",
+        "over_note": "!12",
+        "title": "Offen",
+        "track": {
+          "state": "open",
+          "stops": []
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/12"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Fasse zusammen, was Merge Request !12 (\"Tippfehler in der Anleitung\") ändert und worauf ich achten soll.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Zusammenfassen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Tippfehler in der Anleitung · !12",
+    "title": "Merge Request !12"
+  }
+}

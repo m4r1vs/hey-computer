@@ -35,6 +35,7 @@ import io.github.m4r1vs.heycomputer.ui.main.SetupScreen
 import io.github.m4r1vs.heycomputer.ui.overlay.AssistantOverlayRoot
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +63,7 @@ class ReferenceActivity : ComponentActivity() {
         setMotion()
         val view = requireNotNull(briefView(assets, name) ?: designedView(assets, name) ?: mainViews()[name]) { "No view \"$name\"" }
         val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
+        val photos = referencePhotos(intent)
         val focusSearch = intent.getBooleanExtra("focusSearch", false)
         setContent {
             HeyComputerTheme {
@@ -70,6 +72,7 @@ class ReferenceActivity : ComponentActivity() {
                         view = view,
                         initialSearchToken = if (focusSearch) 1 else 0,
                         cardInputs = inputs,
+                        cardPhotos = photos,
                     )
                 }
             }
@@ -110,6 +113,7 @@ class OverlayReferenceActivity : ComponentActivity() {
         }
 
         val inputs = tickedBrief(assets, intent.getIntExtra("ticks", 0))
+        val photos = referencePhotos(intent)
         var kept: Pair<Long, List<WidgetSpec>>? = null
         var state by mutableStateOf(requireNotNull(OVERLAYS[name] ?: briefOverlay(assets, name) ?: designedOverlay(assets, name)) { "No overlay \"$name\"" })
         setContent {
@@ -140,6 +144,7 @@ class OverlayReferenceActivity : ComponentActivity() {
                     onOpenLink = {},
                     cardInputs = inputs,
                     cardActions = referenceActions(),
+                    cardPhotos = photos,
                     answerWithCards = state.answerWithCards(kept),
                 )
             }
@@ -272,6 +277,7 @@ private fun MainView(
     view: MainReference,
     initialSearchToken: Int = 0,
     cardInputs: CardInputs = remember { CardInputs() },
+    cardPhotos: CardPhotos? = null,
 ) {
     val backend = view.backend
     val enrollment by backend.enrollmentState.collectAsState()
@@ -293,6 +299,7 @@ private fun MainView(
         searchRequestToken = initialSearchToken,
         cardInputs = cardInputs,
         cardActions = referenceActions(),
+        cardPhotos = cardPhotos,
     ) {
         SetupScreen(
             repository = backend,

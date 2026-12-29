@@ -75,7 +75,10 @@ extension AppState {
         }
         cards.compose = compose
         cards.open = { NSWorkspace.shared.open($0) }
-        cards.command = { [weak self] in try await self?.bridge.send(command: $0, fields: $1) }
+        cards.command = { [weak self] command, fields in
+            // The daemon may have to read a large photo from a slow disk, or the bridge the server's.
+            try await self?.bridge.send(command: command, fields: fields, timeout: .seconds(command == "card_picture" ? 120 : 30))
+        }
         cards.started = { [weak self] data in
             guard let self else { return }
             self.askStarted(data)

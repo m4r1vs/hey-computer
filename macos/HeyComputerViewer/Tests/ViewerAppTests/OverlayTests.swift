@@ -43,11 +43,14 @@ final class OverlayTests: XCTestCase {
         let plan = try card("plan", "expand/day_plan")
         let tasks = try card("plan", "expand/day_plan", without: ["calendarBlocks", "checkins", "dailyNote", "preDailySync", "replyNudges"])
         let weather = try card("weather", "expand/weather_rain_week"), recipe = try card("recipe", "expand/recipe_negroni")
+        let soup = try card("soup", "expand/recipe_vault_photo"), week = try card("week", "expand/calendar_week")
         let agenda = try card("agenda", "expand/calendar_agenda"), room = try card("room", "expand/hue_rooms")
         return ["turns": [
             ["match": "what is today", "steps": [["sleep_ms": 300], plan]],
             ["match": "the weather", "steps": [["chunk": words], weather]],
             ["match": "a drink", "steps": [["chunk": words], recipe]],
+            ["match": "a soup", "steps": [["chunk": words], soup]],
+            ["match": "the week", "steps": [["chunk": words], week]],
             ["match": "only the tasks", "steps": [["sleep_ms": 300], tasks]],
             ["match": "#1 [done", "match_raw": true, "steps": [
                 ["mcp_threads": ["tool": "attach_to_thread", "arguments": ["conversation_id": 1, "caller_turn_id": "$TURN_ID"]]],
@@ -76,7 +79,7 @@ final class OverlayTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        window?.close()
+        closeWindow()
         await state?.bridge.stop()
         if let daemon {
             await daemon.stop()
@@ -84,9 +87,16 @@ final class OverlayTests: XCTestCase {
         }
     }
 
-    private func launch(isDark: Bool = false, isPrompt: Bool = true, isOpen: Bool = true, showsWindow: Bool = false) async {
-        NSApplication.shared.setActivationPolicy(.prohibited)
+    /// Without its view, which would go on taking the keys of the next one.
+    private func closeWindow() {
+        window?.contentView = nil
         window?.close()
+        window = nil
+    }
+
+    private func start(isDark: Bool, isPrompt: Bool) async {
+        NSApplication.shared.setActivationPolicy(Self.isSeen ? .accessory : .prohibited)
+        closeWindow()
         await state?.bridge.stop()
         state = AppState(bridge: BridgeClient(
             configPath: daemon.config, socketPath: daemon.socket, stateDir: daemon.state.path, binaryOverride: daemon.binary
@@ -98,6 +108,10 @@ final class OverlayTests: XCTestCase {
         }
         await state.boot()
         state.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
+    }
+
+    private func launch(isDark: Bool = false, isPrompt: Bool = true, isOpen: Bool = true, showsWindow: Bool = false) async {
+        await start(isDark: isDark, isPrompt: isPrompt)
         presentation.isOpen = isOpen
         let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
         // A screen of 1440 × 900.
@@ -174,9 +188,10 @@ final class OverlayTests: XCTestCase {
     }
 
     private func until(_ what: String, file: StaticString = #filePath, line: UInt = #line, _ isTrue: () -> Bool) async throws {
-        let end = Date(timeIntervalSinceNow: 15)
+        let end = Date(timeIntervalSinceNow: Self.isSeen ? 4 : 15)
         while Date.now < end {
             if isTrue() { return }
+            if Self.isSeen { hearSystem() }
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("not in time: \(what)", file: file, line: line)
@@ -308,6 +323,287 @@ final class OverlayTests: XCTestCase {
     private func lastPrompt() async throws -> String? {
         let turn = try XCTUnwrap(state.lastTurnId)
         return try await state.bridge.send(command: "load_thread", fields: ["turn_id": .uint(turn)], as: ViewerThread.self).turns.last?.prompt
+    }
+
+    /// Through the daemon and the real bridge, in one line of many megabytes.
+    func testAPhotoFromTheVault() async throws {
+        let size = 2_400, noise = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size, bitsPerSample: 8, samplesPerPixel: 3,
+            hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: size * 3, bitsPerPixel: 24
+        ))
+        // It cannot be made small, and is orange on the whole.
+        var state = UInt64(7)
+        for index in 0..<size * size * 3 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1
+            noise.bitmapData?[index] = UInt8([170, 90, 0][index % 3] + Int(state >> 58))
+        }
+        let photo = try XCTUnwrap(noise.representation(using: .jpeg, properties: [.compressionFactor: 0.97]))
+        XCTAssertGreaterThan(photo.count, 3_000_000)
+        let folder = daemon.folder.appendingPathComponent("vault/Pictures")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try photo.write(to: folder.appendingPathComponent("Kürbissuppe 1.jpg"))
+        for (isDark, showsWindow) in [(true, false), (false, true)] {
+            await launch(isDark: isDark, isPrompt: !showsWindow, showsWindow: showsWindow)
+            let asked = Task { await ask("a soup") }
+            // As soon as it is there, which can be before its photo is.
+            try await until("its card is there") { (self.cards().first?.bounds.height ?? 0) > 100 }
+            let host = try XCTUnwrap(cards().first?.host), address = try XCTUnwrap(host.model.card?.stored), height = host.bounds.height
+            let wasWaiting = CardPicture(known: address, .head)?.image == nil
+            await asked.value
+            try await until("the answer is there") { !self.state.isStreaming && self.view.blank == 0 }
+            let start = ContinuousClock.now
+            try await until("the photo is there") { CardPicture(known: address, .head)?.image != nil }
+            print("photo of \(photo.count) bytes after \(ContinuousClock.now - start)")
+            XCTAssertEqual(CardPicture(known: address, .head)?.image?.size.width, 1_456)
+            XCTAssertFalse(CardPicture.lacking.contains(address))
+            print("photo was waited for: \(wasWaiting)")
+            try await Task.sleep(for: .milliseconds(700))
+            XCTAssertEqual(host.height(forWidth: host.bounds.width), host.bounds.height, accuracy: 1)
+            XCTAssertEqual(host.bounds.height, height, accuracy: 0.5, "its room was there")
+            try draw("\(showsWindow ? "window" : "prompt")-\(isDark ? "dark" : "light")-soup")
+        }
+    }
+
+    /// Which day is shown is only for the eyes: nothing of it goes to Computer.
+    func testADayOfAWeekIsChosen() async throws {
+        for (isDark, showsWindow) in [(true, false), (false, true)] {
+            await launch(isDark: isDark, isPrompt: !showsWindow, showsWindow: showsWindow)
+            await ask("the week")
+            try await until("its card is there") { self.cards().first?.window != nil && !self.state.isStreaming && self.view.blank == 0 }
+            let segment = try XCTUnwrap(cards().first), card = try XCTUnwrap(segment.host.model.card), input = segment.host.root.input
+            let own = try XCTUnwrap(card.pages?.current)
+            XCTAssertEqual(input.page(of: card), own)
+            let name = "\(showsWindow ? "window" : "prompt")-\(isDark ? "dark" : "light")-week"
+            try await Task.sleep(for: .milliseconds(600))
+            try draw(name)
+            // Down the names of the days until each one was chosen. A second click goes back to all of them.
+            var chosen: Set<Int> = []
+            for y in stride(from: 120.0, to: 420, by: 10) where chosen.count < 7 {
+                let spot = segment.convert(NSPoint(x: 40, y: y), to: nil)
+                guard spot.y < window?.contentView?.bounds.height ?? 0 else { continue }
+                try click(at: spot)
+                try await Task.sleep(for: .milliseconds(30))
+                if let new = input.page(of: card), new != own { chosen.insert(new) }
+            }
+            XCTAssertEqual(chosen, Set(0..<7), name)
+            input.choose(row: 1, of: card)
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(segment.host.height(forWidth: segment.bounds.width), segment.bounds.height, accuracy: 1, name)
+            XCTAssertEqual(state.cardChanges, [], name)
+            XCTAssertEqual(turns.count, 1, name)
+            try draw("\(name)-day")
+        }
+    }
+
+    // MARK: Keys
+
+    private static let isSeen = ProcessInfo.processInfo.environment["HC_SEEN"] != nil
+
+    /// A window that is not seen. A panel would keep its keys from those of the window.
+    private final class FarWindow: NSWindow {
+        override var screen: NSScreen? { NSScreen.screens.first }
+        override var occlusionState: NSWindow.OcclusionState { .visible }
+        override var canBecomeKey: Bool { true }
+        override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
+    }
+
+    /// That a window is seen comes as an event, which nobody takes in a test, and without it there are no
+    /// pages. What is typed meanwhile was for another app.
+    private func hearSystem() {
+        while let event = NSApp.nextEvent(matching: .any, until: nil, inMode: .default, dequeue: true) {
+            if ![.keyDown, .keyUp].contains(event.type) { NSApp.sendEvent(event) }
+        }
+    }
+
+    /// The system does not let a process that nobody has clicked on come to the front. A panel can.
+    private func takeKeyboard() async throws {
+        let panel = NSPanel(contentRect: NSRect(x: 40, y: 60, width: 1, height: 1), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        try await until("the app is in front") { NSApp.isActive }
+        panel.close()
+    }
+
+    /// Through the app, as those of the keyboard, but to this window only.
+    @discardableResult
+    private func press(_ key: UInt16, _ character: String, _ flags: NSEvent.ModifierFlags = []) async throws -> CGFloat {
+        let window = try XCTUnwrap(window)
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            NSApp.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: key > 120 ? [.function, .numericPad] : flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: key
+            )))
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        return view.scrollView.documentVisibleRect.minY
+    }
+
+    /// Tab goes to the week, the arrows choose a day, and Escape goes back one step at a time. Before and
+    /// after that, all keys are for the conversation or the composer.
+    ///
+    /// Only a window that has the keyboard gets those that the app has no use for, so that this tries half
+    /// of it. With `HC_SEEN=1` it is all of it, in a window that is seen for some seconds.
+    func testAWeekAndTheKeysOfTheWindow() async throws {
+        for isDark in [false, true] {
+            await launch(isDark: isDark, isPrompt: false, showsWindow: true)
+            var hidden = 0
+            state.onWindowCommand = { if case .hide = $0 { hidden += 1 } }
+            let segment = try await week()
+            let old = try XCTUnwrap(window), frame = NSRect(origin: NSPoint(x: 40, y: 60), size: old.frame.size)
+            let new = Self.isSeen
+                ? NSWindow(contentRect: frame, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+                : FarWindow(contentRect: old.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            new.isReleasedWhenClosed = false
+            new.ignoresMouseEvents = true
+            new.appearance = old.appearance
+            let content = old.contentView
+            old.contentView = nil
+            new.contentView = content
+            old.close()
+            window = new
+            let front = NSWorkspace.shared.frontmostApplication
+            defer { if Self.isSeen { new.orderOut(nil); front?.activate() } }
+            if Self.isSeen {
+                try await takeKeyboard()
+                new.makeKeyAndOrderFront(nil)
+                try await until("it has the keyboard") { new.isKeyWindow }
+            } else { new.orderBack(nil) }
+            try await Task.sleep(for: .milliseconds(300))
+
+            let name = isDark ? "dark" : "light"
+            let card = try XCTUnwrap(segment.host.model.card), input = segment.host.root.input, own = try XCTUnwrap(card.pages?.current)
+            XCTAssertEqual(own, 7, "it is of no day")
+            var page: Int? { input.page(of: card) }
+            var top: CGFloat { view.scrollView.documentVisibleRect.minY }
+            new.makeFirstResponder(nil)
+            var before = top
+            try await press(126, "\u{F700}")
+            XCTAssertEqual(top, before - 40, accuracy: 0.5, name)
+            try await press(40, "k")
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertLessThan(top, before - 60, name)
+            XCTAssertEqual(page, own, name)
+
+            if Self.isSeen {
+                let text = try XCTUnwrap(textView())
+                new.makeFirstResponder(text)
+                before = top
+                try await press(38, "j")
+                try await press(126, "\u{F700}")
+                try await press(49, " ")
+                try await press(48, "\t")
+                XCTAssertEqual(text.string, " \tj", name)
+                XCTAssertTrue(new.firstResponder === text, name)
+                XCTAssertEqual([top, CGFloat(page ?? -1)], [before, 7], name)
+                text.string = ""
+                state.composerText = ""
+                new.makeFirstResponder(nil)
+                var tabs = 0
+                while view.focusedCard !== segment, tabs < 8 {
+                    try await press(48, "\t")
+                    tabs += 1
+                }
+            } else { new.selectKeyView(following: segment.host) }
+            XCTAssertTrue(view.focusedCard === segment, name)
+            try draw("focus-\(name)")
+
+            before = top
+            var pages: [Int?] = []
+            for key in [125, 125, 125, 126] as [UInt16] {
+                try await press(key, key == 125 ? "\u{F701}" : "\u{F700}")
+                pages.append(page)
+            }
+            // The app gives what is left over to no window behind the others.
+            if Self.isSeen { XCTAssertEqual(pages, [0, 1, 2, 1], name) } else { input.choose(row: 1, of: card) }
+            XCTAssertEqual(top, before, accuracy: 0.5, name)
+            try draw("focus-\(name)-day")
+            if Self.isSeen {
+                try await press(36, "\r")
+                XCTAssertEqual(page, own, name)
+                try await press(126, "\u{F700}")
+                XCTAssertEqual(page, 6, name)
+            }
+
+            try await press(53, "\u{1b}")
+            XCTAssertEqual(page, own, name)
+            XCTAssertTrue(view.focusedCard === segment, name)
+            try await press(53, "\u{1b}")
+            XCTAssertNil(view.focusedCard, name)
+            XCTAssertEqual(hidden, 0, name)
+            try await press(53, "\u{1b}")
+            XCTAssertEqual(hidden, 1, name)
+
+            // The keys that turn pages are for the conversation all the same.
+            new.selectKeyView(following: segment.host)
+            before = top
+            try await press(116, "\u{F72C}")
+            XCTAssertLessThan(top, before - 60, name)
+            view.scroll(to: .y(before))
+
+            // The list of the sidebar has the arrows and Return as soon as it is there.
+            new.selectKeyView(following: segment.host)
+            XCTAssertTrue(view.focusedCard === segment, name)
+            state.sidebarVisible = true
+            try await until("the card has no keys") { self.view.focusedCard == nil }
+        }
+    }
+
+    /// The real one, which has the keyboard while another app is in front. It is seen for some seconds.
+    func testAWeekAndTheKeysOfThePrompt() async throws {
+        guard Self.isSeen else { throw XCTSkip("set HC_SEEN=1") }
+        for isDark in [false, true] {
+            await start(isDark: isDark, isPrompt: true)
+            let prompt = PromptController(appState: state) { _ in }
+            let others = NSApp.windows
+            await prompt.prepare(OpenRequest())
+            let panel = try XCTUnwrap(NSApp.windows.first { $0.title == SharedCopy.fallback.ask.action && !others.contains($0) })
+            panel.ignoresMouseEvents = true
+            panel.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            window = panel
+            prompt.open()
+            defer { panel.orderOut(nil) }
+            let segment = try await week(after: [])
+            try await until("it has the keyboard") { panel.isKeyWindow }
+            let name = "prompt-\(isDark ? "dark" : "light")"
+            let card = try XCTUnwrap(segment.host.model.card), input = segment.host.root.input
+            var page: Int? { input.page(of: card) }
+            let text = try XCTUnwrap(textView())
+            panel.makeFirstResponder(text)
+            try await press(38, "j")
+            try await press(126, "\u{F700}")
+            XCTAssertEqual(text.string, "j", name)
+            XCTAssertEqual(page, 7, name)
+            // Tab writes one there.
+            try await press(48, "\t", .control)
+            for _ in 0..<8 where view.focusedCard !== segment { try await press(48, "\t") }
+            XCTAssertTrue(view.focusedCard === segment, name)
+            try await press(125, "\u{F701}")
+            try await press(125, "\u{F701}")
+            XCTAssertEqual(page, 1, name)
+            try draw("focus-\(name)")
+            try await press(49, " ")
+            XCTAssertEqual(page, 7, name)
+            try await press(126, "\u{F700}")
+            XCTAssertEqual(page, 6, name)
+            try await press(53, "\u{1b}")
+            XCTAssertEqual(page, 7, name)
+            XCTAssertTrue(panel.isVisible, name)
+            try await press(53, "\u{1b}")
+            try await until("it is closed") { !panel.isVisible }
+        }
+    }
+
+    /// The card of a week at the end of a conversation.
+    private func week(after others: [String] = ["a long answer"]) async throws -> CardSegment {
+        for (count, text) in (others + ["the week"]).enumerated() {
+            await ask(text)
+            try await until("\(text) is there") { self.turns.count == count + 1 && !self.state.isStreaming && self.view.blank == 0 }
+        }
+        try await until("its card is there") { self.cards().contains { $0.window != nil } }
+        try await Task.sleep(for: .milliseconds(700))
+        return try XCTUnwrap(cards().last)
     }
 
     /// In the prompt and in the window: tick, look, write, send.

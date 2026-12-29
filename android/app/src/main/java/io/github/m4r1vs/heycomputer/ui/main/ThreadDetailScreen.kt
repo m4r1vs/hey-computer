@@ -93,7 +93,9 @@ import io.github.m4r1vs.heycomputer.markdown.MarkdownNative
 import io.github.m4r1vs.heycomputer.markdown.hasNoText
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
+import io.github.m4r1vs.heycomputer.ui.card.rememberPhotos
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
+import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.MetaPill
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
@@ -109,6 +111,7 @@ import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardMessage
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -140,6 +143,7 @@ internal fun ThreadDetailScreen(
     haptics: HapticsPlayer = NoOpHapticsPlayer,
     cardInputs: CardInputs = remember { CardInputs() },
     cardActions: CardActions? = null,
+    cardPhotos: CardPhotos? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -437,12 +441,14 @@ internal fun ThreadDetailScreen(
     // What a card sends goes the way of what is typed, but never as a nudge.
     val cannotSend = matchingActiveTurn?.isStreaming == true || message !is ThreadMessage.Ask
     val startedBy = activeTurn?.takeIf { it.isStreaming }?.startedBy
-    val cards = remember(cardInputs, cardActions, effectiveConversationId, cannotSend, startedBy, replaced, dock) {
+    val photos = rememberPhotos(cardPhotos, conversationId)
+    val cards = remember(cardInputs, cardActions, photos, effectiveConversationId, cannotSend, startedBy, replaced, dock) {
         CardHost(
             inputs = cardInputs,
             isAnswering = cannotSend,
             conversationId = effectiveConversationId,
             actions = cardActions,
+            photos = photos,
             startedBy = startedBy,
             replaced = replaced,
             onPrompt = { latestInput.onSend(InputSource.TYPED) { CardMessage(it) } },
@@ -578,7 +584,10 @@ internal fun ThreadDetailScreen(
 
             else -> {
                 val seen = remember(dock, density) { SeenAboveDock { with(density) { dock.height.toPx() } } }
-                CompositionLocalProvider(LocalBringIntoViewSpec provides seen) {
+                CompositionLocalProvider(
+                    LocalBringIntoViewSpec provides seen,
+                    LocalScrollBy provides { listState.dispatchRawDelta(it) },
+                ) {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier

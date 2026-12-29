@@ -23,7 +23,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,11 +78,17 @@ import io.github.m4r1vs.heycomputer.widget.words
 import kotlin.math.sqrt
 
 /** The courses of a card, and the one point of them that its cover is about instead of what it is about at first. */
-internal class CourseChoice(val courses: List<CardNode.Course>, chosen: MutableState<ChosenPoint?>) {
-    var chosen by chosen
+internal class CourseChoice(
+    val courses: List<CardNode.Course>,
+    private val read: () -> ChosenPoint? = { null },
+    private val write: (ChosenPoint?) -> Unit = {},
+) {
+    var chosen: ChosenPoint?
+        get() = read()
+        set(value) = write(value)
 }
 
-internal val LocalCourseChoice = compositionLocalOf { CourseChoice(emptyList(), mutableStateOf(null)) }
+internal val LocalCourseChoice = compositionLocalOf { CourseChoice(emptyList()) }
 
 /**
  * How something goes along: a column for each point, through all of them the ranges or a line, and below it the band.
@@ -233,9 +238,9 @@ private fun Temperatures(course: CardNode.Course, columns: CourseColumns) {
     val measurer = rememberTextMeasurer(cacheSize = course.points.size * 2)
     val groove = colors.onSurface.copy(alpha = 0.1f)
     val scale = LocalCardRoom.current.fontScale.coerceAtLeast(1f)
-    val words = (if (course.isRange) HIGH_ROOM else LABEL_ROOM) * scale
+    val words = (if (course.isOfDays) HIGH_ROOM else LABEL_ROOM) * scale
     val below = when {
-        course.isRange -> LOW_ROOM * scale
+        course.isOfDays -> LOW_ROOM * scale
         heights.hasLine -> 8.dp
         else -> 0.dp
     }
@@ -249,7 +254,7 @@ private fun Temperatures(course: CardNode.Course, columns: CourseColumns) {
             val at = Offset(x(point) - gap.size.width / 2, middle - gap.size.height / 2)
             drawText(gap, alpha = 0.6f, topLeft = at)
         }
-        if (course.isRange) {
+        if (course.isOfDays) {
             course.points.forEachIndexed { index, point ->
                 val warmest = point.high ?: point.low
                 val coldest = point.low ?: point.high
@@ -369,7 +374,7 @@ private fun Band(course: CardNode.Course, columns: CourseColumns) {
         val least = 3.dp.toPx()
         fun top(amount: Int) =
             if (amount == 0) size.height else size.height - (size.height * amount / 1000).coerceAtLeast(least)
-        if (course.isRange) {
+        if (course.isOfDays) {
             course.points.forEachIndexed { index, point ->
                 val amount = point.amount ?: return@forEachIndexed
                 val x = columns.center(index).dp.toPx()

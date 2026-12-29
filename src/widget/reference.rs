@@ -104,8 +104,8 @@ fn names<T: Serialize>(all: &[T]) -> String {
 pub fn reference() -> String {
     let mut out = String::from(
         "Kind `card`: a card of your own, only if the person will operate it (tick off, choose, set, fill in, or press something that they will really want next) or asked for a card or widget. Buttons added to justify one do not count. \
-         A list to tick off is one: check boxes in Markdown cannot be ticked. The weather and recipes have kinds of their own. \
-         All else is Markdown, which has headings, tables, lists, code and callouts: a comparison, an overview, steps, a schedule, facts, a status, an explanation. In doubt, no card.\n\
+         A list to tick off is one: check boxes in Markdown cannot be ticked. \
+         All else is Markdown. In doubt, no card.\n\
          \n\
          `data` is `{\"subtitle\"?, \"group\"?, \"children\": [elements]}`. \
          An element is an object with `type`, also in a `grid` or a `list`, and these fields and no others (`?`: may be left out). \
@@ -125,13 +125,11 @@ pub fn reference() -> String {
          `name` tells controls apart, each once in a card: up to {segments} parts of a-z, 0-9 and `_` with a dot between (`pack.0`), each up to {segment} characters. \
          `group`: of the cards with the same one only the newest can be used. Give one to a card that may change, and keep it in the new version.\n\
          \n\
-         Limits in characters: `title` {title}; `subtitle` {subtitle}; `label`, `meta`, `unit`, badge, and `value` and `label` of an option {label}; `text`, `alt` and the `value` of a field {text}; `text` of an action {action} in {action_lines} lines; `url` {url}; `group` {group}; `lang` {lang}. \
-         In one card: {nodes} elements, {depth} deep; {named} names; {options} options in a choice; {steps} steps on a slider; {lines} lines of code; {bytes} bytes of JSON.\n\
+         A card has at most {nodes} elements, {depth} deep, and {named} names, a choice {options} options, the `text` of an action {action} characters in {action_lines} lines. A refusal says the other limits.\n\
          \n\
-         Keep it short, as on a phone: a `subtitle` only where the title needs one, nothing twice (in the subtitle and a tile, in a row and its details), a long list in sections, steps in their order without numbers. \
-         The text of the answer does not repeat the rows of the card.\n\
+         Keep it short, as on a phone: a `subtitle` only where the title needs one, nothing twice (in the subtitle and a tile, in a row and its details), a long list in sections, steps in their order without numbers.\n\
          \n\
-         Only facts that you have, no invented links, times, numbers or ratings. If the call is refused, correct what it says once. If it is refused again, answer without the card.\n\
+         Only facts that you have, no invented links, times, numbers or ratings.\n\
          \n\
          Example: {EXAMPLE}",
         tones = names(Tone::ALL),
@@ -141,22 +139,12 @@ pub fn reference() -> String {
         width = ONE_LINE_WIDTH,
         segments = NAME_SEGMENTS,
         segment = NAME_SEGMENT_CHARS,
-        title = TITLE_CHARS,
-        subtitle = SUBTITLE_CHARS,
-        label = LABEL_CHARS,
-        text = TEXT_CHARS,
         action = AUTHORED_ACTION_CHARS,
         action_lines = AUTHORED_ACTION_LINES,
-        url = URL_CHARS,
-        group = GROUP_CHARS,
-        lang = LANG_CHARS,
         nodes = AUTHORED_NODES,
         depth = DEPTH,
         named = AUTHORED_NAMED,
         options = OPTIONS,
-        steps = SLIDER_STEPS,
-        lines = AUTHORED_CODE_LINES,
-        bytes = AUTHORED_BYTES,
     ));
     out
 }
@@ -267,7 +255,7 @@ mod tests {
     }
 
     /// The numbers come from the constants. A new limit has to be told, or
-    /// said here to be none of Computer's business.
+    /// said here to be none of Computer's business, or one that a refusal tells.
     #[test]
     fn every_limit_is_told() {
         let own = [
@@ -277,6 +265,20 @@ mod tests {
             "SEEN_HOST_CHARS",
             "SEEN_LABEL_WIDTH",
         ];
+        // Seldom reached, and the description is read with every request.
+        let refused = [
+            "TITLE_CHARS",
+            "SUBTITLE_CHARS",
+            "LABEL_CHARS",
+            "TEXT_CHARS",
+            "URL_CHARS",
+            "GROUP_CHARS",
+            "LANG_CHARS",
+            "SLIDER_STEPS",
+            "AUTHORED_CODE_LINES",
+            "AUTHORED_BYTES",
+        ];
+        let refusals = [include_str!("validate.rs"), include_str!("data.rs")].concat();
         let told = include_str!("reference.rs");
         let (told, _) = told.split_once("#[cfg(test)]").unwrap();
         for name in include_str!("limits.rs")
@@ -286,7 +288,10 @@ mod tests {
             .map(|(name, _)| name)
             .filter(|name| !name.starts_with("EXPANDED_") && !own.contains(name))
         {
-            assert!(told.contains(&format!("= {name},")), "{name} is not told");
+            match refused.contains(&name) {
+                true => assert!(refusals.contains(name), "{name}"),
+                false => assert!(told.contains(&format!("= {name},")), "{name} is not told"),
+            }
         }
     }
 

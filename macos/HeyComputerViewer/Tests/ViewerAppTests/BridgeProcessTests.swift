@@ -42,6 +42,7 @@ final class BridgeProcessTests: XCTestCase {
         my ($id, $cmd) = ($_[0]{id}, $_[0]{cmd});
         my $type = $cmd->{type};
         my $reply = sub { say_({id => $id, ok => JSON::PP::true, data => $_[0]}) };
+        return $reply->({outcome => "sent", dataBase64 => "QUJD" x 3_500_000}) if $type eq "card_picture";
         if ($type eq "ask") {
             my ($prompt, $sid) = ($cmd->{prompt}, ++$stream);
             my ($wait) = $prompt =~ /reply (\d+)/; my ($send) = $prompt =~ /send (\d+)/;
@@ -199,6 +200,15 @@ final class BridgeProcessTests: XCTestCase {
     }
 
     private var processes: Int { log.count { $0.hasPrefix("process ") } }
+
+    /// A photo from the vault is one line of up to 14 MB.
+    func testAReplyCanBeOneVeryLongLine() async throws {
+        await launch()
+        for _ in 0..<2 {
+            let reply = try await state.bridge.send(command: "card_picture")
+            XCTAssertEqual(reply?["dataBase64"]?.stringValue?.utf8.count, 14_000_000)
+        }
+    }
 
     func testAStreamOfTheProcessBeforeIsNotTakenForANewOne() async throws {
         for way in ["left after", "left before", "asked before it is there", "another thread", "stays"] {

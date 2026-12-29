@@ -117,6 +117,20 @@ class CardInputsTest {
         assertEquals("still overruled", text("two"), restored.values(key, card(field("two")))["remark"])
     }
 
+    @Test
+    fun whatIsLookedAtIsSavedAsWell() {
+        val inputs = CardInputs()
+        val day = Pick(0, 3, "Do 14")
+        inputs.setPick(key, "day", day)
+        inputs.setPick(key, "point", Pick(1, 2, "21"))
+        inputs.setPick(key, "point", null)
+        val restored = CardInputs().apply { restore(inputs.save()!!) }
+        assertEquals(day, restored.pick(key, "day"))
+        assertNull(restored.pick(key, "point"))
+        restored.setPick(key, "day", null)
+        assertNull("nothing is left to save", restored.save())
+    }
+
     /** A rotation restores into the store that lived on, and what it holds is newer. */
     @Test
     fun aStoreInUseIsNotRestored() {

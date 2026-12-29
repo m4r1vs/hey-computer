@@ -1,0 +1,136 @@
+{
+  "about": "Nothing but the conflicts is in the way.",
+  "host": {},
+  "input": {
+    "data": {
+      "approvals": {
+        "by": [
+          "Lena Voss"
+        ],
+        "given": 1,
+        "needed": 1
+      },
+      "author": "Mira Falk",
+      "conflicts": true,
+      "created": "2027-01-02",
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 498,
+      "pipeline": {
+        "state": "passed"
+      },
+      "repo": "nordlicht/fahrplan-app",
+      "source": "abfahrten-liste",
+      "state": "open",
+      "target": "main",
+      "threads_open": 0,
+      "title": "Abfahrten als Liste",
+      "url": "https://git.example.org/498"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !498"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Konflikte mit main",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "4 Tagen",
+                "title": "Offen seit",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Offen seit",
+            "unit": "Tagen",
+            "value": "4"
+          }
+        ],
+        "over": "Abfahrten als Liste",
+        "over_note": "nordlicht/fahrplan-app !498",
+        "title": "Konflikte mit main",
+        "track": {
+          "into": "main",
+          "state": "open",
+          "stops": [
+            {
+              "label": "Pipeline",
+              "state": "done",
+              "value": "bestanden"
+            },
+            {
+              "label": "Freigaben",
+              "state": "done",
+              "value": "1 von 1"
+            },
+            {
+              "label": "Threads",
+              "state": "done",
+              "value": "alle geklärt"
+            },
+            {
+              "label": "Konflikte",
+              "state": "bad"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Lena Voss",
+            "title": "Von Mira Falk",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "title": "abfahrten-liste",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/498"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Sieh dir die Konflikte von Merge Request !498 (\"nordlicht/fahrplan-app\") an und schlag mir vor, wie ich sie löse.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Konflikte ansehen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Abfahrten als Liste · nordlicht/fahrplan-app !498",
+    "title": "Merge Request !498"
+  }
+}

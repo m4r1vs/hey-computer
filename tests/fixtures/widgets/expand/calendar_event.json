@@ -1,0 +1,335 @@
+{
+  "about": "An entry of work with who is invited, a call, a place, and another one that begins before it ends.",
+  "host": {},
+  "input": {
+    "data": {
+      "entries": [
+        {
+          "calendar": "work",
+          "end": "2027-01-12T10:00",
+          "start": "2027-01-12T09:45",
+          "title": "Stand-up Plattform"
+        },
+        {
+          "calendar": "work",
+          "end": "2027-01-12T12:00",
+          "place": "Raum Elbe",
+          "start": "2027-01-12T11:00",
+          "title": "Budgetabstimmung"
+        }
+      ],
+      "entry": {
+        "calendar": "work",
+        "call": "https://meet.example.org/abc",
+        "description": "Wir entscheiden, ob der neue Index im Februar kommt. Bitte vorher die beiden Entwürfe lesen, es gibt keine Vorstellung.",
+        "end": "2027-01-12T11:15",
+        "people": [
+          {
+            "answer": "yes",
+            "host": true,
+            "name": "Tarek Aydın"
+          },
+          {
+            "answer": "yes",
+            "name": "Mila Novak"
+          },
+          {
+            "answer": "yes",
+            "name": "Jonas Reiter"
+          },
+          {
+            "answer": "maybe",
+            "name": "Ida Falk"
+          },
+          {
+            "answer": "open",
+            "name": "Lea Sommer"
+          },
+          {
+            "answer": "open",
+            "name": "Ole Brandt"
+          },
+          {
+            "answer": "no",
+            "name": "Clara Voss"
+          }
+        ],
+        "place": "Raum Alster, 2. Stock, Haus am Kanal",
+        "repeats": "Alle zwei Wochen am Dienstag",
+        "start": "2027-01-12T10:30",
+        "title": "Architekturrunde Suchdienst",
+        "url": "https://calendar.example.org/e/1"
+      },
+      "lang": "de",
+      "now": "2027-01-12T09:40",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Architekturrunde Suchdienst"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "10:30 · Architekturrunde Suchdienst",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "bis 11:15",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "45 min",
+                "title": "Dauer",
+                "type": "item"
+              },
+              {
+                "meta": "in 50 min",
+                "title": "Stand 9:40",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figure": "10:30",
+        "figures": [
+          {
+            "label": "Dauer",
+            "value": "45 min"
+          },
+          {
+            "label": "Stand 9:40",
+            "value": "in 50 min"
+          }
+        ],
+        "hours": {
+          "from": 540,
+          "now": 580,
+          "now_text": "9:40",
+          "rows": [
+            {
+              "spans": [
+                {
+                  "faint": true,
+                  "from": 585,
+                  "look": "solid",
+                  "title": "Stand-up Plattform",
+                  "to": 600
+                },
+                {
+                  "from": 630,
+                  "lanes": 2,
+                  "look": "solid",
+                  "to": 675
+                },
+                {
+                  "faint": true,
+                  "from": 660,
+                  "lane": 1,
+                  "lanes": 2,
+                  "look": "solid",
+                  "title": "Budgetabstimmung",
+                  "to": 720
+                }
+              ]
+            }
+          ],
+          "ticks": [
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            }
+          ],
+          "to": 780
+        },
+        "note": "bis 11:15",
+        "over": "Dienstag, 12. Januar",
+        "title": "Architekturrunde Suchdienst",
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "warning",
+            "subtitle": "11:00–12:00 · Raum Elbe",
+            "title": "15 min gleichzeitig mit Budgetabstimmung",
+            "tone": "warn",
+            "type": "item"
+          },
+          {
+            "icon": "calendar",
+            "subtitle": "bis 10:00",
+            "title": "Stand-up Plattform",
+            "type": "item"
+          },
+          {
+            "icon": "place",
+            "subtitle": "2. Stock, Haus am Kanal",
+            "title": "Raum Alster",
+            "type": "item"
+          },
+          {
+            "icon": "again",
+            "title": "Alle zwei Wochen am Dienstag",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "role": "quote",
+        "text": "Wir entscheiden, ob der neue Index im Februar kommt. Bitte vorher die beiden Entwürfe lesen, es gibt keine Vorstellung.",
+        "type": "text"
+      },
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "icon": "person",
+                "subtitle": "Tarek Aydın (lädt ein), Mila Novak, Jonas Reiter",
+                "title": "Zugesagt · 3",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "Ida Falk",
+                "title": "Vielleicht · 1",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "Lea Sommer, Ole Brandt",
+                "title": "Noch offen · 2",
+                "type": "item"
+              },
+              {
+                "icon": "person",
+                "subtitle": "Clara Voss",
+                "title": "Abgelehnt · 1",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "groups": [
+          {
+            "answer": "yes",
+            "label": "Zugesagt · 3",
+            "people": [
+              {
+                "initials": "TA",
+                "name": "Tarek Aydın",
+                "note": "lädt ein"
+              },
+              {
+                "initials": "MN",
+                "name": "Mila Novak"
+              },
+              {
+                "initials": "JR",
+                "name": "Jonas Reiter"
+              }
+            ]
+          },
+          {
+            "answer": "maybe",
+            "label": "Vielleicht · 1",
+            "people": [
+              {
+                "initials": "IF",
+                "name": "Ida Falk"
+              }
+            ]
+          },
+          {
+            "answer": "open",
+            "label": "Noch offen · 2",
+            "people": [
+              {
+                "initials": "LS",
+                "name": "Lea Sommer"
+              },
+              {
+                "initials": "OB",
+                "name": "Ole Brandt"
+              }
+            ]
+          },
+          {
+            "answer": "no",
+            "label": "Abgelehnt · 1",
+            "people": [
+              {
+                "initials": "CV",
+                "name": "Clara Voss"
+              }
+            ]
+          }
+        ],
+        "type": "people"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://meet.example.org/abc"
+            },
+            "icon": "video",
+            "label": "Beitreten",
+            "name": "join",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Bereite mich auf meinen Termin \"Architekturrunde Suchdienst\" am 12. Januar um 10:30 Uhr vor.",
+              "type": "compose"
+            },
+            "icon": "note",
+            "label": "Vorbereiten",
+            "name": "ask",
+            "type": "button"
+          },
+          {
+            "action": {
+              "type": "url",
+              "url": "https://calendar.example.org/e/1"
+            },
+            "label": "Im Kalender öffnen",
+            "name": "open",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Dienstag, 12. Januar",
+    "title": "Architekturrunde Suchdienst"
+  }
+}

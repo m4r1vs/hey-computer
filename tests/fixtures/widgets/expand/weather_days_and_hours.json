@@ -146,6 +146,7 @@
         ],
         "current": 0,
         "extra_label": "Gusts in km/h",
+        "per": "day",
         "points": [
           {
             "amount": 40,
@@ -253,6 +254,7 @@
               }
             ],
             "extra_label": "Gusts in km/h",
+            "per": "hour",
             "points": [
               {
                 "amount": 0,
@@ -354,7 +356,7 @@
                   ],
                   "over": "Porto",
                   "over_note": "Friday, 21:00",
-                  "scene": "night_cloud",
+                  "scene": "cloud_night",
                   "title": "Cloudy"
                 },
                 "extra": "21",

@@ -44,6 +44,8 @@ const MAX_FILE_MODE: u32 = 0o777;
 pub(crate) struct FileError {
     code: NodeErrorCode,
     pub(crate) message: String,
+    /// Of the system, if that refused. It names no file, so a log can have it.
+    pub(crate) kind: Option<io::ErrorKind>,
 }
 
 impl FileError {
@@ -51,6 +53,7 @@ impl FileError {
         Self {
             code: NodeErrorCode::InvalidArgument,
             message: message.into(),
+            kind: None,
         }
     }
 
@@ -58,6 +61,7 @@ impl FileError {
         Self {
             code: NodeErrorCode::Failed,
             message: format!("{doing}: {e}"),
+            kind: Some(e.kind()),
         }
     }
 

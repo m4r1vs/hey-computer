@@ -218,10 +218,15 @@ pub fn count_texts(card: &Card, values: &Values) -> Vec<String> {
 /// before the title of its item and takes the place of `meta`. Code and counts
 /// are left out. An unknown element gives nothing itself, but its children do.
 ///
-/// Of a cover: `over`, `over_note`, `figure`, `title`, `note`, then label,
-/// value and unit of each figure. Of a course: its two labels, then for each
+/// Of a cover: `over`, `over_note`, `figure`, `title`, `note`, then of its
+/// track `into`, and label and value of each stop, then label, value and unit
+/// of each figure. Its `hours` give nothing: they are a drawing of what stands
+/// below them in words. Of a course: its two labels, then for each
 /// point `label`, `high`, `low`, `amount_text` and `extra`. Of a stepper: its
-/// label, and the text of its value.
+/// label, and the text of its value. Of each entry of an agenda: `when`,
+/// `when_note`, `title`, `subtitle`, its notes and the label of its button. Of
+/// each group of people: `label`, then name and note of each, then `more`. Of
+/// pages: what is on each of them, also of those not shown.
 pub fn visible_texts(card: &Card) -> Vec<String> {
     let mut texts = Vec::new();
     if !matches!(card.children.first(), Some(Node::Cover { .. })) {
@@ -232,7 +237,7 @@ pub fn visible_texts(card: &Card) -> Vec<String> {
         Some(Node::Stepper { value, min, .. }) => usize::try_from(value - min).unwrap_or(0),
         _ => 0,
     };
-    card.walk(&mut |node| match node {
+    let mut of_node = |node: &Node| match node {
         Node::Section { title, .. } => texts.extend(title.clone()),
         Node::Item {
             title,
@@ -261,6 +266,13 @@ pub fn visible_texts(card: &Card) -> Vec<String> {
                 &cover.note,
             ] {
                 texts.extend(text.clone());
+            }
+            if let Some(track) = &cover.track {
+                texts.extend(track.into.clone());
+                for stop in &track.stops {
+                    texts.push(stop.label.clone());
+                    texts.extend(stop.value.clone());
+                }
             }
             for figure in &cover.figures {
                 texts.extend([figure.label.clone(), figure.value.clone()]);
@@ -295,6 +307,27 @@ pub fn visible_texts(card: &Card) -> Vec<String> {
             let at = usize::try_from(value - min).unwrap_or(0);
             texts.extend(shown.get(at).cloned());
         }
+        Node::Agenda { entries, .. } => {
+            for entry in entries {
+                texts.extend(entry.when.clone());
+                texts.extend(entry.when_note.clone());
+                texts.push(entry.title.clone());
+                texts.extend(entry.subtitle.clone());
+                texts.extend(entry.notes.iter().map(|note| note.text.clone()));
+                let button = entry.button.as_ref().and_then(Node::label);
+                texts.extend(button.map(str::to_string));
+            }
+        }
+        Node::People { groups, .. } => {
+            for group in groups {
+                texts.push(group.label.clone());
+                for person in &group.people {
+                    texts.push(person.name.clone());
+                    texts.extend(person.note.clone());
+                }
+                texts.extend(group.more.clone());
+            }
+        }
         Node::Disclosure { title, .. } => texts.push(title.clone()),
         Node::Text { text, .. } | Node::Badge { text, .. } => texts.push(text.clone()),
         Node::Progress { label, .. } => texts.extend(label.clone()),
@@ -313,8 +346,21 @@ pub fn visible_texts(card: &Card) -> Vec<String> {
         | Node::Diff { .. }
         | Node::Divider {}
         | Node::Count { .. }
+        | Node::Pages { .. }
         | Node::Unknown { .. } => {}
-    });
+    };
+    fn go(node: &Node, visit: &mut impl FnMut(&Node)) {
+        visit(node);
+        // The buttons of an agenda stand among its other texts.
+        if !matches!(node, Node::Agenda { .. }) {
+            for node in node.within() {
+                go(node, visit);
+            }
+        }
+    }
+    for node in &card.children {
+        go(node, &mut of_node);
+    }
     texts
 }
 

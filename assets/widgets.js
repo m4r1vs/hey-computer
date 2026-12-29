@@ -3097,7 +3097,10 @@
      that streams an answer draws its cards again and again.
    - A card that begins with a `cover` has a surface of its own, with the picture
      as its head. The scenes are files beside this one (`HCCards.host.sceneUrl`).
-     A point of a `course` puts its own cover there, which nobody is told.
+     A track or the hours of a calendar stand on an area of the theme's color
+     instead, and with neither the words stand on the card itself.
+     A point of a `course` puts its own cover there, and a row of the hours its
+     own page of `pages` below. Nobody is told of either.
    The look is in viewer.css under "Cards".
    ========================================================================== */
 
@@ -3115,9 +3118,16 @@
   const TONES = ["accent", "good", "warn", "bad"];
   /* The files of `assets/scenes`. */
   const SCENES = [
-    "sun", "partly", "cloud", "fog", "rain", "storm", "snow", "dusk", "night", "night_cloud", "night_rain",
-    "citrus", "berry", "herb", "grain", "cocoa", "sea"
+    "sun", "partly", "fog", "rain", "storm", "snow", "dusk", "night", "drizzle", "gale", "fog_night", "snow_sun",
+    "snow_night", "cloud", "cloud_night", "rain_night"
   ];
+  /* `plain` is only a place on the way, with nothing to pass. */
+  const STOP_STATES = ["plain", "done", "warn", "now", "bad", "open"];
+  const LOOKS = ["solid", "clear", "way", "free"];
+  const ANSWERS = ["yes", "maybe", "no", "open"];
+  /* Reforma has the letters of Western Europe only. A word with one letter of another font looks broken, so a
+     large title with one that is missing is in the font of the system as a whole. */
+  const NOT_IN_REFORMA = /(?![A-Za-z\u00aa\u00b5\u00ba\u00c0-\u00ff\u0131\u0141\u0142\u0152\u0153\u0160\u0161\u0174-\u0178\u017d\u017e\u0192\u02c6\u02c7\u03a9\u03c0\u1e80-\u1e85\u1ef2\u1ef3])\p{L}/u;
   const TOKENS = [
     "fg", "comment", "kw", "decl", "num", "op", "type", "prim", "str", "fn", "const", "meta", "module", "del",
     "title", "strong", "em"
@@ -3146,9 +3156,16 @@
     code: "M8.7 15.9L4.8 12l3.9-3.9c0.39-0.39 0.39-1.01 0-1.4c-0.39-0.39-1.01-0.39-1.4 0l-4.59 4.59c-0.39 0.39-0.39 1.02 0 1.41l4.59 4.6c0.39 0.39 1.01 0.39 1.4 0c0.39-0.39 0.39-1.01 0-1.4zM15.3 15.9l3.9-3.9l-3.9-3.9c-0.39-0.39-0.39-1.01 0-1.4c0.39-0.39 1.01-0.39 1.4 0l4.59 4.59c0.39 0.39 0.39 1.02 0 1.41l-4.59 4.6c-0.39 0.39-1.01 0.39-1.4 0c-0.39-0.39-0.39-1.01 0-1.4z",
     branch: "M17 11h3c1.11 0 2-0.9 2-2V5c0-1.11-0.9-2-2-2h-3c-1.11 0-2 0.9-2 2v1H9.01V5c0-1.11-0.9-2-2-2H4C2.9 3 2 3.9 2 5v4c0 1.11 0.9 2 2 2h3c1.11 0 2-0.9 2-2V8H11v7.01c0 1.65 1.34 2.99 2.99 2.99H15v1c0 1.11 0.9 2 2 2h3c1.11 0 2-0.9 2-2v-4c0-1.11-0.9-2-2-2h-3c-1.11 0-2 0.9-2 2v1h-1.01C13.45 16 13 15.55 13 15.01V8h2v1C15 10.1 15.9 11 17 11z",
     memory: "M13 8.57c-0.79 0-1.43 0.64-1.43 1.43s0.64 1.43 1.43 1.43s1.43-0.64 1.43-1.43S13.79 8.57 13 8.57zM13.21 3c-3.84-0.11-7 2.87-7.19 6.64L4.1 12.2C3.85 12.53 4.09 13 4.5 13H6v3c0 1.1 0.9 2 2 2h1v2c0 0.55 0.45 1 1 1h5c0.55 0 1-0.45 1-1v-3.68c2.44-1.16 4.1-3.68 4-6.58C19.86 6.12 16.82 3.11 13.21 3zM16 10c0 0.13-0.01 0.26-0.02 0.39l0.83 0.66c0.08 0.06 0.1 0.16 0.05 0.25l-0.8 1.39c-0.05 0.09-0.16 0.12-0.24 0.09l-0.99-0.4c-0.21 0.16-0.43 0.29-0.67 0.39L14 13.83c-0.01 0.1-0.1 0.17-0.2 0.17h-1.6c-0.1 0-0.18-0.07-0.2-0.17l-0.15-1.06c-0.25-0.1-0.47-0.23-0.68-0.39l-0.99 0.4c-0.09 0.03-0.2 0-0.25-0.09l-0.8-1.39c-0.05-0.08-0.03-0.19 0.05-0.25l0.84-0.66C10.01 10.26 10 10.13 10 10c0-0.13 0.02-0.27 0.04-0.39L9.19 8.95c-0.08-0.06-0.1-0.16-0.05-0.26l0.8-1.38c0.05-0.09 0.15-0.12 0.24-0.09l1 0.4c0.2-0.15 0.43-0.29 0.67-0.39l0.15-1.06C12.02 6.07 12.1 6 12.2 6h1.6c0.1 0 0.18 0.07 0.2 0.17l0.15 1.06c0.24 0.1 0.46 0.23 0.67 0.39l1-0.4c0.09-0.03 0.2 0 0.24 0.09l0.8 1.38c0.05 0.09 0.03 0.2-0.05 0.26l-0.85 0.66C15.99 9.73 16 9.86 16 10z",
-    note: "M19 3H4.99C3.89 3 3 3.9 3 5l0.01 14c0 1.1 0.89 2 1.99 2h10l6-6V5C21 3.9 20.1 3 19 3zM8 8h8c0.55 0 1 0.45 1 1v0c0 0.55-0.45 1-1 1H8c-0.55 0-1-0.45-1-1v0C7 8.45 7.45 8 8 8zM11 14H8c-0.55 0-1-0.45-1-1v0c0-0.55 0.45-1 1-1h3c0.55 0 1 0.45 1 1v0C12 13.55 11.55 14 11 14zM14 19.5V15c0-0.55 0.45-1 1-1h4.5L14 19.5z"
+    note: "M19 3H4.99C3.89 3 3 3.9 3 5l0.01 14c0 1.1 0.89 2 1.99 2h10l6-6V5C21 3.9 20.1 3 19 3zM8 8h8c0.55 0 1 0.45 1 1v0c0 0.55-0.45 1-1 1H8c-0.55 0-1-0.45-1-1v0C7 8.45 7.45 8 8 8zM11 14H8c-0.55 0-1-0.45-1-1v0c0-0.55 0.45-1 1-1h3c0.55 0 1 0.45 1 1v0C12 13.55 11.55 14 11 14zM14 19.5V15c0-0.55 0.45-1 1-1h4.5L14 19.5z",
+    way: "M13.5 5.5c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zM9.8 8.9L7.24 21.81c-.13.61.35 1.19.98 1.19h.08c.47 0 .87-.32.98-.78L10.9 15l2.1 2v5c0 .55.45 1 1 1s1-.45 1-1v-5.64c0-.55-.22-1.07-.62-1.45L12.9 13.5l.6-3c1.07 1.24 2.62 2.13 4.36 2.41.6.09 1.14-.39 1.14-1 0-.49-.36-.9-.85-.98-1.52-.25-2.78-1.15-3.45-2.33l-1-1.6c-.56-.89-1.68-1.25-2.65-.84L7.22 7.78C6.48 8.1 6 8.82 6 9.63V12c0 .55.45 1 1 1s1-.45 1-1V9.6l1.8-.7",
+    bike: "M15.5 5.5c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zM5 12c-2.8 0-5 2.2-5 5s2.2 5 5 5 5-2.2 5-5-2.2-5-5-5zm0 8.5c-1.9 0-3.5-1.6-3.5-3.5s1.6-3.5 3.5-3.5 3.5 1.6 3.5 3.5-1.6 3.5-3.5 3.5zm5.8-10l2.4-2.4.8.8c1.06 1.06 2.38 1.78 3.96 2.02.6.09 1.14-.39 1.14-1 0-.49-.37-.91-.85-.99-1.11-.18-2.02-.71-2.75-1.43l-1.9-1.9c-.5-.4-1-.6-1.6-.6s-1.1.2-1.4.6L7.8 8.4c-.4.4-.6.9-.6 1.4 0 .6.2 1.1.6 1.4L11 14v4c0 .55.45 1 1 1s1-.45 1-1v-4.4c0-.52-.2-1.01-.55-1.38L10.8 10.5zM19 12c-2.8 0-5 2.2-5 5s2.2 5 5 5 5-2.2 5-5-2.2-5-5-5zm0 8.5c-1.9 0-3.5-1.6-3.5-3.5s1.6-3.5 3.5-3.5 3.5 1.6 3.5 3.5-1.6 3.5-3.5 3.5z",
+    car: "M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01l-1.97 5.67c-.07.21-.11.43-.11.66v7.16c0 .83.67 1.5 1.5 1.5S6 20.33 6 19.5V19h12v.5c0 .82.67 1.5 1.5 1.5.82 0 1.5-.67 1.5-1.5v-7.16c0-.22-.04-.45-.11-.66l-1.97-5.67zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.27-3.82c.14-.4.52-.68.95-.68h9.56c.43 0 .81.28.95.68L19 11H5z",
+    plane: "M21 14.58c0-.36-.19-.69-.49-.89L13 9V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-7.51 4.69c-.3.19-.49.53-.49.89 0 .7.68 1.21 1.36 1L10 13.5V19l-1.8 1.35c-.13.09-.2.24-.2.4v.59c0 .33.32.57.64.48L11.5 21l2.86.82c.32.09.64-.15.64-.48v-.59c0-.16-.07-.31-.2-.4L13 19v-5.5l6.64 2.08c.68.21 1.36-.3 1.36-1z",
+    again: "M7 7h10v1.79c0 .45.54.67.85.35l2.79-2.79c.2-.2.2-.51 0-.71l-2.79-2.79c-.31-.31-.85-.09-.85.36V5H6c-.55 0-1 .45-1 1v4c0 .55.45 1 1 1s1-.45 1-1V7zm10 10H7v-1.79c0-.45-.54-.67-.85-.35l-2.79 2.79c-.2.2-.2.51 0 .71l2.79 2.79c.31.31.85.09.85-.36V19h11c.55 0 1-.45 1-1v-4c0-.55-.45-1-1-1s-1 .45-1 1v3z",
+    globe: "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"
   };
   const CHECK_CIRCLE = "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10s10-4.48 10-10S17.52 2 12 2zM9.29 16.29L5.7 12.7c-0.39-0.39-0.39-1.02 0-1.41c0.39-0.39 1.02-0.39 1.41 0L10 14.17l6.88-6.88c0.39-0.39 1.02-0.39 1.41 0c0.39 0.39 0.39 1.02 0 1.41l-7.59 7.59c-0.38 0.39-1.02 0.39-1.41 0z";
+  const EXCLAMATION = "M12 3c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2s2-.9 2-2V5c0-1.1-.9-2-2-2zM12 19m-2 0a2 2 0 1 0 4 0a2 2 0 1 0 -4 0z";
   const UNFOLD = "M12 5.83l2.46 2.46c0.39 0.39 1.02 0.39 1.41 0c0.39-0.39 0.39-1.02 0-1.41L12.7 3.7c-0.39-0.39-1.02-0.39-1.41 0L8.12 6.88c-0.39 0.39-0.39 1.02 0 1.41c0.39 0.39 1.02 0.39 1.41 0L12 5.83zM12 18.17l-2.46-2.46c-0.39-0.39-1.02-0.39-1.41 0c-0.39 0.39-0.39 1.02 0 1.41l3.17 3.18c0.39 0.39 1.02 0.39 1.41 0l3.17-3.17c0.39-0.39 0.39-1.02 0-1.41c-0.39-0.39-1.02-0.39-1.41 0L12 18.17z";
   const HISTORY = "M13.26 3C8.17 2.86 4 6.95 4 12L2.21 12c-0.45 0-0.67 0.54-0.35 0.85l2.79 2.8c0.2 0.2 0.51 0.2 0.71 0l2.79-2.8c0.31-0.31 0.09-0.85-0.36-0.85L6 12c0-3.9 3.18-7.05 7.1-7c3.72 0.05 6.85 3.18 6.9 6.9c0.05 3.91-3.1 7.1-7 7.1c-1.61 0-3.1-0.55-4.28-1.48c-0.4-0.31-0.96-0.28-1.32 0.08c-0.42 0.42-0.39 1.13 0.08 1.49C9 20.29 10.91 21 13 21c5.05 0 9.14-4.17 9-9.26c-0.13-4.69-4.05-8.61-8.74-8.74zM12.75 8c-0.41 0-0.75 0.34-0.75 0.75v3.68c0 0.35 0.19 0.68 0.49 0.86l3.12 1.85c0.36 0.21 0.82 0.09 1.03-0.26c0.21-0.36 0.09-0.82-0.26-1.03l-2.88-1.71v-3.4c0-0.4-0.34-0.74-0.75-0.74z";
   const CHEVRON = "M15.88 9.29L12 13.17L8.12 9.29c-0.39-0.39-1.02-0.39-1.41 0c-0.39 0.39-0.39 1.02 0 1.41l4.59 4.59c0.39 0.39 1.02 0.39 1.41 0l4.59-4.59c0.39-0.39 0.39-1.02 0-1.41c-0.39-0.38-1.03-0.39-1.42 0z";
@@ -3160,8 +3177,22 @@
   const TINY_IN_AN_HOUR = 250;
   const TINY_IN_A_DAY = 100;
 
-  /* The addresses of pictures that this page has had. */
+  /* In minutes. */
+  const DAY = 1440;
+
+  /* The addresses of pictures that this page has had, and what did not come. */
   const loaded = new Set();
+  const broken = new Set();
+  /* The photos that did not come when they were last asked for. */
+  const gone = new Set();
+  /* How often a conversation was opened. */
+  let view = 0;
+
+  /* For a conversation that is opened: a photo of the vault can be there again by now, or be another one. */
+  function openAgain() {
+    view += 1;
+    broken.clear();
+  }
   const MINUS = "M5 11h14c0.55 0 1 0.45 1 1s-0.45 1-1 1H5c-0.55 0-1-0.45-1-1s0.45-1 1-1z";
   const PLUS = "M11 5c0-0.55 0.45-1 1-1s1 0.45 1 1v6h6c0.55 0 1 0.45 1 1s-0.45 1-1 1h-6v6c0 0.55-0.45 1-1 1s-1-0.45-1-1v-6H5c-0.55 0-1-0.45-1-1s0.45-1 1-1h6V5z";
 
@@ -3231,11 +3262,87 @@
 
   const listOf = (raw) => (Array.isArray(raw) ? raw : []).filter((one) => one && typeof one === "object");
 
-  function readCover(raw) {
+  /* How far something has come. A state that is not known says nothing, and holds nothing up. */
+  function readTrack(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     return {
-      scene: oneOf(SCENES, raw.scene),
-      url: httpsUrl(raw.url),
-      alt: optional(raw.alt) || "",
+      into: optional(raw.into),
+      state: raw.state === "warn" ? "open" : oneOf(STOP_STATES, raw.state) || "open",
+      draft: raw.draft === true,
+      stops: listOf(raw.stops).filter((stop) => optional(stop.label)).map((stop) => ({
+        label: stop.label, value: optional(stop.value), state: oneOf(STOP_STATES, stop.state) || "plain"
+      }))
+    };
+  }
+
+  /* Minutes from the midnight that a row begins with, as shares of the width. What lies outside is not drawn,
+     and what goes on there is cut off. */
+  function readHours(raw) {
+    if (!raw || !isInt(raw.from) || !isInt(raw.to) || raw.to <= raw.from) return null;
+    const share = (minute) => (minute - raw.from) / (raw.to - raw.from);
+    const isWithin = (minute) => isInt(minute) && minute >= raw.from && minute <= raw.to;
+    const count = (value, least) => Math.min(99, isInt(value) ? Math.max(least, value) : least);
+    const readSpan = function (span) {
+      const lanes = count(span.lanes, 1);
+      return {
+        from: Math.max(0, share(span.from)),
+        to: Math.min(1, share(span.to)),
+        begins: span.from >= raw.from,
+        ends: span.to <= raw.to,
+        lane: Math.min(lanes - 1, count(span.lane, 0)),
+        lanes: lanes,
+        look: oneOf(LOOKS, span.look) || "solid",
+        title: optional(span.title),
+        open: span.open === true,
+        faint: span.faint === true
+      };
+    };
+    const rows = listOf(raw.rows).map((row) => ({
+      label: optional(row.label),
+      note: optional(row.note),
+      today: row.today === true,
+      aside: optional(row.aside),
+      spans: listOf(row.spans)
+        .filter((span) => isInt(span.from) && isInt(span.to) && span.to >= span.from && span.to > raw.from && span.from < raw.to)
+        .map(readSpan)
+    }));
+    const midnights = [];
+    if (raw.to - raw.from > 2 * DAY) {
+      for (let at = raw.from + DAY; at < raw.to && midnights.length < 60; at += DAY) midnights.push(share(at));
+    }
+    return {
+      now: isWithin(raw.now) ? share(raw.now) : null,
+      nowText: optional(raw.now_text),
+      ticks: listOf(raw.ticks).filter((tick) => isWithin(tick.at) && isText(tick.text))
+        .map((tick) => ({ at: share(tick.at), text: tick.text })),
+      midnights: midnights,
+      rows: rows,
+      panes: listOf(raw.panes)
+        .filter((pane) => isText(pane.title) && isInt(pane.first) && isInt(pane.last) &&
+          pane.first <= pane.last && pane.last >= 0 && pane.first < rows.length)
+        .map((pane) => ({
+          first: Math.max(0, pane.first),
+          last: Math.min(rows.length - 1, pane.last),
+          title: pane.title,
+          look: oneOf(LOOKS, pane.look) || "solid",
+          begins: pane.begins !== false,
+          ends: pane.ends !== false
+        }))
+    };
+  }
+
+  function readCover(raw) {
+    const track = readTrack(raw.track);
+    const hours = track ? null : readHours(raw.hours);
+    const isDrawn = Boolean(track || hours);
+    return {
+      // A track or the hours stand where the picture would.
+      scene: isDrawn ? null : oneOf(SCENES, raw.scene),
+      url: isDrawn ? null : httpsUrl(raw.url),
+      stored: !isDrawn && raw.stored === true,
+      track: track,
+      hours: hours,
+     alt: optional(raw.alt) || "",
       over: optional(raw.over),
       overNote: optional(raw.over_note),
       figure: optional(raw.figure),
@@ -3266,8 +3373,50 @@
       ? { of: optional(raw.of), amounts: raw.amounts, units: allTexts(raw.units) ? raw.units : [] }
       : null;
 
+  /* The buttons of an agenda are elements like all others, so they are its children. */
+  function readAgenda(n) {
+    const inner = [];
+    const entries = listOf(n.entries).filter((entry) => isText(entry.title)).map((entry) => ({
+      when: optional(entry.when),
+      whenNote: optional(entry.when_note),
+      look: oneOf(LOOKS, entry.look) || "solid",
+      isBeside: isInt(entry.lane) && entry.lane > 0,
+      faint: entry.faint === true,
+      journey: entry.journey === true,
+      title: entry.title,
+      subtitle: optional(entry.subtitle),
+      notes: listOf(entry.notes).filter((note) => isText(note.text)).map((note) => ({
+        text: note.text, icon: known(ICONS, note.icon), tone: oneOf(TONES, note.tone)
+      })),
+      url: httpsUrl(entry.url),
+      button: entry.button && entry.button.type === "button" ? inner.push(entry.button) - 1 : null
+    }));
+    return entries.length > 0 && { entries: entries, inner: inner };
+  }
+
+  function readPeople(n) {
+    const groups = listOf(n.groups).filter((group) => isText(group.label)).map((group) => ({
+      label: group.label,
+      answer: oneOf(ANSWERS, group.answer) || "open",
+      people: listOf(group.people).filter((person) => isText(person.name)).map((person) => ({
+        name: person.name, initials: optional(person.initials) || "", note: optional(person.note)
+      })),
+      more: optional(group.more)
+    }));
+    return groups.length > 0 && { groups: groups };
+  }
+
+  /* One of several contents, by the row of the hours above that is chosen. */
+  function readPages(n) {
+    const pages = listOf(n.pages);
+    return pages.length > 0 && {
+      current: isInt(n.current) && n.current >= 0 && n.current < pages.length ? n.current : 0,
+      inner: pages.map((page) => ({ type: "page", children: page.children }))
+    };
+  }
+
   /* What each element has besides its children, or null if it lacks what it needs. Its children
-     are then drawn as if the element were unknown. */
+     are then drawn as if the element were unknown. `inner` is what is read as its children instead. */
   const READERS = {
     section: (n) => ({ title: optional(n.title) }),
     row: () => ({}),
@@ -3279,8 +3428,13 @@
       amountLabel: optional(n.amount_label),
       extraLabel: optional(n.extra_label),
       current: isInt(n.current) ? n.current : null,
+      per: oneOf(["day", "hour"], n.per),
       points: listOf(n.points).map(readPoint)
     },
+    agenda: readAgenda,
+    people: readPeople,
+    pages: readPages,
+    page: () => ({}),
     item: (n) => isText(n.title) && {
       title: n.title,
       subtitle: optional(n.subtitle),
@@ -3359,10 +3513,10 @@
       action: readAction(n.action)
     }
   };
-  /* The children of the last three say the same for a page that does not know them. */
+  /* The children of the last four say the same for a page that does not know them. */
   const LEAVES = [
     "text", "badge", "code", "diff", "progress", "image", "divider", "count", "button", "toggle",
-    "slider", "option", "field", "cover", "course", "stepper"
+    "slider", "option", "field", "cover", "course", "stepper", "people"
   ];
 
   function readNodes(raw, depth, card) {
@@ -3378,8 +3532,9 @@
       const type = known(READERS, value.type);
       const fields = type ? READERS[type](value) : null;
       const node = Object.assign({ type: fields ? type : "unknown" }, fields || {});
-      node.children =
-        fields && LEAVES.indexOf(type) !== -1 ? [] : readNodes(value.children, depth + 1, card);
+      const inner = node.inner || value.children;
+      delete node.inner;
+      node.children = fields && LEAVES.indexOf(type) !== -1 ? [] : readNodes(inner, depth + 1, card);
       nodes.push(node);
     }
     return nodes;
@@ -3468,6 +3623,8 @@
     send: null,
     /* What to load for a card's image. */
     imageUrl: (url) => url,
+    /* ({turnId, widgetId, rev}): where the page gets the picture of a card that the daemon has in the vault. */
+    storedUrl: () => null,
     /* The picture of a scene, beside this file. */
     sceneUrl: (name) => "scenes/" + name + ".webp"
   };
@@ -3593,12 +3750,12 @@
 
   const states = new Map();
 
-  /* `point` is the point of a course that was chosen,
-     `told` is what a message has said about an input, `left` what a person did not want to say, and
+  /* `point` is the point of a course that was chosen, `day` the row of the hours,
+     `came` is when its track was first seen, `told` is what a message has said about an input, `left` what a person did not want to say, and
      `worked` what the last action of an input that was done has set. */
   function stateFor(turnId, widgetId) {
     const fresh = () => ({
-      touched: new Map(), open: new Map(), told: new Map(), left: new Map(), worked: new Map(), point: null
+      touched: new Map(), open: new Map(), told: new Map(), left: new Map(), worked: new Map(), point: null, day: null, came: null
     });
     if (!turnId || !widgetId) return fresh();
     const key = turnId + "\n" + widgetId;
@@ -3823,6 +3980,305 @@
 
   const degrees = (value) => String(value).replace("-", "\u2212") + "\u00b0";
 
+  /* A round shape with nine soft corners, around 0 0. */
+  function cookie(radius) {
+    const points = Array.from({ length: 126 }, function (_, i) {
+      const turn = (i / 126) * 2 * Math.PI;
+      const far = radius * (1 + 0.055 * Math.cos(9 * turn));
+      return (far * Math.sin(turn)).toFixed(2) + " " + (-far * Math.cos(turn)).toFixed(2);
+    });
+    return "M" + points.join("L") + "Z";
+  }
+
+  /* What stands on the line of a track: a stop, or the larger end of it. */
+  function trackMark(state, isEnd) {
+    const shape = (className, radius) => isEnd
+      ? drawing("path", { class: className, d: cookie(radius) })
+      : drawing("circle", { class: className, r: String(radius) });
+    const parts = [];
+    if (state === "done" || state === "warn" || state === "bad") {
+      parts.push(shape("hc-way-disc", isEnd ? 14 : 11));
+      const size = isEnd ? 0.8 : 0.66;
+      parts.push(drawing("path", {
+        class: "hc-way-sign", d: { done: ICONS.check, warn: EXCLAMATION, bad: CLOSE }[state], transform: "scale(" + size + ") translate(-12 -12)"
+      }));
+    } else if (state === "plain" && !isEnd) {
+      parts.push(shape("hc-way-dot", 5));
+    } else {
+      parts.push(shape("hc-way-ring", isEnd ? 12.75 : 9.75));
+      if (state === "now") parts.push(drawing("circle", { class: "hc-way-dot", r: isEnd ? "5.5" : "4.5" }));
+    }
+    const half = isEnd ? 20 : 12;
+    return drawing("svg", {
+      class: "hc-way-mark", viewBox: [-half, -half, 2 * half, 2 * half].join(" "), "data-state": state
+    }, parts);
+  }
+
+  /* The way of a branch: a line that leaves another one, passes its stops and comes back. It is drawn as far as
+     it has come, and only hinted at behind the first stop that holds it up. It goes to the right if all words
+     have room below their stops, else down with the words beside them, and that is up to the stylesheet.
+     `since` is for how many milliseconds it has been there, or null if it is not to come in. */
+  function drawTrack(track, since) {
+    const { stops } = track;
+    const root = el("div", "hc-way");
+    if (track.draft) root.dataset.draft = "";
+    const widest = Math.max(0, ...stops.map((stop) => Math.max(inText(stop.label, 13), inText(stop.value || "", 14) * 1.05)));
+    // Between the first and the last stop. The words of one alone also have the room beside it.
+    const needs = widest > 170 ? 9999 : stops.length > 1 ? (stops.length - 1) * (widest + 10) : 0;
+    root.style.setProperty("--needs", String(Math.ceil(needs)));
+
+    const said = stops.map((stop) =>
+      (stop.state === "bad" || stop.state === "warn" ? (COPY[stop.state] || "") + ": " : "") + stop.label + (stop.value ? " " + stop.value : ""));
+    root.appendChild(words("p", "hc-spoken", said.concat(track.into || []).join(", ")));
+
+    const way = root.appendChild(el("div", "hc-way-lane"));
+    way.setAttribute("aria-hidden", "true");
+    let order = 0;
+    const pops = function (mark) {
+      mark.style.setProperty("--at", String(order * 70 - (since || 0)));
+      order += 1;
+      return mark;
+    };
+    if (since !== null) {
+      root.dataset.comes = "";
+      way.style.setProperty("--at", String(-since));
+    }
+
+    const holds = stops.findIndex((stop) => !["plain", "done", "warn"].includes(stop.state));
+    const isThrough = holds === -1 && (track.state === "done" || track.state === "now");
+    const last = holds === -1 ? stops.length - 1 : holds;
+    const kind = (isPassed) => (!isPassed ? "ahead" : track.draft ? "draft" : "passed");
+    /* Dots and dashes are counted from where two pieces meet, so that they go on evenly there. */
+    const line = function (isPassed, isFromEnd) {
+      const box = el("span", "hc-way-line");
+      box.appendChild(drawing("svg", { "data-kind": kind(isPassed) }, [
+        ...[["across", "x", "y"], ["down", "y", "x"]].map(([to, along, beside]) => drawing("line", {
+          "data-to": to, [beside + "1"]: "50%", [beside + "2"]: "50%",
+          [along + "1"]: isFromEnd ? "100%" : "0", [along + "2"]: isFromEnd ? "0" : "100%"
+        }))
+      ]));
+      return box;
+    };
+    const bends = (isPassed, isBack) => [
+      ["across", 56, 40, isBack ? "M0 40C25 40 31 0 56 0" : "M0 0C25 0 31 40 56 40", isPassed ? 75 : 72],
+      ["down", 34, 48, isBack ? "M34 0C34 22 0 26 0 48" : "M0 0C0 22 34 26 34 48", isPassed ? 60 : 64]
+    ].map(([to, width, height, d, length]) => drawing("svg", {
+      class: "hc-way-bend", viewBox: "0 0 " + width + " " + height, preserveAspectRatio: "none", "data-to": to, "data-kind": kind(isPassed), "data-back": String(isBack)
+    }, [drawing("path", { d: d, pathLength: String(length) })]));
+    const add = (parent, nodes) => { for (const node of nodes) parent.appendChild(node); };
+
+    way.appendChild(el("span", "hc-way-base"));
+    add(way, bends(true, false));
+    stops.forEach(function (stop, i) {
+      const place = way.appendChild(el("div", "hc-way-stop"));
+      place.dataset.state = stop.state;
+      if (stops.length > 1 && i === 0) place.dataset.place = "first";
+      if (stops.length > 1 && i === stops.length - 1) place.dataset.place = "last";
+      const at = el("div", "hc-way-at");
+      at.appendChild(pops(trackMark(stop.state, false)));
+      const says = at.appendChild(el("div", "hc-way-words"));
+      says.appendChild(words("span", "hc-way-label", stop.label));
+      if (stop.value) says.appendChild(words("span", "hc-way-value", stop.value));
+      add(place, [line(isThrough || i <= last, false), at, line(isThrough || i < last, true)]);
+    });
+    if (stops.length === 0) {
+      const place = way.appendChild(el("div", "hc-way-stop"));
+      place.dataset.place = "none";
+      add(place, [line(true, false), line(isThrough, true)]);
+    }
+    add(way, bends(isThrough, true));
+    const end = way.appendChild(el("div", "hc-way-end"));
+    end.appendChild(pops(trackMark(track.state, true)));
+    if (track.into) end.appendChild(words("span", "hc-way-into", track.into));
+    const after = way.appendChild(el("span", "hc-way-base"));
+    after.dataset.after = track.state === "done" ? "passed" : "";
+    return root;
+  }
+
+  /* Time from left to right, and what is planned as long as it takes. One row is a day, several are a week. How
+     wide it is only the stylesheet knows, so what depends on that is handed over as numbers: where each thing is
+     as a share of the width, and for words how much room there is and how much they need. */
+  const isEmptyDay = (hours) =>
+    hours.rows.length === 0 || (hours.rows.length === 1 && hours.rows[0].spans.length + hours.panes.length === 0);
+
+  function drawHours(hours) {
+    const { rows, panes } = hours;
+    const isWeek = rows.length > 1;
+    const root = el("div", "hc-hours");
+    if (isWeek) root.dataset.week = "";
+    const set = function (node, numbers) {
+      for (const name of Object.keys(numbers)) node.style.setProperty("--" + name, String(Math.round(numbers[name] * 1e4) / 1e4));
+      return node;
+    };
+    set(root, {
+      rows: rows.length,
+      names: isWeek ? Math.max(0, ...rows.map((row) => inText(row.label || "", 14))) + 8 : 0,
+      notes: isWeek ? Math.max(0, ...rows.map((row) => inText(row.note || "", 14))) + 12 : 0
+    });
+    const box = root.appendChild(el("div", "hc-hours-rows"));
+    box.setAttribute("aria-hidden", "true");
+    const put = (parent, className, numbers) => parent.appendChild(set(el("span", className), numbers));
+
+    /* What takes whole days lies behind all others, and one of them in another is that much smaller. */
+    const level = (pane) => panes.slice(0, panes.indexOf(pane)).filter((other) => other.first <= pane.last && pane.first <= other.last).length;
+    const back = box.appendChild(el("div", "hc-hours-track"));
+    for (const pane of panes) {
+      const shown = put(back, "hc-hours-pane", { first: pane.first, count: pane.last - pane.first + 1, level: Math.min(4, level(pane)) });
+      shown.dataset.look = pane.look;
+      if (!pane.begins) shown.dataset.before = "";
+      if (!pane.ends) shown.dataset.after = "";
+    }
+    // Each says its name in the first of its rows that has room also on a narrow card, or else in the one with the most.
+    const named = new Map();
+    for (const pane of panes) {
+      const need = inText(pane.title, 14) + 20;
+      const free = rows.map((row, i) => (i < pane.first || i > pane.last || named.has(i) ? -1 : Math.min(1, ...row.spans.map((span) => span.from))));
+      const fits = free.findIndex((share) => share * 220 >= need);
+      const at = fits === -1 ? free.indexOf(Math.max(...free)) : fits;
+      if (free[at] > 0) named.set(at, { pane: pane, need: need + 6 * Math.min(4, level(pane)), room: free[at] });
+    }
+
+    rows.forEach(function (row, i) {
+      const line = box.appendChild(el("div", "hc-hours-row"));
+      if (row.today) line.dataset.today = "";
+      if (isWeek) {
+        line.appendChild(words("span", "hc-hours-name", row.label || ""));
+        line.appendChild(words("span", "hc-hours-note", row.note || ""));
+      }
+      const track = line.appendChild(el("div", "hc-hours-track"));
+      const now = hours.now !== null && (!isWeek || row.today) ? hours.now : null;
+      for (const span of row.spans) {
+        if (span.look === "free") continue;
+        const shown = put(track, "hc-hours-span", { from: span.from, to: span.to, lane: span.lane, lanes: span.lanes });
+        shown.dataset.look = span.look;
+        if (span.faint) shown.dataset.faint = "";
+        if (span.open) shown.dataset.open = "";
+        if (!span.begins) shown.dataset.before = "";
+        if (!span.ends || span.open) shown.dataset.after = "";
+      }
+      titlesOf(row, named.get(i), now).forEach(function (title) {
+        const shown = put(track, "hc-hours-title", title.numbers);
+        shown.dataset.at = title.at;
+        // Most have a twin that is not seen, and a search in the page is not to find that.
+        shown.dataset.text = title.text;
+      });
+      if (now !== null) put(track, "hc-hours-now", { from: now });
+    });
+
+    /* As on a map, only where there is room: to the right of an entry, else to the left of it. `gap` is the room
+       as a share of the width, `need` what the words take. `lead` are words that stand in the same gap and come
+       first, and `own` is the place of the same words that they would rather have. */
+    function titlesOf(row, pane, now) {
+      const titles = [];
+      // A lane that is less high than its words cannot keep them for itself.
+      const laneOf = (span) => (span.lanes > 1 && !isWeek && span.lanes <= 3 ? span.lane : null);
+      const things = row.spans.filter((span) => span.look !== "free").map((span) => ({ from: span.from, to: span.to, lane: laneOf(span), span: span }));
+      if (now !== null) things.push({ from: now, to: now, lane: null });
+      const none = { gap: 0, need: 0 };
+      const paneLead = pane ? { gap: pane.room, need: pane.need } : none;
+      if (pane) titles.push({ at: "pane", text: pane.pane.title, numbers: { gap: pane.room, need: pane.need, level: Math.min(4, level(pane.pane)) } });
+
+      const taken = new Set();
+      const rights = new Map();
+      const titled = things.filter((thing) => thing.span && thing.span.title);
+      const inWay = (thing) => things.filter((other) => other !== thing && (thing.lane === null || other.lane === null || other.lane === thing.lane));
+      for (const thing of titled) {
+        const to = Math.min(1, ...inWay(thing).filter((other) => other.to > thing.to || other.from > thing.to).map((other) => other.from));
+        const place = [thing.lane, thing.to].join();
+        const gap = taken.has(place) ? 0 : Math.max(0, to - thing.to);
+        taken.add(place);
+        rights.set(thing, { gap: gap, need: inText(thing.span.title, 13) + 14 });
+      }
+      for (const thing of titled) {
+        const right = rights.get(thing);
+        const before = inWay(thing).filter((other) => other.from < thing.from);
+        const from = Math.max(0, ...before.map((other) => other.to));
+        const last = before.find((other) => other.to === from && rights.has(other));
+        const lead = last ? rights.get(last) : from === 0 ? paneLead : none;
+        const numbers = { lane: thing.span.lane, lanes: thing.span.lanes };
+        titles.push({ at: "right", text: thing.span.title, numbers: Object.assign({ from: thing.to }, numbers, right) });
+        titles.push({ at: "left", text: thing.span.title, numbers: Object.assign({
+          to: thing.from, gap: Math.max(0, thing.from - from), need: right.need,
+          "lead-gap": lead.gap, "lead-need": lead.need, "own-gap": right.gap, "own-need": right.need
+        }, numbers) });
+      }
+      for (const span of row.spans) {
+        if (span.look !== "free" || !span.title) continue;
+        titles.push({ at: "free", text: span.title, numbers: { from: (span.from + span.to) / 2, gap: span.to - span.from, need: inText(span.title, 13) + 10 } });
+      }
+      if (row.aside) {
+        const need = inText(row.aside, 13) + 12;
+        const [end, start] = [Math.max(0, ...things.map((thing) => thing.to)), Math.min(1, ...things.map((thing) => thing.from))];
+        const last = titled.find((thing) => thing.to === end);
+        const lead = last ? rights.get(last) : things.length === 0 ? paneLead : none;
+        const right = { gap: 1 - end, need: need, "lead-gap": lead.gap, "lead-need": lead.need };
+        titles.push({ at: "end", text: row.aside, numbers: right });
+        if (!pane && things.length > 0) {
+          titles.push({ at: "start", text: row.aside, numbers: { gap: start, need: need, "own-gap": right.gap, "own-need": need + (lead.gap > 0 ? lead.need : 0) } });
+        }
+      }
+      return titles;
+    }
+
+    const line = root.appendChild(el("div", "hc-hours-ticks"));
+    line.setAttribute("aria-hidden", "true");
+    const scale = line.appendChild(el("div", "hc-hours-track"));
+    const { ticks } = hours;
+    const [each, least] = [ticks.length > 1 ? ticks[1].at - ticks[0].at : 1, ticks.some((tick) => tick.text.length > 3) ? 48 : 25];
+    const isTold = hours.now !== null && hours.nowText !== null && !isWeek;
+    for (const at of hours.midnights) put(scale, "hc-hours-midnight", { from: at });
+    ticks.forEach(function (tick, i) {
+      const shown = put(scale, "hc-hours-tick", {
+        from: tick.at, gap: each * (i % 4 === 0 ? 99 : i % 2 === 0 ? 2 : 1), need: least,
+        near: isTold ? Math.abs(tick.at - hours.now) : 99
+      });
+      shown.textContent = tick.text;
+    });
+    if (isTold) {
+      const shown = put(scale, "hc-hours-tick", { from: hours.now, gap: 99, need: 0, near: 99 });
+      shown.dataset.now = "";
+      shown.textContent = hours.nowText;
+    }
+    return root;
+  }
+
+  /* One stop for the tab key, and arrows from one to the next. `picks()` are those that can be pressed. */
+  function moveWithArrows(button, picks, back, on) {
+    button.addEventListener("keydown", function (ev) {
+      const all = picks();
+      const at = all.indexOf(button);
+      const to = { [back]: at - 1, [on]: at + 1, Home: 0, End: all.length - 1 }[ev.key];
+      if (to === undefined || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+      ev.preventDefault();
+      all[Math.min(all.length - 1, Math.max(0, to))].focus();
+    });
+    button.addEventListener("focus", function () {
+      for (const other of picks()) other.tabIndex = other === button ? 0 : -1;
+    });
+  }
+
+  /* Who comes. Who did not answer is only a line. */
+  function drawPeople(node) {
+    const root = el("div", "hc-people");
+    for (const group of node.groups) {
+      const part = root.appendChild(el("div", "hc-people-group"));
+      part.dataset.answer = group.answer;
+      const label = part.appendChild(words("p", "hc-people-label", group.label));
+      label.id = newId();
+      const list = part.appendChild(el("ul", "hc-people-list"));
+      list.setAttribute("aria-labelledby", label.id);
+      for (const person of group.people) {
+        const line = list.appendChild(el("li", "hc-person"));
+        line.appendChild(el("span", "hc-person-mark", person.initials)).setAttribute("aria-hidden", "true");
+        const says = line.appendChild(el("span", "hc-person-words"));
+        says.appendChild(words("span", "", person.name));
+        if (person.note) says.appendChild(words("span", "hc-person-note", person.note));
+      }
+      if (group.more) list.appendChild(words("li", "hc-people-more", group.more));
+    }
+    return root;
+  }
+
   const spokenTone = (tone) => el("span", "hc-spoken", (COPY[tone] || "") + ": ");
 
   /* The icon of a tone, with its word for who cannot see it. An accent only stands out. */
@@ -3843,6 +4299,10 @@
 
   /* Those that follow each other share one outline. */
   const isRow = (node) => ["item", "toggle", "slider", "choice", "disclosure"].includes(node.type);
+
+  /* About as wide as a usual sans-serif is, in sp. A font that is wider breaks a line, and nothing is cut. */
+  const inText = (text, size) => size * Array.from(text)
+    .reduce((sum, char) => sum + (/[\sfijlrtI:.,'/()|-]/.test(char) ? 0.33 : /[mwMW%]/.test(char) ? 0.86 : 0.6), 0);
 
   /* How much room words take, in sp and on the safe side: a card is drawn before it is in the page,
      and the stylesheet compares this with the width there is. */
@@ -3943,6 +4403,7 @@
     const first = card.children[0];
     const courses = [];
     walk(card.children, (node) => { if (node.type === "course") courses.push(node); });
+    const pages = card.children.find((node) => node.type === "pages") || null;
     // What the head of the card shows, and what marks the point it is about in each course.
     let head = null;
     const marks = [];
@@ -4085,21 +4546,29 @@
       (!button.action && locked) || (superseded && !(button.action && button.action.type === "url"));
 
     /* The one button with the most weight. One in a row is about that row, not about the card. */
-    const filled = (function first(nodes) {
+    function heaviest(nodes) {
       for (const node of nodes) {
-        const found = isRow(node) ? null
+        const found = isRow(node) || node.type === "agenda" || node.type === "pages" ? null
           : node.type === "button" ? (node.tone === "accent" && node.action ? node : null)
-          : first(node.children);
+          : heaviest(node.children);
         if (found) return found;
       }
       return null;
-    })(card.children);
+    }
+    const filled = heaviest(card.children);
+    // Without one, that of the page that is being drawn.
+    let filledHere = null;
 
-    /* What stands at the end of a row, or below its words where it is too long for that. */
-    function metaOf(text) {
+    /* What stands at the end of a row beside `title`, or below its words where it is too long for that, or leaves
+       too little for a word of the title that cannot be broken. */
+    function metaOf(text, title) {
       const meta = words("span", "hc-item-meta", text);
-      const fits = [11, 15, 24].findIndex((most) => text.length <= most);
-      meta.dataset.fits = ["always", "phone", "wide", "never"][fits === -1 ? 3 : fits];
+      const longest = Math.max(...title.split(/\s+|(?<=-)/).map((word) => inText(word, 16)));
+      // With the edges of the card and of the row, an icon and the space between.
+      const need = 116 + longest + inText(text, 14);
+      const fits = [["always", 11, 220], ["large", 11, 300], ["phone", 15, 360], ["narrow", 15, 450], ["wide", 24, 600]]
+        .find(([, most, room]) => text.length <= most && need <= room);
+      meta.dataset.fits = fits ? fits[0] : "never";
       return meta;
     }
 
@@ -4107,7 +4576,7 @@
     function valueRow(row, node, text) {
       const head = el("div", "hc-item-head");
       head.appendChild(words("span", "hc-item-title", node.label));
-      const value = metaOf(text);
+      const value = metaOf(text, node.label);
       value.className += " hc-value";
       value.dataset.control = node.name;
       head.appendChild(value);
@@ -4219,7 +4688,7 @@
       }
       head.appendChild(title);
       if (node.subtitle) head.appendChild(words("span", "hc-item-sub", node.subtitle));
-      if (node.meta && !node.portion) head.appendChild(metaOf(node.meta));
+      if (node.meta && !node.portion) head.appendChild(metaOf(node.meta, node.title));
       if (facts) head.appendChild(facts);
       // The box took the place of what shows the tone, or the icon of the row that of a warning, which has the color
       // of an accent. And no badge says it.
@@ -4246,21 +4715,29 @@
       }
     }
 
-    /* `isAside` for all but the first button of a row. */
-    function drawButton(node, isAside) {
+    /* `isAside` for all but the first button of a row. `isSmall` for one of many: its icon alone, as the word would
+       stand in each row. */
+    function drawButton(node, isAside, isSmall) {
       const isLink = Boolean(node.action) && node.action.type === "url";
-      const button = isLink ? link("hc-btn", node.action.url) : el("button", "hc-btn");
+      const className = isSmall ? "hc-icon-btn" : "hc-btn";
+      const button = isLink ? link(className, node.action.url) : el("button", className);
       button.dataset.control = node.name;
-      const isText = node !== filled && (isLink || isAside);
-      button.dataset.look = node === filled ? "filled" : isText ? "text" : "tonal";
+      const isFilled = node === filled || node === filledHere;
+      button.dataset.look = isFilled ? "filled" : isLink || isAside ? "text" : "tonal";
       if (node.tone === "bad") button.dataset.tone = "bad";
-      // Words alone are how a link looks in a card.
-      addToneAndIcon(button, isText && isLink ? Object.assign({}, node, { icon: null }) : node);
-      button.appendChild(words("span", "hc-btn-label", node.label));
+      if (isSmall) {
+        button.appendChild(icon(ICONS[node.icon] || OPEN));
+        button.setAttribute("aria-label", node.label);
+        button.title = node.label;
+      } else {
+        // Words alone are how a link looks in a card.
+        addToneAndIcon(button, isText && isLink ? Object.assign({}, node, { icon: null }) : node);
+        button.appendChild(words("span", "hc-btn-label", node.label));
+      }
       if (isLink) return button;
       button.type = "button";
       // What it will ask, before it is asked.
-      if (node.action && node.action.text) button.title = node.action.text;
+      if (!isSmall && node.action && node.action.text) button.title = node.action.text;
       if (!usable(node.action)) {
         button.disabled = true;
         if (node.action && !locked) button.dataset.unsupported = "";
@@ -4670,12 +5147,8 @@
       const top = root.appendChild(el("div", "hc-cover-top"));
       const picture = top.appendChild(el("div", "hc-cover-picture"));
       const says = top.appendChild(el("div", "hc-cover-words"));
-      says.setAttribute("aria-live", "polite");
       const row = root.appendChild(el("div", "hc-cover-figures"));
       const figures = row.appendChild(el("dl", "hc-figures"));
-      // About as wide as a usual sans-serif is. A font that is wider breaks a line, and nothing is cut.
-      const inText = (text, size) => size * Array.from(text)
-        .reduce((sum, char) => sum + (/[\sfijlrtI:.,'/()|-]/.test(char) ? 0.33 : /[mwMW%]/.test(char) ? 0.86 : 0.6), 0);
       const width = ({ label, value, unit }) =>
         Math.ceil(Math.max(inText(label, 13), inText(value, 17) + (unit ? inText("\u00a0" + unit, 13) : 0)));
       /* How `count` figures stand, so that none is alone in a line: all in one or in lines of three, else two
@@ -4694,7 +5167,13 @@
           ["--need-of-two", count > 2 && count % 2 === 0 ? need : 9999]
         ]) parent.style.setProperty(name, String(value));
       }
-      const broken = new Set();
+      /* A track draws itself once. A card that is drawn again meanwhile goes on where that was. */
+      function cameSince() {
+        if (!turnId || !widgetId) return null;
+        if (state.came === null) state.came = Date.now();
+        const since = Date.now() - state.came;
+        return since < 1500 ? since : null;
+      }
       let now = null;
       // The picture that is seen, and those for what is said now: a scene, then the photo that it stands in for.
       let front = null;
@@ -4704,13 +5183,14 @@
       const isPhoto = (img) => img.dataset.scene === undefined;
 
       function layOut() {
-        const photo = wanted.find(isPhoto);
-        const isThere = Boolean(photo) && (wanted.length > 1 || front === photo);
-        const look = isThere ? "photo" : wanted.some((img) => !isPhoto(img)) ? "scene" : "none";
+        // A photo has its room from the beginning, so that nothing moves when it comes. One that did not come the
+        // last time will hardly come now, and would only give its room and take it away.
+        const hasRoom = (img) => isPhoto(img) && !(waits(img) && gone.has(img.hcPhoto));
+        const look = wanted.some(hasRoom) ? "photo" : wanted.some((img) => !isPhoto(img)) ? "scene" : "none";
         if (top.dataset.picture === look) return;
         const change = () => { top.dataset.picture = look; };
-        const card = root.isConnected && root.closest(".hc-card");
-        if (card) keepScroll(change, card, () => card);
+        // If it is otherwise, the words below do not move for somebody who has scrolled past the picture.
+        if (root.isConnected) keepScroll(change, root, () => root, (old) => old.top < 0);
         else change();
       }
 
@@ -4735,24 +5215,34 @@
         setTimeout(() => before.forEach((other) => other.remove()), 400);
       }
 
+      function photoOf(cover) {
+        const address = cover.url ? host.imageUrl(cover.url)
+          : cover.stored ? host.storedUrl({ turnId: turnId, widgetId: widgetId, rev: optional(widget.rev), view: view }) : null;
+        return address && !broken.has(address) ? address : null;
+      }
+
       function newPicture(address, scene, cover) {
         const img = el("img");
         img.hcAddress = address;
+        img.hcPhoto = scene ? null : cover.url || [turnId, widgetId, widget.rev].join("\n");
         img.alt = scene ? "" : cover.alt;
         img.decoding = "async";
         img.referrerPolicy = "no-referrer";
         if (scene) img.dataset.scene = scene;
+        else if (!cover.url) img.dataset.stored = "";
         img.dataset.waits = "";
         // What was here before is in the cache, and is not to come softly each time a card is drawn again.
         if (!front && !loaded.has(address)) img.loading = "lazy";
         img.addEventListener("error", function () {
-          broken.add(scene || cover.url);
+          broken.add(scene || address);
+          if (!scene) gone.add(img.hcPhoto);
           img.remove();
           if (front === img) front = null;
           if (wanted.includes(img)) showPicture(now);
         });
         img.addEventListener("load", function () {
           loaded.add(address);
+          gone.delete(img.hcPhoto);
           if (!wanted.includes(img)) return;
           if (waits(img)) img.decode ? img.decode().then(() => arrive(img), () => arrive(img)) : arrive(img);
           else if (front === img && !light.firstChild) giveLight(img, false);
@@ -4762,7 +5252,7 @@
       }
 
       function showPicture(cover) {
-        const photo = (cover.url && !broken.has(cover.url) && host.imageUrl(cover.url)) || null;
+        const photo = photoOf(cover);
         const scene = (cover.scene && !broken.has(cover.scene) && host.sceneUrl(cover.scene)) || null;
         const isFirst = !front;
         const isReady = (img) => img.complete === true && img.naturalWidth > 0;
@@ -4809,22 +5299,43 @@
         ]);
         const title = part("h3", "hc-cover-title", "title");
         if (title && cover.figure === null) {
-          // As large as its longest word allows.
+          // As large as its longest word allows. Above a track it is a state, rather in one line, and
+          // for that line all letters count, not only those of the longest word.
+          title.style.setProperty("--lines", cover.track ? "0.86" : "2");
           const longest = Math.max(...cover.title.split(/[\s-]+/).map((word) => word.length));
-          title.style.setProperty("--word", String(longest + 1)); // Short words can be all wide letters.
-          title.style.setProperty("--chars", String(cover.title.length));
+          const isReforma = !NOT_IN_REFORMA.test(cover.title.normalize("NFC"));
+          if (!isReforma) title.dataset.sans = "";
+          const wide = isReforma ? 1 : 1.2;
+          title.style.setProperty("--word", String((longest + 1) * wide)); // Short words can be all wide letters.
+          title.style.setProperty("--chars", String(cover.title.length * wide));
         }
         const main = el("div", "hc-cover-main");
         const figure = part("div", "hc-cover-figure", "figure");
         if (figure) {
-          // The signs are made for text, and too large and too thin beside a number of this size.
+          // The signs are made for text: too large and too thin beside a number of this size, or too low.
           const [, minus, digits, sign] = /^([-\u2212]?)(.*?)(\u00b0?)$/s.exec(cover.figure);
-          figure.replaceChildren(...[["minus", minus && "\u2212"], ["digits", digits], ["sign", sign]]
+          const between = { ":": "colon", "\u2013": "dash" };
+          const parts = [["minus", minus && "\u2212"]]
+            .concat(digits.split(/([:\u2013])/).map((text) => [between[text] || "digits", text]), [["sign", sign]]);
+          figure.replaceChildren(...parts
             .filter(([, text]) => text).map(([name, text]) => el("span", "hc-cover-" + name, text)));
-          main.dataset.figure = "";
+          // In parts of its size: a degree is seldom long, a time or some days are.
+          const widths = { "1": 0.35, ":": 0.25, "\u2013": 0.6, "\u00b0": 0.24 };
+          const wide = Array.from(digits + sign).reduce((sum, char) => sum + (widths[char] || 0.65), minus ? 0.42 : 0);
+          figure.style.setProperty("--wide", String(Math.round(wide * 100) / 100));
+          main.dataset.figure = cover.hours ? "hours" : "";
+        }
+        if (title && cover.hours) {
+          // Beside the number only if no word of it would be broken there.
+          title.style.setProperty("--word", String(Math.ceil(Math.max(...cover.title.split(/\s+|(?<=-)/).map((word) => inText(word, 19))))));
         }
         fill(main, [figure, fill(el("div", "hc-cover-says"), [title, part("p", "hc-cover-note", "note")])]);
-        return [over, main.firstChild ? main : null].filter(Boolean);
+        // The words of somebody else, who can have written many.
+        if (cover.track && cover.over) over.firstChild.title = cover.over;
+        const track = cover.track && drawTrack(cover.track, was ? null : cameSince());
+        const hours = cover.hours && !isEmptyDay(cover.hours) ? drawHours(cover.hours) : null;
+        if (hours && cover.hours.rows.length > 1) hours.insertBefore(drawDays(cover.hours, hours.querySelectorAll(".hc-hours-row")), hours.firstChild);
+        return [over, main.firstChild ? main : null, track, hours].filter(Boolean);
       }
 
       function figuresOf(cover, was) {
@@ -4844,6 +5355,7 @@
       function show(cover) {
         const was = now;
         now = cover;
+        top.toggleAttribute("data-area", Boolean(cover.track || cover.hours));
         showPicture(cover);
         says.replaceChildren(...wordsOf(cover, was));
         setUpFigures(figures, cover.figures.length);
@@ -4871,13 +5383,176 @@
       }
       const distinct = (keyOfOne) => [...new Map(all.map((cover) => [JSON.stringify(keyOfOne(cover)), cover])).values()];
       if (all.length > 1) {
-        top.dataset.many = "";
-        for (const cover of distinct((c) => [c.over, c.overNote, c.figure, c.title, c.note])) reserve(top, "hc-cover-words", wordsOf(cover, null));
+        says.setAttribute("aria-live", "polite");
+        // One without a picture keeps the room of the others.
+        if (all.some((cover) => cover.scene || cover.url)) top.dataset.many = "";
+        for (const cover of distinct((c) => [c.over, c.overNote, c.figure, c.title, c.note, c.track, c.hours])) reserve(top, "hc-cover-words", wordsOf(cover, null));
         for (const cover of distinct((c) => c.figures.map(width))) {
           if (cover.figures.length) setUpFigures(reserve(row, "hc-figures", figuresOf(cover, null)), cover.figures.length);
         }
       }
       return { root: root, show: show };
+    }
+
+    /* The row of the hours that a person chose, if the card still has it, or else the one it shows first. That
+       can be one that belongs to no row. */
+    const dayName = (index) => {
+      const row = pages && first.type === "cover" && first.cover.hours && first.cover.hours.rows[index];
+      return row && pages.children[index] ? JSON.stringify([row.label, row.note]) : null;
+    };
+    const dayOf = (chosen) => (chosen && dayName(chosen.index) === chosen.says ? chosen.index : pages.current);
+
+    function chooseDay(index) {
+      const isBack = index === pages.current || index === dayOf(state.day);
+      state.day = isBack ? null : { index: index, says: dayName(index) };
+      for (const mark of marks) mark();
+    }
+
+    /* What is planned on a page, without the ways there and the time between. */
+    const titlesIn = (node) => (node.type === "agenda"
+      ? node.entries.filter((entry) => entry.journey || !["free", "way"].includes(entry.look)).map((entry) => entry.title)
+      : (node.children || []).flatMap(titlesIn));
+
+    /* The rows of a week can be pressed. They lie under what is planned in them. */
+    function drawDays(hours, lines) {
+      const list = el("ol", "hc-days");
+      const buttons = hours.rows.map(function (row, i) {
+        const page = dayName(i) === null ? null : pages.children[i];
+        // The whole name of the day is the heading of its page, and its entries are there too: only a few have
+        // their title in the row.
+        const heading = page && page.children.find((child) => child.type === "section" && child.title);
+        const planned = page ? titlesIn(page) : hours.panes
+          .filter((pane) => pane.first <= i && i <= pane.last).map((pane) => pane.title)
+          .concat(row.aside || [], row.spans.map((span) => span.title).filter(Boolean));
+        const said = [heading ? heading.title : [row.label, row.note].filter(Boolean).join(" "), ...planned].filter(Boolean).join(", ");
+        const button = list.appendChild(el("li")).appendChild(el(page ? "button" : "span", "hc-day"));
+        if (!page) {
+          button.appendChild(el("span", "hc-spoken", said));
+          return button;
+        }
+        // Not as text, which a search in the page would find.
+        button.setAttribute("aria-label", said);
+        button.type = "button";
+        button.dataset.point = "day." + i;
+        button.addEventListener("click", () => chooseDay(i));
+        moveWithArrows(button, () => buttons.filter((other) => other.type === "button"), "ArrowUp", "ArrowDown");
+        // Escape goes back first, then leaves the card. The window behind it closes with this key.
+        button.addEventListener("keydown", function (ev) {
+          if (ev.key !== "Escape") return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (dayOf(state.day) === pages.current) button.blur();
+          else chooseDay(pages.current);
+        });
+        return button;
+      });
+      function mark() {
+        const at = pages ? dayOf(state.day) : null;
+        const picks = buttons.filter((button) => button.type === "button");
+        // Who goes back from a day is still on it.
+        const stop = [document.activeElement, buttons[at], picks[0]].find((button) => picks.includes(button));
+        buttons.forEach(function (button, i) {
+          if (!picks.includes(button)) return;
+          for (const place of [button, lines[i]]) {
+            if (i === at) place.dataset.chosen = "";
+            else delete place.dataset.chosen;
+          }
+          button.setAttribute("aria-pressed", String(i === at));
+          button.tabIndex = button === stop ? 0 : -1;
+        });
+      }
+      marks.push(mark);
+      mark();
+      return list;
+    }
+
+    function drawPages(node, path) {
+      const root = el("div", "hc-pages hc-stack");
+      let shown = null;
+      let forget = null;
+      /* A page, and what makes the card stop writing into it. */
+      function drawPage(at) {
+        const page = el("div", "hc-stack");
+        const lists = [counts, portions, marks];
+        const before = lists.map((list) => list.slice());
+        const { children } = node.children[at];
+        filledHere = filled ? null : heaviest(children);
+        drawInto(page, children, path + "." + at);
+        filledHere = null;
+        const own = lists.map((list, i) => list.filter((one) => !before[i].includes(one)));
+        showCounts();
+        return [page, () => lists.forEach((list, i) => {
+          for (const one of own[i]) list.splice(list.indexOf(one), 1);
+        })];
+      }
+      function mark() {
+        const at = dayOf(state.day);
+        if (at === shown) return;
+        if (forget) forget();
+        const [page, forgetIt] = drawPage(at);
+        forget = forgetIt;
+        if (shown !== null) page.className += " hc-comes";
+        shown = at;
+        root.replaceChildren(page);
+      }
+      /* All of them, for a document. What belongs to no day comes first, as it does here. */
+      root.hcAll = function () {
+        const all = node.children.map((_, at) => at);
+        const isDay = (at) => node === pages && dayName(at) !== null;
+        return [...all.filter((at) => !isDay(at)), ...all.filter(isDay)].map(function (at) {
+          const [page, forgetIt] = drawPage(at);
+          forgetIt();
+          return page;
+        });
+      };
+      // A second one has nothing that could choose in it.
+      if (node === pages) marks.push(mark);
+      mark();
+      return root;
+    }
+
+    /* Below each other, with the marks of the hours at their side: solid or clear, beside each other where two are
+       at one time, and none where it is free. */
+    function drawAgenda(node) {
+      const root = el("ol", "hc-agenda");
+      if (node.entries.some((entry) => entry.isBeside)) root.dataset.lanes = "";
+      for (const entry of node.entries) {
+        const line = root.appendChild(el("li", "hc-entry"));
+        line.dataset.look = entry.look;
+        if (entry.faint) line.dataset.faint = "";
+        if (entry.look === "free") {
+          line.appendChild(words("span", "hc-entry-free", entry.title));
+          continue;
+        }
+        if (entry.isBeside) line.dataset.beside = "";
+        if (entry.journey) line.dataset.journey = "";
+        const when = line.appendChild(el("div", "hc-entry-when"));
+        if (entry.when) when.appendChild(words("span", "", entry.when));
+        if (entry.whenNote) when.appendChild(words("span", "hc-entry-note", entry.whenNote));
+        line.appendChild(el("span", "hc-entry-mark"));
+        const main = line.appendChild(el("div", "hc-entry-main"));
+        if (entry.url) {
+          const title = link("hc-entry-title", entry.url);
+          title.dir = "auto";
+          title.textContent = entry.title;
+          main.appendChild(title);
+        } else {
+          main.appendChild(words("span", "hc-entry-title", entry.title));
+        }
+        if (entry.subtitle) main.appendChild(words("span", "hc-entry-sub", entry.subtitle));
+        if (entry.notes.length > 0) {
+          const notes = main.appendChild(el("span", "hc-entry-notes"));
+          for (const note of entry.notes) {
+            const shown = notes.appendChild(el("span", "hc-entry-told"));
+            if (note.tone) shown.dataset.tone = note.tone;
+            addToneAndIcon(shown, note);
+            shown.appendChild(words("span", "", note.text));
+          }
+        }
+        const button = entry.button === null ? null : node.children[entry.button];
+        if (button && button.type === "button" && !isGone(button)) line.appendChild(drawButton(button, true, true));
+      }
+      return root;
     }
 
     /* The point that a person chose, if the card still has it. */
@@ -5000,10 +5675,11 @@
         heading(node.amountLabel);
         const amounts = points.map((point) => point.amount);
         const height = (amount) => (amount > 0 ? Math.max(3, (amount / 1000) * 28) : 0);
+        const isDaily = node.per === null ? isRange : node.per === "day";
         const largest = Math.max(...amounts);
-        if (largest > 0 && largest < (isRange ? TINY_IN_A_DAY : TINY_IN_AN_HOUR)) {
+        if (largest > 0 && largest < (isDaily ? TINY_IN_A_DAY : TINY_IN_AN_HOUR)) {
           // Only the numbers.
-        } else if (isRange) {
+        } else if (isDaily) {
           row("hc-course-bars", function (point) {
             if (point.amount === null) return null;
             const bar = el("span", "hc-bar");
@@ -5054,18 +5730,7 @@
         button.type = "button";
         button.dataset.point = courses.indexOf(node) + "." + i;
         button.addEventListener("click", () => choose(node, i));
-        // One stop for the tab key, and arrows from point to point.
-        button.addEventListener("keydown", function (ev) {
-          const picks = buttons.filter((other) => other.tagName.toLowerCase() === "button");
-          const at = picks.indexOf(button);
-          const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: picks.length - 1 }[ev.key];
-          if (to === undefined || ev.ctrlKey || ev.altKey || ev.metaKey) return;
-          ev.preventDefault();
-          picks[Math.min(picks.length - 1, Math.max(0, to))].focus();
-        });
-        button.addEventListener("focus", function () {
-          for (const other of buttons) if (other.type === "button") other.tabIndex = other === button ? 0 : -1;
-        });
+        moveWithArrows(button, () => buttons.filter((other) => other.type === "button"), "ArrowLeft", "ArrowRight");
         return button;
       });
       function mark() {
@@ -5243,6 +5908,12 @@
         }
         case "course":
           return drawCourse(node);
+        case "agenda":
+          return drawAgenda(node);
+        case "people":
+          return drawPeople(node);
+        case "pages":
+          return drawPages(node, path);
         case "stepper": {
           const line = el("div", "hc-stepper-line");
           line.appendChild(words("span", "hc-label", node.label));
@@ -5476,13 +6147,14 @@
 
   /* What the reader sees stays where it is while `change` draws cards. A card is a query container:
      WebKit lays out a new one once without what is in it, and a page that is too short for that
-     moment scrolls up. `card` is one that is drawn again, `next()` what is there in its place. */
-  function keepScroll(change, card, next) {
+     moment scrolls up. `card` is one that is drawn again, `next()` what is there in its place,
+     and `isPast` whether the reader is beyond what changes in it. */
+  function keepScroll(change, card, next, isPast = (old) => old.bottom <= 0) {
     let y = window.scrollY;
     const old = card ? card.getBoundingClientRect() : null;
     change();
     // Reading a size does that layout now.
-    if (old && old.bottom <= 0) y += next().getBoundingClientRect().height - old.height;
+    if (old && isPast(old)) y += next().getBoundingClientRect().height - old.height;
     if (document.documentElement.scrollHeight > y && Math.abs(window.scrollY - y) >= 1) {
       window.scrollTo({ top: y, behavior: "instant" });
     }
@@ -5677,26 +6349,44 @@
     return chip;
   }
 
-  /* A copy for a document, where the state of an input is only what its attributes say. */
-  function staticCopy(card) {
-    const copy = card.cloneNode(true);
-    // The document does not come with the scenes. What it has of them is a head in the color of the theme.
-    copy.querySelectorAll(".hc-cover-light").forEach((light) => light.remove()); // A copy of a canvas is empty.
-    copy.querySelectorAll(".hc-unseen").forEach((other) => other.remove()); // Nothing can be chosen there.
-    copy.querySelectorAll(".hc-cover-top").forEach(function (top) {
-      const [scenes, photos] = [true, false].map((isScene) =>
-        Array.from(top.querySelectorAll("img")).filter((img) => (img.dataset.scene !== undefined) === isScene));
-      scenes.forEach((img) => img.remove());
-      photos.forEach((img) => delete img.dataset.waits);
-      top.dataset.picture = photos.length ? "photo" : "none";
-    });
-    const inputs = card.querySelectorAll("input");
+  /* With the state of each input in its attributes, which are all that a document has of it. */
+  function copyOf(node) {
+    const copy = node.cloneNode(true);
+    const inputs = node.querySelectorAll("input");
     copy.querySelectorAll("input").forEach(function (input, i) {
       input.toggleAttribute("checked", inputs[i].checked);
       if (inputs[i].type !== "checkbox") input.setAttribute("value", inputs[i].value);
     });
-    const options = card.querySelectorAll("option");
+    const options = node.querySelectorAll("option");
     copy.querySelectorAll("option").forEach((option, i) => option.toggleAttribute("selected", options[i].selected));
+    return copy;
+  }
+
+  /* A copy for a document. */
+  function staticCopy(card) {
+    const copy = copyOf(card);
+    // Nothing can be chosen there, so all pages are below each other.
+    const pages = card.querySelectorAll(".hc-pages");
+    copy.querySelectorAll(".hc-pages").forEach((box, i) => box.replaceChildren(...pages[i].hcAll().map(copyOf)));
+    copy.querySelectorAll(".hc-hours-row").forEach((row) => { delete row.dataset.chosen; });
+    copy.querySelectorAll(".hc-day[aria-label]").forEach(function (day) {
+      const plain = el("span", "hc-day");
+      plain.appendChild(el("span", "hc-spoken", day.getAttribute("aria-label")));
+      day.replaceWith(plain);
+    });
+    // The document does not come with the scenes, and has no daemon to ask for a picture of the vault.
+    // Without them its head is one without a picture.
+    copy.querySelectorAll(".hc-cover-light").forEach((light) => light.replaceChildren()); // A copy of a canvas is empty.
+    copy.querySelectorAll(".hc-unseen").forEach((other) => other.remove());
+    copy.querySelectorAll(".hc-cover-top").forEach(function (top) {
+      const isOurs = (img) => img.dataset.scene !== undefined || img.dataset.stored !== undefined;
+      const [ours, photos] = [true, false].map((isOne) =>
+        Array.from(top.querySelectorAll("img")).filter((img) => isOurs(img) === isOne));
+      ours.forEach((img) => img.remove());
+      photos.forEach((img) => delete img.dataset.waits);
+      top.dataset.picture = photos.length ? "photo" : "none";
+      top.querySelectorAll(".hc-way").forEach((track) => delete track.dataset.comes);
+    });
     return copy;
   }
 
@@ -5712,6 +6402,7 @@
     starting: starting,
     changesChip: changesChip,
     staticCopy: staticCopy,
+    openAgain: openAgain,
     render: renderCard,
     read: readCard,
     initialValues: initialValues,

@@ -72,6 +72,10 @@ struct CardBackdrop: View {
     let hasHero: Bool
     /// The picture is not there yet, but the card will have one.
     var isWaiting = false
+    /// Its head is drawn in the theme color, so the light behind the card is that too.
+    var isDrawn = false
+    /// See `Crossfade`.
+    var order = 0
     @Environment(\.accessibilityReduceTransparency) private var isOpaque
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var scheme
@@ -93,16 +97,19 @@ struct CardBackdrop: View {
         let isPlain = isOpaque || contrast == .increased
         let wanted = Wanted(url: picture?.url, isDark: scheme == .dark, hasImage: picture?.image != nil, isPlain: isPlain)
         let light = isPlain ? nil : light(wanted)
-        let isWindow = !isPlain && picture == nil && !isWaiting
+        let isWindow = !isPlain && picture == nil && !isWaiting && !isDrawn
         ZStack(alignment: .top) {
             if isWindow {
                 BehindWindow(.hudWindow)
             } else {
                 Wash(picture: picture, isPlain: isPlain)
             }
-            if let light {
-                Crossfade(id: light.url, order: picture?.order ?? 0) {
+            // Another day of a card can have a picture, or none.
+            Crossfade(id: light.map { $0.url ?? "" } ?? (isDrawn ? "drawn" : nil), order: order) {
+                if let light {
                     Color.clear.overlay { Image(decorative: light.light.image, scale: 1).resizable().interpolation(.high).scaledToFill() }
+                } else if isDrawn {
+                    Wash(picture: nil, isPlain: isPlain, isDrawn: true)
                 }
             }
             if !isPlain {
@@ -121,7 +128,7 @@ struct CardBackdrop: View {
             if hasHero, let image = picture?.image { hero(image).clipShape(shape.inset(by: 1)) }
             if isPlain {
                 shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.6 : 0.15))
-            } else if light != nil {
+            } else if light != nil || isDrawn {
                 CardLight.grain
             }
         }
@@ -174,12 +181,22 @@ struct CardBackdrop: View {
 private struct Wash: View {
     let picture: CardPicture?
     let isPlain: Bool
+    var isDrawn = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.cardAccent) private var accent
     @Environment(\.self) private var environment
 
     var body: some View {
-        Rectangle().fill(color(ofPicture ?? HueAndSaturation(accent.resolve(in: environment))))
+        let source = ofPicture ?? HueAndSaturation(accent.resolve(in: environment))
+        if isDrawn, !isPlain {
+            let saturation = min(source.saturation, 0.8), isDark = scheme == .dark
+            LinearGradient(colors: [
+                Color(hue: source.hue, saturation: saturation * (isDark ? 1 : 0.24), brightness: isDark ? 0.5 : 0.9),
+                Color(hue: source.hue, saturation: saturation * (isDark ? 1 : 0.17), brightness: isDark ? 0.2 : 0.9),
+            ], startPoint: .topTrailing, endPoint: .bottomLeading)
+        } else {
+            Rectangle().fill(color(source))
+        }
     }
 
     /// The mean of many colors is nearly gray, and a card in that is lost on the page.
@@ -243,7 +260,9 @@ public struct AccentText: ShapeStyle {
             .resolve(in: environment).luminance
     }
 
-    public func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
+    public func resolve(in environment: EnvironmentValues) -> some ShapeStyle { Self.color(in: environment) }
+
+    static func color(in environment: EnvironmentValues) -> Color {
         let isDark = environment.colorScheme == .dark
         let ground = Self.ground(in: environment)
         let colors = (0...10).lazy.map { step in

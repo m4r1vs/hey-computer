@@ -1300,6 +1300,13 @@
       }
       window.HCViewer.focusComposer(hint);
     };
+    window.HCCards.host.storedUrl = function (card) {
+      const turnId = parsePositiveTurnId(card.turnId);
+      if (turnId === null || !card.widgetId || !card.rev) return null;
+      // With the view in it, as the page would go on to show what it had for the same address.
+      return "hc://local/card?turn=" + turnId + "&widget=" + encodeURIComponent(card.widgetId) +
+        "&rev=" + encodeURIComponent(card.rev) + "&view=" + card.view;
+    };
     window.HCCards.host.send = function (press) {
       const turnId = parsePositiveTurnId(press.turnId);
       const payload = Object.assign({}, press, { turnId: turnId });
@@ -1896,6 +1903,7 @@
     state.activeScheduleTarget = entry.scheduleTarget || null;
     state.activeProjectSlug = entry.projectSlug || null;
     if (entry.thread) {
+      if (entry.thread !== state.thread && window.HCCards) window.HCCards.openAgain();
       state.thread = entry.thread;
     }
     state.latestTurnId = entry.latestTurnId !== undefined ? entry.latestTurnId : null;
@@ -7739,6 +7747,7 @@
           window.__HC_ACTIVATED_DAY_PLAN_DATES__ = state.activatedDayPlanDates.slice();
         }
         state.thread = normalizeThread(ev.thread, dropCapEnabled);
+        if (window.HCCards) window.HCCards.openAgain();
         lastSyncedThreadRef = state.thread;
         const latest = parsePositiveTurnId(ev.latestTurnId);
         if (latest !== null) {

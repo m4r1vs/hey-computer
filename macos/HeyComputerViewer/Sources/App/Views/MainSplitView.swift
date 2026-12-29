@@ -170,6 +170,8 @@ public struct MainSplitView: View {
             appState.themeManager.syncSystemColorScheme(nextScheme)
         }
         .onChange(of: appState.sidebarVisible) { _, visible in
+            // The arrows and Return are for its list now.
+            if visible { appState.visibleConversation?.view.releaseCard() }
             let target: NavigationSplitViewVisibility = visible ? .all : .detailOnly
             if columnVisibility != target {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -465,6 +467,12 @@ public struct MainSplitView: View {
                 return nil
             }
 
+            // A card that has the focus goes back to its own day first.
+            if !sheetOpen, let page = appState.visibleConversation?.view, event.window === page.window, let card = page.focusedCard {
+                if !card.showOwnPage() { page.window?.makeFirstResponder(nil) }
+                return nil
+            }
+
             // Step 2: Open modal overlay / sheet
             if appState.shortcutsSheetVisible {
                 appState.shortcutsSheetVisible = false
@@ -685,6 +693,14 @@ public struct MainSplitView: View {
                     return event
                 }
             }
+            return event
+        }
+
+        // The arrows, Return and the space are for what has the focus on a card.
+        if [125, 126, 36, 76, 49].contains(event.keyCode), let page = appState.visibleConversation?.view,
+           event.window === page.window, page.focusedCard != nil
+        {
+            lastGKeyTime = nil
             return event
         }
 

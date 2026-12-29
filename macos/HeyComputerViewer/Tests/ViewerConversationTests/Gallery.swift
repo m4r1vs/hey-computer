@@ -91,20 +91,9 @@ final class Gallery: XCTestCase {
     func testDrawTheTemplates() async throws {
         let repository = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../").standardizedFileURL
         let folder = repository.appendingPathComponent("tests/fixtures/widgets/expand")
-        let scenes = CardImageLoader(scene: { repository.appendingPathComponent("assets/scenes/\($0.rawValue).webp") })
         func draw(_ name: String, _ fixture: String, isSuperseded: Bool = false, _ use: (Card, CardInput) -> Void = { _, _ in }) async throws {
             let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: folder.appendingPathComponent("\(fixture).json")))
-            let card = try XCTUnwrap(Card(view: raw["view"])), input = CardInput()
-            use(card, input)
-            try await self.draw(name, widths: [720, 560, 360], accents: 1) {
-                CardView(
-                    card: card, input: input, isSuperseded: isSuperseded, abilities: CardAbilities(hasDaemonActions: true),
-                    copy: SharedCopy.fallback.card, image: { url in
-                        if let scene = await scenes.image(at: URL(string: url.scheme == "scene" ? url.absoluteString : "none:")!) { return scene }
-                        return Self.photo(url)
-                    }, perform: { _ in .accepted }
-                )
-            }
+            try await drawTemplate(name, raw["view"], isSuperseded: isSuperseded, use)
         }
         func courses(_ card: Card) -> [CardNode.Course] {
             var courses: [CardNode.Course] = []
@@ -112,8 +101,14 @@ final class Gallery: XCTestCase {
             return courses
         }
         for file in try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
-        where file.hasPrefix("weather_") || file.hasPrefix("recipe_") {
-            try await draw(String(file.dropLast(5)), String(file.dropLast(5)))
+        where ["weather_", "recipe_", "calendar_", "merge_request_"].contains(where: file.hasPrefix) {
+            let name = String(file.dropLast(5))
+            try await draw(name, name)
+            guard file.hasPrefix("calendar_") || file.hasPrefix("merge_request_") else { continue }
+            // Of a week, also a day that is not the one it begins with.
+            try await draw("\(name)-superseded-day", name, isSuperseded: true) { card, input in
+                if let pages = card.pages { input.choose(row: pages.current == 3 ? 2 : 3, of: card) }
+            }
         }
         for day in [2, 5] {
             try await draw("weather_rain_week-day-\(day)", "weather_rain_week") { $1.choose(day, in: courses($0)[0], of: $0) }
@@ -129,6 +124,45 @@ final class Gallery: XCTestCase {
                 if case .stepper = node { input.set(.level(11), of: node, in: card) }
                 if ["ingredient.1", "ingredient.5"].contains(node.name) { input.set(.tick(true), of: node, in: card) }
             }
+        }
+    }
+
+    /// The cards in the folder `HC_LOOKS`: drafts, or those with real data, which stay outside of the
+    /// repository. `HC_LOOKS_ACCENTS=3` draws each in three theme colors. Beside a card can stand what was pressed: `chosen` is a row of its
+    /// head, `point` one of its course.
+    func testDrawTheLooks() async throws {
+        guard let place = ProcessInfo.processInfo.environment["HC_LOOKS"] else { throw XCTSkip("no HC_LOOKS") }
+        let folder = URL(fileURLWithPath: place)
+        for file in try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() where file.hasSuffix(".json") {
+            let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: folder.appendingPathComponent(file)))
+            // Beside the cards can be what they were made of.
+            if raw["view"]?.objectValue == nil { continue }
+            try await drawTemplate(String(file.dropLast(5)), raw["view"], isSuperseded: raw["superseded"]?.boolValue == true) { card, input in
+                if let row = raw["chosen"]?.intValue { input.choose(row: row, of: card) }
+                if let point = raw["point"]?.intValue {
+                    card.walk { if case .course(let course) = $0 { input.choose(point, in: course, of: card) } }
+                }
+            }
+        }
+    }
+
+    private func drawTemplate(
+        _ name: String, _ view: AnyCodable?, isSuperseded: Bool = false, _ use: (Card, CardInput) -> Void
+    ) async throws {
+        let repository = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../").standardizedFileURL
+        let scenes = CardImageLoader(scene: { repository.appendingPathComponent("assets/scenes/\($0.rawValue).webp") })
+        var made = try XCTUnwrap(Card(view: view))
+        made.stored = "stored:/photo.jpg"
+        let card = made, input = CardInput()
+        use(card, input)
+        try await draw(name, widths: [720, 560, 360], accents: ProcessInfo.processInfo.environment["HC_LOOKS_ACCENTS"].flatMap(Int.init) ?? 1) {
+            CardView(
+                card: card, input: input, isSuperseded: isSuperseded, abilities: CardAbilities(hasDaemonActions: true),
+                copy: SharedCopy.fallback.card, image: { url in
+                    if url.scheme == "scene" { return await scenes.image(at: url) }
+                    return Self.photo(url)
+                }, perform: { _ in .accepted }
+            )
         }
     }
 
@@ -248,6 +282,8 @@ final class Gallery: XCTestCase {
         let size = host.fittingSize
         window.setContentSize(size)
         window.orderBack(nil)
+        // It gives the focus to the first view that can have it.
+        window.makeFirstResponder(nil)
         defer { window.close() }
         precondition(!NSScreen.screens.contains { $0.frame.intersects(window.frame) }, "the window could be seen")
         host.layoutSubtreeIfNeeded()

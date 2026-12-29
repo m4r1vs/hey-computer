@@ -37,6 +37,7 @@ import io.github.m4r1vs.heycomputer.update.UpdateServer
 import io.github.m4r1vs.heycomputer.wear.PhoneThemeSyncPublisher
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardInputs
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.wire.PushEvent
 import java.io.File
 import java.lang.ref.WeakReference
@@ -164,8 +165,11 @@ class AppContainer(context: Context) {
         send = repository::runCardAction,
     )
 
+    val cardPhotos = CardPhotos(ask = repository::cardPicture)
+
     private fun forgetCards() {
         cardInputs.clear()
+        cardPhotos.clear()
         cardActions.clear()
     }
 
@@ -312,6 +316,11 @@ class HeyComputerApp : Application() {
     override fun onCreate() {
         super.onCreate()
         PhoneThemeSyncPublisher.publishCurrentDarkTheme(this)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND) container.cardPhotos.trim()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

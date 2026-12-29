@@ -519,6 +519,15 @@ sealed interface Request {
         override fun toString() = "WidgetAction($turnId, $widgetId, $control, $actionId)"
     }
 
+    /** The picture of a card that the owner has stored. The reply is one [Reply.WidgetPicture]. */
+    data class WidgetPicture(
+        val turnId: Long,
+        val widgetId: String,
+        val rev: String,
+        /** Of the reply that brought the picture before, if it is still here. */
+        val etag: String? = null,
+    ) : Request
+
     data object Status : Request
 }
 
@@ -578,6 +587,14 @@ object RequestSerializer : KSerializer<Request> {
                 put("control", value.control)
                 if (value.values.isNotEmpty()) put("values", JsonObject(value.values))
                 put("action_id", value.actionId)
+            }
+
+            is Request.WidgetPicture -> buildJsonObject {
+                put("type", "widget_picture")
+                put("turn_id", value.turnId)
+                put("widget_id", value.widgetId)
+                put("rev", value.rev)
+                value.etag?.let { put("etag", it) }
             }
 
             is Request.Cancel -> buildJsonObject {
@@ -794,6 +811,20 @@ sealed interface Reply {
         val isDone: Boolean get() = outcome == "done"
     }
 
+    /** The answer to a [Request.WidgetPicture]. */
+    @Serializable
+    data class WidgetPicture(
+        /** `sent`, `unchanged` or `missing`. One this app does not know is as good as `missing`. */
+        val outcome: String = "",
+        val etag: String? = null,
+        val mime: String? = null,
+        @SerialName("data_base64")
+        val dataBase64: String? = null,
+    ) : Reply {
+        // The picture must not get into a log.
+        override fun toString() = "WidgetPicture($outcome, $mime, ${dataBase64?.length ?: 0} characters)"
+    }
+
     @Serializable
     data class Ok(val message: String) : Reply
 
@@ -835,6 +866,7 @@ object ReplySerializer : KSerializer<Reply> {
             "turn" -> InboundJson.decodeFromJsonElement(Reply.Turn.serializer(), obj)
             "status" -> InboundJson.decodeFromJsonElement(Reply.Status.serializer(), obj)
             "widget_action_result" -> InboundJson.decodeFromJsonElement(Reply.WidgetActionResult.serializer(), obj)
+            "widget_picture" -> InboundJson.decodeFromJsonElement(Reply.WidgetPicture.serializer(), obj)
             "ok" -> InboundJson.decodeFromJsonElement(Reply.Ok.serializer(), obj)
             "cancelled" -> InboundJson.decodeFromJsonElement(Reply.Cancelled.serializer(), obj)
             "error" -> InboundJson.decodeFromJsonElement(Reply.Error.serializer(), obj)
@@ -867,6 +899,8 @@ object ReplySerializer : KSerializer<Reply> {
                     "widget_action_result",
                     OutboundJson.encodeToJsonElement(Reply.WidgetActionResult.serializer(), value).jsonObject,
                 )
+            is Reply.WidgetPicture ->
+                withType("widget_picture", OutboundJson.encodeToJsonElement(Reply.WidgetPicture.serializer(), value).jsonObject)
             is Reply.Ok -> withType("ok", OutboundJson.encodeToJsonElement(Reply.Ok.serializer(), value).jsonObject)
             is Reply.Cancelled -> withType("cancelled", OutboundJson.encodeToJsonElement(Reply.Cancelled.serializer(), value).jsonObject)
             is Reply.Error -> withType("error", OutboundJson.encodeToJsonElement(Reply.Error.serializer(), value).jsonObject)

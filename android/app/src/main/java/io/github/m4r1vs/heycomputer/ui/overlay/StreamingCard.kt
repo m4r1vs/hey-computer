@@ -13,6 +13,7 @@ import androidx.compose.material3.ShapeDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -24,6 +25,7 @@ import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
 import io.github.m4r1vs.heycomputer.markdown.hasNoText
 import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
+import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
@@ -126,20 +128,22 @@ internal fun AnswerContainer(
         shape = ShapeDefaults.Large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        AnswerContent(
-            turnId = turnId,
-            markdown = markdown,
-            widgets = widgets,
-            streaming = streaming,
-            host = cards,
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(scrollState)
-                .padding(14.dp),
-            onLinkClick = onOpenLink,
-            onTextClick = onClick.takeIf { widgets.isNotEmpty() },
-            container = MaterialTheme.colorScheme.surfaceContainerHigh,
-        )
+        CompositionLocalProvider(LocalScrollBy provides { scrollState.dispatchRawDelta(it) }) {
+            AnswerContent(
+                turnId = turnId,
+                markdown = markdown,
+                widgets = widgets,
+                streaming = streaming,
+                host = cards,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(14.dp),
+                onLinkClick = onOpenLink,
+                onTextClick = onClick.takeIf { widgets.isNotEmpty() },
+                container = MaterialTheme.colorScheme.surfaceContainerHigh,
+            )
+        }
     }
 }
 

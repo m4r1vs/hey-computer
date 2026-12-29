@@ -1,0 +1,216 @@
+{
+  "about": "Long names and large numbers, and much is in the way.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 48213,
+      "approvals": {
+        "by": [
+          "Jonas Brandt"
+        ],
+        "given": 1,
+        "needed": 4
+      },
+      "author": "Annemarie Hohenlohe-Wittgenstein",
+      "commits": 391,
+      "conflicts": 68,
+      "created": "2026-08-16T09:00:00Z",
+      "files": 1284,
+      "lang": "de",
+      "now": "2027-01-06T14:20+01:00",
+      "number": 10482,
+      "pipeline": {
+        "failed": [
+          "migration:preisdatenbank",
+          "abrechnung:zeitkartenanrechnung",
+          {
+            "name": "abrechnung:kinderermaessigung"
+          }
+        ],
+        "passed": 209,
+        "state": "failed",
+        "total": 212
+      },
+      "removed": 31907,
+      "repo": "nordlicht/plattform/abrechnung/fahrpreisberechnungsdienst",
+      "reviewers": [
+        "Jonas Brandt",
+        "Lena Voss",
+        "Mira Falk",
+        "Emre Aydın",
+        "Ole Brandt",
+        "Ida Falk"
+      ],
+      "source": "annemarie/nor-1184-verbunduebergreifende-fahrpreisberechnung-zeitkartenanrechnung",
+      "state": "open",
+      "target": "release/2027.1",
+      "threads_open": 127,
+      "ticket": {
+        "assignee": "Lena Voss",
+        "cycle": 14,
+        "due": "2026-12-25",
+        "key": "NOR-1184",
+        "priority": "Urgent",
+        "status": "In Bearbeitung",
+        "title": "Preisauskunft im ganzen Verbund aus einer Quelle",
+        "url": "https://git.example.org/NOR-1184"
+      },
+      "title": "feat(abrechnung)!: Verbundübergreifende Fahrpreisberechnung mit Zeitkartenanrechnung, Kinderermäßigung und Übergangstarifen auf die neue Tarifschnittstelle umstellen und alte Preisdatenbank entfernen",
+      "turn": "Annemarie Hohenlohe-Wittgenstein",
+      "url": "https://git.example.org/10482",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "merge_request",
+    "title": "Merge Request !10482"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Drei Jobs sind rot",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "migration:preisdatenbank, abrechnung:zeitkartenanrechnung und ein weiterer. Konflikte mit release/2027.1 in 68 Dateien. Annemarie Hohenlohe-Wittgenstein ist dran.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+48.213 −31.907",
+                "title": "Änderung",
+                "type": "item"
+              },
+              {
+                "meta": "1.284",
+                "title": "Dateien",
+                "type": "item"
+              },
+              {
+                "meta": "143 Tagen",
+                "title": "Offen seit",
+                "type": "item"
+              },
+              {
+                "meta": "seit 12 Tagen",
+                "title": "Fällig",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Änderung",
+            "value": "+48.213 −31.907"
+          },
+          {
+            "label": "Dateien",
+            "value": "1.284"
+          },
+          {
+            "label": "Offen seit",
+            "unit": "Tagen",
+            "value": "143"
+          },
+          {
+            "label": "Fällig",
+            "value": "seit 12 Tagen"
+          }
+        ],
+        "note": "migration:preisdatenbank, abrechnung:zeitkartenanrechnung und ein weiterer. Konflikte mit release/2027.1 in 68 Dateien. Annemarie Hohenlohe-Wittgenstein ist dran.",
+        "over": "feat(abrechnung)!: Verbundübergreifende Fahrpreisberechnung mit Zeitkartenanrechnung, Kinderermäßigung und Übergangstarifen auf die neue Tarifschnittstelle umstellen und alte Preisdatenbank entfernen",
+        "over_note": "nordlicht/plattform/abrechnung/fahrpreisberechnungsdienst !10482",
+        "title": "Drei Jobs sind rot",
+        "track": {
+          "into": "release/2027.1",
+          "state": "open",
+          "stops": [
+            {
+              "label": "NOR-1184",
+              "state": "plain",
+              "value": "In Bearbeitung"
+            },
+            {
+              "label": "Freigaben",
+              "state": "now",
+              "value": "1 von 4"
+            },
+            {
+              "label": "Threads",
+              "state": "open",
+              "value": "127 offen"
+            },
+            {
+              "label": "Pipeline",
+              "state": "bad",
+              "value": "3 von 212 rot"
+            },
+            {
+              "label": "Konflikte",
+              "state": "bad",
+              "value": "68 Dateien"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Freigegeben von Jonas Brandt, noch offen: Lena Voss, Mira Falk, Emre Aydın und 2 weitere",
+            "title": "Von Annemarie Hohenlohe-Wittgenstein",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "391 Commits",
+            "title": "annemarie/nor-1184-verbunduebergreifende-fahrpreisberechnung-zeitkartenanrechnung",
+            "type": "item"
+          },
+          {
+            "icon": "task",
+            "subtitle": "NOR-1184 · Dringend · Zyklus 14 · Lena Voss",
+            "title": "Preisauskunft im ganzen Verbund aus einer Quelle",
+            "type": "item",
+            "url": "https://git.example.org/NOR-1184"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://git.example.org/10482"
+            },
+            "label": "Merge Request öffnen",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Finde heraus, warum \"migration:preisdatenbank\" und \"abrechnung:zeitkartenanrechnung\" in Merge Request !10482 (\"nordlicht/plattform/abrechnung/fahrpreisberechnungsdienst\") fehlgeschlagen sind.",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Fehler untersuchen",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "feat(abrechnung)!: Verbundübergreifende Fahrpreisberechnung mit Zeitkartenanrechnung, Kinderermäßigung und Übergangstarifen auf die neue Tarifschnittstelle umstellen und alte Preisdatenbank entfernen · nordlicht/plattform/abrechnung/fahrpreisberechnungsdienst !10482",
+    "title": "Merge Request !10482"
+  }
+}

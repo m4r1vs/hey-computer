@@ -40,7 +40,7 @@ final class ConversationCardTests: XCTestCase {
             for block in blocks {
                 let found: (String, Bool)? = switch block {
                 case .part(_, _, let blocks), .highlight(_, let blocks): find(blocks)
-                case .cells(let cells), .split(let cells): cells.lazy.compactMap(find).first
+                case .cells(let cells), .split(let cells), .pages(let cells): cells.lazy.compactMap(find).first
                 case .rows(let rows), .steps(let rows): rows.lazy.compactMap { row -> (String, Bool)? in
                         switch row {
                         case .fold(let key, _, let isOpen, _): (key, isOpen)
@@ -164,6 +164,49 @@ final class ConversationCardTests: XCTestCase {
         XCTAssertEqual(model.cards.inputs.lines(beside: ""), [], "it is no change")
     }
 
+    /// A day with much is higher than one with little. The words above stay, and so does the row that
+    /// was pressed.
+    func testAnotherDayOfAWeekGrowsDownwards() async throws {
+        func page(_ entries: Int) -> AnyCodable {
+            ["children": [["type": "agenda", "entries": .array((0..<entries).map { ["when": "9:00", "look": "solid", "title": .string("Entry \($0)")] })]]]
+        }
+        let week: AnyCodable = ["id": "w", "kind": "a", "title": "a", "rev": "r", "view": ["title": "Week 2", "state": "active", "children": [
+            ["type": "cover", "figure": "2", "title": "Tuesday is full", "hours": [
+                "from": 420, "to": 1_380, "rows": [["label": "Mon", "spans": []], ["label": "Tue", "spans": []], ["label": "Wed", "spans": []]],
+            ]],
+            ["type": "pages", "current": 0, "pages": [page(3), page(14), page(1)]],
+        ]]]
+        stage.load([turn(1, week), turn(2, try Made.widget("x", "expand/hue_rooms"))], place: .y(0))
+        await stage.settle()
+        let segment = try segment(1, "w"), card = try XCTUnwrap(segment.host.model.card), input = input(1, "w")
+        for place in [CGFloat(0), 160] {
+            stage.readerScrolls(to: place)
+            await stage.settle()
+            let top = segment.frame.minY, y = stage.y, few = segment.frame.height
+            input.choose(row: 1, of: card)
+            await stage.settle()
+            XCTAssertEqual([segment.frame.minY, stage.y], [top, y])
+            XCTAssertGreaterThan(segment.frame.height, few + 300)
+            assertHeightsAreRight()
+            input.choose(row: 2, of: card)
+            await stage.settle()
+            XCTAssertEqual([segment.frame.minY, stage.y], [top, y])
+            XCTAssertLessThan(segment.frame.height, few)
+            assertHeightsAreRight()
+            input.choose(row: 0, of: card)
+            await stage.settle()
+        }
+        // The choice is still there, and with it the height, when the card has been out of sight.
+        input.choose(row: 1, of: card)
+        stage.view.scroll(to: .turn(2))
+        await stage.settle()
+        stage.view.scroll(to: .turn(1))
+        await stage.settle()
+        XCTAssertEqual(self.input(1, "w").page(of: card), 1)
+        assertHeightsAreRight()
+        XCTAssertEqual(model.cards.inputs.lines(beside: ""), [], "it is no change")
+    }
+
     // MARK: Changes that go along with a message
 
     func testOnlyAChangeOnACardOfThisConversationThatCanBeUsedGoesAlong() async throws {
@@ -230,6 +273,30 @@ final class ConversationCardTests: XCTestCase {
         let read = stage.y
         stage.view.setInsets(top: 0, bottom: 288, changesHeight: 34)
         XCTAssertEqual(stage.y, read, accuracy: 0.5)
+    }
+
+    // MARK: The keyboard
+
+    /// Else the arrows choose days that nobody sees.
+    func testACardThatIsScrolledAwayGivesTheKeysBack() async throws {
+        stage.load([turn(1, try Made.widget("w", "expand/calendar_week"))] + Made.thread(6).dropFirst(), place: .y(0))
+        await stage.settle()
+        let view = try segment(1, "w")
+        func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
+        stage.window.makeFirstResponder(all(view).first { $0.canBecomeKeyView })
+        let days = try XCTUnwrap(stage.window.firstResponder as? NSView)
+        XCTAssertTrue(stage.view.focusedCard === view)
+        let end = days.convert(days.bounds, to: view.superview).maxY
+        XCTAssertLessThan(end, view.frame.maxY - 100, "more of the card is below them")
+        // Under the upper edge there are 24 points that are not seen.
+        stage.readerScrolls(to: end - 24 - 10)
+        XCTAssertTrue(stage.window.firstResponder === days, "some of it is still there")
+        stage.readerScrolls(to: end - 24 + 10)
+        XCTAssertNil(stage.view.focusedCard)
+        XCTAssertTrue(view.frame.intersects(stage.clip.bounds), "the rest of the card is still there")
+        let y = stage.y
+        XCTAssertTrue(stage.view.scroll(byKey: 125, shift: false))
+        XCTAssertEqual(stage.y, y + 40, accuracy: 0.5)
     }
 
     // MARK: Unfolding

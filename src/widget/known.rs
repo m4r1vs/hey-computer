@@ -364,11 +364,132 @@ const KNOWN: &[(&str, Objects)] = &[
             ("steps[]", &["title", "text", "time"]),
         ],
     ),
+    (
+        "calendar",
+        &[
+            (
+                "",
+                &[
+                    "lang", "zone", "now", "date", "week", "entry", "entries", "text", "url",
+                ],
+            ),
+            ("entry", ENTRY),
+            ("entry.start", WHEN),
+            ("entry.end", WHEN),
+            ("entry.travel", TRAVEL),
+            ("entry.people[]", GUEST),
+            ("entry.attendees[]", GUEST),
+            ("entries[]", ENTRY),
+            ("entries[].start", WHEN),
+            ("entries[].end", WHEN),
+            ("entries[].travel", TRAVEL),
+            ("entries[].people[]", GUEST),
+            ("entries[].attendees[]", GUEST),
+        ],
+    ),
+    (
+        "merge_request",
+        &[
+            (
+                "",
+                &[
+                    "lang",
+                    "zone",
+                    "now",
+                    "title",
+                    "number",
+                    "repo",
+                    "url",
+                    "state",
+                    "draft",
+                    "author",
+                    "source",
+                    "target",
+                    "created",
+                    "merged",
+                    "added",
+                    "removed",
+                    "files",
+                    "commits",
+                    "pipeline",
+                    "approvals",
+                    "reviewers",
+                    "changesRequested",
+                    "threadsOpen",
+                    "conflicts",
+                    "turn",
+                    "ticket",
+                    "tickets",
+                ],
+            ),
+            ("merged", &["at", "by"]),
+            ("pipeline", &["state", "total", "passed", "failed", "at"]),
+            ("pipeline.failed[]", &["name", "allowed", "at", "url"]),
+            ("approvals", &["given", "needed", "by"]),
+            ("approvals.by[]", &["name"]),
+            ("reviewers[]", &["name"]),
+            ("changesRequested[]", &["name"]),
+            ("ticket", TICKET),
+            ("tickets[]", TICKET),
+        ],
+    ),
+];
+
+/// An entry of a `calendar`.
+const ENTRY: &[&str] = &[
+    "title",
+    "short",
+    "start",
+    "end",
+    "zone",
+    "allDay",
+    "calendar",
+    "busy",
+    "answer",
+    "cancelled",
+    "journey",
+    "matters",
+    "place",
+    "people",
+    "call",
+    "url",
+    "travel",
+    "repeats",
+    "description",
+    // As Google has them.
+    "summary",
+    "location",
+    "attendees",
+    "hangoutLink",
+    "htmlLink",
+    "status",
+    "transparency",
+];
+const WHEN: &[&str] = &["dateTime", "date", "timeZone"];
+const TRAVEL: &[&str] = &["minutes", "by", "text"];
+const GUEST: &[&str] = &[
+    "name",
+    "answer",
+    "host",
+    "note",
+    "displayName",
+    "email",
+    "responseStatus",
+    "organizer",
+    "self",
+    "resource",
+];
+const TICKET: &[&str] = &[
+    "key", "title", "status", "priority", "assignee", "cycle", "due", "url", "blocks",
 ];
 
 /// Taken by the check of the tool, though the card does not show it: the day
 /// a review came out is no news to Computer.
-const SILENT: &[(&str, &str)] = &[("album_of_the_day", "published")];
+const SILENT: &[(&str, &str)] = &[
+    ("album_of_the_day", "published"),
+    // The link says it.
+    ("merge_request", "host"),
+];
 
 /// The keys of `data` that a card of `kind` does not know, each once and with
 /// the first place it stands at. `None` if it knows them all, or if the kind
@@ -377,6 +498,9 @@ const SILENT: &[(&str, &str)] = &[("album_of_the_day", "published")];
 pub fn ignored(kind: &str, data: &Value) -> Option<String> {
     let (_, objects) = KNOWN.iter().find(|(name, _)| *name == kind)?;
     let facts = facts_without_room(kind, data);
+    let photo = (kind == "recipe")
+        .then(|| kinds::recipe::stray_photo(Obj::of(data)))
+        .flatten();
     let mut found = Found {
         objects,
         ignored: Vec::new(),
@@ -384,10 +508,16 @@ pub fn ignored(kind: &str, data: &Value) -> Option<String> {
     found.look(data, "", "");
     let mut ignored = found.ignored;
     ignored.retain(|key| !(key.place.is_empty() && SILENT.contains(&(kind, key.key.as_str()))));
+    let away = match kind {
+        "calendar" => kinds::calendar::not_shown(Obj::of(data)),
+        _ => Vec::new(),
+    };
     let mut keys: Vec<&str> = ignored
         .iter()
         .map(|key| key.at.as_str())
         .chain(facts.iter().map(String::as_str))
+        .chain(photo)
+        .chain(away.iter().map(String::as_str))
         .collect();
     if keys.is_empty() {
         return None;

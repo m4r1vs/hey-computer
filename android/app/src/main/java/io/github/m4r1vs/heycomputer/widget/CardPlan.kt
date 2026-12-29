@@ -53,6 +53,9 @@ internal sealed interface CardBlock {
 
     data class Buttons(val buttons: List<CardNode.Button>) : CardBlock
 
+    /** Of which one is shown. They are those of [node], in its order. */
+    data class Pages(val node: CardNode.Pages, val pages: List<List<CardBlock>>) : CardBlock
+
     /** An element that stands for itself. */
     data class Single(val node: CardNode) : CardBlock
 }
@@ -97,7 +100,8 @@ internal fun CardRow.Entry.hasButton(name: String): Boolean = buttons.any { it.n
 /** Whether what came of [name] stands right below this. Below a button of a row, it stands in that row. */
 internal fun CardBlock.isPlaceFor(name: String): Boolean = when (this) {
     is CardBlock.Buttons -> buttons.any { it.name == name }
-    is CardBlock.Single -> (node as? CardNode.Control)?.name == name
+    is CardBlock.Single -> (node as? CardNode.Control)?.name == name ||
+        node is CardNode.Agenda && node.entries.any { it.button?.name == name }
     is CardBlock.Rows -> rows.any {
         when (it) {
             is CardRow.Entry -> it.item.name == name
@@ -106,7 +110,7 @@ internal fun CardBlock.isPlaceFor(name: String): Boolean = when (this) {
         }
     }
     is CardBlock.Part, is CardBlock.Cells, is CardBlock.Highlight, is CardBlock.Facts, is CardBlock.Steps,
-    is CardBlock.Split,
+    is CardBlock.Split, is CardBlock.Pages,
     -> false
 }
 
@@ -116,6 +120,7 @@ internal fun List<CardBlock>.hasPlaceFor(name: String): Boolean = any { block ->
         is CardBlock.Part -> block.blocks.hasPlaceFor(name)
         is CardBlock.Cells -> block.cells.any { it.hasPlaceFor(name) }
         is CardBlock.Split -> block.parts.any { it.hasPlaceFor(name) }
+        is CardBlock.Pages -> block.pages.any { it.hasPlaceFor(name) }
         is CardBlock.Highlight -> block.row.hasPlaceFor(name)
         is CardBlock.Rows -> block.rows.any {
             when (it) {
@@ -136,8 +141,10 @@ private fun List<CardBlock>.firstAccent(): CardNode.Button? = firstNotNullOfOrNu
         is CardBlock.Part -> block.blocks.firstAccent()
         is CardBlock.Cells -> block.cells.firstNotNullOfOrNull { it.firstAccent() }
         is CardBlock.Split -> block.parts.firstNotNullOfOrNull { it.firstAccent() }
-        // A button of one row is about that row, not about the card.
-        is CardBlock.Highlight, is CardBlock.Rows, is CardBlock.Facts, is CardBlock.Single, is CardBlock.Steps -> null
+        // A button of one row or page is about that, not about the card.
+        is CardBlock.Highlight, is CardBlock.Rows, is CardBlock.Pages, is CardBlock.Facts, is CardBlock.Single,
+        is CardBlock.Steps,
+        -> null
     }
 }
 
@@ -232,6 +239,10 @@ private class Planner {
                     val parts = node.children.map { blocks(listOf(it), scope) }.filter { it.isNotEmpty() }
                     if (parts.isNotEmpty()) blocks += CardBlock.Split(parts)
                 }
+                is CardNode.Pages -> {
+                    close()
+                    blocks += CardBlock.Pages(node, node.pages.mapIndexed { page, nodes -> blocks(nodes, "$scope$page/") })
+                }
                 is CardNode.Badge -> facts(listOf(node))
                 is CardNode.Button -> buttons(listOf(node), isLine = false)
                 is CardNode.Unknown -> node.children.forEach(::add)
@@ -239,7 +250,7 @@ private class Planner {
                 is CardNode.Option -> Unit
                 is CardNode.Text, is CardNode.Code, is CardNode.Diff, is CardNode.Progress, is CardNode.Image,
                 is CardNode.Count, is CardNode.Field, is CardNode.Cover, is CardNode.Course, is CardNode.Stepper,
-                CardNode.Divider,
+                is CardNode.Agenda, is CardNode.People, CardNode.Divider,
                 -> {
                     close()
                     blocks += CardBlock.Single(node)

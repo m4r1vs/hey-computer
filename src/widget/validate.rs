@@ -991,6 +991,12 @@ fn unknown_element(kind: &str) -> String {
         "cover" | "course" | "split" | "stepper" => {
             "only the kinds \"weather\" and \"recipe\" make it: call show_widget with one of them as \"kind\", and with its data"
         }
+        "agenda" | "people" | "pages" | "event" | "timeline" | "calendar" => {
+            "only the kind \"calendar\" makes it: call show_widget with that as \"kind\", and with its data"
+        }
+        "track" | "merge_request" | "pull_request" => {
+            "only the kind \"merge_request\" makes it: call show_widget with that as \"kind\", and with its data"
+        }
         _ => "",
     };
     let kind = line(kind, 40);

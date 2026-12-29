@@ -6,6 +6,7 @@ import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.HttpClientProvider
 import io.github.m4r1vs.heycomputer.wire.EnrollResponse
+import io.github.m4r1vs.heycomputer.wire.Request
 import java.net.Proxy
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
@@ -22,6 +23,7 @@ import mockwebserver3.RecordedRequest
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -48,12 +50,16 @@ class HeyComputerRepositoryEnrollTest {
         body = """{"id":"dev-new","name":"New phone","role":"mobile","online":true,"locked":false,"created_at":1}""",
     )
 
+    @Volatile
+    private var onPicture: () -> MockResponse = { MockResponse(code = 404) }
+
     @Before
     fun setUp() {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
                 "/api/v1/enroll" -> enrollResponse
                 "/v1/whoami" -> whoamiResponse
+                "/v1/rpc" -> onPicture()
                 else -> MockResponse(code = 404)
             }
         }
@@ -111,6 +117,25 @@ class HeyComputerRepositoryEnrollTest {
             whoamiResponse = MockResponse(code = code)
             assertKept()
         }
+    }
+
+    @Test
+    fun aPhotoIsAskedForOnceMoreIfTheKeyWasRenewed() {
+        val enrolled = working.copy(apiBaseUrl = server.url("/").toString())
+        fun timesAsked(meanwhile: EnrollmentState): Int {
+            val store = FakeStore(enrolled)
+            var times = 0
+            onPicture = {
+                times++
+                store.state.value = meanwhile
+                MockResponse(code = 401)
+            }
+            assertNull(runBlocking { repository(store).cardPicture(Request.WidgetPicture(7L, "recipe", "r1", null)) })
+            return times
+        }
+        assertEquals(2, timesAsked(enrolled.copy(activeKeyAlias = "new-key")))
+        assertEquals("the same key", 1, timesAsked(enrolled))
+        assertEquals("another server", 1, timesAsked(enrolled.copy(activeKeyAlias = "new-key", apiBaseUrl = working.apiBaseUrl)))
     }
 
     private fun assertKept() {

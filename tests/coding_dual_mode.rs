@@ -594,6 +594,16 @@ async fn sandbox_caller_token_cannot_escalate() {
             },
         ),
         ("/v1/caller/status", Request::CodingStatus { id: None }),
+        ("/v1/caller/ask", Request::TurnGet { id: 1 }),
+        (
+            "/v1/caller/ask",
+            Request::WidgetPicture {
+                turn_id: 1,
+                widget_id: "recipe".to_string(),
+                rev: "9f2c".to_string(),
+                etag: None,
+            },
+        ),
     ];
 
     for (endpoint, req) in &escalation_cases {

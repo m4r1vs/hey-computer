@@ -11,18 +11,21 @@ public struct CardView: View {
     private let copy: SharedCopy.Card
     /// What the card begins with, or its cover.
     @State private var picture: CardPicture?
+    /// Of the head without one: that too comes up on the one before.
+    @State private var bareOrder = 0
+    @Environment(\.colorScheme) private var scheme
     /// There is no answer yet about a picture.
     @State private var isWaiting: Bool
 
-    /// `image` gives the picture at an address. Without one, a card shows a symbol in
-    /// its place.
+    /// `image` gives the picture at an address. Without `image`, none is asked for, and the card has the
+    /// room for it: that is how high it is.
     public init(
         card: Card,
         input: CardInput,
         isSuperseded: Bool = false,
         abilities: CardAbilities,
         copy: SharedCopy.Card,
-        image: @escaping CardImage = { _ in nil },
+        image: CardImage? = nil,
         perform: @escaping CardPerform
     ) {
         self.card = card
@@ -33,10 +36,10 @@ public struct CardView: View {
             standing: CardStanding(isActive: card.isActive, isSuperseded: isSuperseded),
             abilities: abilities, prominent: plan.prominent, image: image, perform: perform
         )
-        let wanted = Self.wanted(plan, input.cover(of: card))
+        let wanted = Self.wanted(plan, input.cover(of: card), of: card)
         let picture = wanted.flatMap(Self.known)
         _picture = State(initialValue: picture)
-        _isWaiting = State(initialValue: wanted != nil && picture?.image == nil)
+        _isWaiting = State(initialValue: Self.isWaiting(wanted, picture))
     }
 
     /// The picture that gives the card its colors: the first of these that can be had, and until it is
@@ -46,8 +49,8 @@ public struct CardView: View {
         var size: PictureSize
     }
 
-    private static func wanted(_ plan: CardPlan, _ cover: CardNode.Cover?) -> Wanted? {
-        if let cover { return cover.addresses.isEmpty ? nil : Wanted(addresses: cover.addresses, size: .head) }
+    private static func wanted(_ plan: CardPlan, _ cover: CardNode.Cover?, of card: Card) -> Wanted? {
+        if let addresses = cover?.addresses(in: card) { return addresses.isEmpty ? nil : Wanted(addresses: addresses, size: .head) }
         if let hero = plan.hero { return Wanted(addresses: [hero.url], size: .hero) }
         return plan.headline?.image.map { Wanted(addresses: [$0.url], size: .cover) }
     }
@@ -55,6 +58,11 @@ public struct CardView: View {
     private static func known(_ wanted: Wanted) -> CardPicture? {
         let known = wanted.addresses.compactMap { CardPicture(known: $0, wanted.size) }
         return known.first { $0.image != nil } ?? known.first
+    }
+
+    private static func isWaiting(_ wanted: Wanted?, _ picture: CardPicture?) -> Bool {
+        guard let wanted, picture?.image == nil else { return false }
+        return wanted.addresses.contains { !CardPicture.lacking.contains($0) }
     }
 
     public var body: some View {
@@ -67,39 +75,56 @@ public struct CardView: View {
     }
 
     private var content: some View {
-        let cover = context.input.cover(of: card), wanted = Self.wanted(plan, cover)
-        return VStack(alignment: .leading, spacing: 0) { inside(cover) }
+        let own = context.input.cover(of: card), wanted = Self.wanted(plan, own, of: card)
+        // A photo that cannot be had leaves no room: it is a card without one then.
+        let isWithout = own?.isOnPicture == false && picture == nil && !isWaiting
+        let cover = isWithout ? own?.withoutPhoto : own
+        // A head without a picture is in the theme color too, also if there should have been one.
+        let isDrawn = cover != nil && (cover?.isDrawn == true || picture == nil && !isWaiting)
+        return VStack(alignment: .leading, spacing: 0) { inside(cover, isWithout ? card.covers.map(\.withoutPhoto) : card.covers) }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil, isWaiting: isWaiting && cover != nil) }
+            .background { CardBackdrop(picture: picture, hasHero: plan.hero != nil, isWaiting: isWaiting && cover != nil, isDrawn: isDrawn, order: order) }
             .task(id: wanted) { await load(wanted) }
     }
 
     private func load(_ wanted: Wanted?) async {
+        guard context.image != nil else { return }
         let known = wanted.flatMap(Self.known)
         // The head keeps the one before until there is another.
         if known?.image != nil || !plan.hasCover || wanted == nil, known?.url != picture?.url || known?.image !== picture?.image {
-            picture = known
+            show(known)
         }
-        isWaiting = wanted != nil && known?.image == nil
+        isWaiting = Self.isWaiting(wanted, known)
         var addresses = wanted?.addresses ?? [], isThere = false
         // A photo can take long. A scene is a file of the app, so it is there first and in its place.
         if known?.image == nil || known?.url != addresses.first { addresses.reverse() } else { addresses = [addresses[0]] }
         for address in addresses {
-            guard let image = await context.picture(address, wanted?.size ?? .hero) else { continue }
+            guard let image = await context.picture(address, wanted?.size ?? .hero) else {
+                if !Task.isCancelled { CardPicture.lacking.insert(address) }
+                continue
+            }
             let loaded = await CardPicture(image, of: address)
             guard !Task.isCancelled else { return }
-            picture = loaded
+            CardPicture.lacking.remove(address)
+            show(loaded)
             isThere = true
             isWaiting = false
         }
         guard !Task.isCancelled else { return }
-        if plan.hasCover, !isThere { picture = nil }
+        if plan.hasCover, !isThere { show(nil) }
         isWaiting = false
     }
 
-    @ViewBuilder private func inside(_ cover: CardNode.Cover?) -> some View {
+    private var order: Int { picture?.order ?? bareOrder }
+
+    private func show(_ new: CardPicture?) {
+        picture = new
+        if new == nil { bareOrder = CardPicture.next() }
+    }
+
+    @ViewBuilder private func inside(_ cover: CardNode.Cover?, _ others: [CardNode.Cover]) -> some View {
         if let cover {
-            CoverView(cover: cover, others: card.covers, picture: picture) { standing }
+            CoverView(cover: cover, others: others, photo: cover.photo(in: card), picture: picture, order: order) { standing }
         }
         if let hero = plan.hero {
             PictureButton(url: hero.url, alt: hero.alt, image: picture?.image) {
@@ -108,6 +133,15 @@ public struct CardView: View {
                 }
             }
         }
+        if plan.hasCover, plan.blocks.isEmpty, context.input.problem == nil {
+            // Only the head. A tile has the same rim all around, and its figures have room below them.
+            Color.clear.frame(height: cover?.figures.isEmpty == false ? CardMetrics.padding : CoverMetrics.rim)
+        } else {
+            rest(cover)
+        }
+    }
+
+    private func rest(_ cover: CardNode.Cover?) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             if let headline = plan.headline {
                 HeadlineLayout {
@@ -149,7 +183,7 @@ public struct CardView: View {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(card.title).font(.title2.weight(.semibold))
                 Spacer(minLength: 0)
-                standing
+                standing.foregroundStyle(.smallPrint)
                 if let count = plan.count { CountView(count: count) }
             }
             if let subtitle = card.subtitle {
@@ -161,8 +195,8 @@ public struct CardView: View {
     @ViewBuilder private var standing: some View {
         switch context.standing {
         case .live: EmptyView()
-        case .done: Label(copy.done, systemImage: "checkmark.circle").cardMeta()
-        case .superseded: Label(copy.superseded, systemImage: "clock.arrow.circlepath").cardMeta()
+        case .done: Label(copy.done, systemImage: "checkmark.circle").font(.callout)
+        case .superseded: Label(copy.superseded, systemImage: "clock.arrow.circlepath").font(.callout)
         }
     }
 }
@@ -180,7 +214,7 @@ struct CardScope {
     let standing: CardStanding
     let abilities: CardAbilities
     let prominent: String?
-    let image: CardImage
+    let image: CardImage?
     let perform: CardPerform
 
     func value(_ control: CardNode) -> InputValue? {

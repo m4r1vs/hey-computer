@@ -16,7 +16,7 @@ data class CardKey(val turnId: Long, val cardId: String)
 /**
  * What the reader has done to the cards and not sent yet: ticks, levels, typed text, unfolded parts. There is one
  * for the app, so that it is still there after scrolling, streaming and a rotation, and in both places a card is
- * shown.
+ * shown. Beside that there is what the reader looks at: the day or the point that was pressed.
  *
  * It holds only what differs from the card. When the daemon changes what an input holds or what stands beside it,
  * that wins, but a card that arrives again unchanged takes nothing back.
@@ -42,10 +42,11 @@ class CardInputs {
         val told: Map<String, Edit> = emptyMap(),
         /** What the reader did not want to tell. */
         val left: Map<String, InputValue> = emptyMap(),
+        val picks: Map<String, Pick> = emptyMap(),
         /** The highest one was changed last. */
         val changed: Long,
     ) {
-        val isEmpty: Boolean get() = edits.isEmpty() && folds.isEmpty() && told.isEmpty() && left.isEmpty()
+        val isEmpty: Boolean get() = edits.isEmpty() && folds.isEmpty() && told.isEmpty() && left.isEmpty() && picks.isEmpty()
     }
 
     /** What an input holds and no message has told, with the [line] that would. */
@@ -152,6 +153,12 @@ class CardInputs {
     fun setOpen(key: CardKey, name: String, isOpen: Boolean) =
         change(key) { it.copy(folds = it.folds + (name to isOpen)) }
 
+    /** What the reader looks at in the part called [name], if that is not what the card shows at first. */
+    internal fun pick(key: CardKey, name: String): Pick? = entries[key]?.picks?.get(name)
+
+    internal fun setPick(key: CardKey, name: String, pick: Pick?) =
+        change(key) { it.copy(picks = if (pick == null) it.picks - name else it.picks + (name to pick)) }
+
     /**
      * For every new copy of a card. What the daemon has overruled is forgotten here, or it would come back when an
      * input happens to hold its old value again.
@@ -183,6 +190,7 @@ class CardInputs {
                 folds = entry.folds,
                 told = entry.told.mapValues { it.value.toSaved() },
                 left = entry.left.mapValues { it.value.toJson() },
+                picks = entry.picks,
             )
             Json.encodeToString(card).takeIf { it.length < room }?.also { room -= it.length + 1 }
         }
@@ -203,6 +211,7 @@ class CardInputs {
                 folds = card.folds,
                 told = card.told.toEdits(),
                 left = card.left.mapNotNull { (name, value) -> InputValue.of(value)?.let { name to it } }.toMap(),
+                picks = card.picks,
                 changed = changes.incrementAndGet(),
             )
         }
@@ -254,6 +263,7 @@ class CardInputs {
         val folds: Map<String, Boolean> = emptyMap(),
         val told: Map<String, SavedEdit> = emptyMap(),
         val left: Map<String, JsonElement> = emptyMap(),
+        val picks: Map<String, Pick> = emptyMap(),
     )
 
     @Serializable

@@ -3,14 +3,18 @@ package io.github.m4r1vs.heycomputer.ui.card
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.DirectionsBike
+import androidx.compose.material.icons.automirrored.rounded.DirectionsWalk
 import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DirectionsBus
+import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Event
+import androidx.compose.material.icons.rounded.Flight
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Link
@@ -20,6 +24,8 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.Train
@@ -96,4 +102,10 @@ internal val CardIcon.image: ImageVector
         CardIcon.BRANCH -> Icons.Rounded.AccountTree
         CardIcon.MEMORY -> Icons.Rounded.Psychology
         CardIcon.NOTE -> Icons.AutoMirrored.Rounded.StickyNote2
+        CardIcon.WAY -> Icons.AutoMirrored.Rounded.DirectionsWalk
+        CardIcon.BIKE -> Icons.AutoMirrored.Rounded.DirectionsBike
+        CardIcon.CAR -> Icons.Rounded.DirectionsCar
+        CardIcon.PLANE -> Icons.Rounded.Flight
+        CardIcon.AGAIN -> Icons.Rounded.Repeat
+        CardIcon.GLOBE -> Icons.Rounded.Public
     }

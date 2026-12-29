@@ -1,0 +1,114 @@
+{
+  "about": "Nothing at all.",
+  "host": {},
+  "input": {
+    "data": {
+      "date": "2027-01-17",
+      "entries": [],
+      "lang": "de",
+      "zone": "Europe/Berlin"
+    },
+    "kind": "calendar",
+    "title": "Sonntag"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "17 · Nichts im Kalender",
+            "type": "text"
+          }
+        ],
+        "figure": "17",
+        "hours": {
+          "from": 360,
+          "rows": [
+            {
+              "spans": []
+            }
+          ],
+          "ticks": [
+            {
+              "at": 360,
+              "text": "6"
+            },
+            {
+              "at": 420,
+              "text": "7"
+            },
+            {
+              "at": 480,
+              "text": "8"
+            },
+            {
+              "at": 540,
+              "text": "9"
+            },
+            {
+              "at": 600,
+              "text": "10"
+            },
+            {
+              "at": 660,
+              "text": "11"
+            },
+            {
+              "at": 720,
+              "text": "12"
+            },
+            {
+              "at": 780,
+              "text": "13"
+            },
+            {
+              "at": 840,
+              "text": "14"
+            },
+            {
+              "at": 900,
+              "text": "15"
+            },
+            {
+              "at": 960,
+              "text": "16"
+            },
+            {
+              "at": 1020,
+              "text": "17"
+            },
+            {
+              "at": 1080,
+              "text": "18"
+            },
+            {
+              "at": 1140,
+              "text": "19"
+            },
+            {
+              "at": 1200,
+              "text": "20"
+            },
+            {
+              "at": 1260,
+              "text": "21"
+            },
+            {
+              "at": 1320,
+              "text": "22"
+            }
+          ],
+          "to": 1320
+        },
+        "over": "Sonntag",
+        "over_note": "Januar 2027",
+        "title": "Nichts im Kalender",
+        "type": "cover"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Sonntag · Januar 2027",
+    "title": "Sonntag"
+  }
+}

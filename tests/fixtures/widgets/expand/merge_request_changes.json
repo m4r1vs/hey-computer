@@ -1,0 +1,172 @@
+{
+  "about": "A pull request in which somebody asked for changes, and of which nobody looked for conflicts.",
+  "host": {},
+  "input": {
+    "data": {
+      "added": 184,
+      "approvals": {
+        "by": [
+          "Ines Duarte"
+        ],
+        "given": 1,
+        "needed": 2
+      },
+      "author": "Tom Okafor",
+      "changesRequested": [
+        {
+          "name": "Priya Nair"
+        }
+      ],
+      "commits": 4,
+      "created": "2027-01-05T09:10:00Z",
+      "files": 6,
+      "lang": "en",
+      "now": "2027-01-06T14:20Z",
+      "number": 2131,
+      "pipeline": {
+        "passed": 16,
+        "state": "success",
+        "total": 18
+      },
+      "removed": 37,
+      "repo": "harborline/uploader",
+      "reviewers": [
+        "Ines Duarte",
+        "Priya Nair"
+      ],
+      "source": "retry-uploads",
+      "state": "open",
+      "target": "main",
+      "threads_open": 2,
+      "title": "Retry failed uploads with a growing pause",
+      "turn": "you",
+      "url": "https://github.com/harborline/uploader/pull/2131"
+    },
+    "kind": "merge_request",
+    "title": "Retry failed uploads"
+  },
+  "values": {},
+  "view": {
+    "children": [
+      {
+        "children": [
+          {
+            "text": "Priya Nair requested changes",
+            "type": "text"
+          },
+          {
+            "role": "note",
+            "text": "One approval is missing, two threads are open. It is your turn.",
+            "type": "text"
+          },
+          {
+            "children": [
+              {
+                "meta": "+184 −37",
+                "title": "Changes",
+                "type": "item"
+              },
+              {
+                "meta": "6",
+                "title": "Files",
+                "type": "item"
+              },
+              {
+                "meta": "1 day",
+                "title": "Open for",
+                "type": "item"
+              }
+            ],
+            "type": "list"
+          }
+        ],
+        "figures": [
+          {
+            "label": "Changes",
+            "value": "+184 −37"
+          },
+          {
+            "label": "Files",
+            "value": "6"
+          },
+          {
+            "label": "Open for",
+            "unit": "day",
+            "value": "1"
+          }
+        ],
+        "note": "One approval is missing, two threads are open. It is your turn.",
+        "over": "Retry failed uploads with a growing pause",
+        "over_note": "harborline/uploader #2131",
+        "title": "Priya Nair requested changes",
+        "track": {
+          "into": "main",
+          "state": "open",
+          "stops": [
+            {
+              "label": "Checks",
+              "state": "done",
+              "value": "passed"
+            },
+            {
+              "label": "Threads",
+              "state": "now",
+              "value": "2 open"
+            },
+            {
+              "label": "Approvals",
+              "state": "bad",
+              "value": "changes requested"
+            }
+          ]
+        },
+        "type": "cover"
+      },
+      {
+        "children": [
+          {
+            "icon": "person",
+            "subtitle": "Approved by Ines Duarte",
+            "title": "By Tom Okafor",
+            "type": "item"
+          },
+          {
+            "icon": "branch",
+            "meta": "4 commits",
+            "title": "retry-uploads",
+            "type": "item"
+          }
+        ],
+        "type": "list"
+      },
+      {
+        "children": [
+          {
+            "action": {
+              "type": "url",
+              "url": "https://github.com/harborline/uploader/pull/2131"
+            },
+            "label": "Open pull request",
+            "name": "open",
+            "tone": "accent",
+            "type": "button"
+          },
+          {
+            "action": {
+              "text": "Summarize the changes that were requested in Pull Request #2131 (\"harborline/uploader\").",
+              "type": "compose"
+            },
+            "icon": "chat",
+            "label": "Summarize the changes wanted",
+            "name": "ask",
+            "type": "button"
+          }
+        ],
+        "type": "row"
+      }
+    ],
+    "state": "active",
+    "subtitle": "Retry failed uploads with a growing pause · harborline/uploader #2131",
+    "title": "Retry failed uploads"
+  }
+}

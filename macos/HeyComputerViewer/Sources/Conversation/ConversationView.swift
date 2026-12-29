@@ -404,6 +404,7 @@ public final class ConversationView: NSView {
         isChanging = false
         lastY = visible.minY
         place()
+        releaseUnseenCard()
     }
 
     private var isWritten: Bool {
@@ -899,11 +900,34 @@ public final class ConversationView: NSView {
 
     // MARK: Keys and finding
 
+    /// The card in which something has the focus.
+    public var focusedCard: CardSegment? {
+        guard let focus = window?.firstResponder as? NSView else { return nil }
+        return slots.lazy.compactMap { $0.view as? CardSegment }.first { focus.isDescendant(of: $0) }
+    }
+
+    /// Takes the focus from a card, for the keys to be those of the conversation again. Who types there goes
+    /// on typing.
+    public func releaseCard() {
+        if focusedCard != nil, !(window?.firstResponder is NSText) { window?.makeFirstResponder(nil) }
+    }
+
+    /// What has the keys has to be seen: a control on a card, and not only some other part of that.
+    private func releaseUnseenCard() {
+        guard let focus = window?.firstResponder as? NSView, focus.isDescendant(of: document) else { return }
+        var seen = visible
+        seen.origin.y += topInset
+        seen.size.height -= topInset + bottomInset + underlap
+        if seen.height > 0, !focus.convert(focus.bounds, to: document).intersects(seen) { releaseCard() }
+    }
+
     /// The keys with which macOS scrolls. The pages do not: each is as high as what it shows. False if
     /// the key is not one of them, or is for what has the focus.
     public func scroll(byKey key: UInt16, shift: Bool) -> Bool {
         let focus = window?.firstResponder as? NSView
-        guard focus == nil || pool.hasFocus || focus === scrollView || focus === self || focus === window?.contentView else { return false }
+        // Nothing on a card that is not text has a use for these.
+        let isOfPages = [121, 116, 115, 119].contains(key) && focusedCard != nil
+        guard isOfPages || focus == nil || pool.hasFocus || focus === scrollView || focus === self || focus === window?.contentView else { return false }
         let step = max(120, visible.height - topInset - bottomInset - underlap - 40)
         switch key {
         case 125: scroll(toY: visible.minY + 40)
