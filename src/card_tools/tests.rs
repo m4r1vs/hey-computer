@@ -36,7 +36,8 @@ impl Drop for Scratch {
 /// A program that writes its arguments to `<dir>/calls`, one call a line. It
 /// fails for the room `Attic` and takes very long for `Cellar`.
 fn tools_in(dir: &Path) -> Tools {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
     let path = dir.join("tool");
     let script = format!(
         "#!/bin/sh\n(for a in \"$@\"; do printf '[%s]' \"$a\"; done; echo) >> '{}'\n\
@@ -44,8 +45,18 @@ fn tools_in(dir: &Path) -> Tools {
          *Cellar*) sleep 60;; esac\n",
         dir.join("calls").display()
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A child writes it. A test that forks while this process has the file open would inherit the
+    // descriptor, and running it would fail with ETXTBSY.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(script.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
     let path = path.to_string_lossy().into_owned();
     Tools {
         album: path.clone(),
