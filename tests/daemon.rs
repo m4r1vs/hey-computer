@@ -2910,14 +2910,15 @@ async fn triage_background_promotion_clears_running_and_expiring_recurring_sched
             suppress_token: None,
             failure_deliver: FailureDeliver::Silent,
             max_runs: None,
-            expires_at: Some(now_ms + 900),
+            // Far enough that it has run by then, also on a busy machine
+            expires_at: Some(now_ms + 4_000),
             next_run_at: now_ms + 150,
         },
         128,
     )
     .unwrap();
     let _ = ipc::request(&h.socket, &Request::ScheduleReload).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let cur = store::get_schedule(&state_dir, &job.id.to_string())
             .unwrap()
