@@ -26,7 +26,8 @@
 //! memory, `browser` the browser bridge client, `bridge` and `messenger` the
 //! read-only messenger context, `notify` every notification that is shown,
 //! `notify_filter` triage of other programs' notifications,
-//! `keyring` the Secret Service watcher, `icons` tool icons, `attachments`
+//! `menus` the menus that the desktop's launcher shows (feature `menus`, which
+//! the server leaves out), `keyring` the Secret Service watcher, `icons` tool icons, `attachments`
 //! `--file`/`--image` loading, `lines` bounded line reading, `debug` the hidden
 //! check commands, `config` the TOML configuration, `widget` the tree of a
 //! card that every host draws natively, `card_actions` what a control of a
@@ -59,6 +60,8 @@ pub mod lines;
 pub mod liveness;
 pub mod mcp;
 pub mod memory;
+#[cfg(any(feature = "menus-ask", feature = "menus-lists"))]
+pub mod menus;
 pub mod messenger;
 pub mod mock;
 pub mod node;

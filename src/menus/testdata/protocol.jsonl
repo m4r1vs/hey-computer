@@ -1,0 +1,35 @@
+{"opened": {"v": 1, "features": ["list", "grid", "tiles", "prompt", "secret", "multi", "search", "query", "hint", "body", "other-when", "set", "section", "pictures", "wide", "value", "states", "note"]}}
+{"closed": {"reason": "picked"}}
+{"view": {"id": "main", "columns": 2, "placeholder": "Device or Action…", "status": "2 connected", "busy": true, "select": "device:AA", "icon": {"name": "bluetooth"}}}
+{"view": {"id": "password", "layout": "prompt", "parent": "main", "input": "secret", "placeholder": "Password for Café"}}
+{"view": {"id": "clipboard", "lines": 8, "accent": "tertiary", "sort": "none", "empty": "Nothing was copied yet", "actions": [{"id": "paste", "label": "Paste"}, {"id": "delete", "label": "Delete", "key": "alt+x", "confirm": "Delete?", "danger": true}]}}
+{"row": {"id": "device:AA", "title": "Headphones", "hint": "Connected · 80%", "icon": {"name": "headphones"}, "state": ["active"]}}
+{"row": {"id": "notes.desktop", "title": "Notes", "icon": {"app": "notes"}, "weight": 0.8}}
+{"rows": [{"id": "c1", "title": "#DBE99B", "icon": {"color": "#DBE99B"}}, {"id": "p1", "title": "3 MiB png", "image": "/run/user/1000/thumb.png"}]}
+{"update": {"id": "device:AA", "hint": "Connected · 79%"}}
+{"remove": ["device:BB"]}
+{"set": [{"id": "device:AA", "title": "Headphones", "hint": "Connected", "state": ["active"], "section": "Devices"}, {"id": "power", "title": "Power", "section": "Switches"}]}
+{"clear": {}}
+{"done": {}}
+{"error": {"text": "Could not connect to MX Keys"}}
+{"note": {"text": "Connected"}}
+{"close": {}}
+{"view":{"id":"main","placeholder":"Night Light…","search":"title"}}
+{"view":{"id":"q7","parent":"q6","input":"query","query":"42 "}}
+{"view":{"id":"main","input":"query","placeholder":"Ask a Question…","hint":"Wolfram|Alpha first, then Computer · start with . to ask Computer directly"}}
+{"view":{"id":"q3","parent":"main","input":"query","body":{"caption":"distance to the moon","text":"384 400 km","detail":"Wolfram|Alpha"}}}
+{"view":{"id":"s:42","parent":"main","search":"title","body":{"icon":{"name":"schedule"},"state":"active","text":"Morning brief","caption":"Schedule","detail":"Every weekday at 07:30 · next in 9 h"}}}
+{"view":{"id":"doctor","parent":"main","layout":"text","input":"none","body":{"caption":"Radio doctor","text":"awdl0: up\nchannel 6","mono":true}}}
+{"view":{"id":"folder","search":"title","placeholder":"Select Folder…","other":{"id":"path","label":"Use this path","when":"always","icon":{"name":"folder"}}}}
+{"view":{"id":"room:1","search":"title","other":{"id":"level","label":"Set brightness","when":"number"}}}
+{"set":[{"id":"aa","title":"Headphones","hint":"Connected","state":["active"],"section":"Paired"},{"id":"bb","title":"Keyboard","section":"Paired"}]}
+{"view":{"id":"main","layout":"tiles","columns":3,"width":"wide","search":"title","placeholder":"Select a Wallpaper…"}}
+{"row":{"id":"dunes.jpg","title":"dunes","image":"/tmp/example/thumbs/dunes.jpg"}}
+{"row":{"id":"room:2","title":"Kitchen","subtitle":"Relax","value":"45 %","icon":{"name":"light-on"},"state":["active"]}}
+{"note":{"text":"Pinned"}}
+{"error":{"text":""}}
+{"pick": {"view": "main", "id": "device:AA", "action": "open", "query": "head"}}
+{"pick": {"view": "emoji", "id": "😀", "ids": ["😀", "🎉"], "action": "open"}}
+{"query": {"view": "calc", "text": "12 * 7"}}
+{"submit": {"view": "password", "text": "correct horse"}}
+{"back": {"view": "password"}}

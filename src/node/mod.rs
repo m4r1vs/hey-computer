@@ -59,6 +59,8 @@ const RENEW_MISCONFIG_COOLDOWN: Duration = Duration::from_secs(3600);
 const MS_PER_DAY: i64 = 86_400_000;
 /// How long a goodbye may take. The other end may be gone already.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// What a local client reads while there is no link to the server.
+pub(crate) const NOT_CONNECTED: &str = "not connected to server";
 /// What a local client reads whose request was with the server when the link
 /// ended.
 pub(crate) const LOST_IN_FLIGHT: &str = "lost the connection to the server; the request may have run, check \
@@ -900,7 +902,7 @@ async fn handle_local_client(
         return write_reply(
             &mut write,
             &Reply::Error {
-                message: "not connected to server".to_string(),
+                message: NOT_CONNECTED.to_string(),
             },
         )
         .await;
@@ -1006,7 +1008,7 @@ async fn handle_local_client(
         return write_reply(
             &mut write,
             &Reply::Error {
-                message: "not connected to server".to_string(),
+                message: NOT_CONNECTED.to_string(),
             },
         )
         .await;
@@ -1020,7 +1022,7 @@ async fn handle_local_client(
         return write_reply(
             &mut write,
             &Reply::Error {
-                message: "not connected to server".to_string(),
+                message: NOT_CONNECTED.to_string(),
             },
         )
         .await;

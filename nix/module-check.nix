@@ -552,6 +552,51 @@
       ];
     }).config;
 
+  # What the module needs of wayland-shell, which is not an input
+  shellModule = enable: {lib, ...}: {
+    options.programs.wayland-shell = {
+      enable = lib.mkEnableOption "the shell";
+      menus = lib.mkOption {
+        default = {};
+        type = lib.types.attrsOf (lib.types.submodule {
+          options = {
+            run = lib.mkOption {type = lib.types.nonEmptyListOf lib.types.str;};
+            env = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [];
+            };
+          };
+        });
+      };
+    };
+    config.programs.wayland-shell.enable = enable;
+  };
+  menuNames = ["ask" "history" "projects" "schedules" "coding"];
+  menusWithoutShell = evaluate {menus.enable = true;};
+  menusShellOff = evaluateWith (shellModule false) {menus.names = menuNames;};
+  menusAsBuilt = evaluateWith (shellModule true) {};
+  menusOff = evaluateWith (shellModule true) {
+    menus.enable = false;
+    menus.names = menuNames;
+  };
+  menusAll = evaluateWith (shellModule true) {
+    vault = "/home/alice/Alice's Notes";
+    menus = {
+      names = menuNames;
+      poses.sleepy = ./menus.nix;
+      schedules.water-plants = {
+        title = "Water the Plants";
+        icon = "tablet";
+      };
+      wake = ["/bin/true" "bar"];
+      hyprctl = "/bin/hyprctl";
+      extraSettings.greeting = "hi";
+    };
+  };
+  menusOf = config: config.programs.wayland-shell.menus;
+  # The marker that a finished menu has in its source
+  menusBuilt = lib.filter (name: lib.hasInfix "READY: bool = true" (builtins.readFile (../src/menus + "/${name}.rs"))) menuNames;
+
   failedAssertionsOf = cfg: map (a: a.message) (lib.filter (a: !a.assertion) cfg.assertions);
 
   settingsOf = config: config.programs.hey-computer.settings;
@@ -934,6 +979,33 @@
   "node.agent.enable without mode = node must fail its assertion";
   assert lib.assertMsg (!(builtins.tryEval nodeWithBridge.programs.hey-computer.settings).success)
   "mode = node with messengerBridge.enable = true must fail SEC-9 / AC-5 assertion";
+  assert lib.assertMsg (
+    !(menusWithoutShell.programs ? wayland-shell)
+    && !full.programs.hey-computer.menus.enable
+    && !darwinNode.programs.hey-computer.menus.enable
+    && failedAssertionsOf menusWithoutShell == []
+  )
+  "the menus must evaluate without the module of wayland-shell, also when they are enabled, and be off by default";
+  assert lib.assertMsg (
+    !menusShellOff.programs.hey-computer.menus.enable
+    && menusOf menusShellOff == {}
+    && menusOf menusOff == {}
+  )
+  "no menu may be registered while the shell or menus.enable is off";
+  assert lib.assertMsg (
+    menusAsBuilt.programs.hey-computer.menus.enable
+    && lib.naturalSort (lib.attrNames (menusOf menusAsBuilt)) == lib.naturalSort menusBuilt
+  )
+  "with the shell, exactly the finished menus must be registered";
+  assert lib.assertMsg (
+    lib.length (lib.attrNames (menusOf menusAll))
+    == 5
+    && lib.length (menusOf menusAll).ask.env == 12
+    && lib.all (name: lib.hasPrefix "HEY_COMPUTER_" name && !(lib.hasInfix "*" name)) (menusOf menusAll).ask.env
+    && lib.all (name: (menusOf menusAll).${name}.env == ["HEY_COMPUTER_SOCKET"]) (lib.remove "ask" menuNames)
+    && lib.elemAt (menusOf menusAll).coding.run 1 == "coding"
+  )
+  "every menu must be registered under its name, and ask with its twelve variables by name";
   # Darwin mode = "node" launchd assertions
   assert lib.assertMsg (failedAssertionsOf darwinNode == [])
   "Darwin mode = node must pass all assertions";
@@ -1109,6 +1181,30 @@ in
       PATH=$browser_path
       command -v pdftotext > /dev/null || { echo "pdftotext is not on the browser agent's PATH" >&2; exit 1; }
       test -f "${package}/share/hey-computer/skills/browser/SKILL.md" || { echo "missing bundled browser skill" >&2; exit 1; }
+
+      # A menu starts as it is registered, with its settings, and ends with its window.
+      menu=(${lib.escapeShellArgs (menusOf menusAll).history.run})
+      test "''${menu[0]}" = "${package}/bin/hey-computer-menus"
+      settings=''${menu[3]}
+      ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .greeting == "hi" and .tmux == null
+        and .hyprctl == "/bin/hyprctl" and .wake == ["/bin/true", "bar"] and (.poses.sleepy | startswith("/nix/store/"))
+        and .schedules["water-plants"].icon == "tablet" and (.vault | endswith("Notes"))
+        and (.open | endswith("/xdg-open")) and (.scope | last == "--")' "$settings" > /dev/null
+      test -x "$(${pkgs.jq}/bin/jq -r .open "$settings")"
+      test -x "$(${pkgs.jq}/bin/jq -r '.scope[0]' "$settings")"
+      $hc --config "$(${pkgs.jq}/bin/jq -r .config "$settings")" debug config > /dev/null
+      # What is written after `closed` is thrown away, so that waits for the page.
+      : > "$TMPDIR/menu"
+      {
+        for _ in {1..100}; do
+          test ! -s "$TMPDIR/menu" || break
+          ${pkgs.coreutils}/bin/sleep 0.1
+        done
+        echo '{"closed":{"reason":"cancelled"}}'
+      } | HOME=$TMPDIR XDG_RUNTIME_DIR=$TMPDIR ${pkgs.coreutils}/bin/timeout 20 "''${menu[@]}" > "$TMPDIR/menu"
+      ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" | ${pkgs.jq}/bin/jq -e '.view.id == "history"' > /dev/null
+      # Nobody listens, which is fine, but its configuration must be
+      refuse ${pkgs.gnugrep}/bin/grep -q 'reading\|parsing' "$TMPDIR/menu"
 
       # Host Node (Linux + Darwin TOML) configs and Linux systemd unit.
       $hc --config ${linuxNodeConfig} debug config > /dev/null

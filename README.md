@@ -128,6 +128,11 @@ binary at build time, so an unknown key fails the build. The options are describ
 `graphical-session.target` and runs with `NoNewPrivileges`; `mode = "node"` runs the host node
 instead (a systemd user service on Linux, a launchd agent on macOS).
 
+With the module of [wayland-shell](https://github.com/m4r1vs/marius-wayland-shell) next to it, the
+menus of Hey Computer (`hey-computer-menus`: ask, conversations, projects, schedules, coding
+sessions) are added to that launcher: `wayland-shell menu ask`. The options below `menus` are
+described in [`nix/menus.nix`](nix/menus.nix). A menu is registered once it is finished.
+
 ## Central server and host nodes
 
 The server is `hey-computer daemon` with `[server].enabled = true`. It keeps the agents, the

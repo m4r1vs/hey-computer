@@ -69,7 +69,13 @@
     # Only what the build reads, so editing docs or Nix files does not rebuild
     # the program, and editing tests does not rebuild the release packages.
     # `AGENTS.md` files sit next to the code they are about and are no input.
-    srcFor = pkgs: withTests:
+    # Neither are the menus where they are not compiled, so that a change to one
+    # does not deploy a server. Cargo takes the missing files for a feature
+    # that is off.
+    srcFor = pkgs: {
+      withTests ? false,
+      withMenus ? true,
+    }:
       pkgs.lib.fileset.toSource {
         root = ./.;
         fileset =
@@ -94,6 +100,7 @@
           (pkgs.lib.fileset.unions (
             [(pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.)]
             ++ pkgs.lib.optional (!withTests) ./crates/hc-markdown/tests
+            ++ pkgs.lib.optionals (!withMenus) [./src/menus ./src/bin/hey-computer-menus.rs]
           ));
       };
 
@@ -180,7 +187,7 @@
         {
           pname = "hey-computer";
           version = "0.1.0";
-          src = srcFor pkgs false;
+          src = srcFor pkgs {withMenus = isLinux;};
           outputs =
             if isLinux
             then ["out" "bridge"]
@@ -194,6 +201,8 @@
               "hey-computer"
               "--bin"
               "hey-computer-viewer"
+              "--bin"
+              "hey-computer-menus"
               "--bin"
               "hey-computer-bridge"
               "--bin"
@@ -273,7 +282,7 @@
       (rustPlatformFor pkgs).buildRustPackage {
         pname = "hey-computer-server";
         version = "0.1.0";
-        src = srcFor pkgs false;
+        src = srcFor pkgs {withMenus = false;};
         outputs = ["out" "bridge"];
 
         cargoLock.lockFile = ./Cargo.lock;
@@ -611,7 +620,7 @@
       tests = (mkPlainPackage pkgs).overrideAttrs (old:
         {
           pname = "${old.pname}-tests";
-          src = srcFor pkgs true;
+          src = srcFor pkgs {withTests = true;};
           outputs = ["out"];
           cargoCheckType = "debug";
           # `cargo test` builds the binaries it needs. With `cargo build` before it, whose features
@@ -632,6 +641,8 @@
               # Nothing reads what these would write, and a backtrace needs no more than lines
               CARGO_INCREMENTAL = "0";
               CARGO_PROFILE_DEV_DEBUG = "line-tables-only";
+              # Nothing of a user is in a build, see `src/menus/test.rs`
+              ISOLATED = "1";
             };
         }
         // pkgs.lib.optionalAttrs (!isLinux) {
@@ -746,6 +757,8 @@
               socat
               sqlcipher
             ]
+            # For scripts/menus-isolated.sh
+            ++ pkgs.lib.optionals isLinux [bubblewrap dbus]
             ++ (runtimeTools pkgs);
 
           env = {

@@ -1171,6 +1171,8 @@
     || nodeCapsConfigured
     || nodeAgentConfigured;
 in {
+  imports = [./menus.nix];
+
   options.programs.hey-computer = {
     enable = mkEnableOption "Hey Computer, a daemon for Computer that keeps one ACP agent warm";
 

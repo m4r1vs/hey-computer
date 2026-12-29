@@ -31,6 +31,7 @@ pub struct SharedCopy {
     pub status: StatusCopy,
     pub empty: EmptyCopy,
     pub coding: CodingCopy,
+    pub menus: MenusCopy,
     pub card: CardCopy,
 }
 
@@ -154,6 +155,177 @@ pub struct EmptyCopy {
 pub struct CodingCopy {
     pub takeover: String,
     pub handback: String,
+}
+
+/// The menus of the launcher (`src/menus/`). `{name}` and the like are filled in there.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenusCopy {
+    pub failure: MenuFailureCopy,
+    pub ask: MenuAskCopy,
+    pub row: MenuRowCopy,
+    pub history: MenuHistoryCopy,
+    pub projects: MenuProjectsCopy,
+    pub schedules: MenuSchedulesCopy,
+    pub coding: MenuCodingCopy,
+}
+
+/// Why a request came to nothing, besides [`FailCopy`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuFailureCopy {
+    pub offline: String,
+    pub locked: String,
+    pub unanswered: String,
+    pub not_opened: String,
+    pub refused: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuAskCopy {
+    pub about: String,
+    pub about_one: String,
+    pub about_many: String,
+    pub about_files: String,
+    pub about_items: String,
+    pub reply: String,
+    pub steer: String,
+    pub commands: String,
+    pub commands_reply: String,
+    pub locked: String,
+    pub starting: String,
+    pub project: String,
+    pub active: String,
+    pub needs_input: String,
+    pub spoken: String,
+    pub overview: String,
+    pub sending: String,
+    pub too_many: String,
+    pub too_large: String,
+}
+
+/// What several menus call the same.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuRowCopy {
+    pub untitled: String,
+    pub open: String,
+    pub more: String,
+    pub copy: String,
+    pub reply: String,
+    pub ask: String,
+    pub cancel: String,
+    pub stop: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuHistoryCopy {
+    pub placeholder: String,
+    pub actions: String,
+    pub schedules: String,
+    pub working: String,
+    pub queued: String,
+    pub failed: String,
+    pub turns: String,
+    pub one_widget: String,
+    pub widgets: String,
+    pub conversation: String,
+    pub turn: String,
+    pub open_live: String,
+    pub follow_up: String,
+    pub follow_up_hint: String,
+    pub reply_hint: String,
+    pub quick_reply: String,
+    pub steer: String,
+    pub steer_hint: String,
+    pub cancel: String,
+    pub cancel_confirm: String,
+    pub nothing_to_cancel: String,
+    pub copy_answer: String,
+    pub copy_prompt: String,
+    pub copy_id: String,
+    pub no_answer: String,
+    pub no_prompt: String,
+    pub copied_answer: String,
+    pub copied_prompt: String,
+    pub copied_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuProjectsCopy {
+    pub placeholder: String,
+    pub actions: String,
+    pub empty_hint: String,
+    pub active: String,
+    pub planning: String,
+    pub done: String,
+    pub archived: String,
+    pub other: String,
+    pub ask: String,
+    pub open_note: String,
+    pub note: String,
+    pub no_note: String,
+    pub pin: String,
+    pub unpin: String,
+    pub pinned: String,
+    pub unpinned: String,
+    pub set_planning: String,
+    pub set_active: String,
+    pub set_done: String,
+    pub set_archived: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuSchedulesCopy {
+    pub placeholder: String,
+    pub actions: String,
+    pub running: String,
+    pub active: String,
+    pub failed: String,
+    pub failing: String,
+    pub last: String,
+    pub all: String,
+    pub all_value: String,
+    pub all_hint: String,
+    pub open_hint: String,
+    pub run: String,
+    pub triggered: String,
+    pub pause: String,
+    pub resume: String,
+    pub latest_turn: String,
+    pub delete: String,
+    pub delete_confirm: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuCodingCopy {
+    pub placeholder: String,
+    pub actions: String,
+    pub empty_hint: String,
+    pub no_results: String,
+    pub search_all: String,
+    pub results: String,
+    pub live: String,
+    pub live_computer: String,
+    pub live_background: String,
+    pub live_taken_over: String,
+    pub elsewhere: String,
+    pub sandbox: String,
+    pub open_in_tmux: String,
+    pub copy_resume: String,
+    pub copied: String,
+    pub no_id: String,
+    pub no_metadata: String,
+    pub stop: String,
+    pub stop_confirm: String,
+    pub stopped: String,
+    pub handback_confirm: String,
+    pub handed_back: String,
 }
 
 /// What a host says on a card besides the card's own text.

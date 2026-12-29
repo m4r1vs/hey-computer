@@ -1,0 +1,5 @@
+{"type":"coding_list","sessions":[
+{"cli":"claude","session_id":"11111111-2222-3333-4444-555555555555","title":"Fix the pump","cwd":"/home/me/garden","status":"running","is_live":true,"is_background_job":false,"tmux_session_name":"main","tmux_window_name":"pump","tmux_pane_id":"%12","updated_at_ms":1798560000000,"project_slug":"garden","managed":{"id":"hc-1","owner":"orchestrator","status":"running","last_summary":"","handback_requested":false},"target_host":"local"},
+{"cli":"claude","session_id":"22222222-3333-4444-5555-666666666666","title":"Count the bees","cwd":"/home/me/bees","status":"needs_attention","is_live":true,"is_background_job":false,"updated_at_ms":1798559000000,"target_host":"local:device-greenhouse","target_host_name":"greenhouse"},
+{"cli":"agy","session_id":"66666666-7777-8888-9999-000000000000","title":"Label the seeds","cwd":"/home/me/seeds","status":"stopped","is_live":false,"is_background_job":false,"updated_at_ms":1798300000000,"target_host":"local"}],
+"warnings":["node greenhouse did not answer"]}

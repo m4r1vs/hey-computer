@@ -1407,7 +1407,10 @@ struct SpawnedViewer {
 /// Create an unlinked `0600` file for a detached child's stderr so writes after
 /// this process exits never kill the child with SIGPIPE and no temp file is left
 /// behind on disk.
-fn unlinked_log_file(dir: &Path, prefix: &str) -> anyhow::Result<(std::fs::File, Stdio)> {
+pub(crate) fn unlinked_log_file(
+    dir: &Path,
+    prefix: &str,
+) -> anyhow::Result<(std::fs::File, Stdio)> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let n = LOG_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1942,7 +1945,7 @@ async fn report_clipboard_failure(config: &PresentConfig, detail: &str) {
     show(config, &compose::error("Cannot copy", detail)).await;
 }
 
-fn child_failure_detail(
+pub(crate) fn child_failure_detail(
     program: &str,
     status: std::process::ExitStatus,
     log: &mut std::fs::File,

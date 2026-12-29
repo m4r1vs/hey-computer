@@ -1311,7 +1311,7 @@ enum DebugCommand {
     },
 }
 
-fn init_tracing(verbose: u8) {
+pub(crate) fn init_tracing(verbose: u8) {
     let default = match verbose {
         0 => "hey_computer=info",
         1 => "hey_computer=debug",
@@ -3918,45 +3918,45 @@ fn schedule_mode(job: &store::ScheduleRecord) -> &'static str {
 }
 
 #[derive(serde::Serialize)]
-struct ScheduleTurnSummary {
-    id: u64,
-    status: store::TurnStatus,
-    created_at_ms: i64,
-    created_local: String,
-    relative_time: String,
+pub(crate) struct ScheduleTurnSummary {
+    pub(crate) id: u64,
+    pub(crate) status: store::TurnStatus,
+    pub(crate) created_at_ms: i64,
+    pub(crate) created_local: String,
+    pub(crate) relative_time: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    finished_at_ms: Option<i64>,
+    pub(crate) finished_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
-    profile: String,
-    has_answer: bool,
-    widget_count: usize,
-    answer_preview: String,
+    pub(crate) profile: String,
+    pub(crate) has_answer: bool,
+    pub(crate) widget_count: usize,
+    pub(crate) answer_preview: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    suppressed_token: Option<String>,
+    pub(crate) suppressed_token: Option<String>,
 }
 
 #[derive(serde::Serialize)]
-struct ScheduleListEntry {
+pub(crate) struct ScheduleListEntry {
     #[serde(flatten)]
-    record: store::ScheduleRecord,
-    title: String,
-    human_schedule: String,
-    mode: &'static str,
-    running: bool,
+    pub(crate) record: store::ScheduleRecord,
+    pub(crate) title: String,
+    pub(crate) human_schedule: String,
+    pub(crate) mode: &'static str,
+    pub(crate) running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_run_local: Option<String>,
+    pub(crate) next_run_local: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    next_run_relative: Option<String>,
+    pub(crate) next_run_relative: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    last_run_local: Option<String>,
+    pub(crate) last_run_local: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    last_run_relative: Option<String>,
+    pub(crate) last_run_relative: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    latest_turn_id: Option<u64>,
+    pub(crate) latest_turn_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    active_turn_id: Option<u64>,
+    pub(crate) active_turn_id: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -3990,7 +3990,7 @@ async fn query_running_schedules_with_transport(transport: &transport::Transport
     }
 }
 
-fn enrich_schedule_from_turns(
+pub(crate) fn enrich_schedule_from_turns(
     job: store::ScheduleRecord,
     turns: Vec<store::TurnRecord>,
     running_ids: &[u64],
@@ -4073,7 +4073,7 @@ fn enrich_schedule_from_turns(
     (entry, recent_turns)
 }
 
-fn enrich_schedule(
+pub(crate) fn enrich_schedule(
     state_dir: &Path,
     job: store::ScheduleRecord,
     running_ids: &[u64],
@@ -4557,6 +4557,71 @@ async fn schedule_cmd(
     }
 }
 
+/// How long `ask` waits until the daemon has taken the question.
+const ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a client asks, before it is known how the daemon is reached.
+#[derive(Debug, Default)]
+pub(crate) struct Question {
+    pub(crate) text: String,
+    pub(crate) wait: bool,
+    pub(crate) new: bool,
+    pub(crate) profile: Option<String>,
+    pub(crate) suppress_token: Option<String>,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) images: Vec<PathBuf>,
+    pub(crate) source: InputSource,
+    pub(crate) reply_to: Option<u64>,
+    pub(crate) interrupt: bool,
+    pub(crate) automated: bool,
+    pub(crate) project: Option<String>,
+    pub(crate) caller: Option<CallerKind>,
+    pub(crate) caller_cwd: Option<PathBuf>,
+    pub(crate) depth: u8,
+    pub(crate) orchestrated_session_id: Option<String>,
+}
+
+/// Sends a question and waits at most `limit` until the daemon has taken it. Tells the user nothing
+/// and does not look for recursion: both are up to the caller.
+pub(crate) async fn submit_ask(
+    config: &Config,
+    transport: &transport::Transport,
+    question: Question,
+    limit: std::time::Duration,
+) -> Result<(u64, transport::TransportStream)> {
+    let mut attachments = resolve_attachments(question.files, question.images)?;
+    let origin = if transport.is_direct_remote() {
+        attachments = attachments::inline_all(&attachments)?;
+        Some(transport::build_origin_context(config, None))
+    } else {
+        None
+    };
+    let req = Request::Ask {
+        text: question.text,
+        wait: question.wait,
+        new: question.new,
+        profile: question.profile,
+        suppress_token: question.suppress_token,
+        attachments,
+        source: question.source,
+        reply_to: question.reply_to,
+        interrupt: question.interrupt,
+        thread_hop: 0,
+        stream: false,
+        distill: false,
+        schedule_id: None,
+        automated: question.automated,
+        project: question.project,
+        caller: question.caller,
+        caller_cwd: question.caller_cwd,
+        depth: question.depth,
+        orchestrated_session_id: question.orchestrated_session_id,
+        origin,
+    };
+    request_size(&req)?;
+    transport.ask_request_within(&req, limit).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     config: &Config,
@@ -4635,42 +4700,29 @@ async fn ask(
         return Ok(ExitCode::from(2));
     }
 
-    let accepted = match (text, resolve_attachments(files, images)) {
-        (Ok(text), Ok(mut attachments)) => {
-            let origin = if transport.is_direct_remote() {
-                attachments = attachments::inline_all(&attachments)?;
-                Some(transport::build_origin_context(config, None))
-            } else {
-                None
-            };
-            let req = Request::Ask {
+    let accepted = match text {
+        Ok(text) => {
+            let question = Question {
                 text,
                 wait,
                 new,
                 profile,
                 suppress_token,
-                attachments,
+                files,
+                images,
                 source,
                 reply_to,
                 interrupt,
-                thread_hop: 0,
-                stream: false,
-                distill: false,
-                schedule_id: None,
                 automated,
                 project,
                 caller,
                 caller_cwd,
                 depth,
                 orchestrated_session_id,
-                origin,
             };
-            match request_size(&req) {
-                Ok(()) => transport.ask_request(&req).await,
-                Err(e) => Err(e),
-            }
+            submit_ask(config, transport, question, ACCEPT_TIMEOUT).await
         }
-        (Err(e), _) | (_, Err(e)) => Err(e),
+        Err(e) => Err(e),
     };
     let (id, mut client) = match accepted {
         Ok(accepted) => accepted,
@@ -4749,7 +4801,7 @@ async fn ask(
     }
 }
 
-async fn notify_projects_reload(socket: &Path) {
+pub(crate) async fn notify_projects_reload(socket: &Path) {
     let _ = ipc::request(socket, &Request::ProjectsReload).await;
 }
 
@@ -4764,10 +4816,10 @@ fn parse_conversation_id_from_tag_message(message: &str) -> Option<u64> {
 }
 
 #[derive(serde::Serialize)]
-struct ProjectListItem {
+pub(crate) struct ProjectListItem {
     #[serde(flatten)]
-    summary: projects::ProjectSummary,
-    agent: projects::AgentProjectConfig,
+    pub(crate) summary: projects::ProjectSummary,
+    pub(crate) agent: projects::AgentProjectConfig,
 }
 
 async fn projects_cmd(
@@ -6187,7 +6239,7 @@ async fn coding_attach_cmd(
 
 /// Refuse a request the daemon would refuse, before connecting: its line,
 /// once encoded (escaping makes it longer than the text), must fit.
-fn request_size(request: &Request) -> Result<()> {
+pub(crate) fn request_size(request: &Request) -> Result<()> {
     let line = protocol::encode(request);
     if line.len() + 1 > MAX_REQUEST_LINE {
         anyhow::bail!(

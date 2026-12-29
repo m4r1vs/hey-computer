@@ -15,7 +15,8 @@ Around it: the Android app (`android/`), the dashboard (`dashboard/`, Svelte), t
 `cargo` exists only inside `nix develop`:
 
 ```sh
-cargo test --workspace                    # unit tests, and integration tests against a mock agent
+cargo test --workspace --no-run && scripts/menus-isolated.sh cargo test --offline --workspace
+                                          # unit tests, and integration tests against a mock agent
 cargo test --test daemon <test_name>      # one integration test
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --check
@@ -23,6 +24,8 @@ alejandra -q flake.nix nix/*.nix          # never `nix fmt` without a path
 nix flake check                           # the gate: every commit passes it
 ```
 
+- The tests of `src/menus/` end the whole run with exit code 97 outside of
+  `scripts/menus-isolated.sh`, because a menu looks for the daemon you use.
 - A flake sees only git-tracked files: `git add -N` a new file before `nix build` or
   `nix flake check`.
 - After changing a wire type (`src/protocol.rs` or a type it embeds):

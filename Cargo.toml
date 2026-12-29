@@ -17,6 +17,11 @@ path = "src/bin/hey-computer-viewer.rs"
 required-features = ["viewer"]
 
 [[bin]]
+name = "hey-computer-menus"
+path = "src/bin/hey-computer-menus.rs"
+required-features = ["menus"]
+
+[[bin]]
 name = "hey-computer-bridge"
 path = "src/bin/hey-computer-bridge.rs"
 
@@ -31,8 +36,12 @@ members = ["crates/hc-markdown"]
 exclude = ["android/native"]
 
 [features]
-default = ["viewer"]
+default = ["viewer", "menus"]
 viewer = ["dep:gtk4", "dep:webkit6"]
+# The menus of the launcher (`src/menus/`). Each half builds without the other.
+menus = ["menus-ask", "menus-lists"]
+menus-ask = []
+menus-lists = []
 
 [dependencies]
 anyhow = "1.0.104"

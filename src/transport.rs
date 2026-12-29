@@ -643,9 +643,18 @@ impl Transport {
     /// Submit `Request::Ask` and wait for `Reply::Accepted`. An error is [`ipc::Unanswered`] if the
     /// daemon may have the request all the same.
     pub async fn ask_request(&self, req: &Request) -> Result<(u64, TransportStream)> {
+        self.ask_request_within(req, Duration::from_secs(10)).await
+    }
+
+    /// [`Self::ask_request`] for a caller that waits longer or shorter for the reply.
+    pub async fn ask_request_within(
+        &self,
+        req: &Request,
+        limit: Duration,
+    ) -> Result<(u64, TransportStream)> {
         let mut stream = self.send(req).await?;
         let reply = stream
-            .next(Some(Duration::from_secs(10)))
+            .next(Some(limit))
             .await
             .map_err(|err| ipc::Unanswered(format!("{err:#}")))?;
         match reply {
