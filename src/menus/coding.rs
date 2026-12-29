@@ -359,15 +359,17 @@ impl List for Coding {
             }
             None => (self.parent.clone(), None),
         };
+        let busy = found.is_none() && self.board.loading();
         let view = View {
             parent,
             status,
             icon: Some(Icon::named(ICON)),
-            busy: found.is_none() && self.board.loading(),
+            busy,
             empty: found.map(|_| empty),
             // Without the text that a search was made of
             query: Some(String::new()),
-            other: Some(Other {
+            // Not before the rows, or Enter would search for what is about to be found
+            other: (!busy).then(|| Other {
                 id: "search".to_string(),
                 label: words.search_all.clone(),
                 when: When::Always,
@@ -477,9 +479,11 @@ impl List for Coding {
         left
     }
 
+    /// Each on a line of its own, as there is one for every machine that is off.
     fn warning(&self) -> Option<String> {
         let warnings = self.found()?.warnings.iter().map(|warning| clean(warning));
-        Some(join(warnings)).filter(|text| !text.is_empty())
+        let warnings: Vec<_> = warnings.filter(|text| !text.is_empty()).collect();
+        Some(warnings.join("\n")).filter(|text| !text.is_empty())
     }
 
     fn refreshes(&self) -> bool {
@@ -500,7 +504,9 @@ mod tests {
 
     async fn opened(tools: &Tools, bench: &Bench) -> Window {
         let mut window = bench.open(Page::Coding, tools);
-        window.until(|page| !page.rows.is_empty()).await;
+        window
+            .until(|page| !page.rows.is_empty() && !page.view.busy)
+            .await;
         window
     }
 
@@ -535,7 +541,7 @@ mod tests {
     }
 
     fn on(id: &str) -> impl Fn(&Shown) -> bool {
-        move |page| page.view.id == id && !page.rows.is_empty()
+        move |page| page.view.id == id && !page.rows.is_empty() && !page.view.busy
     }
 
     #[tokio::test]
@@ -591,6 +597,52 @@ mod tests {
         }
         assert_eq!(window.error().await, "node greenhouse did not answer");
         assert_eq!(daemon.asked(), [list(None)]);
+        window.cancel().await;
+    }
+
+    /// The shell selects the only row there is, and keeps it when others come.
+    #[tokio::test]
+    async fn a_search_is_only_offered_once_the_rows_are_there() {
+        let bench = Bench::new("coding-early");
+        let daemon = FakeDaemon::start(&bench);
+        let mut window = bench.open(Page::Coding, &bench.tools(&daemon));
+        for id in ["coding", "search:seeds"] {
+            window.until(|page| page.view.id == id).await;
+            assert!(window.page.view.busy);
+            assert_eq!(window.page.view.other, None);
+            window.until(|page| !page.rows.is_empty()).await;
+            assert_eq!(window.page.view.other, None);
+            window.until(|page| page.view.other.is_some()).await;
+            assert!(!window.page.view.busy);
+            window.act("", "search", "seeds").await;
+        }
+        window.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn a_search_can_be_tried_after_a_failure() {
+        let bench = Bench::new("coding-failure");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.refuse("no");
+        let mut window = bench.open(Page::Coding, &bench.tools(&daemon));
+        assert_eq!(window.error().await, "no");
+        assert!(window.page.view.other.is_some());
+        window.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn every_warning_has_its_own_line() {
+        let bench = Bench::new("coding-warnings");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.answer(|request| {
+            let warnings = ["greenhouse is\noff", " ", "shed is off"];
+            matches!(request, Request::CodingList { .. }).then(|| Reply::CodingList {
+                sessions: sessions(),
+                warnings: warnings.map(str::to_string).to_vec(),
+            })
+        });
+        let mut window = opened(&bench.tools(&daemon), &bench).await;
+        assert_eq!(window.error().await, "greenhouse is off\nshed is off");
         window.cancel().await;
     }
 

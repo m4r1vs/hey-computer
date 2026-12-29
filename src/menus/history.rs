@@ -157,6 +157,8 @@ impl History {
             &thread.request,
             thread.latest_status.as_deref().unwrap_or_default(),
             question.map_or("", |asked| &asked.question),
+            // Also what is cut off below
+            &thread.title,
         ]
         .join(" ");
         Row {
@@ -442,7 +444,7 @@ impl List for History {
             }
             "copy-prompt" => self.copy_turn(row, action, turn, What::Prompt),
             "copy-answer" => self.copy_turn(row, action, turn, What::Answer),
-            "copy-id" => self.board.copy(number),
+            "copy-id" => self.board.copy_as(number, &words.copied_id),
             _ => self.board.open(&view[..3]),
         }
         Next::Stay
@@ -450,15 +452,15 @@ impl List for History {
 
     fn extra(&mut self, copied: Copied) {
         let words = &copy::shared().menus.history;
-        let missing = match copied.what {
-            What::Prompt => &words.no_prompt,
-            What::Answer => &words.no_answer,
+        let (missing, said) = match copied.what {
+            What::Prompt => (&words.no_prompt, &words.copied_prompt),
+            What::Answer => (&words.no_answer, &words.copied_answer),
         };
-        let text = match copied.text {
-            Ok(text) => text.filter(|text| !text.trim().is_empty()),
-            Err(failure) => return self.board.window.error(failure.to_string()),
+        let (text, missing) = match copied.text {
+            Ok(text) => (text.filter(|t| !t.trim().is_empty()), missing.clone()),
+            Err(failure) => (None, failure.to_string()),
         };
-        // The prompt is in the list as well, only shorter
+        // The prompt is in the list as well, only shorter. So it can be copied without the daemon
         let text = text.or_else(|| {
             let talk = self.find(&copied.row)?;
             (copied.what == What::Prompt).then(|| match talk {
@@ -467,8 +469,8 @@ impl List for History {
             })
         });
         match text {
-            Some(text) => self.board.copy(text),
-            None => self.board.window.error(missing.as_str()),
+            Some(text) => self.board.copy_as(text, said),
+            None => self.board.window.error(missing),
         }
     }
 }
@@ -494,6 +496,10 @@ pub(super) mod list {
     use super::super::text;
     use super::super::tools::Tools;
     use super::super::{End, Page, open};
+    use crate::config::Present;
+    use crate::copy;
+    use crate::notify::{self, compose};
+    use crate::present::{self, Urgency};
 
     pub type Answer<T> = Result<T, Failure>;
 
@@ -610,10 +616,34 @@ pub(super) mod list {
             self.tools.open(&self.window, args);
         }
 
-        /// Copies a text and closes the window. A notification says what was copied, or why not.
+        /// Copies a text and closes the window. A notification has its beginning, or why not.
         pub fn copy(&self, text: String) {
             self.window.close();
             self.tools.copy(text);
+        }
+
+        /// The same for a text that nobody else should read. The notification is only `said`.
+        pub fn copy_as(&self, text: String, said: &str) {
+            self.window.close();
+            let (tools, window) = (self.tools.clone(), self.window.clone());
+            let said = said.to_string();
+            self.tools.spawn(async move {
+                // Its own notification would have the beginning of the text
+                let silent = Present {
+                    notifications: false,
+                    ..tools.config.present.clone()
+                };
+                match present::copy_to_clipboard(&silent, &text).await {
+                    Ok(()) => tell(&tools, &said).await,
+                    Err(why) => tools.report(&window, NOT_COPIED, &why.to_string()).await,
+                }
+            });
+        }
+
+        /// Says what was done by an action that closed the window, which otherwise says it itself.
+        pub fn tell(&self, said: String) {
+            let tools = self.tools.clone();
+            self.tools.spawn(async move { tell(&tools, &said).await });
         }
 
         /// Changes something at the daemon, also if the window closes meanwhile.
@@ -694,6 +724,11 @@ pub(super) mod list {
                 None => (None, Vec::new()),
             };
             let new = old_view.as_ref().is_none_or(|old| old.id != view.id);
+            // The rows of a page that is already open come before the rest. With `other` first, the
+            // typed text would be the only row for a moment, and stay selected above better ones
+            if !new && rows != old_rows {
+                self.window.set(rows.clone());
+            }
             if select.is_some() || old_view.as_ref() != Some(&view) {
                 let query = query.filter(|_| new && select.is_none());
                 self.window.view(View {
@@ -703,10 +738,20 @@ pub(super) mod list {
                 });
             }
             // A new page has no rows, and says with the first ones that it can be shown
-            if (new && !(rows.is_empty() && view.busy)) || (!new && rows != old_rows) {
+            if new && !(rows.is_empty() && view.busy) {
                 self.window.set(rows.clone());
             }
             self.shown = Some((view, rows));
+        }
+    }
+
+    /// As `present` says it.
+    const NOT_COPIED: &str = "Cannot copy";
+
+    async fn tell(tools: &Tools, said: &str) {
+        let notice = compose::notice(&copy::shared().brand.app, said, Urgency::Low);
+        if let Err(error) = notify::show_once(&tools.config.present, &notice).await {
+            tracing::warn!("a notification could not be shown: {error}");
         }
     }
 
@@ -945,12 +990,14 @@ mod tests {
         };
         let tools = bench.tools_with(daemon, settings, vec![], []);
         let mut window = bench.open(Page::History, &tools);
-        window.until(|page| !page.rows.is_empty()).await;
+        window
+            .until(|page| !page.rows.is_empty() && !page.view.busy)
+            .await;
         (window, tools)
     }
 
     fn on(id: &'static str) -> impl Fn(&Shown) -> bool {
-        move |page| page.view.id == id && !page.rows.is_empty()
+        move |page| page.view.id == id && !page.rows.is_empty() && !page.view.busy
     }
 
     #[tokio::test]
@@ -1240,22 +1287,21 @@ mod tests {
 
     #[tokio::test]
     async fn whole_texts_are_copied() {
-        // A notification takes the first `#` for a heading
         for (row, key, copied, said) in [
             (
                 "38",
                 "copy-answer",
                 "Rye needs more water.\n\nKnead it less.",
-                "Copied Rye needs more water.",
+                "Copied answer",
             ),
-            ("38", "copy-id", "#38 (turn #40)", "Copied 38 (turn #40)"),
-            ("37", "copy-id", "#37", "Copied 37"),
+            ("38", "copy-id", "#38 (turn #40)", "Copied conversation ID"),
+            ("37", "copy-id", "#37", "Copied conversation ID"),
             // The daemon does not have this one, so what the list has
             (
                 "41",
                 "copy-prompt",
                 "Plan the garden for spring",
-                "Copied Plan the garden for spring",
+                "Copied prompt",
             ),
         ] {
             let bench = Bench::new(&format!("history-copy-{row}-{key}"));
@@ -1266,9 +1312,41 @@ mod tests {
             tools.settle().await;
             let notices = bench.calls("notify");
             assert_eq!(notices.len(), 1, "{notices:?}");
-            assert!(notices[0].ends_with(said), "{notices:?}");
+            // Nothing of the text, which others may see on the screen
+            let whole = format!("-- Hey Computer {said}");
+            assert!(notices[0].ends_with(&whole), "{notices:?}");
             assert_eq!(bench.clipboard(), copied);
         }
+    }
+
+    #[tokio::test]
+    async fn a_text_that_was_not_copied_is_said_once() {
+        let bench = Bench::new("history-not-copied");
+        let daemon = FakeDaemon::start(&bench);
+        bench.program("clipboard", "echo 'no seat' >&2; exit 1");
+        let (mut window, tools) = opened(&bench, &daemon).await;
+        window.pick("38", "copy-id").await;
+        assert!(window.closed().await);
+        tools.settle().await;
+        let notices = bench.calls("notify");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("Cannot copy"), "{notices:?}");
+        assert!(notices[0].contains("no seat"), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn without_the_daemon_the_prompt_of_the_list_is_copied() {
+        let bench = Bench::new("history-copy-offline");
+        let daemon = FakeDaemon::start(&bench);
+        let (mut window, tools) = opened(&bench, &daemon).await;
+        daemon.refuse(crate::node::NOT_CONNECTED);
+        // The list does not have a whole answer
+        window.pick("38", "copy-answer").await;
+        assert_eq!(window.error().await, Failure::Offline.to_string());
+        window.pick("41", "copy-prompt").await;
+        assert!(window.closed().await);
+        tools.settle().await;
+        assert_eq!(bench.clipboard(), "Plan the garden for spring");
     }
 
     #[tokio::test]

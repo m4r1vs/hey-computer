@@ -363,7 +363,9 @@ mod tests {
 
     async fn opened(tools: &Tools, bench: &Bench) -> Window {
         let mut window = bench.open(Page::Schedules, tools);
-        window.until(|page| !page.rows.is_empty()).await;
+        window
+            .until(|page| !page.rows.is_empty() && !page.view.busy)
+            .await;
         window
     }
 

@@ -5,7 +5,7 @@ use std::path::Path;
 use super::history::list::{self, Answer, Board, List, Next, offer};
 use super::shell::{Action, Icon, Row, Shell, State, View};
 use super::subject::Subject;
-use super::text::{clean, join, trunc};
+use super::text::{clean, fill, join, trunc};
 use super::tools::Tools;
 use super::{About, End, Page};
 use crate::cli::ProjectListItem;
@@ -17,6 +17,9 @@ pub const READY: bool = true;
 
 /// In the field.
 const ICON: &str = "folder";
+
+/// Obsidian can be on another workspace.
+const OPENED: &str = "Opened in Obsidian: {title}";
 
 pub async fn run(tools: &Tools, shell: &mut Shell, parent: Option<&str>) -> End {
     let (board, news) = Board::new(tools, shell);
@@ -156,7 +159,12 @@ impl Projects {
             actions.push(Action::new("pin", label).key("alt+p"));
         }
         actions.push(Action::new("more", &short.more).key("alt+m"));
-        let mut keywords = vec![summary.slug.as_str(), summary.status.as_str()];
+        // The title as well, as it is cut off below
+        let mut keywords = vec![
+            summary.slug.as_str(),
+            summary.status.as_str(),
+            summary.title.as_str(),
+        ];
         if summary.pinned {
             keywords.push("pinned");
         }
@@ -328,6 +336,10 @@ impl List for Projects {
                     (Some(open), Some(link)) => {
                         let command = vec![open.into(), link.into()];
                         self.board.tools.open_program(&self.board.window, command);
+                        // Else it did not start, and the window says so
+                        if !self.board.window.is_open() {
+                            self.board.tell(fill(OPENED, "title", title(project)));
+                        }
                     }
                     _ => {
                         let words = &copy::shared().menus.projects;
@@ -358,7 +370,9 @@ mod tests {
 
     async fn opened(tools: &Tools, bench: &Bench) -> Window {
         let mut window = bench.open(Page::Projects, tools);
-        window.until(|page| !page.rows.is_empty()).await;
+        window
+            .until(|page| !page.rows.is_empty() && !page.view.busy)
+            .await;
         window
     }
 
@@ -471,6 +485,25 @@ mod tests {
         assert_eq!(title(&project), "x");
     }
 
+    #[tokio::test]
+    async fn the_end_of_a_long_title_is_found() {
+        let bench = Bench::new("projects-long");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.answer(|request| {
+            let mut long = summary("long", ProjectStatus::Active, false);
+            long.title =
+                "Letters to the editor of a magazine that nobody has printed for years".into();
+            matches!(request, Request::ProjectsList { .. }).then(|| Reply::ProjectsList {
+                projects: vec![long],
+            })
+        });
+        let mut window = opened(&bench.tools(&daemon), &bench).await;
+        let row = window.page.row("long");
+        assert!(row.title.ends_with('…') && !row.title.contains("printed"));
+        assert!(row.keywords.as_deref().unwrap().contains("printed"));
+        window.cancel().await;
+    }
+
     #[test]
     fn a_link_to_a_note_has_no_ending() {
         let vault = Path::new("/home/me/My Vault");
@@ -483,12 +516,13 @@ mod tests {
 
     #[tokio::test]
     async fn it_opens_the_app_and_the_note() {
-        for (action, program, call) in [
-            ("open", "hey-computer", "view --project garden"),
+        for (action, program, call, said) in [
+            ("open", "hey-computer", "view --project garden", None),
             (
                 "note",
                 "open",
                 "obsidian://open?vault=Vault&file=Projects/Garden",
+                Some("-- Hey Computer Opened in Obsidian: Garden"),
             ),
         ] {
             let bench = Bench::new(&format!("projects-{action}"));
@@ -499,7 +533,33 @@ mod tests {
             assert!(window.closed().await);
             tools.settle().await;
             assert_eq!(bench.calls(program), [call]);
+            let notices = bench.calls("notify");
+            assert_eq!(notices.len(), said.iter().len(), "{notices:?}");
+            assert!(
+                notices
+                    .iter()
+                    .zip(said)
+                    .all(|(is, said)| is.ends_with(said)),
+                "{notices:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn a_note_that_could_not_be_opened_is_not_said_to_be() {
+        let bench = Bench::new("projects-no-opener");
+        let daemon = FakeDaemon::start(&bench);
+        let settings = Settings {
+            open: Some(bench.dir().join("nothing")),
+            ..bench.settings()
+        };
+        let tools = bench.tools_with(&daemon, settings, vec![], []);
+        let mut window = opened(&tools, &bench).await;
+        window.pick("garden", "note").await;
+        assert!(window.error().await.contains("could not be opened"));
+        window.cancel().await;
+        tools.settle().await;
+        assert!(bench.calls("notify").is_empty());
     }
 
     #[tokio::test]
