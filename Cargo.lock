@@ -1003,7 +1003,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1358,7 +1358,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2162,7 +2162,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 [[package]]
 name = "markdown-reformed"
 version = "0.1.0"
-source = "git+https://github.com/m4r1vs/markdown-reformed?rev=38c22979933663f061c4a4722558645e0e9bf796#38c22979933663f061c4a4722558645e0e9bf796"
+source = "git+https://github.com/m4r1vs/markdown-reformed?rev=e9bf43eacd81d717f1a394c7a286f47518ea922f#e9bf43eacd81d717f1a394c7a286f47518ea922f"
 dependencies = [
  "formulary",
  "pulldown-cmark",
@@ -2177,7 +2177,7 @@ dependencies = [
 [[package]]
 name = "markdown-reformed-gtk4"
 version = "0.1.0"
-source = "git+https://github.com/m4r1vs/markdown-reformed?rev=38c22979933663f061c4a4722558645e0e9bf796#38c22979933663f061c4a4722558645e0e9bf796"
+source = "git+https://github.com/m4r1vs/markdown-reformed?rev=e9bf43eacd81d717f1a394c7a286f47518ea922f#e9bf43eacd81d717f1a394c7a286f47518ea922f"
 dependencies = [
  "gtk4",
  "hypher",
@@ -2717,7 +2717,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4366,7 +4366,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
