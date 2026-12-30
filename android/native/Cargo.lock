@@ -232,7 +232,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "markdown-reformed"
 version = "0.1.0"
-source = "git+https://github.com/m4r1vs/markdown-reformed?rev=e564920bd7c781137814dc6bbbcdecf5e570278f#e564920bd7c781137814dc6bbbcdecf5e570278f"
+source = "git+https://github.com/m4r1vs/markdown-reformed?rev=38c22979933663f061c4a4722558645e0e9bf796#38c22979933663f061c4a4722558645e0e9bf796"
 dependencies = [
  "formulary",
  "pulldown-cmark",

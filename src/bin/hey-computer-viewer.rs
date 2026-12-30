@@ -1,4 +1,4 @@
-//! Native GTK4 + WebKitGTK 6.0 desktop app (`hey-computer-viewer`).
+//! Native GTK4 desktop app (`hey-computer-viewer`).
 
 #[path = "../viewer/mod.rs"]
 mod viewer;

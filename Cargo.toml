@@ -36,7 +36,7 @@ exclude = ["android/native"]
 
 [features]
 default = ["viewer", "menus"]
-viewer = ["dep:gtk4", "dep:webkit6"]
+viewer = ["dep:gtk4", "dep:markdown-reformed-gtk4", "markdown-reformed/math"]
 # The menus of the launcher (`src/menus/`).
 menus = []
 
@@ -47,9 +47,10 @@ base64 = "0.22"
 clap = { version = "4.6.7", features = ["derive"] }
 dirs = "7.0.0"
 futures-util = "0.3"
-gtk4 = { version = "0.11", features = ["v4_10"], optional = true }
-# Without the math layout and its font, which only Android uses.
-markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "e564920bd7c781137814dc6bbbcdecf5e570278f", default-features = false }
+gtk4 = { version = "0.11", features = ["v4_14"], optional = true }
+# Without the math layout and its font on headless server/macOS; Linux `viewer` enables `math`.
+markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "38c22979933663f061c4a4722558645e0e9bf796", default-features = false }
+markdown-reformed-gtk4 = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "38c22979933663f061c4a4722558645e0e9bf796", optional = true }
 hex = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
@@ -84,12 +85,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 webauthn-rs = "0.6"
-webkit6 = { version = "0.6", optional = true }
 webpki-roots = "1"
 x509-parser = { version = "0.17", features = ["verify"] }
 
 [dev-dependencies]
-markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "e564920bd7c781137814dc6bbbcdecf5e570278f", default-features = false, features = ["math-layout"] }
+markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "38c22979933663f061c4a4722558645e0e9bf796", default-features = false, features = ["math-layout"] }
 webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
 
 # Enough for the file and line of our frames in a backtrace. A debugger needs `debug = "full"` to show

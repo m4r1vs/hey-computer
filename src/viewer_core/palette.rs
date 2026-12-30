@@ -89,6 +89,31 @@ impl WallpaperPalette {
     }
 }
 
+/// Concrete `#rrggbb` Material 3 tonal roles for native toolkits (GTK4) that do not
+/// support CSS `light-dark(...)`. Uses the default Flexoki olive seed when `palette` is `None`.
+pub fn resolved_material_roles(
+    palette: Option<&WallpaperPalette>,
+    dark: bool,
+) -> Vec<(&'static str, String)> {
+    let default_seed = if dark {
+        (156, 206, 153)
+    } else {
+        (115, 132, 50)
+    };
+    let primary = palette
+        .and_then(|p| parse_hex_rgb(&p.primary_hex))
+        .unwrap_or(default_seed);
+    let sources = Sources::from_theme_color(primary);
+    MATERIAL_ROLES
+        .iter()
+        .map(|&(name, source, light_tone, dark_tone)| {
+            let tone = if dark { dark_tone } else { light_tone };
+            let (r, g, b) = color_at_tone(sources.tint(source), tone);
+            (name, format!("#{r:02x}{g:02x}{b:02x}"))
+        })
+        .collect()
+}
+
 pub fn load_wallpaper_palette() -> Option<WallpaperPalette> {
     let home = dirs::home_dir()?;
     let raw = std::fs::read_to_string(home.join(".theme/palette.json")).ok()?;

@@ -1,8 +1,9 @@
 # assets
 
 - `copy.json`: single source of truth for shared cross-host user-facing copy across Rust
-  (`src/copy.rs`), Linux (`viewer.js`), macOS (`SharedCopy.swift`) and Android
-  (`SharedCopy.kt`). Update it here rather than duplicating strings per host.
+  (`src/copy.rs`, including the native GTK4 Linux viewer in `src/viewer/`), macOS
+  (`SharedCopy.swift`) and Android (`SharedCopy.kt`). Update it here rather than duplicating
+  strings per host.
 - `turn.json`: shared thinking-wave physics of the macOS app and the Android apps (phone and watch).
 - `code.json`: how code looks on every host, by the token of `markdown-reformed`'s `highlight` module.
   macOS (`CodeColors.swift`) and Android (`CodeToken.kt`) read it; its block in `viewer.css` is

@@ -123,7 +123,8 @@
     cargoLock = {
       lockFile = ./Cargo.lock;
       outputHashes = {
-        "markdown-reformed-0.1.0" = "sha256-fPpsdNNyk0eo8JkqvHwb0DyjjdsmhcN1X0QhZQrwnRY=";
+        "markdown-reformed-0.1.0" = "sha256-lQPewjhttIF92kDuFKfKf9Ep8toCRBB+NoPNo32prM8=";
+        "markdown-reformed-gtk4-0.1.0" = "sha256-lQPewjhttIF92kDuFKfKf9Ep8toCRBB+NoPNo32prM8=";
       };
     };
 
@@ -233,7 +234,7 @@
             ++ pkgs.lib.optionals isLinux [
               pkgs.glib-networking
               pkgs.gtk4
-              pkgs.webkitgtk_6_0
+              pkgs.webp-pixbuf-loader
             ];
 
           postInstall =
@@ -266,16 +267,24 @@
             chmod -R u+w dashboard/dist
           '';
 
-          # Wrap `hey-computer-viewer` with GApps/WebKitGTK environment variables
+          # Wrap `hey-computer-viewer` with GApps/GTK4 environment variables
           # while keeping `hey-computer` (the daemon & CLI) free of GUI wrapper
           # variables that would otherwise leak into `agy acp`.
           dontWrapGApps = true;
 
-          postFixup = ''
+          postFixup = let
+            gdkPixbufCache = pkgs.runCommand "hc-gdk-pixbuf-loaders.cache" {} ''
+              cat \
+                ${pkgs.gdk-pixbuf}/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache \
+                ${pkgs.webp-pixbuf-loader}/lib/gdk-pixbuf-2.0/2.10.0/webp-loaders.cache \
+                > $out
+            '';
+          in ''
             wrapProgram $out/bin/hey-computer \
               --prefix PATH : "${pkgs.lib.makeBinPath (runtimeTools pkgs)}"
             wrapProgram $out/bin/hey-computer-viewer \
               "''${gappsWrapperArgs[@]}" \
+              --set GDK_PIXBUF_MODULE_FILE "${gdkPixbufCache}" \
               --set-default HC_VIEWER_ASSETS_DIR "$out/share/hey-computer/assets"
           '';
         }
@@ -746,7 +755,7 @@
             ++ pkgs.lib.optionals isLinux [
               pkgs.glib-networking
               pkgs.gtk4
-              pkgs.webkitgtk_6_0
+              pkgs.webp-pixbuf-loader
             ];
           packages = with pkgs;
             [
@@ -770,9 +779,18 @@
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           };
 
-          shellHook = pkgs.lib.optionalString isLinux ''
-            export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
-          '';
+          shellHook = let
+            gdkPixbufCache = pkgs.runCommand "hc-gdk-pixbuf-loaders.cache" {} ''
+              cat \
+                ${pkgs.gdk-pixbuf}/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache \
+                ${pkgs.webp-pixbuf-loader}/lib/gdk-pixbuf-2.0/2.10.0/webp-loaders.cache \
+                > $out
+            '';
+          in
+            pkgs.lib.optionalString isLinux ''
+              export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+              export GDK_PIXBUF_MODULE_FILE="${gdkPixbufCache}"
+            '';
         };
       }
       // {

@@ -184,6 +184,8 @@ pub struct ViewerProjectSummary {
 pub struct ViewerProjectDetail {
     pub summary: ProjectSummary,
     pub hub_html: String,
+    #[serde(skip_serializing)]
+    pub hub_markdown: String,
     pub subpages: Vec<ProjectSubpage>,
     pub agent: AgentProjectConfig,
     pub memory: MemorySnapshot,
@@ -198,6 +200,8 @@ pub struct ProjectPagePreview {
     pub title: String,
     pub rel_path: String,
     pub html: String,
+    #[serde(skip_serializing)]
+    pub markdown: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1665,6 +1669,7 @@ pub fn load_project_detail_with_transport(
                 return Ok(Some(ViewerProjectDetail {
                     summary: detail.summary,
                     hub_html,
+                    hub_markdown: detail.hub_body,
                     subpages: detail.subpages,
                     agent: detail.agent,
                     memory: detail.memory,
@@ -1736,6 +1741,7 @@ pub fn load_project_detail(
     Ok(Some(ViewerProjectDetail {
         summary: detail.summary,
         hub_html,
+        hub_markdown: detail.hub_body,
         subpages: detail.subpages,
         agent: detail.agent,
         memory: detail.memory,
@@ -1853,6 +1859,7 @@ pub fn preview_project_subpage(
         title,
         rel_path: canonical_rel,
         html,
+        markdown: body,
     })
 }
 

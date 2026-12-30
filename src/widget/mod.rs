@@ -85,7 +85,8 @@ mod reading;
 mod reference;
 mod revision;
 mod sight;
-mod tree;
+pub mod static_html;
+pub mod tree;
 mod validate;
 mod values;
 
