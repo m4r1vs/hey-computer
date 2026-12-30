@@ -516,7 +516,7 @@ pub(super) fn raw(obj: Obj<'_>, key: &str) -> String {
 
 /// The lines of `code`, colored for `lang`.
 pub(super) fn lines(code: &str, lang: &str) -> Vec<Vec<Run>> {
-    hc_markdown::highlight::highlight_lines(code, lang)
+    markdown_reformed::highlight::highlight_lines(code, lang)
         .into_iter()
         .map(|line| {
             line.into_iter()

@@ -9,7 +9,7 @@
   root,
 }: let
   manifest = lib.importTOML (root + "/Cargo.toml");
-  members = manifest.workspace.members;
+  members = manifest.workspace.members or [];
   names = [manifest.package.name] ++ map (m: (lib.importTOML (root + "/${m}/Cargo.toml")).package.name) members;
 
   manifests = lib.fileset.toSource {

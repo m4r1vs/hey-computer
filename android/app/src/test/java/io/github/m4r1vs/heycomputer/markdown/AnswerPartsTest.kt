@@ -41,7 +41,7 @@ class AnswerPartsTest {
             assertTrue(markdown, hasNoText(markdown, isGrowing = true))
         }
         assertFalse("nothing comes after it", hasNoText("::wid"))
-        // As in `crates/hc-markdown/src/slots.rs`.
+        // As in `markdown-reformed`'s `slots.rs`.
         val lookalikes = listOf(
             "```\n::widget[a]\n```", "    ::widget[a]", "`::widget[a]`", "- ::widget[a]\n- b", "> ::widget[a]",
             "Text ::widget[a]", "One\n::widget[a]", "::widget[a b]", "::widget[a] Good morning", "::widget[a",

@@ -13,7 +13,7 @@
 //! SQLite state (`history.db`), `present` TTS and opening Hey Computer,
 //! `viewer_core` the toolkit-agnostic app logic shared by the Linux GTK app
 //! and `viewer_bridge` (the macOS app's stdio sidecar), `render` answer
-//! exports (Markdown itself is read by the `hc-markdown` crate, which the
+//! exports (Markdown itself is read by `markdown-reformed`, which the
 //! Android app shares), `policy` the deny list and lane policies,
 //! `routing` per-turn profile routing, `protocol` and `ipc` the socket
 //! protocol, `transport` a client's choice between the local socket and the
@@ -81,4 +81,4 @@ pub mod viewer_bridge;
 pub mod viewer_core;
 pub mod widget;
 
-pub use hc_markdown::highlight;
+pub use markdown_reformed::highlight;

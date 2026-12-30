@@ -305,8 +305,8 @@ mod tests {
         ] {
             let text = format!("::widget[{name}]");
             let placed = matches!(
-                hc_markdown::parse(&text).blocks.first(),
-                Some(hc_markdown::Block::WidgetSlot { .. })
+                markdown_reformed::parse(&text).blocks.first(),
+                Some(markdown_reformed::Block::WidgetSlot { .. })
             );
             assert_eq!(placed, is_name(name), "{name:?}");
         }

@@ -1,12 +1,12 @@
 //! Exporting answers (.md, .txt, .html, .pdf). How Markdown itself is read and
-//! rendered is [`hc_markdown`]'s part, re-exported here.
+//! rendered is [`markdown_reformed`]'s part, re-exported here.
 
-pub use hc_markdown::{
+pub use markdown_reformed::{
     CodeHighlightCache, markdown_to_plain_text, render_markdown, render_markdown_cached,
     render_markdown_for_export,
 };
 
-use hc_markdown::collapse_plain_text;
+use markdown_reformed::collapse_plain_text;
 
 use crate::code_colors::{Paper, style_sheet};
 use crate::highlight::escape_html;

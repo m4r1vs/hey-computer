@@ -13,7 +13,7 @@ data class SlotClaims(
  * its id, or else the first free one that names its kind. The id here is the name that Computer
  * wrote: `slot` of a widget that has one, else its `id`.
  *
- * The rules are those of `crates/hc-markdown/src/slots.rs`, and `tests/fixtures/widget-slots.json`
+ * The rules are those of `markdown-reformed`'s `slots.rs`, and `tests/fixtures/widget-slots.json`
  * holds the cases for every host: a new rule starts there. A later slot can move an earlier widget, so
  * claim again whenever the answer grows.
  */

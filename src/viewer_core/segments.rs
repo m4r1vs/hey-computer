@@ -9,11 +9,11 @@
 //!
 //! Every message has the full list, because a definition at the end of an
 //! answer changes text far above it, and a card moves when its line arrives.
-//! The ids stay (`hc_markdown::Segment`), so that the app can tell what changed.
+//! The ids stay (`markdown_reformed::Segment`), so that the app can tell what changed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hc_markdown::{BlockKind, Segment, claim_slots, render_answer, without_unfinished_slot};
+use markdown_reformed::{BlockKind, Segment, claim_slots, render_answer, without_unfinished_slot};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -280,10 +280,9 @@ mod tests {
     /// one that its own tests read, cut into parts.
     #[test]
     fn segments_are_written_as_the_app_reads_them() {
-        let answer = include_str!("../../crates/hc-markdown/tests/parts.md");
+        let answer = include_str!("../../tests/fixtures/markdown/parts.md");
         let golden: Value =
-            serde_json::from_str(include_str!("../../crates/hc-markdown/tests/parts.json"))
-                .unwrap();
+            serde_json::from_str(include_str!("../../tests/fixtures/markdown/parts.json")).unwrap();
         let mut renderer = AnswerRenderer::with_segments(true);
         assert_eq!(renderer.render(answer), golden["html"]);
         let widgets = [card("w", None, "transit_board")];
@@ -323,7 +322,7 @@ mod tests {
     #[test]
     #[ignore = "a measurement, not a check"]
     fn timing() {
-        let once = include_str!("../../crates/hc-markdown/tests/parts.md");
+        let once = include_str!("../../tests/fixtures/markdown/parts.md");
         let mut answer = String::new();
         while answer.len() < 28 * 1024 {
             answer.push_str(once);

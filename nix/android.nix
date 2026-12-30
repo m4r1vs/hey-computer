@@ -102,20 +102,16 @@
       inherit root;
       fileset =
         lib.fileset.difference
-        (lib.fileset.unions [
-          (root + "/android/native")
-          (lib.fileset.maybeMissing (root + "/crates"))
-          eulerFont
-        ])
-        (lib.fileset.unions [
-          (lib.fileset.maybeMissing (root + "/android/native/target"))
-          (lib.fileset.maybeMissing (root + "/crates/hc-markdown/tests"))
-        ]);
+        (root + "/android/native")
+        (lib.fileset.maybeMissing (root + "/android/native/target"));
     };
 
     cargoRoot = "android/native";
     cargoDeps = pkgs.rustPlatform.importCargoLock {
       lockFile = root + "/android/native/Cargo.lock";
+      outputHashes = {
+        "markdown-reformed-0.1.0" = "sha256-fPpsdNNyk0eo8JkqvHwb0DyjjdsmhcN1X0QhZQrwnRY=";
+      };
     };
     nativeBuildInputs = [rustToolchain pkgs.rustPlatform.cargoSetupHook];
 

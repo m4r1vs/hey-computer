@@ -1129,7 +1129,7 @@ pub struct Run {
     pub text: String,
 }
 
-/// The names of [`hc_markdown::highlight::Token`], so that code in a card is
+/// The names of [`markdown_reformed::highlight::Token`], so that code in a card is
 /// colored like code in an answer. How each looks is in `assets/code.json`. One
 /// that a client does not know is `fg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1155,9 +1155,9 @@ pub enum Token {
     Fg,
 }
 
-impl From<hc_markdown::highlight::Token> for Token {
-    fn from(token: hc_markdown::highlight::Token) -> Self {
-        use hc_markdown::highlight::Token as T;
+impl From<markdown_reformed::highlight::Token> for Token {
+    fn from(token: markdown_reformed::highlight::Token) -> Self {
+        use markdown_reformed::highlight::Token as T;
         match token {
             T::Fg => Token::Fg,
             T::Comment => Token::Comment,

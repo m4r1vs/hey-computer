@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub use hc_markdown::disarm::disarm_html;
-use hc_markdown::disarm::{FenceState, find_closing_backticks, find_closing_bracket};
+pub use markdown_reformed::disarm::disarm_html;
+use markdown_reformed::disarm::{FenceState, find_closing_backticks, find_closing_bracket};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot, watch};

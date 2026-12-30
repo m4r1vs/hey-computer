@@ -249,7 +249,7 @@ extension MarkdownPart {
     }
 }
 
-/// The answer that the tests of `hc-markdown` cut into parts.
+/// The answer that `markdown-reformed` cut into parts.
 enum Golden {
     private struct File: Decodable {
         struct Segment: Decodable {
@@ -265,7 +265,7 @@ enum Golden {
     }
 
     private static let file: File = {
-        let url = repository.appendingPathComponent("crates/hc-markdown/tests/parts.json")
+        let url = repository.appendingPathComponent("tests/fixtures/markdown/parts.json")
         return try! JSONDecoder().decode(File.self, from: Data(contentsOf: url))
     }()
 

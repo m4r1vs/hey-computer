@@ -6,7 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /*
- * The tree `crates/hc-markdown` makes from an answer, as it arrives in JSON.
+ * The tree `markdown-reformed` makes from an answer, as it arrives in JSON.
  *
  * All classes are immutable with value equality, and say so to Compose: while an answer streams,
  * every parse makes a new tree, and a block that did not change must not be laid out again.

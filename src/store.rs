@@ -4503,7 +4503,7 @@ fn derive_answer_preview(
 ) -> String {
     if !answer.trim().is_empty() {
         // Before cutting: half of a `**bold**` could not be read as Markdown any more.
-        return compact_single_line(&hc_markdown::plain_text(answer), 180);
+        return compact_single_line(&markdown_reformed::plain_text(answer), 180);
     }
     if !widgets.is_empty() {
         return compact_single_line(&summarize_widgets(widgets), 180);

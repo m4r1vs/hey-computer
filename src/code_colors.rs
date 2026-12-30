@@ -1,83 +1,24 @@
 //! How code looks: `assets/code.json`, the only place where the colors of
-//! [`Token`]s are written down. They are those of Marius's Neovim, by day and by
-//! night (`assets/AGENTS.md` says where they come from).
+//! [`Token`](crate::highlight::Token)s are written down. They are those of
+//! Marius's Neovim, by day and by night (`assets/AGENTS.md` says where they
+//! come from).
 //!
-//! The macOS and the Android app read the file themselves. A web page needs a style
-//! sheet, which [`style_sheet`] writes: exports get it when they are made, and
-//! `assets/viewer.css`, which both desktops load as it is, holds a copy that a test
-//! here keeps equal.
+//! The color table and stylesheet generator live in [`markdown_reformed::colors`]
+//! and are re-exported here; tests below keep `assets/code.json`,
+//! `assets/fonts/Euler-Math.otf`, `assets/viewer.css`, `assets/markdown.css`,
+//! `assets/widgets.js`, and the Android Markdown golden fixture in lockstep.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::sync::OnceLock;
-
-use serde::Deserialize;
-
-use crate::highlight::Token;
-
-const RAW_JSON: &str = include_str!("../assets/code.json");
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Look {
-    pub light: String,
-    pub dark: String,
-    #[serde(default)]
-    pub italic: bool,
-    #[serde(default)]
-    pub bold: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Paper {
-    /// Light, whatever the reader's screen is.
-    White,
-    /// What `color-scheme` says.
-    Themed,
-}
-
-fn looks() -> &'static BTreeMap<String, Look> {
-    static LOOKS: OnceLock<BTreeMap<String, Look>> = OnceLock::new();
-    LOOKS.get_or_init(|| {
-        serde_json::from_str(RAW_JSON).expect("assets/code.json has a look for each token")
-    })
-}
-
-/// Of a class like `tk-kw`, its look.
-fn look(token: Token) -> &'static Look {
-    let name = token.css_class().trim_start_matches("tk-");
-    &looks()[name]
-}
-
-/// `--tk-*` and the rules of `.tk-*`.
-pub fn style_sheet(paper: Paper) -> String {
-    let mut css = String::from(":root {\n");
-    for token in Token::ALL {
-        let Look { light, dark, .. } = look(token);
-        let class = token.css_class();
-        let _ = match paper {
-            Paper::White => writeln!(css, "  --{class}: {light};"),
-            Paper::Themed => writeln!(css, "  --{class}: light-dark({light}, {dark});"),
-        };
-    }
-    css.push_str("}\n\n");
-    for token in Token::ALL {
-        let class = token.css_class();
-        let look = look(token);
-        let bold = if look.bold { " font-weight: 700;" } else { "" };
-        let italic = if look.italic {
-            " font-style: italic;"
-        } else {
-            ""
-        };
-        let _ = writeln!(css, ".{class} {{ color: var(--{class});{bold}{italic} }}");
-    }
-    css
-}
+pub use markdown_reformed::colors::{Look, Paper, look, looks, style_sheet};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::highlight::Token;
+
+    const GOLDEN: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/android/app/src/test/resources/markdown-golden.json"
+    );
 
     #[test]
     fn every_token_has_one_look_and_no_look_is_left_over() {
@@ -105,6 +46,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn assets_code_json_matches_markdown_reformed() {
+        assert_eq!(
+            include_str!("../assets/code.json"),
+            markdown_reformed::CODE_COLORS_JSON,
+            "assets/code.json drifted from markdown-reformed::CODE_COLORS_JSON"
+        );
+    }
+
+    #[test]
+    fn assets_euler_math_font_matches_markdown_reformed() {
+        assert_eq!(
+            include_bytes!("../assets/fonts/Euler-Math.otf").as_slice(),
+            markdown_reformed::EULER_MATH_FONT,
+            "assets/fonts/Euler-Math.otf drifted from markdown-reformed::EULER_MATH_FONT"
+        );
+    }
+
+    /// The Android app's models are tested against `markdown-golden.json`, so it
+    /// must match what `markdown_reformed::parse` produces for `golden.md`.
+    #[test]
+    fn android_markdown_golden_file_is_current() {
+        let document =
+            markdown_reformed::parse(include_str!("../tests/fixtures/markdown/golden.md"));
+        let json = serde_json::to_string_pretty(&document).unwrap() + "\n";
+        if std::env::var_os("UPDATE_GOLDEN").is_some() {
+            std::fs::write(GOLDEN, &json).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(GOLDEN).unwrap(),
+            json,
+            "run `UPDATE_GOLDEN=1 cargo test --lib android_markdown_golden_file_is_current`"
+        );
     }
 
     #[test]

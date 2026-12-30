@@ -10,7 +10,7 @@ class MarkdownModelTest {
         checkNotNull(javaClass.getResource("/markdown-golden.json")).readText(),
     )
 
-    /** The file is made by `crates/hc-markdown`. A node it lacks would go untested here. */
+    /** The file is made by `markdown-reformed`. A node it lacks would go untested here. */
     @Test
     fun theGoldenTreeHoldsEveryKindOfNode() {
         val blocks = mutableListOf<Block>()

@@ -13623,7 +13623,7 @@
         "type": "object"
       },
       "Token": {
-        "description": "The names of [`hc_markdown::highlight::Token`], so that code in a card is\ncolored like code in an answer. How each looks is in `assets/code.json`. One\nthat a client does not know is `fg`.",
+        "description": "The names of [`markdown_reformed::highlight::Token`], so that code in a card is\ncolored like code in an answer. How each looks is in `assets/code.json`. One\nthat a client does not know is `fg`.",
         "enum": [
           "comment",
           "kw",

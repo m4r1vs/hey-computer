@@ -85,7 +85,6 @@
               ./Cargo.toml
               ./Cargo.lock
               ./rustfmt.toml
-              ./crates
               ./src
               ./skills
               ./assets
@@ -94,12 +93,11 @@
             ++ pkgs.lib.optional withTests ./tests
             # `server::openapi`'s drift test `include_str!`s it.
             ++ pkgs.lib.optional withTests ./docs/openapi.json
-            # `hc-markdown`'s drift test reads it.
+            # `code_colors`'s Android golden drift test reads it.
             ++ pkgs.lib.optional withTests ./android/app/src/test/resources/markdown-golden.json
           ))
           (pkgs.lib.fileset.unions (
             [(pkgs.lib.fileset.fileFilter (file: file.name == "AGENTS.md") ./.)]
-            ++ pkgs.lib.optional (!withTests) ./crates/hc-markdown/tests
             ++ pkgs.lib.optionals (!withMenus) [./src/menus ./src/bin/hey-computer-menus.rs]
           ));
       };
@@ -121,6 +119,13 @@
       else {inherit (pkgs) cargo rustc clippy;};
 
     rustPlatformFor = pkgs: pkgs.makeRustPlatform {inherit (rustToolchainFor pkgs) cargo rustc;};
+
+    cargoLock = {
+      lockFile = ./Cargo.lock;
+      outputHashes = {
+        "markdown-reformed-0.1.0" = "sha256-fPpsdNNyk0eo8JkqvHwb0DyjjdsmhcN1X0QhZQrwnRY=";
+      };
+    };
 
     cargoArtifacts = pkgs:
       import ./nix/cargo-artifacts.nix {
@@ -193,7 +198,7 @@
             then ["out" "bridge"]
             else ["out"];
 
-          cargoLock.lockFile = ./Cargo.lock;
+          inherit cargoLock;
           cargoBuildFlags =
             if isLinux
             then [
@@ -285,7 +290,7 @@
         src = srcFor pkgs {withMenus = false;};
         outputs = ["out" "bridge"];
 
-        cargoLock.lockFile = ./Cargo.lock;
+        inherit cargoLock;
         cargoBuildFlags = [
           "--no-default-features"
           "--bin"
@@ -647,7 +652,7 @@
         }
         // pkgs.lib.optionalAttrs (!isLinux) {
           cargoCheckNoDefaultFeatures = true;
-          cargoTestFlags = ["--workspace" "--features" "hc-markdown/math" "--lib" "--bin" "hey-computer"];
+          cargoTestFlags = ["--workspace" "--features" "markdown-reformed/math-layout" "--lib" "--bin" "hey-computer"];
         });
 
       # Called as `cargoCheckHook` calls `cargo test`, so that both share build scripts and macros
@@ -657,7 +662,7 @@
           --target ${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec} --workspace ${
           if isLinux
           then "--all-targets --all-features"
-          else "--no-default-features --features hc-markdown/math --lib --bin hey-computer"
+          else "--no-default-features --features markdown-reformed/math-layout --lib --bin hey-computer"
         } -- -D warnings
         runHook postBuild
       '';
@@ -682,7 +687,6 @@
             fileset = pkgs.lib.fileset.unions [
               ./src
               ./tests
-              ./crates
               (pkgs.lib.fileset.maybeMissing ./android/native/src)
             ];
           };

@@ -479,7 +479,7 @@ public struct CodeRun: Equatable, Sendable {
     public var text: String
 }
 
-/// The names of `hc_markdown::highlight::Token`. How each looks: `CodeColors`.
+/// The names of `markdown_reformed::highlight::Token`. How each looks: `CodeColors`.
 public enum CodeToken: String, CaseIterable, Sendable {
     case fg, comment, kw, decl, num, op, type, prim, str, fn, const, meta, module, del, title, strong, em
 }

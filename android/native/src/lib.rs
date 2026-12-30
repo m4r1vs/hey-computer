@@ -43,7 +43,7 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     utf8: JByteArray<'local>,
 ) -> JByteArray<'local> {
     call(env, &utf8, |text| {
-        serde_json::to_vec(&hc_markdown::parse(text)).ok()
+        serde_json::to_vec(&markdown_reformed::parse(text)).ok()
     })
 }
 
@@ -56,7 +56,7 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     utf8: JByteArray<'local>,
 ) -> JByteArray<'local> {
     call(env, &utf8, |text| {
-        Some(hc_markdown::plain_text(text).into_bytes())
+        Some(markdown_reformed::plain_text(text).into_bytes())
     })
 }
 
@@ -69,7 +69,7 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     utf8: JByteArray<'local>,
 ) -> JByteArray<'local> {
     call(env, &utf8, |text| {
-        Some(hc_markdown::without_slots(text).into_bytes())
+        Some(markdown_reformed::without_slots(text).into_bytes())
     })
 }
 
@@ -83,6 +83,6 @@ pub extern "system" fn Java_io_github_m4r1vs_heycomputer_markdown_MarkdownNative
     display: jboolean,
 ) -> JByteArray<'local> {
     call(env, &tex_utf8, |tex| {
-        serde_json::to_vec(&hc_markdown::layout_math(tex, display)?).ok()
+        serde_json::to_vec(&markdown_reformed::layout_math(tex, display)?).ok()
     })
 }

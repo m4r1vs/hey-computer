@@ -1,6 +1,6 @@
 import Foundation
 
-/// One part of an answer's Markdown, as `render_answer` of `crates/hc-markdown`
+/// One part of an answer's Markdown, as `render_answer` of `markdown-reformed`
 /// cuts it. Its HTML was written by our own renderer, but around text of a model
 /// that reads untrusted pages: nothing here trusts what the text says.
 public struct MarkdownPart: Equatable, Sendable {

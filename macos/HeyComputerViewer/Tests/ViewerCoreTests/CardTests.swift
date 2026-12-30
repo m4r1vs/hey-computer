@@ -775,7 +775,7 @@ final class CardTests: XCTestCase {
     // MARK: Segments
 
     func testAnAnswerIsReadInItsOrder() throws {
-        let parts = try XCTUnwrap(try json("crates/hc-markdown/tests/parts.json")["segments"]?.arrayValue)
+        let parts = try XCTUnwrap(try json("tests/fixtures/markdown/parts.json")["segments"]?.arrayValue)
         var raw = parts.map { part -> AnyCodable in
             .object(part.objectValue!.merging(["type": "markdown"]) { $1 })
         }

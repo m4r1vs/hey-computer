@@ -39,7 +39,7 @@ internal fun answerParts(blocks: List<Block>, widgets: List<Pair<String, String>
 
 /**
  * Whether [markdown] is nothing but places for cards, so that there is no text to show, to copy or to read out. What
- * is such a place is decided as in `crates/hc-markdown/src/pieces.rs`: a paragraph of its own, and nothing beside it.
+ * is such a place is decided as in `markdown-reformed`'s `pieces.rs`: a paragraph of its own, and nothing beside it.
  * While it [isGrowing], its end can be the beginning of one.
  */
 internal fun hasNoText(markdown: String, isGrowing: Boolean = false): Boolean {

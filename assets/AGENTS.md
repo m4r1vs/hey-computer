@@ -4,7 +4,7 @@
   (`src/copy.rs`), Linux (`viewer.js`), macOS (`SharedCopy.swift`) and Android
   (`SharedCopy.kt`). Update it here rather than duplicating strings per host.
 - `turn.json`: shared thinking-wave physics of the macOS app and the Android apps (phone and watch).
-- `code.json`: how code looks on every host, by the token of `crates/hc-markdown/src/highlight.rs`.
+- `code.json`: how code looks on every host, by the token of `markdown-reformed`'s `highlight` module.
   macOS (`CodeColors.swift`) and Android (`CodeToken.kt`) read it; its block in `viewer.css` is
   what `cargo test --lib code_colors` prints when it differs.
   - The colors are those of Marius's Neovim: cyberdream.nvim with the palette in its options.

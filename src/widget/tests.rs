@@ -1567,7 +1567,7 @@ fn the_wire_has_no_floats_and_no_arguments() {
 
 #[test]
 fn tokens_are_named_as_the_highlighter_names_them() {
-    use hc_markdown::highlight::Token as Theirs;
+    use markdown_reformed::highlight::Token as Theirs;
     for theirs in Theirs::ALL {
         assert_eq!(
             serde_json::to_value(Token::from(theirs)).unwrap(),
