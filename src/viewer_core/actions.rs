@@ -2635,36 +2635,6 @@ fn build_export_stem(date_ymd: &str, title: &str) -> String {
     format!("{date}-{slug}")
 }
 
-/// Pick a collision-safe target path inside `dir` (`YYYY-MM-DD-<slug>.<ext>`,
-/// appending `-2`, `-3`, … if earlier files already exist).
-pub fn allocate_unique_export_path(
-    dir: &Path,
-    date_ymd: &str,
-    title: &str,
-    ext: &str,
-) -> Result<PathBuf> {
-    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    if clean_ext.is_empty() || !clean_ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        bail!("invalid export extension `{ext}`");
-    }
-    let stem = build_export_stem(date_ymd, title);
-    for idx in 1..=EXPORT_COLLISION_LIMIT {
-        let candidate_name = if idx == 1 {
-            format!("{stem}.{clean_ext}")
-        } else {
-            format!("{stem}-{idx}.{clean_ext}")
-        };
-        let candidate = dir.join(candidate_name);
-        if !candidate.exists() && std::fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
-        }
-    }
-    bail!(
-        "exhausted collision-safe filenames for `{stem}.{clean_ext}` in {}",
-        dir.display()
-    )
-}
-
 /// Atomically create and write a collision-safe file inside `dir` (`create_new`
 /// retries `-2`, `-3`, … on `AlreadyExists` so existing files are never overwritten).
 pub fn write_export_file_unique(
@@ -2742,7 +2712,6 @@ pub fn export_text_document_to_dir(
         ExportFormat::Markdown => render_export_markdown(doc),
         ExportFormat::Text => render_export_plain_text(doc),
         ExportFormat::Html => render_export_html(doc, with_theme_color(extra_css).as_deref()),
-        ExportFormat::Pdf => bail!("PDF export must be rendered via WebKitGTK PrintOperation"),
     };
     let path = write_export_file_unique(
         dir,
@@ -3555,13 +3524,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&p3).unwrap(), "three");
-
-        // allocate_unique_export_path respects existing files for PDF too.
-        let p4 = allocate_unique_export_path(&dir, "2026-12-06", "Weekly Plan", "md").unwrap();
-        assert_eq!(
-            p4.file_name().and_then(|n| n.to_str()),
-            Some("2026-12-06-weekly-plan-4.md")
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

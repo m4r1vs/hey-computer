@@ -65,9 +65,7 @@ use crate::ipc::{self, NotRunning};
 use crate::memory;
 use crate::projects::{self, FrontmatterValue, ProjectStatus};
 use crate::protocol::{Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote};
-use crate::render::{
-    ExportDocument, ExportFormat, ExportScope, ExportTurn, render_export_html, render_markdown,
-};
+use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn, render_markdown};
 use crate::scheduler::ScheduleSpec;
 use crate::store::{self, HistoryActiveThread, HistoryFeedOptions, HistoryItem, TurnOrigin};
 use crate::transport::{self, Transport};
@@ -3288,24 +3286,6 @@ async fn handle_export_answer(state: Arc<BridgeState>, args: ExportArgs) -> Resu
     let assets_dir = state.cfg.assets_dir.clone();
 
     tokio::task::spawn_blocking(move || -> Result<Value> {
-        if format == ExportFormat::Pdf {
-            let html = render_export_html(&doc, actions::with_theme_color(None).as_deref());
-            let path = actions::allocate_unique_export_path(&dir, &today, &doc.title, "pdf")?;
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("export.pdf")
-                .to_string();
-            return Ok(json!({
-                "format": "pdf",
-                "formatLabel": format.label(),
-                "path": path.display().to_string(),
-                "dir": dir.display().to_string(),
-                "filename": filename,
-                "html": html,
-            }));
-        }
-
         let extra_css = if format == ExportFormat::Html
             && doc.turns.iter().any(|t| t.widget_html.is_some())
         {
@@ -4297,7 +4277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_answer_writes_md_html_and_returns_pdf_print_html() {
+    async fn export_answer_writes_md_txt_and_html_and_rejects_pdf() {
         let root = temp_dir("export");
         let cfg = base_test_cfg(&root);
         let (mut client_in, server_in) = tokio::io::duplex(64 * 1024);
@@ -4355,10 +4335,32 @@ mod tests {
                 .starts_with("<!doctype html>")
         );
 
-        // PDF export returns standalone print HTML + unique target path (without writing yet).
+        // Plain-text export.
         send_cmd(
             &mut client_in,
             3,
+            json!({
+                "type": "export_answer",
+                "format": "txt",
+                "scope": "current",
+                "markdown": sample_md,
+                "title": "Release Checklist"
+            }),
+        )
+        .await;
+        let txt_res = read_json_line(&mut out).await;
+        assert_eq!(txt_res["ok"], true);
+        assert_eq!(txt_res["data"]["format"], "txt");
+        let txt_file = PathBuf::from(txt_res["data"]["path"].as_str().unwrap());
+        assert!(txt_file.exists());
+        let txt_body = std::fs::read_to_string(&txt_file).unwrap();
+        assert!(txt_body.contains("Verify all unit tests pass."));
+        assert!(!txt_body.contains("**"));
+
+        // PDF export is no longer supported.
+        send_cmd(
+            &mut client_in,
+            4,
             json!({
                 "type": "export_answer",
                 "format": "pdf",
@@ -4369,21 +4371,13 @@ mod tests {
         )
         .await;
         let pdf_res = read_json_line(&mut out).await;
-        assert_eq!(pdf_res["ok"], true);
-        assert_eq!(pdf_res["data"]["format"], "pdf");
+        assert_eq!(pdf_res["ok"], false);
         assert!(
-            pdf_res["data"]["filename"]
+            pdf_res["error"]
                 .as_str()
-                .unwrap()
-                .ends_with(".pdf")
+                .unwrap_or("")
+                .contains("unsupported export format")
         );
-        assert!(
-            pdf_res["data"]["html"]
-                .as_str()
-                .unwrap()
-                .starts_with("<!doctype html>")
-        );
-        assert!(!Path::new(pdf_res["data"]["path"].as_str().unwrap()).exists());
 
         drop(client_in);
         bridge_task.await.unwrap().unwrap();

@@ -6986,7 +6986,7 @@
   }
 
   /* ------------------------------------------------------------------------
-     Export Popover (.md, .html, .txt, .pdf) & Print Scoping
+     Export Popover (.md, .html, .txt)
      ------------------------------------------------------------------------ */
   let exportScope = "current";
 
@@ -7001,22 +7001,6 @@
     if (dom.exportBtn) {
       dom.exportBtn.classList.remove("is-active");
       dom.exportBtn.setAttribute("aria-expanded", "false");
-    }
-  }
-
-  function clearPdfPrintClasses() {
-    document.body.classList.remove("hc-print-single-turn");
-    const marked = document.querySelectorAll(".turn-card.hc-print-target");
-    Array.prototype.forEach.call(marked, function (node) {
-      node.classList.remove("hc-print-target");
-    });
-  }
-
-  function applyPdfPrintClasses(scope, focusedCard) {
-    clearPdfPrintClasses();
-    if (scope === "current" && focusedCard) {
-      document.body.classList.add("hc-print-single-turn");
-      focusedCard.classList.add("hc-print-target");
     }
   }
 
@@ -7294,17 +7278,6 @@
     closeExportPopover();
     if (!built || built.error) {
       showToast((built && built.error) || "Nothing to export yet", "warn");
-      return;
-    }
-
-    if (format === "pdf") {
-      applyPdfPrintClasses(built.payload.scope, built.focusedCard);
-      requestAnimationFrame(function () {
-        if (!hostExportAnswer(built.payload)) {
-          clearPdfPrintClasses();
-          showToast(HOST_BRIDGE_UNAVAILABLE, "error");
-        }
-      });
       return;
     }
 
@@ -7779,12 +7752,10 @@
         break;
 
       case "export_done":
-        clearPdfPrintClasses();
         showExportToast(ev);
         break;
 
       case "export_failed":
-        clearPdfPrintClasses();
         showToast(ev.message || "Export failed", "error");
         break;
 
@@ -7963,8 +7934,7 @@
     const exportFormats = [
       { id: "md", label: "Markdown", ext: ".md", desc: "Raw Markdown with header" },
       { id: "html", label: "Standalone HTML", ext: ".html", desc: "Self-contained styled page" },
-      { id: "txt", label: "Plain Text", ext: ".txt", desc: "Clean text, no markup" },
-      { id: "pdf", label: "PDF", ext: ".pdf", desc: "Light-mode print document" }
+      { id: "txt", label: "Plain Text", ext: ".txt", desc: "Clean text, no markup" }
     ];
     exportFormats.forEach(function (fmt) {
       const btn = el("button", "export-format-btn");
@@ -8727,7 +8697,7 @@
       ["y / Y", "Copy selection / full MD"],
       ["#", "Copy conversation & turn ID"],
       ["v", "Save to Vault daily note"],
-      ["Ctrl+E", "Export answer (.md / .html / .txt / .pdf)"],
+      ["Ctrl+E", "Export answer (.md / .html / .txt)"],
       ["I", "Toggle Turn Info & palette"],
       ["D", "Toggle editorial Drop Cap"],
       ["?", "Toggle shortcuts help"],

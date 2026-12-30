@@ -49,15 +49,6 @@ public struct ExportSheetView: View {
             keyHint: "3",
             altHint: "h"
         ),
-        ExportOption(
-            id: "pdf",
-            format: "pdf",
-            title: "PDF (.pdf)",
-            subtitle: "Publication-grade print PDF",
-            icon: "doc.richtext",
-            keyHint: "4",
-            altHint: "p"
-        ),
     ]
 
     public init(
@@ -190,7 +181,7 @@ public struct ExportSheetView: View {
                     Text("–")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
-                    keycap("4")
+                    keycap("3")
                     Text("or")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)

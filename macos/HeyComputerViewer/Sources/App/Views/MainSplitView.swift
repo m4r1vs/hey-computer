@@ -35,7 +35,6 @@ public struct MainSplitView: View {
     @State private var recallFocusTrigger: Int = 0
     @State private var selectedCodingSessionId: String?
     @State private var composerHeight = ComposerHeight(whole: 112)
-    @State private var isExportingPDF: Bool = false
     @State private var lastGKeyTime: Date?
     @State private var waveMotion: WaveMotion?
 
@@ -284,7 +283,7 @@ public struct MainSplitView: View {
 
                 Spacer()
             }
-            .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty || isExportingPDF)
+            .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty)
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.findVisible)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.toasts.count)
@@ -330,25 +329,6 @@ public struct MainSplitView: View {
 
     private var toastOverlay: some View {
         VStack(spacing: 8) {
-            if isExportingPDF {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Rendering PDF…")
-                            .font(.system(size: 12.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
-                    .overlay(
-                        Capsule()
-                            .stroke(FlexokiPalette.subtleBorder(isDark: isDark), lineWidth: 1)
-                    )
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
             ForEach(appState.toasts) { toast in
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -685,10 +665,6 @@ public struct MainSplitView: View {
                     appState.exportSheetVisible = false
                     Task { await performExport(format: "html") }
                     return nil
-                case "4", "p":
-                    appState.exportSheetVisible = false
-                    Task { await performExport(format: "pdf") }
-                    return nil
                 default:
                     return event
                 }
@@ -890,7 +866,7 @@ public struct MainSplitView: View {
         }
     }
 
-    // MARK: - Actions (Find & Export + Offscreen PDF)
+    // MARK: - Actions (Find & Export)
 
     private func openFindBar() {
         guard appState.selectedTab == .threads || appState.selectedTab == .projects || appState.selectedTab == .schedules else {
@@ -973,19 +949,6 @@ public struct MainSplitView: View {
             let filename = reply?["filename"]?.stringValue
                 ?? URL(fileURLWithPath: targetPath).lastPathComponent
 
-            if format.lowercased() == "pdf" {
-                guard let html = reply?["html"]?.stringValue, !html.isEmpty else {
-                    appState.showToast("PDF export failed: missing print HTML", kind: .error)
-                    return
-                }
-                isExportingPDF = true
-                defer { isExportingPDF = false }
-
-                let exporter = OffscreenPDFExporter()
-                let pdfBytes = try await exporter.renderHTMLToPDF(html: html, appState: appState)
-                let targetURL = URL(fileURLWithPath: targetPath)
-                try pdfBytes.write(to: targetURL, options: .atomic)
-            }
             appState.showToast("Exported \(filename)", kind: .success, path: targetPath)
         } catch {
             appState.showToast("Export failed: \(error.localizedDescription)", kind: .error)

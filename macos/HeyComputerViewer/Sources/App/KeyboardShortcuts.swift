@@ -179,7 +179,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "action-export",
                     keys: ["Ctrl+e", "⌘E"],
-                    description: "Export answer or conversation (.md / .txt / .html / .pdf)"
+                    description: "Export answer or conversation (.md / .txt / .html)"
                 ),
                 ViewerShortcutItem(
                     id: "action-toggle-turn-info",

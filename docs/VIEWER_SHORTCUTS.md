@@ -55,7 +55,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | — | `Y` | Copy the whole conversation as Markdown |
 | `#` | `#` | Copy active thread / turn reference (`#<id>`) |
 | `v` | `v` | Save the latest answer (macOS) / the whole conversation (Linux) to the configured Obsidian vault |
-| `⌘E` or `Ctrl+e` | `Ctrl+e` | Open Export sheet (`.md`, `.txt`, `.html`, `.pdf`) |
+| `⌘E` or `Ctrl+e` | `Ctrl+e` | Open Export sheet (`.md`, `.txt`, `.html`) |
 | — | `s` | Read aloud, or stop reading |
 | `I` | `I` | Toggle per-turn metadata info strip |
 | `D` | `D` | Toggle editorial drop caps |

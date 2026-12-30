@@ -1,4 +1,4 @@
-//! Exporting answers (.md, .txt, .html, .pdf). How Markdown itself is read and
+//! Exporting answers (.md, .txt, .html). How Markdown itself is read and
 //! rendered is [`markdown_reformed`]'s part, re-exported here.
 
 pub use markdown_reformed::{
@@ -12,7 +12,7 @@ use crate::code_colors::{Paper, style_sheet};
 use crate::highlight::escape_html;
 
 /* --------------------------------------------------------------------------
-Multi-Format Answer Export Engine (.md, .txt, .html, .pdf)
+Multi-Format Answer Export Engine (.md, .txt, .html)
 -------------------------------------------------------------------------- */
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,6 @@ pub enum ExportFormat {
     Markdown,
     Text,
     Html,
-    Pdf,
 }
 
 impl ExportFormat {
@@ -29,7 +28,6 @@ impl ExportFormat {
             "md" | "markdown" => Some(Self::Markdown),
             "txt" | "text" | "plain" => Some(Self::Text),
             "html" | "htm" => Some(Self::Html),
-            "pdf" => Some(Self::Pdf),
             _ => None,
         }
     }
@@ -39,7 +37,6 @@ impl ExportFormat {
             Self::Markdown => "md",
             Self::Text => "txt",
             Self::Html => "html",
-            Self::Pdf => "pdf",
         }
     }
 
@@ -48,12 +45,7 @@ impl ExportFormat {
             Self::Markdown => "Markdown",
             Self::Text => "Plain Text",
             Self::Html => "Standalone HTML",
-            Self::Pdf => "PDF",
         }
-    }
-
-    pub fn is_text(self) -> bool {
-        !matches!(self, Self::Pdf)
     }
 }
 
@@ -1351,10 +1343,8 @@ fn main() {
         assert_eq!(ExportFormat::parse("md"), Some(ExportFormat::Markdown));
         assert_eq!(ExportFormat::parse("HTML"), Some(ExportFormat::Html));
         assert_eq!(ExportFormat::parse("txt"), Some(ExportFormat::Text));
-        assert_eq!(ExportFormat::parse("pdf"), Some(ExportFormat::Pdf));
+        assert_eq!(ExportFormat::parse("pdf"), None);
         assert_eq!(ExportFormat::parse("docx"), None);
-        assert!(ExportFormat::Markdown.is_text());
-        assert!(!ExportFormat::Pdf.is_text());
 
         let sanitized = sanitize_export_widget_html(
             "<div onload=\"x()\"><a href=\"javascript:alert(1)\">click</a><iframe src=\"hc://app/x\"></iframe><p>safe</p></div>",

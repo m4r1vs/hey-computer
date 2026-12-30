@@ -56,20 +56,19 @@ use serde_json::{Value, json};
 use webkit6::prelude::*;
 use webkit6::{
     FindOptions, HardwareAccelerationPolicy, LoadEvent, NavigationPolicyDecision, NavigationType,
-    PolicyDecisionType, PrintOperation, Settings as WebSettings, SnapshotOptions, SnapshotRegion,
-    URISchemeRequest, UserContentInjectedFrames, UserContentManager, UserScript,
-    UserScriptInjectionTime, WebContext, WebView,
+    PolicyDecisionType, Settings as WebSettings, SnapshotOptions, SnapshotRegion, URISchemeRequest,
+    UserContentInjectedFrames, UserContentManager, UserScript, UserScriptInjectionTime, WebContext,
+    WebView,
 };
 
 use self::actions::{
-    REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, allocate_unique_export_path,
-    approve_distill_changes, approve_distill_changes_remote, check_snippet_denied,
-    copy_to_clipboard_persistent, execute_snippet_with_timeout, export_text_document_to_dir,
-    format_snippet_confirm_preview, is_remarkable_available, load_viewer_resume_state,
-    normalize_lexical, open_obsidian_note, open_path_with_xdg, plan_openhue_commands,
-    resolve_downloads_dir, run_album_play, run_album_spin, run_openhue_plan, save_skill_files,
-    save_to_vault, save_viewer_resume_state, send_url_to_remarkable, toggle_vault_journal_task,
-    validate_remarkable_url,
+    REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, approve_distill_changes,
+    approve_distill_changes_remote, check_snippet_denied, copy_to_clipboard_persistent,
+    execute_snippet_with_timeout, export_text_document_to_dir, format_snippet_confirm_preview,
+    is_remarkable_available, load_viewer_resume_state, normalize_lexical, open_obsidian_note,
+    open_path_with_xdg, plan_openhue_commands, resolve_downloads_dir, run_album_play,
+    run_album_spin, run_openhue_plan, save_skill_files, save_to_vault, save_viewer_resume_state,
+    send_url_to_remarkable, toggle_vault_journal_task, validate_remarkable_url,
 };
 use self::instance::{
     FocusRequest, ViewerInstanceHandle, ViewerTarget, focus_hyprland_window_by_pid,
@@ -341,7 +340,6 @@ struct AppState {
     tts_cancel: RefCell<Option<tokio::sync::watch::Sender<bool>>>,
     tts_gen: Cell<u64>,
     clipboard_workers: RefCell<Vec<std::thread::JoinHandle<()>>>,
-    active_print_op: RefCell<Option<PrintOperation>>,
     exported_paths: RefCell<HashSet<PathBuf>>,
     exported_dirs: RefCell<HashSet<PathBuf>>,
     exported_text_cache: RefCell<HashMap<PathBuf, String>>,
@@ -1030,7 +1028,6 @@ pub fn run() -> Result<()> {
         tts_cancel: RefCell::new(None),
         tts_gen: Cell::new(0),
         clipboard_workers: RefCell::new(Vec::new()),
-        active_print_op: RefCell::new(None),
         exported_paths: RefCell::new(HashSet::new()),
         exported_dirs: RefCell::new(HashSet::new()),
         exported_text_cache: RefCell::new(HashMap::new()),
@@ -4842,11 +4839,6 @@ fn handle_export_answer(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
 
     let today = store::local_today_ymd();
 
-    if format == ExportFormat::Pdf {
-        start_pdf_export(state, webview, &today, &doc.title);
-        return;
-    }
-
     let extra_css =
         if format == ExportFormat::Html && doc.turns.iter().any(|t| t.widget_html.is_some()) {
             safe_join_asset(&state.assets_dir, "viewer.css")
@@ -4894,7 +4886,7 @@ fn handle_export_answer(msg: &IncomingMessage, state: &Rc<AppState>, webview: &W
                         "type": "export_done",
                         "format": outcome.format.extension(),
                         "formatLabel": outcome.format.label(),
-                        "isText": outcome.format.is_text(),
+                        "isText": true,
                         "path": outcome.path.display().to_string(),
                         "dir": outcome.dir.display().to_string(),
                         "filename": outcome.filename,
@@ -5053,183 +5045,6 @@ fn handle_send_to_remarkable(msg: &IncomingMessage, state: &Rc<AppState>, webvie
             }
         }
     });
-}
-
-fn start_pdf_export(state: &Rc<AppState>, webview: &WebView, date_ymd: &str, title: &str) {
-    if state.active_print_op.borrow().is_some() {
-        dispatch_to_js(
-            webview,
-            &json!({
-                "type": "export_failed",
-                "format": "pdf",
-                "message": "A PDF export is already in progress",
-            }),
-        );
-        return;
-    }
-
-    let dir = match resolve_downloads_dir() {
-        Ok(d) => d,
-        Err(err) => {
-            dispatch_to_js(
-                webview,
-                &json!({
-                    "type": "export_failed",
-                    "format": "pdf",
-                    "message": format!("PDF export failed: {err:#}"),
-                }),
-            );
-            return;
-        }
-    };
-
-    let dest_path = match allocate_unique_export_path(&dir, date_ymd, title, "pdf") {
-        Ok(p) => p,
-        Err(err) => {
-            dispatch_to_js(
-                webview,
-                &json!({
-                    "type": "export_failed",
-                    "format": "pdf",
-                    "message": format!("PDF export failed: {err:#}"),
-                }),
-            );
-            return;
-        }
-    };
-
-    let filename = dest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("export.pdf")
-        .to_string();
-    let file_uri = gio::File::for_path(&dest_path).uri();
-
-    let print_settings = gtk4::PrintSettings::new();
-    print_settings.set_printer("Print to File");
-    print_settings.set(
-        gtk4::PRINT_SETTINGS_OUTPUT_FILE_FORMAT.as_str(),
-        Some("pdf"),
-    );
-    print_settings.set(
-        gtk4::PRINT_SETTINGS_OUTPUT_URI.as_str(),
-        Some(file_uri.as_str()),
-    );
-
-    let page_setup = gtk4::PageSetup::new();
-    let print_op = PrintOperation::new(webview);
-    print_op.set_print_settings(&print_settings);
-    print_op.set_page_setup(&page_setup);
-
-    let settled = Rc::new(Cell::new(false));
-    let failed = Rc::new(Cell::new(false));
-
-    {
-        let settled_fail = Rc::clone(&settled);
-        let failed_flag = Rc::clone(&failed);
-        let state_fail = Rc::clone(state);
-        let wv_fail = webview.clone();
-        let path_fail = dest_path.clone();
-        print_op.connect_failed(move |_op, err| {
-            failed_flag.set(true);
-            if settled_fail.replace(true) {
-                return;
-            }
-            state_fail.active_print_op.borrow_mut().take();
-            if std::fs::metadata(&path_fail).is_ok_and(|m| m.len() == 0) {
-                let _ = std::fs::remove_file(&path_fail);
-            }
-            tracing::warn!("PDF export failed: {err}");
-            dispatch_to_js(
-                &wv_fail,
-                &json!({
-                    "type": "export_failed",
-                    "format": "pdf",
-                    "message": format!("PDF export failed: {err}"),
-                }),
-            );
-        });
-    }
-
-    {
-        let settled_done = Rc::clone(&settled);
-        let failed_flag = Rc::clone(&failed);
-        let state_done = Rc::clone(state);
-        let wv_done = webview.clone();
-        let path_done = dest_path.clone();
-        let dir_done = dir.clone();
-        let filename_done = filename.clone();
-        print_op.connect_finished(move |_op| {
-            state_done.active_print_op.borrow_mut().take();
-            if failed_flag.get() || settled_done.replace(true) {
-                return;
-            }
-            match std::fs::metadata(&path_done) {
-                Ok(meta) if meta.len() > 0 => {
-                    tracing::info!(
-                        format = "pdf",
-                        filename = %filename_done,
-                        bytes = meta.len(),
-                        "exported answer"
-                    );
-                    state_done
-                        .exported_paths
-                        .borrow_mut()
-                        .insert(path_done.clone());
-                    state_done
-                        .exported_dirs
-                        .borrow_mut()
-                        .insert(dir_done.clone());
-                    dispatch_to_js(
-                        &wv_done,
-                        &json!({
-                            "type": "export_done",
-                            "format": "pdf",
-                            "formatLabel": "PDF",
-                            "isText": false,
-                            "path": path_done.display().to_string(),
-                            "dir": dir_done.display().to_string(),
-                            "filename": filename_done,
-                        }),
-                    );
-                }
-                _ => {
-                    dispatch_to_js(
-                        &wv_done,
-                        &json!({
-                            "type": "export_failed",
-                            "format": "pdf",
-                            "message": "PDF export completed without producing a file",
-                        }),
-                    );
-                }
-            }
-        });
-    }
-
-    {
-        let settled_timeout = Rc::clone(&settled);
-        let state_timeout = Rc::clone(state);
-        let wv_timeout = webview.clone();
-        glib::timeout_add_local_once(Duration::from_secs(30), move || {
-            if settled_timeout.replace(true) {
-                return;
-            }
-            state_timeout.active_print_op.borrow_mut().take();
-            dispatch_to_js(
-                &wv_timeout,
-                &json!({
-                    "type": "export_failed",
-                    "format": "pdf",
-                    "message": "PDF export timed out",
-                }),
-            );
-        });
-    }
-
-    *state.active_print_op.borrow_mut() = Some(print_op.clone());
-    // Headless print directly to PDF file URI with no print dialog popup.
-    print_op.print();
 }
 
 /// A control of a card that the daemon acts on. What it does is not known
@@ -8838,7 +8653,6 @@ mod tests {
             tts_cancel: RefCell::new(None),
             tts_gen: Cell::new(0),
             clipboard_workers: RefCell::new(vec![]),
-            active_print_op: RefCell::new(None),
             exported_paths: RefCell::new(HashSet::new()),
             exported_dirs: RefCell::new(HashSet::new()),
             exported_text_cache: RefCell::new(HashMap::new()),
@@ -9150,7 +8964,6 @@ mod tests {
             tts_cancel: RefCell::new(None),
             tts_gen: Cell::new(0),
             clipboard_workers: RefCell::new(vec![]),
-            active_print_op: RefCell::new(None),
             exported_paths: RefCell::new(HashSet::new()),
             exported_dirs: RefCell::new(HashSet::new()),
             exported_text_cache: RefCell::new(HashMap::new()),
@@ -9373,7 +9186,6 @@ mod tests {
             tts_cancel: RefCell::new(None),
             tts_gen: Cell::new(0),
             clipboard_workers: RefCell::new(vec![]),
-            active_print_op: RefCell::new(None),
             exported_paths: RefCell::new(super::HashSet::new()),
             exported_dirs: RefCell::new(super::HashSet::new()),
             exported_text_cache: RefCell::new(HashMap::new()),
@@ -9510,7 +9322,6 @@ mod tests {
             tts_cancel: RefCell::new(None),
             tts_gen: Cell::new(0),
             clipboard_workers: RefCell::new(vec![]),
-            active_print_op: RefCell::new(None),
             exported_paths: RefCell::new(super::HashSet::new()),
             exported_dirs: RefCell::new(super::HashSet::new()),
             exported_text_cache: RefCell::new(HashMap::new()),

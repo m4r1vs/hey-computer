@@ -5,6 +5,21 @@ import ViewerConversation
 import ViewerMarkdown
 import ViewerShared
 
+private let maxLocalImageBytes = 50 * 1024 * 1024
+
+private func readBoundedLocalFile(atPath path: String) -> Data? {
+    let fm = FileManager.default
+    guard let attrs = try? fm.attributesOfItem(atPath: path),
+          let fileType = attrs[.type] as? FileAttributeType,
+          fileType == .typeRegular,
+          let sizeNum = attrs[.size] as? NSNumber,
+          sizeNum.intValue <= maxLocalImageBytes
+    else {
+        return nil
+    }
+    return try? Data(contentsOf: URL(fileURLWithPath: path))
+}
+
 /// Where the reader was in the thread that the window opens again.
 enum SavedReading {
     private static let key = "nativeConversationPlace"
@@ -141,7 +156,10 @@ extension AppState {
         guard let image = try? await resolveLocalImage(uri: url.absoluteString) else { return nil }
         if let encoded = image.dataBase64, !encoded.isEmpty { return Data(base64Encoded: encoded).map { ($0, image.mime) } }
         guard let path = image.path, !path.isEmpty else { return nil }
-        return await ExportSchemeHandler.localFile(atPath: path).map { ($0, image.mime) }
+        let data = await Task.detached(priority: .userInitiated) {
+            readBoundedLocalFile(atPath: path)
+        }.value
+        return data.map { ($0, image.mime) }
     }
 
     private func fillComposer(_ text: String, hint: String?) {
