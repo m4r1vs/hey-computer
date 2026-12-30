@@ -96,11 +96,12 @@ struct CourseView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    /// Only for the points that have words: an empty place that can be clicked is a riddle. Not an `HStack`:
-    /// with many points, the first and the last stand further in.
+    /// Only for the points that have words: an empty place that can be clicked is a riddle. Side by side and
+    /// not moved by an offset, which moves only what is drawn: the mouse on the first one was on all of them.
     private func buttons(_ columns: Columns) -> some View {
-        ZStack(alignment: .leading) {
-            ForEach(course.points.indices.filter(columns.hasWords), id: \.self) { index in
+        let shown = course.points.indices.filter(columns.hasWords)
+        return HStack(spacing: 0) {
+            ForEach(shown, id: \.self) { index in
                 let point = course.points[index], place = columns.place(of: index)
                 let canChoose = card?.card.cover != nil && (point.cover != nil || index == course.current)
                 Button {
@@ -111,13 +112,13 @@ struct CourseView: View {
                 .buttonStyle(.plain)
                 .contentShape(.focusEffect, .rect(cornerRadius: 16))
                 .frame(width: place.upperBound - place.lowerBound)
-                .offset(x: place.lowerBound)
                 .disabled(!canChoose)
                 .onHover { isOver in hovered = isOver && canChoose ? index : hovered == index ? nil : hovered }
                 .accessibilityLabel(words(point))
                 .accessibilityAddTraits(index == columns.marked ? .isSelected : [])
             }
         }
+        .padding(.leading, shown.first.map { columns.place(of: $0).lowerBound } ?? 0)
     }
 
     private func words(_ point: CardNode.Point) -> String {

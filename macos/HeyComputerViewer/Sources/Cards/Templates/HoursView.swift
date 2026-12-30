@@ -88,7 +88,10 @@ private struct Days: View {
             }
             // It is the same for all of them, and its words take a while to measure.
             Entries(place: place).equatable().accessibilityHidden(true)
-            ForEach(rows.indices, id: \.self) { button($0, isShown: $0 == shown) }
+            // One below the other and not moved by an offset, which moves only what is drawn: the mouse on the
+            // first one was on all of them.
+            VStack(spacing: 0) { ForEach(rows.indices, id: \.self) { button($0, isShown: $0 == shown) } }
+                .padding(.horizontal, -8)
             // For itself, as a click on a day must not take the keyboard from the composer.
             Color.clear.frame(width: place.width, height: place.height)
                 .focusable(card?.card.pages != nil).focused($isFocused).focusEffectDisabled()
@@ -115,7 +118,6 @@ private struct Days: View {
         .buttonStyle(.plain)
         .focusable(false)
         .frame(width: place.width + 16, height: place.rowHeight)
-        .offset(x: -8, y: CGFloat(index) * place.rowHeight)
         .disabled(!canChoose)
         .onHover { isOver in hovered = isOver && canChoose ? index : hovered == index ? nil : hovered }
         .accessibilityLabel(words(index, canChoose ? pages?[index] : nil))
