@@ -1203,6 +1203,19 @@ function runCardTests(fixtures) {
   check("room for the others", [unseen(root).length > 2, unseen(root).map((n) => n.textContent).join("")], [true, ""]);
   check("not in a document", unseen(cards.staticCopy(root)).length, 0);
   check("no room without a choice", unseen(render(fixtures["expand/recipe_bread"].view)).length, 0);
+  // Which columns have words where only each second has room: always the marked one, and the same ones whichever
+  // of these is pressed. The point that belongs to a column goes with it, so that no empty place can be pressed.
+  const hour = (i) => ({ label: String(6 + i), high: 7, cover: { title: "At " + i } });
+  root = course(Array.from({ length: 18 }, (_, i) => hour(i)), { current: 3 });
+  const everyOf = (n) => Number(n.style.values["--every"]);
+  const shownIn = (name) => root.all((n) => n.has(name))[0].childNodes.filter((n) => n.style.values["--every"])
+    .flatMap((n, i) => (everyOf(n) > 1 ? [i] : []));
+  const seconds = [1, 3, 5, 7, 9, 11, 13, 15, 17];
+  check("each second hour", ["hc-course-labels", "hc-course-temps", "hc-points"].map(shownIn), [seconds, seconds, seconds]);
+  picks(root)[9].fire("click");
+  check("after another", [chosen(root), shownIn("hc-course-labels"), shownIn("hc-points")], [[9], seconds, seconds]);
+  check("the marked one has words on the smallest card", everyOf(root.all((n) => n.has("hc-points"))[0].childNodes[9]), 99);
+
   root = course([{ label: "a", extra: "1" }, { label: "b", sky: "a new one" }], { extra_label: "E" });
   check("rows without a value", ["hc-course-temps", "hc-course-skies", "hc-course-bars"].map((c) => rowsOf(root, c).length), [0, 0, 0]);
   check("no course", texts(headed({ title: "T" }, [{ type: "course", points: [], children: [{ type: "text", text: "old" }] }])).pop(), "old");

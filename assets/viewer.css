@@ -7191,13 +7191,19 @@ a.hc-entry-title:hover {
   pointer-events: none;
 }
 
-/* Where a column is too narrow for its words, only each second or fourth has some. */
 .hc-column {
   display: flex;
   justify-content: center;
   position: relative;
   white-space: nowrap;
-  clip-path: inset(-4px clamp(-80px, (33 * var(--sp) - var(--every) * var(--column)) * 999, 80px));
+}
+
+/* Where a column is too narrow for its words, only each second or fourth has some, and can be pressed. */
+.hc-column,
+.hc-points > li {
+  /* More than nothing where there are words. */
+  --spare: (var(--every) * var(--column) - var(--least) * var(--sp));
+  clip-path: inset(-4px clamp(-80px, var(--spare) * -999, 80px));
 }
 
 .hc-course-labels {
@@ -7224,8 +7230,10 @@ a.hc-entry-title:hover {
 
 .hc-sky {
   flex: none;
-  width: calc(32 * var(--sp));
-  height: calc(32 * var(--sp));
+  /* Smaller where all columns have one and are narrow. */
+  --size: min(32 * var(--sp), max(var(--column) - 2 * var(--sp), (var(--least) * var(--sp) - var(--column)) * 999));
+  width: calc(var(--size));
+  height: calc(var(--size));
 }
 
 /* On light paper a white cloud and pale ice would hardly show. */
@@ -7383,7 +7391,10 @@ a.hc-entry-title:hover {
 .hc-pick {
   position: relative;
   flex: none;
-  width: 100%;
+  /* None at all for a point without words, which the arrow keys pass over. Beside one of those it is wider than
+     its column. */
+  --wide: min(36 * var(--sp), 2 * var(--column), (var(--least) * var(--sp) - var(--column)) * 999);
+  width: clamp(0px, var(--spare) * 999, max(100%, var(--wide)));
   padding: 0;
   border: 0;
   background: none;
@@ -7399,7 +7410,7 @@ button.hc-pick {
   position: absolute;
   top: 0;
   left: 50%;
-  width: clamp(calc(40 * var(--sp)), 100% - 2px, calc(72 * var(--sp)));
+  width: min(100% - 2px, 72 * var(--sp));
   height: calc(var(--top) * var(--sp));
   border-radius: calc(16 * var(--sp));
   transform: translateX(-50%);

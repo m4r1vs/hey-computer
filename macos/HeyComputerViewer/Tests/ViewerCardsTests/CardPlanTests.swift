@@ -131,8 +131,38 @@ final class CardPlanTests: XCTestCase {
             let columns = Columns(count: 12, width: 316, marked: marked)
             let shown = (0..<12).filter(columns.hasWords)
             XCTAssertTrue(shown.contains(marked))
-            XCTAssertTrue(zip(shown, shown.dropFirst()).allSatisfy { $1 - $0 >= columns.step }, "\(shown)")
+            XCTAssertTrue(zip(shown, shown.dropFirst()).allSatisfy { $1 - $0 == columns.step }, "\(shown)")
         }
+    }
+
+    /// Else the symbols jump under the mouse, and a click into an empty place moves them.
+    func testChoosingAnHourMovesNoOther() {
+        for count in [7, 12, 18, 24] {
+            for width in [300.0, 340, 520, 676] {
+                for current in [nil, 0, 1, 5] {
+                    let first = Columns(count: count, width: width, marked: current, current: current)
+                    let shown = (0..<count).filter(first.hasWords)
+                    for chosen in shown.map(Optional.some) + [nil] {
+                        let columns = Columns(count: count, width: width, marked: chosen, current: current)
+                        XCTAssertEqual((0..<count).filter(columns.hasWords), shown, "\(count) at \(width), \(String(describing: chosen))")
+                    }
+                    let places = shown.map(first.place)
+                    XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { abs($0.upperBound - $1.lowerBound) < 0.01 }, "nothing is between them")
+                    XCTAssertTrue(zip(shown, places).allSatisfy { $1.contains(first.x($0)) })
+                    XCTAssertTrue(places.allSatisfy { $0.lowerBound >= 0 && $0.upperBound <= width })
+                }
+            }
+        }
+    }
+
+    /// A day from 6 to 23, as a card of a window has it.
+    func testAllHoursOfADayHaveTheirWords() throws {
+        let points = (6..<24).map { #"{"label": "\#($0)", "high": 7}"# }.joined(separator: ",")
+        let view = #"{"title": "a", "children": [{"type": "course", "points": [\#(points)]}]}"#
+        let card = try XCTUnwrap(Card(view: JSONDecoder().decode(AnyCodable.self, from: Data(view.utf8))))
+        guard case .course(let course)? = card.children.first else { return XCTFail("no course") }
+        XCTAssertEqual(Columns(course, width: 676, marked: nil).step, 1)
+        XCTAssertEqual(Columns(course, width: 340, marked: nil).step, 2)
     }
 
     func testNoTileIsLeftAlone() {

@@ -21,7 +21,7 @@ struct CourseView: View {
 
     var body: some View {
         let points = course.points
-        let columns = Columns(count: points.count, width: width, marked: card.map { $0.input.marked(in: course, of: $0.card) } ?? course.current)
+        let columns = Columns(course, width: width, marked: card.map { $0.input.marked(in: course, of: $0.card) } ?? course.current)
         let degrees = Degrees(course)
         let hasSky = points.contains { $0.sky != nil }
         let marked = Height.label + (hasSky ? Height.sky + 8 : 0) + (degrees.map { $0.height + 22 } ?? 0)
@@ -84,7 +84,7 @@ struct CourseView: View {
     }
 
     private func marks(_ columns: Columns) -> some View {
-        let width = min(max(columns.each, 40), 82)
+        let width = columns.markWidth
         return ZStack(alignment: .topLeading) {
             ForEach([columns.marked, hovered == columns.marked ? nil : hovered].compactMap(\.self), id: \.self) { index in
                 RoundedRectangle(cornerRadius: 16)
@@ -96,11 +96,12 @@ struct CourseView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    /// Not an `HStack`: with many points, the first and the last stand further in.
+    /// Only for the points that have words: an empty place that can be clicked is a riddle. Not an `HStack`:
+    /// with many points, the first and the last stand further in.
     private func buttons(_ columns: Columns) -> some View {
         ZStack(alignment: .leading) {
-            ForEach(course.points.indices, id: \.self) { index in
-                let point = course.points[index]
+            ForEach(course.points.indices.filter(columns.hasWords), id: \.self) { index in
+                let point = course.points[index], place = columns.place(of: index)
                 let canChoose = card?.card.cover != nil && (point.cover != nil || index == course.current)
                 Button {
                     if let card { card.input.choose(index, in: course, of: card.card) }
@@ -109,8 +110,8 @@ struct CourseView: View {
                 }
                 .buttonStyle(.plain)
                 .contentShape(.focusEffect, .rect(cornerRadius: 16))
-                .frame(width: columns.each)
-                .offset(x: columns.x(index) - columns.each / 2)
+                .frame(width: place.upperBound - place.lowerBound)
+                .offset(x: place.lowerBound)
                 .disabled(!canChoose)
                 .onHover { isOver in hovered = isOver && canChoose ? index : hovered == index ? nil : hovered }
                 .accessibilityLabel(words(point))
@@ -135,18 +136,37 @@ struct Columns: Equatable {
     let count: Int
     let width: CGFloat
     var marked: Int?
+    /// The point that is marked at first.
+    var current: Int?
+    /// What the words of a point need.
+    var least: CGFloat = 39
 
     private var inset: CGFloat { max(width / CGFloat(max(count, 1)) / 2, 20) }
     var each: CGFloat { count > 1 ? max(1, (width - 2 * inset) / CGFloat(count - 1)) : width }
     /// With many points only each second or third has its words, but all are drawn.
-    var step: Int { max(1, Int((39 / max(each, 1)).rounded(.up))) }
+    var step: Int { max(1, Int((least / max(each, 1)).rounded(.up))) }
 
     func x(_ index: Int) -> CGFloat { count > 1 ? inset + CGFloat(index) * each : width / 2 }
 
-    /// The marked one always has, in the place of those near it.
-    func hasWords(_ index: Int) -> Bool {
-        if index == marked { return true }
-        return index % step == 0 && marked.map { abs($0 - index) >= step } != false
+    /// The marked one always has. Only points with words can be chosen, and all of them are as many steps
+    /// from each other: so whichever is chosen, the others stay where they are.
+    func hasWords(_ index: Int) -> Bool { index % step == (marked ?? current ?? 0) % step }
+
+    /// What belongs to a point with words, up to that of the next one.
+    func place(of index: Int) -> Range<CGFloat> {
+        let half = each * CGFloat(step) / 2, x = x(index)
+        return max(0, x - half)..<min(max(width, 1), x + half)
+    }
+
+    /// Where all points have words, two marks side by side do not touch.
+    var markWidth: CGFloat { min(82, step == 1 ? each - 2 : 40) }
+}
+
+extension Columns {
+    /// Two digits need less than the name of a day. As `least` in `assets/widgets.js`.
+    init(_ course: CardNode.Course, width: CGFloat, marked: Int?) {
+        let longest = course.points.map(\.label.count).max() ?? 0
+        self.init(count: course.points.count, width: width, marked: marked, current: course.current, least: min(39, max(34, CGFloat(longest) * 7 + 4)))
     }
 }
 

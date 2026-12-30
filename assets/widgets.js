@@ -5574,12 +5574,17 @@
 
     /* Values over time: rows of columns that are all the same width, and over them a button for each point.
        Heights are known here and widths only by the stylesheet, so whether each second or fourth column has no
-       words because they are too narrow is up to that. */
+       words because they are too narrow is up to that. Such a point cannot be pressed: `--every` is counted from
+       the marked one, so that it always has words, and that no other moves when one of them is pressed. */
     function drawCourse(node) {
       const points = node.points;
       const root = el("div", "hc-course");
       root.dir = "ltr"; // Time goes to the right.
       root.style.setProperty("--n", String(points.length));
+      // Two digits need less than the name of a day. As `Columns.init` in CourseView.swift.
+      const longest = Math.max(...points.map((point) => String(point.label || "").length));
+      root.style.setProperty("--least", String(Math.min(33, Math.max(28, longest * 6 + 3))));
+      const cells = points.map(() => []);
       const has = (name) => points.some((point) => point[name] !== null);
       const isRange = has("low");
       const hasTemperatures = isRange || has("high");
@@ -5589,7 +5594,7 @@
         line.setAttribute("aria-hidden", "true");
         return points.map(function (point, i) {
           const cell = line.appendChild(el("div", "hc-column"));
-          cell.style.setProperty("--every", String(i % 4 === 0 ? 99 : i % 2 === 0 ? 2 : 1));
+          cells[i].push(cell);
           const made = make(point, i, cell);
           if (made) cell.appendChild(made);
           return cell;
@@ -5722,6 +5727,7 @@
           unit(node.extraLabel, point.extra === null ? null : (point.tone ? (COPY[point.tone] || "") + " " : "") + point.extra)
         ].filter(Boolean).join(", ");
         const line = list.appendChild(el("li"));
+        cells[i].push(line);
         // Without a cover of its own there is nothing to show for it.
         const canChoose = Boolean(head) && (i === node.current || point.cover !== null);
         const button = line.appendChild(el(canChoose ? "button" : "span", "hc-pick"));
@@ -5730,12 +5736,17 @@
         button.type = "button";
         button.dataset.point = courses.indexOf(node) + "." + i;
         button.addEventListener("click", () => choose(node, i));
-        moveWithArrows(button, () => buttons.filter((other) => other.type === "button"), "ArrowLeft", "ArrowRight");
+        moveWithArrows(button, () => buttons.filter((other) => other.type === "button" && other.offsetWidth !== 0), "ArrowLeft", "ArrowRight");
         return button;
       });
       function mark() {
         const chosen = pointOf(state.point);
         const at = !chosen ? node.current : courses[state.point.course] === node ? state.point.index : null;
+        const from = at === null ? node.current || 0 : at;
+        cells.forEach(function (all, i) {
+          const far = Math.abs(i - from);
+          for (const cell of all) cell.style.setProperty("--every", String(far % 4 === 0 ? 99 : far % 2 === 0 ? 2 : 1));
+        });
         const picks = buttons.filter((other) => other.type === "button");
         buttons.forEach(function (button, i) {
           for (const place of [button, columns[i]]) {
@@ -5744,7 +5755,7 @@
           }
           if (button.type === "button") button.setAttribute("aria-pressed", String(i === at));
         });
-        const stop = picks.includes(buttons[at]) ? buttons[at] : picks[0];
+        const stop = picks.includes(buttons[from]) ? buttons[from] : picks[0];
         for (const other of picks) other.tabIndex = other === stop ? 0 : -1;
       }
       marks.push(mark);
