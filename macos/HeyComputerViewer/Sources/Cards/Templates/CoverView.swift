@@ -30,10 +30,11 @@ struct CoverView<Standing: View>: View {
     @ViewBuilder let standing: Standing
     @Environment(\.card) private var card
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isOnSheet) private var isOnSheet
     @Environment(\.accessibilityReduceMotion) private var isStill
 
     var body: some View {
-        let isDark = scheme == .dark, isTile = !isDark || cover.hasArea
+        let fades = scheme == .dark && !isOnSheet, isTile = !fades || cover.hasArea
         VStack(alignment: .leading, spacing: 0) {
             if cover.isOnPicture {
                 CoverSpace(holdsWords: true, isAsHighAsWords: isAsHighAsWords) {
@@ -62,7 +63,7 @@ struct CoverView<Standing: View>: View {
                 }
                 .background { if !cover.isBare { head } }
             } else {
-                let under: CGFloat = isDark ? 52 : -20
+                let under: CGFloat = fades ? 52 : -20
                 CoverSpace(holdsWords: false, under: under) {
                     // The scene that stands in for a photo is not what it was about.
                     PictureButton(url: photo ?? "", alt: cover.alt, image: picture?.url == photo ? picture?.image : nil) { Color.clear }
@@ -421,6 +422,7 @@ struct CoverPicture: View {
     let isScene: Bool
     var isDrawn = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isOnSheet) private var isOnSheet
     @Environment(\.self) private var environment
 
     /// Dark goes over into dark as if it were one. Into light it would be smoke, so there the
@@ -428,7 +430,7 @@ struct CoverPicture: View {
     /// color, which is there to tell what is on it from what is below.
     var body: some View {
         GeometryReader { room in
-            if scheme == .dark, !isDrawn {
+            if scheme == .dark, !isDrawn, !isOnSheet {
                 Color.clear.overlay { content(in: room.size) }.clipped()
                     .mask { fading(over: CoverMetrics.fade(holdsWords: isScene) / max(room.size.height, 1)) }
                     .clipShape(.rect(topLeadingRadius: CardMetrics.radius - 1, topTrailingRadius: CardMetrics.radius - 1))

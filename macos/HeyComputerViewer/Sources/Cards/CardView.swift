@@ -14,6 +14,7 @@ public struct CardView: View {
     /// Of the head without one: that too comes up on the one before.
     @State private var bareOrder = 0
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isOnSheet) private var isOnSheet
     /// There is no answer yet about a picture.
     @State private var isWaiting: Bool
 
@@ -128,7 +129,7 @@ public struct CardView: View {
         }
         if let hero = plan.hero {
             PictureButton(url: hero.url, alt: hero.alt, image: picture?.image) {
-                HeroSpace {
+                HeroSpace(behindTitle: isOnSheet ? -18 : HeroSpace.behindTitle) {
                     if picture?.image == nil { Image(systemName: "photo").font(.largeTitle).foregroundStyle(.tertiary) }
                 }
             }
@@ -176,7 +177,7 @@ public struct CardView: View {
         .padding(.top, plan.hasCover ? 12 : plan.hero == nil ? 2 : -padding)
     }
 
-    private var padding: CGFloat { plan.headline == nil ? CardMetrics.padding : CardMetrics.coverPadding }
+    private var padding: CGFloat { plan.headline == nil || isOnSheet ? CardMetrics.padding : CardMetrics.coverPadding }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 3) {

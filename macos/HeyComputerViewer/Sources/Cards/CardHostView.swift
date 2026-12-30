@@ -35,12 +35,16 @@ import ViewerShared
 /// - **The wheel** goes on to the scroller around: nothing in a card scrolls.
 @MainActor
 public final class CardHostView: NSView {
+    /// From the edge of a card to its words.
+    public static let padding = CardMetrics.padding
+
     @MainActor @Observable
     final class Model {
         var card: Card?
         var isSuperseded = false
         var abilities = CardAbilities()
         var accent = Color.accentColor
+        var isOnSheet = false
         @ObservationIgnored var onHeight: ((CGFloat) -> Void)?
     }
 
@@ -59,6 +63,7 @@ public final class CardHostView: NSView {
                     image: image, perform: perform
                 )
                 .cardAccent(model.accent)
+                .environment(\.isOnSheet, model.isOnSheet)
                 .environment(\.codeColors, code)
                 .onGeometryChange(for: CGFloat.self, of: \.size.height) { model.onHeight?($0.rounded(.up)) }
                 .frame(maxHeight: .infinity, alignment: .top)
@@ -104,7 +109,7 @@ public final class CardHostView: NSView {
         host.frame = bounds
     }
 
-    public func show(_ card: Card, isSuperseded: Bool = false, abilities: CardAbilities, accent: Color) {
+    public func show(_ card: Card, isSuperseded: Bool = false, abilities: CardAbilities, accent: Color, isOnSheet: Bool = false) {
         if model.card != card {
             let old = model.card
             model.card = card
@@ -113,6 +118,7 @@ public final class CardHostView: NSView {
         if model.isSuperseded != isSuperseded { model.isSuperseded = isSuperseded }
         if model.abilities != abilities { model.abilities = abilities }
         if model.accent != accent { model.accent = accent }
+        if model.isOnSheet != isOnSheet { model.isOnSheet = isOnSheet }
     }
 
     /// Controls are higher outside of a window than in one.
@@ -129,7 +135,7 @@ public final class CardHostView: NSView {
             card: card, input: root.input, isSuperseded: model.isSuperseded, abilities: model.abilities,
             copy: root.copy, perform: root.perform
         )
-        let host = NSHostingView(rootView: view.frame(width: width))
+        let host = NSHostingView(rootView: view.frame(width: width).environment(\.isOnSheet, model.isOnSheet))
         host.safeAreaRegions = []
         // The head of a card is not as high on a dark one, and the app can be dark on a light system.
         Self.measure.appearance = effectiveAppearance

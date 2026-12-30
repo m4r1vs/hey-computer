@@ -366,8 +366,11 @@ public final class AppState {
             conversation.view.onContentHeight = { [weak self] in self?.pageHeight = $0 }
             // It grows with the page, and a bar would flash each time.
             conversation.view.hasScroller = false
-            conversation.view.sheet = { AnyView(AnswerSheet()) }
+            conversation.view.sheet = { AnyView(AnswerSheet(surface: $0)) }
             conversation.view.underlap = PromptView.underlap
+            conversation.view.sideRoom = SheetShadows.margin
+            conversation.view.topRoom = SheetShadows.margin
+            conversation.showsWork = false
         } else {
             // Where to go on reading is the window's to remember.
             conversation.view.onScroll = { [weak self] in self?.noteScroll(to: $0) }

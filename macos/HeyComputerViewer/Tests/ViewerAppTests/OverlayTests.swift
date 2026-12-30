@@ -743,16 +743,16 @@ final class OverlayTests: XCTestCase {
         view.sheetViews.map { $0.frame.offsetBy(dx: 0, dy: -view.scrollView.documentVisibleRect.minY) }
     }
 
-    func testTextAndCardsAreSheetsBesideEachOther() async throws {
+    func testAnAnswerAndItsCardsAreOneSheet() async throws {
         for isDark in [false, true] {
             let name = isDark ? "dark" : "light"
             await launch(isDark: isDark)
             await ask("one after the other")
-            try await until("both cards are there") { self.view.sheets.map(\.isCard) == [false, true, false, true, false] && !self.state.isStreaming }
+            try await until("both cards are there") { self.view.sheets.map(\.isPrompt) == [true, false] && self.cards().count == 2 && !self.state.isStreaming }
             try await until("their pages have painted") { self.view.blank == 0 }
             XCTAssertEqual(state.pageHeight, view.sheets.last.map { $0.top + $0.height })
             for (above, below) in zip(view.sheets, view.sheets.dropFirst()) {
-                XCTAssertEqual(below.top - above.top - above.height, 10, accuracy: 0.01)
+                XCTAssertEqual(below.top - above.top - above.height, 14, accuracy: 0.01)
             }
             for card in cards() { XCTAssertEqual(card.frame.width, view.sheetViews[0].frame.width) }
             try await Task.sleep(for: .milliseconds(500))
@@ -768,11 +768,11 @@ final class OverlayTests: XCTestCase {
             openOverlay()
             await ask("a long answer")
             try await until("it is there") { self.turns.last?.turn.status == "completed" && !self.state.isStreaming && self.view.blank == 0 }
-            let limit = view.bounds.height
+            let limit = view.scrollView.frame.height
             XCTAssertGreaterThan(view.contentHeight, limit + 200)
             view.scroll(to: .y(150))
             // The glass goes on over both edges: no corner of it is in sight.
-            XCTAssertEqual(glass, [NSRect(x: 0, y: -60, width: 640, height: limit + 120)])
+            XCTAssertEqual(glass, [NSRect(x: 52, y: -60, width: 715, height: limit + 120)])
             try await until("it has painted") { self.view.blank == 0 }
             try await Task.sleep(for: .milliseconds(300))
             try draw("long-scrolled-\(name)")

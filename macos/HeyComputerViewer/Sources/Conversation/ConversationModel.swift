@@ -69,6 +69,16 @@ public final class ConversationModel {
         }
     }
 
+    /// See `ConversationPage.Reader`.
+    public var showsWork: Bool {
+        get { reader.showsWork }
+        set {
+            guard newValue != reader.showsWork else { return }
+            reader.showsWork = newValue
+            show()
+        }
+    }
+
     /// The last answer on the page.
     public var lastAnswer: String? {
         for case .turn(let turn) in state.items.reversed() where !turn.turn.markdown.isEmpty { return turn.turn.markdown }

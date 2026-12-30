@@ -98,6 +98,8 @@ struct ConversationPage {
         var showsInfo = false
         /// Whether morning briefs have a drop cap by themselves: until the reader switches them off.
         var keepsDropCaps = true
+        /// Whether a line says what a turn does. The floating prompt has its wave for that.
+        var showsWork = true
     }
 
     /// The parts of an answer count through all of it, which takes a look at all of
@@ -208,8 +210,9 @@ struct ConversationPage {
 
         if !about.hidePrompt, !about.prompt.isEmpty { add(.prompt, .prompt(about)) }
         let notes = turn.turn.statusNotes
-        let steps = ConversationBlock.Content.steps(notes, label: isLive ? label : nil, isOpen: reader.steps[turn.key] ?? false)
-        if !notes.isEmpty { add(.steps, steps) }
+        let steps = ConversationBlock.Content.steps(notes, label: isLive && reader.showsWork ? label : nil, isOpen: reader.steps[turn.key] ?? false)
+        // Without that line, they come with the answer.
+        if !notes.isEmpty, reader.showsWork || !isLive || !answer.segments.isEmpty { add(.steps, steps) }
         for (index, segment) in answer.segments.enumerated() {
             let above = index == 0 ? nil : answer.segments[index - 1]
             switch segment {
@@ -224,7 +227,7 @@ struct ConversationPage {
             }
         }
         // Without steps, the line goes at the end. Above the answer, it would take the answer along.
-        if isLive, notes.isEmpty { add(.steps, steps) }
+        if isLive, notes.isEmpty, reader.showsWork { add(.steps, steps) }
         if let question = turn.turn.pendingQuestion { add(.question, .question(question)) }
         if !TurnBanners.isEmpty(about) { add(.banners, .banners(about)) }
         if !turn.queued.isEmpty { add(.queue, .queue(turn.queued)) }

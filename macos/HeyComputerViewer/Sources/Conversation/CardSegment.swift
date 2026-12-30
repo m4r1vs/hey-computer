@@ -100,6 +100,9 @@ public final class CardContext {
 /// frame, and changes its height when `onHeight` says so.
 @MainActor
 public final class CardSegment: NSView {
+    /// From its edge to its words.
+    static let padding = CardHostView.padding
+
     /// Outlives the view: a control may have been used just before its card was
     /// scrolled away.
     private final class Shown {
@@ -145,7 +148,7 @@ public final class CardSegment: NSView {
 
     /// For every change. `isAnswering` is about the conversation: a message is on its
     /// way, or its answer.
-    public func show(_ widget: WidgetSpec, in turn: ConversationTurn, of state: ConversationState, isAnswering: Bool) {
+    public func show(_ widget: WidgetSpec, in turn: ConversationTurn, of state: ConversationState, isAnswering: Bool, isOnSheet: Bool = false) {
         // Reading a tree costs more than comparing it, and most changes are elsewhere.
         if card == nil || shown.widget?.view != widget.view || shown.widget?.rev != widget.rev {
             card = widget.card ?? Card(unavailable: widget.title, note: context.copy.unavailable)
@@ -160,7 +163,7 @@ public final class CardSegment: NSView {
             abilities: CardAbilities(
                 isAnswering: isAnswering, hasTurnID: shown.turn != nil, hasDaemonActions: widget.rev != nil
             ),
-            accent: context.accent
+            accent: context.accent, isOnSheet: isOnSheet
         )
     }
 

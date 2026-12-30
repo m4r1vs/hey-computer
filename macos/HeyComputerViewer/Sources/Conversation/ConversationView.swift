@@ -67,6 +67,19 @@ public final class ConversationView: NSView {
         override var isFlipped: Bool { true }
     }
 
+    /// What was asked, above all that scrolls.
+    private final class Bubbles: NSView {
+        weak var scrollView: NSScrollView?
+        override var isFlipped: Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let view = super.hitTest(point)
+            return view === self ? nil : view
+        }
+
+        override func scrollWheel(with event: NSEvent) { scrollView?.scrollWheel(with: event) }
+    }
+
     private final class Slot {
         var block: ConversationBlock
         var height: CGFloat
@@ -120,9 +133,9 @@ public final class ConversationView: NSView {
     /// How high all of it is, with the insets.
     public var onContentHeight: ((CGFloat) -> Void)?
     public private(set) var contentHeight: CGFloat = 0
-    /// What the text between the cards lies on, if there is no page below it. To be set before there is
-    /// content: a card is wider with it.
-    public var sheet: (() -> AnyView)? {
+    /// What answers and questions lie on, if there is no page below them. To be set before there is
+    /// content: a card is wider with it, and has no glass of its own.
+    public var sheet: ((SheetSurface) -> AnyView)? {
         didSet { change {} }
     }
     /// How far this view reaches below the glass of the composer, which blurs what goes there.
@@ -134,14 +147,36 @@ public final class ConversationView: NSView {
     /// The same at the lower edge, where all of it is below the composer.
     static let lowerFade: CGFloat = 24
     /// From the end of the answer to the composer.
-    public static let composerGap: CGFloat = 10
+    public nonisolated static let composerGap: CGFloat = 14
     let edges = CAGradientLayer()
-    /// To be shown behind this view, `SheetShadows.margin` larger on each side.
+    private let lowerEdge = CAGradientLayer()
+    /// What was asked stays in sight. Of a long one there is no more than that, about three lines.
+    static let keptHeight: CGFloat = 84
+    /// How far this view goes on past its sheets at the sides, or the glass would lose its own shadow there.
+    public var sideRoom: CGFloat = 0 {
+        didSet {
+            guard sideRoom != oldValue else { return }
+            change { self.placeLayers() }
+        }
+    }
+    /// How far it goes on above, where a bubble fades that is pushed out.
+    public var topRoom: CGFloat = 0 {
+        didSet {
+            guard topRoom != oldValue else { return }
+            change { self.placeLayers() }
+        }
+    }
+    /// To be shown behind the sheets, `SheetShadows.margin` larger on each side.
     public let shadows = SheetShadows()
+    /// Those of the bubbles, which fall on the answers too.
+    let bubbleShadows = SheetShadows()
     public let pool: MarkdownPool
 
     let scrollView = NSScrollView()
     private let document = Document()
+    /// Holds what scrolls, which fades at the edges.
+    private let faded = NSView()
+    private let bubbles = Bubbles()
     private let cards: CardContext
     private let copy: SharedCopy
 
@@ -150,6 +185,8 @@ public final class ConversationView: NSView {
     private var tops: [CGFloat] = []
     private(set) var sheets: [SheetStack.Sheet] = []
     private(set) var sheetViews: [SheetView] = []
+    /// How wide the bubbles are.
+    private var promptWidths: [ConversationBlock.ID: CGFloat] = [:]
     private var memory: [Memory: (width: CGFloat, height: CGFloat)] = [:]
     private var topInset: CGFloat = 24
     private var bottomInset: CGFloat = 120
@@ -189,7 +226,11 @@ public final class ConversationView: NSView {
         scrollView.verticalScrollElasticity = .allowed
         scrollView.horizontalScrollElasticity = .none
         scrollView.documentView = document
-        addSubview(scrollView)
+        faded.addSubview(scrollView)
+        addSubview(faded)
+        bubbles.scrollView = scrollView
+        bubbles.addSubview(bubbleShadows)
+        addSubview(bubbles)
         let clip = scrollView.contentView
         clip.postsBoundsChangedNotifications = true
         observers = [
@@ -264,7 +305,10 @@ public final class ConversationView: NSView {
                 next.append(slot)
             }
             let kept = Set(page.blocks.map(\.id))
-            for slot in self.slots where !kept.contains(slot.block.id) { slot.view?.removeFromSuperview() }
+            for slot in self.slots where !kept.contains(slot.block.id) {
+                slot.view?.removeFromSuperview()
+                self.promptWidths[slot.block.id] = nil
+            }
             self.slots = next
         }
         // A turn that is still written and fits, or whose end was gone to.
@@ -305,7 +349,7 @@ public final class ConversationView: NSView {
     private var visible: NSRect { scrollView.contentView.bounds }
     private var endY: CGFloat { max(0, document.frame.height - visible.height) }
     private var columnWidth: CGFloat {
-        guard sheet == nil else { return min(Self.maxWidth, bounds.width) }
+        guard sheet == nil else { return max(0, min(Self.maxWidth, bounds.width - 2 * sideRoom) - SheetStack.shift) }
         // The composer has this room at its sides, too.
         let sides = 2 * Self.side
         return min(Self.maxWidth, max(0, ((bounds.width - sides) / Self.composerShare).rounded() + sides))
@@ -314,10 +358,26 @@ public final class ConversationView: NSView {
     /// In the middle of this view as the composer is, and not of what a scroll bar leaves.
     private func centered(_ width: CGFloat) -> CGFloat { ((bounds.width - width) / 2).rounded() }
 
+    /// On sheets, an answer begins near the left edge, and what was asked ends near the right one.
+    private func x(of block: ConversationBlock, _ width: CGFloat) -> CGFloat {
+        guard sheet != nil else { return centered(width) }
+        if case .prompt = block.content { return bounds.width - sideRoom - SheetStack.inset - width }
+        return sideRoom + SheetStack.inset + ((columnWidth - width) / 2).rounded()
+    }
+
     private func contentWidth(of block: ConversationBlock) -> CGFloat {
+        guard sheet == nil else {
+            // All of an answer has the left edge that its cards have.
+            let inside = CardSegment.padding
+            return switch block.content {
+            case .card: columnWidth
+            case .prompt: min(columnWidth, Self.maxWidth - 2 * Self.side)
+            case .markdown: max(1, columnWidth - 2 * (inside - Self.side))
+            default: max(1, columnWidth - 2 * inside)
+            }
+        }
         // A page has its own margin.
         if case .markdown = block.content { return columnWidth }
-        if sheet != nil, case .card = block.content { return columnWidth }
         return max(1, columnWidth - 2 * Self.side)
     }
 
@@ -344,12 +404,20 @@ public final class ConversationView: NSView {
         }
     }
 
+    private func placeLayers() {
+        bubbles.frame = bounds
+        bubbleShadows.frame = NSRect(x: sideRoom, y: topRoom, width: bounds.width - 2 * sideRoom, height: bounds.height - topRoom)
+            .insetBy(dx: -SheetShadows.margin, dy: -SheetShadows.margin)
+        faded.frame = NSRect(x: 0, y: topRoom, width: bounds.width, height: max(0, bounds.height - topRoom))
+        scrollView.frame = faded.bounds
+    }
+
     override public func setFrameSize(_ size: NSSize) {
         guard size != bounds.size else { return super.setFrameSize(size) }
         let width = columnWidth
         change {
             super.setFrameSize(size)
-            self.scrollView.frame = self.bounds
+            self.placeLayers()
             guard self.columnWidth != width, self.columnWidth > 0 else { return }
             if width == 0 {
                 self.slots = self.slots.map { slot in
@@ -426,7 +494,7 @@ public final class ConversationView: NSView {
             sheets = []
         } else {
             let stack = SheetStack(
-                slots.map { .init(kind: $0.block.kind, gap: $0.block.gap, height: $0.height) },
+                slots.map { .init(kind: $0.block.kind, turn: $0.block.id.item, gap: $0.block.gap, height: $0.height) },
                 padding: .init(top: topInset, bottom: bottomInset)
             )
             (tops, sheets, height) = (stack.tops, stack.sheets, stack.height)
@@ -446,10 +514,61 @@ public final class ConversationView: NSView {
 
     private func place(_ view: NSView, at index: Int) {
         let width = contentWidth(of: slots[index].block)
-        let frame = NSRect(
-            x: centered(width), y: tops[index], width: width, height: slots[index].height
-        )
+        let (y, height) = span(of: index)
+        var frame = NSRect(x: x(of: slots[index].block, width), y: y, width: width, height: height)
+        if view.superview === bubbles, let bubble = view as? HostedBlock {
+            frame.origin.y -= visible.minY
+            bubble.limit = height < slots[index].height ? .init(height: height, from: excess(of: index)) : nil
+            bubble.hitWidth = promptWidths[slots[index].block.id] ?? 0
+            bubble.alphaValue = Self.strength(of: frame)
+            frame.origin.y += topRoom
+        }
         if view.frame != frame { view.frame = frame }
+    }
+
+    /// Where a block is. What was asked stays at the upper edge as long as its answer is there, and
+    /// goes when the next turn pushes it out. A long one gets lower on the way, from its end on. One that is
+    /// higher than there is room scrolls until its end can be read.
+    private func span(of index: Int) -> (y: CGFloat, height: CGFloat) {
+        let top = tops[index], full = slots[index].height, edge = visible.minY
+        guard sheet != nil, slots[index].block.kind == .prompt, edge > top + excess(of: index) else { return (top, full) }
+        let height = max(min(full, Self.keptHeight), full - (edge - top))
+        return (min(edge, nextTop(after: index) - SheetStack.gap - height), height)
+    }
+
+    /// How much of what was asked does not fit above the composer.
+    private func excess(of index: Int) -> CGFloat { max(0, slots[index].height - max(Self.keptHeight, lowerY - bottomInset)) }
+
+    /// Where the composer begins, or this view ends.
+    private var lowerY: CGFloat { underlap > 0 ? visible.height - underlap + Self.composerGap : visible.height }
+
+    private func nextTop(after index: Int) -> CGFloat {
+        var low = 0
+        var high = sheets.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sheets[middle].blocks.lowerBound <= index { low = middle + 1 } else { high = middle }
+        }
+        let turn = slots[index].block.id.item
+        return sheets[low...].first { slots[$0.blocks.lowerBound].block.id.item != turn }?.top ?? .infinity
+    }
+
+    /// What is gone to must not be below what was asked.
+    private func keptRoom(of id: ConversationBlock.ID) -> CGFloat {
+        guard sheet != nil, id.part != .prompt, let asked = slots.first(where: { $0.block.id.item == id.item && $0.block.kind == .prompt })
+        else { return 0 }
+        return min(asked.height, Self.keptHeight) + SheetStack.gap - topInset
+    }
+
+    /// What was asked in the turn at the upper edge, if it is kept there.
+    private var keptIndex: Int? {
+        guard sheet != nil, !slots.isEmpty, tops.count == slots.count else { return nil }
+        let edge = visible.minY
+        guard let index = slots[...min(first(below: edge), slots.count - 1)].indices.last(where: {
+            slots[$0].block.kind == .prompt && tops[$0] < edge
+        }) else { return nil }
+        let (y, height) = span(of: index)
+        return y + height > edge ? index : nil
     }
 
     /// Glass for what is in sight.
@@ -457,48 +576,89 @@ public final class ConversationView: NSView {
         guard let sheet else {
             for view in sheetViews { view.removeFromSuperview() }
             sheetViews = []
-            layer?.mask = nil
+            for view in [faded, bubbles] { view.layer?.mask = nil }
+            bubbleShadows.show([])
             return shadows.show([])
         }
         let visible = visible
         guard !visible.isEmpty else { return }
-        let faded = min(Self.fade, visible.minY)
-        let lower = underlap > 0 ? visible.height - underlap + Self.composerGap : visible.height
-        fadeEdges(faded, below: lower, height: visible.height)
-        let x = centered(columnWidth)
-        var frames: [(NSRect, isCard: Bool)] = []
-        for part in sheets {
-            guard let shown = SheetStack.shown(part, in: visible.minY...visible.maxY) else { continue }
-            let frame = NSRect(x: x, y: shown.lowerBound, width: columnWidth, height: shown.upperBound - shown.lowerBound)
-            frames.append((frame, part.isCard))
+        for index in slots.indices where slots[index].block.kind == .prompt {
+            if let view = slots[index].view { place(view, at: index) }
         }
-        let glass = frames.filter { !$0.isCard }
+        func bubble(_ index: Int) -> NSRect? {
+            guard let width = promptWidths[slots[index].block.id] else { return nil }
+            let (y, height) = span(of: index)
+            return NSRect(x: bounds.width - sideRoom - SheetStack.inset - width, y: y, width: width, height: height)
+        }
+        let kept = keptIndex, keptFrame = kept.flatMap(bubble)?.offsetBy(dx: -visible.minX, dy: -visible.minY)
+        // An answer goes a little way below it.
+        let end = keptFrame?.maxY ?? 0
+        let fade = max(Self.fade, end + 2), gone = max(0, end - 30)
+        let faded = fade * min(1, kept.map { (visible.minY - tops[$0]) / SheetStack.gap } ?? visible.minY / fade)
+        let lower = lowerY
+        var frames: [(NSRect, isPrompt: Bool)] = []
+        for part in sheets {
+            if part.isPrompt, part.blocks.lowerBound == kept {
+                // The bubble has its glass itself.
+                if let frame = bubble(part.blocks.lowerBound) { frames.append((frame, true)) }
+                continue
+            }
+            guard let shown = SheetStack.shown(part, in: visible.minY...visible.maxY) else { continue }
+            var frame = NSRect(x: sideRoom + SheetStack.inset, y: shown.lowerBound, width: columnWidth, height: shown.upperBound - shown.lowerBound)
+            if part.isPrompt {
+                guard part.blocks.lowerBound > kept ?? -1, let own = bubble(part.blocks.lowerBound) else { continue }
+                frame = own
+            }
+            frames.append((frame, part.isPrompt))
+        }
+        fadeEdges(faded, from: gone, to: fade, below: lower, height: visible.height)
+        let glass = frames.filter { !$0.isPrompt }
         while sheetViews.count < glass.count {
-            let view = SheetView(rootView: sheet())
+            let view = SheetView(rootView: sheet(.answer))
             document.addSubview(view, positioned: .below, relativeTo: nil)
             sheetViews.append(view)
         }
         while sheetViews.count > glass.count { sheetViews.removeLast().removeFromSuperview() }
         for (view, part) in zip(sheetViews, glass) where view.frame != part.0 { view.frame = part.0 }
-        shadows.show(
-            frames.map { $0.0.offsetBy(dx: -visible.minX, dy: -visible.minY) },
-            in: CGRect(x: 0, y: faded, width: visible.width, height: max(0, lower - faded))
+        let area = CGRect(x: 0, y: min(faded, lower), width: visible.width - 2 * sideRoom, height: max(0, lower - faded))
+        func seen(_ isPrompt: Bool) -> [CGRect] {
+            frames.filter { $0.isPrompt == isPrompt }.map { $0.0.offsetBy(dx: -visible.minX - sideRoom, dy: -visible.minY) }
+        }
+        shadows.show(seen(false), in: area)
+        let asked = seen(true)
+        bubbleShadows.show(
+            asked, radius: SheetSurface.bubble.radius, strengths: asked.map { Float(Self.strength(of: $0)) },
+            in: CGRect(x: 0, y: -10_000, width: area.width, height: 10_000 + lower)
         )
     }
 
     /// Nothing ends at a line: above, it fades as soon as something has scrolled out, and below, from
     /// the edge of the composer on. Nothing that is not behind it fades.
-    private func fadeEdges(_ faded: CGFloat, below lower: CGFloat, height: CGFloat) {
-        wantsLayer = true
-        if layer?.mask !== edges { layer?.mask = edges }
-        edges.frame = CGRect(origin: .zero, size: bounds.size)
-        let top = NSColor.black.withAlphaComponent(1 - faded / Self.fade).cgColor
+    private func fadeEdges(_ faded: CGFloat, from gone: CGFloat, to fade: CGFloat, below lower: CGFloat, height: CGFloat) {
+        for (view, mask) in [(self.faded, edges), (bubbles, lowerEdge)] {
+            view.wantsLayer = true
+            if view.layer?.mask !== mask { view.layer?.mask = mask }
+            mask.frame = CGRect(origin: .zero, size: view.bounds.size)
+        }
+        let top = NSColor.black.withAlphaComponent(1 - faded / fade).cgColor
         let full = NSColor.black.cgColor
         edges.colors = [top, full, full, underlap > 0 ? NSColor.clear.cgColor : full]
-        edges.locations = [0, Self.fade / height, lower / height, (lower + Self.lowerFade) / height].map { NSNumber(value: Double(min(1, $0))) }
-        let isUpsideDown = layer?.contentsAreFlipped() == false
-        edges.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
-        edges.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
+        edges.locations = [gone / height, fade / height, lower / height, (lower + Self.lowerFade) / height].map { NSNumber(value: Double(min(1, $0))) }
+        // A bubble that is pushed out has the room above for that.
+        lowerEdge.colors = [topRoom > 0 ? NSColor.clear.cgColor : full, full] + (edges.colors?.suffix(2) ?? [])
+        lowerEdge.locations = [0, topRoom, topRoom + lower, topRoom + lower + Self.lowerFade].map {
+            NSNumber(value: Double(min(1, $0 / (topRoom + height))))
+        }
+        for (view, mask) in [(self.faded, edges), (bubbles, lowerEdge)] {
+            let isUpsideDown = view.layer?.contentsAreFlipped() == false
+            mask.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
+            mask.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
+        }
+    }
+
+    /// Of a bubble that is pushed out.
+    private static func strength(of bubble: CGRect) -> CGFloat {
+        max(0, min(1, bubble.maxY / max(1, min(bubble.height, keptHeight))))
     }
 
     private func scroll(toY y: CGFloat) {
@@ -556,11 +716,12 @@ public final class ConversationView: NSView {
         let near = visible.insetBy(dx: 0, dy: -visible.height)
         let far = visible.insetBy(dx: 0, dy: -3 * visible.height)
         var changed = false
+        let kept = keptIndex
         for index in slots.indices {
             let slot = slots[index]
             let top = tops[index]
             let bottom = top + slot.height
-            if bottom < near.minY || top > near.maxY {
+            if index != kept, bottom < near.minY || top > near.maxY {
                 // Parts of Markdown stay: they are empty without a page, and know how
                 // far the reader has moved a wide table.
                 if bottom < far.minY || top > far.maxY, let view = slot.view, !(view is MarkdownPartView), !holdsInput(slot) {
@@ -572,8 +733,8 @@ public final class ConversationView: NSView {
             if slot.view == nil {
                 let view = makeView(for: slot)
                 slot.view = view
+                (sheet != nil && slot.block.kind == .prompt ? bubbles : document).addSubview(view)
                 place(view, at: index)
-                document.addSubview(view)
                 fill(slot)
             }
             guard !slot.isMeasured, let view = slot.view, !(view is MarkdownPartView) else { continue }
@@ -627,9 +788,15 @@ public final class ConversationView: NSView {
         case .markdown(let part, let state):
             (view as? MarkdownPartView)?.show(part, state: state)
         case .card(let widget, let turn):
-            (view as? CardSegment)?.show(widget, in: turn, of: page.state, isAnswering: page.isAnswering)
+            (view as? CardSegment)?.show(widget, in: turn, of: page.state, isAnswering: page.isAnswering, isOnSheet: sheet != nil)
         case .prompt(let turn):
-            host(view, TurnPrompt(turn: turn, copy: copy))
+            guard let sheet else { return host(view, TurnPrompt(turn: turn, copy: copy)) }
+            let id = slot.block.id
+            host(view, TurnPrompt(turn: turn, copy: copy, glass: sheet(.bubble)) { [weak self] width in
+                guard let self, self.promptWidths[id] != width else { return }
+                self.promptWidths[id] = width
+                self.change {}
+            })
         case .steps(let notes, let label, let isOpen):
             host(view, TurnSteps(
                 notes: notes, label: label, isOpen: isOpen, toggle: { [weak self] in self?.actions.toggleSteps(key) }, copy: copy
@@ -646,7 +813,7 @@ public final class ConversationView: NSView {
             host(view, TurnFooter(
                 turn: turn, showsInfo: showsInfo, copyAnswer: { [weak self] in self?.actions.copyAnswer(key) },
                 openProject: { [weak self] in self?.actions.openProject($0) },
-                openSchedule: { [weak self] in self?.actions.openSchedule($0) }, copy: copy
+                openSchedule: { [weak self] in self?.actions.openSchedule($0) }, copy: copy, hasLine: sheet != nil
             ))
         case .empty(let title):
             host(view, ConversationEmpty(title: title, subtitle: "", copy: copy))
@@ -725,7 +892,8 @@ public final class ConversationView: NSView {
             // The first turn also shows what stands above it.
             guard let key, key != page.state.items.first?.key,
                   let index = slots.firstIndex(where: { $0.block.id.item == key }) else { return 0 }
-            return tops[index] - topInset
+            // The question before is out of sight then.
+            return tops[index] - (sheet == nil ? topInset : SheetStack.gap)
         }
         switch place {
         case .y(let y): return y
@@ -916,8 +1084,9 @@ public final class ConversationView: NSView {
     private func releaseUnseenCard() {
         guard let focus = window?.firstResponder as? NSView, focus.isDescendant(of: document) else { return }
         var seen = visible
-        seen.origin.y += topInset
-        seen.size.height -= topInset + bottomInset + underlap
+        let top = max(topInset, keptIndex.map { span(of: $0) }.map { $0.y + $0.height - visible.minY } ?? 0)
+        seen.origin.y += top
+        seen.size.height -= top + bottomInset + underlap
         if seen.height > 0, !focus.convert(focus.bounds, to: document).intersects(seen) { releaseCard() }
     }
 
@@ -981,7 +1150,7 @@ public final class ConversationView: NSView {
         let id = slots[hit].block.id
         found = (wanted, id)
         followsEnd = false
-        goal = .block(id, below: 24)
+        goal = .block(id, below: 24 + keptRoom(of: id))
         change {}
         onScroll?(visible.minY)
         await pool.deselect()
@@ -1016,14 +1185,14 @@ public final class ConversationView: NSView {
     /// Goes to a footnote, whose part may have no page yet.
     func showFootnote(_ label: String, in id: ConversationBlock.ID) {
         followsEnd = false
-        goal = .block(id, below: 0)
+        goal = .block(id, below: keptRoom(of: id))
         change {}
         Task { [weak self] in
             for _ in 0..<40 {
                 // Unless the reader has gone on.
                 guard let self, self.goal != nil, let index = self.slots.firstIndex(where: { $0.block.id == id }) else { return }
                 if let part = self.slots[index].view as? MarkdownPartView, let rect = await part.rect(ofFootnote: label) {
-                    self.goal = .block(id, below: 40 - rect.minY)
+                    self.goal = .block(id, below: 40 + self.keptRoom(of: id) - rect.minY)
                     return self.change {}
                 }
                 try? await Task.sleep(for: .milliseconds(50))

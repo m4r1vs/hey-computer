@@ -8,9 +8,8 @@ struct PromptView: View {
     /// Room for the shadows.
     static let margin: CGFloat = 40
     private static let gap = ConversationView.composerGap
-    private static let answerWidth: CGFloat = 640
-    /// Of the composer, which sticks out on both sides of the answer.
-    static let width = (answerWidth * ConversationView.composerShare).rounded()
+    /// Of the composer. See `SheetStack.inset` for the answer above it.
+    static let width: CGFloat = 755
     /// What the answer reaches below the composer, which is always higher.
     static let underlap: CGFloat = 64
 
@@ -24,13 +23,13 @@ struct PromptView: View {
     @State private var composerHeight = ComposerHeight(whole: 80)
 
     private var isDark: Bool { colorScheme == .dark }
-    private var showsAnswer: Bool { presentation.isOpen && appState.hasThread }
+    /// What was sent can have no words, and there is nothing of its answer yet.
+    private var showsAnswer: Bool { presentation.isOpen && appState.hasThread && appState.pageHeight > 0 }
 
     var body: some View {
         GeometryReader { space in
-            // At first the page knows only that there will be a question and a line below it.
             let limit = space.size.height - 2 * Self.margin - Self.gap - composerHeight.whole
-            let page = min(appState.pageHeight > 0 ? appState.pageHeight : 96, limit)
+            let page = min(appState.pageHeight, limit)
             let rest = showsAnswer ? page + Self.gap : 0
             // By changes on a card it grows only down where there is room, or the next row to tick would go
             // away under the mouse.
@@ -91,14 +90,15 @@ struct PromptView: View {
 
     /// Always there, because a page takes longer to load than an answer may take to begin.
     ///
-    /// It has no surface of its own: the text lies on sheets of glass, with the cards between them. The
+    /// It has no surface of its own: each answer lies on a sheet of glass, together with its cards. The
     /// page has all the height there is, and the composer uncovers it. A page that grew with the answer
     /// would scroll with each new line and back again.
     private func answer(height: CGFloat, limit: CGFloat) -> some View {
         ConversationHost(model: appState.conversation, topInset: 18, bottomInset: 14, changesHeight: composerHeight.changes)
-            .frame(height: limit + Self.underlap)
-            .frame(height: height + Self.underlap, alignment: .top)
+            .frame(width: Self.width + 2 * SheetShadows.margin, height: SheetShadows.margin + limit + Self.underlap)
+            .frame(height: SheetShadows.margin + height + Self.underlap, alignment: .top)
             .clipped()
+            .padding([.horizontal, .top], -SheetShadows.margin)
             .background(alignment: .top) {
                 ConversationShadows(model: appState.conversation)
                     .frame(height: limit + Self.underlap + 2 * SheetShadows.margin)
@@ -109,7 +109,7 @@ struct PromptView: View {
             .overlay(alignment: .topLeading) { openInWindow.padding(12).opacity(isPointedAt ? 1 : 0) }
             .onHover { isPointedAt = $0 }
             .animation(.easeOut(duration: 0.15), value: isPointedAt)
-            .frame(maxWidth: Self.answerWidth)
+            .frame(maxWidth: Self.width)
     }
 
     /// Keeps text readable over an app of the other appearance, and lets its colors through.
@@ -147,16 +147,15 @@ struct PromptView: View {
     }
 }
 
-/// What the text of an answer lies on, as the composer does.
+/// What an answer and its question lie on, as the composer does.
 struct AnswerSheet: View {
-    /// That of the cards, which are between the sheets.
-    static let radius = SheetStack.radius
+    let surface: SheetSurface
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var isOpaque
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: Self.radius)
+        let shape = RoundedRectangle(cornerRadius: surface.radius)
         let isDark = colorScheme == .dark
         let paper = FlexokiPalette.paperBackground(isDark: isDark)
         if isOpaque || contrast == .increased {
@@ -165,7 +164,8 @@ struct AnswerSheet: View {
             Color.clear
                 .background(.black.opacity(isDark ? 0.3 : 0), in: shape)
                 .glassEffect(.regular, in: shape)
-                .background(paper.opacity(0.35), in: shape)
+                // The text of an answer below would be seen through a bubble.
+                .background(paper.opacity(surface == .answer ? 0.35 : 0.7), in: shape)
         }
     }
 }

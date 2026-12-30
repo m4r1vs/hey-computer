@@ -7,40 +7,41 @@ import SwiftUI
 import XCTest
 
 final class SheetStackTests: XCTestCase {
-    private func item(_ kind: SheetStack.Item.Kind, _ height: CGFloat, gap: CGFloat = 14) -> SheetStack.Item {
-        .init(kind: kind, gap: gap, height: height)
+    private func item(_ kind: SheetStack.Item.Kind, _ height: CGFloat, gap: CGFloat = 14, turn: Int = 1) -> SheetStack.Item {
+        .init(kind: kind, turn: turn, gap: gap, height: height)
     }
 
     private func stack(_ items: [SheetStack.Item]) -> SheetStack { SheetStack(items, padding: .init(top: 18, bottom: 14)) }
 
-    func testEachRunBetweenTwoCardsIsOne() {
-        XCTAssertEqual(SheetStack.runs(of: []), [])
-        XCTAssertEqual(SheetStack.runs(of: [.text, .line, .text]), [0..<3])
-        XCTAssertEqual(SheetStack.runs(of: [.text, .text, .card, .text, .line]), [0..<2, 2..<3, 3..<5])
-        XCTAssertEqual(SheetStack.runs(of: [.card, .card, .line]), [0..<1, 1..<2, 2..<3])
+    func testAnAnswerIsOneWithItsCards() {
+        func runs(_ kinds: [(SheetStack.Item.Kind, Int)]) -> [Range<Int>] { SheetStack.runs(of: kinds.map { item($0.0, 10, turn: $0.1) }) }
+        XCTAssertEqual(runs([]), [])
+        XCTAssertEqual(runs([(.text, 1), (.card, 1), (.text, 1), (.card, 1), (.line, 1)]), [0..<5])
+        XCTAssertEqual(runs([(.prompt, 1), (.text, 1), (.line, 1), (.prompt, 2), (.card, 2)]), [0..<1, 1..<3, 3..<4, 4..<5])
+        XCTAssertEqual(runs([(.text, 1), (.text, 2)]), [0..<1, 1..<2], "also without a question")
     }
 
     func testTheRoomIsOnTheSheetsAndBetweenThem() {
-        let stack = stack([item(.text, 40, gap: 72), item(.text, 100), item(.card, 300, gap: 42), item(.text, 50, gap: 42), item(.line, 20)])
-        XCTAssertEqual(stack.tops, [18, 72, 196, 524, 588])
-        XCTAssertEqual(stack.sheets, [
-            .init(blocks: 0..<2, isCard: false, top: 0, height: 186), .init(blocks: 2..<3, isCard: true, top: 196, height: 300),
-            .init(blocks: 3..<5, isCard: false, top: 506, height: 116),
+        let stack = stack([
+            item(.prompt, 40), item(.text, 100), item(.card, 300, gap: 42), item(.text, 50, gap: 42), item(.line, 20), item(.prompt, 40, gap: 44, turn: 2),
         ])
-        XCTAssertEqual(stack.height, 622)
+        XCTAssertEqual(stack.tops, [0, 72, 182, 492, 556, 614])
+        XCTAssertEqual(stack.sheets, [
+            .init(blocks: 0..<1, isPrompt: true, top: 0, height: 40), .init(blocks: 1..<5, isPrompt: false, top: 54, height: 536),
+            .init(blocks: 5..<6, isPrompt: true, top: 614, height: 40),
+        ])
+        XCTAssertEqual(stack.height, 654)
     }
 
-    func testALineAloneHasASlimSheetAndNothingHasNone() {
-        let stack = stack([item(.card, 300), item(.text, 0), item(.card, 100), item(.line, 24)])
-        XCTAssertEqual(stack.sheets.map(\.isCard), [true, true, false])
-        XCTAssertEqual(stack.sheets[1].top, 310, "one gap, not two")
-        XCTAssertEqual(stack.sheets[2].height, 44)
-        XCTAssertEqual(stack.height, 464)
-        XCTAssertEqual(self.stack([item(.text, 0)]).height, 0)
+    func testACardHasItsOwnRoomAtTheEdges() {
+        XCTAssertEqual(stack([item(.card, 300)]).sheets, [.init(blocks: 0..<1, isPrompt: false, top: 0, height: 300)])
+        XCTAssertEqual(stack([item(.card, 300), item(.line, 24)]).height, 338)
+        XCTAssertEqual(stack([item(.line, 24)]).height, 44, "a line alone has a slim sheet")
+        XCTAssertEqual(stack([item(.text, 0)]).height, 0)
     }
 
     func testOfASheetNoMoreIsDrawnThanNeeded() {
-        let sheet = SheetStack.Sheet(blocks: 0..<1, isCard: false, top: 100, height: 500)
+        let sheet = SheetStack.Sheet(blocks: 0..<1, isPrompt: false, top: 100, height: 500)
         XCTAssertEqual(SheetStack.shown(sheet, in: 0...800), 100...600)
         XCTAssertEqual(SheetStack.shown(sheet, in: 200...400), 140...460, "its corners are out of sight")
         XCTAssertEqual(SheetStack.shown(sheet, in: 580...900), 520...600)
@@ -60,7 +61,7 @@ final class SheetTests: XCTestCase {
         stage = ConversationStage(size: NSSize(width: 640, height: 600))
         view.setInsets(top: 18, bottom: 14)
         view.hasScroller = false
-        view.sheet = { AnyView(Color.gray) }
+        view.sheet = { _ in AnyView(Color.gray) }
     }
 
     override func tearDown() async throws { stage.close() }
@@ -78,13 +79,13 @@ final class SheetTests: XCTestCase {
     /// The glass is there, below all else, and what is on it does not reach over its edges.
     private func assertSheetsAreRight(file: StaticString = #filePath, line: UInt = #line) {
         let visible = view.scrollView.documentVisibleRect
-        let glass = view.sheets.filter { !$0.isCard }.compactMap { SheetStack.shown($0, in: visible.minY...visible.maxY) }
+        let glass = view.sheets.filter { !$0.isPrompt }.compactMap { SheetStack.shown($0, in: visible.minY...visible.maxY) }
         XCTAssertEqual(view.sheetViews.map(\.frame), glass.map {
-            NSRect(x: 0, y: $0.lowerBound, width: 640, height: $0.upperBound - $0.lowerBound)
+            NSRect(x: 12, y: $0.lowerBound, width: 600, height: $0.upperBound - $0.lowerBound)
         }, file: file, line: line)
         let all = view.scrollView.documentView?.subviews ?? []
         XCTAssertFalse(all.dropFirst(view.sheetViews.count).contains { $0 is SheetView }, file: file, line: line)
-        for sheet in view.sheets {
+        for sheet in view.sheets where !sheet.isPrompt {
             for index in sheet.blocks {
                 guard let frame = view.view(of: view.blocks[index].id)?.frame else { continue }
                 XCTAssertGreaterThanOrEqual(frame.minY, sheet.top, file: file, line: line)
@@ -92,15 +93,13 @@ final class SheetTests: XCTestCase {
             }
         }
         for (above, below) in zip(view.sheets, view.sheets.dropFirst()) {
-            XCTAssertEqual(below.top - above.top - above.height, SheetStack.gap, accuracy: 0.01, file: file, line: line)
+            XCTAssertEqual(below.top - above.top - above.height, below.isPrompt ? SheetStack.gapBetweenTurns : SheetStack.gap, accuracy: 0.01, file: file, line: line)
         }
         XCTAssertEqual(view.contentHeight, view.sheets.last.map { $0.top + $0.height } ?? 0, file: file, line: line)
-        XCTAssertEqual(view.shadows.frames.count, view.sheets.count { sheet in
-            SheetStack.shown(sheet, in: visible.minY...visible.maxY) != nil
-        }, file: file, line: line)
+        XCTAssertEqual(view.shadows.frames.count, glass.count, file: file, line: line)
     }
 
-    func testASheetGrowsWithItsTextAndSplitsAtACard() async throws {
+    func testASheetGrowsWithItsTextAndItsCards() async throws {
         stage.model.receive("stream_start", ["localId": "stream-3", "prompt": "Why?", "optimistic": true], stream: nil)
         send("stream_start", ["localId": "stream-3", "prompt": "Why?"])
         var heights: [CGFloat] = []
@@ -110,7 +109,7 @@ final class SheetTests: XCTestCase {
             assertSheetsAreRight()
             await stage.settle()
             assertSheetsAreRight()
-            XCTAssertEqual(view.sheets.count, 1)
+            XCTAssertEqual(view.sheets.map(\.isPrompt), [true, false])
         }
         XCTAssertGreaterThan(heights.count, 4)
         // What the line of a turn takes when it comes is all that a height is ever less than the last one.
@@ -121,23 +120,140 @@ final class SheetTests: XCTestCase {
         let widget = try Made.widget("w", "expand/day_plan")
         send("stream_widget", ["widgets": [widget], "segments": [words("m0", 5), Made.card(widget)]])
         await stage.settle()
-        XCTAssertEqual(view.sheets.map(\.isCard), [false, true, false], "the line that it goes on is below the card")
+        XCTAssertEqual(view.sheets.map(\.isPrompt), [true, false])
         assertSheetsAreRight()
         write([words("m0", 2), Made.card(widget), words("m1", 2)])
         await stage.settle()
-        XCTAssertEqual(view.sheets.map(\.isCard), [false, true, false])
+        XCTAssertEqual(view.sheets.map(\.isPrompt), [true, false])
         assertSheetsAreRight()
         send("stream_done", ["html": "x", "markdown": "x", "widgets": [widget], "segments": [words("m0", 2), Made.card(widget)]])
         await stage.settle()
-        XCTAssertEqual(view.sheets.map(\.isCard), [false, true, false])
+        XCTAssertEqual(view.sheets.map(\.isPrompt), [true, false])
         XCTAssertEqual(view.blocks.last?.id.part, .footer)
         assertSheetsAreRight()
         view.scroll(to: .y(0))
         XCTAssertTrue(view.sheetViews.contains { $0 === first }, "a sheet is used again")
-        guard view.sheets.count == 3 else { return }
-        let card = try XCTUnwrap(view.view(of: view.blocks[view.sheets[1].blocks.lowerBound].id))
-        XCTAssertEqual(card.frame.minX, 0)
-        XCTAssertEqual(card.frame.width, 640)
+        let card = try XCTUnwrap(view.blocks.first { $0.kind == .card }.flatMap { view.view(of: $0.id) })
+        XCTAssertEqual([card.frame.minX, card.frame.width], [12, 600])
+        // What was asked ends near the right edge, and its shadow is that of the bubble.
+        let bubble = try XCTUnwrap(view.bubbleShadows.frames.first)
+        XCTAssertEqual(bubble.maxX, 628, accuracy: 0.5)
+        XCTAssertLessThan(bubble.width, 120)
+    }
+
+    private func bubble(_ turn: Int) throws -> HostedBlock {
+        try XCTUnwrap(view.blocks.filter { $0.kind == .prompt }.map { view.view(of: $0.id) }[turn] as? HostedBlock)
+    }
+
+    func testWhatWasAskedStaysUntilTheNextQuestionPushesItOut() async throws {
+        let long = (0..<14).map { "Line \($0) of a long question" }.joined(separator: "\n")
+        stage.load([
+            Made.turn(1, segments: [words("m0", 30)]), Made.turn(2, prompt: long, segments: [words("m0", 30)]), Made.turn(3, segments: [words("m0", 9)]),
+        ], place: .y(0))
+        await stage.settle()
+        func top(_ turn: Int) -> CGFloat { view.sheets.filter(\.isPrompt)[turn].top }
+        let height = try bubble(0).frame.height
+
+        // Also far down in the answer, where its own place is long gone.
+        for y in [1, 300, 1_500, top(1) - SheetStack.gap - height] as [CGFloat] {
+            view.scroll(to: .y(y))
+            await stage.settle()
+            view.scroll(to: .y(min(y, top(1) - SheetStack.gap - height)))
+            XCTAssertEqual(try bubble(0).frame.minY, 0, accuracy: 0.01)
+            XCTAssertEqual(try bubble(0).frame.height, height)
+            let seen = try XCTUnwrap(view.bubbleShadows.frames.first)
+            XCTAssertEqual(seen.minY, 0, accuracy: 0.01)
+            XCTAssertEqual(seen.maxX, 628, accuracy: 0.5)
+            assertSheetsAreRight()
+        }
+        // It can be clicked on, and what is beside it too.
+        let frame = try bubble(0).frame
+        func hit(_ x: CGFloat) -> NSView? {
+            view.hitTest(view.convert(NSPoint(x: x, y: frame.midY), to: view.superview))
+        }
+        XCTAssertTrue(try hit(600)?.isDescendant(of: bubble(0)) == true)
+        XCTAssertFalse(try hit(100)?.isDescendant(of: bubble(0)) == true)
+
+        view.scroll(to: .y(top(1) - 30))
+        XCTAssertEqual(try bubble(0).frame.maxY, 30 - SheetStack.gap, accuracy: 0.01, "pushed out")
+        XCTAssertLessThan(try bubble(0).alphaValue, 0.5)
+        XCTAssertEqual(try bubble(1).frame.minY, 30, accuracy: 0.01)
+        XCTAssertEqual(try bubble(1).alphaValue, 1)
+
+        // A long one gets lower at its end, and the answer stays right below it.
+        view.scroll(to: .y(top(1) + 100))
+        await stage.settle()
+        let full = view.sheets.filter(\.isPrompt)[1].height
+        XCTAssertGreaterThan(full, 250)
+        XCTAssertEqual(try bubble(1).frame.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(try bubble(1).frame.height, full - 100, accuracy: 0.01)
+        view.scroll(to: .y(top(1) + full + 400))
+        await stage.settle()
+        XCTAssertEqual(try bubble(1).frame.height, ConversationView.keptHeight)
+        XCTAssertEqual(view.sheets.filter(\.isPrompt)[1].height, full, "its room is what it was")
+        view.scroll(to: .y(top(1)))
+        await stage.settle()
+        XCTAssertEqual(try bubble(1).frame.height, full, accuracy: 0.01)
+        assertSheetsAreRight()
+    }
+
+    func testALongQuestionKeepsItsWidth() async throws {
+        let long = "One\nTwo\nThree\nFour\nFive\n" + (0..<60).map { "word \($0)" }.joined(separator: " ")
+        stage.load([Made.turn(1, prompt: long, segments: [words("m0", 30)])], place: .y(0))
+        await stage.settle()
+        let width = try XCTUnwrap(view.bubbleShadows.frames.first).width
+        XCTAssertGreaterThan(width, 400)
+        for y in stride(from: CGFloat(20), through: 400, by: 40) {
+            view.scroll(to: .y(y))
+            await stage.settle()
+            XCTAssertEqual(try XCTUnwrap(view.bubbleShadows.frames.first).width, width)
+        }
+        XCTAssertEqual(try bubble(0).frame.height, ConversationView.keptHeight)
+    }
+
+    func testAQuestionThatIsHigherThanTheViewCanBeRead() async throws {
+        let long = (0..<120).map { "Line \($0)" }.joined(separator: "\n")
+        stage.load([Made.turn(1, prompt: long, segments: [words("m0", 30)])], place: .y(0))
+        await stage.settle()
+        let full = view.sheets[0].height, room = view.scrollView.frame.height - 14
+        XCTAssertGreaterThan(full, 1_500)
+        view.scroll(to: .y(700))
+        XCTAssertEqual(try bubble(0).frame.minY, -700, accuracy: 0.01, "it scrolls as all else")
+        XCTAssertEqual(try bubble(0).alphaValue, 1)
+        XCTAssertNil(try bubble(0).limit)
+        // Its end is there, and only then it is kept.
+        view.scroll(to: .y(full - room))
+        XCTAssertEqual(try bubble(0).frame.maxY, room, accuracy: 0.01)
+        view.scroll(to: .y(full - room + 100))
+        XCTAssertEqual(try bubble(0).frame.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(try bubble(0).limit, HeightLimit(height: room - 100, from: full - room))
+        view.scroll(to: .y(full + 300))
+        XCTAssertEqual(try bubble(0).frame.height, ConversationView.keptHeight)
+    }
+
+    func testABubbleIsPushedOutIntoTheRoomAbove() async throws {
+        view.topRoom = 40
+        stage.load([Made.turn(1, segments: [words("m0", 9)]), Made.turn(2, segments: [words("m0", 9)])], place: .y(0))
+        await stage.settle()
+        XCTAssertEqual(try bubble(0).frame.minY, 40, accuracy: 0.01)
+        XCTAssertEqual(view.scrollView.frame.height, view.bounds.height - 40)
+        let next = view.sheets.filter(\.isPrompt)[1].top
+        view.scroll(to: .y(next - 34))
+        XCTAssertEqual(try bubble(0).frame.maxY, 60, accuracy: 0.01)
+        XCTAssertEqual(try bubble(0).alphaValue, try 20 / bubble(0).frame.height, accuracy: 0.01)
+        XCTAssertEqual(try bubble(1).frame.minY, 74, accuracy: 0.01)
+    }
+
+    func testNoLineSaysThatATurnWorks() async throws {
+        stage.model.showsWork = false
+        stage.model.receive("stream_start", ["localId": "stream-3", "prompt": "Why?", "optimistic": true], stream: nil)
+        send("stream_start", ["localId": "stream-3", "prompt": "Why?"])
+        await stage.settle()
+        XCTAssertEqual(view.blocks.map(\.kind), [.prompt])
+        write([words("m0", 1)])
+        await stage.settle()
+        XCTAssertEqual(view.sheets.map(\.isPrompt), [true, false])
+        XCTAssertFalse(view.blocks.contains { $0.id.part == .steps })
     }
 
     func testSheetsScrollWithTheirText() async throws {
@@ -159,8 +275,9 @@ final class SheetTests: XCTestCase {
         view.underlap = 64
         XCTAssertEqual(stage.endY, end + 64, "the end can be read above the composer")
         view.scroll(to: .y(20))
-        XCTAssertEqual(view.shadows.area, CGRect(x: 0, y: 20, width: 640, height: height - 74))
-        XCTAssertEqual(Double(truncating: view.edges.locations![2]) * height, height - 54, accuracy: 0.01, "nothing fades above the composer")
+        let below = ConversationView.fade
+        XCTAssertEqual(view.shadows.area, CGRect(x: 0, y: below, width: 640, height: height - 50 - below))
+        XCTAssertEqual(Double(truncating: view.edges.locations![2]) * height, height - 50, accuracy: 0.01, "nothing fades above the composer")
         view.scroll(to: .y(400))
         XCTAssertEqual(view.shadows.area.minY, ConversationView.fade)
         view.underlap = 0

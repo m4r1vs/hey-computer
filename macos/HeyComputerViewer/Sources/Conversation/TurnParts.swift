@@ -29,18 +29,39 @@ public struct TurnPrompt: View {
     let turn: ViewerTurn
     let copy: SharedCopy
 
-    public init(turn: ViewerTurn, copy: SharedCopy) {
+    /// What the bubble is made of where there is no page behind it.
+    private let glass: AnyView?
+    private let onWidth: (CGFloat) -> Void
+    @Environment(\.heightLimit) private var limit
+
+    public init(turn: ViewerTurn, copy: SharedCopy, glass: AnyView? = nil, onWidth: @escaping (CGFloat) -> Void = { _ in }) {
         self.turn = turn
         self.copy = copy
+        self.glass = glass
+        self.onWidth = onWidth
     }
 
     public var body: some View {
         Text(turn.prompt)
             .lineSpacing(2)
             .textSelection(.enabled)
-            .padding(.horizontal, 15)
-            .padding(.vertical, 10)
-            .background(.quinary, in: .rect(cornerRadius: 18))
+            .padding(.horizontal, glass == nil ? 15 : 17)
+            .padding(.vertical, glass == nil ? 10 : 12)
+            // Else it would be cut to fewer lines, and be as wide as those.
+            .fixedSize(horizontal: false, vertical: true)
+            .offset(y: -(limit?.from ?? 0))
+            .frame(height: limit?.height, alignment: .top)
+            // Where it goes on, it has no last line.
+            .mask {
+                if limit == nil { Rectangle() } else {
+                    VStack(spacing: 0) {
+                        Rectangle()
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 30)
+                    }
+                }
+            }
+            .background { if let glass { glass } else { RoundedRectangle(cornerRadius: 18).fill(.quinary) } }
+            .onGeometryChange(for: CGFloat.self, of: \.size.width) { onWidth($0) }
             .frame(maxWidth: 544, alignment: .trailing)
             .padding(.leading, 60)
             .turnColumn(.trailing)
@@ -334,11 +355,14 @@ public struct TurnFooter: View {
     let openProject: ((String) -> Void)?
     let openSchedule: ((String) -> Void)?
     let copy: SharedCopy
+    /// On a sheet, it is told from the answer above by one.
+    let hasLine: Bool
 
     public init(
         turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, openProject: ((String) -> Void)?,
-        openSchedule: ((String) -> Void)?, copy: SharedCopy
+        openSchedule: ((String) -> Void)?, copy: SharedCopy, hasLine: Bool = false
     ) {
+        self.hasLine = hasLine
         self.turn = turn
         self.showsInfo = showsInfo
         self.copyAnswer = copyAnswer
@@ -376,6 +400,8 @@ public struct TurnFooter: View {
         .font(.callout)
         .monospacedDigit()
         .foregroundStyle(.secondary)
+        .padding(.top, hasLine ? 11 : 0)
+        .overlay(alignment: .top) { if hasLine { Rectangle().fill(.primary.opacity(0.14)).frame(height: 0.5) } }
         .turnColumn()
     }
 

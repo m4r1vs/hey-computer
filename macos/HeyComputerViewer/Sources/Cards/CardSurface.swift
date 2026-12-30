@@ -26,6 +26,8 @@ enum CardMetrics {
 extension EnvironmentValues {
     /// On a fill in the accent, which takes some of the contrast.
     @Entry public var isOnTint = false
+    /// The card is a part of an answer on glass, which is around the text too. It has none of its own.
+    @Entry var isOnSheet = false
     /// What `.tint` is too, but that cannot be read.
     @Entry var cardAccent = Color.accentColor
 }
@@ -82,6 +84,7 @@ struct CardBackdrop: View {
     /// The glass takes its time, and the frame that a card is mounted in has none to
     /// spare. It comes a little later, before the card is in sight.
     @State private var isSettled = false
+    @Environment(\.isOnSheet) private var isOnSheet
     /// Held here, as the cache can let go of it.
     @State private var made: (wanted: Wanted, light: CardLight)?
 
@@ -93,12 +96,30 @@ struct CardBackdrop: View {
     }
 
     var body: some View {
+        if isOnSheet { tile } else { surface }
+    }
+
+    /// Its picture has an edge, as that of a cover.
+    @ViewBuilder private var tile: some View {
+        if hasHero, let image = picture?.image {
+            HeroSpace(behindTitle: 0) {
+                Color.clear.overlay { Image(nsImage: image).resizable().scaledToFill() }
+                    .clipShape(.rect(cornerRadius: CardMetrics.radius - CoverMetrics.rim))
+                    .padding([.horizontal, .top], CoverMetrics.rim)
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private var surface: some View {
         let shape = RoundedRectangle(cornerRadius: CardMetrics.radius)
         let isPlain = isOpaque || contrast == .increased
         let wanted = Wanted(url: picture?.url, isDark: scheme == .dark, hasImage: picture?.image != nil, isPlain: isPlain)
         let light = isPlain ? nil : light(wanted)
         let isWindow = !isPlain && picture == nil && !isWaiting && !isDrawn
-        ZStack(alignment: .top) {
+        return ZStack(alignment: .top) {
             if isWindow {
                 BehindWindow(.hudWindow)
             } else {

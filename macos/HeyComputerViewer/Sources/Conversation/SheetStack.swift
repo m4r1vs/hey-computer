@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Where the blocks are in the floating prompt, which has no page around them: each run
-/// of blocks between two cards lies on a sheet of its own, and a card is one itself.
+/// Where the blocks are in the floating prompt, which has no page around them: what was asked is a
+/// bubble at the right, and all of its answer, with the cards, lies on one sheet at the left.
 public struct SheetStack: Equatable {
     /// The room of the text on a sheet, above and below.
     struct Padding: Equatable {
@@ -11,24 +11,36 @@ public struct SheetStack: Equatable {
     }
 
     struct Item: Equatable {
-        enum Kind { case card, text, line }
+        enum Kind { case prompt, card, text, line }
 
         var kind: Kind
+        /// Those of one turn lie on one sheet.
+        var turn = 0
         var gap: CGFloat
         var height: CGFloat
     }
 
     struct Sheet: Equatable {
         var blocks: Range<Int>
-        var isCard: Bool
+        var isPrompt: Bool
         var top: CGFloat
         var height: CGFloat
     }
 
     /// As between the answer and the composer.
-    static let gap: CGFloat = 10
-    /// That of a card.
+    static let gap: CGFloat = ConversationView.composerGap
+    /// From an answer to the next question.
+    static let gapBetweenTurns: CGFloat = 24
+    /// Of a card in the window too.
     public static let radius: CGFloat = 30
+    /// Of what was asked: a line of it is a capsule.
+    static let promptRadius: CGFloat = 20
+    /// How far from the left edge of the composer an answer begins, and from its right one what was asked ends.
+    static let inset: CGFloat = 12
+    /// How much less wide than the composer an answer is.
+    static let shift: CGFloat = 40
+    /// From a text to a card on the same sheet, which has room of its own inside.
+    static let gapAtCard: CGFloat = 10
     /// Of a sheet with nothing but a line of small print, as below a last card.
     static let slim = Padding(top: 10, bottom: 10)
 
@@ -36,11 +48,10 @@ public struct SheetStack: Equatable {
     private(set) var sheets: [Sheet] = []
     private(set) var height: CGFloat = 0
 
-    /// From one card to the next.
-    static func runs(of kinds: [Item.Kind]) -> [Range<Int>] {
+    static func runs(of items: [Item]) -> [Range<Int>] {
         var runs: [Range<Int>] = []
-        for index in kinds.indices {
-            if let last = runs.last, kinds[index] != .card, kinds[index - 1] != .card {
+        for index in items.indices {
+            if let last = runs.last, items[index].kind != .prompt, items[index - 1].kind != .prompt, items[index].turn == items[index - 1].turn {
                 runs[runs.count - 1] = last.lowerBound..<index + 1
             } else {
                 runs.append(index..<index + 1)
@@ -51,23 +62,32 @@ public struct SheetStack: Equatable {
 
     init(_ items: [Item], padding: Padding) {
         tops.reserveCapacity(items.count)
-        for run in Self.runs(of: items.map(\.kind)) {
+        for run in Self.runs(of: items) {
             guard items[run].contains(where: { $0.height > 0 }) else {
                 tops += run.map { _ in height }
                 continue
             }
-            let isCard = items[run.lowerBound].kind == .card
-            let padding = isCard ? Padding(top: 0, bottom: 0) : items[run].allSatisfy { $0.kind == .line } ? Self.slim : padding
-            let top = sheets.isEmpty ? 0 : height + Self.gap
+            let isPrompt = items[run.lowerBound].kind == .prompt
+            var padding = isPrompt ? Padding(top: 0, bottom: 0) : items[run].allSatisfy { $0.kind == .line } ? Self.slim : padding
+            // A card has its own room at its edges.
+            if items[run.lowerBound].kind == .card { padding.top = 0 }
+            if items[run.upperBound - 1].kind == .card { padding.bottom = 0 }
+            let isNextTurn = run.lowerBound > 0 && items[run.lowerBound].turn != items[run.lowerBound - 1].turn
+            let top = sheets.isEmpty ? 0 : height + (isNextTurn ? Self.gapBetweenTurns : Self.gap)
             var y = top + padding.top
             for index in run {
-                if index > run.lowerBound { y += items[index].gap }
+                if index > run.lowerBound { y += Self.gap(above: items[index], below: items[index - 1]) }
                 tops.append(y)
                 y += items[index].height
             }
             height = y + padding.bottom
-            sheets.append(Sheet(blocks: run, isCard: isCard, top: top, height: height - top))
+            sheets.append(Sheet(blocks: run, isPrompt: isPrompt, top: top, height: height - top))
         }
+    }
+
+    private static func gap(above item: Item, below last: Item) -> CGFloat {
+        if item.kind == .line, last.kind == .card { return 0 }
+        return item.kind == .card || last.kind == .card ? gapAtCard : item.gap
     }
 
     /// The part of a sheet that is drawn, however long it is: some more than one sees, so that no
@@ -77,6 +97,15 @@ public struct SheetStack: Equatable {
         guard sheet.height > 0, bottom > visible.lowerBound, sheet.top < visible.upperBound else { return nil }
         return max(sheet.top, visible.lowerBound - 2 * radius)...min(bottom, visible.upperBound + 2 * radius)
     }
+}
+
+/// What glass is for in a conversation without a page.
+public enum SheetSurface {
+    case answer
+    /// What was asked. An answer can be below it.
+    case bubble
+
+    public var radius: CGFloat { self == .answer ? SheetStack.radius : SheetStack.promptRadius }
 }
 
 /// One sheet of glass. The text on it is no part of it: that is above it, and has the clicks.
@@ -102,6 +131,9 @@ public final class SheetShadows: NSView {
     private var shadows: [CALayer] = []
     private let holes = CAShapeLayer()
     private(set) var frames: [CGRect] = []
+    private var radius = SheetStack.radius
+    /// All are whole without them.
+    private var strengths: [Float] = []
     /// Where they fall: not from what fades out, or goes below the composer.
     private(set) var area = CGRect.zero
 
@@ -129,9 +161,11 @@ public final class SheetShadows: NSView {
     }
 
     /// In the coordinates of the visible area.
-    func show(_ frames: [CGRect], in area: CGRect = .zero) {
-        guard frames != self.frames || area != self.area else { return }
+    func show(_ frames: [CGRect], radius: CGFloat = SheetStack.radius, strengths: [Float] = [], in area: CGRect = .zero) {
+        guard frames != self.frames || area != self.area || radius != self.radius || strengths != self.strengths else { return }
+        self.strengths = strengths
         self.frames = frames
+        self.radius = radius
         self.area = area
         draw()
     }
@@ -153,14 +187,14 @@ public final class SheetShadows: NSView {
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let all = CGMutablePath(rect: bounds, transform: nil)
         func path(_ frame: CGRect) -> CGPath {
-            let radius = min(SheetStack.radius, frame.width / 2, frame.height / 2)
+            let radius = min(radius, frame.width / 2, frame.height / 2)
             return CGPath(
                 roundedRect: frame.offsetBy(dx: Self.margin, dy: Self.margin), cornerWidth: radius, cornerHeight: radius, transform: nil
             )
         }
-        for (shadow, frame) in zip(shadows, frames) {
+        for (index, (shadow, frame)) in zip(shadows, frames).enumerated() {
             let seen = frame.intersection(area)
-            shadow.shadowOpacity = isDark ? 0.34 : 0.1
+            shadow.shadowOpacity = (isDark ? 0.34 : 0.1) * (strengths.isEmpty ? 1 : strengths[index])
             shadow.shadowPath = seen.isEmpty ? nil : path(seen)
             shadow.isHidden = seen.isEmpty
             all.addPath(path(frame))
@@ -173,6 +207,7 @@ public final class SheetShadows: NSView {
 extension ConversationBlock {
     var kind: SheetStack.Item.Kind {
         switch content {
+        case .prompt: .prompt
         case .card: .card
         case .footer, .steps(_, label: _, isOpen: false): .line
         default: .text
