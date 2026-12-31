@@ -1052,8 +1052,7 @@ fn draw_band_heading(
             pal.on_surface_variant.2,
             0.9,
         );
-        cr.move_to(6.0, baseline_y);
-        let _ = cr.show_text(txt);
+        show_text_at(cr, txt, 6.0, baseline_y);
         if let Ok(ext) = cr.text_extents(txt) {
             line_start = 6.0 + ext.x_advance() + 8.0;
         }
@@ -1139,7 +1138,7 @@ pub(crate) fn build_track(env: &Rc<CardEnv>, track: &Track) -> gtk4::Widget {
     da.upcast()
 }
 
-fn draw_track_rail(cr: &cairo::Context, width: f64, pal: &ChartPalette, track: &Track) {
+pub(crate) fn draw_track_rail(cr: &cairo::Context, width: f64, pal: &ChartPalette, track: &Track) {
     let inset = 20.0;
     let base_y = 26.0;
     let beside_y = 66.0;
@@ -1172,8 +1171,7 @@ fn draw_track_rail(cr: &cairo::Context, width: f64, pal: &ChartPalette, track: &
             pal.on_primary_container.2,
             0.85,
         );
-        cr.move_to(tx, 12.0);
-        let _ = cr.show_text(into);
+        show_text_at(cr, into, tx, 12.0);
     }
 
     // Target (`into`) main horizontal line.
@@ -1650,8 +1648,7 @@ fn draw_hours_timeline(
             pal.on_primary_container.2,
             0.9,
         );
-        cr.move_to(tl_left + 8.0, py + 14.0);
-        let _ = cr.show_text(&pane.title);
+        show_text_at(cr, &pane.title, tl_left + 8.0, py + 14.0);
     }
 
     // 3. Per-row labels, spans, and asides.
@@ -1675,8 +1672,7 @@ fn draw_hours_timeline(
                     pal.on_primary_container.2,
                     0.92,
                 );
-                cr.move_to(8.0, mid_y + 4.0);
-                let _ = cr.show_text(lbl);
+                show_text_at(cr, lbl, 8.0, mid_y + 4.0);
             }
             if let Some(note) = row.note.as_deref() {
                 cr.select_font_face("sans-serif", cairo::FontSlant::Normal, weight);
@@ -1705,8 +1701,7 @@ fn draw_hours_timeline(
                         0.78,
                     );
                 }
-                cr.move_to(nx, mid_y + 4.0);
-                let _ = cr.show_text(note);
+                show_text_at(cr, note, nx, mid_y + 4.0);
             }
         }
 
@@ -1849,8 +1844,7 @@ fn draw_hours_timeline(
                             pal.on_primary
                         };
                         cr.set_source_rgba(tc.0, tc.1, tc.2, alpha);
-                        cr.move_to(sx0 + 6.0, sy + sh * 0.5 + 3.8);
-                        let _ = cr.show_text(title);
+                        show_text_at(cr, title, sx0 + 6.0, sy + sh * 0.5 + 3.8);
                         let _ = cr.restore();
                     }
                 }
@@ -1872,8 +1866,7 @@ fn draw_hours_timeline(
                 pal.on_primary_container.2,
                 0.72,
             );
-            cr.move_to((tl_right - aw - 4.0).max(tl_left), mid_y + 3.5);
-            let _ = cr.show_text(aside);
+            show_text_at(cr, aside, (tl_right - aw - 4.0).max(tl_left), mid_y + 3.5);
         }
     }
 
@@ -1938,8 +1931,7 @@ fn draw_hours_timeline(
             pal.on_primary_container.2,
             0.72,
         );
-        cr.move_to(clamped_x, tick_y);
-        let _ = cr.show_text(&tick.text);
+        show_text_at(cr, &tick.text, clamped_x, tick_y);
     }
 
     // 5. `now` vertical hairline + top indicator dot + `now_text`.
@@ -2008,8 +2000,7 @@ fn draw_hours_timeline(
                     pal.on_primary_container.2,
                     1.0,
                 );
-                cr.move_to(clamped, tick_y);
-                let _ = cr.show_text(now_txt);
+                show_text_at(cr, now_txt, clamped, tick_y);
             }
         }
     }
@@ -2310,6 +2301,14 @@ fn rounded_rect_corners(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: 
     cr.close_path();
 }
 
+/// `show_text` leaves its end as the current point, and the next `arc` would be
+/// joined to it by a line.
+fn show_text_at(cr: &cairo::Context, text: &str, x: f64, y: f64) {
+    cr.move_to(x, y);
+    let _ = cr.show_text(text);
+    cr.new_path();
+}
+
 fn draw_centered_text(
     cr: &cairo::Context,
     text: &str,
@@ -2323,6 +2322,5 @@ fn draw_centered_text(
     cr.set_font_size(size);
     cr.set_source_rgba(color.0, color.1, color.2, 1.0);
     let w = cr.text_extents(text).map_or(0.0, |e| e.width());
-    cr.move_to(cx - w * 0.5, baseline_y);
-    let _ = cr.show_text(text);
+    show_text_at(cr, text, cx - w * 0.5, baseline_y);
 }

@@ -9,15 +9,16 @@ use hey_computer::protocol::WidgetSpec;
 use hey_computer::viewer_core::loader::ViewerTurn;
 use hey_computer::widget::static_html::render_card_static_html;
 use hey_computer::widget::tree::{
-    Card, CardState, Icon, InputValue, Node, Portion, Scene, Sky, Tone,
+    Card, CardState, Icon, InputValue, Node, Portion, Scene, Sky, Stop, StopState, Tone, Track,
+    TrackState,
 };
 use hey_computer::widget::{Ctx, count_texts, expand, initial_values};
 use serde_json::Value;
 
-use super::cards::charts::draw_sky_icon;
+use super::cards::charts::{draw_sky_icon, draw_track_rail};
 use super::cards::{
-    format_degrees, icon_glyph, is_safe_image_url, is_safe_url, scene_filename, snap_slider_value,
-    widget_token_to_reformed,
+    ChartPalette, format_degrees, icon_glyph, is_safe_image_url, is_safe_url, scene_filename,
+    snap_slider_value, widget_token_to_reformed,
 };
 use super::state::{CardRuntimeState, superseded_card_keys};
 
@@ -212,6 +213,45 @@ fn sky_all_has_13_distinct_variants_and_draws_in_headless_cairo() {
     empty.flush();
     let empty_bytes = empty.data().expect("empty bytes");
     assert!(empty_bytes.iter().all(|&b| b == 0));
+}
+
+/// cairo joins an arc to the point where the text before it ended.
+#[test]
+fn no_line_runs_from_the_labels_of_a_track_to_its_stops() {
+    let stop = |label: &str, value: &str, state| Stop {
+        label: label.to_string(),
+        value: Some(value.to_string()),
+        state,
+    };
+    let track = Track {
+        into: Some("main".to_string()),
+        state: TrackState::Open,
+        draft: false,
+        stops: vec![
+            stop("HAR-240", "In Review", StopState::Plain),
+            stop("Pipeline", "passed", StopState::Done),
+            stop("Approvals", "1 of 2", StopState::Now),
+            stop("Threads", "2 open", StopState::Open),
+        ],
+    };
+    let mut surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, 680, 114).expect("cairo surface");
+    {
+        let cr = cairo::Context::new(&surface).expect("cairo context");
+        draw_track_rail(&cr, 680.0, &ChartPalette::resolve(false), &track);
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().expect("surface bytes");
+    let drawn = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+        ys.into_iter()
+            .any(|y| xs.clone().any(|x| data[y * stride + x * 4 + 3] != 0))
+    };
+    assert!(drawn(630..658, 14..38), "the end of the track is missing");
+    assert!(
+        !drawn(480..560, 76..100),
+        "a line crosses the space between the labels of two stops"
+    );
 }
 
 #[test]
