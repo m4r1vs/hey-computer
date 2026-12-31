@@ -110,7 +110,7 @@
     cargoDeps = pkgs.rustPlatform.importCargoLock {
       lockFile = root + "/android/native/Cargo.lock";
       outputHashes = {
-        "markdown-reformed-0.1.0" = "sha256-3YG5olYbzTfv7Twpw6RlPqa4j9nJ/pp9bGLP5yN9btU=";
+        "markdown-reformed-0.1.0" = "sha256-iGamUqu3ktAGnG/hiiDSSmAAwIwSHnmeV036jSZKuk4=";
       };
     };
     nativeBuildInputs = [rustToolchain pkgs.rustPlatform.cargoSetupHook];

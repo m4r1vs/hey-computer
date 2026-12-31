@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 jni = "0.22.5"
-markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "e9bf43eacd81d717f1a394c7a286f47518ea922f", default-features = false, features = ["math-layout"] }
+markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "cbe112a1f851ed5fbfaa6111417e6eac051ef35d", default-features = false, features = ["math-layout"] }
 serde_json = "1.0.151"
 
 # Panics must unwind: the entry points turn one into `null`, which `panic = "abort"` would prevent.

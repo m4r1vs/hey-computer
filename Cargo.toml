@@ -49,8 +49,8 @@ dirs = "7.0.0"
 futures-util = "0.3"
 gtk4 = { version = "0.11", features = ["v4_14"], optional = true }
 # Without the math layout and its font on headless server/macOS; Linux `viewer` enables `math`.
-markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "e9bf43eacd81d717f1a394c7a286f47518ea922f", default-features = false }
-markdown-reformed-gtk4 = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "e9bf43eacd81d717f1a394c7a286f47518ea922f", optional = true }
+markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "cbe112a1f851ed5fbfaa6111417e6eac051ef35d", default-features = false }
+markdown-reformed-gtk4 = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "cbe112a1f851ed5fbfaa6111417e6eac051ef35d", optional = true }
 hex = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
@@ -89,7 +89,7 @@ webpki-roots = "1"
 x509-parser = { version = "0.17", features = ["verify"] }
 
 [dev-dependencies]
-markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "e9bf43eacd81d717f1a394c7a286f47518ea922f", default-features = false, features = ["math-layout"] }
+markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "cbe112a1f851ed5fbfaa6111417e6eac051ef35d", default-features = false, features = ["math-layout"] }
 webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
 
 # Enough for the file and line of our frames in a backtrace. A debugger needs `debug = "full"` to show
