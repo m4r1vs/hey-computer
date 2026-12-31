@@ -25,8 +25,8 @@ function makeItem(overrides: Partial<IntegrationStatus>): IntegrationStatus {
   };
 }
 
-describe('connections.ts (all 11 integrations action mapping)', () => {
-  it('maps every one of the 11 integrations to its expected self-service action and label', () => {
+describe('connections.ts (integrations action mapping)', () => {
+  it('maps every integration to its expected self-service action and label', () => {
     const cases: Array<{
       item: IntegrationStatus;
       expectedAction: ReturnType<typeof resolveConnectionAction>;
@@ -118,9 +118,19 @@ describe('connections.ts (all 11 integrations action mapping)', () => {
         expectedAction: { kind: 'guided_help' },
         expectedLabel: 'Setup Guide',
       },
+      {
+        item: makeItem({
+          id: 'stremio',
+          action_kind: 'guided_help',
+          state: 'auth_required',
+          guide: SAMPLE_GUIDE,
+        }),
+        expectedAction: { kind: 'guided_help' },
+        expectedLabel: 'Setup Guide',
+      },
     ];
 
-    expect(cases).toHaveLength(11);
+    expect(cases).toHaveLength(12);
     for (const c of cases) {
       expect(resolveConnectionAction(c.item)).toEqual(c.expectedAction);
       expect(actionButtonLabel(c.item)).toBe(c.expectedLabel);

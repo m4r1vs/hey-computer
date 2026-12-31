@@ -3234,6 +3234,9 @@ async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
         );
 
         cfg.server.integrations.obsidian_status_cmd = vec![obsidian_script.display().to_string()];
+        let stremio_script = dir.join("mock-stremio-status.sh");
+        write_executable_script(&stremio_script, "#!/bin/sh\nexit 2\n");
+        cfg.server.integrations.stremio_status_cmd = vec![stremio_script.display().to_string()];
         cfg.server.integrations.vpn_gitlab_auth_socket = Some(dir.join("vpn-helper.sock"));
     })
     .await;
@@ -3385,6 +3388,22 @@ async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
                 .clone()
         }
     };
+
+    // Stremio is listed because it has a status command (without one there are 11 integrations).
+    let health: serde_json::Value = client
+        .get(format!("{}/api/v1/integrations/health", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = health["integrations"].as_array().unwrap();
+    assert_eq!(listed.len(), 12);
+    let stremio = listed.iter().find(|i| i["id"] == "stremio").unwrap();
+    assert_eq!(stremio["state"], "auth_required");
+    assert_eq!(stremio["action_kind"], "none");
 
     // Exit 0 -> ok ("Vault sync active") + guided_help.
     let obs0 = fetch_obs(false).await;

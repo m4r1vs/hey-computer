@@ -1,4 +1,5 @@
-//! 11-integration health hub (`GET /api/v1/integrations/health`).
+//! Integration health hub (`GET /api/v1/integrations/health`): 11 integrations that are always
+//! listed, and Stremio where it is configured.
 //!
 //! Runs bounded, concurrent probes (2s per probe, 10s TTL cache) across all
 //! external credentials, bridges, vaults, and MCP servers while strictly
@@ -56,7 +57,7 @@ pub type IntegrationGuide = IntegrationGuideConfig;
 /// Single step inside an [`IntegrationGuide`].
 pub type IntegrationGuideStep = IntegrationGuideStepConfig;
 
-/// Canonical identifier for each of the 11 monitored integrations.
+/// Canonical identifier for each monitored integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationId {
@@ -71,6 +72,7 @@ pub enum IntegrationId {
     VpnGitlab,
     Obsidian,
     McpSlack,
+    Stremio,
 }
 
 impl IntegrationId {
@@ -87,6 +89,7 @@ impl IntegrationId {
             Self::VpnGitlab => "vpn_gitlab",
             Self::Obsidian => "obsidian",
             Self::McpSlack => "mcp_slack",
+            Self::Stremio => "stremio",
         }
     }
 }
@@ -343,7 +346,7 @@ fn configured_guide(config: &crate::config::Config, id: IntegrationId) -> Option
     None
 }
 
-/// Probe all 11 integrations concurrently with a strict 2-second cap per probe.
+/// Probe all integrations concurrently with a strict 2-second cap per probe.
 pub(crate) async fn probe_all_integrations(svc: &DaemonServices) -> Vec<IntegrationStatus> {
     let now_ms = store::unix_timestamp_ms();
     let (
@@ -357,6 +360,7 @@ pub(crate) async fn probe_all_integrations(svc: &DaemonServices) -> Vec<Integrat
         vpn_gitlab,
         obsidian,
         mcp_slack,
+        stremio,
     ) = tokio::join!(
         probe_agy(svc, now_ms),
         probe_claude(svc, now_ms),
@@ -368,10 +372,11 @@ pub(crate) async fn probe_all_integrations(svc: &DaemonServices) -> Vec<Integrat
         probe_vpn_gitlab(svc, now_ms),
         probe_obsidian(svc, now_ms),
         probe_mcp_slack(svc, now_ms),
+        probe_stremio(svc, now_ms),
     );
     let (whatsapp, signal) = messenger_pair;
 
-    vec![
+    let mut integrations = vec![
         agy,
         claude,
         google_workspace,
@@ -383,7 +388,9 @@ pub(crate) async fn probe_all_integrations(svc: &DaemonServices) -> Vec<Integrat
         vpn_gitlab,
         obsidian,
         mcp_slack,
-    ]
+    ];
+    integrations.extend(stremio);
+    integrations
 }
 
 async fn probe_agy(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus {
@@ -1832,6 +1839,32 @@ async fn probe_obsidian(svc: &DaemonServices, now_ms: i64) -> IntegrationStatus 
     }
 }
 
+/// `None` without a status command: the watchlist add-on is not something every server has.
+async fn probe_stremio(svc: &DaemonServices, now_ms: i64) -> Option<IntegrationStatus> {
+    let status_cmd = &svc.config.server.integrations.stremio_status_cmd;
+    if status_cmd.is_empty() {
+        return None;
+    }
+    let (state, summary) =
+        classify_stremio_status_cmd(run_bounded_status_cmd_code(status_cmd).await);
+    let guide = configured_guide(&svc.config, IntegrationId::Stremio);
+    Some(IntegrationStatus {
+        id: IntegrationId::Stremio,
+        name: "Stremio Watchlist".to_string(),
+        state,
+        summary: summary.to_string(),
+        expires_at_ms: None,
+        action_kind: if guide.is_some() {
+            IntegrationActionKind::GuidedHelp
+        } else {
+            IntegrationActionKind::None
+        },
+        action_url: None,
+        guide,
+        last_checked_ms: now_ms,
+    })
+}
+
 fn default_mcp_slack_guide() -> IntegrationGuide {
     IntegrationGuide {
         title: "Slack & MCP Secret Rotation".to_string(),
@@ -2392,6 +2425,20 @@ fn classify_obsidian_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState,
         }
         StatusCmdOutcome::TimedOutOrFailed => {
             (IntegrationState::Offline, "Vault status check timed out")
+        }
+    }
+}
+
+fn classify_stremio_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState, &'static str) {
+    match outcome {
+        StatusCmdOutcome::Exited(0) => (IntegrationState::Ok, "Watchlist and Library connected"),
+        StatusCmdOutcome::Exited(2) => (
+            IntegrationState::AuthRequired,
+            "Stremio account not connected",
+        ),
+        StatusCmdOutcome::Exited(3) => (IntegrationState::Warn, "Library sync is failing"),
+        StatusCmdOutcome::Exited(_) | StatusCmdOutcome::TimedOutOrFailed => {
+            (IntegrationState::Offline, "Watchlist not reachable")
         }
     }
 }
@@ -3211,6 +3258,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stremio_status_cmd_exit_codes() {
+        for (outcome, state) in [
+            (StatusCmdOutcome::Exited(0), IntegrationState::Ok),
+            (StatusCmdOutcome::Exited(2), IntegrationState::AuthRequired),
+            (StatusCmdOutcome::Exited(3), IntegrationState::Warn),
+            (StatusCmdOutcome::Exited(1), IntegrationState::Offline),
+            (
+                StatusCmdOutcome::TimedOutOrFailed,
+                IntegrationState::Offline,
+            ),
+        ] {
+            assert_eq!(classify_stremio_status_cmd(outcome).0, state);
+        }
     }
 
     #[test]

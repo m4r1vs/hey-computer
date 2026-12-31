@@ -13,7 +13,8 @@ export type IntegrationId =
   | 'tablet'
   | 'vpn_gitlab'
   | 'obsidian'
-  | 'mcp_slack';
+  | 'mcp_slack'
+  | 'stremio';
 
 export type IntegrationState = 'ok' | 'warn' | 'auth_required' | 'offline' | 'unconfigured';
 

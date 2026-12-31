@@ -54,7 +54,7 @@
 
   const GROUP_DEFS: ReadonlyArray<{ id: string; label: string; ids: ReadonlyArray<IntegrationId> }> = [
     { id: 'ai', label: 'Models & Coding', ids: ['agy', 'claude'] },
-    { id: 'services', label: 'Connected Services', ids: ['google_workspace', 'linear', 'spotify', 'mcp_slack'] },
+    { id: 'services', label: 'Connected Services', ids: ['google_workspace', 'linear', 'spotify', 'mcp_slack', 'stremio'] },
     { id: 'bridges', label: 'Read-Only Messengers', ids: ['whatsapp', 'signal'] },
     { id: 'infra', label: 'Vault, Devices & Network', ids: ['obsidian', 'tablet', 'vpn_gitlab'] },
   ];
