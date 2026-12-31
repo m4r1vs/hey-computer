@@ -746,6 +746,43 @@ fn is_local_daemon_not_running(err: &anyhow::Error) -> bool {
     err.downcast_ref::<crate::ipc::NotRunning>().is_some()
 }
 
+/// Every coding session the daemon has a row for, as the way without a daemon
+/// reads them. Not `CodingList`: that tells what runs on the hosts, without the
+/// error of a session or the status it has in the store.
+fn coding_sessions_over(transport: &crate::transport::Transport) -> Vec<CodingSessionRecord> {
+    let loaded = crate::viewer_core::stream::send_rpc_blocking(
+        transport,
+        &crate::protocol::Request::CodingStatus { id: None },
+    )
+    .and_then(|reply| match reply {
+        crate::protocol::Reply::CodingResult { mut payload } => {
+            let rows = payload
+                .get_mut("sessions")
+                .map(serde_json::Value::take)
+                .context("a reply without sessions")?;
+            Ok(serde_json::from_value(rows)?)
+        }
+        crate::protocol::Reply::Error { message } => bail!("{message}"),
+        // Not the reply itself: it can hold what people and agents wrote.
+        _ => bail!("unexpected reply"),
+    });
+    loaded.unwrap_or_else(|err| {
+        tracing::warn!("cannot load coding sessions: {err:#}");
+        Vec::new()
+    })
+}
+
+/// What still runs or waits first, then the latest.
+fn sort_coding_sessions(sessions: &mut [CodingSessionRecord]) {
+    sessions.sort_by(|a, b| {
+        a.status
+            .is_terminal()
+            .cmp(&b.status.is_terminal())
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 fn remote_schedule_name_map(
     transport: &crate::transport::Transport,
     turns: &[TurnRecord],
@@ -1544,14 +1581,26 @@ pub fn load_project_summaries_with_transport(
                         }
                     }
                 }
+                let mut active_coding_counts: HashMap<String, usize> = HashMap::new();
+                for sess in coding_sessions_over(t) {
+                    if let Some(slug) = sess.project_slug
+                        && !sess.status.is_terminal()
+                    {
+                        *active_coding_counts.entry(slug).or_insert(0) += 1;
+                    }
+                }
                 return projects
                     .into_iter()
                     .map(|summary| {
                         let thread_count = thread_counts.get(&summary.slug).copied().unwrap_or(0);
+                        let active_coding_count = active_coding_counts
+                            .get(&summary.slug)
+                            .copied()
+                            .unwrap_or(0);
                         ViewerProjectSummary {
                             summary,
                             thread_count,
-                            active_coding_count: 0,
+                            active_coding_count,
                         }
                     })
                     .collect();
@@ -1662,6 +1711,9 @@ pub fn load_project_detail_with_transport(
                     }
                     _ => Vec::new(),
                 };
+                let mut coding_sessions = coding_sessions_over(t);
+                coding_sessions.retain(|s| s.project_slug.as_deref() == Some(clean_slug));
+                sort_coding_sessions(&mut coding_sessions);
                 return Ok(Some(ViewerProjectDetail {
                     summary: detail.summary,
                     hub_html,
@@ -1671,7 +1723,7 @@ pub fn load_project_detail_with_transport(
                     memory: detail.memory,
                     docs: detail.docs,
                     threads,
-                    coding_sessions: Vec::new(),
+                    coding_sessions,
                 }));
             }
             Ok(crate::protocol::Reply::ProjectDetail { detail: None }) => return Ok(None),
@@ -1726,13 +1778,7 @@ pub fn load_project_detail(
             Vec::new()
         }
     };
-    coding_sessions.sort_by(|a, b| {
-        a.status
-            .is_terminal()
-            .cmp(&b.status.is_terminal())
-            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_coding_sessions(&mut coding_sessions);
 
     Ok(Some(ViewerProjectDetail {
         summary: detail.summary,
@@ -2847,7 +2893,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
     #[test]
     fn a_comment_in_a_code_block_is_no_title() {
@@ -2882,3 +2927,4 @@ mod tests {
         assert_eq!(headline("```sh\nls\n```", 68), "ls");
         assert_eq!(headline("~~~\nls\n~~~", 68), "ls");
     }
+}
