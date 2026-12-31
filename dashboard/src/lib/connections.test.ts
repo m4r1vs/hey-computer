@@ -4,6 +4,7 @@ import {
   parseGoogleWorkspacePasteInput,
   resolveConnectionAction,
   shouldShowGuideButton,
+  stremioInstallLink,
 } from './connections';
 import type { IntegrationGuide, IntegrationStatus } from './types';
 
@@ -173,6 +174,23 @@ describe('connections.ts (integrations action mapping)', () => {
       guide: SAMPLE_GUIDE,
     });
     expect(shouldShowGuideButton(guidedObsidian)).toBe(false);
+  });
+
+  it('offers to add the watchlist to Stremio, with the guide next to it', () => {
+    const missing = makeItem({
+      id: 'stremio',
+      action_kind: 'stremio_install',
+      state: 'warn',
+      guide: SAMPLE_GUIDE,
+    });
+    expect(resolveConnectionAction(missing)).toEqual({ kind: 'stremio_install' });
+    expect(actionButtonLabel(missing)).toBe('Add to Stremio');
+    expect(shouldShowGuideButton(missing)).toBe(true);
+    expect(stremioInstallLink('https://watchlist.example/token/manifest.json')).toBe(
+      'stremio://watchlist.example/token/manifest.json'
+    );
+    expect(stremioInstallLink('javascript:alert(1)//manifest.json')).toBeNull();
+    expect(stremioInstallLink('https://watchlist.example/token')).toBeNull();
   });
 
   it('parses Google Workspace Desktop paste input as callback_url or raw code', () => {

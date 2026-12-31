@@ -16,6 +16,7 @@ import type {
   StartOAuthResponse,
   StartVpnLoginResponse,
   StepUpFinishResponse,
+  StremioInstallUrlResponse,
   TabletPairCodeResponse,
   WebAuthnStartResponse,
 } from './types';
@@ -503,6 +504,12 @@ export function cancelPlatformPair(
 
 export function generateTabletPairCode(): Promise<TabletPairCodeResponse> {
   return apiFetch<TabletPairCodeResponse>('/api/v1/integrations/tablet/pair-code', {
+    method: 'POST',
+  });
+}
+
+export function getStremioInstallUrl(): Promise<StremioInstallUrlResponse> {
+  return apiFetch<StremioInstallUrlResponse>('/api/v1/integrations/stremio/install-url', {
     method: 'POST',
   });
 }

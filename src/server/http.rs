@@ -151,6 +151,10 @@ pub fn dashboard_router(state: DashboardState) -> Router {
             post(dashboard_tablet_pair_code),
         )
         .route(
+            "/api/v1/integrations/stremio/install-url",
+            post(dashboard_stremio_install_url),
+        )
+        .route(
             "/api/v1/integrations/tablet/register",
             post(dashboard_tablet_register),
         )
@@ -2066,6 +2070,26 @@ async fn dashboard_tablet_pair_code(
     }
     match pairing::generate_tablet_pair_code(&state.svc).await {
         Ok(code) => (StatusCode::OK, Json(serde_json::json!({ "code": code }))).into_response(),
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn dashboard_stremio_install_url(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+) -> Response {
+    let (raw_sess, sess) = match require_web_session(&state, &headers).await {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_origin_and_csrf(&state, &headers, &raw_sess) {
+        return r;
+    }
+    if let Err(r) = require_step_up(&sess) {
+        return r;
+    }
+    match pairing::stremio_install_url(&state.svc).await {
+        Ok(url) => (StatusCode::OK, Json(serde_json::json!({ "url": url }))).into_response(),
         Err((status, msg)) => json_error(status, msg),
     }
 }

@@ -519,9 +519,13 @@ pub struct ServerIntegrationsConfig {
     pub slack_probe_auth_test: bool,
     /// Status command of a Stremio watchlist add-on, which only then gets a card. Exit code 0: it
     /// works, 2: the Stremio account has to be connected again, 3: the sync with the Library fails,
-    /// anything else: not reachable.
+    /// 4: the add-on is not installed in Stremio, anything else: not reachable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stremio_status_cmd: Vec<String>,
+    /// Prints the `https://…/manifest.json` address of that add-on, for the card's button "Add to
+    /// Stremio". Whoever has the address can use the add-on, so it runs only on a click.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stremio_install_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guides: BTreeMap<String, IntegrationGuideConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,6 +560,7 @@ impl Default for ServerIntegrationsConfig {
             signal_cli_bin: "signal-cli".to_string(),
             slack_probe_auth_test: false,
             stremio_status_cmd: Vec::new(),
+            stremio_install_cmd: Vec::new(),
             guides: BTreeMap::new(),
             dashboard_dir: None,
         }
@@ -934,6 +939,10 @@ impl ServerConfig {
             (
                 "server.integrations.stremio_status_cmd",
                 &self.integrations.stremio_status_cmd,
+            ),
+            (
+                "server.integrations.stremio_install_cmd",
+                &self.integrations.stremio_install_cmd,
             ),
         ] {
             if let Some(first) = cmd.first()

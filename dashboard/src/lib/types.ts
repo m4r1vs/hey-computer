@@ -29,6 +29,7 @@ export type IntegrationActionKind =
   | 'tablet_code'
   | 'tablet_register'
   | 'vpn_login'
+  | 'stremio_install'
   | 'guided_help'
   | 'external_link';
 
@@ -139,6 +140,10 @@ export type PairEvent =
 
 export interface TabletPairCodeResponse {
   code: string;
+}
+
+export interface StremioInstallUrlResponse {
+  url: string;
 }
 
 export interface DeviceRecord {

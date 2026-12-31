@@ -11,6 +11,7 @@ export type ResolvedConnectionAction =
   | { kind: 'tablet_code' }
   | { kind: 'tablet_register'; registerUrl: string | null }
   | { kind: 'vpn_login' }
+  | { kind: 'stremio_install' }
   | { kind: 'guided_help' }
   | { kind: 'external_link'; url: string }
   | { kind: 'none' };
@@ -38,6 +39,8 @@ export function actionButtonLabel(item: IntegrationStatus): string {
       return item.state === 'ok' ? 'Re-register Device' : 'Register Device';
     case 'vpn_login':
       return item.state === 'ok' ? 'Refresh SSO Session' : 'Sign In (NetBird SSO)';
+    case 'stremio_install':
+      return 'Add to Stremio';
     case 'guided_help':
       return 'Setup Guide';
     case 'external_link':
@@ -81,6 +84,8 @@ export function resolveConnectionAction(item: IntegrationStatus): ResolvedConnec
       };
     case 'vpn_login':
       return { kind: 'vpn_login' };
+    case 'stremio_install':
+      return { kind: 'stremio_install' };
     case 'guided_help':
       return item.guide ? { kind: 'guided_help' } : { kind: 'none' };
     case 'external_link':
@@ -91,6 +96,13 @@ export function resolveConnectionAction(item: IntegrationStatus): ResolvedConnec
     default:
       return { kind: 'none' };
   }
+}
+
+/** The link that opens Stremio with its install dialog for an add-on. */
+export function stremioInstallLink(manifestUrl: string): string | null {
+  return /^https:\/\/[^\s/]+\/\S*manifest\.json$/.test(manifestUrl)
+    ? manifestUrl.replace(/^https:/, 'stremio:')
+    : null;
 }
 
 export function parseGoogleWorkspacePasteInput(

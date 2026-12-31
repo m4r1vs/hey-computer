@@ -676,6 +676,7 @@ async fn auth_step_up_gating_integrations_and_sec10_secret_hygiene() {
         ("POST", "/api/v1/integrations/whatsapp/pair/start"),
         ("GET", "/api/v1/integrations/whatsapp/pair/stream"),
         ("POST", "/api/v1/integrations/tablet/pair-code"),
+        ("POST", "/api/v1/integrations/stremio/install-url"),
         ("POST", "/api/v1/oauth/linear/start"),
         ("POST", "/api/v1/oauth/linear/finish"),
     ] {
@@ -730,6 +731,11 @@ async fn auth_step_up_gating_integrations_and_sec10_secret_hygiene() {
         (
             "POST",
             "/api/v1/integrations/tablet/pair-code",
+            serde_json::json!({}),
+        ),
+        (
+            "POST",
+            "/api/v1/integrations/stremio/install-url",
             serde_json::json!({}),
         ),
         ("POST", "/api/v1/oauth/linear/start", serde_json::json!({})),
@@ -3235,8 +3241,16 @@ async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
 
         cfg.server.integrations.obsidian_status_cmd = vec![obsidian_script.display().to_string()];
         let stremio_script = dir.join("mock-stremio-status.sh");
-        write_executable_script(&stremio_script, "#!/bin/sh\nexit 2\n");
+        write_executable_script(&stremio_script, "#!/bin/sh\nexit 4\n");
         cfg.server.integrations.stremio_status_cmd = vec![stremio_script.display().to_string()];
+        let stremio_url_file = dir.join("stremio-url.txt");
+        std::fs::write(
+            &stremio_url_file,
+            "https://watchlist.example/STREMIO_ADDRESS_CANARY_31/manifest.json\n",
+        )
+        .unwrap();
+        cfg.server.integrations.stremio_install_cmd =
+            vec!["cat".to_string(), stremio_url_file.display().to_string()];
         cfg.server.integrations.vpn_gitlab_auth_socket = Some(dir.join("vpn-helper.sock"));
     })
     .await;
@@ -3402,8 +3416,49 @@ async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
     let listed = health["integrations"].as_array().unwrap();
     assert_eq!(listed.len(), 12);
     let stremio = listed.iter().find(|i| i["id"] == "stremio").unwrap();
-    assert_eq!(stremio["state"], "auth_required");
-    assert_eq!(stremio["action_kind"], "none");
+    assert_eq!(stremio["state"], "warn");
+    assert_eq!(stremio["action_kind"], "stremio_install");
+    assert!(!health.to_string().contains("STREMIO_ADDRESS_CANARY_31"));
+
+    // Its address is only in the answer to the click, and only an add-on's address gets there.
+    let install_url = || {
+        client
+            .post(format!(
+                "{}/api/v1/integrations/stremio/install-url",
+                h.dash_base
+            ))
+            .header("Cookie", &cookie)
+            .header("Origin", &h.origin)
+            .header(CSRF_HEADER, &csrf)
+            .send()
+    };
+    let revealed = install_url().await.unwrap();
+    assert_eq!(revealed.status(), StatusCode::OK);
+    let revealed: serde_json::Value = revealed.json().await.unwrap();
+    assert_eq!(
+        revealed["url"],
+        "https://watchlist.example/STREMIO_ADDRESS_CANARY_31/manifest.json"
+    );
+    for bad in [
+        "",
+        "javascript:alert(1)//manifest.json",
+        "https://watchlist.example/x",
+    ] {
+        std::fs::write(h.dir.join("stremio-url.txt"), bad).unwrap();
+        let refused = install_url().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_GATEWAY, "{bad}");
+    }
+    let audit_text = client
+        .get(format!("{}/api/v1/audit?limit=100", h.dash_base))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(audit_text.contains("stremio_install_url"));
+    assert!(!audit_text.contains("STREMIO_ADDRESS_CANARY_31"));
 
     // Exit 0 -> ok ("Vault sync active") + guided_help.
     let obs0 = fetch_obs(false).await;

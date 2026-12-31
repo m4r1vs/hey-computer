@@ -121,6 +121,7 @@ pub enum IntegrationActionKind {
     TabletCode,
     TabletRegister,
     VpnLogin,
+    StremioInstall,
     GuidedHelp,
     ExternalLink,
 }
@@ -1845,16 +1846,24 @@ async fn probe_stremio(svc: &DaemonServices, now_ms: i64) -> Option<IntegrationS
     if status_cmd.is_empty() {
         return None;
     }
-    let (state, summary) =
-        classify_stremio_status_cmd(run_bounded_status_cmd_code(status_cmd).await);
+    let outcome = run_bounded_status_cmd_code(status_cmd).await;
+    let (state, summary) = classify_stremio_status_cmd(outcome);
     let guide = configured_guide(&svc.config, IntegrationId::Stremio);
+    let can_install = !svc
+        .config
+        .server
+        .integrations
+        .stremio_install_cmd
+        .is_empty();
     Some(IntegrationStatus {
         id: IntegrationId::Stremio,
         name: "Stremio Watchlist".to_string(),
         state,
         summary: summary.to_string(),
         expires_at_ms: None,
-        action_kind: if guide.is_some() {
+        action_kind: if outcome == STREMIO_NOT_INSTALLED && can_install {
+            IntegrationActionKind::StremioInstall
+        } else if guide.is_some() {
             IntegrationActionKind::GuidedHelp
         } else {
             IntegrationActionKind::None
@@ -2429,6 +2438,8 @@ fn classify_obsidian_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState,
     }
 }
 
+const STREMIO_NOT_INSTALLED: StatusCmdOutcome = StatusCmdOutcome::Exited(4);
+
 fn classify_stremio_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState, &'static str) {
     match outcome {
         StatusCmdOutcome::Exited(0) => (IntegrationState::Ok, "Watchlist and Library connected"),
@@ -2437,6 +2448,7 @@ fn classify_stremio_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState, 
             "Stremio account not connected",
         ),
         StatusCmdOutcome::Exited(3) => (IntegrationState::Warn, "Library sync is failing"),
+        STREMIO_NOT_INSTALLED => (IntegrationState::Warn, "Not installed in Stremio"),
         StatusCmdOutcome::Exited(_) | StatusCmdOutcome::TimedOutOrFailed => {
             (IntegrationState::Offline, "Watchlist not reachable")
         }
@@ -3266,6 +3278,7 @@ mod tests {
             (StatusCmdOutcome::Exited(0), IntegrationState::Ok),
             (StatusCmdOutcome::Exited(2), IntegrationState::AuthRequired),
             (StatusCmdOutcome::Exited(3), IntegrationState::Warn),
+            (StatusCmdOutcome::Exited(4), IntegrationState::Warn),
             (StatusCmdOutcome::Exited(1), IntegrationState::Offline),
             (
                 StatusCmdOutcome::TimedOutOrFailed,
@@ -3422,6 +3435,7 @@ mod tests {
             (IntegrationActionKind::TabletCode, "\"tablet_code\""),
             (IntegrationActionKind::TabletRegister, "\"tablet_register\""),
             (IntegrationActionKind::VpnLogin, "\"vpn_login\""),
+            (IntegrationActionKind::StremioInstall, "\"stremio_install\""),
             (IntegrationActionKind::GuidedHelp, "\"guided_help\""),
             (IntegrationActionKind::ExternalLink, "\"external_link\""),
         ];

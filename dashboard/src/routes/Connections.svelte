@@ -10,6 +10,7 @@
     finishGoogleWorkspaceOAuth,
     generateTabletPairCode,
     getIntegrationsHealth,
+    getStremioInstallUrl,
     registerTabletDevice,
     saveClaudeToken,
     saveSpotifyCredentials,
@@ -24,6 +25,7 @@
     parseGoogleWorkspacePasteInput,
     resolveConnectionAction,
     shouldShowGuideButton,
+    stremioInstallLink,
   } from '../lib/connections';
   import {
     formatExpiryCountdown,
@@ -130,6 +132,14 @@
   let vpnAuthorizeUrl = $state<string | null>(null);
   let vpnError = $state<string | null>(null);
   let vpnGuide = $state<IntegrationGuide | null>(null);
+
+  // Stremio install modal state. The address is a secret, so it is dropped on closing.
+  const STREMIO_INSTALL_POLL_MS = 3_000;
+  let stremioModalOpen = $state(false);
+  let stremioUrl = $state<string | null>(null);
+  let stremioLink = $state<string | null>(null);
+  let stremioError = $state<string | null>(null);
+  let stopStremioPolling: (() => void) | null = null;
 
   // Guided instructions modal state (Obsidian, Slack/MCP, or any card's Guide button)
   let guideModalOpen = $state(false);
@@ -749,6 +759,44 @@
     vpnModalOpen = false;
   }
 
+  // --- Stremio install modal ---
+  async function openStremioModal() {
+    closeStremioModal();
+    stremioModalOpen = true;
+    try {
+      const { url } = await getStremioInstallUrl();
+      if (!stremioModalOpen) return;
+      stremioLink = stremioInstallLink(url);
+      if (!stremioLink) throw new Error('The server returned an invalid add-on address.');
+      stremioUrl = url;
+      window.location.assign(stremioLink);
+      stopStremioPolling = startVisiblePolling(checkStremioInstalled, STREMIO_INSTALL_POLL_MS);
+    } catch (err) {
+      stremioError =
+        err instanceof ApiError || err instanceof Error
+          ? err.message
+          : 'Failed to get the add-on address.';
+    }
+  }
+
+  async function checkStremioInstalled() {
+    await loadHealth(false, true);
+    const item = integrations.find((it) => it.id === 'stremio');
+    if (stremioModalOpen && item && item.action_kind !== 'stremio_install' && item.state !== 'offline') {
+      closeStremioModal();
+      toast = 'The watchlist is installed in Stremio.';
+    }
+  }
+
+  function closeStremioModal() {
+    stopStremioPolling?.();
+    stopStremioPolling = null;
+    stremioUrl = null;
+    stremioLink = null;
+    stremioError = null;
+    stremioModalOpen = false;
+  }
+
   // --- Guided Instructions modal ---
   function openGuideModal(item: IntegrationStatus) {
     if (!item.guide) return;
@@ -802,6 +850,9 @@
       case 'vpn_login':
         openVpnLoginModal(item.guide);
         break;
+      case 'stremio_install':
+        void openStremioModal();
+        break;
       case 'guided_help':
         openGuideModal(item);
         break;
@@ -833,6 +884,7 @@
     if (clockTimer !== null) clearInterval(clockTimer);
     stopPolling?.();
     stopPolling = null;
+    closeStremioModal();
     // Clear all sensitive in-memory credential / token / code buffers on unmount.
     agyCode = '';
     agyAuthorizeUrl = null;
@@ -1015,7 +1067,7 @@
                     {:else if item.action_kind !== 'none' && item.action_kind !== 'external_link'}
                       <button
                         type="button"
-                        class="btn btn-sm {item.state === 'auth_required' ? 'btn-primary' : ''}"
+                        class="btn btn-sm {item.state === 'auth_required' || item.action_kind === 'stremio_install' ? 'btn-primary' : ''}"
                         disabled={oauthBusyId === item.id}
                         onclick={() => triggerAction(item)}
                       >
@@ -1574,6 +1626,53 @@
 {/if}
 
 <!-- Tablet Pairing Code Modal -->
+{#if stremioModalOpen}
+  <div class="modal-backdrop" role="presentation">
+    <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="stremio-modal-title">
+      <div class="modal-header">
+        <h2 id="stremio-modal-title">Add to Stremio</h2>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon"
+          aria-label="Close"
+          onclick={closeStremioModal}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      {#if stremioError}
+        <div class="alert alert-err">{stremioError}</div>
+      {:else if stremioLink}
+        <p class="secondary small">
+          Click <strong>Install</strong> in Stremio. This closes by itself once the watchlist is
+          installed, and your other devices get it through your Stremio account.
+        </p>
+        <p class="muted xs">
+          If Stremio did not open, copy the address and add it in Stremio under Add-ons. Keep it
+          private: whoever has it can change your watchlist.
+        </p>
+        <div class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => stremioUrl && copyText(stremioUrl, 'add-on address')}
+          >
+            <Icon name="copy" size={13} />
+            <span>Copy Address</span>
+          </button>
+          <a class="btn btn-primary btn-sm" href={stremioLink}>Open Stremio</a>
+        </div>
+      {:else}
+        <div class="row secondary small" style="padding: 0.75rem 0">
+          <span class="spinner" aria-hidden="true"></span>
+          <span>Getting the add-on address…</span>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
 {#if tabletModalOpen}
   <div class="modal-backdrop" role="presentation">
     <div class="modal stack" role="dialog" aria-modal="true" aria-labelledby="tablet-modal-title">

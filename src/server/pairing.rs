@@ -39,7 +39,7 @@ const DEFAULT_PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 const AGY_URL_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-const TABLET_CODE_TIMEOUT: Duration = Duration::from_secs(10);
+const SECRET_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const TABLET_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const VPN_LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SECRET_INPUT_BYTES: usize = 4096;
@@ -1069,16 +1069,71 @@ pub(crate) async fn save_claude_token(
     }
 }
 
+/// A configured command whose output is a secret for the browser that asked for it.
+struct SecretCmd<'a> {
+    key: &'static str,
+    cmd: &'a [String],
+    /// Names the command in errors and in the audit log.
+    what: &'static str,
+    event_type: &'static str,
+    done: &'static str,
+}
+
 /// Invoke configured `tablet_pairing_cmd` (10s timeout) and return the pairing
 /// code strictly in the HTTP response body (never logged or audited).
 pub(crate) async fn generate_tablet_pair_code(
     svc: &DaemonServices,
 ) -> std::result::Result<String, (StatusCode, String)> {
-    let cmd_vec = &svc.config.server.integrations.tablet_pairing_cmd;
-    let Some((bin, args)) = cmd_vec.split_first() else {
+    run_secret_cmd(
+        svc,
+        SecretCmd {
+            key: "tablet_pairing_cmd",
+            cmd: &svc.config.server.integrations.tablet_pairing_cmd,
+            what: "tablet pairing command",
+            event_type: "tablet_pair_code",
+            done: "generated tablet pairing code",
+        },
+        |code| !code.is_empty(),
+    )
+    .await
+}
+
+/// The address of the Stremio add-on, handled like a pairing code: whoever has it can use the
+/// add-on.
+pub(crate) async fn stremio_install_url(
+    svc: &DaemonServices,
+) -> std::result::Result<String, (StatusCode, String)> {
+    run_secret_cmd(
+        svc,
+        SecretCmd {
+            key: "stremio_install_cmd",
+            cmd: &svc.config.server.integrations.stremio_install_cmd,
+            what: "Stremio install command",
+            event_type: "stremio_install_url",
+            done: "revealed the Stremio add-on address",
+        },
+        is_addon_url,
+    )
+    .await
+}
+
+/// The dashboard turns the address into a `stremio://` link, so nothing else may pass.
+fn is_addon_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https" && url.has_host() && url.path().ends_with("/manifest.json")
+    }) && !raw.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
+async fn run_secret_cmd(
+    svc: &DaemonServices,
+    spec: SecretCmd<'_>,
+    is_valid: fn(&str) -> bool,
+) -> std::result::Result<String, (StatusCode, String)> {
+    let what = spec.what;
+    let Some((bin, args)) = spec.cmd.split_first() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "tablet_pairing_cmd is not configured".to_string(),
+            format!("{} is not configured", spec.key),
         ));
     };
 
@@ -1099,7 +1154,7 @@ pub(crate) async fn generate_tablet_pair_code(
     let mut child = cmd.spawn().map_err(|e| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("failed to invoke tablet pairing command: {e}"),
+            format!("failed to invoke {what}: {e}"),
         )
     })?;
     let child_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(child.id()));
@@ -1118,75 +1173,43 @@ pub(crate) async fn generate_tablet_pair_code(
         (status, buf)
     };
 
-    let now_ms = store::unix_timestamp_ms();
-    let (status, buf) = match tokio::time::timeout(TABLET_CODE_TIMEOUT, wait_fut).await {
-        Ok(pair) => pair,
+    let result = match tokio::time::timeout(SECRET_CMD_TIMEOUT, wait_fut).await {
         Err(_) => {
             terminate_child(&mut child, &child_pid).await;
-            let _ = svc
-                .store
-                .append_audit_event(NewAuditEvent {
-                    created_at: now_ms,
-                    actor: "webauthn".to_string(),
-                    device_id: None,
-                    turn_id: None,
-                    event_type: "tablet_pair_code".to_string(),
-                    summary: "tablet pairing command timed out".to_string(),
-                    outcome: AuditOutcome::Error,
-                    meta: serde_json::json!({}),
-                })
-                .await;
-            return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                "tablet pairing command timed out".to_string(),
-            ));
+            Err((StatusCode::GATEWAY_TIMEOUT, format!("{what} timed out")))
         }
+        Ok((Ok(st), buf)) if st.success() => {
+            let secret = String::from_utf8_lossy(&buf).trim().to_string();
+            if is_valid(&secret) {
+                Ok(secret)
+            } else {
+                Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("{what} returned nothing usable"),
+                ))
+            }
+        }
+        Ok(_) => Err((StatusCode::BAD_GATEWAY, format!("{what} failed"))),
     };
 
-    match status {
-        Ok(st) if st.success() => {
-            let code = String::from_utf8_lossy(&buf).trim().to_string();
-            if code.is_empty() {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    "tablet pairing command returned an empty code".to_string(),
-                ));
-            }
-            let _ = svc
-                .store
-                .append_audit_event(NewAuditEvent {
-                    created_at: now_ms,
-                    actor: "webauthn".to_string(),
-                    device_id: None,
-                    turn_id: None,
-                    event_type: "tablet_pair_code".to_string(),
-                    summary: "generated tablet pairing code".to_string(),
-                    outcome: AuditOutcome::Ok,
-                    meta: serde_json::json!({}),
-                })
-                .await;
-            Ok(code)
-        }
-        _ => {
-            let _ = svc
-                .store
-                .append_audit_event(NewAuditEvent {
-                    created_at: now_ms,
-                    actor: "webauthn".to_string(),
-                    device_id: None,
-                    turn_id: None,
-                    event_type: "tablet_pair_code".to_string(),
-                    summary: "tablet pairing command failed".to_string(),
-                    outcome: AuditOutcome::Error,
-                    meta: serde_json::json!({}),
-                })
-                .await;
-            Err((
-                StatusCode::BAD_GATEWAY,
-                "tablet pairing command failed".to_string(),
-            ))
-        }
-    }
+    let (summary, outcome) = match &result {
+        Ok(_) => (spec.done.to_string(), AuditOutcome::Ok),
+        Err((_, message)) => (message.clone(), AuditOutcome::Error),
+    };
+    let _ = svc
+        .store
+        .append_audit_event(NewAuditEvent {
+            created_at: store::unix_timestamp_ms(),
+            actor: "webauthn".to_string(),
+            device_id: None,
+            turn_id: None,
+            event_type: spec.event_type.to_string(),
+            summary,
+            outcome,
+            meta: serde_json::json!({}),
+        })
+        .await;
+    result
 }
 
 fn validate_spotify_credentials_json(raw: &str) -> std::result::Result<Vec<u8>, &'static str> {
