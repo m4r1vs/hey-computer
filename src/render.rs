@@ -164,8 +164,8 @@ fn resolve_export_title(thread_title: &str, turns: &[ExportTurn], scope: ExportS
     if scope == ExportScope::Current
         && let Some(turn) = turns.first()
     {
-        if let Some(heading) = extract_first_markdown_heading(&turn.markdown) {
-            return heading;
+        if let Some(heading) = crate::present::first_heading(&turn.markdown) {
+            return heading.to_string();
         }
         if !turn.hide_prompt
             && !turn.prompt.trim().is_empty()
@@ -183,8 +183,8 @@ fn resolve_export_title(thread_title: &str, turns: &[ExportTurn], scope: ExportS
     }
 
     for turn in turns {
-        if let Some(heading) = extract_first_markdown_heading(&turn.markdown) {
-            return heading;
+        if let Some(heading) = crate::present::first_heading(&turn.markdown) {
+            return heading.to_string();
         }
         if !turn.hide_prompt && !turn.prompt.trim().is_empty() {
             return compact_single_line(&turn.prompt, 84);
@@ -192,14 +192,6 @@ fn resolve_export_title(thread_title: &str, turns: &[ExportTurn], scope: ExportS
     }
 
     app_name.to_string()
-}
-
-fn extract_first_markdown_heading(md: &str) -> Option<String> {
-    md.lines()
-        .map(str::trim)
-        .find(|line| line.starts_with('#'))
-        .map(|line| line.trim_start_matches('#').trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 fn compact_single_line(s: &str, max_chars: usize) -> String {
@@ -1354,5 +1346,27 @@ fn main() {
         assert!(!sanitized.contains("<iframe"));
         assert!(!sanitized.contains("hc://"));
         assert!(sanitized.contains("<p>safe</p>"));
+    }
+
+    #[test]
+    fn an_export_is_not_named_by_a_comment_in_code() {
+        let turns = vec![ExportTurn {
+            prompt: "Is HTTP/3 on?".to_string(),
+            hide_prompt: false,
+            created_at: "10:00".to_string(),
+            profile: "deep".to_string(),
+            lane: "thread".to_string(),
+            markdown: "Ask it:\n\n```sh\ncurl -I x\n# HTTP/3 200\n```\n".to_string(),
+            widget_html: None,
+        }];
+        let doc = ExportDocument::from_turns(
+            "Thread Title",
+            "2026-12-31",
+            None,
+            &turns,
+            ExportScope::Current,
+            Some(0),
+        );
+        assert_eq!(doc.title, "Thread Title");
     }
 }

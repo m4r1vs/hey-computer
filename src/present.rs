@@ -401,21 +401,35 @@ pub fn headline(text: &str, max: usize) -> String {
 }
 
 fn atx_heading_text(line: &str) -> Option<&str> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
+    let text = line.trim_start_matches(' ');
+    if line.len() - text.len() > 3 {
         return None;
     }
-    let trimmed = line.trim();
-    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    let hashes = text.chars().take_while(|&c| c == '#').count();
     if !(1..=6).contains(&hashes) {
         return None;
     }
-    let rest = &trimmed[hashes..];
+    let rest = &text[hashes..];
     if !rest.starts_with([' ', '\t']) {
         return None;
     }
-    let inner = rest.trim().trim_end_matches('#').trim();
+    let rest = rest.trim();
+    // A closing run of `#` stands apart, or "C#" would lose its last letter.
+    let open = rest.trim_end_matches('#');
+    let inner = if open.is_empty() || open.ends_with([' ', '\t']) {
+        open.trim_end()
+    } else {
+        rest
+    };
     (!inner.is_empty()).then_some(inner)
+}
+
+/// The first heading of `text`. A comment in a block of code is none.
+pub(crate) fn first_heading(text: &str) -> Option<&str> {
+    let mut fence = FenceState::default();
+    text.lines()
+        .filter(|line| !fence.step(line, false))
+        .find_map(atx_heading_text)
 }
 
 /// Extract a crisp headline for delayed completion notifications: first ATX

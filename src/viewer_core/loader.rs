@@ -353,11 +353,7 @@ pub fn is_live_morning_brief(
 }
 
 pub fn extract_markdown_title(md: &str) -> Option<String> {
-    md.lines()
-        .map(str::trim)
-        .find(|l| l.starts_with('#'))
-        .map(|l| l.trim_start_matches('#').trim().to_string())
-        .filter(|s| !s.is_empty())
+    crate::present::first_heading(md).map(str::to_string)
 }
 
 pub fn headline(text: &str, max_chars: usize) -> String {
@@ -365,7 +361,7 @@ pub fn headline(text: &str, max_chars: usize) -> String {
     let first = text
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("~~~"))
         .unwrap_or(fallback);
     let clean = first.trim_start_matches('#').trim();
     if clean.is_empty() {
@@ -2852,3 +2848,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+    #[test]
+    fn a_comment_in_a_code_block_is_no_title() {
+        for (md, title) in [
+            ("Look:\n\n```sh\ncurl -I x\n# HTTP/3 200\n```\n", None),
+            ("~~~\n# a comment\n~~~\n\n## After ##\n", Some("After")),
+            ("````md\n```\n# inside\n```\n````\n# After", Some("After")),
+            ("```sh\n~~~\n# inside\n```\n# After", Some("After")),
+            ("   ```sh\n# inside\n   ```\n   # After", Some("After")),
+            ("```sh\n# an answer that was cut off", None),
+            ("    # indented code\n\t# and by a tab", None),
+            ("#hashtag\n#!/bin/sh\n#42\n####### seven", None),
+            ("#\n# After", Some("After")),
+            ("# Notes on C#", Some("Notes on C#")),
+            ("# The **bold** one", Some("The **bold** one")),
+        ] {
+            assert_eq!(extract_markdown_title(md).as_deref(), title, "{md:?}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_is_named_by_its_request_when_only_code_has_a_hash() {
+        let turn = sample_turn(
+            1,
+            TurnOrigin::Typed,
+            "Is HTTP/3 on?",
+            "Ask it:\n\n```sh\ncurl -I --http3 example.org\n# HTTP/3 200\n```\n",
+        );
+        let (thread, _) = build_thread_from_turns(vec![turn], false, &HashMap::new());
+        assert_eq!(thread.title, "Is HTTP/3 on?");
+        // What names a scheduled run whose answer has no heading.
+        assert_eq!(headline("```sh\nls\n```", 68), "ls");
+        assert_eq!(headline("~~~\nls\n~~~", 68), "ls");
+    }
