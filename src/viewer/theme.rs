@@ -788,7 +788,8 @@ window.hc-glass {
   border: 1.5px solid var(--primary);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.20);
 }
-.hc-find-pill entry {
+.hc-find-pill entry,
+.hc-card-item entry {
   background: var(--surface-container-lowest);
   color: var(--on-surface);
   caret-color: var(--primary);
@@ -798,10 +799,12 @@ window.hc-glass {
   min-height: 30px;
   box-shadow: none;
 }
-.hc-find-pill entry:focus-within {
+.hc-find-pill entry:focus-within,
+.hc-card-item entry:focus-within {
   border-color: var(--primary);
 }
 .hc-find-pill entry selection,
+.hc-card-item entry selection,
 .hc-drawer-search selection,
 .hc-composer-input selection,
 label selection {
@@ -849,6 +852,95 @@ label selection {
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 12.5px;
 }
+
+/* ---- GTK Controls (its own theme paints them light and blue) ---- */
+switch, scale > trough, checkbutton, dropdown > button {
+  outline-color: var(--primary);
+}
+switch {
+  background: var(--surface-container-highest);
+  border-color: var(--outline);
+}
+switch > slider {
+  background: var(--outline);
+  border-color: var(--outline);
+  box-shadow: none;
+}
+switch:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+switch:checked > slider {
+  background: var(--on-primary);
+  border-color: var(--primary);
+}
+scale > trough, progressbar > trough {
+  background: var(--outline-variant);
+  border-color: var(--outline-variant);
+}
+scale > trough > highlight, progressbar > trough > progress {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+progressbar > trough.empty > progress {
+  background: none;
+  border-color: transparent;
+}
+scale > trough > slider {
+  background: var(--primary);
+  border-color: var(--primary);
+  box-shadow: none;
+}
+check, radio {
+  background: transparent;
+  border-color: var(--on-surface-variant);
+  color: var(--on-primary);
+  box-shadow: none;
+}
+check:checked, radio:checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+dropdown > button {
+  border-radius: 999px;
+  padding: 6px 14px;
+  min-height: 32px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  border: none;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+dropdown > button:hover, dropdown > button:checked {
+  background: var(--surface-container-highest);
+}
+dropdown > popover > contents {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  border: 1px solid var(--outline-variant);
+  border-radius: 16px;
+  font-family: "Roboto", "Inter", "Cantarell", sans-serif;
+  font-size: 13px;
+}
+dropdown > popover listview {
+  background: transparent;
+  color: var(--on-surface);
+}
+dropdown > popover listview > row {
+  color: var(--on-surface);
+  border-radius: 10px;
+}
+dropdown > popover listview > row:hover {
+  background: var(--surface-container-highest);
+}
+dropdown > popover listview > row:selected {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+switch:disabled, scale:disabled, checkbutton:disabled, dropdown:disabled {
+  opacity: 0.5;
+}
 "#;
 
 #[cfg(test)]
@@ -886,5 +978,28 @@ mod tests {
             pa.error, pb.error,
             "error color stays fixed across wallpapers"
         );
+    }
+
+    #[test]
+    fn gtk_controls_take_their_colors_from_the_palette() {
+        for dark in [false, true] {
+            let css = build_css(None, dark, false);
+            let block = |selector: &str| {
+                let start = css
+                    .find(&format!("\n{selector} {{"))
+                    .unwrap_or_else(|| panic!("no rule for `{selector}`"));
+                css[start..].split('}').next().unwrap_or_default()
+            };
+            for selector in [
+                "switch:checked",
+                "scale > trough > highlight, progressbar > trough > progress",
+                "check:checked, radio:checked",
+            ] {
+                assert!(block(selector).contains("background: var(--primary);"));
+            }
+            for selector in ["dropdown > button", "dropdown > popover > contents"] {
+                assert!(block(selector).contains("background: var(--surface-container-high);"));
+            }
+        }
     }
 }
