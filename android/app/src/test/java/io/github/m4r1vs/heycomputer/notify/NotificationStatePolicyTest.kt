@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.notify
 
+import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
 import io.github.m4r1vs.heycomputer.markdown.plainTextOrSource
 import io.github.m4r1vs.heycomputer.wire.NotificationAction
 import org.junit.Assert.assertEquals
@@ -202,5 +203,83 @@ class NotificationStatePolicyTest {
             assertTrue("Expected notificationId >= 2000, got $id", id >= 2000)
             assertTrue("notificationId collided with LIVE_NOTIFICATION_ID", id != LIVE_NOTIFICATION_ID)
         }
+    }
+
+    @Test
+    fun viewingPolicyDoesNotTreatFreshOverlayAsViewingBackgroundActiveTurn() {
+        val backgroundTurn = ActiveTurnSnapshot(
+            turnId = 41L,
+            conversationId = 9L,
+            promptText = "Research flights",
+            isStreaming = true,
+        )
+
+        // Overlay open in fresh listening mode (not viewing activeTurn), MainActivity not resumed.
+        assertFalse(
+            isViewingActiveTurn(
+                snapshot = backgroundTurn,
+                overlayViewingActiveTurn = false,
+                mainActivityResumed = false,
+                mainActivityConversationId = null,
+            ),
+        )
+        assertFalse(
+            isViewingTurn(
+                conversationId = 9L,
+                turnId = 41L,
+                overlayViewingActiveTurn = false,
+                activeTurn = backgroundTurn,
+                mainActivityResumed = false,
+                mainActivityConversationId = null,
+            ),
+        )
+
+        // Overlay explicitly viewing the active turn suppresses notifications only for that turn.
+        assertTrue(
+            isViewingActiveTurn(
+                snapshot = backgroundTurn,
+                overlayViewingActiveTurn = true,
+                mainActivityResumed = false,
+                mainActivityConversationId = null,
+            ),
+        )
+        assertTrue(
+            isViewingTurn(
+                conversationId = 9L,
+                turnId = 41L,
+                overlayViewingActiveTurn = true,
+                activeTurn = backgroundTurn,
+                mainActivityResumed = false,
+                mainActivityConversationId = null,
+            ),
+        )
+        assertFalse(
+            isViewingTurn(
+                conversationId = 10L,
+                turnId = 42L,
+                overlayViewingActiveTurn = true,
+                activeTurn = backgroundTurn,
+                mainActivityResumed = false,
+                mainActivityConversationId = null,
+            ),
+        )
+
+        // MainActivity viewing the matching conversation counts as viewing even when overlay is not.
+        assertTrue(
+            isViewingActiveTurn(
+                snapshot = backgroundTurn,
+                overlayViewingActiveTurn = false,
+                mainActivityResumed = true,
+                mainActivityConversationId = 9L,
+            ),
+        )
+        assertFalse(
+            isViewingActiveTurn(
+                snapshot = backgroundTurn,
+                overlayViewingActiveTurn = false,
+                mainActivityResumed = true,
+                mainActivityConversationId = 10L,
+            ),
+        )
     }
 }

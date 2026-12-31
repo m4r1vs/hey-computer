@@ -58,24 +58,31 @@ class AppContainer(context: Context) {
     private var activeOverlayContextRef: WeakReference<Context>? = null
 
     @Volatile
-    private var voiceInteractionShowOverlay: ((Boolean) -> Boolean)? = null
+    private var voiceInteractionShowOverlay: ((Boolean, Boolean) -> Boolean)? = null
 
     @Synchronized
-    fun setVoiceInteractionShowOverlay(callback: (showCompletedTurn: Boolean) -> Boolean) {
+    fun setVoiceInteractionShowOverlay(
+        callback: (showActiveTurn: Boolean, showCompletedTurn: Boolean) -> Boolean,
+    ) {
         voiceInteractionShowOverlay = callback
     }
 
     @Synchronized
-    fun clearVoiceInteractionShowOverlay(callback: (showCompletedTurn: Boolean) -> Boolean) {
+    fun clearVoiceInteractionShowOverlay(
+        callback: (showActiveTurn: Boolean, showCompletedTurn: Boolean) -> Boolean,
+    ) {
         if (voiceInteractionShowOverlay === callback) {
             voiceInteractionShowOverlay = null
         }
     }
 
-    fun requestShowAssistantOverlay(showCompletedTurn: Boolean): Boolean {
+    fun requestShowAssistantOverlay(
+        showActiveTurn: Boolean = false,
+        showCompletedTurn: Boolean = false,
+    ): Boolean {
         if (overlayController.isVisible) return true
         if (deviceControlExecutor.permissionsStatus().isKeyguardLocked) return false
-        return voiceInteractionShowOverlay?.invoke(showCompletedTurn) == true
+        return voiceInteractionShowOverlay?.invoke(showActiveTurn, showCompletedTurn) == true
     }
 
     @Synchronized
@@ -173,40 +180,6 @@ class AppContainer(context: Context) {
         cardActions.clear()
     }
 
-    val turnNotificationManager = TurnNotificationManager(
-        context = appContext,
-        scope = applicationScope,
-        activeTurn = repository.activeTurn,
-    ).also { turnNotificationManagerRef = it }
-
-    /** `null` in a debug build. */
-    val appUpdater: AppUpdater? = if (canUpdateItself) {
-        AppUpdater(
-            enrollment = enrollmentStore.state,
-            server = UpdateServer(httpClientProvider.plainClient),
-            platform = AndroidUpdatePlatform(appContext, repository.activeTurn),
-            downloads = File(appContext.cacheDir, "update"),
-        )
-    } else {
-        null
-    }
-
-    init {
-        if (canUpdateItself) UpdateJobService.scheduleDaily(appContext)
-        try {
-            val connectivityManager = appContext.getSystemService(ConnectivityManager::class.java)
-            connectivityManager?.registerDefaultNetworkCallback(
-                object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        wsClient.nudgeReconnect()
-                    }
-                },
-            )
-        } catch (_: Throwable) {
-            // Best-effort network callback registration.
-        }
-    }
-
     val localPhraseRouter = LocalPhraseRouter()
 
     val clockController = ClockController(
@@ -226,44 +199,6 @@ class AppContainer(context: Context) {
         stopwatchController = stopwatchController,
         deviceControlExecutor = deviceControlExecutor,
     )
-
-    val phoneControlMonitor = PhoneControlMonitor(
-        scope = applicationScope,
-        follow = repository::followConversation,
-        cancelTurn = repository::cancelTurn,
-        centerOfNode = { HarnessAccessibilityService.instance?.centerOfNode(it) },
-        onQuestionAsked = { conversationId, _ ->
-            if (repository.activeTurn.value?.conversationId != conversationId) {
-                repository.attachToConversation(conversationId)
-            }
-            requestShowAssistantOverlay(showCompletedTurn = false)
-        },
-        onControlFinished = { summary ->
-            repository.showCompletedTurn(summary)
-            requestShowAssistantOverlay(showCompletedTurn = true)
-        },
-    )
-
-    val phoneRpcDispatcher = PhoneRpcDispatcher(
-        scope = applicationScope,
-        wsClient = wsClient,
-        enrollmentState = enrollmentStore.state,
-        isAccessibilityConnected = HarnessAccessibilityService.isConnected,
-        isNotificationListenerConnected = HeyComputerNotificationListenerService.isConnected,
-        isKeyguardLocked = { deviceControlExecutor.permissionsStatus().isKeyguardLocked },
-        hasNotificationPermission = { turnNotificationManager.hasNotificationPermission() },
-        actionHandler = phoneActionHandler,
-        monitor = phoneControlMonitor,
-        onOpeningExternalUi = { overlayController.dismissForPhoneControl() },
-    ).also { dispatcher ->
-        phoneRpcDispatcherRef = dispatcher
-        HarnessAccessibilityService.onConnectionChanged = {
-            dispatcher.publishPresenceNow()
-        }
-        HeyComputerNotificationListenerService.onConnectionChanged = {
-            dispatcher.publishPresenceNow()
-        }
-    }
 
     val speechController = OnDeviceSpeechController(appContext)
 
@@ -295,6 +230,80 @@ class AppContainer(context: Context) {
         },
         haptics = hapticController,
     )
+
+    val turnNotificationManager = TurnNotificationManager(
+        context = appContext,
+        scope = applicationScope,
+        activeTurn = repository.activeTurn,
+        overlayViewingActiveTurn = overlayController.isViewingActiveTurn,
+    ).also { turnNotificationManagerRef = it }
+
+    /** `null` in a debug build. */
+    val appUpdater: AppUpdater? = if (canUpdateItself) {
+        AppUpdater(
+            enrollment = enrollmentStore.state,
+            server = UpdateServer(httpClientProvider.plainClient),
+            platform = AndroidUpdatePlatform(appContext, repository.activeTurn),
+            downloads = File(appContext.cacheDir, "update"),
+        )
+    } else {
+        null
+    }
+
+    init {
+        if (canUpdateItself) UpdateJobService.scheduleDaily(appContext)
+        try {
+            val connectivityManager = appContext.getSystemService(ConnectivityManager::class.java)
+            connectivityManager?.registerDefaultNetworkCallback(
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        wsClient.nudgeReconnect()
+                    }
+                },
+            )
+        } catch (_: Throwable) {
+            // Best-effort network callback registration.
+        }
+    }
+
+    val phoneControlMonitor = PhoneControlMonitor(
+        scope = applicationScope,
+        follow = repository::followConversation,
+        cancelTurn = repository::cancelTurn,
+        centerOfNode = { HarnessAccessibilityService.instance?.centerOfNode(it) },
+        onQuestionAsked = { conversationId, _ ->
+            val current = repository.activeTurn.value
+            if (current?.conversationId != conversationId || !current.isLive) {
+                repository.attachToConversation(conversationId)
+            }
+            requestShowAssistantOverlay(showActiveTurn = true, showCompletedTurn = false)
+        },
+        onControlFinished = { summary ->
+            repository.showCompletedTurn(summary)
+            requestShowAssistantOverlay(showActiveTurn = false, showCompletedTurn = true)
+        },
+    )
+
+    val phoneRpcDispatcher = PhoneRpcDispatcher(
+        scope = applicationScope,
+        wsClient = wsClient,
+        enrollmentState = enrollmentStore.state,
+        isAccessibilityConnected = HarnessAccessibilityService.isConnected,
+        isNotificationListenerConnected = HeyComputerNotificationListenerService.isConnected,
+        isKeyguardLocked = { deviceControlExecutor.permissionsStatus().isKeyguardLocked },
+        hasNotificationPermission = { turnNotificationManager.hasNotificationPermission() },
+        actionHandler = phoneActionHandler,
+        monitor = phoneControlMonitor,
+        onOpeningExternalUi = { overlayController.dismissForPhoneControl() },
+    ).also { dispatcher ->
+        phoneRpcDispatcherRef = dispatcher
+        HarnessAccessibilityService.onConnectionChanged = {
+            dispatcher.publishPresenceNow()
+        }
+        HeyComputerNotificationListenerService.onConnectionChanged = {
+            dispatcher.publishPresenceNow()
+        }
+    }
 
     init {
         applicationScope.launch {

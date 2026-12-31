@@ -6,17 +6,21 @@ import android.service.voice.VoiceInteractionSession
 import io.github.m4r1vs.heycomputer.HeyComputerApp
 
 class HeyComputerVoiceInteractionService : VoiceInteractionService() {
-    private val showOverlayCallback: (Boolean) -> Boolean = { showCompletedTurn ->
-        val args = Bundle().apply {
-            if (showCompletedTurn) {
-                putBoolean(AssistantIntents.EXTRA_SHOW_COMPLETED_TURN, true)
+    private val showOverlayCallback: (Boolean, Boolean) -> Boolean =
+        { showActiveTurn, showCompletedTurn ->
+            val args = Bundle().apply {
+                if (showActiveTurn) {
+                    putBoolean(AssistantIntents.EXTRA_SHOW_ACTIVE_TURN, true)
+                }
+                if (showCompletedTurn) {
+                    putBoolean(AssistantIntents.EXTRA_SHOW_COMPLETED_TURN, true)
+                }
             }
+            runCatching {
+                showSession(args, 0)
+                true
+            }.getOrDefault(false)
         }
-        runCatching {
-            showSession(args, 0)
-            true
-        }.getOrDefault(false)
-    }
 
     override fun onReady() {
         super.onReady()

@@ -37,6 +37,7 @@ class TurnNotificationManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val activeTurn: StateFlow<ActiveTurnSnapshot?>,
+    private val overlayViewingActiveTurn: StateFlow<Boolean> = MutableStateFlow(false),
 ) {
     companion object {
         const val EXTRA_CONVERSATION_ID = "io.github.m4r1vs.heycomputer.extra.CONVERSATION_ID"
@@ -64,7 +65,6 @@ class TurnNotificationManager(
     private val notificationManagerCompat = NotificationManagerCompat.from(appContext)
     private val deduplicator = TurnNotificationDeduplicator()
 
-    private val overlayVisible = MutableStateFlow(false)
     private val mainActivityResumed = MutableStateFlow(false)
     private val mainActivityConversationId = MutableStateFlow<Long?>(null)
 
@@ -87,16 +87,12 @@ class TurnNotificationManager(
         scope.launch {
             combine(
                 activeTurn,
-                overlayVisible,
+                overlayViewingActiveTurn,
                 mainActivityResumed,
                 mainActivityConversationId,
             ) { snapshot, _, _, _ -> snapshot }
                 .collect { snapshot -> handleActiveTurnUpdate(snapshot) }
         }
-    }
-
-    fun setOverlayVisible(visible: Boolean) {
-        overlayVisible.value = visible
     }
 
     fun setMainActivityState(resumed: Boolean, conversationId: Long?) {
@@ -114,23 +110,15 @@ class TurnNotificationManager(
         }
     }
 
-    fun isUserViewing(conversationId: Long?, turnId: Long?): Boolean {
-        if (mainActivityResumed.value &&
-            conversationId != null &&
-            mainActivityConversationId.value == conversationId
-        ) {
-            return true
-        }
-        val active = activeTurn.value
-        if (overlayVisible.value && active != null) {
-            val matchesConversation = conversationId != null && active.conversationId == conversationId
-            val matchesTurn = turnId != null && turnId > 0L && active.turnId == turnId
-            if (matchesConversation || matchesTurn) {
-                return true
-            }
-        }
-        return false
-    }
+    fun isUserViewing(conversationId: Long?, turnId: Long?): Boolean =
+        isViewingTurn(
+            conversationId = conversationId,
+            turnId = turnId,
+            overlayViewingActiveTurn = overlayViewingActiveTurn.value,
+            activeTurn = activeTurn.value,
+            mainActivityResumed = mainActivityResumed.value,
+            mainActivityConversationId = mainActivityConversationId.value,
+        )
 
     fun hasNotificationPermission(): Boolean =
         ContextCompat.checkSelfPermission(
@@ -256,11 +244,12 @@ class TurnNotificationManager(
     }
 
     private fun isUserViewingActiveTurn(snapshot: ActiveTurnSnapshot): Boolean =
-        overlayVisible.value || (
-            mainActivityResumed.value &&
-                snapshot.conversationId != null &&
-                mainActivityConversationId.value == snapshot.conversationId
-            )
+        isViewingActiveTurn(
+            snapshot = snapshot,
+            overlayViewingActiveTurn = overlayViewingActiveTurn.value,
+            mainActivityResumed = mainActivityResumed.value,
+            mainActivityConversationId = mainActivityConversationId.value,
+        )
 
     private fun updateTrackedTurnStart(snapshot: ActiveTurnSnapshot) {
         val promptKey = "prompt:${snapshot.promptText}"
@@ -561,4 +550,40 @@ class TurnNotificationManager(
     }
 
     private fun cancel(id: Int) = changes.add { notificationManagerCompat.cancel(id) }
+}
+
+internal fun isViewingActiveTurn(
+    snapshot: ActiveTurnSnapshot,
+    overlayViewingActiveTurn: Boolean,
+    mainActivityResumed: Boolean,
+    mainActivityConversationId: Long?,
+): Boolean =
+    overlayViewingActiveTurn || (
+        mainActivityResumed &&
+            snapshot.conversationId != null &&
+            mainActivityConversationId == snapshot.conversationId
+        )
+
+internal fun isViewingTurn(
+    conversationId: Long?,
+    turnId: Long?,
+    overlayViewingActiveTurn: Boolean,
+    activeTurn: ActiveTurnSnapshot?,
+    mainActivityResumed: Boolean,
+    mainActivityConversationId: Long?,
+): Boolean {
+    if (mainActivityResumed &&
+        conversationId != null &&
+        mainActivityConversationId == conversationId
+    ) {
+        return true
+    }
+    if (overlayViewingActiveTurn && activeTurn != null) {
+        val matchesConversation = conversationId != null && activeTurn.conversationId == conversationId
+        val matchesTurn = turnId != null && turnId > 0L && activeTurn.turnId == turnId
+        if (matchesConversation || matchesTurn) {
+            return true
+        }
+    }
+    return false
 }

@@ -16,6 +16,8 @@ import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.setViewTreeOnBackPressedDispatcherOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.net.toUri
@@ -47,6 +49,7 @@ import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
 object AssistantIntents {
     const val EXTRA_CONVERSATION_ID = "io.github.m4r1vs.heycomputer.extra.CONVERSATION_ID"
     const val EXTRA_REQUEST_MIC = "io.github.m4r1vs.heycomputer.extra.REQUEST_MIC"
+    const val EXTRA_SHOW_ACTIVE_TURN = "io.github.m4r1vs.heycomputer.extra.SHOW_ACTIVE_TURN"
     const val EXTRA_SHOW_COMPLETED_TURN = "io.github.m4r1vs.heycomputer.extra.SHOW_COMPLETED_TURN"
     const val EXTRA_OPEN_CONVERSATIONS = "io.github.m4r1vs.heycomputer.extra.OPEN_CONVERSATIONS"
     const val EXTRA_FOCUS_SEARCH = "io.github.m4r1vs.heycomputer.extra.FOCUS_SEARCH"
@@ -65,6 +68,8 @@ class HeyComputerVoiceInteractionSession(context: Context) :
     private val sessionViewModelStore = ViewModelStore()
     private var backInvokedInputRegistered = false
     private var pendingSeamlessHide: Runnable? = null
+    private var contentView: ComposeView? = null
+    private var expectedSessionEpoch by mutableLongStateOf(0L)
 
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
@@ -126,6 +131,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
 
         val viewContext = dialog?.context ?: context
         return ComposeView(viewContext).apply {
+            contentView = this
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 val state by overlayController.uiState.collectAsStateWithLifecycle()
@@ -138,6 +144,7 @@ class HeyComputerVoiceInteractionSession(context: Context) :
                         hide()
                     }
                 }
+                if (sessionEpoch < expectedSessionEpoch) return@setContent
                 HeyComputerTheme {
                     AssistantOverlayRoot(
                         state = state,
@@ -208,20 +215,31 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         super.onPrepareShow(args, showFlags)
         cancelPendingSeamlessHide()
         applyWindowSoftInputMode()
-        moveToState(Lifecycle.State.STARTED)
+        val showActive = args?.getBoolean(AssistantIntents.EXTRA_SHOW_ACTIVE_TURN, false) == true
         val showCompleted = args?.getBoolean(AssistantIntents.EXTRA_SHOW_COMPLETED_TURN, false) == true
-        overlayController.prepareForShow(showCompletedTurn = showCompleted)
+        overlayController.prepareForShow(
+            showActiveTurn = showActive,
+            showCompletedTurn = showCompleted,
+        )
+        expectedSessionEpoch = overlayController.sessionEpoch.value
+        // Drop any retained composition from a previous show so the reused window composes
+        // synchronously with the new sessionEpoch and uiState before its first draw.
+        contentView?.disposeComposition()
+        moveToState(Lifecycle.State.STARTED)
     }
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
         val container = (context.applicationContext as? HeyComputerApp)?.container
         container?.setActiveOverlayContext(context)
-        container?.turnNotificationManager?.setOverlayVisible(true)
         applyWindowSoftInputMode()
         moveToState(Lifecycle.State.RESUMED)
+        val showActive = args?.getBoolean(AssistantIntents.EXTRA_SHOW_ACTIVE_TURN, false) == true
         val showCompleted = args?.getBoolean(AssistantIntents.EXTRA_SHOW_COMPLETED_TURN, false) == true
-        overlayController.onSessionShown(showCompletedTurn = showCompleted)
+        overlayController.onSessionShown(
+            showActiveTurn = showActive,
+            showCompletedTurn = showCompleted,
+        )
     }
 
     private fun applyWindowSoftInputMode() {
@@ -237,9 +255,9 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         cancelPendingSeamlessHide()
         val container = (context.applicationContext as? HeyComputerApp)?.container
         container?.clearActiveOverlayContext(context)
-        container?.turnNotificationManager?.setOverlayVisible(false)
         overlayController.onSessionHidden()
         moveToState(Lifecycle.State.CREATED)
+        contentView?.disposeComposition()
         super.onHide()
     }
 
@@ -251,9 +269,10 @@ class HeyComputerVoiceInteractionSession(context: Context) :
         cancelPendingSeamlessHide()
         val container = (context.applicationContext as? HeyComputerApp)?.container
         container?.clearActiveOverlayContext(context)
-        container?.turnNotificationManager?.setOverlayVisible(false)
         overlayController.onSessionHidden()
         moveToState(Lifecycle.State.DESTROYED)
+        contentView?.disposeComposition()
+        contentView = null
         sessionViewModelStore.clear()
         navigationEventDispatcher.dispose()
         backInvokedInputRegistered = false

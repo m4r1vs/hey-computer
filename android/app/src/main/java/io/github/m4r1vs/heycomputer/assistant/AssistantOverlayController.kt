@@ -223,6 +223,9 @@ class AssistantOverlayController(
     private val _sessionEpoch = MutableStateFlow(0L)
     val sessionEpoch: StateFlow<Long> = _sessionEpoch.asStateFlow()
 
+    private val _isViewingActiveTurn = MutableStateFlow(false)
+    val isViewingActiveTurn: StateFlow<Boolean> = _isViewingActiveTurn.asStateFlow()
+
     val connectionState: StateFlow<WsConnectionState> get() = backend.connectionState
 
     private val _autoDismissEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
@@ -246,7 +249,7 @@ class AssistantOverlayController(
     private var loadPickedConversationJob: Job? = null
     private var lastHoveredConversationId: Long? = null
     private var attachedForOverlayView: Boolean = false
-    private var suppressTerminalSnapshot: Boolean = false
+    private var followActiveTurn: Boolean = false
     private var preparedForCurrentShow: Boolean = false
     private var pendingConversationId: Long? = null
     private var pendingReplyToTurnId: Long? = null
@@ -269,6 +272,7 @@ class AssistantOverlayController(
             backend.enrollmentState.collect { enrollment ->
                 if (enrollment.revoked) {
                     cancelSpeechAndDownload()
+                    setFollowingActiveTurn(false)
                     _uiState.value = revokedErrorState()
                 }
             }
@@ -277,12 +281,9 @@ class AssistantOverlayController(
         scope.launch {
             backend.activeTurn.collect { snapshot ->
                 if (snapshot == null) return@collect
-                if (
-                    suppressTerminalSnapshot &&
-                    !snapshot.isLive &&
-                    !snapshot.isRevoked
-                ) {
-                    return@collect
+                if (!followActiveTurn) {
+                    if (!isCardTurnForCurrentReply(snapshot)) return@collect
+                    setFollowingActiveTurn(true)
                 }
                 applyActiveTurnSnapshot(snapshot)
             }
@@ -313,7 +314,10 @@ class AssistantOverlayController(
         }
     }
 
-    fun prepareForShow(showCompletedTurn: Boolean = false) {
+    fun prepareForShow(
+        showActiveTurn: Boolean = false,
+        showCompletedTurn: Boolean = false,
+    ) {
         givenBackTurn = null
         cancelSpeechAndDownload()
         cancelAutoDismiss()
@@ -327,7 +331,7 @@ class AssistantOverlayController(
 
         val enrollment = backend.enrollmentState.value
         if (!enrollment.isEnrolled) {
-            suppressTerminalSnapshot = true
+            setFollowingActiveTurn(false)
             _uiState.value = if (enrollment.revoked) {
                 revokedErrorState()
             } else {
@@ -338,32 +342,39 @@ class AssistantOverlayController(
 
         val active = backend.activeTurn.value
         val shouldShowActive = active != null && (
-            active.isLive ||
+            (showActiveTurn && active.isLive) ||
                 (showCompletedTurn && (active.isCompleted || active.errorMessage != null))
             )
-        if (shouldShowActive && active != null) {
-            suppressTerminalSnapshot = false
+        if (shouldShowActive) {
+            setFollowingActiveTurn(true)
             pendingConversationId = active.conversationId
             applyActiveTurnSnapshot(active)
             return
         }
 
         if (!hasRecordAudioPermission()) {
-            suppressTerminalSnapshot = true
+            setFollowingActiveTurn(false)
             _uiState.value = OverlayUiState.PermissionNeeded
             return
         }
 
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
         _uiState.value = defaultListeningState(enrollment.preferredLanguageTag)
     }
 
-    fun onSessionShown(showCompletedTurn: Boolean = false) {
+    fun onSessionShown(
+        showActiveTurn: Boolean = false,
+        showCompletedTurn: Boolean = false,
+    ) {
         if (!preparedForCurrentShow) {
-            prepareForShow(showCompletedTurn = showCompletedTurn)
+            prepareForShow(
+                showActiveTurn = showActiveTurn,
+                showCompletedTurn = showCompletedTurn,
+            )
         }
         preparedForCurrentShow = false
         isSessionVisible = true
+        updateViewingActiveTurn()
         overlayOpenHapticJob?.cancel()
         overlayOpenHapticJob = scope.launch {
             delay(OVERLAY_OPEN_HAPTIC_DELAY_MS)
@@ -375,13 +386,7 @@ class AssistantOverlayController(
 
         onPrefetchConversations()
 
-        val active = backend.activeTurn.value
-        if (
-            active != null && (
-                active.isLive ||
-                    (showCompletedTurn && (active.isCompleted || active.errorMessage != null))
-                )
-        ) {
+        if (followActiveTurn) {
             return
         }
 
@@ -406,19 +411,36 @@ class AssistantOverlayController(
             backend.clearActiveTurn()
         }
 
-        val active = backend.activeTurn.value
-        if (active == null || !active.isLive) {
-            val enrollment = backend.enrollmentState.value
-            suppressTerminalSnapshot = true
-            pendingConversationId = null
-            pendingReplyToTurnId = null
-            _uiState.value = when {
-                !enrollment.isEnrolled -> if (enrollment.revoked) revokedErrorState() else OverlayUiState.NotEnrolled
-                !hasRecordAudioPermission() -> OverlayUiState.PermissionNeeded
-                else -> defaultListeningState(enrollment.preferredLanguageTag)
-            }
+        // Always detach from activeTurn and reset UI state even when a turn is live in the
+        // background so reopening the reused window never flashes the previous thread.
+        setFollowingActiveTurn(false)
+        givenBackTurn = null
+        keptCards = null
+        pendingConversationId = null
+        pendingReplyToTurnId = null
+        val enrollment = backend.enrollmentState.value
+        _uiState.value = when {
+            !enrollment.isEnrolled -> if (enrollment.revoked) revokedErrorState() else OverlayUiState.NotEnrolled
+            !hasRecordAudioPermission() -> OverlayUiState.PermissionNeeded
+            else -> defaultListeningState(enrollment.preferredLanguageTag)
         }
     }
+
+    private fun updateViewingActiveTurn() {
+        _isViewingActiveTurn.value = isSessionVisible && followActiveTurn
+    }
+
+    private fun setFollowingActiveTurn(following: Boolean) {
+        followActiveTurn = following
+        updateViewingActiveTurn()
+    }
+
+    private fun isCardTurnForCurrentReply(snapshot: ActiveTurnSnapshot): Boolean =
+        isSessionVisible &&
+            snapshot.isLive &&
+            snapshot.startedBy != null &&
+            pendingReplyToTurnId != null &&
+            snapshot.startedBy.turnId == pendingReplyToTurnId
 
     private fun defaultListeningState(preferredLanguageTag: String): OverlayUiState.Listening =
         OverlayUiState.Listening(
@@ -503,7 +525,7 @@ class AssistantOverlayController(
         pendingReplyToTurnId = item.latestTurnId
 
         if (item.isActive && item.status != TurnStatus.QUEUED) {
-            suppressTerminalSnapshot = false
+            setFollowingActiveTurn(true)
             attachedForOverlayView = true
             lastReceivedHapticTurnId = -1L
             lastQuestionHapticKey = null
@@ -519,7 +541,7 @@ class AssistantOverlayController(
         }
 
         if (item.isActive && item.status == TurnStatus.QUEUED) {
-            suppressTerminalSnapshot = true
+            setFollowingActiveTurn(false)
             attachedForOverlayView = false
             val initialPrompt = item.requestPreview.ifBlank { item.title }
             _uiState.value = OverlayUiState.Completed(
@@ -574,7 +596,7 @@ class AssistantOverlayController(
             return
         }
 
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
         attachedForOverlayView = false
         val cachedTurn = backend.cachedConversation(item.conversationId)?.turns?.lastOrNull()
         if (cachedTurn != null) {
@@ -624,7 +646,7 @@ class AssistantOverlayController(
         cancelPickerJobs()
         invalidateListening()
         cancelAutoDismiss()
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
         _uiState.value = OverlayUiState.Editing(
             draftText = current.partialText,
             conversationId = current.conversationId,
@@ -666,7 +688,7 @@ class AssistantOverlayController(
         // It is a turn of this phone from here on, also if it was only looked at.
         attachedForOverlayView = false
         cancelPickerJobs()
-        suppressTerminalSnapshot = false
+        setFollowingActiveTurn(true)
         pendingReplyToTurnId = turnId
         pendingConversationId = running.conversationId
         lastReceivedHapticTurnId = -1L
@@ -717,7 +739,7 @@ class AssistantOverlayController(
             return
         }
         val message = messageOf(trimmed)
-        suppressTerminalSnapshot = false
+        setFollowingActiveTurn(true)
         pendingReplyToTurnId = replyToTurnId
         pendingConversationId = conversationId
         lastReceivedHapticTurnId = -1L
@@ -742,7 +764,7 @@ class AssistantOverlayController(
         // It is a turn of this phone from here on, also if the answer was only looked at.
         attachedForOverlayView = false
         cancelAutoDismiss()
-        suppressTerminalSnapshot = false
+        setFollowingActiveTurn(true)
         pendingReplyToTurnId = shown.turnId
         pendingConversationId = shown.conversationId
         lastReceivedHapticTurnId = -1L
@@ -755,7 +777,7 @@ class AssistantOverlayController(
         attachedForOverlayView = false
         cancelPickerJobs()
         cancelAutoDismiss()
-        suppressTerminalSnapshot = false
+        setFollowingActiveTurn(true)
         pendingConversationId = null
         pendingReplyToTurnId = null
         lastReceivedHapticTurnId = -1L
@@ -833,7 +855,7 @@ class AssistantOverlayController(
         cancelPickerJobs()
         cancelSpeechAndDownload()
         cancelAutoDismiss()
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
         pendingConversationId = conversationId
         pendingReplyToTurnId = replyToTurnId
         _uiState.value = OverlayUiState.Editing(
@@ -869,7 +891,7 @@ class AssistantOverlayController(
             if (current.repliesToATurn && isCardStarting()) return
             // The changes stand in it already.
             val message = cardChanges().messageOfOnly(prompt)
-            suppressTerminalSnapshot = false
+            setFollowingActiveTurn(true)
             pendingConversationId = current.conversationId
             pendingReplyToTurnId = current.replyToTurnId
             lastReceivedHapticTurnId = -1L
@@ -896,7 +918,7 @@ class AssistantOverlayController(
 
     /** Shows the answer with a card again, as the daemon has it now. */
     private fun openCard(turnId: Long, conversationId: Long?) {
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
         pendingConversationId = conversationId
         pendingReplyToTurnId = turnId
         val loading = OverlayUiState.Completed(
@@ -1020,7 +1042,7 @@ class AssistantOverlayController(
         cancelAutoDismiss()
         pendingConversationId = conversationId
         pendingReplyToTurnId = replyToTurnId
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
 
         if (!hasRecordAudioPermission()) {
             _uiState.value = OverlayUiState.PermissionNeeded
@@ -1214,7 +1236,7 @@ class AssistantOverlayController(
                     }
                     // What goes along was seen above the words while they were said.
                     val message = cardChanges().messageOf(trimmed)
-                    suppressTerminalSnapshot = false
+                    setFollowingActiveTurn(true)
                     pendingConversationId = current.conversationId
                     pendingReplyToTurnId = current.replyToTurnId
                     lastReceivedHapticTurnId = -1L
@@ -1296,6 +1318,7 @@ class AssistantOverlayController(
                 if (givenBackTurn == snapshot.startedAtMs) return
                 givenBackTurn = snapshot.startedAtMs
                 cancelSpeechAndDownload()
+                setFollowingActiveTurn(false)
                 _uiState.value = OverlayUiState.Editing(
                     draftText = if (snapshot.startedBy == null) snapshot.promptText else "",
                     conversationId = snapshot.conversationId,
@@ -1345,7 +1368,7 @@ class AssistantOverlayController(
                 if (_uiState.value is OverlayUiState.Listening) {
                     invalidateListening()
                 }
-                suppressTerminalSnapshot = false
+                setFollowingActiveTurn(true)
                 pendingConversationId = snapshot.conversationId
                 if (snapshot.isStreaming) {
                     lastErrorHapticKey = null
@@ -1403,7 +1426,7 @@ class AssistantOverlayController(
         val action = localPhraseRouter.match(trimmed) ?: return false
         cancelSpeechAndDownload()
         cancelAutoDismiss()
-        suppressTerminalSnapshot = true
+        setFollowingActiveTurn(false)
         pendingConversationId = null
         pendingReplyToTurnId = null
 

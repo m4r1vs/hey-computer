@@ -259,7 +259,7 @@ class AssistantOverlayControllerTest {
             isStreaming = true,
         )
         withController(this, backend, speech, hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
 
             val streaming = controller.uiState.value as OverlayUiState.Streaming
@@ -283,7 +283,7 @@ class AssistantOverlayControllerTest {
         backend.activeTurnFlow.value = asking
         backend.answerResult = Result.failure(IllegalStateException("Cannot reach the server"))
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             controller.onAnswerQuestion("yes")
             advanceUntilIdle()
@@ -314,7 +314,7 @@ class AssistantOverlayControllerTest {
             val next = asking("Oat milk?", askedAtMs = 2L)
             backend.activeTurnFlow.value = asking("Buy milk?", askedAtMs = 1L)
             withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-                controller.onSessionShown()
+                controller.onSessionShown(showActiveTurn = true)
                 advanceUntilIdle()
                 backend.answerResult = result
                 backend.beforeAnswer = {
@@ -337,7 +337,7 @@ class AssistantOverlayControllerTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         backend.activeTurnFlow.value = asking("Buy milk?", askedAtMs = 1L)
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             controller.onAnswerQuestion("yes")
             advanceUntilIdle()
@@ -358,14 +358,14 @@ class AssistantOverlayControllerTest {
         val open = asking("Buy milk?", askedAtMs = 1L)
         backend.activeTurnFlow.value = open
         withController(this, backend, speech, hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             backend.activeTurnFlow.value = open.copy(isStreaming = false, errorMessage = "Connection lost")
             advanceUntilIdle()
             assertTrue(controller.uiState.value is OverlayUiState.Error)
 
             controller.onSessionHidden()
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             assertTrue(controller.uiState.value is OverlayUiState.Listening)
         }
@@ -377,7 +377,7 @@ class AssistantOverlayControllerTest {
         val turn = ActiveTurnSnapshot(turnId = 5L, conversationId = 6L, promptText = "book a tabel", startedAtMs = 1L)
         backend.activeTurnFlow.value = turn
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             val cancelled = turn.copy(isStreaming = false, failReason = FailReason.CANCELLED)
             backend.activeTurnFlow.value = cancelled
@@ -396,7 +396,7 @@ class AssistantOverlayControllerTest {
         val turn = ActiveTurnSnapshot(turnId = 5L, conversationId = 6L, promptText = "a long request")
         backend.activeTurnFlow.value = turn
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             backend.activeTurnFlow.value = turn.copy(isStreaming = false, errorMessage = "Connection lost")
             advanceUntilIdle()
@@ -412,7 +412,7 @@ class AssistantOverlayControllerTest {
         backend.connectionFlow.value = WsConnectionState.Connecting
         backend.activeTurnFlow.value = ActiveTurnSnapshot(turnId = 9L, conversationId = 15L, promptText = "plan a trip")
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             controller.onSubmitTyped("by train")
             advanceUntilIdle()
@@ -428,7 +428,7 @@ class AssistantOverlayControllerTest {
         backend.connectionFlow.value = CONNECTED
         backend.activeTurnFlow.value = ActiveTurnSnapshot(turnId = 9L, conversationId = 15L, promptText = "plan a trip")
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             controller.onSubmitTyped(" by train ")
             advanceUntilIdle()
@@ -451,7 +451,7 @@ class AssistantOverlayControllerTest {
         backend.connectionFlow.value = CONNECTED
         backend.activeTurnFlow.value = asking("Delete all of it?", askedAtMs = 1L)
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             controller.onSubmitTyped("and hurry")
             advanceUntilIdle()
@@ -493,7 +493,7 @@ class AssistantOverlayControllerTest {
             isStreaming = true,
         )
         withController(this, backend, speech, hasPermission = true) { controller ->
-            controller.onSessionShown()
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
 
             controller.onCancelTurn()
@@ -771,6 +771,7 @@ class AssistantOverlayControllerTest {
                 isStreaming = false,
                 isCompleted = true,
             )
+            controller.onSessionShown(showCompletedTurn = true)
             advanceUntilIdle()
             assertTrue(controller.uiState.value is OverlayUiState.Completed)
 
@@ -778,7 +779,7 @@ class AssistantOverlayControllerTest {
             assertTrue(controller.uiState.value is OverlayUiState.Listening)
 
             controller.prepareForShow()
-            assertEquals(initialEpoch + 1L, controller.sessionEpoch.value)
+            assertEquals(initialEpoch + 2L, controller.sessionEpoch.value)
             assertTrue(controller.uiState.value is OverlayUiState.Listening)
         }
     }
@@ -806,26 +807,290 @@ class AssistantOverlayControllerTest {
             val completed = controller.uiState.value as? OverlayUiState.Completed
             assertEquals("Found 171 accounts.", completed?.answerMarkdown)
             assertEquals(0, speech.startListeningCalls)
+            assertTrue(controller.isViewingActiveTurn.value)
         }
     }
 
     @Test
-    fun onSessionHiddenPreservesActiveStreamingTurn() = runTest {
+    fun onSessionHiddenResetsUiStateEvenWhenTurnIsLive() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         val speech = FakeSpeechController()
         withController(this, backend, speech, hasPermission = true) { controller ->
-            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+            val running = ActiveTurnSnapshot(
                 turnId = 11L,
                 conversationId = 3L,
                 promptText = "running prompt",
                 streamedMarkdown = "partial",
                 isStreaming = true,
             )
+            backend.activeTurnFlow.value = running
+            controller.onSessionShown(showActiveTurn = true)
             advanceUntilIdle()
             assertTrue(controller.uiState.value is OverlayUiState.Streaming)
+            assertTrue(controller.isViewingActiveTurn.value)
 
             controller.onSessionHidden()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertFalse(controller.isViewingActiveTurn.value)
+            assertEquals(0, backend.clearActiveTurnCalls)
+            assertTrue(backend.activeTurnFlow.value?.isLive == true)
+
+            // Subsequent background streaming deltas must not repopulate the hidden overlay state.
+            backend.activeTurnFlow.value = running.copy(streamedMarkdown = "partial + more")
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertFalse(controller.isViewingActiveTurn.value)
+        }
+    }
+
+    @Test
+    fun freshOpenStartsListeningAndIgnoresBackgroundTurnDeltas() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val background = ActiveTurnSnapshot(
+            turnId = 41L,
+            conversationId = 9L,
+            promptText = "Research flights",
+            streamedMarkdown = "Checking fares",
+            isStreaming = true,
+        )
+        backend.activeTurnFlow.value = background
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.prepareForShow()
+            controller.onSessionShown()
+            advanceUntilIdle()
+
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertEquals(1, speech.startListeningCalls)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Live deltas, questions, and completion from the background turn must not hijack listening.
+            backend.activeTurnFlow.value = background.copy(
+                progressStatus = "Comparing airlines",
+                streamedMarkdown = "Checking fares\nFound 3 options",
+            )
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertEquals(0, speech.cancelListeningCalls)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            backend.activeTurnFlow.value = background.copy(
+                pendingQuestion = PendingQuestion("Direct flights only?", QuestionKind.YES_NO, askedAtMs = 10L),
+            )
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            controller.onTapToEdit()
+            assertTrue(controller.uiState.value is OverlayUiState.Editing)
+            backend.activeTurnFlow.value = background.copy(
+                isStreaming = false,
+                isCompleted = true,
+                streamedMarkdown = "Final flight list",
+            )
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Editing)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Submitting a new prompt from this fresh session starts a new turn and views it.
+            controller.onSubmitTyped("What time is it?")
+            advanceUntilIdle()
+            assertEquals(1, backend.askCalls.size)
+            assertEquals("What time is it?", backend.askCalls[0].text)
+            assertTrue(backend.askCalls[0].forceNew)
+            assertTrue(controller.isViewingActiveTurn.value)
             assertTrue(controller.uiState.value is OverlayUiState.Streaming)
+
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 42L,
+                conversationId = 10L,
+                promptText = "What time is it?",
+                streamedMarkdown = "It is 09:00.",
+                isStreaming = false,
+                isCompleted = true,
+            )
+            advanceUntilIdle()
+            assertEquals("It is 09:00.", (controller.uiState.value as OverlayUiState.Completed).answerMarkdown)
+            assertTrue(controller.isViewingActiveTurn.value)
+        }
+    }
+
+    @Test
+    fun localTimerDuringBackgroundTurnDoesNotGetHijacked() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val background = ActiveTurnSnapshot(
+            turnId = 51L,
+            conversationId = 11L,
+            promptText = "Long background task",
+            isStreaming = true,
+        )
+        backend.activeTurnFlow.value = background
+        withController(
+            this,
+            backend,
+            speech,
+            hasPermission = true,
+            executeLocalAction = { action ->
+                Result.success((action as LocalAction.SetTimer).confirmationHeadline)
+            },
+        ) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            speech.emit(SpeechEvent.FinalResult("Set a 5-minute timer."))
+            advanceTimeBy(100L)
+
+            assertTrue(controller.uiState.value is OverlayUiState.LocalActionConfirmed)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            backend.activeTurnFlow.value = background.copy(streamedMarkdown = "Still working")
+            advanceTimeBy(100L)
+            assertTrue(controller.uiState.value is OverlayUiState.LocalActionConfirmed)
+            assertFalse(controller.isViewingActiveTurn.value)
+        }
+    }
+
+    @Test
+    fun programmaticShowActiveTurnSurvivesCompletionBetweenPrepareAndShow() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val live = ActiveTurnSnapshot(
+            turnId = 61L,
+            conversationId = 12L,
+            promptText = "Confirm order",
+            pendingQuestion = PendingQuestion("Proceed?", QuestionKind.YES_NO, askedAtMs = 1L),
+            isStreaming = true,
+        )
+        backend.activeTurnFlow.value = live
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.prepareForShow(showActiveTurn = true)
+            assertTrue(controller.uiState.value is OverlayUiState.Streaming)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Turn finishes in the narrow window between onPrepareShow and onShow.
+            backend.activeTurnFlow.value = live.copy(
+                pendingQuestion = null,
+                isStreaming = false,
+                isCompleted = true,
+                streamedMarkdown = "Order placed.",
+            )
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Completed)
+
+            controller.onSessionShown(showActiveTurn = true)
+            advanceUntilIdle()
+            assertEquals("Order placed.", (controller.uiState.value as OverlayUiState.Completed).answerMarkdown)
+            assertEquals(0, speech.startListeningCalls)
+            assertTrue(controller.isViewingActiveTurn.value)
+        }
+    }
+
+    @Test
+    fun programmaticShowFlagsMatchOnlyRequestedTurnKind() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 71L,
+                conversationId = 13L,
+                promptText = "Done",
+                streamedMarkdown = "Answer",
+                isStreaming = false,
+                isCompleted = true,
+            )
+            controller.onSessionShown(showActiveTurn = true, showCompletedTurn = false)
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            controller.onSessionHidden()
+            backend.activeTurnFlow.value = ActiveTurnSnapshot(
+                turnId = 72L,
+                conversationId = 14L,
+                promptText = "Still running",
+                isStreaming = true,
+            )
+            controller.onSessionShown(showActiveTurn = false, showCompletedTurn = true)
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
+            assertFalse(controller.isViewingActiveTurn.value)
+        }
+    }
+
+    @Test
+    fun isViewingActiveTurnTracksPickerCancelAndFollowUpTransitions() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        val speech = FakeSpeechController()
+        val background = ActiveTurnSnapshot(
+            turnId = 81L,
+            conversationId = 20L,
+            promptText = "Background job",
+            isStreaming = true,
+        )
+        backend.activeTurnFlow.value = background
+        backend.cachedConversations[8L] = LoadedTurns(
+            turns = listOf(sampleTurn(id = 82L, conversationId = 8L, request = "Old", answer = "Done")),
+        )
+        val pickedCompleted = PickerConversation(
+            conversationId = 8L,
+            latestTurnId = 82L,
+            title = "Old",
+            subtitle = "Done",
+            ageOrElapsed = "5m",
+            status = TurnStatus.COMPLETED,
+            isActive = false,
+        )
+        val pickedRunning = PickerConversation(
+            conversationId = 20L,
+            latestTurnId = 81L,
+            title = "Background job",
+            subtitle = "Working",
+            ageOrElapsed = "10s",
+            status = TurnStatus.RUNNING,
+            isActive = true,
+        )
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown()
+            advanceUntilIdle()
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Picking a completed thread stays detached from the background running turn.
+            controller.onSelectPickedConversation(pickedCompleted)
+            assertFalse(controller.isViewingActiveTurn.value)
+            backend.activeTurnFlow.value = background.copy(streamedMarkdown = "Background progress")
+            advanceUntilIdle()
+            assertEquals(82L, (controller.uiState.value as OverlayUiState.Completed).turnId)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Picking a running thread attaches and marks the active turn as viewed until hidden.
+            controller.onSelectPickedConversation(pickedRunning)
+            assertTrue(controller.isViewingActiveTurn.value)
+            controller.onSessionHidden()
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Cancelling a viewed live turn transitions to Editing and clears isViewingActiveTurn.
+            backend.activeTurnFlow.value = background
+            controller.onSessionShown(showActiveTurn = true)
+            advanceUntilIdle()
+            assertTrue(controller.isViewingActiveTurn.value)
+            backend.activeTurnFlow.value = background.copy(isStreaming = false, failReason = FailReason.CANCELLED)
+            advanceUntilIdle()
+            assertTrue(controller.uiState.value is OverlayUiState.Editing)
+            assertFalse(controller.isViewingActiveTurn.value)
+
+            // Starting follow-up voice from a viewed completed turn clears isViewingActiveTurn until sent.
+            backend.activeTurnFlow.value = background.copy(isStreaming = false, isCompleted = true, streamedMarkdown = "All set")
+            controller.onSessionHidden()
+            controller.onSessionShown(showCompletedTurn = true)
+            advanceUntilIdle()
+            assertTrue(controller.isViewingActiveTurn.value)
+
+            controller.onStartFollowUpVoice(81L, 20L)
+            advanceUntilIdle()
+            assertFalse(controller.isViewingActiveTurn.value)
+            speech.emit(SpeechEvent.FinalResult("Thanks, one more thing"))
+            advanceUntilIdle()
+            assertTrue(controller.isViewingActiveTurn.value)
         }
     }
 
@@ -932,6 +1197,7 @@ class AssistantOverlayControllerTest {
                 isStreaming = false,
                 isCompleted = true,
             )
+            controller.onSessionShown(showCompletedTurn = true)
             advanceUntilIdle()
             assertTrue(controller.uiState.value is OverlayUiState.Completed)
 
@@ -1309,6 +1575,7 @@ class AssistantOverlayControllerTest {
         withController(this, backend, FakeSpeechController(), hasPermission = true) { controller ->
             controller.onSessionShown()
             advanceUntilIdle()
+            controller.onSubmitTyped("trains")
             val live = ActiveTurnSnapshot(turnId = 42L, conversationId = 7L, promptText = "trains", widgets = widgets)
             backend.activeTurnFlow.value = live
             advanceUntilIdle()
@@ -1405,7 +1672,9 @@ class AssistantOverlayControllerTest {
 
             controller.onSessionHidden()
             assertEquals(1, backend.clearActiveTurnCalls)
-            assertTrue(controller.uiState.value is OverlayUiState.Streaming)
+            assertTrue(backend.activeTurnFlow.value?.isLive == true)
+            assertFalse(controller.isViewingActiveTurn.value)
+            assertTrue(controller.uiState.value is OverlayUiState.Listening)
         }
     }
 
@@ -1597,6 +1866,7 @@ class AssistantOverlayControllerTest {
                 isStreaming = false,
                 isCompleted = true,
             )
+            controller.onSessionShown(showCompletedTurn = true)
             advanceUntilIdle()
             val card = Card.of(plan.view)!!
             inputs.set(CardKey(5L, "plan"), card, card.children.single() as CardNode.Control, InputValue.Tick(true))

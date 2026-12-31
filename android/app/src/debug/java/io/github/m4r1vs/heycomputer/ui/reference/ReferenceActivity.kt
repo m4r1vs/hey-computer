@@ -179,8 +179,8 @@ class OverlayReferenceActivity : ComponentActivity() {
         )
         demoSpeech = speech
         demoController = controller
-        controller.prepareForShow()
-        controller.onSessionShown()
+        controller.prepareForShow(showActiveTurn = isAsking)
+        controller.onSessionShown(showActiveTurn = isAsking)
 
         setContent {
             val state by controller.uiState.collectAsStateWithLifecycle()
