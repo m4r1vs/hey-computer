@@ -176,16 +176,15 @@ describe('connections.ts (integrations action mapping)', () => {
     expect(shouldShowGuideButton(guidedObsidian)).toBe(false);
   });
 
-  it('offers to add the watchlist to Stremio, with the guide next to it', () => {
+  it('offers to add the watchlist to Stremio', () => {
     const missing = makeItem({
       id: 'stremio',
       action_kind: 'stremio_install',
       state: 'warn',
-      guide: SAMPLE_GUIDE,
     });
     expect(resolveConnectionAction(missing)).toEqual({ kind: 'stremio_install' });
     expect(actionButtonLabel(missing)).toBe('Add to Stremio');
-    expect(shouldShowGuideButton(missing)).toBe(true);
+    expect(shouldShowGuideButton(missing)).toBe(false);
     expect(stremioInstallLink('https://watchlist.example/token/manifest.json')).toBe(
       'stremio://watchlist.example/token/manifest.json'
     );

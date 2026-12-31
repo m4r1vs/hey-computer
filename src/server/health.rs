@@ -1848,7 +1848,8 @@ async fn probe_stremio(svc: &DaemonServices, now_ms: i64) -> Option<IntegrationS
     }
     let outcome = run_bounded_status_cmd_code(status_cmd).await;
     let (state, summary) = classify_stremio_status_cmd(outcome);
-    let guide = configured_guide(&svc.config, IntegrationId::Stremio);
+    let guide = configured_guide(&svc.config, IntegrationId::Stremio)
+        .filter(|_| stremio_needs_guide(outcome));
     let can_install = !svc
         .config
         .server
@@ -2439,6 +2440,11 @@ fn classify_obsidian_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState,
 }
 
 const STREMIO_NOT_INSTALLED: StatusCmdOutcome = StatusCmdOutcome::Exited(4);
+
+/// The guide renews the key of the account, which helps with nothing else.
+fn stremio_needs_guide(outcome: StatusCmdOutcome) -> bool {
+    outcome == StatusCmdOutcome::Exited(2)
+}
 
 fn classify_stremio_status_cmd(outcome: StatusCmdOutcome) -> (IntegrationState, &'static str) {
     match outcome {
@@ -3274,18 +3280,28 @@ mod tests {
 
     #[test]
     fn stremio_status_cmd_exit_codes() {
-        for (outcome, state) in [
-            (StatusCmdOutcome::Exited(0), IntegrationState::Ok),
-            (StatusCmdOutcome::Exited(2), IntegrationState::AuthRequired),
-            (StatusCmdOutcome::Exited(3), IntegrationState::Warn),
-            (StatusCmdOutcome::Exited(4), IntegrationState::Warn),
-            (StatusCmdOutcome::Exited(1), IntegrationState::Offline),
+        for (outcome, state, guide) in [
+            (StatusCmdOutcome::Exited(0), IntegrationState::Ok, false),
+            (
+                StatusCmdOutcome::Exited(2),
+                IntegrationState::AuthRequired,
+                true,
+            ),
+            (StatusCmdOutcome::Exited(3), IntegrationState::Warn, false),
+            (StatusCmdOutcome::Exited(4), IntegrationState::Warn, false),
+            (
+                StatusCmdOutcome::Exited(1),
+                IntegrationState::Offline,
+                false,
+            ),
             (
                 StatusCmdOutcome::TimedOutOrFailed,
                 IntegrationState::Offline,
+                false,
             ),
         ] {
             assert_eq!(classify_stremio_status_cmd(outcome).0, state);
+            assert_eq!(stremio_needs_guide(outcome), guide);
         }
     }
 

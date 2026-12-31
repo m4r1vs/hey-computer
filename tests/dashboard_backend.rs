@@ -3241,7 +3241,23 @@ async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
 
         cfg.server.integrations.obsidian_status_cmd = vec![obsidian_script.display().to_string()];
         let stremio_script = dir.join("mock-stremio-status.sh");
-        write_executable_script(&stremio_script, "#!/bin/sh\nexit 4\n");
+        let stremio_code_file = dir.join("stremio-exit-code.txt");
+        std::fs::write(&stremio_code_file, "4\n").unwrap();
+        write_executable_script(
+            &stremio_script,
+            &format!(
+                "#!/bin/sh\nexit \"$(cat '{}')\"\n",
+                stremio_code_file.display()
+            ),
+        );
+        cfg.server.integrations.guides.insert(
+            "stremio".to_string(),
+            hey_computer::config::IntegrationGuideConfig {
+                title: "Renew the key".to_string(),
+                summary: String::new(),
+                steps: Vec::new(),
+            },
+        );
         cfg.server.integrations.stremio_status_cmd = vec![stremio_script.display().to_string()];
         let stremio_url_file = dir.join("stremio-url.txt");
         std::fs::write(
@@ -3418,6 +3434,7 @@ async fn vpn_gitlab_socket_helper_obsidian_exit_codes_and_refresh_rate_floor() {
     let stremio = listed.iter().find(|i| i["id"] == "stremio").unwrap();
     assert_eq!(stremio["state"], "warn");
     assert_eq!(stremio["action_kind"], "stremio_install");
+    assert!(stremio.get("guide").is_none_or(|guide| guide.is_null()));
     assert!(!health.to_string().contains("STREMIO_ADDRESS_CANARY_31"));
 
     // Its address is only in the answer to the click, and only an add-on's address gets there.
