@@ -506,7 +506,6 @@ fn render_turn_card(
                 .wrap(true)
                 .wrap_mode(pango::WrapMode::WordChar)
                 .selectable(true)
-                .focusable(false)
                 .build(),
         );
         card.append(&prompt_box);

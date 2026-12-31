@@ -1347,6 +1347,11 @@ struct ViewerController {
 }
 
 fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
+    // A label that gets the focus would otherwise select all of its text: on
+    // opening a view, after a re-render, and with Tab.
+    if let Some(settings) = gtk4::Settings::default() {
+        settings.set_gtk_label_select_on_focus(false);
+    }
     let glass = state.cli.snapshot.is_none();
     let initial_dark = resolve_is_dark(state.cli.force_theme, state.initial_system_dark);
     let initial_mode = match state.initial_view {
@@ -1728,9 +1733,19 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     }
 
     window.present();
+    controller.drop_label_focus();
 }
 
 impl ViewerController {
+    /// GTK gives the focus to the first label of a view, which then shows a
+    /// caret in its text.
+    fn drop_label_focus(&self) {
+        let focus = gtk4::prelude::GtkWindowExt::focus(&self.window);
+        if focus.is_some_and(|w| w.is::<gtk4::Label>()) {
+            gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
+        }
+    }
+
     fn apply_theme_css(&self) {
         let dark = self.ui.borrow().dark_mode;
         let glass = self.ui.borrow().glass_mode;
@@ -2167,6 +2182,7 @@ impl ViewerController {
     }
 
     fn render_current_view(self: &Rc<Self>) {
+        self.drop_label_focus();
         self.remarkable_buttons.borrow_mut().clear();
         let callbacks = self.build_view_callbacks();
         let pal_guard = self.current_palette.borrow();
