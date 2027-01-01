@@ -74,6 +74,15 @@ pub struct ViewerTurn {
     pub hidden: bool,
 }
 
+impl ViewerTurn {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "running" | "queued" | "needs_attention" | "waiting_coding"
+        )
+    }
+}
+
 fn default_turn_status() -> String {
     "completed".to_string()
 }

@@ -183,7 +183,6 @@ pub fn send_queue_prompt_with_transport(
     conversation_id: u64,
     profile: Option<String>,
     project: Option<String>,
-    interrupt: bool,
     deliver: impl FnOnce(Result<u64>) + 'static,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -193,7 +192,6 @@ pub fn send_queue_prompt_with_transport(
         conversation_id,
         profile,
         project,
-        interrupt,
         move |res| {
             let _ = tx.send(res);
         },

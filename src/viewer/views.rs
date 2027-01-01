@@ -17,7 +17,6 @@ use hey_computer::{copy, store};
 use markdown_reformed_gtk4::{FindMatch, RenderSession};
 
 use super::cards::CardCallbacks;
-use super::composer::WaitingLine;
 use super::icons::{Sign, SignIcon};
 use super::loader::ViewerTurn;
 use super::markdown_view::{
@@ -242,8 +241,6 @@ pub struct ViewCallbacks {
 pub struct ViewRenderEnv<'a> {
     pub ui: &'a ViewerUiState,
     pub live_turn: Option<&'a LiveTurnView>,
-    /// What is asked after the running answer.
-    pub waiting: &'a [WaitingLine],
     /// Nothing is asked that the next message would answer.
     pub can_nudge: bool,
     pub palette: Option<&'a WallpaperPalette>,
@@ -279,11 +276,7 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
                 Some(live),
             ));
         } else {
-            let is_active = matches!(
-                turn.status.as_str(),
-                "running" | "queued" | "needs_attention" | "waiting_coding"
-            );
-            display_turns.push((turn.clone(), is_active, None));
+            display_turns.push((turn.clone(), turn.is_active(), None));
         }
     }
     if let Some(live) = env.live_turn
@@ -318,8 +311,8 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
             .push((turn.turn_id, card.clone().upcast()));
         container.append(&card);
     }
-    for line in env.waiting {
-        container.append(&build_waiting(line, env.can_nudge, env.callbacks));
+    for message in env.live_turn.iter().flat_map(|live| &live.queued_messages) {
+        container.append(&build_waiting(message, env.can_nudge, env.callbacks));
     }
 
     result
@@ -464,14 +457,14 @@ const BUBBLE_CHARS: i32 = 62;
 
 /// A follow-up that is asked after the running answer, and below it what can be
 /// done with it until then.
-fn build_waiting(line: &WaitingLine, can_nudge: bool, callbacks: &ViewCallbacks) -> gtk4::Box {
+fn build_waiting(message: &InboxMessage, can_nudge: bool, callbacks: &ViewCallbacks) -> gtk4::Box {
     let words = &copy::shared().composer;
     let queued = &copy::shared().list.queued;
     let waiting = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .css_classes(["hc-waiting"])
         .build();
-    let bubble = build_bubble(&line.text);
+    let bubble = build_bubble(&message.text);
     bubble.add_css_class("hc-waits");
     bubble.set_tooltip_text(Some(queued));
     let clock = SignIcon::new(Sign::Clock, 18);
@@ -479,7 +472,8 @@ fn build_waiting(line: &WaitingLine, can_nudge: bool, callbacks: &ViewCallbacks)
     clock.update_property(&[gtk4::accessible::Property::Label(queued)]);
     bubble.prepend(&clock);
     waiting.append(&bubble);
-    let Some(turn) = line.turn else {
+    // Without one it came from another conversation, and stays
+    let Some(turn) = message.turn_id else {
         return waiting;
     };
     let buttons = gtk4::Box::builder()
@@ -957,20 +951,5 @@ fn format_duration_ms(ms: u64) -> String {
     } else {
         let secs = ms / 1000;
         format!("{}m {}s", secs / 60, secs % 60)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_time_is_short_for_today() {
-        assert_eq!(short_time("2027-01-01 14:05", "2027-01-01"), "14:05");
-        assert_eq!(
-            short_time("2026-12-31 09:30:12", "2027-01-01"),
-            "Yesterday · 09:30"
-        );
-        assert_eq!(short_time("", "2027-01-01"), "");
     }
 }

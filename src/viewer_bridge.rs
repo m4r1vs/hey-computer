@@ -1958,15 +1958,8 @@ async fn handle_queue_prompt(
         .effective_transport()
         .ok_or_else(|| anyhow::anyhow!("no daemon transport configured"))?;
     let norm_profile = stream::normalize_ask_profile(profile.as_deref());
-    let turn_id = stream::queue_prompt_async(
-        &transport,
-        prompt,
-        conversation_id,
-        norm_profile,
-        None,
-        false,
-    )
-    .await?;
+    let turn_id =
+        stream::queue_prompt_async(&transport, prompt, conversation_id, norm_profile, None).await?;
     Ok(json!({ "queued": true, "turnId": turn_id }))
 }
 

@@ -998,15 +998,14 @@ pub fn send_turn_seen(transport: Transport, turn_id: u64) {
     }
 }
 
-/// Async helper to send a prompt to an active conversation via `transport`. It waits there for its
-/// turn, or with `interrupt` ends the running one.
+/// Async helper to send a prompt to an active conversation via `transport`, where it waits for its
+/// turn.
 pub async fn queue_prompt_async(
     transport: &Transport,
     prompt: String,
     conversation_id: u64,
     profile: Option<String>,
     project: Option<String>,
-    interrupt: bool,
 ) -> Result<u64> {
     let origin = if transport.is_direct_remote() {
         Some(transport::build_origin_context(
@@ -1025,7 +1024,7 @@ pub async fn queue_prompt_async(
         attachments: Vec::new(),
         source: InputSource::Typed,
         reply_to: Some(conversation_id),
-        interrupt,
+        interrupt: false,
         thread_hop: 0,
         stream: false,
         distill: false,
@@ -1048,7 +1047,6 @@ pub fn send_queue_prompt_with_callback(
     conversation_id: u64,
     profile: Option<String>,
     project: Option<String>,
-    interrupt: bool,
     on_done: impl FnOnce(Result<u64>) + Send + 'static,
 ) {
     let rt = match viewer_runtime() {
@@ -1059,15 +1057,7 @@ pub fn send_queue_prompt_with_callback(
         }
     };
     rt.spawn(async move {
-        let res = queue_prompt_async(
-            &transport,
-            prompt,
-            conversation_id,
-            profile,
-            project,
-            interrupt,
-        )
-        .await;
+        let res = queue_prompt_async(&transport, prompt, conversation_id, profile, project).await;
         on_done(res);
     });
 }
