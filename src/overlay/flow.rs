@@ -1016,7 +1016,7 @@ impl Flow {
         self.at.set(At::Thinking);
         self.began.set(Instant::now());
         self.step.replace(copy::shared().turn.thinking.clone());
-        self.answer.begin();
+        self.answer.begin(earlier.is_some());
         self.field.hint.set_text("");
         if text_seen.is_empty() {
             self.stage.forget_request();
@@ -1274,11 +1274,12 @@ impl Flow {
         });
     }
 
-    /// The work ends, and the words are in the field again, to be changed.
+    /// The work ends with all that waits behind it, and the words are in the field again, to be
+    /// changed.
     fn stop(self: &Rc<Self>) {
-        if let Some(turn) = self.answer.turn() {
+        if let Some(id) = self.answer.runs() {
             self.with_transport(move |transport| {
-                stream::send_cancel_thread_with_transport(transport, turn, |said| {
+                stream::send_cancel_thread_with_transport(transport, id, |said| {
                     if let Err(error) = said {
                         tracing::warn!("the answer was not stopped: {error:#}");
                     }
@@ -1292,6 +1293,7 @@ impl Flow {
             self.leave_turn();
             self.answer.stay();
             self.settle();
+            self.draw();
             self.field.bar.set_state(State::Stopped);
             return;
         }
@@ -1414,9 +1416,11 @@ impl Flow {
             return;
         }
         if self.answer.has_text() {
+            self.at.set(At::Reading);
             self.leave_turn();
             self.answer.stay();
             self.settle();
+            self.draw();
             self.field.bar.set_state(State::Stopped);
         } else {
             self.fail(&words.turn.failed, message, true);
@@ -1612,7 +1616,7 @@ impl Flow {
         self.at.set(At::Thinking);
         self.began.set(Instant::now());
         self.step.replace(copy::shared().turn.thinking.clone());
-        self.answer.begin();
+        self.answer.begin(true);
         self.stage.forget_request();
         self.stage.close_sheet();
         self.settle();

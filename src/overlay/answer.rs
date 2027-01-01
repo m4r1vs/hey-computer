@@ -55,6 +55,8 @@ pub struct Answer {
     vault: Option<PathBuf>,
     /// The last turn that was shown, which the next question goes on with.
     turn: Cell<Option<u64>>,
+    /// Its conversation, as soon as something has said which it is.
+    within: Cell<Option<u64>>,
 }
 
 impl Answer {
@@ -132,6 +134,7 @@ impl Answer {
             assets: assets.to_path_buf(),
             vault,
             turn: Cell::new(None),
+            within: Cell::new(None),
         }
     }
 
@@ -144,13 +147,16 @@ impl Answer {
     /// Nothing was asked.
     pub fn clear(&self) {
         self.turn.set(None);
-        self.begin();
+        self.begin(false);
         self.live.take();
         clear_box(&self.column);
     }
 
     /// A new question. The last answer goes, and the turn that it was stays known.
-    pub fn begin(&self) {
+    pub fn begin(&self, goes_on: bool) {
+        if !goes_on {
+            self.within.set(None);
+        }
         self.notes.borrow_mut().clear();
         self.cards.borrow_mut().clear();
         let mut ui = self.ui.borrow_mut();
@@ -175,6 +181,11 @@ impl Answer {
 
     pub fn turn(&self) -> Option<u64> {
         self.turn.get()
+    }
+
+    /// What runs, to stop it: with the number of the conversation also what waits in it ends.
+    pub fn runs(&self) -> Option<u64> {
+        self.within.get().or(self.turn.get())
     }
 
     pub fn is_working(&self) -> bool {
@@ -300,6 +311,7 @@ impl Answer {
                 ..
             } => {
                 live.conversation_id = Some(*conversation_id);
+                self.within.set(Some(*conversation_id));
                 live.status = "needs_attention".to_string();
                 live.pending_question = Some(question.clone());
             }
@@ -307,7 +319,11 @@ impl Answer {
                 live.status = "running".to_string();
                 live.pending_question = None;
             }
-            StreamUiEvent::InboxQueued { message, .. } => {
+            StreamUiEvent::InboxQueued {
+                message,
+                conversation_id,
+            } => {
+                self.within.set(Some(*conversation_id));
                 live.queued_messages.push(message.clone());
             }
             StreamUiEvent::InboxRemoved { turn_id, .. } => {
@@ -372,6 +388,7 @@ impl Answer {
             activated_day_plan_dates,
         });
         self.turn.set(Some(*id));
+        self.within.set(Some(*conversation_id));
         self.ui.borrow_mut().thread.turns.push(turn);
     }
 
