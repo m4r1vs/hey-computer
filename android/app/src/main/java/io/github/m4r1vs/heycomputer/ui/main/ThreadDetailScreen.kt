@@ -98,7 +98,6 @@ import io.github.m4r1vs.heycomputer.ui.card.rememberPhotos
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
-import io.github.m4r1vs.heycomputer.ui.components.MetaPill
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
@@ -224,6 +223,19 @@ internal fun ThreadDetailScreen(
         repository.attachToConversation(conversationId)
     }
 
+    /** The list shows how the last turn of a conversation ended. A failed one is not among those that are loaded. */
+    suspend fun loadUnanswered() {
+        val feed = repository.cachedHistoryFeed.value ?: repository.fetchHistoryFeed().getOrNull()
+        val last = feed?.items?.firstOrNull { it.conversationId == conversationId }
+        val turnId = last?.takeIf { it.status != TurnStatus.COMPLETED }?.id
+            // It is too old for the list, and has nothing else in it.
+            ?: conversationId.takeIf { loaded.shown.isEmpty() }
+            ?: return
+        // It may have failed just now, and is still shown as it was when it ran.
+        if (loaded.shown.any { it.id == turnId } || repository.activeTurn.value?.turnId == turnId) return
+        repository.fetchTurn(turnId).getOrNull()?.let { loaded = loaded.withUnanswered(it) }
+    }
+
     fun loadConversation() {
         isLoading = true
         loadError = null
@@ -232,6 +244,7 @@ internal fun ThreadDetailScreen(
             repository.fetchConversation(conversationId, limit = limit.coerceAtLeast(LoadedTurns.PAGE_SIZE))
                 .onSuccess { fetched ->
                     loaded = loaded.withNewest(fetched)
+                    loadUnanswered()
                     followUnfinishedTurn()
                     // Opened from a notification. The id is that of the thread's first turn.
                     if (title == null) {
@@ -811,6 +824,12 @@ private fun TurnItem(
             UserPromptBubble(text = turn.request)
         }
 
+        // Not of one that a nudge cut short: what comes next says so.
+        val problem = turn.errorMessage?.takeIf { it.isNotBlank() }
+        if (turn.status == TurnStatus.FAILED || turn.status == TurnStatus.CANCELLED && turn.failReason != null) {
+            HowItEnded(isStopped = turn.status == TurnStatus.CANCELLED)
+        }
+
         Steps(notes = turn.statusNotes)
 
         if (turn.answer.isNotBlank() || turn.widgets.isNotEmpty()) {
@@ -823,18 +842,22 @@ private fun TurnItem(
                 modifier = Modifier.fillMaxWidth(),
                 selectable = true,
             )
-        } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
-            MetaPill(text = "${turn.status.label}…")
         }
 
-        val errText = turn.errorMessage?.takeIf { it.isNotBlank() }
-            ?: SharedCopy.shared.turn.failed.takeIf { !turn.failReason.isNullOrBlank() }
-        if (errText != null) {
-            StatusBanner(text = errText, isError = true)
-        }
+        if (problem != null && turn.status != TurnStatus.CANCELLED) StatusBanner(text = problem, isError = true)
 
         if (!hasNoText(turn.answer)) AnswerFooter(answer = turn.answer, onCopy = onCopy)
     }
+}
+
+@Composable
+private fun HowItEnded(isStopped: Boolean, modifier: Modifier = Modifier) {
+    Text(
+        text = with(SharedCopy.shared.turn) { if (isStopped) cancelled else failed },
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier,
+    )
 }
 
 /** What the turn did and asked. */
@@ -914,12 +937,8 @@ private fun ActiveTurnItem(
 
         // Without a reason only the view of it ended, which the banner says.
         if (!snapshot.isStreaming && snapshot.failReason != null) {
-            Text(
-                text = with(SharedCopy.shared.turn) {
-                    if (snapshot.failReason == FailReason.CANCELLED) cancelled else failed
-                },
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            HowItEnded(
+                isStopped = snapshot.failReason == FailReason.CANCELLED,
                 modifier = Modifier.padding(bottom = 12.dp),
             )
         }

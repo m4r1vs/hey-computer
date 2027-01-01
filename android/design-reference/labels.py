@@ -10,7 +10,7 @@ O, R = "AssistantOverlayRoot", "StreamingCard"
 I, B, W, E, Q = "Composer", "ComposerButton", "ThinkingWave", "EdgeMorph", "TurnSteps"
 M = "AssistantMarkdown"
 
-# Gone, and not to be used again: C3 C5 to C20 C25 T6 to T9 T14 to T19 T21 to T30 A4 to A14 A17 to A19 A21 A22 A29 A30 A31.
+# Gone, and not to be used again: C3 C5 to C20 C25 T6 to T9 T14 to T19 T21 to T30 T36 A4 to A14 A17 to A19 A21 A22 A29 A30 A31.
 ELEMENTS = {
     # Shared by several screens.
     "X1": ("Error banner", f"{S}:StatusBanner", "bodySmall on errorContainer, padding 12, medium corners",
@@ -83,7 +83,6 @@ ELEMENTS = {
     "T33": ("Older turns: loading", f"{T}:OlderTurns", "LoadingIndicator, row of 48 dp", lambda t: t.progress()),
     "T34": ("Older turns: button", f"{T}:OlderTurns", "text button, after loading failed", lambda t: t("Load older messages").up()),
     "T35": ("Stopped title", f"{T}:ActiveTurnItem", "labelLarge, primary", lambda t: t.first("Stopped", "Could not answer")),
-    "T36": ("Waiting text", f"{T}:TurnItem", "bodySmall", lambda t: t("Queued…")),
     "T37": ("Open Setup button", f"{T}:ActiveTurnItem", "tonal button", lambda t: t("Open Setup").up()),
     "T38": ("Question", f"{D}:QuestionContent", "needsYouContainer; the question in Reforma 1969", lambda t: t.first("Shall I*", "Which address*")),
     "T39": ("Yes / No buttons", f"{D}:YesOrNo", "Yes is filled and about twice as wide", lambda t: t("Yes").button().to(t("No").button())),
@@ -238,7 +237,7 @@ VIEWS = [
         ("thread-question", "Asks yes or no", "", "T38 T39 X7"),
         ("thread-question-open", "Asks for a text", "", "T38 X7"),
         ("thread-question-draft", "Writing the answer", "", "T38 X12"),
-        ("thread-failed", "Failed, and one waiting", "", "X1 T36"),
+        ("thread-failed", "Failed", "", "T35 X1"),
         ("thread-stopped", "Live view ended", "", "T10 X1"),
         ("thread-revoked", "Phone revoked", "", "T35 X1 T37"),
         ("thread-dictation", "Dictating", "", "X9 X8"),

@@ -205,7 +205,7 @@ internal fun HomeScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Settings",
+                            text = "Setup",
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                         )

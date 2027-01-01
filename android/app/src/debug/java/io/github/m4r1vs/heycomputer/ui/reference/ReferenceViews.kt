@@ -133,7 +133,7 @@ internal class ReferenceBackend(
 
     override fun cachedConversation(conversationId: Long): LoadedTurns? =
         if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
-            LoadedTurns(turns, hasMore = false)
+            LoadedTurns(turns.filter { it.status == TurnStatus.COMPLETED }, hasMore = false)
         } else {
             null
         }
@@ -154,7 +154,11 @@ internal class ReferenceBackend(
         if (thread == Loading.NEVER || before != null && thread == Loading.OLDER_NEVER) awaitCancellation()
         if (thread == Loading.FAILS || before != null) return failure()
         return Result.success(
-            LoadedTurns(turns, hasMore = thread == Loading.OLDER_NEVER || thread == Loading.OLDER_FAILS),
+            LoadedTurns(
+                // As the server does it.
+                turns.filter { it.status == TurnStatus.COMPLETED },
+                hasMore = thread == Loading.OLDER_NEVER || thread == Loading.OLDER_FAILS,
+            ),
         )
     }
 
@@ -386,6 +390,16 @@ private val ACTIVE = listOf(
     ),
     activeThread(203L, TurnStatus.QUEUED, "Back up the photos", elapsedSecs = 3L),
 )
+
+private val FAILED_LAST = historyItem(
+    id = THREAD + 1,
+    title = "When does the next train to the office leave?",
+    turnCount = 2L,
+    minutesAgo = 12,
+    request = PROMPT,
+    answer = "",
+    error = "Computer did not answer within 10 minutes.",
+).copy(conversationId = THREAD)
 
 internal fun historyItem(
     id: Long,
@@ -629,8 +643,8 @@ internal fun mainViews(): Map<String, MainReference> {
                         "",
                         TurnStatus.FAILED,
                         error = "Computer did not answer within 10 minutes.",
-                    ) +
-                    turn(THREAD + 2, "Try again, please", "", TurnStatus.QUEUED),
+                    ),
+                history = listOf(FAILED_LAST),
             ),
         ),
         "thread-dictation" to thread(
