@@ -156,15 +156,6 @@ impl FaceView {
             });
         });
     }
-
-    /// Time passes only in [`FaceView::step`] from now on.
-    pub fn by_hand(&self) {
-        pulse::by_hand(self);
-    }
-
-    pub fn step(&self, seconds: f64) {
-        pulse::step(self, seconds);
-    }
 }
 
 /// Whether the desktop wants no motion.

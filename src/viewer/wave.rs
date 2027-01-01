@@ -253,15 +253,6 @@ impl WaveBar {
             });
         });
     }
-
-    /// Time passes only in [`WaveBar::pass`] from now on.
-    pub fn by_hand(&self) {
-        pulse::by_hand(self);
-    }
-
-    pub fn pass(&self, seconds: f64) {
-        pulse::step(self, seconds);
-    }
 }
 
 mod pushed {

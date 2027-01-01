@@ -16,7 +16,6 @@ pub mod cards;
 pub mod composer;
 pub mod external_editor;
 pub mod face;
-pub mod gallery;
 pub mod icons;
 pub mod instance;
 pub mod keys;

@@ -28,8 +28,6 @@ pub struct Pulse {
     planned: Cell<f64>,
     timer: RefCell<Option<glib::SourceId>>,
     frames: RefCell<Option<gtk4::TickCallbackId>>,
-    /// Somebody steps the time by hand.
-    by_hand: Cell<bool>,
 }
 
 /// Catches up with the time that has passed, lets `change` happen, and plans
@@ -66,20 +64,9 @@ pub fn stop<W: Lives>(widget: &W) {
     }
 }
 
-/// From now on time passes only in [`step`], for pictures that can be repeated.
-pub fn by_hand<W: Lives>(widget: &W) {
-    widget.pulse().by_hand.set(true);
-    stop(widget);
-}
-
-pub fn step<W: Lives>(widget: &W, seconds: f64) {
-    widget.live(seconds);
-    widget.queue_draw();
-}
-
 fn catch_up<W: Lives>(widget: &W, now: i64) {
     let pulse = widget.pulse();
-    if pulse.by_hand.get() || !widget.is_mapped() {
+    if !widget.is_mapped() {
         return;
     }
     let passed = (now - pulse.last.get()) as f64 / 1e6;
@@ -93,7 +80,7 @@ fn catch_up<W: Lives>(widget: &W, now: i64) {
 fn plan<W: Lives>(widget: &W) {
     widget.queue_draw();
     let pulse = widget.pulse();
-    if pulse.by_hand.get() || !widget.is_mapped() {
+    if !widget.is_mapped() {
         return;
     }
     if let Some(timer) = pulse.timer.take() {
