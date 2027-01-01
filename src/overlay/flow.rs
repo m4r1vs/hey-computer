@@ -1482,17 +1482,7 @@ impl Flow {
             on_open_url: Rc::clone(&open),
             on_host_action: {
                 let flow = flow();
-                Rc::new(move |turn_id, widget_id, rev, control, _, values| {
-                    let action_id = uuid::Uuid::new_v4().simple().to_string();
-                    flow.press_card(CardPress {
-                        turn_id,
-                        widget_id,
-                        rev,
-                        control,
-                        values,
-                        action_id,
-                    });
-                })
+                Rc::new(move |press| flow.press_card(press))
             },
             on_local_change: Rc::new(|| {}),
             on_day_selected: Rc::new(|_| {}),
@@ -1575,6 +1565,8 @@ impl Flow {
         if let Some(state) = &state {
             state.borrow_mut().pending = true;
         }
+        // The button that was used is drawn anew, and GTK would give its focus to a label
+        self.field.text.grab_focus();
         self.draw();
         let (flow, round) = (Rc::clone(self), self.round.get());
         self.with_transport(move |transport| {

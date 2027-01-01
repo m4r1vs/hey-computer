@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::protocol::WidgetSpec;
+use crate::viewer_core::generate_random_hex_token;
 use crate::viewer_core::palette::load_wallpaper_palette;
-use crate::widget::tree::{Action, Card, CardState, Cover, Icon, Node, Scene, Token, Tone, Values};
+use crate::viewer_core::stream::CardPress;
+use crate::widget::tree::{Action, Card, CardState, Cover, Icon, Node, Scene, Token, Tone};
 use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -22,7 +24,6 @@ use gtk4::prelude::*;
 use super::state::CardRuntimeState;
 use super::theme::{DesktopTheme, app_roles};
 
-pub type HostActionCallback = Rc<dyn Fn(u64, String, String, String, bool, Values)>;
 pub type DaySelectedCallback = Rc<dyn Fn(Option<(String, String)>)>;
 pub type TextureCallback = Box<dyn FnOnce(Option<gdk::Texture>)>;
 pub type StoredPictureLoader = Rc<dyn Fn(u64, String, String, TextureCallback)>;
@@ -34,8 +35,7 @@ pub struct CardCallbacks {
     pub on_prompt: Rc<dyn Fn(String)>,
     pub on_compose: Rc<dyn Fn(String, Option<String>)>,
     pub on_open_url: Rc<dyn Fn(String)>,
-    /// `(turn_id, widget_id, control_name, action_id, sends, values)`
-    pub on_host_action: HostActionCallback,
+    pub on_host_action: Rc<dyn Fn(CardPress)>,
     /// Called whenever local unsent card input values change (to refresh composer `changesChip`).
     pub on_local_change: Rc<dyn Fn()>,
     /// Called when an `Hours` day row is selected (`Some((turn_key, widget_id))`) or reset (`None`).
@@ -200,17 +200,17 @@ impl CardEnv {
                     (self.callbacks.on_open_url)(url.clone());
                 }
             }
-            Action::Host { id, sends } => {
+            Action::Host { .. } => {
                 if let Some(turn_id) = self.turn_id {
                     let values = self.state.borrow().values.clone();
-                    (self.callbacks.on_host_action)(
+                    (self.callbacks.on_host_action)(CardPress {
                         turn_id,
-                        self.widget_id.clone(),
-                        control_name.to_string(),
-                        id.clone(),
-                        *sends,
+                        widget_id: self.widget_id.clone(),
+                        rev: self.widget_rev.clone(),
+                        control: control_name.to_string(),
                         values,
-                    );
+                        action_id: generate_random_hex_token(8),
+                    });
                 }
             }
             Action::Unknown => {}

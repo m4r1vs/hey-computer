@@ -56,12 +56,10 @@ use crate::store;
 use crate::viewer_core::speaker::Speaker;
 use crate::viewer_core::voice::Place;
 use crate::viewer_core::{
-    build_available_profiles, format_window_title, generate_random_hex_token,
-    query_history_feed_with_live_status_transport, resolve_assets_dir,
-    resolve_live_prompt_visibility, safe_join_asset, thread_run_state_as_str,
+    build_available_profiles, format_window_title, query_history_feed_with_live_status_transport,
+    resolve_assets_dir, resolve_live_prompt_visibility, safe_join_asset, thread_run_state_as_str,
 };
 use crate::widget::static_html::render_card_static_html;
-use crate::widget::tree::Values;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use gtk4::{gdk, gio, glib, graphene, prelude::*};
@@ -1804,9 +1802,7 @@ impl ViewerController {
             },
             on_host_action: {
                 let c = Rc::clone(&c);
-                Rc::new(move |turn_id, widget_id, rev, control, sends, values| {
-                    c.handle_card_host_action(turn_id, widget_id, rev, control, sends, values);
-                })
+                Rc::new(move |press| c.handle_card_host_action(press))
             },
             on_local_change: {
                 let c = Rc::clone(&c);
@@ -3851,36 +3847,22 @@ impl ViewerController {
         }
     }
 
-    fn handle_card_host_action(
-        self: &Rc<Self>,
-        turn_id: u64,
-        widget_id: String,
-        rev: String,
-        control: String,
-        _sends: bool,
-        values: Values,
-    ) {
+    fn handle_card_host_action(self: &Rc<Self>, press: CardPress) {
         let Some(transport) = self.state.effective_transport() else {
             let app = &copy::shared().brand.app;
             self.toasts
                 .show(&format!("{app} is not running."), ToastKind::Error);
             return;
         };
-        let key = (turn_id.to_string(), widget_id.clone());
+        let turn_id = press.turn_id;
+        let key = (turn_id.to_string(), press.widget_id.clone());
         if let Some(st) = self.live_card_states.borrow().get(&key) {
             st.borrow_mut().pending = true;
         }
+        // The button that was used is drawn anew, and GTK would give its focus to a label
+        gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
         self.render_current_view();
 
-        let action_id = generate_random_hex_token(8);
-        let press = CardPress {
-            turn_id,
-            widget_id,
-            rev,
-            control,
-            values,
-            action_id,
-        };
         let c = Rc::clone(self);
         stream::send_card_action(transport, press, move |reply| {
             if let Some(st) = c.live_card_states.borrow().get(&key) {
