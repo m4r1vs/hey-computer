@@ -3573,6 +3573,7 @@ impl ViewerController {
                 } else {
                     InputSource::Typed
                 },
+                attachments: Vec::new(),
             },
             move |ev| deliver_stream_event(seq, ev),
         );
