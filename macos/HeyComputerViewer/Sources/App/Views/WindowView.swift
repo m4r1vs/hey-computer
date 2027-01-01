@@ -55,8 +55,6 @@ public struct WindowView: View {
     private var hasComposer: Bool { appState.hasThread && !appState.showsList }
     private var bottomInset: CGFloat { hasComposer ? max(120, composerHeight.whole + 34) : 48 }
 
-    private var hasExportableContent: Bool { !appState.showsList }
-
     private var exportDocumentTitle: String {
         [appState.standaloneMarkdown?.title, appState.activeThread?.title].compactMap(\.self).first { !$0.isEmpty }
             ?? appState.copy.brand.app
@@ -78,16 +76,14 @@ public struct WindowView: View {
             )
         }
         .sheet(isPresented: $appState.shortcutsSheetVisible) {
-            ShortcutsSheetView(copy: appState.copy, accentColor: accentColor) {
+            ShortcutsSheetView(copy: appState.copy) {
                 appState.shortcutsSheetVisible = false
             }
         }
         .sheet(isPresented: $appState.exportSheetVisible) {
             ExportSheetView(
-                documentTitle: exportDocumentTitle,
-                hasExportableContent: hasExportableContent,
+                title: exportDocumentTitle,
                 copy: appState.copy,
-                accentColor: accentColor,
                 onSelectFormat: { format in
                     appState.exportSheetVisible = false
                     Task { await performExport(format: format) }
@@ -246,6 +242,10 @@ public struct WindowView: View {
     private var moreMenu: some View {
         Menu {
             if !appState.showsList {
+                if appState.isStreaming {
+                    Button(appState.copy.composer.stop) { Task { await appState.cancelActiveStream() } }
+                    Divider()
+                }
                 Button(appState.copy.action.find) { openFindBar() }
                 if appState.hasThread {
                     Button(appState.copy.turn.copyAnswer) { appState.copyLatestAnswer(plain: false) }

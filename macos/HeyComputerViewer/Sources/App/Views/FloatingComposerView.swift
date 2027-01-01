@@ -378,7 +378,8 @@ public struct FloatingComposerView: View {
 
     /// What the one button does now.
     private var action: ComposerAction {
-        if appState.isAwaitingAnswer, appState.attachments.isEmpty { return .answer }
+        // To stop is in the menu then.
+        if appState.isAwaitingAnswer, appState.attachments.isEmpty { return hasText ? .answer : .send }
         guard appState.isStreaming else { return .send }
         return hasSomethingToSend ? .queue : .stop
     }

@@ -96,16 +96,15 @@ final class WindowGallery: XCTestCase {
                 let accent = ThemeManager(paletteFile: file).accent
                 let sheets = VStack(spacing: 24) {
                     HStack(alignment: .top, spacing: 24) {
-                        ExportSheetView(
-                            documentTitle: "The ferry", hasExportableContent: true, copy: .shared, accentColor: accent, onSelectFormat: { _ in }, onClose: {}
-                        )
+                        ExportSheetView(title: "The ferry", copy: .shared, onSelectFormat: { _ in }, onClose: {})
                         SnippetConfirmSheet(
                             request: SnippetConfirmState(code: "true", lang: "sh", preview: "true"), copy: .shared, accentColor: accent,
                             onConfirm: {}, onCancel: {}
                         )
                     }
-                    ShortcutsSheetView(copy: .shared, accentColor: accent) {}
+                    ShortcutsSheetView(copy: .shared) {}
                 }
+                .themeColor(accent)
                 let question = PendingQuestion(question: "Which one do you want to take?", options: ["The early one, at seven from the north quay", "The one at nine", "None"])
                 let lights = try Self.card("expand/hue_rooms"), every = try Self.card("authored/every_element")
                 let cards = HStack(alignment: .top, spacing: 24) {
