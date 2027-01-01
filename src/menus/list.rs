@@ -18,7 +18,6 @@ use super::daemon::Failure;
 use super::shell::{FromShell, Icon, Pick, Row, Sender, Shell, State, View};
 use super::text;
 use super::tools::Tools;
-use super::{End, Page, open};
 
 pub type Answer<T> = Result<T, Failure>;
 
@@ -31,12 +30,6 @@ pub enum News<T, X> {
         done: Answer<String>,
     },
     Extra(X),
-}
-
-pub enum Next {
-    Stay,
-    Back,
-    Open(Page),
 }
 
 pub trait List: Send + Sized {
@@ -53,7 +46,7 @@ pub trait List: Send + Sized {
     /// The page that an action opens about a row: `more` has its actions, whose ids are for
     /// [`Self::act`]. `None` if there is no such page, or the row is gone.
     fn submenu(&self, row: &str, page: &str) -> Option<(View, Vec<Row>)>;
-    fn act(&mut self, row: &str, action: &str) -> Next;
+    fn act(&mut self, row: &str, action: &str);
 
     /// Something typed on a page about a row that is none of its rows.
     fn typed(&mut self, _row: &str, _text: &str) {}
@@ -116,6 +109,11 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
     /// Starts `hey-computer ARGS` and closes the window, see [`Tools::open`].
     pub fn open(&self, args: &[&str]) {
         self.tools.open(&self.window, args);
+    }
+
+    /// Opens the field of the overlay and closes the window.
+    pub fn ask_computer(&self, args: &[&str]) {
+        self.tools.ask_computer(&self.window, args);
     }
 
     /// Copies a text and closes the window, see [`Tools::copy`].
@@ -290,7 +288,7 @@ fn news<L: List>(menu: &mut L, news: News<L::Found, L::Extra>) {
     }
 }
 
-fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
+fn pick<L: List>(menu: &mut L, pick: Pick) {
     let board = menu.board();
     // From a page that was left meanwhile
     if board
@@ -298,7 +296,7 @@ fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
         .as_ref()
         .is_none_or(|(view, _)| view.id != pick.view)
     {
-        return Next::Stay;
+        return;
     }
     let (row, action) = match board.about.clone() {
         Some((about, _)) if pick.id.is_empty() => {
@@ -306,71 +304,43 @@ fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
                 menu.typed(&about, pick.query.trim());
                 draw(menu, None);
             }
-            return Next::Stay;
+            return;
         }
         Some((about, _)) => (about, pick.id),
         None => (pick.id, pick.action),
     };
     if row.is_empty() || menu.board().acting.contains_key(&row) {
-        return Next::Stay;
+        return;
     }
     if menu.submenu(&row, &action).is_some() {
         menu.board().about = Some((row, action));
         draw(menu, None);
-        return Next::Stay;
+        return;
     }
-    let next = menu.act(&row, &action);
-    if let Next::Stay = next {
-        draw(menu, None);
-    }
-    next
-}
-
-fn back<L: List>(menu: &mut L) -> Next {
-    if let Some((row, _)) = menu.board().about.take() {
-        draw(menu, Some(row));
-        Next::Stay
-    } else {
-        Next::Back
-    }
+    menu.act(&row, &action);
+    draw(menu, None);
 }
 
 /// A menu from its first page to its end.
 pub async fn run<L: List>(
     mut menu: L,
     mut received: mpsc::UnboundedReceiver<News<L::Found, L::Extra>>,
-    tools: &Tools,
     shell: &mut Shell,
-) -> End {
+) {
     load(&mut menu);
     draw(&mut menu, None);
-    loop {
-        let next = tokio::select! {
+    while shell.is_open() {
+        tokio::select! {
             event = shell.next() => match event {
-                None => return End::Closed,
+                None => return,
                 Some(FromShell::Pick(picked)) => pick(&mut menu, picked),
-                Some(FromShell::Back(_)) => back(&mut menu),
-                Some(_) => Next::Stay,
+                Some(FromShell::Back(_)) => match menu.board().about.take() {
+                    Some((row, _)) => draw(&mut menu, Some(row)),
+                    None => return,
+                },
+                Some(_) => {}
             },
-            Some(some) = received.recv() => {
-                news(&mut menu, some);
-                Next::Stay
-            }
-        };
-        match next {
-            Next::Stay => {}
-            Next::Back => return End::Back,
-            Next::Open(page) => {
-                let from = menu.board().shown.take();
-                let from = from.map(|(view, _)| view.id).unwrap_or_default();
-                if let End::Closed = open(page, tools, shell, Some(&from)).await {
-                    return End::Closed;
-                }
-                draw(&mut menu, None);
-            }
-        }
-        if !shell.is_open() {
-            return End::Closed;
+            Some(some) = received.recv() => news(&mut menu, some),
         }
     }
 }

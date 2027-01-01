@@ -128,10 +128,14 @@ binary at build time, so an unknown key fails the build. The options are describ
 `graphical-session.target` and runs with `NoNewPrivileges`; `mode = "node"` runs the host node
 instead (a systemd user service on Linux, a launchd agent on macOS).
 
-With the module of [wayland-shell](https://github.com/m4r1vs/marius-wayland-shell) next to it, the
-menus of Hey Computer (`hey-computer-menus`: `ask` and `history`) are added to that launcher:
-`wayland-shell menu ask`. The options below `menus` are described in
-[`nix/menus.nix`](nix/menus.nix).
+With the module of [wayland-shell](https://github.com/m4r1vs/marius-wayland-shell) next to it, two
+more parts are there:
+
+- **The overlay** (`hey-computer-overlay`, a service, [`nix/overlay.nix`](nix/overlay.nix)): hold
+  the key of `npu-dictate` and speak, or tap it and type. The answer appears in the same place.
+  `hey-computer-overlay ask --help` lists what a script can give along, such as files.
+- **The conversations** (`hey-computer-menus`, [`nix/menus.nix`](nix/menus.nix)) in that launcher:
+  `wayland-shell menu history`.
 
 ## Central server and host nodes
 

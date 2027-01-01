@@ -556,6 +556,9 @@
   shellModule = enable: {lib, ...}: {
     options.programs.wayland-shell = {
       enable = lib.mkEnableOption "the shell";
+      font = lib.mkOption {default = "'Some Font', sans-serif";};
+      motion = lib.mkOption {default = "standard";};
+      theme = lib.mkOption {default = null;};
       menus = lib.mkOption {
         default = {};
         type = lib.types.attrsOf (lib.types.submodule {
@@ -575,22 +578,16 @@
     };
     config.programs.wayland-shell.enable = enable;
   };
-  menuNames = ["ask" "history"];
   menusWithoutShell = evaluate {menus.enable = true;};
   menusShellOff = evaluateWith (shellModule false) {};
   menusDefault = evaluateWith (shellModule true) {};
-  menusSome = evaluateWith (shellModule true) {menus.names = ["ask"];};
   menusOff = evaluateWith (shellModule true) {menus.enable = false;};
   menusAll = evaluateWith (shellModule true) {
     menus = {
-      poses = {
-        default = ./menus.nix;
-        sleepy = ./menus.nix;
-      };
       wake = ["/bin/true" "bar"];
-      hyprctl = "/bin/hyprctl";
       extraSettings.greeting = "hi";
     };
+    overlay.hyprctl = "/bin/hyprctl";
   };
   menusOf = config: config.programs.wayland-shell.menus;
 
@@ -991,21 +988,16 @@
   "no menu may be registered while the shell or menus.enable is off";
   assert lib.assertMsg (
     menusDefault.programs.hey-computer.menus.enable
-    && lib.attrNames (menusOf menusDefault) == lib.naturalSort menuNames
-    && (menusOf menusDefault).ask.view.icon == {name = "ask";}
-    && lib.attrNames (menusOf menusSome) == ["ask"]
+    && lib.attrNames (menusOf menusDefault) == ["history"]
+    && (menusOf menusDefault).history.env == ["HEY_COMPUTER_SOCKET"]
   )
-  "with the shell, both menus must be registered, or those that menus.names has";
+  "with the shell, the conversations must be registered, without the whole environment of a caller";
   assert lib.assertMsg (
-    lib.length (lib.attrNames (menusOf menusAll))
-    == 2
-    && lib.length (menusOf menusAll).ask.env == 11
-    && lib.all (name: lib.hasPrefix "HEY_COMPUTER_" name && !(lib.hasInfix "*" name)) (menusOf menusAll).ask.env
-    && lib.all (name: (menusOf menusAll).${name}.env == ["HEY_COMPUTER_SOCKET"]) (lib.remove "ask" menuNames)
-    && lib.all (name: lib.elemAt (menusOf menusAll).${name}.run 1 == name) menuNames
-    && lib.all (name: (menusOf menusAll).${name}.view.id == name) menuNames
+    menusDefault.systemd.user.services ? hey-computer-overlay
+    && !(menusShellOff.systemd.user.services ? hey-computer-overlay)
+    && !(menusWithoutShell.systemd.user.services ? hey-computer-overlay)
   )
-  "every menu must be registered under its name, and ask with its eleven variables by name";
+  "the overlay must run where the shell does, and only there";
   # Darwin mode = "node" launchd assertions
   assert lib.assertMsg (failedAssertionsOf darwinNode == [])
   "Darwin mode = node must pass all assertions";
@@ -1183,17 +1175,16 @@ in
       command -v pdftotext > /dev/null || { echo "pdftotext is not on the browser agent's PATH" >&2; exit 1; }
       test -f "${package}/share/hey-computer/skills/browser/SKILL.md" || { echo "missing bundled browser skill" >&2; exit 1; }
 
-      # A menu starts as it is registered, with its settings, and ends with its window.
-      settings=${lib.elemAt (menusOf menusAll).history.run 3}
-      ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .greeting == "hi" and .tmux == null
-        and .hyprctl == "/bin/hyprctl" and .wake == ["/bin/true", "bar"] and (.poses.sleepy | startswith("/nix/store/"))
+      # The menu starts as it is registered, with its settings, and ends with its window.
+      settings=${lib.elemAt (menusOf menusAll).history.run 2}
+      ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .greeting == "hi" and .wake == ["/bin/true", "bar"]
         and (.scope | last == "--")' "$settings" > /dev/null
       test -x "$(${pkgs.jq}/bin/jq -r '.scope[0]' "$settings")"
       $hc --config "$(${pkgs.jq}/bin/jq -r .config "$settings")" debug config > /dev/null
-      # `opens MENU VIEW ARGV…`
+      # `opens VIEW ARGV…`
       opens() {
-        local name=$1 view=$2
-        shift 2
+        local view=$1
+        shift
         test "$1" = "${package}/bin/hey-computer-menus"
         # What is written after `closed` is thrown away, so that waits for the page.
         : > "$TMPDIR/menu"
@@ -1207,19 +1198,20 @@ in
         # The window has the registered view until this one, so they have to be the same.
         ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" | ${pkgs.jq}/bin/jq -e --argjson registered "$view" \
           '.view as $first | $registered | to_entries | all(.value == $first[.key])' > /dev/null || {
-          echo "the view that nix/menus.nix registers for $name is not the first one of the program:" >&2
+          echo "the view that nix/menus.nix registers is not the first one of the program:" >&2
           ${pkgs.coreutils}/bin/head -1 "$TMPDIR/menu" >&2
           exit 1
         }
         # Nobody listens, which is fine, but its configuration must be
         refuse ${pkgs.gnugrep}/bin/grep -q 'reading\|parsing' "$TMPDIR/menu"
       }
-      ${lib.concatMapStrings (name: let
-          menu = (menusOf menusAll).${name};
-        in ''
-          opens ${lib.escapeShellArgs ([name (builtins.toJSON menu.view)] ++ menu.run)}
-        '')
-        menuNames}
+      opens ${lib.escapeShellArgs ([(builtins.toJSON (menusOf menusAll).history.view)] ++ (menusOf menusAll).history.run)}
+
+      # The overlay needs a compositor, so only what it is given
+      overlay=(${toString menusAll.systemd.user.services.hey-computer-overlay.Service.ExecStart})
+      test "''${overlay[0]}" = "${package}/bin/hey-computer-overlay" -a -x "''${overlay[0]}" -a "''${overlay[1]}" = --settings
+      ${pkgs.jq}/bin/jq -e '.tmux == null and .hyprctl == "/bin/hyprctl" and (.scope | last == "--")' "''${overlay[2]}" > /dev/null
+      $hc --config "$(${pkgs.jq}/bin/jq -r .config "''${overlay[2]}")" debug config > /dev/null
 
       # Host Node (Linux + Darwin TOML) configs and Linux systemd unit.
       $hc --config ${linuxNodeConfig} debug config > /dev/null

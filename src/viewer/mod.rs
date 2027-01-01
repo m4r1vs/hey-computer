@@ -26,6 +26,7 @@ pub mod nav;
 pub mod overlays;
 pub mod paint;
 pub mod palette;
+pub mod pictures;
 pub mod pulse;
 pub mod shape;
 pub mod state;
@@ -3636,6 +3637,7 @@ impl ViewerController {
                 } else {
                     InputSource::Typed
                 },
+                attachments: Vec::new(),
             },
             move |ev| deliver_stream_event(seq, ev),
         );

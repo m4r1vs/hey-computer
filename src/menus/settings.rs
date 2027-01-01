@@ -20,11 +20,9 @@ pub struct Settings {
     /// Put before every program that outlives the menu, such as `systemd-run --user --scope --`.
     /// Without it a restart of the shell would end them.
     pub scope: Vec<String>,
-    /// Pictures of the field of `ask`, by the name in `HEY_COMPUTER_POSE`. Drawn as they are.
-    pub poses: BTreeMap<String, PathBuf>,
     /// Run after the menu changed something, so that a bar shows it at once.
     pub wake: Vec<String>,
-    /// The context of `ask` comes from these three.
+    /// From these three the overlay knows what a question is about.
     pub hyprctl: Option<PathBuf>,
     pub tmux: Option<PathBuf>,
     pub ya: Option<PathBuf>,
@@ -62,14 +60,12 @@ mod tests {
         let settings: Settings = serde_json::from_str(
             r#"{
                 "config": "/etc/hc.toml", "program": "/bin/hc", "hyprctl": null, "tmux": "/bin/tmux",
-                "poses": {"sleepy": "/pictures/sleepy.png"},
                 "wake": ["/bin/true", "now"], "greeting": {"loud": true}
             }"#,
         )
         .unwrap();
         assert_eq!(settings.program(), Path::new("/bin/hc"));
         assert_eq!(settings.hyprctl, None);
-        assert_eq!(settings.poses.len(), 1);
         assert_eq!(settings.extra["greeting"]["loud"], true);
     }
 }

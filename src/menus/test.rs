@@ -18,12 +18,12 @@ use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 
 use super::daemon::Daemon;
+use super::history;
 use super::settings::Settings;
 use super::shell::{
-    Back, Closed, FromShell, MAX_LINE, Pick, Reason, Row, Shell, State, ToShell, Typed, View,
+    Back, Closed, FromShell, MAX_LINE, Pick, Reason, Row, Shell, State, ToShell, View,
 };
 use super::tools::Tools;
-use super::{End, Page, open};
 use crate::config::Config;
 use crate::lines::{self, Line};
 use crate::protocol::{self, Reply, Request};
@@ -92,7 +92,13 @@ impl Bench {
         let dir = std::env::temp_dir().join(format!("hc-menus-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
-        for program in ["hey-computer", "wake", "notify", "clipboard"] {
+        for program in [
+            "hey-computer",
+            "hey-computer-overlay",
+            "wake",
+            "notify",
+            "clipboard",
+        ] {
             let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/menus/testdata/program.sh");
             std::os::unix::fs::symlink(script, dir.join(program)).unwrap();
         }
@@ -144,20 +150,9 @@ impl Bench {
     }
 
     pub fn tools(&self, daemon: &FakeDaemon) -> Tools {
-        self.tools_with(daemon, self.settings(), vec![], [])
-    }
-
-    pub fn tools_with<const N: usize>(
-        &self,
-        daemon: &FakeDaemon,
-        settings: Settings,
-        args: Vec<String>,
-        variables: [(&str, &str); N],
-    ) -> Tools {
         let config = Arc::new(self.config());
         let daemon = Daemon::at(config.clone(), daemon.transport(), daemon.limit);
-        let variables = variables.map(|(name, value)| (name.to_string(), value.to_string()));
-        Tools::new(settings, config, daemon, args, variables)
+        Tools::new(self.settings(), config, daemon)
     }
 }
 
@@ -233,11 +228,9 @@ impl FakeDaemon {
         self.hangs.store(true, Ordering::Release);
     }
 
-    /// The requests so far, without those for the status.
+    /// The requests so far.
     pub fn asked(&self) -> Vec<Request> {
-        let asked = self.asked.lock().unwrap();
-        let telling = asked.iter().filter(|r| !matches!(r, Request::Status));
-        telling.cloned().collect()
+        self.asked.lock().unwrap().clone()
     }
 
     /// Nobody listens any more.
@@ -292,7 +285,6 @@ fn reply(json: &str) -> Reply {
 /// What the fake daemon says to a request.
 pub fn made_up(request: &Request) -> Reply {
     match request {
-        Request::Status => reply(include_str!("testdata/status.json")),
         Request::Ask { .. } => Reply::Accepted { id: 46 },
         Request::HistoryFeed { .. } => reply(include_str!("testdata/history.json")),
         Request::TurnGet { id: 40 } => reply(include_str!("testdata/turn.json")),
@@ -409,12 +401,11 @@ impl Bench {
     }
 
     /// A window with a menu in it, which ends as in the program.
-    pub fn open(&self, page: Page, tools: &Tools) -> Window {
+    pub fn open(&self, tools: &Tools) -> Window {
         let (mut shell, window) = self.window();
         let tools = tools.clone();
         tokio::spawn(async move {
-            let end = open(page, &tools, &mut shell, None).await;
-            assert_eq!(end, End::Closed, "there is nothing to go back to");
+            history::run(&tools, &mut shell).await;
             shell.close();
             shell.finish().await;
         });
@@ -447,19 +438,6 @@ impl Window {
             query: query.to_string(),
         };
         self.send(FromShell::Pick(event)).await;
-    }
-
-    pub async fn query(&mut self, text: &str) {
-        let view = self.page.view.id.clone();
-        let text = text.to_string();
-        self.send(FromShell::Query(Typed { view, text })).await;
-    }
-
-    pub async fn submit(&mut self, text: &str) {
-        self.page.error = None;
-        let view = self.page.view.id.clone();
-        let text = text.to_string();
-        self.send(FromShell::Submit(Typed { view, text })).await;
     }
 
     /// Backspace in the empty field.
@@ -562,8 +540,7 @@ mod tests {
     #[test]
     fn the_made_up_replies_are_replies() {
         // `include_str!` of each is parsed here, also those that no other test asks for.
-        for request in [Request::Status, Request::TurnGet { id: 40 }] {
-            assert!(!matches!(made_up(&request), Reply::Error { .. }));
-        }
+        let turn = made_up(&Request::TurnGet { id: 40 });
+        assert!(!matches!(turn, Reply::Error { .. }));
     }
 }

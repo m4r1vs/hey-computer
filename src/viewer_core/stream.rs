@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::attachments;
 use crate::protocol::{
-    ActiveThreadSummary, Base64Data, InboxMessage, InputSource, PendingQuestion, Reply, Request,
-    StatusNote, Taken, ThreadRunState, TurnWidget, WidgetActionOutcome, WidgetActionRefusal,
-    WidgetPictureOutcome, WidgetSpec,
+    ActiveThreadSummary, Attachment, AttachmentKind, Base64Data, InboxMessage, InputSource,
+    PendingQuestion, Reply, Request, StatusNote, Taken, ThreadRunState, TurnWidget,
+    WidgetActionOutcome, WidgetActionRefusal, WidgetPictureOutcome, WidgetSpec,
 };
 use crate::transport::{self, Transport, TransportStream};
 use crate::viewer_core::loader::load_activated_day_plan_dates;
@@ -173,6 +174,31 @@ pub struct AskStreamParams {
     pub project: Option<String>,
     /// The daemon speaks no answer that goes to a stream. Who asks for a spoken one reads it aloud.
     pub source: InputSource,
+    /// As [`for_daemon`] made them.
+    pub attachments: Vec<Attachment>,
+}
+
+/// Files and images as the daemon can read them: one on another machine gets what is in them. It reads
+/// all of them, so that a file that is gone or too large is known before anything is sent.
+pub fn for_daemon(
+    files: impl IntoIterator<Item = (AttachmentKind, PathBuf)>,
+    is_remote: bool,
+) -> Result<Vec<Attachment>> {
+    let files = files.into_iter().map(|(kind, path)| {
+        Ok(Attachment {
+            kind,
+            path: attachments::resolve_client_path(&path)?,
+            name: None,
+            data_base64: None,
+            text: None,
+        })
+    });
+    let files = files.collect::<Result<Vec<_>>>()?;
+    if is_remote {
+        return attachments::inline_all(&files);
+    }
+    attachments::load_all(&files)?;
+    Ok(files)
 }
 
 pub struct AttachStreamParams {
@@ -595,7 +621,7 @@ pub fn spawn_ask_stream_with_sink(
             new: params.new_conversation,
             profile: params.profile,
             suppress_token: None,
-            attachments: Vec::new(),
+            attachments: params.attachments,
             source: params.source,
             reply_to: if params.new_conversation {
                 None

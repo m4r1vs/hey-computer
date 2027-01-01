@@ -8,18 +8,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::cli::{Question, submit_ask};
 use crate::config::Config;
 use crate::copy;
-use crate::ipc::{NotRunning, Unanswered};
-use crate::protocol::{FailReason, Reply, Request, Status};
+use crate::ipc::NotRunning;
+use crate::protocol::{FailReason, Reply, Request};
 use crate::store::{HistoryFeed, TurnRecord};
 use crate::transport::Transport;
 
 /// For the answer to a request.
 pub const LIMIT: Duration = Duration::from_secs(5);
-/// Until a question is taken, which may have to load attachments first.
-pub const ASK_LIMIT: Duration = Duration::from_secs(20);
 
 /// Why a request came to nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,35 +147,6 @@ impl Daemon {
         }
     }
 
-    pub async fn status(&self) -> Answer<Status> {
-        match self.request(&Request::Status).await? {
-            Reply::Status(status) => Ok(status),
-            other => Err(unexpected(&other)),
-        }
-    }
-
-    /// Sends a question and returns the number of its turn once the daemon has taken it.
-    /// Without an answer, the daemon may have it all the same.
-    pub(crate) async fn ask(&self, question: Question) -> Answer<u64> {
-        let transport = self.transport()?;
-        let limit = ASK_LIMIT.min(self.limit * 4);
-        let asked = submit_ask(&self.config, &transport, question, limit);
-        // Connecting has no limit of its own.
-        let asked = tokio::time::timeout(limit + Duration::from_secs(1), asked).await;
-        let error = match asked {
-            Err(_) => return Err(Failure::Unsure),
-            Ok(Ok((id, _))) => return Ok(id),
-            Ok(Err(error)) => error,
-        };
-        if error.is::<NotRunning>() {
-            return Err(Failure::NotRunning);
-        }
-        if error.is::<Unanswered>() {
-            return Err(Failure::Unsure);
-        }
-        Err(Failure::said(format!("{error:#}")))
-    }
-
     /// Active threads and the latest conversations, in the order to show them.
     pub(crate) async fn history(&self, limit: usize) -> Answer<HistoryFeed> {
         let request = Request::HistoryFeed {
@@ -250,14 +218,12 @@ fn unexpected(reply: &Reply) -> Failure {
 mod tests {
     use super::super::test::{Bench, FakeDaemon};
     use super::*;
-    use crate::protocol::AgentState;
 
     #[tokio::test]
     async fn failures_are_said_in_plain_words() {
         let bench = Bench::new("daemon-failures");
         let mut fake = FakeDaemon::start(&bench);
         let daemon = bench.tools(&fake).daemon;
-        assert_eq!(daemon.status().await.unwrap().agent, AgentState::Ready);
 
         for (message, failure, words) in [
             (
@@ -277,7 +243,7 @@ mod tests {
             ),
         ] {
             fake.refuse(message);
-            let said = daemon.status().await.unwrap_err();
+            let said = daemon.cancel(41).await.unwrap_err();
             assert_eq!(said, failure);
             assert_eq!(said.to_string(), words);
         }
@@ -289,73 +255,22 @@ mod tests {
                 message: "the keyring is locked".to_string(),
             })
         });
-        let said = daemon.status().await.unwrap_err();
+        let said = daemon.cancel(41).await.unwrap_err();
         assert_eq!(said.to_string(), "Computer is locked");
 
         // Of another version, which answers something else.
         fake.answer(|_| Some(Reply::Accepted { id: 1 }));
-        assert_eq!(daemon.status().await, Err(Failure::Unanswered));
+        assert_eq!(daemon.cancel(41).await, Err(Failure::Unanswered));
 
         fake.limit = Duration::from_millis(50);
         fake.hang();
         let hasty = bench.tools(&fake).daemon;
-        let said = hasty.status().await.unwrap_err();
+        let said = hasty.cancel(41).await.unwrap_err();
         assert_eq!(said.to_string(), "Computer did not answer");
 
         fake.stop();
-        let said = daemon.status().await.unwrap_err();
+        let said = daemon.cancel(41).await.unwrap_err();
         assert_eq!(said.to_string(), "Computer is not running");
-    }
-
-    #[tokio::test]
-    async fn a_question_is_taken_or_the_reason_is_said() {
-        let bench = Bench::new("daemon-ask");
-        let fake = FakeDaemon::start(&bench);
-        let daemon = bench.tools(&fake).daemon;
-        let file = bench.dir().join("note.txt");
-        std::fs::write(&file, "a note").unwrap();
-        let question = || Question {
-            text: "And with rye?".to_string(),
-            files: vec![file.clone()],
-            source: crate::protocol::InputSource::Typed,
-            reply_to: Some(38),
-            ..Question::default()
-        };
-        assert_eq!(daemon.ask(question()).await, Ok(46));
-        let asked = fake.asked();
-        let [
-            Request::Ask {
-                text,
-                attachments,
-                reply_to: Some(38),
-                wait: false,
-                depth: 0,
-                ..
-            },
-        ] = asked.as_slice()
-        else {
-            panic!("{asked:?}");
-        };
-        assert_eq!(text, "And with rye?");
-        assert_eq!(attachments[0].path, file);
-
-        fake.refuse("too many threads queued (limit 3)");
-        assert_eq!(
-            daemon.ask(question()).await.unwrap_err().to_string(),
-            "too many threads queued (limit 3)"
-        );
-        fake.refuse(crate::node::NOT_CONNECTED);
-        assert_eq!(daemon.ask(question()).await, Err(Failure::Offline));
-        let long = Question {
-            text: "x".repeat(crate::protocol::MAX_PROMPT_TEXT_BYTES),
-            ..Question::default()
-        };
-        let asked = fake.asked().len();
-        let said = daemon.ask(long).await.unwrap_err().to_string();
-        assert!(said.contains("more than"), "{said}");
-        assert_eq!(fake.asked().len(), asked, "it is not even sent");
-        fake.stop();
-        assert_eq!(daemon.ask(question()).await, Err(Failure::NotRunning));
     }
 
     #[tokio::test]

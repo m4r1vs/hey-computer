@@ -63,7 +63,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -72,7 +72,6 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::attachments;
 use crate::config::Config;
 use crate::ipc;
 use crate::present::Limits;
@@ -80,10 +79,10 @@ use crate::present::speakable::{Part, speakable};
 use crate::protocol::{Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote};
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn, render_markdown};
 use crate::store;
-use crate::transport::{self, Transport};
+use crate::transport::Transport;
 use crate::viewer_core::actions::{self, SnippetOutcome, ViewerResumeState};
 use crate::viewer_core::loader::{self, ViewerThread};
-use crate::viewer_core::segments::{self, AnswerRenderer};
+use crate::viewer_core::segments;
 use crate::viewer_core::stream::{
     self, AskStreamParams, AttachStreamParams, CardActionReply, CardPress, StreamUiEvent,
 };
@@ -97,8 +96,6 @@ use crate::viewer_core::{
 const MAX_BRIDGE_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum Markdown file size read by `render_markdown_file` / `export_answer` (4 MiB).
 const MAX_MARKDOWN_FILE_BYTES: usize = 4 * 1024 * 1024;
-/// Minimum interval between consecutive Markdown renders during attachment streaming (~20 Hz).
-const STREAM_RENDER_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Run the stdio NDJSON viewer bridge until stdin reaches EOF.
 pub async fn run(
@@ -994,40 +991,22 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
 
     let on_event = make_stream_event_sink(Arc::clone(&state), ctx);
 
-    let abort_opt = if resolved_attachments.is_empty() {
-        stream::spawn_ask_stream_with_sink(
-            AskStreamParams {
-                socket: socket_path,
-                transport: Some(eff_transport),
-                state_dir: state.cfg.state_dir.clone(),
-                prompt: args.prompt,
-                profile: profile.clone(),
-                reply_to: effective_reply_to,
-                interrupt: args.interrupt,
-                new_conversation,
-                project: None,
-                source: args.source,
-            },
-            on_event,
-        )
-    } else {
-        let cfg_clone = state.effective_config();
-        let state_dir = state.cfg.state_dir.clone();
-        let handle = tokio::spawn(run_ask_stream_with_attachments(
-            eff_transport,
-            cfg_clone,
-            state_dir,
-            args.prompt,
-            profile.clone(),
-            effective_reply_to,
-            args.interrupt,
+    let abort_opt = stream::spawn_ask_stream_with_sink(
+        AskStreamParams {
+            socket: socket_path,
+            transport: Some(eff_transport),
+            state_dir: state.cfg.state_dir.clone(),
+            prompt: args.prompt,
+            profile: profile.clone(),
+            reply_to: effective_reply_to,
+            interrupt: args.interrupt,
             new_conversation,
-            resolved_attachments,
-            args.source,
-            on_event,
-        ));
-        Some(handle.abort_handle())
-    };
+            project: None,
+            source: args.source,
+            attachments: resolved_attachments,
+        },
+        on_event,
+    );
 
     if let Some(abort) = abort_opt {
         state.register_stream(stream_id, abort);
@@ -1056,295 +1035,15 @@ fn resolve_bridge_attachments(
     raw_items: Vec<BridgeAttachmentInput>,
     is_remote: bool,
 ) -> Result<Vec<Attachment>> {
-    let mut specs = Vec::with_capacity(raw_items.len());
-    for item in raw_items {
+    let files = raw_items.into_iter().map(|item| {
         let kind = match item.kind.trim().to_ascii_lowercase().as_str() {
             "file" => AttachmentKind::File,
             "image" => AttachmentKind::Image,
             other => bail!("unsupported attachment kind `{other}` (expected `file` or `image`)"),
         };
-        let resolved = attachments::resolve_client_path(&expand_user_path(&item.path))?;
-        specs.push(Attachment {
-            kind,
-            path: resolved,
-            name: None,
-            data_base64: None,
-            text: None,
-        });
-    }
-    if is_remote {
-        attachments::inline_all(&specs)
-    } else {
-        // Validate locally before spawning so missing/oversized files fail fast.
-        let _ = attachments::load_all(&specs)?;
-        Ok(specs)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_ask_stream_with_attachments(
-    transport: Transport,
-    config: Config,
-    state_dir: Option<PathBuf>,
-    prompt: String,
-    profile: Option<String>,
-    reply_to: Option<u64>,
-    interrupt: bool,
-    new_conversation: bool,
-    attachments: Vec<Attachment>,
-    source: InputSource,
-    on_event: Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
-) {
-    let origin = if transport.is_remote() {
-        Some(transport::build_origin_context(&config, None))
-    } else {
-        None
-    };
-    let request = Request::Ask {
-        text: prompt,
-        wait: true,
-        new: new_conversation,
-        profile,
-        suppress_token: None,
-        attachments,
-        source,
-        reply_to: if new_conversation { None } else { reply_to },
-        interrupt,
-        thread_hop: 0,
-        stream: true,
-        distill: false,
-        schedule_id: None,
-        automated: false,
-        project: None,
-        caller: None,
-        caller_cwd: None,
-        depth: 0,
-        orchestrated_session_id: None,
-        origin,
-    };
-
-    let started = Instant::now();
-    let (accepted_id, mut client) = match transport.ask_request(&request).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            on_event(StreamUiEvent::Error {
-                id: None,
-                message: format!("{err:#}"),
-                connection_lost: err.is::<crate::ipc::Unanswered>(),
-            });
-            return;
-        }
-    };
-
-    on_event(StreamUiEvent::Started { id: accepted_id });
-
-    let mut text_buf = String::new();
-    let mut widgets_buf = Vec::new();
-    let mut answer = AnswerRenderer::new();
-    let mut last_render: Option<Instant> = None;
-    let mut pending_delta = String::new();
-    let mut pending_chunk_id = accepted_id;
-    let mut flush_deadline: Option<tokio::time::Instant> = None;
-
-    loop {
-        let reply_opt = match flush_deadline {
-            Some(deadline) => {
-                tokio::select! {
-                    biased;
-                    res = client.next(None) => Some(res),
-                    _ = tokio::time::sleep_until(deadline) => None,
-                }
-            }
-            None => Some(client.next(None).await),
-        };
-
-        let Some(reply_res) = reply_opt else {
-            flush_deadline = None;
-            if !pending_delta.is_empty() {
-                let delta = std::mem::take(&mut pending_delta);
-                let html = answer.render_growing(&text_buf);
-                last_render = Some(Instant::now());
-                on_event(StreamUiEvent::Chunk {
-                    id: pending_chunk_id,
-                    delta,
-                    html,
-                    segments: answer.segments(&widgets_buf),
-                });
-            }
-            continue;
-        };
-
-        match reply_res {
-            Ok(Reply::Progress { id, status, taken }) => {
-                on_event(StreamUiEvent::Progress { id, status, taken });
-            }
-            Ok(Reply::StatusNote { id, note }) => {
-                on_event(StreamUiEvent::StatusNote { id, note });
-            }
-            Ok(Reply::Question {
-                id,
-                conversation_id,
-                question,
-            }) => {
-                on_event(StreamUiEvent::Question {
-                    id,
-                    conversation_id,
-                    question,
-                });
-            }
-            Ok(Reply::QuestionCleared {
-                id,
-                conversation_id,
-                answer,
-            }) => {
-                on_event(StreamUiEvent::QuestionCleared {
-                    id,
-                    conversation_id,
-                    answer,
-                });
-            }
-            Ok(Reply::InboxQueued {
-                conversation_id,
-                message,
-            }) => {
-                on_event(StreamUiEvent::InboxQueued {
-                    conversation_id,
-                    message,
-                });
-            }
-            Ok(Reply::InboxRemoved {
-                conversation_id,
-                turn_id,
-            }) => {
-                on_event(StreamUiEvent::InboxRemoved {
-                    conversation_id,
-                    turn_id,
-                });
-            }
-            Ok(Reply::Chunk { id, text }) => {
-                if text.is_empty() {
-                    continue;
-                }
-                text_buf.push_str(&text);
-                pending_delta.push_str(&text);
-                pending_chunk_id = id;
-
-                let should_render_now = match last_render {
-                    None => true,
-                    Some(prev) => prev.elapsed() >= STREAM_RENDER_INTERVAL,
-                };
-                if should_render_now {
-                    flush_deadline = None;
-                    let delta = std::mem::take(&mut pending_delta);
-                    let html = answer.render_growing(&text_buf);
-                    last_render = Some(Instant::now());
-                    on_event(StreamUiEvent::Chunk {
-                        id,
-                        delta,
-                        html,
-                        segments: answer.segments(&widgets_buf),
-                    });
-                } else if flush_deadline.is_none() {
-                    let elapsed = last_render.map_or(Duration::ZERO, |t| t.elapsed());
-                    let wait = STREAM_RENDER_INTERVAL.saturating_sub(elapsed);
-                    flush_deadline = Some(tokio::time::Instant::now() + wait);
-                }
-            }
-            Ok(Reply::Widget { id, widget }) => {
-                widgets_buf.push(widget.clone());
-                on_event(StreamUiEvent::Widget {
-                    id,
-                    widget,
-                    widgets: widgets_buf.clone(),
-                    segments: answer.segments(&widgets_buf),
-                });
-            }
-            Ok(Reply::Reset { id }) => {
-                text_buf.clear();
-                pending_delta.clear();
-                widgets_buf.clear();
-                answer.clear();
-                last_render = None;
-                flush_deadline = None;
-                on_event(StreamUiEvent::Reset { id });
-            }
-            Ok(Reply::Answer {
-                id,
-                text,
-                denied,
-                widgets,
-                conversation_id,
-                profile,
-                project_slug,
-                status_notes,
-                ..
-            }) => {
-                let final_md = if text.is_empty() && !text_buf.is_empty() {
-                    text_buf
-                } else {
-                    text
-                };
-                let final_widgets = if widgets.is_empty() && !widgets_buf.is_empty() {
-                    widgets_buf
-                } else {
-                    widgets
-                };
-                let final_html = answer.render(&final_md);
-                let activated_day_plan_dates =
-                    loader::load_activated_day_plan_dates(state_dir.as_deref());
-                on_event(StreamUiEvent::Done {
-                    id,
-                    conversation_id: conversation_id.unwrap_or(id),
-                    markdown: final_md,
-                    html: final_html,
-                    segments: answer.segments(&final_widgets),
-                    widgets: final_widgets,
-                    denied,
-                    profile,
-                    project_slug,
-                    status_notes,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    activated_day_plan_dates,
-                });
-                break;
-            }
-            Ok(Reply::Failed {
-                id,
-                reason,
-                message,
-            }) => {
-                let msg = if message.trim().is_empty() {
-                    reason.headline().to_string()
-                } else {
-                    format!("{}: {message}", reason.headline())
-                };
-                on_event(StreamUiEvent::Error {
-                    id: Some(id),
-                    message: msg,
-                    connection_lost: false,
-                });
-                break;
-            }
-            // As in `stream::drive_stream_loop`: this is not the end of the turn.
-            Ok(Reply::Error { message }) => {
-                on_event(StreamUiEvent::Error {
-                    id: Some(accepted_id),
-                    message,
-                    connection_lost: true,
-                });
-                break;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                on_event(StreamUiEvent::Error {
-                    id: Some(accepted_id),
-                    message: format!("{err:#}"),
-                    connection_lost: true,
-                });
-                break;
-            }
-        }
-    }
+        Ok((kind, expand_user_path(&item.path)))
+    });
+    stream::for_daemon(files.collect::<Result<Vec<_>>>()?, is_remote)
 }
 
 async fn handle_attach(state: Arc<BridgeState>, conversation_id: u64) -> Result<Value> {

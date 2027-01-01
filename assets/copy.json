@@ -201,18 +201,9 @@
       "aboutItems": "Ask Computer about {n} selected items…",
       "reply": "Reply to #{id}…",
       "nudge": "Nudge #{id}…",
-      "commands": "/deep · /fast · /carbon · /new · /speak",
-      "commandsReply": "/nudge · /deep · /fast · /carbon",
-      "locked": "Locked",
-      "starting": "Starting…",
-      "active": "{n} active",
-      "spoken": "Spoken answers on",
-      "overview": "Overview",
-      "sending": "Sending…",
       "tooMany": "More than {n} attachments",
       "tooLarge": "The attachments are larger than {n} MiB in all",
-      "noConversation": "There is no conversation “{id}”",
-      "speechNotSwitched": "Spoken answers could not be switched"
+      "noConversation": "There is no conversation “{id}”"
     },
     "row": {
       "untitled": "(untitled)",

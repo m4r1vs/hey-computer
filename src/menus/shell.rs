@@ -237,14 +237,6 @@ impl Icon {
             ..Self::default()
         }
     }
-
-    /// A picture, drawn as it is.
-    pub fn picture(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: Some(path.into()),
-            ..Self::default()
-        }
-    }
 }
 
 impl Action {
@@ -264,11 +256,6 @@ impl Action {
 
     pub fn confirm(mut self, question: &str) -> Self {
         self.confirm = Some(question.to_string());
-        self
-    }
-
-    pub fn danger(mut self) -> Self {
-        self.danger = true;
         self
     }
 }
