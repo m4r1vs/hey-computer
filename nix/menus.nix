@@ -17,6 +17,9 @@
   hasShell = options.programs ? wayland-shell;
 
   all = ["ask" "history"];
+  # Once menus too. Still taken, so that a configuration with them is told what to do and not only
+  # that the word is wrong.
+  gone = ["projects" "schedules" "coding"];
 
   copy = lib.importJSON ../assets/copy.json;
 
@@ -85,7 +88,14 @@
       default = null;
       inherit description;
     };
+  removed = name: lib.mkRemovedOptionModule ["programs" "hey-computer" "menus" name];
 in {
+  imports = [
+    (removed "schedules" "There is no menu with the schedules any more: ask Computer, or use `hey-computer schedule`.")
+    (removed "open" "It opened the links of the menu with the projects, which is gone.")
+    (removed "vault" "It was for the notes in the menu with the projects, which is gone.")
+  ];
+
   options.programs.hey-computer.menus = {
     enable = mkOption {
       type = types.bool;
@@ -99,9 +109,9 @@ in {
     };
 
     names = mkOption {
-      type = types.listOf (types.enum all);
+      type = types.listOf (types.enum (all ++ gone));
       default = all;
-      description = "Which menus are registered.";
+      description = "Which menus are registered: `ask` and `history`.";
     };
 
     poses = mkOption {
@@ -142,13 +152,25 @@ in {
     };
   };
 
-  config = lib.optionalAttrs hasShell {
-    programs.wayland-shell.menus = lib.mkIf (hc.enable && cfg.enable) (
-      lib.genAttrs cfg.names (name: {
-        run = ["${hc.package}/bin/hey-computer-menus" name "--settings" "${settings}"];
-        env = variables.${name} or ["HEY_COMPUTER_SOCKET"];
-        view = views.${name};
-      })
-    );
-  };
+  config =
+    {
+      assertions = [
+        {
+          assertion = lib.intersectLists gone cfg.names == [];
+          message = ''
+            programs.hey-computer.menus.names: the menus ${lib.concatStringsSep ", " (lib.intersectLists gone cfg.names)} are gone.
+            There are only "ask" and "history" now: ask Computer about the rest, or use the command line of hey-computer.
+          '';
+        }
+      ];
+    }
+    // lib.optionalAttrs hasShell {
+      programs.wayland-shell.menus = lib.mkIf (hc.enable && cfg.enable) (
+        lib.genAttrs (lib.intersectLists all cfg.names) (name: {
+          run = ["${hc.package}/bin/hey-computer-menus" name "--settings" "${settings}"];
+          env = variables.${name} or ["HEY_COMPUTER_SOCKET"];
+          view = views.${name};
+        })
+      );
+    };
 }
