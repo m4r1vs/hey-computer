@@ -27,7 +27,7 @@ impl Menu {
         let settings = settings.replace("DIR", dir.to_str().unwrap());
         std::fs::write(dir.join("settings.json"), settings).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_hey-computer-menus"))
-            .args(["history", "--settings"])
+            .arg("--settings")
             .arg(dir.join("settings.json"))
             .env("HOME", &dir)
             .env("XDG_RUNTIME_DIR", &dir)

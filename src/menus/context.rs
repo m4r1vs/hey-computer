@@ -716,7 +716,7 @@ pub mod test {
     /// As much of a picture as anybody here looks at.
     pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\nand then some\0";
 
-    /// Below the window with pid 300 of `testdata/ask/clients.json` is a tmux client. It shows the
+    /// Below the window with pid 300 of `testdata/desktop/clients.json` is a tmux client. It shows the
     /// window `@1`, whose second pane has the yazi 312 in it.
     pub fn desktop(bench: &Bench) -> (Settings, Places) {
         let dir = bench.dir();
@@ -740,7 +740,7 @@ pub mod test {
             let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/menus/testdata/program.sh");
             std::os::unix::fs::symlink(script, dir.join(name)).unwrap();
         }
-        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/src/menus/testdata/ask");
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/src/menus/testdata/desktop");
         bench.program("hyprctl", &format!("cat '{data}'/\"$1\".json"));
         bench.program(
             "tmux",
@@ -793,8 +793,8 @@ mod tests {
 
     #[test]
     fn windows_of_the_focused_monitor_count() {
-        let monitors = include_str!("testdata/ask/monitors.json");
-        let clients = include_str!("testdata/ask/clients.json");
+        let monitors = include_str!("testdata/desktop/monitors.json");
+        let clients = include_str!("testdata/desktop/clients.json");
         assert_eq!(windows(monitors, clients).unwrap(), [100, 200, 300]);
         // On the workspace of Hey Computer nobody asks about anything
         let own = monitors.replace("special:notes", OWN_WORKSPACE);

@@ -335,18 +335,9 @@ pub struct MenuAskCopy {
     pub about_items: String,
     pub reply: String,
     pub nudge: String,
-    pub commands: String,
-    pub commands_reply: String,
-    pub locked: String,
-    pub starting: String,
-    pub active: String,
-    pub spoken: String,
-    pub overview: String,
-    pub sending: String,
     pub too_many: String,
     pub too_large: String,
     pub no_conversation: String,
-    pub speech_not_switched: String,
 }
 
 /// What several menus call the same.

@@ -287,8 +287,10 @@
           in ''
             wrapProgram $out/bin/hey-computer \
               --prefix PATH : "${pkgs.lib.makeBinPath (runtimeTools pkgs)}"
+            # pw-play is for the sounds of the overlay
             for program in hey-computer-viewer hey-computer-overlay; do
               wrapProgram $out/bin/$program \
+                --suffix PATH : "${pkgs.lib.makeBinPath [pkgs.pipewire]}" \
                 "''${gappsWrapperArgs[@]}" \
                 --set GDK_PIXBUF_MODULE_FILE "${gdkPixbufCache}" \
                 --set-default HC_VIEWER_ASSETS_DIR "$out/share/hey-computer/assets"

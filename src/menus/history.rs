@@ -1,11 +1,10 @@
 //! The conversations, active ones first.
 
-use super::list::{self, Answer, Board, List, Next, line, offer};
+use super::list::{self, Answer, Board, List, line, offer};
 use super::shell::{Action, Body, Icon, Layout, Other, Row, Shell, State, View};
 use super::subject::Subject;
 use super::text::{ago, clean, fill, trunc};
 use super::tools::Tools;
-use super::{About, End, Page};
 use crate::copy;
 use crate::protocol::QuestionKind;
 use crate::store::{self, HistoryActiveThread, HistoryFeed, HistoryItem, TurnOrigin, TurnStatus};
@@ -16,19 +15,14 @@ const ICON: &str = "conversation";
 /// How many conversations are asked for. Active ones come on top.
 const LIMIT: usize = 60;
 
-pub async fn run(tools: &Tools, shell: &mut Shell, parent: Option<&str>) -> End {
+pub async fn run(tools: &Tools, shell: &mut Shell) {
     let (board, news) = Board::new(tools, shell);
-    let menu = History {
-        board,
-        parent: parent.map(str::to_string),
-        feed: None,
-    };
-    list::run(menu, news, tools, shell).await
+    let menu = History { board, feed: None };
+    list::run(menu, news, shell).await;
 }
 
 struct History {
     board: Board<HistoryFeed, Copied>,
-    parent: Option<String>,
     feed: Option<HistoryFeed>,
 }
 
@@ -361,11 +355,6 @@ impl History {
         Some((list::actions(page, ICON), rows))
     }
 
-    /// `ask` about a conversation, or with nothing given a new one.
-    fn ask(&self, about: About) -> Next {
-        Next::Open(Page::Ask(Some(about)))
-    }
-
     /// The list has only the beginning of a text.
     fn copy_turn(&mut self, row: &str, action: &str, turn: u64, what: What) {
         let daemon = self.board.tools.daemon.clone();
@@ -382,7 +371,7 @@ impl History {
     }
 }
 
-const HOME: &str = "history";
+pub const HOME: &str = "history";
 const NEW: &str = "ask";
 
 impl List for History {
@@ -407,7 +396,6 @@ impl List for History {
     fn page(&self) -> (View, Vec<Row>) {
         let words = copy::shared();
         let view = View {
-            parent: self.parent.clone(),
             icon: Some(Icon::named(ICON)),
             busy: self.feed.is_none() && self.board.loading(),
             ..View::list(HOME, &words.menus.history.placeholder)
@@ -448,23 +436,22 @@ impl List for History {
         self.answer(row, "answer", text);
     }
 
-    fn act(&mut self, row: &str, action: &str) -> Next {
+    fn act(&mut self, row: &str, action: &str) {
         if row == NEW {
-            return self.ask(About::default());
+            return self.board.ask_computer(&[]);
         }
         let Some(talk) = self.find(row) else {
-            return Next::Stay;
+            return;
         };
         let words = &copy::shared().menus.history;
         let (conversation, turn, number) = (talk.conversation(), talk.turn(), talk.number());
-        let about = About {
-            reply_to: Some(match talk {
-                Talk::Active(_) => conversation,
-                Talk::Past(_) => turn,
-            }),
-            context: Some(talk.title()),
-            ..About::default()
+        let title = talk.title();
+        let about = match talk {
+            Talk::Active(_) => conversation,
+            Talk::Past(_) => turn,
         };
+        let about = about.to_string();
+        let reply = [about.as_str(), "--context", &title];
         let turn_id = turn.to_string();
         let view = ["view", "--turn-id", &turn_id, "--focus-composer"];
         match action {
@@ -472,13 +459,10 @@ impl List for History {
             // What the button says, as the apps do it
             "yes" => self.answer(row, action, &copy::shared().turn.yes),
             "no" => self.answer(row, action, &copy::shared().turn.no),
-            "reply" => return self.ask(about),
-            "nudge" => {
-                return self.ask(About {
-                    interrupt: true,
-                    ..about
-                });
-            }
+            "reply" => self.board.ask_computer(&reply),
+            "nudge" => self
+                .board
+                .ask_computer(&[&reply[..], &["--interrupt"]].concat()),
             "cancel" => {
                 let daemon = self.board.tools.daemon.clone();
                 self.board.act(row, action, async move {
@@ -493,7 +477,6 @@ impl List for History {
             "copy-id" => self.board.copy(number, Some(&words.copied_id)),
             _ => self.board.open(&view[..3]),
         }
-        Next::Stay
     }
 
     fn extra(&mut self, copied: Copied) {
@@ -545,7 +528,7 @@ mod tests {
 
     async fn opened(bench: &Bench, daemon: &FakeDaemon) -> (Window, Tools) {
         let tools = bench.tools(daemon);
-        let mut window = bench.open(Page::History, &tools);
+        let mut window = bench.open(&tools);
         window
             .until(|page| !page.rows.is_empty() && !page.view.busy)
             .await;
@@ -561,7 +544,7 @@ mod tests {
         let bench = Bench::new("history-first");
         let daemon = FakeDaemon::start(&bench);
         daemon.hang();
-        let mut window = bench.open(Page::History, &bench.tools(&daemon));
+        let mut window = bench.open(&bench.tools(&daemon));
         let page = window.until(|page| page.view.id == "history").await;
         assert!(page.view.busy && page.rows.is_empty() && page.view.empty.is_none());
         assert_eq!(
@@ -749,7 +732,7 @@ mod tests {
         let bench = Bench::new("history-offline");
         let daemon = FakeDaemon::start(&bench);
         daemon.stop();
-        let mut window = bench.open(Page::History, &bench.tools(&daemon));
+        let mut window = bench.open(&bench.tools(&daemon));
         assert_eq!(window.error().await, "Computer is not running");
         assert!(window.page.rows.is_empty() && !window.page.view.busy);
         assert_eq!(window.page.view.empty, None);
@@ -767,7 +750,7 @@ mod tests {
                 active_threads: vec![],
             })
         });
-        let (mut window, _tools) = opened(&bench, &daemon).await;
+        let (mut window, tools) = opened(&bench, &daemon).await;
         let ask = window.page.row("ask");
         assert_eq!(
             (ask.title.as_str(), ask.hint.as_deref()),
@@ -775,11 +758,9 @@ mod tests {
         );
         assert_eq!(window.page.rows.len(), 1);
         window.pick("ask", "open").await;
-        window.until(|page| page.view.id == "ask").await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("history"));
-        window.back().await;
-        window.until(on("history")).await;
-        window.cancel().await;
+        assert!(window.closed().await);
+        tools.settle().await;
+        assert_eq!(bench.calls("hey-computer-overlay"), ["ask"]);
     }
 
     #[tokio::test]
@@ -815,11 +796,6 @@ mod tests {
         assert_eq!(window.page.view.id, "history");
 
         window.pick("44", "more").await;
-        window.until(on("conversation:44")).await;
-        window.pick("nudge", "open").await;
-        window.until(|page| page.view.id == "ask").await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("conversation:44"));
-        window.back().await;
         window.until(on("conversation:44")).await;
         window.back().await;
         window.until(on("history")).await;
@@ -1018,24 +994,21 @@ mod tests {
     async fn a_reply_knows_its_conversation() {
         let bench = Bench::new("history-about");
         let daemon = FakeDaemon::start(&bench);
-        let tools = bench.tools(&daemon);
-        let (shell, _window) = bench.window();
-        let (board, _news) = Board::new(&tools, &shell);
-        let mut menu = History {
-            board,
-            parent: None,
-            feed: Some(tools.daemon.history(60).await.unwrap()),
-        };
-        let mut about = |row, action| match menu.act(row, action) {
-            Next::Open(Page::Ask(Some(about))) => {
-                (about.reply_to, about.interrupt, about.context.unwrap())
-            }
-            _ => panic!("{action} does not ask"),
-        };
-        let garden = "Plan the garden".to_string();
-        assert_eq!(about("41", "reply"), (Some(41), false, garden.clone()));
-        assert_eq!(about("41", "nudge"), (Some(41), true, garden));
-        let bread = "Bread without yeast".to_string();
-        assert_eq!(about("38", "reply"), (Some(40), false, bread));
+        for (row, action, called) in [
+            ("41", "reply", "ask 41 --context Plan the garden"),
+            (
+                "41",
+                "nudge",
+                "ask 41 --context Plan the garden --interrupt",
+            ),
+            ("38", "reply", "ask 40 --context Bread without yeast"),
+        ] {
+            let (mut window, tools) = opened(&bench, &daemon).await;
+            window.pick(row, action).await;
+            assert!(window.closed().await);
+            tools.settle().await;
+            let calls = bench.calls("hey-computer-overlay");
+            assert_eq!(calls.last().unwrap(), called);
+        }
     }
 }

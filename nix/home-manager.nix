@@ -1171,7 +1171,7 @@
     || nodeCapsConfigured
     || nodeAgentConfigured;
 in {
-  imports = [./menus.nix];
+  imports = [./menus.nix ./overlay.nix];
 
   options.programs.hey-computer = {
     enable = mkEnableOption "Hey Computer, a daemon for Computer that keeps one ACP agent warm";
@@ -2130,6 +2130,15 @@ in {
         '';
       };
 
+      sounds = mkOption {
+        type = types.bool;
+        default = true;
+        description = ''
+          The two short sounds of the overlay, when it listens and when a
+          spoken request was sent. They need none of the other options here.
+        '';
+      };
+
       voiceOnly = mkOption {
         type = types.bool;
         default = true;
@@ -2863,6 +2872,7 @@ in {
         speak = mkIf cfg.speak.enable {
           enabled = mkDefault cfg.speak.defaultOn;
           voice_only = mkDefault cfg.speak.voiceOnly;
+          sounds = mkDefault cfg.speak.sounds;
           media_duck = mkDefault cfg.speak.mediaDuck;
           command = mkIf (speakCommand != []) (mkDefault speakCommand);
           command_en = mkIf (speakCommandEn != []) (mkDefault speakCommandEn);

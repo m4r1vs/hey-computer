@@ -1,12 +1,10 @@
-//! What a menu has at hand besides its window: the settings, the daemon, what its caller gave it,
-//! and other programs.
+//! What a menu has at hand besides its window: the settings, the daemon, and other programs.
 //!
 //! A program that outlives the menu (the app) is started detached, in the
 //! `scope` of the settings, and watched for a moment: one that fails at once says so in the window
 //! if that is still there, else in a notification. For this the process stays a little after its
 //! window, see [`Tools::settle`].
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -16,7 +14,7 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
-use super::daemon::{ASK_LIMIT, Daemon, Failure};
+use super::daemon::{Daemon, Failure, LIMIT};
 use super::settings::Settings;
 use super::shell::Sender;
 use crate::config::{Config, Present};
@@ -24,66 +22,27 @@ use crate::copy;
 use crate::notify::{self, compose};
 use crate::present::{self, Urgency};
 
-/// The only variables that a caller can give to `ask`, together with `HEY_COMPUTER_SOCKET`. The
-/// module names them one by one: with others, such as `HEY_COMPUTER_AGENT_TURN`, asking is refused,
-/// and one is a secret.
-pub const VARIABLES: [&str; 10] = [
-    "HEY_COMPUTER_REPLY_TO",
-    "HEY_COMPUTER_INTERRUPT",
-    "HEY_COMPUTER_ATTACH_FILE",
-    "HEY_COMPUTER_ATTACH_IMAGE",
-    "HEY_COMPUTER_PROMPT_PREFIX",
-    "HEY_COMPUTER_CONTEXT",
-    "HEY_COMPUTER_POSE",
-    "HEY_COMPUTER_DEFAULT_PROMPT",
-    "HEY_COMPUTER_DEFAULT_LABEL",
-    "HEY_COMPUTER_DEFAULT_HINT",
-];
-
 /// How long a program that was started can fail.
 const WATCHED: Duration = Duration::from_secs(2);
-/// How long the process stays after its window, at most. No request takes longer than a question.
-const SETTLE: Duration = Duration::from_secs(ASK_LIMIT.as_secs() + 5);
+/// How long the process stays after its window, at most.
+const SETTLE: Duration = Duration::from_secs(LIMIT.as_secs() + 5);
 
 #[derive(Clone)]
 pub struct Tools {
     pub settings: Arc<Settings>,
     pub config: Arc<Config>,
     pub daemon: Daemon,
-    /// Arguments of the menu.
-    pub args: Arc<Vec<String>>,
-    variables: Arc<BTreeMap<String, String>>,
     jobs: Arc<Mutex<JoinSet<()>>>,
 }
 
 impl Tools {
-    /// `variables` as (name, value), of which only [`VARIABLES`] with a value are kept.
-    pub fn new(
-        settings: Settings,
-        config: Arc<Config>,
-        daemon: Daemon,
-        args: Vec<String>,
-        variables: impl IntoIterator<Item = (String, String)>,
-    ) -> Self {
-        let variables = variables
-            .into_iter()
-            .filter(|(name, value)| VARIABLES.contains(&name.as_str()) && !value.is_empty())
-            .collect();
+    pub fn new(settings: Settings, config: Arc<Config>, daemon: Daemon) -> Self {
         Self {
             settings: Arc::new(settings),
             config,
             daemon,
-            args: Arc::new(args),
-            variables: Arc::new(variables),
             jobs: Arc::default(),
         }
-    }
-
-    /// `HEY_COMPUTER_<name>` of the caller, unless it is empty.
-    pub fn variable(&self, name: &str) -> Option<&str> {
-        self.variables
-            .get(&format!("HEY_COMPUTER_{name}"))
-            .map(String::as_str)
     }
 
     /// Goes on when the window is gone.
@@ -120,6 +79,17 @@ impl Tools {
         self.open_program(window, command, &copy::shared().menus.failure.not_opened);
     }
 
+    /// Runs `hey-computer-overlay ask ARGS`, which is next to `hey-computer`, and closes the window.
+    pub fn ask_computer(&self, window: &Sender, args: &[&str]) {
+        let overlay = self
+            .settings
+            .program()
+            .with_file_name("hey-computer-overlay");
+        let mut command: Vec<OsString> = vec![overlay.into(), "ask".into()];
+        command.extend(args.iter().map(OsString::from));
+        self.open_program(window, command, &copy::shared().menus.failure.not_opened);
+    }
+
     /// The same for any program with its arguments. `failure` is what is said if it fails.
     fn open_program(&self, window: &Sender, command: Vec<OsString>, failure: &str) {
         let started = match self.start(command) {
@@ -147,11 +117,7 @@ impl Tools {
         let dir = crate::ipc::runtime_dir().unwrap_or_else(|_| std::env::temp_dir());
         let (log, stderr) =
             present::unlinked_log_file(&dir, "menu-stderr").map_err(|error| error.to_string())?;
-        let mut start = Command::new(&program);
-        for name in VARIABLES {
-            start.env_remove(name);
-        }
-        let child = start
+        let child = Command::new(&program)
             .args(command)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -265,25 +231,6 @@ impl Started {
 #[cfg(test)]
 mod tests {
     use super::super::test::{Bench, FakeDaemon};
-    use super::*;
-
-    #[tokio::test]
-    async fn only_the_named_variables_reach_a_menu() {
-        let bench = Bench::new("tools-variables");
-        let tools = bench.tools_with(
-            &FakeDaemon::start(&bench),
-            Settings::default(),
-            vec![],
-            [
-                ("HEY_COMPUTER_POSE", "sending"),
-                ("HEY_COMPUTER_CONTEXT", ""),
-                ("HEY_COMPUTER_CALLER_TOKEN", "secret"),
-            ],
-        );
-        assert_eq!(tools.variable("POSE"), Some("sending"));
-        assert_eq!(tools.variable("CONTEXT"), None);
-        assert_eq!(tools.variable("CALLER_TOKEN"), None);
-    }
 
     #[tokio::test]
     async fn a_program_is_started_and_the_window_closes() {

@@ -1,1 +1,0 @@
-{"type":"status","agent":"ready","active_threads":[{"conversation_id":41,"turn_id":43,"status":"needs_attention","title":"Plan the garden","pending_question":{"question":"Raised beds or pots?","kind":"open","asked_at_ms":1798560000000},"elapsed_secs":12.5,"queued_followups":0}],"queued_threads":0,"needs_attention_count":1,"handled":7,"speak":true}

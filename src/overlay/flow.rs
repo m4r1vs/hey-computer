@@ -458,7 +458,9 @@ impl Flow {
         self.speaker.stop();
         self.app.take();
         let news = self.news.clone();
-        std::thread::spawn(move || news.send(News::App(id, instance::hold())));
+        std::thread::spawn(move || {
+            let _ = news.send(News::App(id, instance::hold()));
+        });
         let at = self.at.get();
         if matches!(at, At::Away | At::Leaving) {
             self.show();
