@@ -66,7 +66,10 @@ enum class ComposerAction {
     STOP,
 }
 
-/** Text to send comes first, so that a follow-up can be sent while a turn runs. */
+/**
+ * Text to send comes first, so that a follow-up can be sent while a turn runs. A turn that asks waits to be answered
+ * and not to be stopped, which its card offers.
+ */
 internal fun composerAction(
     isListening: Boolean,
     hasText: Boolean,
@@ -75,7 +78,7 @@ internal fun composerAction(
 ): ComposerAction = when {
     isListening -> ComposerAction.HEARD
     hasText -> sendAs
-    canStop -> ComposerAction.STOP
+    canStop && sendAs != ComposerAction.ANSWER -> ComposerAction.STOP
     else -> ComposerAction.DICTATE
 }
 
@@ -86,8 +89,6 @@ internal fun ComposerButton(
     action: ComposerAction,
     enabled: Boolean,
     label: String,
-    /** Whether it stands still where it would turn. */
-    isStill: Boolean,
     loudness: () -> Float,
     /** The burst of [ComposerAction.HEARD] turned by one of its points. */
     onStopBeat: () -> Unit,
@@ -131,7 +132,7 @@ internal fun ComposerButton(
     val press by animateFloatAsState(if (isPressed) 0.86f else 1f, motion.fastSpatialSpec(), label = "composerPress")
     // It turns while something is going on: a dictation, or a turn that can be cancelled.
     val turn = if (action == ComposerAction.HEARD || action == ComposerAction.STOP) {
-        rememberBeatClock(TURN_MS / BURST_POINTS, isRunning = !isStill) {
+        rememberBeatClock(TURN_MS / BURST_POINTS) {
             if (action == ComposerAction.HEARD) onStopBeat()
         }
     } else {

@@ -56,15 +56,8 @@ class ComposerListening(
     val onBeat: () -> Unit = {},
 )
 
-/**
- * A running turn that can be cancelled, as soon as it [isReady]. The button turns along with it, but not while it
- * [isWaiting] for an answer: nothing goes on then.
- */
-class ComposerCancel(
-    val isReady: Boolean,
-    val isWaiting: Boolean = false,
-    val onCancel: () -> Unit,
-)
+/** A running turn that can be cancelled, as soon as it [isReady]. */
+class ComposerCancel(val isReady: Boolean, val onCancel: () -> Unit)
 
 /**
  * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
@@ -236,7 +229,6 @@ fun Composer(
                             ComposerAction.ANSWER -> SharedCopy.shared.turn.sendAnswer
                             ComposerAction.STOP -> SharedCopy.shared.composer.stop
                         },
-                        isStill = action != ComposerAction.HEARD && cancel?.isWaiting == true,
                         loudness = { voice.loudness },
                         onStopBeat = listening?.onBeat ?: {},
                         onClick = {

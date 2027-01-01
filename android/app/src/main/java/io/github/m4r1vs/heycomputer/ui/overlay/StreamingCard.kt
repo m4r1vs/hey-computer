@@ -43,6 +43,7 @@ internal fun StreamingCard(
     /** The answer that was sent from the input bar. */
     writtenAnswer: String?,
     onAnswerQuestion: (String) -> Unit,
+    onStop: () -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     haptics: HapticsPlayer,
@@ -77,6 +78,7 @@ internal fun StreamingCard(
             cleared = state.clearedQuestion,
             swimmer = swimmer,
             onAnswer = onAnswerQuestion,
+            onStop = onStop,
             writtenAnswer = writtenAnswer,
             onAnswered = { question, answer ->
                 answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, question, answer)

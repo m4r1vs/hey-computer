@@ -468,7 +468,6 @@ internal fun ThreadDetailScreen(
         cancel = cancellable?.let { running ->
             ComposerCancel(
                 isReady = running.turnId != null && !isCancelling,
-                isWaiting = running.openQuestion != null && !isSubmittingQuestion && !isCancelling,
             ) {
                 val turnId = running.turnId ?: return@ComposerCancel
                 isCancelling = true
@@ -667,6 +666,7 @@ internal fun ThreadDetailScreen(
                                     onCopy = { copyTextToClipboard(context, it) },
                                     writtenAnswer = writtenAnswer,
                                     onAnswerQuestion = ::answerQuestion,
+                                    onStop = { input.cancel?.onCancel?.invoke() },
                                     onOpenSetup = onOpenSetup,
                                     haptics = haptics,
                                     dockHeight = { dock.height },
@@ -866,6 +866,7 @@ private fun ActiveTurnItem(
     writtenAnswer: String?,
     onCopy: (String) -> Unit,
     onAnswerQuestion: (String) -> Unit,
+    onStop: () -> Unit,
     onOpenSetup: () -> Unit,
     haptics: HapticsPlayer,
     dockHeight: () -> Dp,
@@ -918,6 +919,7 @@ private fun ActiveTurnItem(
                 error = questionActionError,
                 cleared = snapshot.clearedQuestion,
                 onAnswer = onAnswerQuestion,
+                onStop = onStop,
                 writtenAnswer = writtenAnswer,
                 onAnswered = { asked, answer ->
                     answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer)

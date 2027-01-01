@@ -408,6 +408,7 @@ fun AssistantOverlayRoot(
                                 maxContentHeight = maxContentHeight,
                                 writtenAnswer = writtenAnswer,
                                 onAnswerQuestion = answer,
+                                onStop = onCancelTurn,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
@@ -706,6 +707,9 @@ private fun OverlayComposer(
         onDictate = {
             if (completed != null) {
                 onStartFollowUpVoice(completed.turnId, completed.conversationId)
+            } else if (streaming?.turnId != null) {
+                // The daemon takes it as the answer to the question.
+                onStartFollowUpVoice(streaming.turnId, streaming.conversationId)
             } else {
                 onStartVoiceFromEditing()
             }
@@ -729,7 +733,6 @@ private fun OverlayComposer(
         cancel = streaming?.let {
             ComposerCancel(
                 isReady = it.turnId != null && !it.isCancelling,
-                isWaiting = isAsked && !it.isSubmittingAnswer && !it.isCancelling,
                 onCancel = onCancelTurn,
             )
         },

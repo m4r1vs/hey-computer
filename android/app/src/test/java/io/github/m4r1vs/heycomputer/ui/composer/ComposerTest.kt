@@ -19,6 +19,8 @@ class ComposerTest {
         assertEquals(ComposerAction.STOP, action(isRunning = true))
         assertEquals(ComposerAction.QUEUE, action(hasText = true, isRunning = true))
         assertEquals(ComposerAction.HEARD, action(isListening = true, hasText = true, isRunning = true))
+        val asked = composerAction(isListening = false, hasText = false, sendAs = ComposerAction.ANSWER, canStop = true)
+        assertEquals(ComposerAction.DICTATE, asked)
     }
 
     @Test
