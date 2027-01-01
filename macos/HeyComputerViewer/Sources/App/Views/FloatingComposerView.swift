@@ -520,7 +520,8 @@ public struct FloatingComposerView: View {
     // MARK: - Subviews
 
     private var button: some View {
-        Button {
+        let isFilled = canAct && action != .stop
+        return Button {
             Task {
                 if action == .stop { await appState.cancelActiveStream() } else { await appState.submit() }
             }
@@ -535,13 +536,14 @@ public struct FloatingComposerView: View {
             .frame(height: 28)
             .foregroundStyle(!canAct ? AnyShapeStyle(.quiet) : action == .stop ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
             .background {
-                if canAct, action != .stop {
+                if isFilled {
                     Capsule().fill(.tint).prominentTint()
                 } else {
                     Capsule().fill(.primary.opacity(canAct ? 0.16 : 0.1))
                 }
             }
-            .glassEffect(canAct ? .clear.interactive() : .identity, in: .capsule)
+            // It takes the gray ones away from a light page.
+            .glassEffect(isFilled ? .clear.interactive() : .identity, in: .capsule)
             .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(AsDrawn())
