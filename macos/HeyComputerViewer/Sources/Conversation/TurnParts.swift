@@ -381,7 +381,8 @@ public struct TurnFooter: View {
     /// The day, which today does not need, and the time of day.
     static func time(_ at: String, today: String, _ words: SharedCopy.Time) -> String {
         let parts = at.split(separator: " ", maxSplits: 1)
-        guard parts.count == 2 else { return at }
+        // Until the daemon has said when, it is a word.
+        guard parts.count == 2, at.first?.isNumber == true else { return at }
         let time = String(parts[1].prefix(5))
         return parts[0] == today ? time : "\(words.day(String(parts[0]), today: today)) · \(time)"
     }

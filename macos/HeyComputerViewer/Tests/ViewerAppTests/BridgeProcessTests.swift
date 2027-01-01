@@ -131,6 +131,8 @@ final class BridgeProcessTests: XCTestCase {
                     %turn, markdown => "Yes.", html => "<p>Yes.</p>", widgets => [], statusNotes => [],
                 }});
             });
+        } elsif ($type eq "boot") {
+            $reply->({profileThinkingLabels => {}, remarkableAvailable => JSON::PP::false, remarkableDir => "/"});
         } else { $reply->({}) }
     }
     my $input = IO::Select->new(\*STDIN);
