@@ -1,6 +1,5 @@
 package io.github.m4r1vs.heycomputer.ui.components
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
@@ -8,21 +7,16 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -40,7 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.BlendMode
@@ -48,7 +41,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -56,15 +48,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -86,14 +75,14 @@ import kotlinx.coroutines.currentCoroutineContext
  * the keyboard, the question scrolls and the answer stays whole.
  */
 @Composable
-internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, hasField: Boolean, onAnswer: (String) -> Unit) {
+internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -> Unit) {
     Layout(
         content = {
             Headline(card)
             Box(Modifier.arrives(card.actions)) {
                 when (card.question.kind) {
                     QuestionKind.YES_NO -> YesOrNo(card, isEnabled, onAnswer)
-                    QuestionKind.OPEN -> if (hasField) OpenAnswer(card, isEnabled, onAnswer) else WrittenAnswer(card)
+                    QuestionKind.OPEN -> WrittenAnswer(card)
                 }
             }
             card.problem?.let { problem ->
@@ -129,12 +118,10 @@ internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, hasField: B
 @Composable
 private fun Headline(card: QuestionCard) {
     val type = MaterialTheme.typography
+    val ink = MaterialTheme.colorScheme.onNeedsYouContainer
     val question = card.question.question
     val scroll = rememberScrollState()
-    Text(
-        text = question,
-        style = if (isTooLongForHeadline(question)) type.longQuestion else type.question,
-        color = MaterialTheme.colorScheme.onNeedsYouContainer,
+    Column(
         modifier = Modifier
             .arrives(card.headline)
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -150,12 +137,20 @@ private fun Headline(card: QuestionCard) {
                 }
             }
             .verticalScroll(scroll)
-            .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 18.dp)
-            .semantics {
+            .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(text = SharedCopy.shared.turn.needsInput, style = type.labelLarge, color = ink)
+        Text(
+            text = question,
+            style = if (isTooLongForHeadline(question)) type.longQuestion else type.question,
+            color = ink,
+            modifier = Modifier.semantics {
                 heading()
                 liveRegion = LiveRegionMode.Polite
             },
-    )
+        )
+    }
 }
 
 @Composable
@@ -336,136 +331,14 @@ private fun WrittenAnswer(card: QuestionCard) {
     }
 }
 
-/** A field with a button at its end, which takes the whole of it with the sent answer. */
-@Composable
-private fun OpenAnswer(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -> Unit) {
-    val words = SharedCopy.shared.turn
-    val colors = MaterialTheme.colorScheme
-    val field = rememberTextFieldState()
-    val focus = LocalFocusManager.current
-    val touch = remember { MutableInteractionSource() }
-    val press = pressOf(touch)
-    val hasText = field.text.isNotBlank()
-    val ready by animateFloatAsState(
-        if (hasText) 1f else 0f,
-        MaterialTheme.motionScheme.fastEffectsSpec(),
-        label = "ready",
-    )
-    val ink = colors.onNeedsYouContainer
-    val send = {
-        if (hasText && isEnabled) {
-            focus.clearFocus()
-            onAnswer(field.text.trim().toString())
-        }
-    }
-
-    Layout(
-        content = {
-            // The colors of the two buttons above: the field is the quiet one, sending the loud one.
-            Surface(
-                modifier = Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
-                shape = RoundedCornerShape(BUTTON / 2),
-                color = ink.copy(alpha = QUIET),
-            ) {
-                BasicTextField(
-                    state = field,
-                    enabled = card.answer == null,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink),
-                    cursorBrush = SolidColor(ink),
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Sentences,
-                        imeAction = ImeAction.Send,
-                    ),
-                    onKeyboardAction = { send() },
-                    lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
-                    modifier = Modifier.fillMaxWidth(),
-                    decorator = { content ->
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = BUTTON)
-                                .padding(start = 20.dp, end = BUTTON + 4.dp, top = 12.dp, bottom = 12.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            if (field.text.isEmpty()) {
-                                Text(
-                                    text = words.answerHint,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = ink.copy(alpha = 0.75f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Box(
-                                Modifier.graphicsLayer {
-                                    // The same words are about to be in the button.
-                                    if (card.answer != null) alpha = (1f - 3f * card.take.value).coerceIn(0f, 1f)
-                                },
-                            ) { content() }
-                        }
-                    },
-                )
-            }
-            Surface(
-                onClick = send,
-                enabled = hasText && isEnabled,
-                shape = RoundedCornerShape(lerp(BUTTON / 2, 14.dp, press.value).coerceAtLeast(0.dp)),
-                color = lerp(ink.copy(alpha = QUIET), ink, ready),
-                contentColor = lerp(ink.copy(alpha = 0.6f), colors.needsYouContainer, ready),
-                interactionSource = touch,
-                modifier = Modifier
-                    .focusProperties { canFocus = card.answer == null }
-                    .semantics { role = Role.Button },
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (card.take.value < 0.5f) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = words.sendAnswer,
-                            modifier = Modifier.size(22.dp).graphicsLayer {
-                                alpha = (1f - 4f * card.take.value).coerceIn(0f, 1f)
-                            },
-                        )
-                    }
-                    card.answer?.let { answer ->
-                        Decision(
-                            card = card,
-                            label = answer,
-                            isChosen = true,
-                            modifier = Modifier
-                                .padding(horizontal = 20.dp)
-                                .graphicsLayer { alpha = (2.5f * card.take.value - 1f).coerceIn(0f, 1f) },
-                        )
-                    }
-                }
-            }
-        },
-        modifier = Modifier.fillMaxWidth(),
-    ) { (text, button), constraints ->
-        val take = card.take.value.coerceIn(0f, 1f)
-        val area = text.measure(Constraints.fixedWidth(constraints.maxWidth))
-        val inset = 4.dp.toPx() * (1f - take)
-        val small = BUTTON.toPx() - 8.dp.toPx()
-        val round = button.measure(
-            Constraints.fixed(
-                lerp(small, area.width.toFloat(), take).roundToInt(),
-                lerp(small, area.height.toFloat(), take).roundToInt(),
-            ),
-        )
-        layout(area.width, area.height) {
-            area.place(0, 0)
-            round.place(
-                (area.width - inset - round.width).roundToInt(),
-                (area.height - inset - round.height).roundToInt(),
-            )
-        }
-    }
-}
-
 private fun lerp(from: Dp, to: Dp, part: Float): Dp = from + (to - from) * part
 
 private val PADDING = 12.dp
 private val BUTTON = 56.dp
-private const val YES_SHARE = 0.68f
+
+/** Of the width, beside a No. */
+internal const val YES_SHARE = 0.68f
+
 private const val QUIET = 0.1f
 private const val CUTS = 8
 private const val NO_LIMIT_PX = 1 shl 15

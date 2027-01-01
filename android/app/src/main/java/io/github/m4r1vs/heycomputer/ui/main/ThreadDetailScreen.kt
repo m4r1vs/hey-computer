@@ -29,6 +29,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -75,6 +77,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -82,6 +85,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
@@ -118,13 +122,13 @@ import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
-import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 @OptIn(
@@ -506,7 +510,6 @@ internal fun ThreadDetailScreen(
     val words = SharedCopy.shared
     val input = ThreadInput(
         placeholder = when {
-            matchingActiveTurn?.openQuestion?.kind == QuestionKind.YES_NO -> words.turn.otherAnswerHint
             matchingActiveTurn?.openQuestion != null -> words.turn.answerHint
             cancellable != null -> words.ask.queuePlaceholder
             else -> words.ask.placeholder
@@ -523,7 +526,6 @@ internal fun ThreadDetailScreen(
             ComposerCancel(
                 isReady = running.turnId != null && !isCancelling,
                 isWaiting = running.openQuestion != null && !isSubmittingQuestion && !isCancelling,
-                isStop = true,
             ) {
                 val turnId = running.turnId ?: return@ComposerCancel
                 isCancelling = true
@@ -725,6 +727,7 @@ internal fun ThreadDetailScreen(
                                     onAnswerQuestion = ::answerQuestion,
                                     onOpenSetup = onOpenSetup,
                                     haptics = haptics,
+                                    dockHeight = { dock.height },
                                 )
                             }
                         }
@@ -922,9 +925,20 @@ private fun ActiveTurnItem(
     onAnswerQuestion: (String) -> Unit,
     onOpenSetup: () -> Unit,
     haptics: HapticsPlayer,
+    dockHeight: () -> Dp,
 ) {
     val motion = MaterialTheme.motionScheme
     val question = snapshot.openQuestion
+    // All of the question is in view with what it can be answered with: also when the keyboard opens, and when the
+    // card grows around the answer that was written for it.
+    val card = remember { BringIntoViewRequester() }
+    var cardHeight by remember { mutableIntStateOf(0) }
+    val isAsked by rememberUpdatedState(question != null)
+    LaunchedEffect(card) {
+        snapshotFlow { Triple(isAsked, cardHeight, dockHeight()) }.collectLatest { (isAsked) ->
+            if (isAsked) card.bringIntoView()
+        }
+    }
     val answeredHere = remember(snapshot.turnId) { mutableStateListOf<StatusNote>() }
     // The assistant may be open on top of this, with a wave of its own for the same turn.
     val isInFront = LocalWindowInfo.current.isWindowFocused
@@ -952,14 +966,16 @@ private fun ActiveTurnItem(
                 step = snapshot.progressStatus,
                 isThinking = hasNoText(snapshot.streamedMarkdown, isGrowing = true) && snapshot.widgets.isEmpty() && question == null && isInFront,
                 haptics = if (isInFront) haptics else NoOpHapticsPlayer,
-                modifier = Modifier.padding(bottom = 8.dp),
+                modifier = Modifier
+                    .bringIntoViewRequester(card)
+                    .onSizeChanged { cardHeight = it.height }
+                    .padding(bottom = 8.dp),
                 question = question,
                 isSubmitting = isSubmittingQuestion,
                 error = questionActionError,
                 cleared = snapshot.clearedQuestion,
                 onAnswer = onAnswerQuestion,
                 writtenAnswer = writtenAnswer,
-                hasField = false,
                 onAnswered = { asked, answer ->
                     answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer)
                 },
@@ -967,12 +983,15 @@ private fun ActiveTurnItem(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Steps(
-                notes = snapshot.statusNotes,
-                isRunning = snapshot.isStreaming,
-                current = snapshot.progressStatus,
-                answeredHere = answeredHere,
-            )
+            // All that it does then is to wait, which the card says.
+            if (question == null) {
+                Steps(
+                    notes = snapshot.statusNotes,
+                    isRunning = snapshot.isStreaming,
+                    current = snapshot.progressStatus,
+                    answeredHere = answeredHere,
+                )
+            }
 
             if (!hasNoText(snapshot.streamedMarkdown, isGrowing = snapshot.isStreaming) || snapshot.widgets.isNotEmpty()) {
                 AnswerContent(

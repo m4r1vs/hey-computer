@@ -293,7 +293,7 @@ class AssistantOverlayControllerTest {
             advanceUntilIdle()
 
             val failed = controller.uiState.value as OverlayUiState.Streaming
-            assertEquals("Cannot reach the server", failed.answerError)
+            assertEquals("yes" to "Cannot reach the server", failed.lostAnswer?.run { text to problem })
             assertEquals("Still waiting", failed.progressStatus)
             assertEquals(asking.pendingQuestion, failed.pendingQuestion)
             assertFalse(failed.isSubmittingAnswer)
@@ -302,7 +302,7 @@ class AssistantOverlayControllerTest {
             controller.onAnswerQuestion("yes")
             advanceUntilIdle()
             val answered = controller.uiState.value as OverlayUiState.Streaming
-            assertNull(answered.answerError)
+            assertNull(answered.lostAnswer)
             assertNull(answered.pendingQuestion)
         }
     }
@@ -327,7 +327,7 @@ class AssistantOverlayControllerTest {
 
                 val streaming = controller.uiState.value as OverlayUiState.Streaming
                 assertEquals(next.pendingQuestion, streaming.pendingQuestion)
-                assertNull(streaming.answerError)
+                assertNull(streaming.lostAnswer)
                 assertFalse(streaming.isSubmittingAnswer)
             }
         }
@@ -348,7 +348,7 @@ class AssistantOverlayControllerTest {
             assertEquals(0, backend.answerCalls.size)
             val streaming = controller.uiState.value as OverlayUiState.Streaming
             assertFalse(streaming.isSubmittingAnswer)
-            assertTrue(streaming.answerError != null)
+            assertEquals("yes", streaming.lostAnswer?.text)
         }
     }
 

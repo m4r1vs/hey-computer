@@ -38,6 +38,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.YES_SHARE
 import io.github.m4r1vs.heycomputer.ui.theme.longQuestion
 import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
 import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
@@ -161,7 +162,7 @@ private fun RowScope.Answer(isYes: Boolean, given: GivenAnswer?, sending: Boolea
         },
         contentPadding = PaddingValues(horizontal = 12.dp),
         modifier = Modifier
-            .weight(share.coerceAtLeast(0.01f))
+            .weight((share * if (isYes) YES_SHARE else 1f - YES_SHARE).coerceAtLeast(0.01f))
             .padding(start = start, end = end)
             .heightIn(min = 48.dp)
             .alpha(share.coerceIn(0f, 1f))

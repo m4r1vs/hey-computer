@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
-import io.github.m4r1vs.heycomputer.ui.theme.question
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -64,16 +63,8 @@ class ComposerListening(
 class ComposerCancel(
     val isReady: Boolean,
     val isWaiting: Boolean = false,
-    /** The button of the app, with a square. The one of the overlay is a cross. */
-    val isStop: Boolean = false,
     val onCancel: () -> Unit,
 )
-
-/** While Computer works: what is sent then steers it at once. */
-internal val NUDGE_PLACEHOLDER get() = "Nudge ${SharedCopy.shared.brand.ai}…"
-
-/** Why a nudge that is written already cannot go. It is never the answer to a question that came meanwhile. */
-internal const val ANSWER_FIRST = "Answer above first"
 
 /**
  * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
@@ -116,7 +107,7 @@ fun Composer(
         isListening = isListening,
         hasText = text.isNotBlank(),
         sendAs = sendAs,
-        cancelAs = cancel?.let { if (it.isStop) ComposerAction.STOP else ComposerAction.CANCEL },
+        canStop = cancel != null,
     )
     val motion = MaterialTheme.motionScheme
     val colors = MaterialTheme.colorScheme
@@ -232,7 +223,7 @@ fun Composer(
                     ComposerButton(
                         action = action,
                         enabled = when (action) {
-                            ComposerAction.STOP, ComposerAction.CANCEL -> cancel?.isReady == true
+                            ComposerAction.STOP -> cancel?.isReady == true
                             ComposerAction.HEARD -> true
                             ComposerAction.SEND, ComposerAction.QUEUE, ComposerAction.ANSWER -> enabled && canSend
                             ComposerAction.DICTATE -> enabled
@@ -243,7 +234,7 @@ fun Composer(
                             ComposerAction.SEND -> SharedCopy.shared.composer.send
                             ComposerAction.QUEUE -> SharedCopy.shared.composer.queue
                             ComposerAction.ANSWER -> SharedCopy.shared.turn.sendAnswer
-                            ComposerAction.STOP, ComposerAction.CANCEL -> SharedCopy.shared.composer.stop
+                            ComposerAction.STOP -> SharedCopy.shared.composer.stop
                         },
                         isStill = action != ComposerAction.HEARD && cancel?.isWaiting == true,
                         loudness = { voice.loudness },
@@ -256,7 +247,7 @@ fun Composer(
                                     bar.holdText(written)
                                     onSend()
                                 }
-                                ComposerAction.STOP, ComposerAction.CANCEL -> cancel?.onCancel?.invoke()
+                                ComposerAction.STOP -> cancel?.onCancel?.invoke()
                             }
                         },
                     )

@@ -12,7 +12,7 @@ class ComposerTest {
             isListening,
             hasText,
             sendAs = if (isRunning) ComposerAction.QUEUE else ComposerAction.SEND,
-            cancelAs = ComposerAction.STOP.takeIf { isRunning },
+            canStop = isRunning,
         )
         assertEquals(ComposerAction.DICTATE, action())
         assertEquals(ComposerAction.SEND, action(hasText = true))

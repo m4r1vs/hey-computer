@@ -77,8 +77,6 @@ fun ThinkingWave(
     onAnswered: (question: String, answer: String) -> Unit = { _, _ -> },
     /** What was sent as the answer from elsewhere, with [onAnswer] or not. */
     writtenAnswer: String? = null,
-    /** False if an answer is written elsewhere. */
-    hasField: Boolean = true,
     cardCorner: Dp = 40.dp,
     /** How much further in than the card the wave starts and ends. */
     waveInset: Dp = 0.dp,
@@ -212,12 +210,10 @@ fun ThinkingWave(
             },
     ) {
         if (card != null) {
-            // What was typed is kept under this key, also by an activity that is created anew.
             key(card.question.askedAtMs, card.question.question) {
                 QuestionContent(
                     card = card,
                     isEnabled = card.takesAnswer && !stage.isSubmitting,
-                    hasField = hasField,
                     onAnswer = stage::answer,
                 )
             }

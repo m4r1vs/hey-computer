@@ -99,13 +99,12 @@ import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
 import io.github.m4r1vs.heycomputer.ui.components.WavyProgress
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
-import io.github.m4r1vs.heycomputer.ui.composer.ANSWER_FIRST
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
-import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
 import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
@@ -117,9 +116,11 @@ import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.replacedCards
 import io.github.m4r1vs.heycomputer.widget.withOffer
+import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 import io.github.m4r1vs.heycomputer.wire.WidgetSpec
+import kotlinx.coroutines.delay
 
 @Composable
 fun AssistantOverlayRoot(
@@ -209,8 +210,9 @@ fun AssistantOverlayRoot(
     val answers = remember(sessionEpoch, streaming?.turnId ?: (state as? OverlayUiState.Completed)?.turnId) {
         mutableStateMapOf<String, String>()
     }
-    LaunchedEffect(answers, streaming?.answerError) {
-        if (streaming?.answerError != null) streaming.pendingQuestion?.let { answers.remove(it.question) }
+    val lostAnswer = streaming?.lostAnswer
+    LaunchedEffect(answers, lostAnswer) {
+        if (lostAnswer != null) streaming?.pendingQuestion?.let { answers.remove(it.question) }
     }
     LaunchedEffect(answers, streaming?.clearedQuestion) {
         // Another device was faster.
@@ -220,6 +222,23 @@ fun AssistantOverlayRoot(
 
     // What a card has for the composer.
     var offer by remember(sessionEpoch) { mutableStateOf<ComposerOffer?>(null) }
+
+    // Sent from the input bar, and back in it with the reason if it did not go.
+    var written by remember(sessionEpoch) { mutableStateOf<Pair<PendingQuestion, String>?>(null) }
+    val writtenAnswer = written?.let { (asked, text) ->
+        // Still there when the question is over, for its card to show. Never for the next question.
+        text.takeIf { (streaming?.pendingQuestion ?: asked) == asked }
+    }
+    var problem by remember(sessionEpoch) { mutableStateOf<String?>(null) }
+    LaunchedEffect(lostAnswer) {
+        if (lostAnswer == null || writtenAnswer != lostAnswer.text) return@LaunchedEffect
+        written = null
+        offer = ComposerOffer(lostAnswer.text, hint = null)
+        focusRequests++
+        problem = lostAnswer.problem
+        delay(PROBLEM_MS)
+        problem = null
+    }
     val prompt by rememberUpdatedState(onCardPrompt)
     val startTurn by rememberUpdatedState(onCardStartsTurn)
     val turn = when (state) {
@@ -268,6 +287,12 @@ fun AssistantOverlayRoot(
             is OverlayUiState.Completed -> focusRequests++
             else -> Unit
         }
+    }
+
+    val answer: (String) -> Unit = {
+        problem = null
+        streaming?.pendingQuestion?.let { asked -> answers[asked.question] = it }
+        onAnswerQuestion(it)
     }
 
     BoxWithConstraints(
@@ -381,10 +406,8 @@ fun AssistantOverlayRoot(
                                 state = current,
                                 cards = cards,
                                 maxContentHeight = maxContentHeight,
-                                onAnswerQuestion = { answer ->
-                                    current.pendingQuestion?.let { answers[it.question] = answer }
-                                    onAnswerQuestion(answer)
-                                },
+                                writtenAnswer = writtenAnswer,
+                                onAnswerQuestion = answer,
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
@@ -439,6 +462,11 @@ fun AssistantOverlayRoot(
                                 onStopListening = onStopListening,
                                 onDraftChanged = onDraftChanged,
                                 onSubmitTyped = onSubmitTyped,
+                                onAnswer = {
+                                    written = streaming?.pendingQuestion?.to(it.trim())
+                                    answer(it)
+                                },
+                                problem = problem,
                                 isConnected = isConnected,
                                 isCardStarting = cardActions?.isStarting == true,
                                 onStartFollowUpVoice = onStartFollowUpVoice,
@@ -477,6 +505,8 @@ private val OverlayUiState.hasInput: Boolean
 
 /** Around the card and the input bar. */
 private val SIDE = 12.dp
+
+private const val PROBLEM_MS = 6_000L
 
 /** What the mascot stands on without a card, which stands for its own class. */
 private data object InputBar
@@ -619,6 +649,9 @@ private fun OverlayComposer(
     onStopListening: () -> Unit,
     onDraftChanged: (String) -> Unit,
     onSubmitTyped: (String) -> Unit,
+    onAnswer: (String) -> Unit,
+    /** Why the last answer is back in the bar. */
+    problem: String?,
     isConnected: Boolean,
     isCardStarting: Boolean,
     onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
@@ -649,24 +682,26 @@ private fun OverlayComposer(
         }
         last[0] = state
     }
+    val isAsked = streaming?.pendingQuestion != null
     val text = editing?.draftText ?: if (completed != null || streaming != null) next else ""
     val focusManager = LocalFocusManager.current
 
+    val words = SharedCopy.shared
     Composer(
         text = text,
         onTextChange = { if (completed != null || streaming != null) next = it else onDraftChanged(it) },
         placeholder = when {
-            streaming?.isCancelling == true -> "Cancelling…"
-            streaming?.pendingQuestion != null -> "Answer above"
-            streaming != null -> NUDGE_PLACEHOLDER
+            isAsked -> words.turn.answerHint
+            // What is sent while Computer works steers it at once: the overlay has no place for what waits.
+            streaming != null -> "${words.composer.nudge} ${words.brand.ai}…"
             completed != null && hint != null -> hint.orEmpty()
-            else -> SharedCopy.shared.ask.placeholder
+            else -> words.ask.placeholder
         },
         onSend = {
-            // The bar stays open for a nudge, but the keyboard would cover what happens now.
+            // The bar stays open, but the keyboard would cover what happens now.
             focusManager.clearFocus()
             next = ""
-            onSubmitTyped(text)
+            if (isAsked) onAnswer(text) else onSubmitTyped(text)
         },
         onDictate = {
             if (completed != null) {
@@ -677,9 +712,10 @@ private fun OverlayComposer(
         },
         // Taps beside the text do not close the assistant.
         modifier = Modifier.pointerInput(Unit) { detectTapGestures { } },
-        enabled = streaming == null || streaming.canBeNudged,
+        enabled = streaming == null || streaming.canBeNudged || streaming.canBeAnswered,
         // A nudge that waits for the connection would look as if the turn had stopped.
-        canSend = if (streaming != null) isConnected else !(isCardStarting && state.repliesToATurn),
+        canSend = if (streaming != null) isConnected && !streaming.isSubmittingAnswer else !(isCardStarting && state.repliesToATurn),
+        sendAs = if (isAsked) ComposerAction.ANSWER else ComposerAction.SEND,
         listening = listening?.let {
             ComposerListening(
                 transcript = it.partialText,
@@ -693,16 +729,14 @@ private fun OverlayComposer(
         cancel = streaming?.let {
             ComposerCancel(
                 isReady = it.turnId != null && !it.isCancelling,
-                isWaiting = it.pendingQuestion != null && !it.isSubmittingAnswer && !it.isCancelling,
+                isWaiting = isAsked && !it.isSubmittingAnswer && !it.isCancelling,
                 onCancel = onCancelTurn,
             )
         },
-        notice = when {
+        notice = problem?.let { ComposerNotice(it, isError = true) } ?: when {
             streaming == null -> editing?.infoBanner?.takeIf { it.isNotBlank() }
-            text.isBlank() || streaming.isCancelling -> null
-            streaming.pendingQuestion != null -> ANSWER_FIRST
-            !isConnected -> NO_CONNECTION
-            else -> null
+            text.isBlank() || streaming.isCancelling || isConnected -> null
+            else -> NO_CONNECTION
         }?.let { ComposerNotice(it, isError = false) },
         changes = composerChanges(changes, text),
         onChangesHeight = onChangesHeight,

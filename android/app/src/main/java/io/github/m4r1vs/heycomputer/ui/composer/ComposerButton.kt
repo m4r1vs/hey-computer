@@ -18,7 +18,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
@@ -65,9 +64,6 @@ enum class ComposerAction {
 
     /** Ends the running turn. */
     STOP,
-
-    /** The same in the overlay. */
-    CANCEL,
 }
 
 /** Text to send comes first, so that a follow-up can be sent while a turn runs. */
@@ -75,11 +71,12 @@ internal fun composerAction(
     isListening: Boolean,
     hasText: Boolean,
     sendAs: ComposerAction = ComposerAction.SEND,
-    cancelAs: ComposerAction? = null,
+    canStop: Boolean = false,
 ): ComposerAction = when {
     isListening -> ComposerAction.HEARD
     hasText -> sendAs
-    else -> cancelAs ?: ComposerAction.DICTATE
+    canStop -> ComposerAction.STOP
+    else -> ComposerAction.DICTATE
 }
 
 /** One button for all actions: its shape, color and icon change into those of the next [action]. */
@@ -114,7 +111,6 @@ internal fun ComposerButton(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.1f)
             action == ComposerAction.DICTATE || action == ComposerAction.STOP -> colors.primaryContainer
-            action == ComposerAction.CANCEL -> colors.secondaryContainer
             else -> colors.primary
         },
         motion.defaultEffectsSpec(),
@@ -124,7 +120,6 @@ internal fun ComposerButton(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.38f)
             action == ComposerAction.DICTATE || action == ComposerAction.STOP -> colors.onPrimaryContainer
-            action == ComposerAction.CANCEL -> colors.onSecondaryContainer
             else -> colors.onPrimary
         },
         motion.defaultEffectsSpec(),
@@ -135,7 +130,7 @@ internal fun ComposerButton(
     val isPressed by interactions.collectIsPressedAsState()
     val press by animateFloatAsState(if (isPressed) 0.86f else 1f, motion.fastSpatialSpec(), label = "composerPress")
     // It turns while something is going on: a dictation, or a turn that can be cancelled.
-    val turn = if (action == ComposerAction.HEARD || action.endsTurn) {
+    val turn = if (action == ComposerAction.HEARD || action == ComposerAction.STOP) {
         rememberBeatClock(TURN_MS / BURST_POINTS, isRunning = !isStill) {
             if (action == ComposerAction.HEARD) onStopBeat()
         }
@@ -183,8 +178,6 @@ internal fun ComposerButton(
     }
 }
 
-private val ComposerAction.endsTurn get() = this == ComposerAction.STOP || this == ComposerAction.CANCEL
-
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val ComposerAction.shape: RoundedPolygon
     get() = when (this) {
@@ -192,7 +185,6 @@ private val ComposerAction.shape: RoundedPolygon
         ComposerAction.HEARD, ComposerAction.STOP -> MaterialShapes.SoftBurst
         ComposerAction.SEND, ComposerAction.ANSWER -> MaterialShapes.Cookie4Sided
         ComposerAction.QUEUE -> MaterialShapes.Pill
-        ComposerAction.CANCEL -> MaterialShapes.Cookie9Sided
     }
 
 private val ComposerAction.icon: ImageVector
@@ -202,7 +194,6 @@ private val ComposerAction.icon: ImageVector
         ComposerAction.SEND -> Icons.Rounded.ArrowUpward
         ComposerAction.QUEUE -> Icons.Rounded.Schedule
         ComposerAction.ANSWER -> Icons.Rounded.Check
-        ComposerAction.CANCEL -> Icons.Rounded.Close
     }
 
 internal val BUTTON_SIZE = 48.dp
