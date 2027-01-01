@@ -1,5 +1,7 @@
 package io.github.m4r1vs.heycomputer.assistant
 
+import androidx.compose.material.icons.rounded.Check
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.Lane
@@ -8,6 +10,7 @@ import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.TurnOrigin
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import java.time.ZoneId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -60,7 +63,7 @@ class PickerConversationTest {
                     id = 400L,
                     conversationId = 10L,
                     title = "Commute plan",
-                    relativeTime = "12 minutes ago",
+                    createdAtMs = NOW,
                 ),
                 historyItem(
                     id = 401L,
@@ -68,19 +71,19 @@ class PickerConversationTest {
                     title = "Shopping list",
                     requestPreview = "Add oat milk",
                     answerPreview = "Added oat milk.",
-                    relativeTime = "yesterday",
+                    createdAtMs = NOW - 26L * HOUR,
                 ),
                 // Duplicate conversationId in items -> skipped.
                 historyItem(
                     id = 399L,
                     conversationId = 20L,
                     title = "Shopping list older",
-                    relativeTime = "2 days ago",
+                    createdAtMs = NOW - 50L * HOUR,
                 ),
             ),
         )
 
-        val result = buildPickerConversations(feed)
+        val result = pickerConversations(feed)
 
         assertEquals(listOf(10L, 11L, 20L), result.map { it.conversationId })
 
@@ -90,7 +93,7 @@ class PickerConversationTest {
         assertEquals(501L, first.latestTurnId)
         assertEquals("Commute plan", first.title)
         assertEquals("Move meeting to 10:30?", first.subtitle)
-        assertEquals("3m 04s", first.ageOrElapsed)
+        assertEquals("3m 4s", first.ageOrElapsed)
         assertEquals("Plan ride", first.requestPreview)
 
         val second = result[1]
@@ -104,7 +107,7 @@ class PickerConversationTest {
         assertFalse(third.hasPendingQuestion)
         assertEquals(401L, third.latestTurnId)
         assertEquals("Added oat milk.", third.subtitle)
-        assertEquals("1d", third.ageOrElapsed)
+        assertEquals("Yesterday", third.ageOrElapsed)
         assertNull(third.errorPreview)
     }
 
@@ -161,8 +164,7 @@ class PickerConversationTest {
                     requestPreview = "Turn off lights",
                     answerPreview = "",
                     errorPreview = "Timed out",
-                    relativeTime = "",
-                    createdLocal = "2026-01-01 12:00",
+                    createdAtMs = NOW - 2L * HOUR,
                 ),
                 historyItem(
                     id = 201L,
@@ -171,7 +173,7 @@ class PickerConversationTest {
                     requestPreview = "",
                     answerPreview = "",
                     errorPreview = "   ",
-                    relativeTime = "just now",
+                    createdAtMs = NOW,
                 ),
                 historyItem(
                     id = 202L,
@@ -179,52 +181,52 @@ class PickerConversationTest {
                     title = "Fallback to request",
                     requestPreview = "Only request preview",
                     answerPreview = "   ",
-                    relativeTime = "45 seconds ago",
+                    createdAtMs = NOW - 100L * HOUR,
                 ),
             ),
         )
 
-        val result = buildPickerConversations(feed)
+        val result = pickerConversations(feed)
 
         assertEquals("Conversation #1", result[0].title)
         assertEquals("Queued", result[0].subtitle)
         assertEquals("0s", result[0].ageOrElapsed)
 
         assertEquals("Check flights", result[1].title)
-        assertEquals("Working…", result[1].subtitle)
-        assertEquals("1m 00s", result[1].ageOrElapsed)
+        assertEquals("Thinking…", result[1].subtitle)
+        assertEquals("1m 0s", result[1].ageOrElapsed)
 
         assertEquals("Turn off lights", result[2].title)
-        assertEquals("Timed out", result[2].subtitle)
+        assertEquals("Could not answer", result[2].subtitle)
+        assertTrue(result[2].isFailed)
         assertEquals("Timed out", result[2].errorPreview)
-        assertEquals("2026-01-01 12:00", result[2].ageOrElapsed)
+        assertEquals("2h ago", result[2].ageOrElapsed)
 
         assertEquals("Conversation #4", result[3].title)
         assertEquals("", result[3].subtitle)
         assertNull(result[3].errorPreview)
-        assertEquals("now", result[3].ageOrElapsed)
+        assertEquals("Just now", result[3].ageOrElapsed)
 
         assertEquals("Only request preview", result[4].subtitle)
-        assertEquals("45s", result[4].ageOrElapsed)
+        assertEquals("4d ago", result[4].ageOrElapsed)
     }
 
     @Test
-    fun formatCompactAgeHandlesCommonRelativeStrings() {
-        assertEquals("12m", formatCompactAge("12 minutes ago"))
-        assertEquals("1m", formatCompactAge("1 minute ago"))
-        assertEquals("2h", formatCompactAge("2 hours ago"))
-        assertEquals("3d", formatCompactAge("3 days ago"))
-        assertEquals("1d", formatCompactAge("yesterday"))
-        assertEquals("1d", formatCompactAge("Yesterday"))
-        assertEquals("now", formatCompactAge("just now"))
-        assertEquals("now", formatCompactAge("now"))
-        assertEquals("45s", formatCompactAge("45 seconds ago"))
-        assertEquals("2w", formatCompactAge("2 weeks ago"))
-        assertEquals("4m", formatCompactAge("4m ago"))
-        assertEquals("12m", formatCompactAge("12m"))
-        assertEquals("2026-01-01 12:00", formatCompactAge("  2026-01-01 12:00  "))
-        assertEquals("", formatCompactAge("   "))
+    fun whatNobodyHasSeenComesBeforeTheRest() {
+        val feed = Reply.HistoryFeed(
+            nowMs = NOW,
+            activeThreads = listOf(activeThread(id = 1L, conversationId = 1L, status = TurnStatus.QUEUED)),
+            items = listOf(
+                historyItem(id = 40L, conversationId = 4L),
+                historyItem(id = 30L, conversationId = 3L).copy(unseen = true),
+                historyItem(id = 20L, conversationId = 2L),
+            ),
+        )
+        assertEquals(listOf(1L, 3L, 4L, 2L), pickerConversations(feed).map { it.conversationId })
     }
+
+    private fun pickerConversations(feed: Reply.HistoryFeed) =
+        buildPickerConversations(feed, nowMs = NOW, zone = ZoneId.of("UTC"))
 
     private fun activeThread(
         id: Long,
@@ -257,8 +259,7 @@ class PickerConversationTest {
         requestPreview: String = "Req $conversationId",
         answerPreview: String = "Ans $conversationId",
         errorPreview: String? = null,
-        relativeTime: String = "5 minutes ago",
-        createdLocal: String = "2026-01-01 12:00",
+        createdAtMs: Long = NOW - 5L * 60_000L,
     ) = HistoryItem(
         id = id,
         conversationId = conversationId,
@@ -266,10 +267,10 @@ class PickerConversationTest {
         lane = Lane.THREAD,
         status = status,
         origin = TurnOrigin.TYPED,
-        createdAtMs = 0L,
-        createdLocal = createdLocal,
+        createdAtMs = createdAtMs,
+        createdLocal = "2026-01-01 12:00",
         createdDate = "2026-01-01",
-        relativeTime = relativeTime,
+        relativeTime = "",
         title = title,
         requestPreview = requestPreview,
         answerPreview = answerPreview,
@@ -277,4 +278,11 @@ class PickerConversationTest {
         hasAnswer = errorPreview == null,
         errorPreview = errorPreview,
     )
+
+    private companion object {
+        const val HOUR = 3_600_000L
+
+        /** 2027-01-01, 12:00 UTC. */
+        const val NOW = 1_798_804_800_000L
+    }
 }

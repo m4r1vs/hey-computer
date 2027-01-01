@@ -1366,7 +1366,6 @@ class AssistantOverlayControllerTest {
                         conversationId = 7L,
                         title = "Next train",
                         answerPreview = "Leaves at 08:52.",
-                        relativeTime = "12 minutes ago",
                     ),
                 ),
             ),
@@ -1379,7 +1378,6 @@ class AssistantOverlayControllerTest {
             assertEquals(listOf(20L), backend.historyFeedLimits)
             assertFalse(controller.isPickerLoading.value)
             assertEquals(listOf(202L, 7L), controller.pickerConversations.value.map { it.conversationId })
-            assertEquals("12m", controller.pickerConversations.value[1].ageOrElapsed)
         }
     }
 

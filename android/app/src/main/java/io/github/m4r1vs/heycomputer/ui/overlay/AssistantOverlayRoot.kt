@@ -253,7 +253,7 @@ fun AssistantOverlayRoot(
 
     val scrimTarget = when {
         morph.isFlickExpanding -> 0f
-        morph.pickerEngaged && !morph.inCancelZone -> 0.36f
+        morph.pickerEngaged && !morph.inCancelZone -> 0.56f
         isAtEdge -> 0.12f
         else -> 0.32f
     }
