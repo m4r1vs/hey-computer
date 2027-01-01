@@ -14,7 +14,7 @@ use std::f64::consts::TAU;
 
 use super::data::{self, Mood};
 use super::face::{Drawn, Face, Idle, Look};
-use super::motion::{Spring, Tween, bell, lerp, smooth, standard};
+use super::motion::{Chance, Spring, Tween, bell, lerp, smooth, standard};
 use super::path::{Affine, Path, Point};
 use super::surface::{BOX, Clock, Moment, Surface};
 use super::{Pace, Rgba};
@@ -121,43 +121,6 @@ pub struct Walls {
     pub right: f64,
 }
 
-impl Walls {
-    /// How far the corner takes the outline in from the top and the bottom at
-    /// `x`, or nothing where the bar has ended.
-    fn inset(&self, x: f64) -> Option<f64> {
-        let corner = |past: f64, give: f64| {
-            let part = past / (self.radius + give);
-            (part <= 1.0 + 1e-9).then(|| self.radius * (1.0 - (1.0 - part * part).max(0.0).sqrt()))
-        };
-        if x < self.radius {
-            corner(self.radius - x, self.left)
-        } else if x > self.width - self.radius {
-            corner(x - self.width + self.radius, self.right)
-        } else {
-            Some(0.0)
-        }
-    }
-
-    /// Places along the bar that are close enough to each other for a smooth
-    /// outline, and closer where its corners are.
-    fn places(&self) -> Vec<f64> {
-        const GAP: f64 = 3.0;
-        const CORNER: usize = 14;
-        let corner = |i: usize| (i as f64 / CORNER as f64 * TAU / 4.0).cos();
-        let (left, right) = (self.radius, self.width - self.radius);
-        let mut places = Vec::with_capacity((self.width / GAP) as usize + 2 * CORNER + 2);
-        places.extend((0..CORNER).map(|i| left - corner(i) * (self.radius + self.left)));
-        let count = ((right - left) / GAP).ceil().max(1.0) as usize;
-        places.extend((0..=count).map(|i| lerp(left, right, i as f64 / count as f64)));
-        places.extend(
-            (0..CORNER)
-                .rev()
-                .map(|i| right + corner(i) * (self.radius + self.right)),
-        );
-        places
-    }
-}
-
 /// The face in a picture of a bar.
 #[derive(Debug, Clone)]
 pub struct FacePicture {
@@ -176,8 +139,20 @@ pub struct Picture {
     pub drops: Path,
     pub drop: Rgba,
     pub face: Option<FacePicture>,
-    /// The wave. It hides what is under its surface, so it comes last.
-    pub matter: Vec<(Path, Rgba)>,
+    /// It hides what is under its surface, so it comes last. Only what is inside
+    /// of the walls is seen.
+    pub wave: Path,
+    pub tone: Rgba,
+    pub flood: Option<Flood>,
+}
+
+/// The color of the voice runs out of the button: in this circle the wave has
+/// another one.
+#[derive(Debug, Clone, Copy)]
+pub struct Flood {
+    pub middle: Point,
+    pub radius: f64,
+    pub tone: Rgba,
 }
 
 /// Where the face is while something else carries it: an overlay that takes it
@@ -247,7 +222,7 @@ pub struct Bar {
     flood: Tween,
     tint: Tween,
     drops: Vec<Drop>,
-    salt: u32,
+    chance: Chance,
     loudness: f64,
     heard: f64,
     told: (f64, f64),
@@ -296,7 +271,7 @@ impl Bar {
             flood: Tween::new([0.0], standard),
             tint: Tween::new([0.0], standard),
             drops: Vec::new(),
-            salt: seed * 7919 + 13,
+            chance: Chance::new(seed),
             loudness: 0.0,
             heard: 0.0,
             told: (0.0, 0.0),
@@ -846,22 +821,16 @@ impl Bar {
         }
         for i in 0..look.drops {
             let side = if i % 2 == 1 { 1.0 } else { -1.0 };
-            let aside = lerp(30.0, 180.0, lerp(0.25, 1.0, self.chance()));
-            let from = lerp(6.0, 20.0, self.chance());
-            let up = lerp(170.0, 400.0, self.chance());
-            let radius = lerp(1.8, 4.4, self.chance());
+            let aside = self.chance.between([67.5, 180.0]);
+            let from = self.chance.between([6.0, 20.0]);
+            let up = self.chance.between([170.0, 400.0]);
+            let radius = self.chance.between([1.8, 4.4]);
             self.drops.push(Drop {
                 at: [x + side * from, top - 2.0],
                 speed: [side * aside * look.power, -up * look.power],
                 radius,
             });
         }
-    }
-
-    /// The same drops on every run with the same seed.
-    fn chance(&mut self) -> f64 {
-        self.salt = (self.salt * 9301 + 49297) % 233_280;
-        f64::from(self.salt) / 233_280.0
     }
 
     /// Moves the drops, and says where one falls back in, with its radius.
@@ -1026,20 +995,13 @@ impl Bar {
             left,
             right,
         };
-        let moment = self.moment();
         let wet = self.flood.now();
         let worked = match self.state {
             State::Thinking => self.clock.moment().energy.max(self.tint.now()),
             _ => self.tint.now(),
         };
-        let now = tones.rest.mix(tones.work, worked);
-        let mut matter = vec![(self.fill(&walls, &moment, None), now)];
-        if wet > 0.001 {
-            // The color of the voice runs out of the button
-            let x = self.button();
-            let far = x.max(width - x).hypot(height) * wet;
-            matter.push((self.fill(&walls, &moment, Some((x, far))), tones.work));
-        }
+        let tone = tones.rest.mix(tones.work, worked);
+        let button = self.button();
         let mut drops = Path::default();
         for drop in &self.drops {
             let m = Affine::IDENTITY.shift(drop.at[0], drop.at[1]);
@@ -1049,9 +1011,15 @@ impl Bar {
             walls,
             bar: tones.bar,
             drops,
-            drop: now.mix(tones.work, wet),
+            drop: tone.mix(tones.work, wet),
             face: self.face_picture(),
-            matter,
+            wave: self.wave(),
+            tone,
+            flood: (wet > 0.001).then(|| Flood {
+                middle: [button, height / 2.0],
+                radius: button.max(width - button).hypot(height) * wet,
+                tone: tones.work,
+            }),
         })
     }
 
@@ -1096,46 +1064,21 @@ impl Bar {
         })
     }
 
-    /// The matter inside of the walls, and inside of a circle around the middle
-    /// of the button: its place and its radius.
-    fn fill(&self, walls: &Walls, moment: &Moment, circle: Option<(f64, f64)>) -> Path {
-        let (mut top, mut floor) = (Vec::new(), Vec::new());
-        let mut places = walls.places();
-        if let Some((middle, radius)) = circle {
-            // Or its edge would be as rough as the places are far apart
-            const PARTS: u32 = 16;
-            let high = radius.min(walls.height / 2.0);
-            for part in 0..=PARTS {
-                let y = high * f64::from(part) / f64::from(PARTS);
-                let wide = (radius * radius - y * y).max(0.0).sqrt();
-                places.extend([middle - wide, middle + wide]);
-            }
-            places.retain(|x| (-walls.left..=walls.width + walls.right).contains(x));
-            places.sort_by(f64::total_cmp);
-        }
-        for x in places {
-            let Some(inset) = walls.inset(x) else {
-                continue;
-            };
-            let (mut high, mut low) = (inset, walls.height - inset);
-            if let Some((middle, radius)) = circle {
-                let reach = radius * radius - (x - middle) * (x - middle);
-                if reach <= 0.0 {
-                    continue;
-                }
-                high = high.max(walls.height / 2.0 - reach.sqrt());
-                low = low.min(walls.height / 2.0 + reach.sqrt());
-            }
-            if high >= low {
-                continue;
-            }
-            let surface = self.surface_of(moment, x.clamp(0.0, walls.width));
-            top.push([x, surface.clamp(high, low)]);
-            floor.push([x, low]);
-        }
-        floor.reverse();
-        top.extend(floor);
-        Path::polygon(top)
+    /// Everything under the surface, from wall to wall.
+    fn wave(&self) -> Path {
+        // Close enough to each other for a smooth outline
+        const GAP: f64 = 3.0;
+        let moment = self.moment();
+        let Shape { width, height, .. } = self.shape;
+        let [left, right] = self.give.all();
+        let (from, to) = (-left, width + right);
+        let count = ((to - from) / GAP).ceil() as usize;
+        let surface = (0..=count).map(|i| {
+            let x = lerp(from, to, i as f64 / count as f64);
+            let y = self.surface_of(&moment, x.clamp(0.0, width));
+            [x, y.clamp(0.0, height)]
+        });
+        Path::polygon(surface.chain([[to, height], [from, height]]))
     }
 }
 

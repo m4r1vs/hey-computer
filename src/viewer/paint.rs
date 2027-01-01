@@ -76,7 +76,14 @@ pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture) {
             snapshot.pop();
         }
     }
-    for (matter, color) in &picture.matter {
-        fill(snapshot, matter, *color);
+    snapshot.push_rounded_clip(&outline);
+    fill(snapshot, &picture.wave, picture.tone);
+    if let Some(flood) = picture.flood {
+        let ([x, y], radius) = (flood.middle.map(|at| at as f32), flood.radius as f32);
+        let around = graphene::Rect::new(x - radius, y - radius, 2.0 * radius, 2.0 * radius);
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(around, radius));
+        fill(snapshot, &picture.wave, flood.tone);
+        snapshot.pop();
     }
+    snapshot.pop();
 }

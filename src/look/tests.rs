@@ -156,14 +156,12 @@ fn any_width_and_height_gives_a_picture() {
         for _ in 0..60 {
             bar.advance(0.05);
             let picture = bar.picture().expect("it has its tones");
-            for (path, _) in &picture.matter {
-                for piece in &path.0 {
-                    let (Piece::Move([x, y]) | Piece::Line([x, y])) = *piece else {
-                        continue;
-                    };
-                    assert!((-10.0..=width + 10.0).contains(&x));
-                    assert!((-0.01..=height + 0.01).contains(&y));
-                }
+            for piece in &picture.wave.0 {
+                let (Piece::Move([x, y]) | Piece::Line([x, y])) = *piece else {
+                    continue;
+                };
+                assert!((-10.0..=width + 10.0).contains(&x));
+                assert!((0.0..=height).contains(&y));
             }
             // A field with many lines is not filled any higher
             assert!(bar.surface_at(width / 2.0) > height - 70.0);
