@@ -1365,6 +1365,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     controller.apply_theme_css();
 
     controller.composer.follow(&root_overlay);
+    controller.composer.set_away(!window.is_active());
 
     // Install centralized keyboard controller (`docs/VIEWER_SHORTCUTS.md`).
     controller.install_keys();
@@ -1432,6 +1433,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         let ctrl_weak = Rc::downgrade(&controller);
         window.connect_is_active_notify(move |_| {
             if let Some(c) = ctrl_weak.upgrade() {
+                c.composer.set_away(!c.window.is_active());
                 c.mark_seen();
                 c.sync_place();
             }
@@ -2058,8 +2060,10 @@ impl ViewerController {
     }
 
     fn phase(&self) -> Phase {
+        let live = self.live_turn.borrow();
         Phase {
             working: self.ui.borrow().is_streaming,
+            answering: live.as_ref().is_some_and(LiveTurnView::has_words),
             asked: self.open_question().is_some(),
         }
     }
@@ -3751,7 +3755,10 @@ impl ViewerController {
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
             }
-            StreamUiEvent::Chunk { .. } => self.grow_live_turn(),
+            StreamUiEvent::Chunk { .. } => {
+                self.grow_live_turn();
+                self.composer.set_phase(self.phase());
+            }
             StreamUiEvent::CardAction(result) => {
                 self.apply_card_action_result(&result);
             }

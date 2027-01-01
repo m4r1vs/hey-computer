@@ -207,11 +207,14 @@ impl Answer {
             return true;
         }
         let live = self.live.borrow();
-        live.as_ref().is_none_or(|live| {
-            !live.markdown.trim().is_empty()
-                || !live.widgets.is_empty()
-                || live.pending_question.is_some()
-        })
+        live.as_ref()
+            .is_none_or(|live| live.has_words() || live.pending_question.is_some())
+    }
+
+    /// The running answer has begun.
+    pub fn has_words(&self) -> bool {
+        let live = self.live.borrow();
+        live.as_ref().is_some_and(LiveTurnView::has_words)
     }
 
     /// What the running turn does, for a line.

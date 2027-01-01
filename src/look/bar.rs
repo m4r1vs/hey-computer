@@ -1,6 +1,7 @@
 //! The bar of a composer as a vessel: the wave fills its lower quarter, hits
 //! its walls and comes back, and the walls give way a little. Behind its upper
-//! edge sits the face. While Computer works it is under the surface.
+//! edge sits the face. While Computer thinks it is under the surface, until the
+//! first words of the answer.
 //!
 //! The face is always somewhere: on its seat behind the edge, on its way in or
 //! out, or under the surface ([`Phase`]). It finishes the jump it is in before
@@ -46,6 +47,8 @@ pub enum State {
     Listening,
     Thinking,
     Question,
+    /// The first words of the answer are there, and Computer still works.
+    Answering,
     Answer,
     Stopped,
 }
@@ -240,6 +243,8 @@ pub struct Bar {
     place: Place,
     carried: Option<Carried>,
     left_wave: bool,
+    /// Nobody has this window in front of them.
+    away: bool,
     later: Option<(f64, Later)>,
     still_due: Option<f64>,
 
@@ -292,6 +297,7 @@ impl Bar {
             },
             carried: None,
             left_wave: false,
+            away: false,
             later: None,
             still_due: None,
             face: Face::new(seed, Idle::Seated, reduced),
@@ -364,22 +370,31 @@ impl Bar {
             State::Stopped => turn.vessel.stopped,
             _ => turn.vessel.damping,
         };
-        let (worked, ms) = match state {
-            State::Thinking => (1.0, turn.tones.work_ms),
-            _ => (0.0, turn.tones.rest_ms),
+        let (worked, ms) = if self.works() {
+            (1.0, turn.tones.work_ms)
+        } else {
+            (0.0, turn.tones.rest_ms)
         };
         self.tint.go([worked], ms, self.reduced);
         if state != State::Listening {
             self.loudness = 0.0;
         }
         self.stir();
-        if !self.dives() {
-            self.cheers = state == State::Answer && from == State::Thinking;
+        // A short answer is over before the face is on its seat
+        if from == State::Thinking {
+            self.cheers = matches!(state, State::Answering | State::Answer);
         }
+        self.liven();
         if self.phase == Phase::Seat {
             self.express();
         }
         self.settle();
+    }
+
+    /// While its window does not have the focus, a face at rest holds still.
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+        self.liven();
     }
 
     /// A step of the work: the crest jumps and throws a swell to both sides.
@@ -420,7 +435,7 @@ impl Bar {
     pub fn set_look(&mut self, state: State, look: Option<Look>) {
         let Some(at) = look_index(state) else { return };
         if std::mem::replace(&mut self.looks[at], look) != look
-            && self.state == state
+            && look_index(self.state) == Some(at)
             && self.phase == Phase::Seat
             && (state != State::Answer || self.later.is_some())
         {
@@ -431,13 +446,13 @@ impl Bar {
 
     /// Something happens in this bar, so that it does not come to rest.
     pub fn stir(&mut self) {
-        if self.state == State::Thinking {
+        if self.works() {
             self.clock.run();
         } else {
             self.clock.drift();
         }
         let after = data::turn().flow.still_after_ms / 1000.0;
-        let rests = !matches!(self.state, State::Thinking | State::Listening);
+        let rests = !self.works() && self.state != State::Listening;
         self.still_due = (rests && !self.reduced).then(|| self.clock.now() + after);
     }
 
@@ -475,11 +490,22 @@ impl Bar {
         self.give.all()
     }
 
+    fn works(&self) -> bool {
+        matches!(self.state, State::Thinking | State::Answering)
+    }
+
     // ---- The face ------------------------------------------------------------
 
     /// Whether it should be under the surface.
     fn dives(&self) -> bool {
         self.state == State::Thinking && !self.reduced
+    }
+
+    /// Nobody sees what it does under the surface.
+    fn liven(&mut self) {
+        let still = self.phase == Phase::Under || (self.away && !self.works());
+        self.face
+            .set_idle(if still { Idle::Nothing } else { Idle::Seated });
     }
 
     fn express(&mut self) {
@@ -514,7 +540,7 @@ impl Bar {
                 face.set_mood(Mood::Asking);
                 face.look_at(look);
             }
-            State::Answer => {
+            State::Answering | State::Answer => {
                 face.set_mood(Mood::Calm);
                 face.look_at(look);
                 self.later = Some((now + life.answer_ms / 1000.0, Later::LookUp));
@@ -532,11 +558,7 @@ impl Bar {
         self.began = self.clock.now();
         self.flight = None;
         self.wet = false;
-        self.face.set_idle(if phase == Phase::Under {
-            Idle::Nothing
-        } else {
-            Idle::Seated
-        });
+        self.liven();
         match phase {
             Phase::Seat => {
                 self.express();
@@ -996,10 +1018,10 @@ impl Bar {
             right,
         };
         let wet = self.flood.now();
-        let worked = match self.state {
-            State::Thinking => self.clock.moment().energy.max(self.tint.now()),
-            _ => self.tint.now(),
-        };
+        let mut worked = self.tint.now();
+        if self.works() {
+            worked = worked.max(self.clock.moment().energy);
+        }
         let tone = tones.rest.mix(tones.work, worked);
         let button = self.button();
         let mut drops = Path::default();
@@ -1086,7 +1108,7 @@ fn look_index(state: State) -> Option<usize> {
     match state {
         State::Typing => Some(0),
         State::Question => Some(1),
-        State::Answer => Some(2),
+        State::Answering | State::Answer => Some(2),
         State::Rest | State::Listening | State::Thinking | State::Stopped => None,
     }
 }

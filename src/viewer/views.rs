@@ -241,6 +241,11 @@ impl LiveTurnView {
         }
     }
 
+    /// The answer has begun.
+    pub fn has_words(&self) -> bool {
+        !self.markdown.trim().is_empty() || !self.widgets.is_empty()
+    }
+
     /// Takes in what its stream says, and returns whether that was news. What a
     /// snapshot and the end mean is for who shows the turn.
     pub fn take(&mut self, event: &StreamUiEvent) -> bool {

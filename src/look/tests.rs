@@ -79,6 +79,27 @@ fn rest_costs_next_to_nothing() {
 }
 
 #[test]
+fn without_the_focus_it_holds_still_until_there_is_work() {
+    let mut bar = bar();
+    bar.set_away(true);
+    bar.advance(15.0);
+    assert_eq!(pictures(&mut bar, 60.0), 0);
+    bar.face.pointer(Some([300.0, 0.0]));
+    assert_eq!(pictures(&mut bar, 60.0), 0);
+
+    bar.set_state(State::Thinking);
+    assert!(pictures(&mut bar, 10.0) >= 300);
+    bar.set_state(State::Answering);
+    assert!(pictures(&mut bar, 10.0) >= 300);
+    bar.set_state(State::Answer);
+    bar.advance(15.0);
+    assert_eq!(pictures(&mut bar, 60.0), 0);
+
+    bar.set_away(false);
+    assert!(pictures(&mut bar, 60.0) > 0);
+}
+
+#[test]
 fn work_is_painted_thirty_times_a_second() {
     let mut bar = bar();
     bar.set_state(State::Thinking);
@@ -140,6 +161,24 @@ fn it_ends_the_jump_it_is_in_before_it_turns_round() {
     assert_eq!(seen, [Dive, Under, Rise, Seat]);
     assert!(bar.take_out());
     assert!(!bar.take_out());
+}
+
+#[test]
+fn it_comes_up_with_the_first_words_and_stays_up() {
+    let mut bar = bar();
+    bar.set_state(State::Thinking);
+    bar.advance(3.0);
+    assert_eq!(bar.phase(), Phase::Under);
+    bar.set_state(State::Answering);
+    bar.advance(3.0);
+    for _ in 0..50 {
+        bar.step();
+        bar.advance(0.2);
+        assert_eq!(bar.phase(), Phase::Seat);
+    }
+    // The wave still works
+    let count = pictures(&mut bar, 10.0);
+    assert!(count >= 300, "{count} pictures in 10 s");
 }
 
 #[test]
