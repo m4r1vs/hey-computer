@@ -192,7 +192,7 @@ private fun HistoryActiveThread.toRow(
 
 private fun HistoryItem.toRow(answers: Map<QuestionKey, GivenAnswer>): ListedConversation {
     val copy = SharedCopy.shared
-    val isFailed = failed || status == TurnStatus.FAILED
+    val isFailed = status == TurnStatus.FAILED
     return ListedConversation(
         id = conversationId,
         title = title.ifBlank { "Conversation #$conversationId" },

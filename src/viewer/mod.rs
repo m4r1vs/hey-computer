@@ -6318,10 +6318,8 @@ journal: Journal
                             error_preview: None,
                             project_slug: None,
                             unseen: false,
-                            failed: false,
                         }],
                         active_threads: Vec::new(),
-                        older_unseen: Vec::new(),
                     },
                     Request::ScheduleList { .. } => Reply::ScheduleList {
                         schedules: vec![sched_bg.clone()],

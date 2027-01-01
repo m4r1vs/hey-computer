@@ -9,7 +9,7 @@ final class ConversationListTests: XCTestCase {
 
     private func entry(_ turn: UInt64, of conversation: UInt64? = nil, on day: String = "2026-12-29", unseen: Bool = false, failed: Bool = false) -> HistoryEntry {
         var entry = HistoryEntry(id: "\(turn)", turnId: turn, conversationId: conversation ?? turn, title: "T\(turn)", createdDate: day)
-        (entry.unseen, entry.failed) = (unseen, failed)
+        (entry.unseen, entry.status) = (unseen, failed ? "failed" : "completed")
         return entry
     }
 

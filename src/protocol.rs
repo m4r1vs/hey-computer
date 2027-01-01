@@ -991,7 +991,8 @@ pub enum Request {
     TurnSeen {
         id: u64,
     },
-    /// Fetch the completed turns of the conversation that turn `id` belongs to, oldest first.
+    /// Fetch the turns that are over of the conversation that turn `id` belongs to, oldest first:
+    /// completed, failed and stopped ones, not a message that was taken back while it waited.
     ConversationGet {
         id: u64,
         /// `false` ends the conversation at turn `id`. Until 2026-12 this was called
@@ -1626,10 +1627,6 @@ pub enum Reply {
         /// The newest `limit` conversations.
         items: Vec<crate::store::HistoryItem>,
         active_threads: Vec<crate::store::HistoryActiveThread>,
-        /// Older conversations than `items` with an answer that nobody has opened, the newest
-        /// first. At most 20, and none for a search or with `no_threads`.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        older_unseen: Vec<crate::store::HistoryItem>,
     },
     Turn {
         turn: Option<Box<crate::store::TurnRecord>>,

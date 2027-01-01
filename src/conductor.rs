@@ -11972,16 +11972,18 @@ impl Conductor {
             store.flush().await;
         }
         let mut turns = tokio::task::spawn_blocking(move || {
-            store::conversation_turns_for_replay(
+            store::conversation_page(
                 &state_dir,
                 target_id,
                 include_later,
+                None,
                 MAX_SEEDED_HISTORY_TURNS,
             )
         })
         .await
         .ok()
         .and_then(Result::ok)
+        .map(|page| page.turns)
         .unwrap_or_default();
         if let Some(excl) = exclude_turn_id {
             turns.retain(|t| t.id != excl);

@@ -389,8 +389,6 @@ data class HistoryItem(
     val projectSlug: String? = null,
     /** An answer that nobody has opened on any device. [Request.TurnSeen] takes the mark away. */
     val unseen: Boolean = false,
-    /** The turn that ended last has failed, also if this item is about an older one with an answer. */
-    val failed: Boolean = false,
 )
 
 @Serializable
@@ -774,9 +772,6 @@ sealed interface Reply {
         val items: List<HistoryItem>,
         @SerialName("active_threads")
         val activeThreads: List<HistoryActiveThread>,
-        /** Older ones than [items] that nobody has opened. */
-        @SerialName("older_unseen")
-        val olderUnseen: List<HistoryItem> = emptyList(),
     ) : Reply
 
     @Serializable

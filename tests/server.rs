@@ -28,7 +28,7 @@ use hey_computer::server::auth::{CSRF_HEADER, HEADER_SSL_CLIENT_CERT, HEADER_SSL
 use hey_computer::server::ca::{
     PrivateCa, first_cert_der_from_pem, generate_client_csr, generate_self_signed_server_cert,
 };
-use hey_computer::store::{self, AuditOutcome, DeviceRole};
+use hey_computer::store::{self, AuditOutcome, DeviceRole, TurnStatus};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
 };
@@ -1647,7 +1647,7 @@ async fn an_answer_that_was_opened_on_one_device_is_seen_everywhere() {
                 let found = items.iter().filter(|i| is(i)).map(|i| i.conversation_id);
                 found.collect::<Vec<_>>()
             };
-            (of(|i| i.unseen), of(|i| i.failed))
+            (of(|i| i.unseen), of(|i| i.status == TurnStatus::Failed))
         }
         other => panic!("{other:?}"),
     };

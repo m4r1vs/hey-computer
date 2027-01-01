@@ -36,7 +36,7 @@ public enum ConversationRow: Equatable, Identifiable, Sendable {
             if thread.pendingQuestion != nil || thread.status == "needs_attention" { return .question }
             return thread.status == "queued" ? .queued : .running
         case .ended(let entry):
-            if entry.failed { return .failed }
+            if entry.status == "failed" { return .failed }
             return entry.unseen ? .unseen : .plain
         }
     }
@@ -62,7 +62,7 @@ public enum ConversationRow: Equatable, Identifiable, Sendable {
                 return step.isEmpty ? copy.list.running : step
             }
         case .ended(let entry):
-            if entry.failed { return copy.turn.failed }
+            if entry.status == "failed" { return copy.turn.failed }
             let answer = Self.line(entry.answerSnippet.isEmpty ? entry.snippet : entry.answerSnippet)
             return answer.isEmpty && entry.status == "cancelled" ? copy.turn.cancelled : answer
         }

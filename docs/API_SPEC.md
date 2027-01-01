@@ -150,18 +150,15 @@ observed` (hidden, restricted or `caller` turns). `history_feed.active_threads` 
 running, queued or `needs_attention` turns; finished results come from `turn_get` or
 `conversation_get`.
 
-**Lists.** `history_feed` answers with `active_threads` (questions, then running, then queued),
-`items`, the newest `limit` conversations that are over, the newest first, and `older_unseen`, up to
-20 older ones with the mark `unseen`. That one is left out when it is empty, and always for a `query`
-and with `no_threads`. Two marks are left out when they are false:
+**Lists.** `history_feed` answers with `active_threads` (one per conversation: questions, then
+running, then queued) and `items`, the newest `limit` conversations that are over, the newest first.
+An item has `unseen: true` if the conversation has an answer that nobody has opened on any device; the
+mark is left out when it is false. Show it after the active ones and before the days; it comes in its
+place by time, so move it yourself. Every run of a schedule is a conversation with a mark of its own.
 
-- `unseen: true`: the conversation has an answer that nobody has opened on any device. Show it after
-  the active ones and before the days, together with `older_unseen`. An item is in its place by time,
-  so move it yourself. A new answer of a schedule takes the mark from that schedule's earlier runs.
-- `failed: true`: the turn that ended last has failed. It stays in its place by time. Without
-  `include_failed` the item is then about the newest turn with an answer, and a conversation that
-  has none is missing. With it the item is about the newest turn, whose `status` can also be
-  `cancelled`.
+With `include_failed` an item is about the newest turn, whose `status` can also be `failed` or
+`cancelled`. Without it, it is about the newest turn with an answer, and a conversation that has none is
+missing.
 
 The apps of this repository show the same state in the same way. Only what is active has a mark in
 front of the title, so the titles of each group begin below each other:
@@ -190,8 +187,9 @@ need no call: a request with `wait: true`, and a person's next message in the co
 cancelled and suppressed turns are never unseen, nor is what was finished before the server knew this
 call.
 
-**Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
-oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
+**Long conversations.** `conversation_get {id, limit}` returns the newest `limit` turns that are over,
+oldest first, and `has_more` if there are older ones. Failed and stopped turns are among them, but not
+a message that was taken back while it waited. For those, ask again with `before` set to the id
 of the first turn received. Without `limit` it returns all. A reply whose turns would be longer than
 16 MiB of JSON has fewer of them and `has_more`, also without `limit`, and always at least one.
 

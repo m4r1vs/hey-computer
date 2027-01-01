@@ -706,8 +706,6 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public var status: String
     /// An answer that nobody has opened on any device. The command `turn_seen` takes the mark away.
     public var unseen: Bool
-    /// The turn of the conversation that ended last has failed.
-    public var failed: Bool
 
     public init(
         id: String,
@@ -730,8 +728,7 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         createdAt: String = "",
         projectSlug: String? = nil,
         status: String = "",
-        unseen: Bool = false,
-        failed: Bool = false
+        unseen: Bool = false
     ) {
         self.id = id
         self.turnId = turnId
@@ -754,7 +751,6 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.projectSlug = projectSlug
         self.status = status
         self.unseen = unseen
-        self.failed = failed
     }
 
     public init(from decoder: Decoder) throws {
@@ -781,7 +777,6 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.projectSlug = try c.decodeFlexIfPresent(String.self, "projectSlug", "project_slug")
         self.status = try c.decodeFlexIfPresent(String.self, "status") ?? ""
         self.unseen = try c.decodeFlexIfPresent(Bool.self, "unseen") ?? false
-        self.failed = try c.decodeFlexIfPresent(Bool.self, "failed") ?? false
     }
 }
 

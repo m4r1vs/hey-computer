@@ -197,13 +197,11 @@ impl Daemon {
                 now_ms,
                 items,
                 active_threads,
-                older_unseen,
             } => Ok(HistoryFeed {
                 now_ms,
                 query: None,
                 active_threads,
                 items,
-                older_unseen,
             }),
             other => Err(unexpected(&other)),
         }

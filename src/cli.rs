@@ -2573,13 +2573,11 @@ async fn history_cmd(
                 now_ms,
                 items,
                 active_threads,
-                older_unseen,
             } => store::HistoryFeed {
                 now_ms,
                 query,
                 items,
                 active_threads,
-                older_unseen,
             },
             other => return unexpected(other),
         }
@@ -2589,13 +2587,11 @@ async fn history_cmd(
                 now_ms,
                 items,
                 active_threads,
-                older_unseen,
             }) => store::HistoryFeed {
                 now_ms,
                 query,
                 items,
                 active_threads,
-                older_unseen,
             },
             Ok(other) => return unexpected(other),
             Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
@@ -7590,7 +7586,6 @@ mod tests {
                 error_preview: None,
                 project_slug: Some("demo".to_string()),
                 unseen: false,
-                failed: false,
             },
             store::HistoryItem {
                 id: 20,
@@ -7615,7 +7610,6 @@ mod tests {
                 error_preview: None,
                 project_slug: None,
                 unseen: false,
-                failed: false,
             },
         ];
 
@@ -7762,10 +7756,8 @@ mod tests {
                             error_preview: None,
                             project_slug: None,
                             unseen: false,
-                            failed: false,
                         }],
                         active_threads: Vec::new(),
-                        older_unseen: Vec::new(),
                     },
                     Request::TurnGet { id: 42 } => Reply::Turn {
                         turn: Some(Box::new(turn_for_server.clone())),

@@ -220,7 +220,11 @@ class ConversationListModelTest {
     fun whatNobodyHasSeenStandsBeforeTheDays() {
         val now = NOON.toInstant().toEpochMilli()
         fun at(turn: Long, time: ZonedDateTime, isUnseen: Boolean = false, hasFailed: Boolean = false) =
-            done(turn, turn).copy(createdAtMs = time.toInstant().toEpochMilli(), unseen = isUnseen, failed = hasFailed)
+            done(turn, turn).copy(
+                createdAtMs = time.toInstant().toEpochMilli(),
+                unseen = isUnseen,
+                status = if (hasFailed) TurnStatus.FAILED else TurnStatus.COMPLETED,
+            )
 
         val rows = listConversations(
             active = listOf(turn(20, 20, TurnStatus.RUNNING)),

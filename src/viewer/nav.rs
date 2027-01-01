@@ -103,7 +103,7 @@ fn active_entry(thread: &ViewerActiveThread) -> Entry {
 
 fn past_entry(entry: &HistoryEntry, now_ms: i64, today: &str) -> Entry {
     let words = copy::shared();
-    let (mark, line) = if entry.failed || entry.status == "failed" {
+    let (mark, line) = if entry.status == "failed" {
         (Mark::Failed, words.turn.failed.clone())
     } else if entry.status == "cancelled" {
         (Mark::Done, words.turn.cancelled.clone())
@@ -1543,7 +1543,6 @@ mod tests {
             items: vec![
                 past(6, "2026-12-30", |_| {}),
                 past(5, "2026-12-30", |entry| {
-                    entry.failed = true;
                     entry.status = "failed".into();
                 }),
                 past(4, "2026-12-29", |entry| entry.unseen = true),

@@ -63,7 +63,7 @@ fun buildPickerConversations(
     for (item in feed.items.sortedBy { !it.unseen }) {
         if (result.size >= maxItems) break
         if (!seen.add(item.conversationId)) continue
-        val isFailed = item.failed || item.status == TurnStatus.FAILED
+        val isFailed = item.status == TurnStatus.FAILED
         val date = Instant.ofEpochMilli(item.createdAtMs).atZone(zone).toLocalDate().toString()
         result += PickerConversation(
             conversationId = item.conversationId,
