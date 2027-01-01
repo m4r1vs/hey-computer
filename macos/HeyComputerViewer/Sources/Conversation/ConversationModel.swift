@@ -248,11 +248,10 @@ public final class ConversationModel {
         ), place: place, hasSent: hasSent)
     }
 
-    public func setLook(_ look: PageLook, accent: Color, needsYou: Color) {
+    public func setLook(_ look: PageLook, accent: Color) {
         view.pool.look = look
-        guard cards.accent != accent || view.needsYou != needsYou else { return }
+        guard cards.accent != accent else { return }
         cards.accent = accent
-        view.needsYou = needsYou
         view.accentChanged()
     }
 

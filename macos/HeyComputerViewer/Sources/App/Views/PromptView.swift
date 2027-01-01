@@ -1,6 +1,7 @@
 import SwiftUI
 import ViewerCards
 import ViewerConversation
+import ViewerLook
 import ViewerShared
 
 /// The composer and the answer that comes out of it.
@@ -77,7 +78,7 @@ struct PromptView: View {
         .onChange(of: colorScheme) { _, scheme in
             appState.themeManager.syncSystemColorScheme(scheme)
         }
-        .themeColor(appState.themeManager.accent, needsYou: appState.themeManager.needsYou)
+        .themeColor(appState.themeManager.accent)
     }
 
     /// Where it begins: as high as the picker of DarwinShims, which opens with the neighboring keys
@@ -153,18 +154,17 @@ struct AnswerSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var isOpaque
-    @Environment(\.needsYou) private var needsYou
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: surface.radius)
         let isDark = colorScheme == .dark
         let paper = FlexokiPalette.paperBackground(isDark: isDark)
         if isOpaque || contrast == .increased {
-            shape.fill(surface == .question ? paper.mix(with: needsYou, by: QuestionCard.strength) : paper)
+            shape.fill(surface == .question ? NeedsYouColors.colors(colorScheme).paper : paper)
                 .strokeBorder(.primary.opacity(contrast == .increased ? 0.6 : 0.15))
         } else {
             Color.clear
-                .background(needsYou.opacity(surface == .question ? QuestionCard.strength : 0), in: shape)
+                .background(surface == .question ? NeedsYouColors.colors(colorScheme).tint : .clear, in: shape)
                 .background(.black.opacity(isDark ? 0.3 : 0), in: shape)
                 .glassEffect(.regular, in: shape)
                 // The text of an answer below would be seen through a bubble.

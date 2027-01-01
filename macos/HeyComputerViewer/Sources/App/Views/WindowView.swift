@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import ViewerCards
 import ViewerConversation
+import ViewerLook
 import ViewerShared
 
 // MARK: - Local Keyboard Shortcut Monitor
@@ -119,7 +120,7 @@ public struct WindowView: View {
             if isShown, appState.findVisible { closeFindBar() }
         }
         // Around the sheets too.
-        .themeColor(accentColor, needsYou: appState.themeManager.needsYou)
+        .themeColor(accentColor)
     }
 
     private var content: some View {
@@ -223,10 +224,10 @@ public struct WindowView: View {
                     Text("\(waiting)")
                         .font(.system(size: 12, weight: .bold))
                         .monospacedDigit()
-                        .foregroundStyle(.white)
+                        .foregroundStyle(NeedsYouColors.colors(colorScheme).signInk)
                         .padding(.horizontal, 6)
                         .frame(minWidth: 20, minHeight: 20)
-                        .background { Capsule().fill(.tint).prominentTint(appState.themeManager.needsYou) }
+                        .background(NeedsYouColors.colors(colorScheme).sign, in: .capsule)
                         .accessibilityLabel(appState.copy.list.waiting(waiting))
                 }
             }

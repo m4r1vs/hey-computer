@@ -330,7 +330,7 @@ public final class AppState {
     }
 
     private func syncLook() {
-        conversation.setLook(pageLook, accent: themeManager.accent, needsYou: themeManager.needsYou)
+        conversation.setLook(pageLook, accent: themeManager.accent)
         conversation.thinkingLabels = profileThinkingLabels
         conversation.showsInfo = bootFlags.showTurnInfo
         conversation.keepsDropCaps = keepsDropCaps

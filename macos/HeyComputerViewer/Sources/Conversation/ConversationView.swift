@@ -131,8 +131,6 @@ public final class ConversationView: NSView {
     static let nearEnd: CGFloat = 160
 
     public var actions = Actions()
-    /// See `EnvironmentValues.needsYou`.
-    var needsYou = Color.accentColor
     /// The reader or the app has scrolled.
     public var onScroll: ((CGFloat) -> Void)?
     /// How high all of it is, with the insets.
@@ -856,7 +854,7 @@ public final class ConversationView: NSView {
     }
 
     private func host(_ view: NSView, _ content: some View) {
-        (view as? HostedBlock)?.show(AnyView(content.themeColor(cards.accent, needsYou: needsYou)))
+        (view as? HostedBlock)?.show(AnyView(content.themeColor(cards.accent)))
     }
 
     /// Another accent, which the views do not ask for.
