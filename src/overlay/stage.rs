@@ -427,7 +427,7 @@ impl Stage {
         let imp = self.imp();
         let (back, gone) = self.read(|motion| {
             (
-                !motion.sent.moving() && motion.sent.now() == 0.0,
+                motion.sent.target() == [0.0] && motion.sent.now().abs() < 0.002,
                 !motion.out.moving() && motion.out.now() == 0.0,
             )
         });
@@ -872,6 +872,11 @@ impl Stage {
         } else {
             ((WIDE - body.wide) / 2.0).max(0.0)
         };
+        let field = if settled {
+            field
+        } else {
+            body.y + (body.high - high) / 2.0
+        };
         let below = self.hint();
         let words = parts
             .text
@@ -884,7 +889,7 @@ impl Stage {
         let aside = WORDS * (size - 1.0) / 2.0;
         put(
             &parts.text,
-            left + LEFT + aside,
+            left + LEFT + aside + cut,
             field + text,
             WORDS,
             words,

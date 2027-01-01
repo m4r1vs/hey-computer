@@ -207,9 +207,12 @@ impl Answer {
     /// What the running turn does, for a line.
     pub fn step(&self) -> String {
         let live = self.live.borrow();
-        let step = live.as_ref().and_then(|live| live.progress.clone());
-        let step = step.filter(|step| !step.trim().is_empty());
-        step.unwrap_or_else(|| copy::shared().turn.thinking.clone())
+        let step = live.as_ref().and_then(|live| {
+            let note = live.status_notes.last().map(|note| note.text.as_str());
+            live.progress.as_deref().or(note)
+        });
+        let step = step.map(str::trim).filter(|step| !step.is_empty());
+        step.unwrap_or(&copy::shared().turn.thinking).to_string()
     }
 
     /// The whole answer, as it was written.

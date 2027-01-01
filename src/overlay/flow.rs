@@ -501,7 +501,7 @@ impl Flow {
     fn listened_in_vain(self: &Rc<Self>, listening: Listening) {
         self.at.set(listening.from);
         self.stage.show_words("", "");
-        self.field.set_text(&listening.draft);
+        self.put(&listening.draft);
         self.settle();
     }
 
@@ -621,7 +621,7 @@ impl Flow {
                 return;
             }
             flow.open(Subject::default());
-            flow.field.set_text(&text);
+            flow.put(&text);
         });
     }
 
@@ -826,6 +826,14 @@ impl Flow {
         self.paint();
         self.resize(true);
         self.look_at_caret();
+    }
+
+    /// A text that nobody types. It has its size at once.
+    fn put(&self, text: &str) {
+        let tier = self.stage.fit_field(text);
+        self.tier.set(tier);
+        self.field.set_size(tier);
+        self.field.set_text(text);
     }
 
     /// The text and its field have the size that fits.
@@ -1123,7 +1131,7 @@ impl Flow {
     fn give_back(self: &Rc<Self>, text: &str, why: &str) {
         if self.at.get() != At::Away {
             let typed = self.field.typed();
-            self.field.set_text(format!("{text}\n\n{typed}").trim_end());
+            self.put(format!("{text}\n\n{typed}").trim_end());
             tracing::warn!("{why}");
         }
     }
@@ -1212,10 +1220,9 @@ impl Flow {
         let flow = Rc::clone(self);
         self.stage.when(Moment::Back, move || {
             flow.stage.forget_request();
-            if flow.at.get() == At::Open && flow.field.typed().is_empty() {
-                flow.field.set_text(&text);
+            if flow.at.get() == At::Open {
+                flow.put(&(text + &flow.field.typed()));
             }
-            flow.resize(false);
             flow.paint();
         });
     }
@@ -1236,8 +1243,8 @@ impl Flow {
         if sent.is_some() {
             self.take_words_back(sent);
         }
-        let flow = Rc::clone(self);
-        self.stage.after(300, move || flow.stage.open_sheet());
+        // It often has just begun to dive
+        self.rise(1200);
     }
 
     // ---- The answer ----------------------------------------------------------
@@ -1267,7 +1274,7 @@ impl Flow {
                 drop(sent);
                 self.tell_caller(true);
             }
-            StreamUiEvent::Progress { .. } => {
+            StreamUiEvent::Progress { .. } | StreamUiEvent::StatusNote { .. } => {
                 let step = self.answer.step();
                 if self.step.replace(step.clone()) != step && self.at.get() == At::Thinking {
                     self.field.bar.step();
@@ -1322,18 +1329,23 @@ impl Flow {
         }
     }
 
-    /// The answer rises under the face, which comes out of the wave first.
+    /// The answer, as soon as there is something to read.
     fn show_answer(self: &Rc<Self>) {
-        if !self.answer.has_text() || self.stage.has_sheet() || self.opens.get() {
-            return;
+        if self.answer.has_text() && !self.stage.has_sheet() && !self.opens.get() {
+            self.rise(FACE_MS);
         }
+    }
+
+    /// The panel rises under the face, which comes out of the wave first, but waits for it no longer
+    /// than `patience`.
+    fn rise(self: &Rc<Self>, patience: u64) {
         if self.field.bar.phase() == FacePhase::Seat {
             self.stage.open_sheet();
             return;
         }
         self.opens.set(true);
         let flow = Rc::clone(self);
-        self.stage.after(FACE_MS, move || {
+        self.stage.after(patience, move || {
             if flow.opens.take() {
                 flow.stage.open_sheet();
             }
