@@ -426,15 +426,7 @@ fn resolve_startup_with_transport(
     let mut scroll_y = 0.0;
     let explicit = turn_id.is_some() || file.is_some();
     if !explicit && let Some(ref target) = cli.schedule {
-        turn_id = loader::load_schedule_detail_with_transport(
-            local_db_dir,
-            effective_transport,
-            target,
-            &HashSet::new(),
-            cli.drop_cap,
-        )?
-        .and_then(|detail| detail.latest_turn)
-        .and_then(|turn| turn.turn_id);
+        turn_id = loader::latest_schedule_turn_id(local_db_dir, effective_transport, target)?;
     } else if !explicit
         && cli.resume
         && let Some(saved) = load_viewer_resume_state(state_dir)
@@ -976,7 +968,6 @@ pub fn run() -> Result<()> {
     let initial_feed = cli.snapshot.is_some().then(|| {
         query_history_feed_with_live_status_transport(
             local_store_dir,
-            None,
             transport.as_ref(),
             "",
             FEED_LIMIT,
@@ -2364,7 +2355,6 @@ impl ViewerController {
         let load = move || {
             query_history_feed_with_live_status_transport(
                 local_dir.as_deref(),
-                None,
                 transport.as_ref(),
                 &query,
                 FEED_LIMIT,
@@ -4547,192 +4537,6 @@ fn resolve_startup(
 }
 
 #[cfg(test)]
-fn update_active_widget_data(
-    state: &AppState,
-    widget_kind: &str,
-    target_id: Option<&str>,
-    new_data: &serde_json::Value,
-) -> Result<()> {
-    let target_id = target_id.map(str::trim).filter(|s| !s.is_empty());
-    let updated_turn = {
-        let mut thread = state.active_thread.borrow_mut();
-        thread.turns.iter_mut().rev().find_map(|turn| {
-            let w = turn.widgets.iter_mut().rev().find(|w| {
-                w.kind == widget_kind && (target_id.is_none() || target_id == Some(w.id.as_str()))
-            })?;
-            w.data = new_data.clone();
-            w.view = None;
-            w.rev = None;
-            Some((turn.turn_id, turn.widgets.clone()))
-        })
-    };
-    if let Some((Some(turn_id), widgets)) = updated_turn
-        && let Some(ref state_dir) = state.state_dir
-        && state_dir.join(store::DB_FILE).exists()
-        && let Ok(turn_id_i64) = i64::try_from(turn_id)
-    {
-        store::update_turn_widgets(state_dir, turn_id_i64, &widgets)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn resolve_fast_profile(config: &Config) -> Option<String> {
-    let configured = config.routing.fast_profile.trim();
-    if !configured.is_empty() && configured != "default" && config.profiles.contains_key(configured)
-    {
-        return Some(configured.to_string());
-    }
-    if config.profiles.contains_key("fast") {
-        return Some("fast".to_string());
-    }
-    if config.routing.enabled && configured == "default" {
-        return Some("default".to_string());
-    }
-    None
-}
-
-#[cfg(test)]
-fn is_day_plan_confirm_clean(markdown: &str, widgets: &[WidgetSpec], denied: &[String]) -> bool {
-    if !denied.is_empty() {
-        return false;
-    }
-    let mut saw_activated = false;
-    for w in widgets {
-        if w.kind == "day_plan" {
-            let status = w
-                .data
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if status == "error" || status == "failed" {
-                return false;
-            }
-            if status == "activated" {
-                saw_activated = true;
-            }
-        }
-    }
-    saw_activated || !markdown.trim().is_empty()
-}
-
-#[cfg(test)]
-fn build_export_document_from_msg(
-    msg: &hey_computer::viewer_core::IncomingMessage,
-    state: &AppState,
-    scope: ExportScope,
-) -> ExportDocument {
-    use serde_json::Value;
-    let thread = state.active_thread.borrow();
-    let title = msg
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&thread.title);
-
-    let mut all_turns: Vec<ExportTurn> =
-        if let Some(arr) = msg.turns.as_ref().and_then(Value::as_array) {
-            arr.iter()
-                .filter_map(|item| {
-                    let obj = item.as_object()?;
-                    let markdown = obj
-                        .get("markdown")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let widget_html = obj
-                        .get("widgetHtml")
-                        .or_else(|| obj.get("widget_html"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    Some(ExportTurn {
-                        prompt: obj
-                            .get("prompt")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        hide_prompt: obj
-                            .get("hidePrompt")
-                            .or_else(|| obj.get("hide_prompt"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        created_at: obj
-                            .get("createdAt")
-                            .or_else(|| obj.get("created_at"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        profile: obj
-                            .get("profile")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        lane: obj
-                            .get("lane")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        markdown,
-                        widget_html,
-                    })
-                })
-                .collect()
-        } else {
-            let widget_by_turn = msg.widget_html_by_turn.as_deref().unwrap_or(&[]);
-            thread
-                .turns
-                .iter()
-                .enumerate()
-                .map(|(idx, turn)| {
-                    let widget_html = widget_by_turn
-                        .get(idx)
-                        .and_then(|opt| opt.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    ExportTurn {
-                        prompt: turn.prompt.clone(),
-                        hide_prompt: turn.hide_prompt,
-                        created_at: turn.created_at.clone(),
-                        profile: turn.profile.clone(),
-                        lane: turn.lane.clone(),
-                        markdown: turn.markdown.clone(),
-                        widget_html,
-                    }
-                })
-                .collect()
-        };
-
-    if all_turns.is_empty()
-        && let Some(raw_md) = msg.markdown.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        all_turns.push(ExportTurn {
-            prompt: String::new(),
-            hide_prompt: true,
-            created_at: thread.created_at.clone(),
-            profile: String::new(),
-            lane: "thread".to_string(),
-            markdown: raw_md.to_string(),
-            widget_html: None,
-        });
-    }
-
-    ExportDocument::from_turns(
-        title,
-        &thread.created_at,
-        thread.project_slug.clone(),
-        &all_turns,
-        scope,
-        msg.turn_index,
-    )
-}
-
-#[cfg(test)]
 mod card_tests;
 
 #[cfg(test)]
@@ -4740,34 +4544,29 @@ mod tests {
     use super::actions::{
         DistillHunk, ViewerResumeState, apply_distill_hunks, approve_distill_changes,
         execute_snippet_with_timeout, insert_journal_task_prepend,
-        insert_journal_task_prepend_in_section, plan_openhue_commands, sanitize_skill_slug,
-        save_skill_files, save_to_vault, toggle_journal_task_line,
+        insert_journal_task_prepend_in_section, sanitize_skill_slug, save_skill_files,
+        save_to_vault,
     };
     use super::loader::{
-        ViewerHistoryFeed, ViewerThread, ViewerTurn, is_morning_brief_turn, load_schedule_detail,
-        load_schedule_summaries, parse_answer_filename_turn_id, parse_numeric_turn_arg,
-        query_history_entries, resolve_initial_thread,
+        ViewerHistoryFeed, ViewerThread, is_morning_brief_turn, latest_schedule_turn_id,
+        parse_answer_filename_turn_id, parse_numeric_turn_arg,
+        resolve_initial_thread_with_transport,
     };
     use super::stream::normalize_ask_profile;
     use super::{
-        AppState, Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles,
-        build_export_document_for_thread, gio, is_valid_app_id, safe_join_asset,
-        update_active_widget_data,
+        AppState, Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles, gio, is_valid_app_id,
+        safe_join_asset,
     };
     use clap::Parser;
     use hey_computer::config::{Config, History as HistoryConfig};
     use hey_computer::protocol::{FailReason, WidgetSpec};
     use hey_computer::store::{
-        FailureDeliver, Lane, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus, get_turn,
-        unix_timestamp_ms,
+        FailureDeliver, Lane, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus,
     };
     use hey_computer::viewer_core::{
-        IncomingMessage, InvalidPayloadContext, IpcEnvelopeError, LiveCompletedTurnInput,
-        build_live_completed_turn, build_live_stream_start_payload, build_profile_thinking_labels,
-        escape_json_for_inline_script, format_day_plan_confirm_prompt,
-        format_day_plan_draft_reply_prompt, invalid_ipc_payload_events, memory_snapshot_payload,
-        mime_for_path, parse_hc_local_image_uri, parse_optional_u64,
-        resolve_live_prompt_visibility, resolve_local_image_path, verify_ipc_envelope,
+        LiveCompletedTurnInput, build_live_completed_turn, build_profile_thinking_labels,
+        escape_json_for_inline_script, parse_hc_local_image_uri, resolve_live_prompt_visibility,
+        resolve_local_image_path,
     };
     use serde_json::json;
     use std::cell::{Cell, RefCell};
@@ -4919,7 +4718,6 @@ mod tests {
             safe_join_asset(base, "fonts/Euler-Math.otf").as_deref(),
             Some(Path::new("/tmp/assets/fonts/Euler-Math.otf"))
         );
-        assert_eq!(mime_for_path("fonts/Euler-Math.otf"), "font/otf");
         assert!(safe_join_asset(base, "../Cargo.toml").is_none());
         assert!(safe_join_asset(base, "fonts/../../secret").is_none());
         assert!(safe_join_asset(base, "/etc/passwd").is_none());
@@ -5015,7 +4813,7 @@ mod tests {
     }
 
     #[test]
-    fn prepends_and_toggles_journal_tasks_in_place() {
+    fn prepends_journal_tasks_in_place() {
         let existing_with_tasks = "# 2026-11-25\n\n## Tasks\n- [x] Done item\n- [ ] Second item\n\n## Notes\nMet at noon.\n";
         let updated = insert_journal_task_prepend(existing_with_tasks, "New top task");
         assert_eq!(
@@ -5033,34 +4831,6 @@ mod tests {
         let no_heading = "Plain note paragraph.\n";
         let at_top = insert_journal_task_prepend(no_heading, "Top task");
         assert_eq!(at_top, "- [ ] Top task\n\nPlain note paragraph.\n");
-
-        let with_tag = "# Journal\n\n- [ ] Send summary #studio\n";
-        let (checked, is_done) =
-            toggle_journal_task_line(with_tag, "Send summary", None).expect("toggle on");
-        assert!(is_done);
-        assert_eq!(checked, "# Journal\n\n- [x] Send summary #studio\n");
-
-        let (unchecked, is_done2) =
-            toggle_journal_task_line(&checked, "Send summary", None).expect("toggle off");
-        assert!(!is_done2);
-        assert_eq!(unchecked, "# Journal\n\n- [ ] Send summary #studio\n");
-
-        let with_nested = "- [ ] Parent task\n\t- [ ] Nested subtask\n\t\t- [ ] Deep subtask\n";
-        let (nested_done, is_nested_done) =
-            toggle_journal_task_line(with_nested, "Nested subtask", None).expect("toggle nested");
-        assert!(is_nested_done);
-        assert_eq!(
-            nested_done,
-            "- [ ] Parent task\n\t- [x] Nested subtask\n\t\t- [ ] Deep subtask\n"
-        );
-        let (deep_done, is_deep_done) =
-            toggle_journal_task_line(&nested_done, "Deep subtask", Some(true))
-                .expect("toggle deep");
-        assert!(is_deep_done);
-        assert_eq!(
-            deep_done,
-            "- [ ] Parent task\n\t- [x] Nested subtask\n\t\t- [x] Deep subtask\n"
-        );
 
         let dir = temp_test_dir("vault");
         let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Review MR", None)
@@ -5251,7 +5021,7 @@ mod tests {
     }
 
     #[test]
-    fn runs_code_languages_and_plans_openhue_commands() {
+    fn runs_code_languages() {
         let sh_out = execute_snippet_with_timeout("printf 'ok-sh'", "sh", Duration::from_secs(5));
         assert_eq!(sh_out.exit_code, 0);
         assert_eq!(sh_out.stdout, "ok-sh");
@@ -5268,46 +5038,6 @@ mod tests {
         assert!(timed_out.timed_out);
         assert_eq!(timed_out.exit_code, 124);
         assert!(timed_out.duration_ms < 3_000);
-
-        let plan_b = plan_openhue_commands(
-            "set_brightness",
-            Some(&json!({ "room": "Study", "on": true, "brightness": 75 })),
-        )
-        .unwrap();
-        assert_eq!(
-            plan_b.commands,
-            vec![vec![
-                "openhue",
-                "set",
-                "room",
-                "Study",
-                "--on",
-                "--brightness",
-                "75"
-            ]]
-        );
-
-        let plan_t = plan_openhue_commands(
-            "set_temp",
-            Some(&json!({ "room": "Study", "tempMirek": 250 })),
-        )
-        .unwrap();
-        assert_eq!(
-            plan_t.commands,
-            vec![vec!["openhue", "set", "room", "Study", "--on", "-t", "250"]]
-        );
-
-        let plan_s = plan_openhue_commands(
-            "activate_scene",
-            Some(&json!({ "room": "Study", "scene": "Focus" })),
-        )
-        .unwrap();
-        assert_eq!(
-            plan_s.commands,
-            vec![vec!["openhue", "set", "scene", "--room", "Study", "Focus"]]
-        );
-
-        assert!(plan_openhue_commands("toggle_room", Some(&json!({ "room": "--evil" }))).is_err());
     }
 
     #[tokio::test]
@@ -5438,8 +5168,14 @@ mod tests {
         let answer_file = dir.join("answer-1764060001600-1.md");
         std::fs::write(&answer_file, "fallback markdown").unwrap();
 
-        let (thread, latest) = resolve_initial_thread(Some(&dir), None, Some(&answer_file), false)
-            .expect("resolve answer-<ms>-<id>.md from DB");
+        let (thread, latest) = resolve_initial_thread_with_transport(
+            Some(&dir),
+            None,
+            None,
+            Some(&answer_file),
+            false,
+        )
+        .expect("resolve answer-<ms>-<id>.md from DB");
         assert_eq!(latest, Some(1));
         assert_eq!(thread.turns.len(), 1);
         assert!(thread.turns[0].is_morning_brief);
@@ -5453,9 +5189,14 @@ mod tests {
         assert_eq!(thread.turns[0].widgets.len(), 1);
         assert!(thread.turns[0].html.contains("<strong>U3</strong>"));
 
-        let (failed_thread, failed_latest) =
-            resolve_initial_thread(Some(&dir), None, Some(Path::new("#3")), false)
-                .expect("resolve numeric #3 from DB");
+        let (failed_thread, failed_latest) = resolve_initial_thread_with_transport(
+            Some(&dir),
+            None,
+            None,
+            Some(Path::new("#3")),
+            false,
+        )
+        .expect("resolve numeric #3 from DB");
         assert_eq!(failed_latest, Some(3));
         assert_eq!(failed_thread.turns[0].status, "failed");
         assert_eq!(
@@ -5463,178 +5204,13 @@ mod tests {
             Some("Agent timed out after 120s")
         );
 
-        let summaries = load_schedule_summaries(Some(&dir), &HashSet::new());
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].title, "Morning Brief");
-        assert_eq!(summaries[0].latest_turn_id, Some(1));
-
-        let detail = load_schedule_detail(Some(&dir), "morning-digest", &HashSet::new(), false)
-            .expect("load schedule detail")
-            .expect("morning-digest detail present");
-        assert_eq!(detail.recent_runs.len(), 3);
-        assert_eq!(detail.latest_turn.as_ref().and_then(|t| t.turn_id), Some(1));
-        assert!(detail.latest_turn.as_ref().unwrap().is_morning_brief);
-
-        let hits = query_history_entries(Some(&dir), "Harbor U3", 10);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].turn_id, 1);
+        let latest = |target| latest_schedule_turn_id(Some(&dir), None, target).unwrap();
+        assert_eq!((latest("morning-digest"), latest("gone")), (Some(1), None));
 
         assert_eq!(normalize_ask_profile(Some("auto")), None);
         assert_eq!(normalize_ask_profile(Some("deep")).as_deref(), Some("deep"));
-        assert_eq!(parse_optional_u64(Some(&json!("19"))), Some(19));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn formats_day_plan_draft_reply_and_confirm_prompts_filtering_past_checkins() {
-        use super::{is_day_plan_confirm_clean, resolve_fast_profile};
-        use hey_computer::config::Profile;
-
-        let mut cfg = Config::default();
-        assert_eq!(resolve_fast_profile(&cfg), None);
-        cfg.profiles.insert("fast".to_string(), Profile::default());
-        assert_eq!(resolve_fast_profile(&cfg).as_deref(), Some("fast"));
-        cfg.profiles.insert("quick".to_string(), Profile::default());
-        cfg.routing.fast_profile = "quick".to_string();
-        assert_eq!(resolve_fast_profile(&cfg).as_deref(), Some("quick"));
-
-        let draft = format_day_plan_draft_reply_prompt(&json!({
-            "sender": "Robin",
-            "channel": "slack",
-            "location": "DM",
-            "age": "yesterday",
-            "kind": "promised_followup",
-            "summary": "Confirm webhook payload backwards compatibility",
-            "quote": "Let me check the schema and get back to you"
-        }));
-        assert!(draft.contains("Robin"), "{draft}");
-        assert!(draft.contains("slack (DM)"), "{draft}");
-        assert!(draft.contains("Promised follow-up"), "{draft}");
-        assert!(draft.contains("Let me check the schema"), "{draft}");
-        assert!(draft.contains("do NOT send any message"), "{draft}");
-        assert!(
-            draft.contains("do NOT emit or activate a `day_plan` widget"),
-            "{draft}"
-        );
-
-        let confirm = format_day_plan_confirm_prompt(
-            &json!({
-                "date": "2026-11-26",
-                "mode": "workday",
-                "modeDetail": "09:30–18:00 · Office",
-                "roterFaden": "Land the auth refresh fix before lunch.",
-                "replyNudges": [
-                    { "id": "r1", "channel": "slack", "sender": "Robin", "summary": "Schema reply", "selected": true },
-                    { "id": "r2", "channel": "whatsapp", "sender": "Sam", "summary": "Dinner plans", "selected": false }
-                ],
-                "tasks": [
-                    {
-                        "id": "t1",
-                        "title": "Fix integration test",
-                        "ref": "!142",
-                        "source": "gitlab",
-                        "destination": "vault",
-                        "selected": true,
-                        "subtasks": ["Reproduce locally", "Push fix"]
-                    },
-                    {
-                        "id": "t2",
-                        "title": "Unselected backlog task",
-                        "selected": false
-                    }
-                ],
-                "calendarBlocks": [
-                    {
-                        "id": "b1",
-                        "start": "10:30",
-                        "end": "12:00",
-                        "title": "Focus: Auth Fix",
-                        "calendar": "work",
-                        "transparency": "opaque",
-                        "selected": true
-                    },
-                    {
-                        "id": "b2",
-                        "start": "17:00",
-                        "end": "17:30",
-                        "title": "Skipped block",
-                        "calendar": "personal",
-                        "selected": false
-                    }
-                ],
-                "dailyNote": {
-                    "enabled": true,
-                    "path": "Journal/2026-11-26.md",
-                    "writeDayPlan": true,
-                    "syncTodos": true
-                },
-                "preDailySync": {
-                    "enabled": true,
-                    "label": "Anchor StandUp brief"
-                },
-                "checkins": [
-                    { "id": "early", "time": "11:00", "label": "Past Slot", "selected": true },
-                    { "id": "now", "time": "13:15", "label": "Exact Now Slot", "selected": true },
-                    { "id": "afternoon", "time": "15:45", "label": "Afternoon Pulse", "reason": "After meetings", "selected": true },
-                    { "id": "skipped", "time": "16:30", "label": "Unchecked Slot", "selected": false }
-                ]
-            }),
-            ("2026-11-26", 13, 15),
-        );
-        assert!(confirm.contains("Robin"), "{confirm}");
-        assert!(!confirm.contains("Sam"), "{confirm}");
-        assert!(confirm.contains("Fix integration test"), "{confirm}");
-        assert!(confirm.contains("\n\t- [ ] Reproduce locally\n\t- [ ] Push fix\n"));
-        assert!(!confirm.contains("\n  - [ ] "));
-        assert!(!confirm.contains("Unselected backlog task"), "{confirm}");
-        assert!(confirm.contains("Focus: Auth Fix"), "{confirm}");
-        assert!(!confirm.contains("Skipped block"), "{confirm}");
-        assert!(!confirm.contains("Past Slot"), "{confirm}");
-        assert!(!confirm.contains("Exact Now Slot"), "{confirm}");
-        assert!(!confirm.contains("Unchecked Slot"), "{confirm}");
-        assert!(confirm.contains("at 2026-11-26 15:45"));
-        assert!(confirm.contains("day-plan-2026-11-26.json"), "{confirm}");
-
-        let activated_widget = WidgetSpec {
-            id: "dp-1".to_string(),
-            slot: None,
-            view: None,
-            rev: None,
-            kind: "day_plan".to_string(),
-            title: "Plan".to_string(),
-            data: json!({ "status": "activated", "roterFaden": "Done" }),
-        };
-        let error_widget = WidgetSpec {
-            id: "dp-err".to_string(),
-            slot: None,
-            view: None,
-            rev: None,
-            kind: "day_plan".to_string(),
-            title: "Plan".to_string(),
-            data: json!({ "status": "failed", "roterFaden": "Nope" }),
-        };
-        assert!(is_day_plan_confirm_clean(
-            "Activated.",
-            std::slice::from_ref(&activated_widget),
-            &[]
-        ));
-        assert!(is_day_plan_confirm_clean(
-            "",
-            std::slice::from_ref(&activated_widget),
-            &[]
-        ));
-        assert!(!is_day_plan_confirm_clean("", &[], &[]));
-        assert!(!is_day_plan_confirm_clean(
-            "Activated.",
-            std::slice::from_ref(&activated_widget),
-            &["sudo rm".to_string()]
-        ));
-        assert!(!is_day_plan_confirm_clean(
-            "Failed.",
-            std::slice::from_ref(&error_widget),
-            &[]
-        ));
     }
 
     #[test]
@@ -5877,102 +5453,10 @@ mod tests {
 
     #[test]
     fn hides_live_widget_action_prompts_while_keeping_user_followups_visible() {
-        let confirm_prompt = format_day_plan_confirm_prompt(
-            &json!({
-                "date": "2026-11-26",
-                "mode": "workday",
-                "roterFaden": "Ship the viewer fix."
-            }),
-            ("2026-11-26", 9, 0),
-        );
-        let (confirm_ui, confirm_hidden) = resolve_live_prompt_visibility(&confirm_prompt, true);
-        assert!(confirm_hidden);
-        assert!(super::loader::is_synthetic_system_prompt(&confirm_prompt));
-
-        let opt_ev = build_live_stream_start_payload(
-            None,
-            true,
-            &confirm_ui,
-            confirm_hidden,
-            None,
-            "2026-11-26 09:00",
-        );
-        assert_eq!(opt_ev["type"], "stream_start");
-        assert_eq!(opt_ev["optimistic"], true);
-        assert_eq!(opt_ev["hidePrompt"], true);
-
-        let started_ev = build_live_stream_start_payload(
-            Some(55),
-            false,
-            &confirm_ui,
-            confirm_hidden,
-            None,
-            "2026-11-26 09:00",
-        );
-        assert_eq!(started_ev["turnId"], 55);
-        assert_eq!(started_ev["hidePrompt"], true);
-
-        let (confirm_turn, confirm_done_ev) = build_live_completed_turn(&LiveCompletedTurnInput {
-            id: 55,
-            conversation_id: 50,
-            prompt_for_ui: &confirm_ui,
-            hide_prompt: confirm_hidden,
-            markdown: "Plan activated.",
-            html: "<p>Plan activated.</p>",
-            segments: None,
-            widgets: &[],
-            denied: &[],
-            profile: None,
-            project_slug: None,
-            status_notes: &[],
-            duration_ms: 1200,
-            created_at: "2026-11-26 09:00",
-            drop_cap: false,
-            is_morning_brief: false,
-            activated_day_plan_dates: &["2026-11-26".to_string()],
-        });
-        assert!(confirm_turn.hide_prompt);
-        assert_eq!(confirm_done_ev["hidePrompt"], true);
-
-        let draft_prompt = format_day_plan_draft_reply_prompt(&json!({
-            "sender": "Robin",
-            "channel": "slack",
-            "summary": "Check schema"
-        }));
-        let (_, draft_hidden) = resolve_live_prompt_visibility(&draft_prompt, false);
-        assert!(draft_hidden);
-
-        let hue_plan = plan_openhue_commands(
-            "activate_scene",
-            Some(&json!({ "room": "Study", "scene": "Focus" })),
-        )
-        .unwrap();
-        assert!(resolve_live_prompt_visibility(&hue_plan.fallback_prompt, false).1);
-
-        let incoming_hidden: IncomingMessage = serde_json::from_value(json!({
-            "type": "send_prompt",
-            "prompt": "Fetch details for custom widget button",
-            "hidePrompt": true
-        }))
-        .expect("deserialize send_prompt with hidePrompt");
-        assert!(incoming_hidden.hide_prompt);
-        assert!(
-            resolve_live_prompt_visibility(
-                incoming_hidden.prompt.as_deref().unwrap(),
-                incoming_hidden.hide_prompt
-            )
-            .1
-        );
-
-        let incoming_user: IncomingMessage = serde_json::from_value(json!({
-            "type": "send_prompt",
-            "prompt": "Shift the afternoon block by 30 minutes\n\n[Live Day Plan UI selections: unchecked: task \"Docs\"]"
-        }))
-        .expect("deserialize user send_prompt");
-        assert!(!incoming_user.hide_prompt);
+        assert!(resolve_live_prompt_visibility("Fetch details for the card", true).1);
         let (user_ui, user_hidden) = resolve_live_prompt_visibility(
-            incoming_user.prompt.as_deref().unwrap(),
-            incoming_user.hide_prompt,
+            "Shift the afternoon block by 30 minutes\n\n[Live Day Plan UI selections: unchecked: task \"Docs\"]",
+            false,
         );
         assert!(!user_hidden);
         assert_eq!(user_ui, "Shift the afternoon block by 30 minutes");
@@ -6006,7 +5490,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_viewer_profile_metadata_and_memory_payload() {
+    fn builds_viewer_profile_metadata() {
         use hey_computer::config::Profile;
 
         let mut cfg = Config::default();
@@ -6045,549 +5529,6 @@ mod tests {
         assert_eq!(
             default_labels.get("deep").map(String::as_str),
             Some("Pondering hard…")
-        );
-
-        let snap = hey_computer::memory::MemorySnapshot {
-            read_only: vec![hey_computer::memory::ReadOnlyMemoryFile {
-                path: PathBuf::from("/etc/mem.md"),
-                content: "- Read only".to_string(),
-                chars: 11,
-            }],
-            target_file: PathBuf::from("/tmp/mem.md"),
-            target_content: "- Mutable".to_string(),
-            target_used_chars: 9,
-            target_max_chars: 100,
-            combined_used_chars: 22,
-            max_chars: 113,
-        };
-        let payload = memory_snapshot_payload(&snap);
-        assert_eq!(payload["type"], "memory_loaded");
-        assert_eq!(payload["targetFile"], "/tmp/mem.md");
-        assert_eq!(payload["targetContent"], "- Mutable");
-        assert_eq!(payload["targetUsedChars"], 9);
-        assert_eq!(payload["targetMaxChars"], 100);
-        assert_eq!(payload["combinedUsedChars"], 22);
-        assert_eq!(payload["maxChars"], 113);
-        assert_eq!(payload["readOnly"][0]["chars"], 11);
-    }
-
-    #[test]
-    fn updates_active_widget_data_in_memory_and_store() {
-        let dir = temp_test_dir("aotd");
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let (s, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-            let now = unix_timestamp_ms();
-            s.create_turn(NewTurn {
-                id: 1,
-                lane: Lane::Thread,
-                status: TurnStatus::Running,
-                profile: "deep".to_string(),
-                conversation_id: 1,
-                created_at_ms: now,
-                request: "brief".to_string(),
-                attachments: vec![],
-                origin: TurnOrigin::Typed,
-                schedule_id: None,
-                hidden: false,
-                caller: None,
-                project_slug: None,
-                thread_hop: 0,
-                origin_device_id: None,
-                origin_host: None,
-                origin_platform: None,
-                origin_location: None,
-                started_by_action: None,
-                asked_by_person: false,
-            });
-            let init_widget = WidgetSpec {
-                id: "aotd-1".to_string(),
-                slot: None,
-                view: None,
-                rev: None,
-                kind: "album_of_the_day".to_string(),
-                title: "Album of the Day".to_string(),
-                data: json!({"artist": "Old Artist", "album": "Old Album"}),
-            };
-            s.finish_completed_with_widgets(
-                1,
-                "Morning".to_string(),
-                vec![],
-                vec![init_widget],
-                now + 10,
-            );
-            s.flush().await;
-            s.shutdown().await;
-        });
-
-        let cfg = Config {
-            state_dir: dir.clone(),
-            ..Config::default()
-        };
-        let thread = ViewerThread {
-            id: "t1".to_string(),
-            title: "Morning Brief".to_string(),
-            badge: "bg".to_string(),
-            created_at: "2026-12-01".to_string(),
-            project_slug: None,
-            active_conversation_id: None,
-            drop_cap_hint: false,
-            turns: vec![ViewerTurn {
-                id: "1".to_string(),
-                turn_id: Some(1),
-                conversation_id: Some(1),
-                prompt: "brief".to_string(),
-                hide_prompt: false,
-                badge: String::new(),
-                profile: "deep".to_string(),
-                lane: "automated".to_string(),
-                origin: "schedule_script".to_string(),
-                status: "completed".to_string(),
-                error_message: None,
-                fail_reason: None,
-                suppressed_token: None,
-                schedule_id: None,
-                schedule_name: None,
-                project_slug: None,
-                duration_ms: Some(120),
-                reading_time: "1 min".to_string(),
-                word_count: 10,
-                denied: vec![],
-                widgets: vec![WidgetSpec {
-                    id: "aotd-1".to_string(),
-                    slot: None,
-                    view: None,
-                    rev: None,
-                    kind: "album_of_the_day".to_string(),
-                    title: "Album of the Day".to_string(),
-                    data: json!({"artist": "Old Artist", "album": "Old Album"}),
-                }],
-                status_notes: vec![],
-                pending_question: None,
-                tool_icons: vec![],
-                markdown: "Morning".to_string(),
-                html: "<p>Morning</p>".to_string(),
-                segments: None,
-                is_morning_brief: true,
-                drop_cap_hint: false,
-                hidden: false,
-                created_at: "2026-12-01".to_string(),
-            }],
-        };
-        let cli = Cli::try_parse_from(["hey-computer-viewer"]).unwrap();
-        let state = make_test_app_state(cli, cfg, Some(dir.clone()), thread);
-        state.latest_turn_id.set(Some(1));
-
-        let next_data = json!({"artist": "New Artist", "album": "New Album"});
-        update_active_widget_data(&state, "album_of_the_day", Some("aotd-1"), &next_data).unwrap();
-        assert_eq!(
-            state.active_thread.borrow().turns[0].widgets[0].data,
-            next_data
-        );
-
-        let persisted = get_turn(&dir, 1).unwrap().unwrap();
-        assert_eq!(persisted.widgets[0].data, next_data);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn builds_safe_obsidian_uris_and_blocks_traversal() {
-        use super::actions::build_obsidian_open_uri;
-
-        let vault = Path::new("/home/mn/Documents/Marius' Remote Vault");
-        let uri = build_obsidian_open_uri(vault, "Projects/Meetovo MCP/Meetovo MCP.md")
-            .expect("valid obsidian URI");
-        assert!(uri.starts_with("obsidian://open?vault="));
-        assert!(uri.contains("Marius%27%20Remote%20Vault"));
-        assert!(uri.contains("Projects%2FMeetovo%20MCP%2FMeetovo%20MCP.md"));
-
-        assert!(build_obsidian_open_uri(vault, "../secret.md").is_err());
-        assert!(build_obsidian_open_uri(vault, "/etc/passwd").is_err());
-        assert!(build_obsidian_open_uri(vault, "").is_err());
-        assert!(build_obsidian_open_uri(Path::new(""), "note.md").is_err());
-    }
-
-    #[test]
-    fn loads_project_views_previews_subpages_and_blocks_traversal() {
-        use super::loader::{load_project_detail, load_project_summaries, preview_project_subpage};
-        use hey_computer::projects::{CreateProjectOpts, ProjectStatus, create_project};
-        use hey_computer::store::{
-            CodingSessionOwner, CodingSessionRecord, CodingSessionStatus, upsert_coding_session,
-        };
-
-        let root = temp_test_dir("projects-view");
-        let vault = root.join("vault");
-        let state_dir = root.join("state");
-        std::fs::create_dir_all(&vault).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        let mut cfg = Config::default();
-        cfg.instructions.vault = vault.clone();
-        cfg.state_dir = state_dir.clone();
-
-        let created = create_project(
-            &cfg,
-            &state_dir,
-            CreateProjectOpts {
-                title: "Meetovo MCP".to_string(),
-                slug: Some("meetovo-mcp".to_string()),
-                status: ProjectStatus::Active,
-                repos: vec!["meetovo/meetovo".to_string()],
-                tags: vec!["mcp".to_string()],
-                ..CreateProjectOpts::default()
-            },
-        )
-        .expect("create project");
-
-        let subpage_path = created.project_dir.join("Architecture.md");
-        std::fs::write(&subpage_path, "# Architecture\n\nDetails here.\n").unwrap();
-        std::fs::write(vault.join("Outside.md"), "# Secret Outside\n").unwrap();
-
-        let docs_dir = hey_computer::projects::project_docs_dir(&state_dir, "meetovo-mcp").unwrap();
-        std::fs::write(docs_dir.join("api-spec.md"), "spec").unwrap();
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let (s, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
-            let now = unix_timestamp_ms();
-            s.create_turn(NewTurn {
-                id: 1,
-                lane: Lane::Thread,
-                status: TurnStatus::Queued,
-                profile: "fast".to_string(),
-                conversation_id: 1,
-                created_at_ms: now,
-                request: "Check MCP auth".to_string(),
-                attachments: vec![],
-                origin: TurnOrigin::Typed,
-                schedule_id: None,
-                hidden: false,
-                caller: None,
-                project_slug: Some("meetovo-mcp".to_string()),
-                thread_hop: 0,
-                origin_device_id: None,
-                origin_host: None,
-                origin_platform: None,
-                origin_location: None,
-                started_by_action: None,
-                asked_by_person: false,
-            });
-            s.finish_completed(1, "Auth looks good.".to_string(), vec![], now + 50);
-            s.create_turn(NewTurn {
-                id: 2,
-                lane: Lane::Caller,
-                status: TurnStatus::Queued,
-                profile: "fast".to_string(),
-                conversation_id: 2,
-                created_at_ms: now + 100,
-                request: "Hidden caller ask".to_string(),
-                attachments: vec![],
-                origin: TurnOrigin::Cli,
-                schedule_id: None,
-                hidden: true,
-                caller: Some("claude".to_string()),
-                project_slug: Some("meetovo-mcp".to_string()),
-                thread_hop: 0,
-                origin_device_id: None,
-                origin_host: None,
-                origin_platform: None,
-                origin_location: None,
-                started_by_action: None,
-                asked_by_person: false,
-            });
-            s.finish_completed(2, "Hidden answer.".to_string(), vec![], now + 150);
-            s.flush().await;
-            s.shutdown().await;
-        });
-
-        upsert_coding_session(
-            &state_dir,
-            &CodingSessionRecord {
-                id: "sess-1".to_string(),
-                cli: "claude".to_string(),
-                conv_id: Some("uuid-1".to_string()),
-                project_slug: Some("meetovo-mcp".to_string()),
-                cwd: "/tmp/repo".to_string(),
-                title: "Refactor auth".to_string(),
-                model: String::new(),
-                owner: CodingSessionOwner::Orchestrator,
-                status: CodingSessionStatus::Running,
-                tmux_pane: Some("%11".to_string()),
-                tmux_window: Some("@11".to_string()),
-                handback_requested: false,
-                created_at_ms: 1000,
-                updated_at_ms: 2000,
-                handed_off_at_ms: None,
-                last_summary: "Running tests".to_string(),
-                last_error: None,
-                parent_turn_id: None,
-                pending_question: None,
-                last_output_path: None,
-                target_host: String::new(),
-                sandbox_id: None,
-            },
-        )
-        .unwrap();
-
-        let summaries = load_project_summaries(&cfg, Some(&state_dir));
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].summary.slug, "meetovo-mcp");
-        assert_eq!(summaries[0].thread_count, 1);
-        assert_eq!(summaries[0].active_coding_count, 1);
-
-        let detail = load_project_detail(&cfg, Some(&state_dir), "meetovo-mcp")
-            .unwrap()
-            .expect("detail loaded");
-        assert!(detail.hub_html.contains("Meetovo MCP"));
-        assert_eq!(detail.subpages.len(), 1);
-        assert_eq!(detail.docs, vec!["api-spec.md".to_string()]);
-        assert_eq!(detail.threads.len(), 1);
-        assert_eq!(
-            detail.threads[0].project_slug.as_deref(),
-            Some("meetovo-mcp")
-        );
-        assert_eq!(detail.coding_sessions.len(), 1);
-        assert_eq!(detail.coding_sessions[0].id, "sess-1");
-
-        let prev = preview_project_subpage(
-            &cfg,
-            &state_dir,
-            "meetovo-mcp",
-            &detail.subpages[0].rel_path,
-        )
-        .expect("preview valid subpage");
-        assert_eq!(prev.title, "Architecture");
-        assert!(prev.html.contains("Details here."));
-
-        assert!(preview_project_subpage(&cfg, &state_dir, "meetovo-mcp", "Outside.md").is_err());
-        assert!(preview_project_subpage(&cfg, &state_dir, "meetovo-mcp", "../Outside.md").is_err());
-
-        let app_state = make_test_app_state(
-            Cli::try_parse_from(["hey-computer-viewer"]).unwrap(),
-            cfg.clone(),
-            Some(state_dir.clone()),
-            super::loader::empty_thread(false),
-        );
-        app_state.latest_turn_id.set(Some(2));
-        *app_state.last_view_state.borrow_mut() = ViewerResumeState {
-            view_mode: "thread".to_string(),
-            turn_id: Some(2),
-            file: None,
-            schedule_target: None,
-            project_slug: None,
-            scroll_y: 50.0,
-        };
-        super::persist_view_state(&app_state);
-        // A hidden turn is not what the app opens with the next time
-        assert!(super::actions::load_viewer_resume_state(Some(&state_dir)).is_none());
-
-        let proj_mem_path =
-            hey_computer::projects::project_memory_path(&state_dir, "meetovo-mcp").unwrap();
-        let outcome = approve_distill_changes(
-            &cfg,
-            Some(&state_dir),
-            None,
-            &json!({
-                "targetFile": proj_mem_path,
-                "hunks": [
-                    {
-                        "id": "h1",
-                        "kind": "add",
-                        "section": "## Decisions",
-                        "after": "- Use OAuth PKCE for MCP server"
-                    }
-                ]
-            }),
-            None,
-        )
-        .expect("approve project memory distill");
-        assert_eq!(outcome.project_slug.as_deref(), Some("meetovo-mcp"));
-        assert_eq!(outcome.applied_hunks, 1);
-        let mem_disk = std::fs::read_to_string(&proj_mem_path).unwrap();
-        assert!(mem_disk.contains("Use OAuth PKCE for MCP server"));
-
-        let bad_slug_path = state_dir
-            .join("projects")
-            .join("BAD_SLUG!")
-            .join("memory.md");
-        assert!(
-            approve_distill_changes(
-                &cfg,
-                Some(&state_dir),
-                None,
-                &json!({
-                    "targetFile": bad_slug_path,
-                    "hunks": [{"id": "h1", "kind": "add", "section": "## Notes", "after": "- nope"}]
-                }),
-                None,
-            )
-            .is_err()
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn parses_live_thread_control_ipc_messages_and_serializes_status_notes() {
-        use hey_computer::protocol::{StatusNote, StatusNoteKind};
-
-        let cancel_msg: IncomingMessage = serde_json::from_value(json!({
-            "type": "cancel_thread",
-            "conversation_id": 42
-        }))
-        .unwrap();
-        assert_eq!(cancel_msg.msg_type, "cancel_thread");
-        assert_eq!(
-            parse_optional_u64(cancel_msg.conversation_id.as_ref()),
-            Some(42)
-        );
-
-        let answer_msg: IncomingMessage = serde_json::from_value(json!({
-            "type": "answer_question",
-            "conversation_id": 42,
-            "answer": "Yes"
-        }))
-        .unwrap();
-        assert_eq!(answer_msg.msg_type, "answer_question");
-        assert_eq!(answer_msg.answer.as_deref(), Some("Yes"));
-
-        let queue_msg: IncomingMessage = serde_json::from_value(json!({
-            "type": "queue_prompt",
-            "conversation_id": 42,
-            "text": "Also check logs",
-            "profile": "deep"
-        }))
-        .unwrap();
-        assert_eq!(queue_msg.msg_type, "queue_prompt");
-        assert_eq!(queue_msg.text.as_deref(), Some("Also check logs"));
-
-        let steer_msg: IncomingMessage = serde_json::from_value(json!({
-            "type": "steer_prompt",
-            "conversation_id": 42,
-            "text": "Stop that and focus on unit tests",
-            "interrupt": true
-        }))
-        .unwrap();
-        assert_eq!(steer_msg.msg_type, "steer_prompt");
-        assert!(steer_msg.interrupt);
-
-        let notes = vec![
-            StatusNote {
-                at_ms: 1_700_000_000_000,
-                kind: StatusNoteKind::Status,
-                text: "Ran cargo test".to_string(),
-                answer: None,
-            },
-            StatusNote {
-                at_ms: 1_700_000_005_000,
-                kind: StatusNoteKind::Question,
-                text: "Proceed?".to_string(),
-                answer: Some("Yes".to_string()),
-            },
-        ];
-        let (turn, ev) = build_live_completed_turn(&LiveCompletedTurnInput {
-            id: 77,
-            conversation_id: 42,
-            prompt_for_ui: "Check tests",
-            hide_prompt: false,
-            markdown: "All passing.",
-            html: "<p>All passing.</p>",
-            segments: None,
-            widgets: &[],
-            denied: &[],
-            profile: Some("deep"),
-            project_slug: None,
-            status_notes: &notes,
-            duration_ms: 1500,
-            created_at: "2026-12-06 10:00",
-            drop_cap: false,
-            is_morning_brief: false,
-            activated_day_plan_dates: &[],
-        });
-        assert_eq!(turn.lane, "thread");
-        assert_eq!(turn.status_notes.len(), 2);
-        assert_eq!(ev["statusNotes"].as_array().map(Vec::len), Some(2));
-    }
-
-    #[test]
-    fn incoming_export_answer_parses_and_builds_scoped_document() {
-        let raw = json!({
-            "type": "export_answer",
-            "format": "html",
-            "scope": "current",
-            "turnIndex": 1,
-            "title": "Export Verification",
-            "turns": [
-                {
-                    "prompt": "First prompt",
-                    "hidePrompt": false,
-                    "createdAt": "10:00",
-                    "profile": "fast",
-                    "lane": "thread",
-                    "markdown": "First answer.",
-                    "widgetHtml": null
-                },
-                {
-                    "prompt": "Second prompt",
-                    "hidePrompt": false,
-                    "createdAt": "10:05",
-                    "profile": "deep",
-                    "lane": "thread",
-                    "markdown": "## Focused Turn\n\nSecond answer.",
-                    "widgetHtml": "<div class=\"w-card\">Summary</div>"
-                }
-            ]
-        });
-        let msg: IncomingMessage = serde_json::from_value(raw).expect("parse export_answer");
-        assert_eq!(msg.msg_type, "export_answer");
-        assert_eq!(msg.format.as_deref(), Some("html"));
-        assert_eq!(msg.scope.as_deref(), Some("current"));
-        assert_eq!(msg.turn_index, Some(1));
-
-        let app_state = make_test_app_state(
-            Cli::try_parse_from(["hey-computer-viewer"]).unwrap(),
-            Config::default(),
-            None,
-            ViewerThread {
-                id: "t1".to_string(),
-                title: "Fallback Thread".to_string(),
-                badge: "deep".to_string(),
-                created_at: "2026-12-06".to_string(),
-                project_slug: Some("demo".to_string()),
-                active_conversation_id: None,
-                drop_cap_hint: false,
-                turns: vec![],
-            },
-        );
-
-        let cur_doc =
-            super::build_export_document_from_msg(&msg, &app_state, super::ExportScope::Current);
-        assert_eq!(cur_doc.turns.len(), 1);
-        assert_eq!(cur_doc.title, "Focused Turn");
-        assert!(cur_doc.turns[0].markdown.contains("Second answer."));
-        assert_eq!(
-            cur_doc.turns[0].widget_html.as_deref(),
-            Some("<div class=\"w-card\">Summary</div>")
-        );
-
-        let full_doc =
-            super::build_export_document_from_msg(&msg, &app_state, super::ExportScope::Thread);
-        assert_eq!(full_doc.turns.len(), 2);
-        assert_eq!(full_doc.title, "Export Verification");
-        assert_eq!(full_doc.project_slug.as_deref(), Some("demo"));
-
-        // Verify native thread export strips widget slots and renders static HTML cards.
-        let mut thread_with_card = thread_with_plans(&[1]);
-        thread_with_card.turns[0].markdown = "Intro\n\n::widget[plan]\n\nOutro".into();
-        let exported =
-            build_export_document_for_thread(&thread_with_card, super::ExportScope::Thread, None);
-        assert_eq!(exported.turns.len(), 1);
-        assert!(!exported.turns[0].markdown.contains("::widget["));
-        assert!(
-            exported.turns[0]
-                .widget_html
-                .as_deref()
-                .is_some_and(|h| h.contains("hc-card-static"))
         );
     }
 
@@ -6686,40 +5627,6 @@ mod tests {
             assert!(err.is_cancelled());
             assert!(rx.await.is_err());
         });
-    }
-
-    #[test]
-    fn incoming_send_to_remarkable_parses_snake_and_camel_request_ids() {
-        let snake = json!({
-            "type": "send_to_remarkable",
-            "url": "https://example.org/weekend-essay",
-            "title": "Weekend Essay",
-            "request_id": "rm-1"
-        });
-        let msg_snake: IncomingMessage =
-            serde_json::from_value(snake).expect("parse snake_case send_to_remarkable");
-        assert_eq!(msg_snake.msg_type, "send_to_remarkable");
-        assert_eq!(
-            msg_snake.url.as_deref(),
-            Some("https://example.org/weekend-essay")
-        );
-        assert_eq!(msg_snake.title.as_deref(), Some("Weekend Essay"));
-        assert_eq!(msg_snake.request_id.as_deref(), Some("rm-1"));
-
-        let camel = json!({
-            "type": "send_to_remarkable",
-            "url": "https://example.org/news-item",
-            "requestId": "rm-2"
-        });
-        let msg_camel: IncomingMessage =
-            serde_json::from_value(camel).expect("parse camelCase send_to_remarkable");
-        assert_eq!(msg_camel.msg_type, "send_to_remarkable");
-        assert_eq!(
-            msg_camel.url.as_deref(),
-            Some("https://example.org/news-item")
-        );
-        assert_eq!(msg_camel.title, None);
-        assert_eq!(msg_camel.request_id.as_deref(), Some("rm-2"));
     }
 
     #[test]
@@ -7186,264 +6093,6 @@ journal: Journal
     }
 
     #[test]
-    fn query_live_active_threads_reads_daemon_status_and_handles_offline_socket() {
-        use hey_computer::protocol::{
-            ActiveThreadSummary, AgentState, Reply, Request, Status, ThreadRunState,
-        };
-        use hey_computer::viewer_core::query_live_active_threads;
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-
-        let dir = temp_test_dir("live-status");
-        let missing = dir.join("does-not-exist.sock");
-        assert!(query_live_active_threads(Some(&missing)).is_empty());
-        assert!(query_live_active_threads(None).is_empty());
-
-        let sock = dir.join("daemon.sock");
-        let listener = UnixListener::bind(&sock).expect("bind mock daemon socket");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept viewer status query");
-            let mut req_line = String::new();
-            {
-                let mut reader = BufReader::new(&stream);
-                reader.read_line(&mut req_line).expect("read request line");
-            }
-            let req: Request = serde_json::from_str(req_line.trim()).expect("parse Request");
-            assert_eq!(req, Request::Status);
-
-            let reply = Reply::Status(Status {
-                agent: AgentState::Ready,
-                active_threads: vec![ActiveThreadSummary {
-                    conversation_id: 42,
-                    turn_id: 42,
-                    status: ThreadRunState::WaitingCoding,
-                    profile: Some("deep".to_string()),
-                    project_slug: Some("demo".to_string()),
-                    title: "Refactor auth".to_string(),
-                    latest_status: Some("Waiting for coding session c-1…".to_string()),
-                    pending_question: None,
-                    elapsed_secs: 30.0,
-                    queued_followups: 0,
-                }],
-                queued_threads: 0,
-                needs_attention_count: 0,
-                handled: 3,
-                speak: false,
-                speaking: false,
-                speaking_turn_id: None,
-                running_schedules: Vec::new(),
-                mcp_oauth_warnings: Vec::new(),
-            });
-            let mut out = hey_computer::protocol::encode(&reply);
-            out.push('\n');
-            stream
-                .write_all(out.as_bytes())
-                .expect("write status reply");
-        });
-
-        let active = query_live_active_threads(Some(&sock));
-        server.join().expect("join mock daemon thread");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].turn_id, 42);
-        assert_eq!(active[0].status, ThreadRunState::WaitingCoding);
-    }
-
-    #[test]
-    fn verify_ipc_envelope_separates_token_auth_from_payload_errors() {
-        let token = "tok_test_abc123";
-
-        let bad_token_bad_payload = json!({
-            "token": "wrong-token",
-            "payload": { "type": "export_answer", "turnIndex": "not-a-number" }
-        })
-        .to_string();
-        assert_eq!(
-            verify_ipc_envelope(&bad_token_bad_payload, token).unwrap_err(),
-            IpcEnvelopeError::InvalidEnvelopeOrToken
-        );
-
-        let escaped_token = "tok\"quote\\slash";
-        let escaped_env = r#"{"token":"tok\"quote\\slash","payload":{"type":"copy","text":"ok"}}"#;
-        let msg = verify_ipc_envelope(escaped_env, escaped_token)
-            .expect("escaped token should authenticate cleanly");
-        assert_eq!(msg.msg_type, "copy");
-        assert_eq!(msg.text.as_deref(), Some("ok"));
-
-        let missing_payload = json!({ "token": token }).to_string();
-        match verify_ipc_envelope(&missing_payload, token).unwrap_err() {
-            IpcEnvelopeError::InvalidPayload(ctx) => {
-                assert_eq!(ctx.msg_type, None);
-                assert!(!ctx.error.is_empty());
-            }
-            other => panic!("expected InvalidPayload, got {other:?}"),
-        }
-
-        for bad_payload in [json!(null), json!(123), json!([])] {
-            let env = json!({ "token": token, "payload": bad_payload }).to_string();
-            assert!(matches!(
-                verify_ipc_envelope(&env, token),
-                Err(IpcEnvelopeError::InvalidPayload(_))
-            ));
-        }
-
-        let bad_rm = json!({
-            "token": token,
-            "payload": {
-                "type": "send_to_remarkable",
-                "requestId": "rm-9",
-                "url": "https://example.org",
-                "turnIndex": "bad"
-            }
-        })
-        .to_string();
-        match verify_ipc_envelope(&bad_rm, token).unwrap_err() {
-            IpcEnvelopeError::InvalidPayload(ctx) => {
-                assert_eq!(ctx.msg_type.as_deref(), Some("send_to_remarkable"));
-                assert_eq!(ctx.request_id.as_deref(), Some("rm-9"));
-                assert_eq!(ctx.url.as_deref(), Some("https://example.org"));
-            }
-            other => panic!("expected InvalidPayload, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn invalid_ipc_payload_events_routes_every_action_safely() {
-        let rm_events = invalid_ipc_payload_events(&InvalidPayloadContext {
-            msg_type: Some("send_to_remarkable".to_string()),
-            request_id: Some("rm-7".to_string()),
-            url: Some("https://example.org/a".to_string()),
-            error: "serde err".to_string(),
-        });
-        assert_eq!(rm_events.len(), 1);
-        assert_eq!(rm_events[0]["type"], "remarkable_result");
-        assert_eq!(rm_events[0]["requestId"], "rm-7");
-        assert_eq!(rm_events[0]["ok"], false);
-
-        for (ty, expected_ev) in [
-            ("queue_prompt", "queue_prompt_error"),
-            ("answer_question", "question_answer_error"),
-            ("cancel_thread", "cancel_thread_error"),
-            ("steer_prompt", "stream_error"),
-            ("send_prompt", "stream_error"),
-            ("save_memory", "memory_error"),
-            ("load_memory", "memory_error"),
-            ("save_project_memory", "project_memory_error"),
-        ] {
-            let evs = invalid_ipc_payload_events(&InvalidPayloadContext {
-                msg_type: Some(ty.to_string()),
-                request_id: None,
-                url: None,
-                error: "err".to_string(),
-            });
-            assert_eq!(evs.len(), 2);
-            assert_eq!(evs[0]["type"], expected_ev);
-            assert_eq!(evs[1]["type"], "toast");
-        }
-
-        let ex = invalid_ipc_payload_events(&InvalidPayloadContext {
-            msg_type: Some("export_answer".to_string()),
-            request_id: None,
-            url: None,
-            error: "err".to_string(),
-        });
-        assert_eq!(ex.len(), 1);
-        assert_eq!(ex[0]["type"], "export_failed");
-    }
-
-    #[test]
-    fn verify_ipc_envelope_handles_duplicate_camel_and_snake_aliases() {
-        let token = "tok_alias_test";
-        let wrap = |payload: serde_json::Value| {
-            json!({
-                "token": token,
-                "payload": payload,
-            })
-            .to_string()
-        };
-
-        let all_aliases = json!({
-            "type": "sync_active_thread",
-            "turnId": 10,
-            "turn_id": 99,
-            "latestTurnId": 11,
-            "latest_turn_id": 99,
-            "replyTo": 12,
-            "reply_to": 99,
-            "hidePrompt": false,
-            "hide_prompt": true,
-            "viewMode": "thread",
-            "view_mode": "legacy",
-            "scheduleTarget": "morning",
-            "schedule_target": "evening",
-            "scrollY": 123.5,
-            "scroll_y": 999.0,
-            "includeAll": true,
-            "include_all": false,
-            "projectSlug": "alpha",
-            "project_slug": "beta",
-            "relPath": "docs/a.md",
-            "rel_path": "docs/b.md",
-            "conversationId": 77,
-            "conversation_id": 88,
-            "turnIndex": "",
-            "turn_index": 2,
-            "widgetHtmlByTurn": ["<div>a</div>", null],
-            "widget_html_by_turn": ["<div>b</div>"],
-            "requestId": "req-1",
-            "request_id": "req-2"
-        });
-        let msg = verify_ipc_envelope(&wrap(all_aliases), token)
-            .expect("all 14 duplicate aliases should deserialize");
-        assert_eq!(msg.turn_id, Some(json!(10)));
-        assert_eq!(msg.latest_turn_id, Some(json!(11)));
-        assert_eq!(msg.reply_to, Some(json!(12)));
-        assert!(!msg.hide_prompt);
-        assert_eq!(msg.view_mode.as_deref(), Some("thread"));
-        assert_eq!(msg.schedule_target.as_deref(), Some("morning"));
-        assert_eq!(msg.scroll_y, Some(123.5));
-        assert!(msg.include_all);
-        assert_eq!(msg.project_slug.as_deref(), Some("alpha"));
-        assert_eq!(msg.rel_path.as_deref(), Some("docs/a.md"));
-        assert_eq!(msg.conversation_id, Some(json!(77)));
-        assert_eq!(msg.turn_index, Some(2));
-        assert_eq!(msg.request_id.as_deref(), Some("req-1"));
-    }
-
-    #[test]
-    fn edit_prompt_external_ipc_parses_and_routes_invalid_payload() {
-        let token = "deadbeef";
-        let valid = json!({
-            "token": token,
-            "payload": {
-                "type": "edit_prompt_external",
-                "text": "draft line 1\ndraft line 2"
-            }
-        })
-        .to_string();
-        let parsed = verify_ipc_envelope(&valid, token).expect("valid edit_prompt_external");
-        assert_eq!(parsed.msg_type, "edit_prompt_external");
-        assert_eq!(parsed.text.as_deref(), Some("draft line 1\ndraft line 2"));
-
-        let evs = invalid_ipc_payload_events(&InvalidPayloadContext {
-            msg_type: Some("edit_prompt_external".to_string()),
-            request_id: None,
-            url: None,
-            error: "bad text field".to_string(),
-        });
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0]["type"], "external_prompt_edited");
-        assert_eq!(evs[0]["cancelled"], true);
-        assert!(
-            evs[0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("edit_prompt_external")
-        );
-    }
-
-    #[test]
     fn viewer_remote_mode_never_reads_stale_local_history_db() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
@@ -7646,7 +6295,6 @@ journal: Journal
                     },
                     Request::HistoryFeed { .. } => Reply::HistoryFeed {
                         now_ms,
-                        older_unseen: Vec::new(),
                         items: vec![HistoryItem {
                             id: 1,
                             conversation_id: 1,
@@ -7673,6 +6321,7 @@ journal: Journal
                             failed: false,
                         }],
                         active_threads: Vec::new(),
+                        older_unseen: Vec::new(),
                     },
                     Request::ScheduleList { .. } => Reply::ScheduleList {
                         schedules: vec![sched_bg.clone()],

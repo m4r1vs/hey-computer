@@ -1,4 +1,4 @@
-//! Background streaming, TTS, and schedule control IPC clients over
+//! Background streaming, TTS and conversation control over
 //! `$XDG_RUNTIME_DIR/hey-computer.sock` or a remote [`Transport`].
 //!
 //! All daemon traffic shares one lazily initialized Tokio runtime
@@ -7,8 +7,8 @@
 //! ~20 Hz with a per-stream [`AnswerRenderer`] and deliver UI events to a
 //! UI-toolkit-agnostic callback sink (`Arc<dyn Fn(...) + Send + Sync>`).
 
-use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1059,38 +1059,6 @@ pub fn send_queue_prompt_with_callback(
     });
 }
 
-/// Async helper to trigger `Request::ScheduleRun` via `transport`.
-pub async fn schedule_run_async(transport: &Transport, target: String) -> Result<String> {
-    match transport.request(&Request::ScheduleRun { target }).await? {
-        Reply::Ok { message } => Ok(message),
-        Reply::Error { message } => bail!("{message}"),
-        other => bail!("unexpected daemon reply: {other:?}"),
-    }
-}
-
-/// Trigger `Request::ScheduleRun` on the shared Tokio runtime and then calls `on_done`.
-pub fn send_schedule_run_with_callback(
-    transport: Option<Transport>,
-    target: String,
-    on_done: impl FnOnce(Result<String>) + Send + 'static,
-) {
-    let Some(transport) = transport else {
-        on_done(Err(anyhow::anyhow!("No daemon transport configured")));
-        return;
-    };
-    let rt = match viewer_runtime() {
-        Ok(rt) => rt,
-        Err(err) => {
-            on_done(Err(err));
-            return;
-        }
-    };
-    rt.spawn(async move {
-        let res = schedule_run_async(&transport, target).await;
-        on_done(res);
-    });
-}
-
 /// Stream TTS playback over `hey-computer.sock` (`Request::ReadAloud`) with
 /// automatic offline fallback to `present::speak_text_local`, delivering
 /// [`TtsUiEvent`] updates to `on_event`.
@@ -1184,33 +1152,6 @@ pub fn spawn_tts_stream_with_sink(
     });
 }
 
-/// Query currently running schedule IDs from the daemon (gracefully returning
-/// an empty set when the daemon is offline or slow).
-pub fn query_running_schedule_ids(socket: Option<&Path>) -> HashSet<u64> {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    query_running_schedule_ids_with_transport(t.as_ref())
-}
-
-pub fn query_running_schedule_ids_with_transport(transport: Option<&Transport>) -> HashSet<u64> {
-    let Some(transport) = transport else {
-        return HashSet::new();
-    };
-    let Ok(rt) = viewer_runtime() else {
-        return HashSet::new();
-    };
-    let t = transport.clone();
-    let timeout_ms = if t.is_remote() { 1500 } else { 250 };
-    rt.block_on(async move {
-        let req_fut = t.request(&Request::Status);
-        let Ok(Ok(Reply::Status(status))) =
-            tokio::time::timeout(Duration::from_millis(timeout_ms), req_fut).await
-        else {
-            return HashSet::new();
-        };
-        status.running_schedules.into_iter().collect()
-    })
-}
-
 /// Query live active thread states from the daemon over `transport` (used to
 /// overlay transient in-memory states like `waiting_coding` onto history feeds).
 pub fn query_live_active_threads_with_transport(
@@ -1235,118 +1176,6 @@ pub fn query_live_active_threads_with_transport(
     })
 }
 
-/// Send `Request::ScheduleRun` synchronously to the daemon.
-pub fn send_schedule_run(socket: Option<&Path>, target: &str) -> Result<String> {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    send_schedule_run_with_transport(t.as_ref(), target)
-}
-
-pub fn send_schedule_run_with_transport(
-    transport: Option<&Transport>,
-    target: &str,
-) -> Result<String> {
-    let Some(transport) = transport else {
-        bail!("No daemon transport configured");
-    };
-    let rt = viewer_runtime()?;
-    let t = transport.clone();
-    let target = target.to_string();
-    rt.block_on(async move { schedule_run_async(&t, target).await })
-}
-
-fn send_fire_and_forget_request_with_transport(transport: Option<&Transport>, request: Request) {
-    let Some(transport) = transport else {
-        return;
-    };
-    let Ok(rt) = viewer_runtime() else {
-        return;
-    };
-    let t = transport.clone();
-    let timeout_ms = if t.is_remote() { 1500 } else { 400 };
-    rt.block_on(async move {
-        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), t.request(&request)).await;
-    });
-}
-
-/// Best-effort `Request::ScheduleReload` to wake the daemon scheduler after
-/// pausing, resuming, or removing a schedule in `history.db`.
-pub fn send_schedule_reload_best_effort(socket: Option<&Path>) {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    send_schedule_reload_best_effort_with_transport(t.as_ref());
-}
-
-pub fn send_schedule_reload_best_effort_with_transport(transport: Option<&Transport>) {
-    send_fire_and_forget_request_with_transport(transport, Request::ScheduleReload);
-}
-
-/// Best-effort `Request::MemoryReload` to refresh `AGENTS.md` and clear any
-/// active follow-up conversation after editing durable memory.
-pub fn send_memory_reload_best_effort(socket: Option<&Path>) {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    send_memory_reload_best_effort_with_transport(t.as_ref());
-}
-
-pub fn send_memory_reload_best_effort_with_transport(transport: Option<&Transport>) {
-    send_fire_and_forget_request_with_transport(transport, Request::MemoryReload);
-}
-
-/// Best-effort `Request::ProjectsReload` to rescan vault project hubs and
-/// refresh the daemon's in-memory project index after edits.
-pub fn send_projects_reload_best_effort(socket: Option<&Path>) {
-    let t = socket.map(|p| Transport::LocalSocket(p.to_path_buf()));
-    send_projects_reload_best_effort_with_transport(t.as_ref());
-}
-
-pub fn send_projects_reload_best_effort_with_transport(transport: Option<&Transport>) {
-    send_fire_and_forget_request_with_transport(transport, Request::ProjectsReload);
-}
-
-/// Send `Request::TagConversationProject` to atomically tag (or clear)
-/// `project_slug` across all turns of a conversation.
-pub fn tag_conversation_project_with_transport(
-    transport: Option<&Transport>,
-    conversation_id: u64,
-    project_slug: Option<String>,
-) -> Result<String> {
-    let Some(transport) = transport else {
-        bail!("No daemon transport configured");
-    };
-    let rt = viewer_runtime()?;
-    let t = transport.clone();
-    rt.block_on(async move {
-        let req = Request::TagConversationProject {
-            conversation_id: Some(conversation_id),
-            project_slug,
-        };
-        match t.request(&req).await? {
-            Reply::Ok { message } => Ok(message),
-            Reply::Error { message } => bail!("{message}"),
-            other => bail!("unexpected daemon reply: {other:?}"),
-        }
-    })
-}
-
-/// Send an orchestrated coding-CLI control request (`CodingTakeover` /
-/// `CodingHandback` / etc.) to the daemon.
-pub fn coding_action_with_transport(
-    transport: Option<&Transport>,
-    req: Request,
-) -> Result<serde_json::Value> {
-    let Some(transport) = transport else {
-        bail!("No daemon transport configured");
-    };
-    let rt = viewer_runtime()?;
-    let t = transport.clone();
-    rt.block_on(async move {
-        match t.request(&req).await? {
-            Reply::CodingResult { payload } => Ok(payload),
-            Reply::Ok { message } => Ok(serde_json::json!({ "ok": true, "message": message })),
-            Reply::Error { message } => bail!("{message}"),
-            other => bail!("unexpected daemon reply: {other:?}"),
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1363,17 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_helpers_surface_missing_transport_and_offline_socket_cleanly() {
-        let (tx, rx) = mpsc::channel();
-        send_schedule_run_with_callback(None, "morning".to_string(), move |res| {
-            let _ = tx.send(res);
-        });
-        let err = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("callback invoked")
-            .unwrap_err();
-        assert!(err.to_string().contains("No daemon transport configured"));
-
+    fn following_a_conversation_without_a_daemon_says_so() {
         let missing_sock = std::env::temp_dir().join(format!(
             "hc-viewer-core-missing-{}.sock",
             std::process::id()

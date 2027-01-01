@@ -49,7 +49,7 @@
 //! and concurrent streaming events never interleave. On stdin EOF, all active
 //! streaming and background tasks are aborted and the bridge exits cleanly.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,19 +68,18 @@ use crate::config::Config;
 use crate::ipc;
 use crate::protocol::{Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote};
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn, render_markdown};
-use crate::store::{self, HistoryActiveThread, HistoryFeedOptions, HistoryItem, TurnOrigin};
+use crate::store;
 use crate::transport::{self, Transport};
 use crate::viewer_core::actions::{self, SnippetOutcome, ViewerResumeState};
-use crate::viewer_core::loader::{self, ViewerActiveThread, ViewerHistoryFeed, ViewerThread};
+use crate::viewer_core::loader::{self, ViewerHistoryFeed, ViewerThread};
 use crate::viewer_core::segments::{self, AnswerRenderer};
 use crate::viewer_core::stream::{
     self, AskStreamParams, AttachStreamParams, CardActionReply, CardPress, StreamUiEvent,
 };
 use crate::viewer_core::{
     self, LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
-    build_live_stream_start_payload, build_profile_thinking_labels,
-    overlay_live_active_thread_statuses, parse_hc_local_image_uri, resolve_assets_dir,
-    resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
+    build_live_stream_start_payload, build_profile_thinking_labels, parse_hc_local_image_uri,
+    resolve_assets_dir, resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
     thread_run_state_as_str,
 };
 
@@ -491,10 +490,6 @@ enum BridgeCommand {
         query: Option<String>,
         #[serde(default)]
         limit: Option<usize>,
-        #[serde(default)]
-        lane: Option<String>,
-        #[serde(default, alias = "includeAutomated")]
-        include_automated: Option<bool>,
     },
     LoadThread {
         #[serde(alias = "turnId")]
@@ -608,13 +603,6 @@ enum BridgeCommand {
         #[serde(default)]
         section: Option<String>,
     },
-    OpenObsidianNote {
-        #[serde(alias = "relPath", alias = "rel_path")]
-        path: String,
-    },
-    OpenPath {
-        path: String,
-    },
     ResolveLocalImage {
         uri: String,
     },
@@ -678,12 +666,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             )
             .await
         }
-        BridgeCommand::LoadHistory {
-            query,
-            limit,
-            lane,
-            include_automated,
-        } => handle_load_history(state, query, limit, lane, include_automated).await,
+        BridgeCommand::LoadHistory { query, limit } => {
+            handle_load_history(state, query, limit).await
+        }
         BridgeCommand::LoadThread { turn_id } => handle_load_thread(state, turn_id).await,
         BridgeCommand::RenderMarkdownFile { path } => handle_render_markdown_file(path).await,
         BridgeCommand::Ask {
@@ -779,8 +764,6 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             mode,
             section,
         } => handle_save_to_vault(state, content, heading, date, task_mode, mode, section).await,
-        BridgeCommand::OpenObsidianNote { path } => handle_open_obsidian_note(state, path).await,
-        BridgeCommand::OpenPath { path } => handle_open_path(path).await,
         BridgeCommand::ResolveLocalImage { uri } => handle_resolve_local_image(state, uri).await,
         BridgeCommand::CardPicture(wanted) => handle_card_picture(state, wanted).await,
         BridgeCommand::SaveViewState {
@@ -809,10 +792,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
     let config = state.effective_config();
     let state_dir = state.cfg.state_dir.clone();
     let local_store_dir = state.local_store_dir();
-    let socket = (!state.is_remote_mode())
-        .then_some(state.cfg.socket.as_ref())
-        .flatten()
-        .cloned();
     let transport = state.effective_transport();
     let vault_configured = state.cfg.vault.is_some();
     let skills_dir_configured = state.cfg.skills_dir.is_some();
@@ -849,14 +828,12 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
 
     let recall_query = args.recall.clone().unwrap_or_default();
     let cfg_for_io = config.clone();
-    let sock_for_io = socket.clone();
     let transport_for_io = transport.clone();
     let recall_for_io = recall_query.clone();
 
     let loaded = run_off_runtime(move || -> Result<BootLoadedData> {
         let history_feed = viewer_core::query_history_feed_with_live_status_transport(
             local_store_dir.as_deref(),
-            sock_for_io.as_deref(),
             transport_for_io.as_ref(),
             &recall_for_io,
             30,
@@ -980,178 +957,19 @@ async fn handle_load_history(
     state: Arc<BridgeState>,
     query: Option<String>,
     limit: Option<usize>,
-    lane: Option<String>,
-    include_automated: Option<bool>,
 ) -> Result<Value> {
-    let query_str = query.unwrap_or_default();
-    let eff_limit = limit.unwrap_or(50).clamp(1, 200);
-    let include_auto = include_automated.unwrap_or(true);
-    let parsed_lane = match lane
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-    {
-        Some(raw) => match store::Lane::parse(&raw.to_ascii_lowercase()) {
-            Some(l) => Some(l),
-            None => bail!(
-                "invalid lane `{raw}` (expected `all`, `thread`, `automated`, `caller`, or `restricted`)"
-            ),
-        },
-        None => None,
-    };
-
     let local_store_dir = state.local_store_dir();
-    let socket = (!state.is_remote_mode())
-        .then_some(state.cfg.socket.as_ref())
-        .flatten()
-        .cloned();
     let transport = state.effective_transport();
-
-    let mut feed = if parsed_lane.is_none() && eff_limit <= 50 {
-        run_off_runtime(move || {
-            viewer_core::query_history_feed_with_live_status_transport(
-                local_store_dir.as_deref(),
-                socket.as_deref(),
-                transport.as_ref(),
-                &query_str,
-                eff_limit,
-            )
-        })
-        .await?
-    } else if let Some(t) = transport.as_ref().filter(|t| t.is_remote()).cloned() {
-        let trimmed = query_str.trim().to_string();
-        let has_query = !trimmed.is_empty();
-        let req = Request::HistoryFeed {
-            limit: Some(eff_limit),
-            lane: parsed_lane,
-            no_threads: false,
-            include_failed: true,
-            include_suppressed: false,
-            include_hidden: false,
-            project_slug: None,
-            since_ms: None,
-            query: has_query.then_some(trimmed.clone()),
-        };
-        let mut feed = match t.request(&req).await? {
-            Reply::HistoryFeed {
-                mut items,
-                active_threads,
-                older_unseen,
-                ..
-            } => {
-                items.extend(older_unseen);
-                build_history_feed(items, active_threads, &trimmed)
-            }
-            Reply::Error { message } => bail!("{message}"),
-            other => bail!("unexpected remote history feed reply: {other:?}"),
-        };
-        if !feed.active_threads.is_empty() {
-            let live =
-                run_off_runtime(move || stream::query_live_active_threads_with_transport(Some(&t)))
-                    .await?;
-            overlay_live_active_thread_statuses(&mut feed, &live);
-        }
-        feed
-    } else {
-        run_off_runtime(move || -> ViewerHistoryFeed {
-            let Some(dir) = local_store_dir.as_deref() else {
-                return ViewerHistoryFeed::default();
-            };
-            let trimmed = query_str.trim();
-            let has_query = !trimmed.is_empty();
-            let opts = HistoryFeedOptions {
-                query: has_query.then(|| trimmed.to_string()),
-                lane: parsed_lane,
-                since_ms: None,
-                limit: eff_limit,
-                no_threads: false,
-                include_failed: true,
-                include_suppressed: false,
-                include_hidden: false,
-                project: None,
-            };
-            let mut feed = match store::history_feed(dir, &opts) {
-                Ok(mut raw) => {
-                    raw.items.append(&mut raw.older_unseen);
-                    build_history_feed(raw.items, raw.active_threads, trimmed)
-                }
-                Err(err) => {
-                    tracing::warn!("history feed query failed: {err:#}");
-                    ViewerHistoryFeed::default()
-                }
-            };
-            if !feed.active_threads.is_empty() {
-                let live = stream::query_live_active_threads_with_transport(transport.as_ref());
-                overlay_live_active_thread_statuses(&mut feed, &live);
-            }
-            feed
-        })
-        .await?
-    };
-
-    if !include_auto {
-        feed.items.retain(|item| !item.is_automated);
-        feed.active_threads.retain(|t| t.lane != "automated");
-    }
-
+    let feed = run_off_runtime(move || {
+        viewer_core::query_history_feed_with_live_status_transport(
+            local_store_dir.as_deref(),
+            transport.as_ref(),
+            &query.unwrap_or_default(),
+            limit.unwrap_or(50),
+        )
+    })
+    .await?;
     Ok(serde_json::to_value(feed)?)
-}
-
-fn build_history_feed(
-    items: Vec<HistoryItem>,
-    active_threads: Vec<HistoryActiveThread>,
-    trimmed_query: &str,
-) -> ViewerHistoryFeed {
-    let has_query = !trimmed_query.is_empty();
-    let lower_q = trimmed_query.to_ascii_lowercase();
-    let active_threads = active_threads
-        .into_iter()
-        .filter(|t| {
-            !has_query
-                || t.title.to_ascii_lowercase().contains(&lower_q)
-                || t.request.to_ascii_lowercase().contains(&lower_q)
-                || t.latest_status
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(&lower_q))
-                || t.pending_question
-                    .as_ref()
-                    .is_some_and(|pq| pq.question.to_ascii_lowercase().contains(&lower_q))
-                || t.project_slug
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(&lower_q))
-        })
-        .map(history_active_to_viewer)
-        .collect();
-    let items = items
-        .into_iter()
-        .map(loader::history_item_to_entry)
-        .collect();
-    ViewerHistoryFeed {
-        active_threads,
-        items,
-        problem: None,
-    }
-}
-
-fn history_active_to_viewer(t: HistoryActiveThread) -> ViewerActiveThread {
-    let created_at = store::format_local_timestamp(t.created_at_ms);
-    let is_stt = t.root_origin.unwrap_or(t.origin) == TurnOrigin::Voice;
-    ViewerActiveThread {
-        id: format!("turn-{}", t.id),
-        turn_id: t.id,
-        conversation_id: t.conversation_id,
-        lane: t.lane.as_str().to_string(),
-        status: t.status.as_str().to_string(),
-        profile: t.profile,
-        project_slug: t.project_slug,
-        elapsed_secs: t.elapsed_secs,
-        title: t.title,
-        request: t.request,
-        latest_status: t.latest_status,
-        pending_question: t.pending_question,
-        created_at,
-        is_stt,
-    }
 }
 
 async fn handle_load_thread(state: Arc<BridgeState>, turn_id: u64) -> Result<Value> {
@@ -2371,21 +2189,11 @@ async fn handle_schedule_run(state: Arc<BridgeState>, name: String) -> Result<Va
     }
     let local_store_dir = state.local_store_dir();
     let transport = state.effective_transport();
-    let target = name.clone();
-    let detail = run_off_runtime(move || {
-        loader::load_schedule_detail_with_transport(
-            local_store_dir.as_deref(),
-            transport.as_ref(),
-            &target,
-            &HashSet::new(),
-            false,
-        )
+    let turn_id = run_off_runtime(move || {
+        loader::latest_schedule_turn_id(local_store_dir.as_deref(), transport.as_ref(), &name)
     })
     .await??;
-    let Some(detail) = detail else {
-        bail!("schedule `{name}` not found");
-    };
-    Ok(json!({ "turnId": detail.latest_turn.and_then(|turn| turn.turn_id) }))
+    Ok(json!({ "turnId": turn_id }))
 }
 
 /* --------------------------------------------------------------------------
@@ -2826,29 +2634,6 @@ async fn handle_save_to_vault(
     }))
 }
 
-async fn handle_open_obsidian_note(state: Arc<BridgeState>, path: String) -> Result<Value> {
-    let vault = state.cfg.vault.clone();
-    let uri =
-        tokio::task::spawn_blocking(move || actions::open_obsidian_note(vault.as_deref(), &path))
-            .await
-            .context("open obsidian note worker panicked")??;
-    Ok(json!({ "opened": true, "uri": uri }))
-}
-
-async fn handle_open_path(raw_path: String) -> Result<Value> {
-    let trimmed = raw_path.trim().to_string();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        bail!("path is empty or invalid");
-    }
-    tokio::task::spawn_blocking(move || {
-        let path = expand_user_path(&trimmed);
-        actions::open_path_with_xdg(&path)
-    })
-    .await
-    .context("open path worker panicked")??;
-    Ok(json!({ "opened": true }))
-}
-
 async fn handle_resolve_local_image(state: Arc<BridgeState>, uri: String) -> Result<Value> {
     let Some(raw_target) = parse_hc_local_image_uri(&uri) else {
         bail!("invalid hc://local/ image URI");
@@ -2966,7 +2751,7 @@ mod tests {
         ActiveThreadSummary, AgentState, FailReason, InboxMessage, PendingQuestion, QuestionKind,
         Status, StatusNoteKind, Taken, TakenAs, ThreadRunState, WidgetActionOutcome, WidgetSpec,
     };
-    use crate::store::{NewTurn, Store, TurnStatus};
+    use crate::store::{NewTurn, Store, TurnOrigin, TurnStatus};
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
