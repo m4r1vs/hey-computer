@@ -659,6 +659,9 @@ class HeyComputerRepository(
             text = text.trim(),
             source = source,
             replyTo = replyToTurnId,
+            // Left as soon as it is accepted, and the turn goes on without it. An ask without a stream belongs to the
+            // machine that the server runs on, which would read the answer to a dictated one aloud.
+            stream = true,
             origin = OriginContext(
                 deviceId = store.state.value.deviceId.ifBlank { null },
                 platform = "android",
@@ -666,7 +669,7 @@ class HeyComputerRepository(
         )
         // It goes also when the screen that it was written on does not stay.
         return applicationScope.async {
-            singleReplyRequest(request, cancelOnFlowClose = false) { reply ->
+            singleReplyRequest(request) { reply ->
                 when (reply) {
                     is Reply.Accepted -> Result.success(reply.id)
                     is Reply.Error -> Result.failure(IOException(reply.message))
@@ -696,8 +699,7 @@ class HeyComputerRepository(
                 },
             )
         }
-        // An older server refuses it, and then there is no mark either.
-        applicationScope.launch { singleReplyRequest(Request.TurnSeen(id = turnId)) { Result.success(Unit) } }
+        applicationScope.launch { wsClient.tellSeen(turnId) }
     }
 
     override fun clearActiveTurn() {
@@ -1032,10 +1034,9 @@ class HeyComputerRepository(
 
     private suspend fun <T> singleReplyRequest(
         request: Request,
-        cancelOnFlowClose: Boolean = true,
         transform: (Reply) -> Result<T>,
     ): Result<T> = try {
-        val reply = wsClient.sendRequest(request, cancelOnFlowClose).firstOrNull()
+        val reply = wsClient.sendRequest(request).firstOrNull()
             ?: return Result.failure(IOException("No reply received from server"))
         transform(reply)
     } catch (e: DeviceRevokedException) {

@@ -64,6 +64,9 @@ class HeyComputerRepositoryThreadTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requests = LinkedBlockingQueue<JsonObject>()
 
+    /** The requests that the phone has left. */
+    private val left = LinkedBlockingQueue<String>()
+
     /** Sent for every request, followed by `done`. */
     @Volatile
     private var reply: Reply? = null
@@ -78,6 +81,8 @@ class HeyComputerRepositoryThreadTest {
     /** Neither `done` nor anything else comes after the [stream] of an ask. */
     @Volatile
     private var isStuck = false
+
+    private val asks = LinkedBlockingQueue<String>()
 
     private lateinit var wsClient: HeyComputerWsClient
 
@@ -94,7 +99,9 @@ class HeyComputerRepositoryThreadTest {
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             val frame = InboundJson.decodeFromString(JsonObject.serializer(), text)
-            if (frame["op"]?.jsonPrimitive?.content != "request") return
+            val op = frame["op"]?.jsonPrimitive?.content
+            if (op == "cancel_request") left.add(frame.getValue("req_id").jsonPrimitive.content)
+            if (op != "request") return
             val reqId = frame.getValue("req_id").jsonPrimitive.content
             requests.add(frame.getValue("request").jsonObject)
             val type = frame.getValue("request").jsonObject.getValue("type").jsonPrimitive.content
@@ -102,7 +109,10 @@ class HeyComputerRepositoryThreadTest {
             for (each in answers) {
                 webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = each))
             }
-            if (isStuck && type == "ask") return
+            if (isStuck && type == "ask") {
+                asks.add(reqId)
+                return
+            }
             if (isCutOff) {
                 webSocket.close(1001, "going away")
                 return
@@ -341,17 +351,21 @@ class HeyComputerRepositoryThreadTest {
     @Test
     fun aFollowUpIsQueuedBesideTheRunningTurn() = runBlocking {
         replies["ask"] = Reply.Accepted(id = 10L)
+        isStuck = true
         val repository = repository()
         withTimeout(10_000) { repository.connected() }
 
-        val queued = withTimeout(10_000) { repository.queueFollowUp(" And back? ", InputSource.TYPED, replyToTurnId = 9L) }
+        val queued = withTimeout(10_000) { repository.queueFollowUp(" And back? ", InputSource.VOICE, replyToTurnId = 9L) }
 
         assertEquals(10L, queued.getOrThrow())
         val sent = requests.poll(5, TimeUnit.SECONDS)!!
         assertEquals("And back?", sent.getValue("text").jsonPrimitive.content)
         assertEquals("9", sent.getValue("reply_to").jsonPrimitive.content)
-        // It neither interrupts nor is its stream followed: that is the one of the running turn.
-        assertEquals(emptySet<String>(), sent.keys intersect setOf("interrupt", "stream", "wait", "new"))
+        assertEquals(emptySet<String>(), sent.keys intersect setOf("interrupt", "wait", "new"))
+        // The server would read the answer aloud where it runs if nobody streamed it. The stream that is followed
+        // here stays the one of the running turn, and the server is told that it can stop to send this one.
+        assertEquals("true", sent.getValue("stream").jsonPrimitive.content)
+        assertEquals(asks.poll(5, TimeUnit.SECONDS), left.poll(5, TimeUnit.SECONDS))
         assertNull(repository.activeTurn.value)
     }
 
@@ -371,8 +385,7 @@ class HeyComputerRepositoryThreadTest {
     fun whatIsOpenedLosesItsMarkAtOnce() = runBlocking {
         val marked = listOf(historyItem(11L, 1L, "One"), historyItem(21L, 2L, "Two")).map { it.copy(unseen = true) }
         replies["history_feed"] = Reply.HistoryFeed(nowMs = 1L, items = marked, activeThreads = emptyList())
-        // An older server does not know the request.
-        replies["turn_seen"] = Reply.Error("unknown request")
+        replies["turn_seen"] = Reply.Ok(message = "")
         val repository = repository()
         withTimeout(10_000) { repository.connected() }
         withTimeout(10_000) { repository.fetchHistoryFeed(limit = 50L) }
