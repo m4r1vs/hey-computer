@@ -39,6 +39,12 @@
 //!   with the `turn_id` it gets when it is asked. It is gone with
 //!   `{"type":"stream_inbox_removed","conversationId":57,"turnId":61}`, whoever
 //!   took it back, or when the next turn begins.
+//! - `"spoken": true` is on every event of the stream of an `ask` with
+//!   `"source": "voice"`. The daemon speaks no answer that goes to a stream, so
+//!   the host that asked is the one to speak it, and no other does. `speakable`
+//!   gives it the sentences ([`crate::present::speakable`]):
+//!   `{"type":"speakable","text":"It **rains**. Ta","part":"spoken","isOver":false}`
+//!   is answered with `{"lang":"en","sentences":["It rains."]}`.
 //! - `"connectionLost": true` on the last event of a stream says that the
 //!   stream broke off before the daemon said how the turn ended. The turn may
 //!   go on, and a host has to attach or load it again to know:
@@ -69,6 +75,8 @@ use tokio::task::JoinSet;
 use crate::attachments;
 use crate::config::Config;
 use crate::ipc;
+use crate::present::Limits;
+use crate::present::speakable::{Part, speakable};
 use crate::protocol::{Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote};
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn, render_markdown};
 use crate::store;
@@ -500,6 +508,9 @@ enum BridgeCommand {
         interrupt: bool,
         #[serde(default)]
         attachments: Vec<BridgeAttachmentInput>,
+        /// Typed, unless the host says `voice`.
+        #[serde(default)]
+        source: Option<InputSource>,
     },
     Attach {
         #[serde(alias = "conversationId")]
@@ -524,6 +535,16 @@ enum BridgeCommand {
         #[serde(alias = "conversationId")]
         conversation_id: u64,
         answer: String,
+    },
+    /// What a host that speaks with the voices of its own system says of an answer.
+    Speakable {
+        text: String,
+        part: Part,
+        /// The answer is complete.
+        #[serde(default, alias = "isOver")]
+        is_over: bool,
+        #[serde(default, alias = "hasCards")]
+        has_cards: bool,
     },
     /// The person has this turn on the screen.
     TurnSeen {
@@ -631,6 +652,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             hide_prompt,
             interrupt,
             attachments,
+            source,
         } => {
             handle_ask(
                 state,
@@ -643,6 +665,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
                     hide_prompt,
                     interrupt,
                     attachments,
+                    source: source.unwrap_or(InputSource::Typed),
                 },
             )
             .await
@@ -664,6 +687,23 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             conversation_id,
             answer,
         } => handle_answer_question(state, conversation_id, answer).await,
+        BridgeCommand::Speakable {
+            text,
+            part,
+            is_over,
+            has_cards,
+        } => {
+            let present = &state.cfg.config.present;
+            let said = speakable(
+                &text,
+                part,
+                is_over,
+                has_cards,
+                Limits::from(present),
+                &present.speak.pronunciations,
+            );
+            Ok(json!(said))
+        }
         BridgeCommand::TurnSeen { turn_id } => handle_turn_seen(state, turn_id).await,
         BridgeCommand::RunCode {
             code,
@@ -881,12 +921,15 @@ struct AskArgs {
     hide_prompt: bool,
     interrupt: bool,
     attachments: Vec<BridgeAttachmentInput>,
+    source: InputSource,
 }
 
 struct StreamContext {
     stream_id: u64,
     /// `None` for a stream that attached: it is of no ask.
     local_id: Option<String>,
+    /// The ask was spoken.
+    is_spoken: bool,
     raw_prompt: String,
     prompt_for_ui: String,
     hide_prompt: bool,
@@ -938,6 +981,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
     let ctx = Arc::new(Mutex::new(StreamContext {
         stream_id,
         local_id: Some(local_id.clone()),
+        is_spoken: args.source == InputSource::Voice,
         raw_prompt: args.prompt.clone(),
         prompt_for_ui: prompt_for_ui.clone(),
         hide_prompt,
@@ -951,7 +995,8 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
     let on_event = make_stream_event_sink(Arc::clone(&state), ctx);
 
     let abort_opt = if resolved_attachments.is_empty() {
-        stream::spawn_ask_stream_with_sink(
+        stream::spawn_ask_stream_from(
+            args.source,
             AskStreamParams {
                 socket: socket_path,
                 transport: Some(eff_transport),
@@ -978,6 +1023,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
             args.interrupt,
             new_conversation,
             resolved_attachments,
+            args.source,
             on_event,
         ));
         Some(handle.abort_handle())
@@ -1046,6 +1092,7 @@ async fn run_ask_stream_with_attachments(
     interrupt: bool,
     new_conversation: bool,
     attachments: Vec<Attachment>,
+    source: InputSource,
     on_event: Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
 ) {
     let origin = if transport.is_remote() {
@@ -1060,7 +1107,7 @@ async fn run_ask_stream_with_attachments(
         profile,
         suppress_token: None,
         attachments,
-        source: InputSource::Typed,
+        source,
         reply_to: if new_conversation { None } else { reply_to },
         interrupt,
         thread_hop: 0,
@@ -1317,6 +1364,7 @@ async fn handle_attach(state: Arc<BridgeState>, conversation_id: u64) -> Result<
     let ctx = Arc::new(Mutex::new(StreamContext {
         stream_id,
         local_id: None,
+        is_spoken: false,
         raw_prompt: String::new(),
         prompt_for_ui: String::new(),
         hide_prompt: true,
@@ -1349,9 +1397,9 @@ fn make_stream_event_sink(
     ctx: Arc<Mutex<StreamContext>>,
 ) -> Arc<dyn Fn(StreamUiEvent) + Send + Sync> {
     Arc::new(move |ev: StreamUiEvent| {
-        let (stream_id, local_id, taken) = ctx
+        let (stream_id, local_id, is_spoken, taken) = ctx
             .lock()
-            .map(|c| (c.stream_id, c.local_id.clone(), c.taken))
+            .map(|c| (c.stream_id, c.local_id.clone(), c.is_spoken, c.taken))
             .unwrap_or_default();
         let emit = |event: &str, mut data: Value| {
             if taken {
@@ -1359,6 +1407,9 @@ fn make_stream_event_sink(
             }
             if let (Some(local_id), Some(data)) = (&local_id, data.as_object_mut()) {
                 data.insert("localId".to_string(), json!(local_id));
+                if is_spoken {
+                    data.insert("spoken".to_string(), json!(true));
+                }
             }
             state.emit_event(event, Some(stream_id), data);
         };
@@ -1957,6 +2008,7 @@ async fn handle_card_action(state: Arc<BridgeState>, press: CardPress) -> Result
         Arc::new(Mutex::new(StreamContext {
             stream_id,
             local_id: Some(local_id.clone()),
+            is_spoken: false,
             raw_prompt: String::new(),
             prompt_for_ui: String::new(),
             // The daemon wrote it, for Computer.
@@ -3342,6 +3394,63 @@ mod tests {
         for event in &events {
             assert_eq!(event.get("localId"), None, "{event}");
         }
+    }
+
+    /// The daemon says by it how to answer, and the host that asked knows its own by it.
+    #[tokio::test]
+    async fn a_spoken_ask_is_spoken_on_the_way_to_the_daemon_and_back() {
+        let root = temp_dir("spoken-ask");
+        for (source, expected) in [
+            (json!("voice"), InputSource::Voice),
+            (Value::Null, InputSource::Typed),
+        ] {
+            for attachments in [json!([]), json!([{ "kind": "file", "path": "notes.txt" }])] {
+                let sock_path = root.join("daemon.sock");
+                let _ = std::fs::remove_file(&sock_path);
+                let listener = UnixListener::bind(&sock_path).unwrap();
+                let daemon = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let (r, mut w) = stream.into_split();
+                    let mut request = String::new();
+                    BufReader::new(r).read_line(&mut request).await.unwrap();
+                    for reply in [Reply::Accepted { id: 41 }, final_answer(41, 41, "At nine.")] {
+                        let line = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                        w.write_all(line.as_bytes()).await.unwrap();
+                    }
+                    serde_json::from_str::<Request>(&request).unwrap()
+                });
+                let mut cfg = base_test_cfg(&root);
+                cfg.socket = Some(sock_path.clone());
+                cfg.transport = Some(Transport::LocalSocket(sock_path));
+                let (mut client_in, server_in) = tokio::io::duplex(128 * 1024);
+                let (server_out, client_out) = tokio::io::duplex(128 * 1024);
+                let bridge =
+                    tokio::spawn(handle_stream(cfg, BufReader::new(server_in), server_out));
+                let mut out = BufReader::new(client_out);
+                let mut ask = json!({ "type": "ask", "prompt": "Trains?", "source": source });
+                let file = root.join("notes.txt");
+                std::fs::write(&file, "nine").unwrap();
+                if attachments[0].is_object() {
+                    ask["attachments"] = json!([{ "kind": "file", "path": file }]);
+                }
+                send_cmd(&mut client_in, 1, ask).await;
+                let done = loop {
+                    let message = read_json_line(&mut out).await;
+                    if message["event"] == "stream_done" {
+                        break message["data"].clone();
+                    }
+                };
+                let is_voice = expected == InputSource::Voice;
+                assert_eq!(done.get("spoken"), is_voice.then_some(&json!(true)));
+                let Request::Ask { source, .. } = daemon.await.unwrap() else {
+                    panic!("no ask")
+                };
+                assert_eq!(source, expected);
+                drop(client_in);
+                let _ = bridge.await;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn press() -> Value {

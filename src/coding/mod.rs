@@ -311,6 +311,7 @@ pub struct CodingManager {
     sandbox: Option<Arc<dyn SandboxBackend>>,
     caller_tokens: Option<Arc<CallerTokenRegistry>>,
     server_mode: bool,
+    is_shutting_down: AtomicBool,
 }
 
 impl CodingManager {
@@ -337,6 +338,7 @@ impl CodingManager {
             sandbox: None,
             caller_tokens: None,
             server_mode: false,
+            is_shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -1678,6 +1680,17 @@ impl CodingManager {
         Ok(json!({ "sessions": views }))
     }
 
+    /// For a turn that is suspended until these sessions are done. It never returns once
+    /// the daemon shuts down: that puts the sessions aside, which looks as if they had
+    /// finished, and the turn would say so before the conductor ends it.
+    pub async fn wait_until_finished(&self, ids: &[String]) -> Result<Vec<CodingSessionView>> {
+        let result = self.wait_sessions(ids, None).await;
+        if self.is_shutting_down.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        result.map(|(sessions, _)| sessions)
+    }
+
     /// Block until all requested coding sessions leave active states
     /// (`Spawning | Running | HandingBack`), or until `timeout` elapses.
     ///
@@ -2666,6 +2679,7 @@ impl CodingManager {
 
     /// Shut down every active orchestrated driver cleanly (called on daemon exit).
     pub async fn shutdown_all(&self) {
+        self.is_shutting_down.store(true, Ordering::SeqCst);
         let (handles, sandbox_ids, pty_cancels) = {
             let mut pool = self
                 .pool
@@ -4758,6 +4772,77 @@ mod tests {
         assert!(!done_timed_out);
         assert_eq!(done_views[0].record.status, CodingSessionStatus::Idle);
         assert_eq!(done_views[0].record.last_summary, "Completed cleanly");
+
+        store.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It would say that the sessions have completed, to a model that is about to go as well.
+    #[tokio::test]
+    async fn a_turn_does_not_wake_by_sessions_that_a_shutdown_puts_aside() {
+        let dir = std::env::temp_dir().join(format!(
+            "hey-computer-coding-aside-test-{}-{}",
+            std::process::id(),
+            store::unix_timestamp_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, _) = Store::open(&dir, &History::default()).unwrap();
+        let mgr = CodingManager::new(
+            store.clone(),
+            CodingConfig::default(),
+            dir.clone(),
+            dir.clone(),
+            6000,
+            Policy::default(),
+        );
+        let now = store::unix_timestamp_ms();
+        store
+            .upsert_coding_session(CodingSessionRecord {
+                id: "cs-aside".to_string(),
+                cli: "agy".to_string(),
+                conv_id: Some("conv-1".to_string()),
+                project_slug: None,
+                cwd: dir.to_string_lossy().into_owned(),
+                title: "Put aside".to_string(),
+                model: String::new(),
+                owner: CodingSessionOwner::Orchestrator,
+                status: CodingSessionStatus::Running,
+                tmux_pane: None,
+                tmux_window: None,
+                handback_requested: false,
+                created_at_ms: now,
+                updated_at_ms: now,
+                handed_off_at_ms: None,
+                last_summary: String::new(),
+                last_error: None,
+                parent_turn_id: None,
+                pending_question: None,
+                last_output_path: None,
+                target_host: String::new(),
+                sandbox_id: None,
+            })
+            .await
+            .unwrap();
+        mgr.pool.lock().unwrap().live.insert(
+            "cs-aside".to_string(),
+            Arc::new(ManagedSession {
+                driver: AsyncMutex::new(None),
+                cancel_tx: std::sync::Mutex::new(None),
+                pending_elicitation: std::sync::Mutex::new(None),
+                closed: AtomicBool::new(false),
+                shutting_down: AtomicBool::new(false),
+                parent_turn_id: None,
+            }),
+        );
+
+        let ids = ["cs-aside".to_string()];
+        let woke = tokio::time::timeout(Duration::from_millis(300), mgr.wait_until_finished(&ids));
+        let (woke, ()) = tokio::join!(woke, mgr.shutdown_all());
+        assert!(woke.is_err(), "the turn woke");
+        let record = store::get_coding_session(&dir, "cs-aside")
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, CodingSessionStatus::Idle);
 
         store.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

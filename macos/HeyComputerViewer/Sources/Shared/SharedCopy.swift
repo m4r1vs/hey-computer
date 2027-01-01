@@ -94,6 +94,17 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let answerNotSent: String
     }
 
+    /// What is missing for speaking to Computer.
+    public struct Voice: Decodable, Equatable, Sendable {
+        public let keyTitle: String
+        public let key: String
+        public let microphoneTitle: String
+        public let microphone: String
+        public let openSettings: String
+        public let notNow: String
+        public let failed: String
+    }
+
     /// What a button, a menu or a key does, by the same word everywhere.
     public struct Action: Decodable, Equatable, Sendable {
         public let copy: String
@@ -226,6 +237,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public let thinking: Thinking
     public let turn: Turn
     public let composer: Composer
+    public let voice: Voice
     public let action: Action
     public let time: Time
     public let fail: Fail

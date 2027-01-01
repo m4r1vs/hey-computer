@@ -235,6 +235,10 @@ public final class AppState {
     @ObservationIgnored private(set) lazy var switcher = ConversationPicker(appState: self, limit: 9) { [weak self] in self?.openConversation($0) }
     /// Whether a person has its page before them, and not only open. Set by the owner of the window.
     @ObservationIgnored var isInFront: () -> Bool = { false }
+    /// Speaking to Computer, for both pages the same. Nil where nobody listens.
+    weak var voice: VoiceController?
+    /// Every event, also those of pages that were left.
+    @ObservationIgnored var onBridgeEvent: (BridgeEvent) -> Void = { _ in }
     /// The switcher is open in the window.
     public var switcherVisible: Bool = false
     public var status: BridgeStatus = BridgeStatus()
@@ -746,6 +750,7 @@ public final class AppState {
 
     /// What Return does in the composer, and its one button. With `nudge`, Computer leaves what it does.
     public func submit(nudge: Bool = false) async {
+        await voice?.finishDictation(into: self)
         if isAwaitingAnswer, attachments.isEmpty, opening == nil, let question = conversation.openQuestion {
             await answer(question.conversation)
         } else if isStreaming, !nudge, attachments.isEmpty {
@@ -805,8 +810,8 @@ public final class AppState {
     }
 
     /// Text that does not come from the composer. It is there afterwards if it could not be sent.
-    func sendPromptText(_ text: String, to target: Target) async {
-        let draft = Draft(text: text)
+    func sendPromptText(_ text: String, to target: Target, isSpoken: Bool = false) async {
+        let draft = Draft(text: text, isSpoken: isSpoken)
         let number = open(target)
         await inOrder(draft) { await self.deliver(text, draft, on: number) }
     }
@@ -818,6 +823,8 @@ public final class AppState {
         var context: AskContext?
         /// What it tells of the cards, see `CardInputs.tell`.
         var changes: UUID?
+        /// The daemon answers it for the ear, and it begins a conversation where none is open.
+        var isSpoken = false
     }
 
     /// The lines about changes on a card that go along with what is in the composer. They are of the
@@ -876,7 +883,7 @@ public final class AppState {
         let replyTo = conversation.newestTurn
         // The daemon decides which conversation the first request of a prompt belongs to, unless it is
         // about something else than the last one.
-        let isNew = replyTo == nil && (!isPrompt || draft.context?.attachments.isEmpty == false)
+        let isNew = replyTo == nil && (!isPrompt || draft.isSpoken || draft.context?.attachments.isEmpty == false)
 
         localStreamSeq &+= 1
         let fallbackLocalId = "local-\(localStreamSeq)"
@@ -892,6 +899,7 @@ public final class AppState {
         if let replyTo {
             fields["reply_to"] = .uint(replyTo)
         }
+        if draft.isSpoken { fields["source"] = "voice" }
         if !attachments.isEmpty {
             let encodedAttachments: [AnyCodable] = attachments.map { path in
                 let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
@@ -1528,6 +1536,7 @@ public final class AppState {
     }
 
     func handleBridgeEvent(_ ev: BridgeEvent) {
+        onBridgeEvent(ev)
         let payloadDict = ev.data?.objectValue ?? [:]
         guard ev.bridge == 0 || ev.bridge >= bridgeNumber else { return }
         // The app has said it in its own words.

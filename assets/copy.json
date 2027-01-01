@@ -84,6 +84,15 @@
     "notStopped": "Could not stop it",
     "answerNotSent": "Could not send the answer"
   },
+  "voice": {
+    "keyTitle": "Hold left Command and A to speak",
+    "key": "macOS has to allow Hey Computer to see this key while you use other apps. Turn on Hey Computer in the list that opens.",
+    "microphoneTitle": "Computer cannot hear you",
+    "microphone": "macOS does not let Hey Computer use the microphone. Turn on Hey Computer in the list that opens.",
+    "openSettings": "Open Settings",
+    "notNow": "Not now",
+    "failed": "Could not listen. Please try again."
+  },
   "action": {
     "copy": "Copy",
     "copied": "Copied",

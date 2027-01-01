@@ -29,6 +29,9 @@ final class PromptController {
         }
     }
 
+    var isOpen: Bool { presentation.isOpen }
+    var hasFocus: Bool { isOpen && panel.map(Self.hasFocus) == true }
+
     func prepare(_ request: OpenRequest) async {
         if request.config != nil || request.socket != nil || request.stateDir != nil {
             await appState.bridge.reconfigure(

@@ -428,9 +428,8 @@ async fn watch_coding_sessions(
     turn_id: u64,
 ) -> Option<std::result::Result<Vec<crate::coding::CodingSessionView>, String>> {
     let result = coding
-        .wait_sessions(ids, None)
+        .wait_until_finished(ids)
         .await
-        .map(|(sessions, _)| sessions)
         .map_err(|e| format!("{e:#}"));
 
     let result = match result {

@@ -36,11 +36,15 @@ public final class ConversationView: NSView {
         public var toggleSteps: (_ turn: Int) -> Void = { _ in }
         public var answer: (_ turn: Int, _ text: String) async -> String? = { _, _ in nil }
         public var copyAnswer: (_ turn: Int) -> Void = { _ in }
+        public var readAloud: (_ turn: Int) -> Void = { _ in }
         public var queue: (QueueAction, InboxMessage) -> Void = { _, _ in }
         public var part: (_ turn: Int, PartAction) -> Void = { _, _ in }
 
         public init() {}
     }
+
+    /// What is read aloud now. Without it no answer has a button for that.
+    public var aloud: Aloud?
 
     /// Where to go when a conversation is shown.
     public enum Place: Equatable, Sendable {
@@ -841,7 +845,8 @@ public final class ConversationView: NSView {
         case .footer(let turn, let showsInfo):
             host(view, TurnFooter(
                 turn: turn, showsInfo: showsInfo, copyAnswer: { [weak self] in self?.actions.copyAnswer(key) },
-                copy: copy, hasLine: sheet != nil
+                copy: copy, hasLine: sheet != nil,
+                aloud: aloud, readAloud: { [weak self] in self?.actions.readAloud(key) }
             ))
         case .document(let document):
             host(view, DocumentHead(document: document))

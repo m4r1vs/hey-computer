@@ -325,6 +325,16 @@ public struct TurnBanners: View {
     }
 }
 
+/// Tells the footers which answer is being read aloud. They ask for it while they draw, so that only
+/// they are drawn again.
+@MainActor
+public struct Aloud {
+    /// Nil where nothing can be read aloud.
+    let isReading: (_ turn: UInt64) -> Bool?
+
+    public init(isReading: @escaping (_ turn: UInt64) -> Bool?) { self.isReading = isReading }
+}
+
 /// The quiet line below a turn.
 public struct TurnFooter: View {
     let turn: ViewerTurn
@@ -336,10 +346,15 @@ public struct TurnFooter: View {
     let copy: SharedCopy
     /// On a sheet, it is told from the answer above by one.
     let hasLine: Bool
+    let aloud: Aloud?
+    let readAloud: () -> Void
 
     public init(
-        turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, copy: SharedCopy, hasLine: Bool = false
+        turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, copy: SharedCopy, hasLine: Bool = false,
+        aloud: Aloud? = nil, readAloud: @escaping () -> Void = {}
     ) {
+        self.aloud = aloud
+        self.readAloud = readAloud
         self.hasLine = hasLine
         self.turn = turn
         self.showsInfo = showsInfo
@@ -362,6 +377,7 @@ public struct TurnFooter: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if let id = turn.turnId, let isReading = aloud?.isReading(id) { readAloudButton(isReading: isReading) }
             Button(action: copyAnswer) { Label(copy.turn.copyAnswer, systemImage: "document.on.document") }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
@@ -385,6 +401,17 @@ public struct TurnFooter: View {
         guard parts.count == 2, at.first?.isNumber == true else { return at }
         let time = String(parts[1].prefix(5))
         return parts[0] == today ? time : "\(words.day(String(parts[0]), today: today)) · \(time)"
+    }
+
+    private func readAloudButton(isReading: Bool) -> some View {
+        let name = isReading ? copy.action.stopReading : copy.action.readAloud
+        return Button(action: readAloud) { Label(name, systemImage: isReading ? "stop.fill" : "speaker.wave.2") }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .contentTransition(.symbolEffect(.replace))
+            .help(name)
+            .opacity(hasWords ? 1 : 0)
+            .disabled(!hasWords)
     }
 
     static func profile(of turn: ViewerTurn) -> String? {

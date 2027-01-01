@@ -28,6 +28,7 @@ pub struct SharedCopy {
     pub thinking: ThinkingCopy,
     pub turn: TurnCopy,
     pub composer: ComposerCopy,
+    pub voice: VoiceCopy,
     pub action: ActionCopy,
     pub time: TimeCopy,
     pub fail: FailCopy,
@@ -167,6 +168,19 @@ pub struct ListCopy {
     pub open: String,
     pub not_loaded: String,
     pub only_this_device: String,
+}
+
+/// What the Mac app says when macOS does not let it listen.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCopy {
+    pub key_title: String,
+    pub key: String,
+    pub microphone_title: String,
+    pub microphone: String,
+    pub open_settings: String,
+    pub not_now: String,
+    pub failed: String,
 }
 
 /// The one button of the composer, and a message that waits for the running turn.

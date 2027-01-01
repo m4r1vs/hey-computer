@@ -306,13 +306,14 @@ private struct ComposerTextView: NSViewRepresentable {
 
 /// The one button of the composer.
 enum ComposerAction: Equatable {
-    case send, queue, stop, answer
+    case send, queue, stop, answer, dictate, stopDictating
 
     var symbol: String {
         switch self {
         case .send, .answer: "arrow.up"
         case .queue: "clock"
-        case .stop: "stop.fill"
+        case .stop, .stopDictating: "stop.fill"
+        case .dictate: "microphone.fill"
         }
     }
 
@@ -322,6 +323,8 @@ enum ComposerAction: Equatable {
         case .queue: copy.composer.queue
         case .stop: copy.composer.stop
         case .answer: copy.turn.sendAnswer
+        case .dictate: copy.composer.dictate
+        case .stopDictating: copy.composer.stopDictating
         }
     }
 
@@ -330,7 +333,7 @@ enum ComposerAction: Equatable {
         switch self {
         case .send, .answer: "\(name(copy)) (↩)"
         case .queue: "\(name(copy)) (↩)\n\(copy.composer.nudge) (⌥↩)"
-        case .stop: name(copy)
+        case .stop, .dictate, .stopDictating: name(copy)
         }
     }
 }
@@ -378,15 +381,22 @@ public struct FloatingComposerView: View {
 
     /// What the one button does now.
     private var action: ComposerAction {
-        // To stop is in the menu then.
-        if appState.isAwaitingAnswer, appState.attachments.isEmpty { return hasText ? .answer : .send }
-        guard appState.isStreaming else { return .send }
+        if isDictating { return .stopDictating }
+        let canDictate = !hasSomethingToSend && appState.voice != nil
+        // To stop is in the menu then. A question is answered by voice as well.
+        if appState.isAwaitingAnswer, appState.attachments.isEmpty {
+            return hasText ? .answer : canDictate ? .dictate : .send
+        }
+        guard appState.isStreaming else { return canDictate ? .dictate : .send }
         return hasSomethingToSend ? .queue : .stop
     }
 
-    private var canAct: Bool { action == .stop || !appState.isCardStarting && hasSomethingToSend }
+    private var isDictating: Bool { appState.voice?.isDictating(into: appState) == true }
+
+    private var canAct: Bool { [.stop, .dictate, .stopDictating].contains(action) || !appState.isCardStarting && hasSomethingToSend }
 
     private var placeholderText: String {
+        if isDictating { return appState.copy.composer.listening }
         if appState.isAwaitingAnswer { return appState.copy.turn.answerHint }
         if appState.isStreaming { return appState.copy.ask.queuePlaceholder }
         return appState.askContext?.placeholder ?? appState.copy.ask.placeholder
@@ -521,8 +531,13 @@ public struct FloatingComposerView: View {
     // MARK: - Subviews
 
     private var button: some View {
-        let isFilled = canAct && action != .stop
+        let isStop = action == .stop || action == .stopDictating
+        let isFilled = canAct && !isStop
         return Button {
+            if action == .dictate || action == .stopDictating {
+                appState.voice?.toggleDictation(into: appState)
+                return
+            }
             Task {
                 if action == .stop { await appState.cancelActiveStream() } else { await appState.submit() }
             }
@@ -531,11 +546,11 @@ public struct FloatingComposerView: View {
                 if action == .answer {
                     Text(action.name(appState.copy)).font(.system(size: 13, weight: .semibold)).padding(.horizontal, 13)
                 } else {
-                    Image(systemName: action.symbol).font(.system(size: action == .stop ? 11 : 13, weight: .bold)).frame(width: 28)
+                    Image(systemName: action.symbol).font(.system(size: isStop ? 11 : 13, weight: .bold)).frame(width: 28)
                 }
             }
             .frame(height: 28)
-            .foregroundStyle(!canAct ? AnyShapeStyle(.quiet) : action == .stop ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
+            .foregroundStyle(!canAct ? AnyShapeStyle(.quiet) : isStop ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
             .background {
                 if isFilled {
                     Capsule().fill(.tint).prominentTint()
