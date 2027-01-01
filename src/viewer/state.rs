@@ -510,7 +510,6 @@ pub struct ViewerUiState {
     pub available_profiles: Vec<String>,
     pub streaming_follow: bool,
     pub is_streaming: bool,
-    pub tts_playing: bool,
     pub dark_mode: bool,
     pub find: FindState,
     pub jump_list: JumpList,

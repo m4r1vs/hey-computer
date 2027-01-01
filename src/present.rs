@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 pub use markdown_reformed::disarm::disarm_html;
 use markdown_reformed::disarm::{FenceState, find_closing_backticks, find_closing_bracket};
+use markdown_reformed::without_slots;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -723,16 +724,13 @@ impl Presenter for Recorder {
 
 /// Notifications through the configured notifier, long answers through the
 /// configured viewer, and optional streaming spoken answers through
-/// [`SpeechActor`]. A queue and one task keep per-thread popups ordered on each
+/// [`Speech`]. A queue and one task keep per-thread popups ordered on each
 /// conversation's slot while speech runs independently so notifications and TTS
 /// never block each other.
 pub struct Desktop {
     queue: Mutex<Option<mpsc::UnboundedSender<Presentation>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    speech: Arc<SpeechShared>,
-    speech_queue: Mutex<Option<mpsc::UnboundedSender<SpeechCmd>>>,
-    speech_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    next_read_aloud_id: AtomicU64,
+    speech: Speech,
 }
 
 impl Desktop {
@@ -788,13 +786,6 @@ impl Desktop {
         timing: Timing,
     ) -> Arc<Self> {
         let (queue, mut items) = mpsc::unbounded_channel();
-        let speech = Arc::new(SpeechShared::new(&config.speak, Limits::from(config)));
-        let (speech_tx, speech_rx) = mpsc::unbounded_channel();
-        let speech_actor_shared = Arc::clone(&speech);
-        let speech_task = tokio::spawn(async move {
-            run_speech_actor(speech_actor_shared, speech_rx).await;
-        });
-
         let context = actions::Context {
             config: config.clone(),
             socket: socket.clone(),
@@ -821,94 +812,35 @@ impl Desktop {
         Arc::new(Self {
             queue: Mutex::new(Some(queue)),
             task: Mutex::new(Some(task)),
-            speech,
-            speech_queue: Mutex::new(Some(speech_tx)),
-            speech_task: Mutex::new(Some(speech_task)),
-            next_read_aloud_id: AtomicU64::new(1_000_000_000),
+            speech: Speech::spawn(&config.speak, Limits::from(config)),
         })
     }
 
     /// Show what is queued, then stop taking more.
     pub async fn finish(&self) {
         drop(self.queue.lock().ok().and_then(|mut q| q.take()));
-        drop(self.speech_queue.lock().ok().and_then(|mut q| q.take()));
         let task = self.task.lock().ok().and_then(|mut t| t.take());
         if let Some(task) = task {
             let _ = task.await;
         }
-        let speech_task = self.speech_task.lock().ok().and_then(|mut t| t.take());
-        if let Some(speech_task) = speech_task {
-            let _ = speech_task.await;
-        }
+        self.speech.finish().await;
     }
 }
 
 impl Presenter for Desktop {
     fn present(&self, item: Presentation) {
         match item {
-            Presentation::SpeechStart { id, force } => {
-                if !self.speech.can_speak_for(force) {
-                    return;
-                }
-                // A turn that waited goes on speaking. What is still being
-                // spoken of it is not cut off: the actor puts the new
-                // utterance behind it, which it can only do in the epoch of
-                // the first one.
-                let epoch = if self.speech.active_turn_id.load(Ordering::SeqCst) == id {
-                    self.speech.epoch.load(Ordering::SeqCst)
-                } else {
-                    self.speech.kill_active_pgid();
-                    let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.speech
-                        .active_turn_forced
-                        .store(force, Ordering::SeqCst);
-                    self.speech.active_turn_id.store(id, Ordering::SeqCst);
-                    self.speech.speaking.store(false, Ordering::SeqCst);
-                    epoch
-                };
-                if let Ok(q) = self.speech_queue.lock()
-                    && let Some(tx) = q.as_ref()
-                {
-                    let _ = tx.send(SpeechCmd::Start { id, epoch, force });
-                }
-                return;
-            }
-            Presentation::SpeechChunk { id, delta } => {
-                if !self.speech.can_speak_active()
-                    || self.speech.active_turn_id.load(Ordering::SeqCst) != id
-                {
-                    return;
-                }
-                let epoch = self.speech.epoch.load(Ordering::SeqCst);
-                if let Ok(q) = self.speech_queue.lock()
-                    && let Some(tx) = q.as_ref()
-                {
-                    let _ = tx.send(SpeechCmd::Chunk { id, delta, epoch });
-                }
-                return;
-            }
+            Presentation::SpeechStart { id, force } => return self.speech.start(id, force),
+            Presentation::SpeechChunk { id, delta } => return self.speech.push(id, delta),
             Presentation::SpeechFinish {
                 id,
                 full_text,
                 has_widgets,
                 more_follows,
             } => {
-                if self.speech.active_turn_id.load(Ordering::SeqCst) != id {
-                    return;
-                }
-                let epoch = self.speech.epoch.load(Ordering::SeqCst);
-                if let Ok(q) = self.speech_queue.lock()
-                    && let Some(tx) = q.as_ref()
-                {
-                    let _ = tx.send(SpeechCmd::Finish {
-                        id,
-                        full_text,
-                        has_widgets,
-                        more_follows,
-                        epoch,
-                    });
-                }
-                return;
+                return self
+                    .speech
+                    .end_utterance(id, full_text, has_widgets, more_follows);
             }
             Presentation::Failure { turn_id, .. }
             | Presentation::ThreadSilentComplete { turn_id, .. } => {
@@ -924,101 +856,34 @@ impl Presenter for Desktop {
     }
 
     fn stop_speech(&self, only: Option<u64>) -> Option<u64> {
-        let current = self.speech.active_turn_id.load(Ordering::SeqCst);
-        if current == 0 {
-            return None;
-        }
-        if let Some(target) = only
-            && target != current
-        {
-            return None;
-        }
-        if self
-            .speech
-            .active_turn_id
-            .compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return None;
-        }
-        let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.speech
-            .active_turn_forced
-            .store(false, Ordering::SeqCst);
-        self.speech.speaking.store(false, Ordering::SeqCst);
-        self.speech.kill_active_pgid();
-        if let Ok(q) = self.speech_queue.lock()
-            && let Some(tx) = q.as_ref()
-        {
-            let _ = tx.send(SpeechCmd::Stop { epoch });
-        }
-        Some(current)
+        self.speech.stop(only)
     }
 
     fn set_speak_enabled(&self, enabled: bool) {
-        self.speech.speak_enabled.store(enabled, Ordering::SeqCst);
+        let shared = &self.speech.shared;
+        shared.speak_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             let _ = self.stop_speech(None);
         }
     }
 
     fn speak_status(&self) -> (bool, bool) {
+        let shared = &self.speech.shared;
         (
-            self.speech.speak_enabled.load(Ordering::SeqCst),
-            self.speech.speaking.load(Ordering::SeqCst),
+            shared.speak_enabled.load(Ordering::SeqCst),
+            shared.speaking.load(Ordering::SeqCst),
         )
     }
 
     fn active_speech_turn_id(&self) -> Option<u64> {
-        let id = self.speech.active_turn_id.load(Ordering::SeqCst);
-        (id != 0).then_some(id)
+        self.speech.active_turn()
     }
 
     fn read_aloud(
         &self,
         text: String,
     ) -> std::result::Result<(u64, oneshot::Receiver<()>), String> {
-        if !has_tts_command(&self.speech.config) {
-            return Err(
-                "no TTS command is configured (set present.speak.command, command_en, or command_de)"
-                    .to_string(),
-            );
-        }
-        let sentences = prepare_document_for_speech(&text);
-        let id = self.next_read_aloud_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (done_tx, done_rx) = oneshot::channel();
-        if sentences.is_empty() {
-            let _ = done_tx.send(());
-            return Ok((id, done_rx));
-        }
-        let lang = detect_document_lang(&sentences);
-        self.speech.kill_active_pgid();
-        let epoch = self.speech.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.speech.active_turn_id.store(id, Ordering::SeqCst);
-        self.speech.speaking.store(true, Ordering::SeqCst);
-        if let Ok(q) = self.speech_queue.lock()
-            && let Some(tx) = q.as_ref()
-            && tx
-                .send(SpeechCmd::ReadAloud {
-                    id,
-                    epoch,
-                    sentences,
-                    lang,
-                    done: done_tx,
-                })
-                .is_ok()
-        {
-            Ok((id, done_rx))
-        } else {
-            self.speech.speaking.store(false, Ordering::SeqCst);
-            let _ = self.speech.active_turn_id.compare_exchange(
-                id,
-                0,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            Err("the speech worker is stopped".to_string())
-        }
+        self.speech.read_aloud(&text)
     }
 }
 
@@ -2962,6 +2827,12 @@ fn truncate_spoken_sentence(s: &str, max_chars: usize) -> String {
         .to_string()
 }
 
+/// The place of a card is nothing to say.
+fn sentence(raw: &str) -> Option<String> {
+    let said = without_slots(raw).trim().to_string();
+    (!said.is_empty()).then_some(said)
+}
+
 #[derive(Default)]
 struct SentenceAccumulator {
     accumulated: String,
@@ -3002,20 +2873,14 @@ impl SentenceAccumulator {
     fn flush_remaining(&mut self) -> Vec<String> {
         let mut out = self.drain_completed();
         let tail = std::mem::take(&mut self.pending);
-        let tail = tail.trim();
-        if !tail.is_empty() {
-            out.push(tail.to_string());
-        }
+        out.extend(sentence(&tail));
         out
     }
 
     fn drain_completed(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         while let Some((sent_end, next_start)) = next_sentence_split(&self.pending) {
-            let candidate = self.pending[..sent_end].trim();
-            if !candidate.is_empty() {
-                out.push(candidate.to_string());
-            }
+            out.extend(sentence(&self.pending[..sent_end]));
             self.pending.drain(..next_start);
         }
         out
@@ -3187,6 +3052,7 @@ struct SpeechShared {
     active_turn_id: AtomicU64,
     epoch: AtomicU64,
     active_pgid: Mutex<Option<i32>>,
+    said: watch::Sender<()>,
 }
 
 impl SpeechShared {
@@ -3200,6 +3066,19 @@ impl SpeechShared {
             active_turn_id: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             active_pgid: Mutex::new(None),
+            said: watch::Sender::new(()),
+        }
+    }
+
+    /// Nothing more comes of `id`, unless something else has begun to speak.
+    fn release(&self, id: u64) {
+        if self
+            .active_turn_id
+            .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.active_turn_forced.store(false, Ordering::SeqCst);
+            self.said.send_replace(());
         }
     }
 
@@ -3222,6 +3101,171 @@ impl SpeechShared {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
+    }
+}
+
+/// Speaks one thing at a time, sentence by sentence while its text still comes: the answer of a turn,
+/// or what somebody wants to hear. A part of [`Desktop`], and of [`crate::viewer_core::speaker`] in
+/// the apps.
+pub(crate) struct Speech {
+    shared: Arc<SpeechShared>,
+    queue: Mutex<Option<mpsc::UnboundedSender<SpeechCmd>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    next_read_aloud_id: AtomicU64,
+}
+
+impl Speech {
+    /// Needs a Tokio runtime around it.
+    pub(crate) fn spawn(config: &SpeakConfig, limits: Limits) -> Self {
+        let shared = Arc::new(SpeechShared::new(config, limits));
+        let (queue, commands) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_speech_actor(Arc::clone(&shared), commands));
+        Self {
+            shared,
+            queue: Mutex::new(Some(queue)),
+            task: Mutex::new(Some(task)),
+            next_read_aloud_id: AtomicU64::new(1_000_000_000),
+        }
+    }
+
+    /// Say what was begun, and take nothing more.
+    pub(crate) async fn finish(&self) {
+        drop(self.queue.lock().ok().and_then(|mut q| q.take()));
+        let task = self.task.lock().ok().and_then(|mut t| t.take());
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    fn send(&self, command: SpeechCmd) -> bool {
+        let Ok(queue) = self.queue.lock() else {
+            return false;
+        };
+        queue.as_ref().is_some_and(|tx| tx.send(command).is_ok())
+    }
+
+    /// `force` speaks also where spoken answers are switched off.
+    pub(crate) fn start(&self, id: u64, force: bool) {
+        let shared = &self.shared;
+        if !shared.can_speak_for(force) {
+            return;
+        }
+        // A turn that waited goes on speaking. What is still being
+        // spoken of it is not cut off: the actor puts the new
+        // utterance behind it, which it can only do in the epoch of
+        // the first one.
+        let epoch = if shared.active_turn_id.load(Ordering::SeqCst) == id {
+            shared.epoch.load(Ordering::SeqCst)
+        } else {
+            shared.kill_active_pgid();
+            let epoch = shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            shared.active_turn_forced.store(force, Ordering::SeqCst);
+            shared.active_turn_id.store(id, Ordering::SeqCst);
+            shared.speaking.store(false, Ordering::SeqCst);
+            epoch
+        };
+        self.send(SpeechCmd::Start { id, epoch, force });
+    }
+
+    pub(crate) fn push(&self, id: u64, delta: String) {
+        let shared = &self.shared;
+        if !shared.can_speak_active() || self.active_turn() != Some(id) {
+            return;
+        }
+        let epoch = shared.epoch.load(Ordering::SeqCst);
+        self.send(SpeechCmd::Chunk { id, delta, epoch });
+    }
+
+    /// With `more_follows` the turn waits, and speaks again when it goes on.
+    pub(crate) fn end_utterance(
+        &self,
+        id: u64,
+        full_text: String,
+        has_widgets: bool,
+        more_follows: bool,
+    ) {
+        if self.active_turn() != Some(id) {
+            return;
+        }
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
+        self.send(SpeechCmd::Finish {
+            id,
+            full_text,
+            has_widgets,
+            more_follows,
+            epoch,
+        });
+    }
+
+    /// Silent at once. With `only` another turn goes on.
+    pub(crate) fn stop(&self, only: Option<u64>) -> Option<u64> {
+        let shared = &self.shared;
+        let current = self.active_turn()?;
+        if only.is_some_and(|only| only != current) {
+            return None;
+        }
+        if shared
+            .active_turn_id
+            .compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        let epoch = shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        shared.active_turn_forced.store(false, Ordering::SeqCst);
+        shared.speaking.store(false, Ordering::SeqCst);
+        shared.kill_active_pgid();
+        self.send(SpeechCmd::Stop { epoch });
+        Some(current)
+    }
+
+    /// What is spoken, or begins to be as soon as there is a sentence of it.
+    pub(crate) fn active_turn(&self) -> Option<u64> {
+        let id = self.shared.active_turn_id.load(Ordering::SeqCst);
+        (id != 0).then_some(id)
+    }
+
+    /// Tells when something was said to its end.
+    pub(crate) fn said(&self) -> watch::Receiver<()> {
+        self.shared.said.subscribe()
+    }
+
+    /// All of `text`, whoever asked for it. The receiver hears when it is over.
+    pub(crate) fn read_aloud(
+        &self,
+        text: &str,
+    ) -> std::result::Result<(u64, oneshot::Receiver<()>), String> {
+        let shared = &self.shared;
+        if !has_tts_command(&shared.config) {
+            return Err(
+                "no TTS command is configured (set present.speak.command, command_en, or command_de)"
+                    .to_string(),
+            );
+        }
+        let sentences = prepare_document_for_speech(text);
+        let id = self.next_read_aloud_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (done, done_rx) = oneshot::channel();
+        if sentences.is_empty() {
+            let _ = done.send(());
+            return Ok((id, done_rx));
+        }
+        let lang = detect_document_lang(&sentences);
+        shared.kill_active_pgid();
+        let epoch = shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        shared.active_turn_id.store(id, Ordering::SeqCst);
+        shared.speaking.store(true, Ordering::SeqCst);
+        if self.send(SpeechCmd::ReadAloud {
+            id,
+            epoch,
+            sentences,
+            lang,
+            done,
+        }) {
+            return Ok((id, done_rx));
+        }
+        shared.speaking.store(false, Ordering::SeqCst);
+        shared.release(id);
+        Err("the speech worker is stopped".to_string())
     }
 }
 
@@ -3395,13 +3439,7 @@ async fn run_speech_actor(shared: Arc<SpeechShared>, mut rx: mpsc::UnboundedRece
             if let Some((done_id, done_epoch, play_done_earcon)) = completed_turn {
                 turn = None;
                 shared.speaking.store(false, Ordering::SeqCst);
-                if shared
-                    .active_turn_id
-                    .compare_exchange(done_id, 0, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    shared.active_turn_forced.store(false, Ordering::SeqCst);
-                }
+                shared.release(done_id);
                 if play_done_earcon
                     && !shared.config.earcon_done.is_empty()
                     && shared.epoch.load(Ordering::SeqCst) == done_epoch
@@ -3594,12 +3632,7 @@ async fn handle_speech_cmd(
                 return;
             }
             let Some(t) = turn.as_mut() else {
-                let _ = shared.active_turn_id.compare_exchange(
-                    id,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                shared.release(id);
                 return;
             };
             if t.id != id || t.epoch != epoch {
@@ -3651,107 +3684,6 @@ pub(crate) fn select_tts_command<'a>(speak: &'a SpeakConfig, lang: &str) -> &'a 
         "en" if !speak.command_en.is_empty() => &speak.command_en,
         _ => &speak.command,
     }
-}
-
-/// Offline fallback TTS playback used by `hey-computer-viewer` when
-/// `hey-computer.sock` is unreachable (e.g. viewing a standalone Markdown file
-/// while the daemon is stopped). Returns `Ok(true)` if spoken to completion,
-/// `Ok(false)` if cancelled or empty, or `Err` if no TTS command is configured.
-pub async fn speak_text_local(
-    config: &SpeakConfig,
-    text: String,
-    mut cancel: watch::Receiver<bool>,
-) -> anyhow::Result<bool> {
-    if !has_tts_command(config) {
-        anyhow::bail!(
-            "no TTS command is configured (set present.speak.command, command_en, or command_de)"
-        );
-    }
-    let sentences = prepare_document_for_speech(&text);
-    if sentences.is_empty() || *cancel.borrow() {
-        return Ok(false);
-    }
-    let lang = detect_document_lang(&sentences);
-    let argv = select_tts_command(config, lang);
-    if argv.is_empty() {
-        anyhow::bail!("no TTS command available for language `{lang}`");
-    }
-
-    let mut duck_state = DuckState::Idle;
-    duck_media(config.media_duck, &mut duck_state).await;
-
-    let program = argv[0].replace("{lang}", lang);
-    let args: Vec<String> = argv[1..]
-        .iter()
-        .map(|a| a.replace("{lang}", lang))
-        .collect();
-
-    let mut completed = true;
-    for sentence in sentences {
-        if *cancel.borrow() {
-            completed = false;
-            break;
-        }
-        let spoken = normalize_for_speech(&sentence, lang, &config.pronunciations);
-        if spoken.trim().is_empty() {
-            continue;
-        }
-        let mut child = match Command::new(&program)
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) => {
-                restore_media(&mut duck_state).await;
-                anyhow::bail!("cannot start TTS command {program}: {e}");
-            }
-        };
-        let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
-        if let Some(mut stdin) = child.stdin.take() {
-            let mut payload = spoken.into_bytes();
-            payload.push(b'\n');
-            tokio::spawn(async move {
-                let _ = stdin.write_all(&payload).await;
-                let _ = stdin.shutdown().await;
-            });
-        }
-
-        let cancelled = loop {
-            tokio::select! {
-                biased;
-                res = cancel.changed() => {
-                    if res.is_err() || *cancel.borrow() {
-                        break true;
-                    }
-                }
-                status = child.wait() => {
-                    if let Ok(st) = status && !st.success() {
-                        tracing::debug!("local tts command exited with {st}");
-                    }
-                    break false;
-                }
-            }
-        };
-        if cancelled {
-            if let Some(p) = pgid {
-                unsafe {
-                    libc::kill(-p, libc::SIGKILL);
-                }
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            completed = false;
-            break;
-        }
-    }
-
-    restore_media(&mut duck_state).await;
-    Ok(completed)
 }
 
 fn spawn_tts_sentence(
@@ -6503,7 +6435,7 @@ mod tests {
         say(&desktop, 6, plan, true);
         until("the end of the first utterance", || {
             lines(&log).contains(&"end:I ask the host now.".to_string())
-                && desktop.speech.active_turn_id.load(Ordering::SeqCst) == 0
+                && desktop.speech.active_turn().is_none()
         })
         .await;
         assert_eq!(count(&lines(&log), "earcon:done"), 0);
@@ -7034,7 +6966,7 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
     }
 
     #[tokio::test]
-    async fn desktop_read_aloud_bypasses_speak_enabled_and_rich_cutoff_and_local_cancels() {
+    async fn desktop_read_aloud_bypasses_speak_enabled_and_rich_cutoff() {
         let dir = std::env::temp_dir().join(format!("hc-read-aloud-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -7078,35 +7010,6 @@ Here is the first sentence. Second sentence with *emphasis* and [image: chart](h
         assert!(spoken.contains("en:Summary\n"), "{spoken}");
         assert!(spoken.contains("en:The server is healthy.\n"), "{spoken}");
         assert!(!spoken.contains("echo skip"), "{spoken}");
-
-        // Offline `speak_text_local` cancels promptly when watch receiver flips true.
-        let local_pid = dir.join("local.pid");
-        let mut slow_speak = cfg.speak.clone();
-        slow_speak.command_en = vec![
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            format!("echo $$ > '{}'; exec sleep 10", local_pid.display()),
-            "sh".to_string(),
-        ];
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            speak_text_local(
-                &slow_speak,
-                "First sentence. Second sentence.".to_string(),
-                cancel_rx,
-            )
-            .await
-        });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && !local_pid.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(local_pid.exists());
-        let t0 = Instant::now();
-        let _ = cancel_tx.send(true);
-        let completed = task.await.unwrap().unwrap();
-        assert!(!completed);
-        assert!(t0.elapsed() < Duration::from_secs(2));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

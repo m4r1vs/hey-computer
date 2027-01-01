@@ -12667,6 +12667,8 @@ fn deliver_inner(
                 // A viewer that closed or switched away already dismissed the
                 // live window: fall back to focus-safe completion notifications
                 // (`fast_return_secs = 0.0`) rather than re-popping the viewer.
+                // Without a voice: who has a stream reads the answer aloud itself,
+                // and may have begun to (`viewer_core::speaker`).
                 if tx.is_closed() {
                     present_outcome(
                         presenter,
@@ -12678,7 +12680,7 @@ fn deliver_inner(
                         ask_project,
                         tool_icons,
                         elapsed,
-                        is_voice,
+                        false,
                         0.0,
                         explicit_suppress,
                         speech_started,
@@ -12699,7 +12701,7 @@ fn deliver_inner(
                         ask_project,
                         tool_icons,
                         elapsed,
-                        is_voice,
+                        false,
                         0.0,
                         explicit_suppress,
                         speech_started,

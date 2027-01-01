@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::config::Speak as SpeakConfig;
 use crate::transport::Transport;
 use anyhow::Result;
 use gtk4::glib;
@@ -201,22 +200,4 @@ pub fn send_queue_prompt_with_transport(
             deliver(res);
         }
     });
-}
-
-/// Stream TTS playback over `hey-computer.sock` (`Request::ReadAloud`) with
-/// automatic offline fallback to `present::speak_text_local`, dispatching UI
-/// events onto the GLib main loop.
-pub fn spawn_tts_stream(
-    socket: Option<PathBuf>,
-    speak_config: SpeakConfig,
-    text: String,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
-    deliver: impl Fn(TtsUiEvent) + Send + Sync + 'static,
-) {
-    let deliver = Arc::new(deliver);
-    let sink: Arc<dyn Fn(TtsUiEvent) + Send + Sync> = Arc::new(move |ev| {
-        let cb = Arc::clone(&deliver);
-        glib::idle_add_once(move || cb(ev));
-    });
-    spawn_tts_stream_with_sink(socket, speak_config, text, cancel_rx, sink);
 }

@@ -8,6 +8,7 @@ pub mod actions;
 pub mod loader;
 pub mod palette;
 pub mod segments;
+pub mod speaker;
 pub mod stream;
 pub mod voice;
 

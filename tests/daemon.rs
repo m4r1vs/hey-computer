@@ -11497,7 +11497,7 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
             profile: None,
             suppress_token: None,
             attachments: vec![],
-            source: InputSource::Typed,
+            source: InputSource::Voice,
             reply_to: None,
             interrupt: false,
             stream: true,
@@ -11576,6 +11576,13 @@ async fn viewer_stream_disconnect_detaches_to_background_and_explicit_cancel_sti
             } if *turn_id == detach_id && text == "# part-1\npart-2" && *fast_return_secs == 0.0
         )),
         "detached completion must present full text with focus-safe fast_return_secs=0.0: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|p| matches!(
+            p,
+            Presentation::ThreadComplete { is_voice: true, .. } | Presentation::SpeechStart { .. }
+        )),
+        "who asks on a stream speaks the answer itself: {items:?}"
     );
     let state_dir = h.dir.join("state");
     h.eventually("detached turn persisted as completed in history.db", || {

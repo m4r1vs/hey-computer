@@ -8,7 +8,7 @@
 //! `$HOME/.theme/palette.json` live via GIO `FileMonitor` into dynamic M3
 //! Expressive GTK4 CSS ([`self::theme`]), streams live turns and card actions
 //! over `hey-computer.sock` or a remote [`crate::transport::Transport`],
-//! streams on-demand TTS (`ReadAloud` + offline local fallback), and supports
+//! reads answers aloud ([`crate::viewer_core::speaker`]), and supports
 //! deterministic native GTK4 `--snapshot` rendering via `WidgetPaintable`.
 
 pub mod actions;
@@ -50,6 +50,7 @@ use crate::protocol::{
 };
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use crate::store;
+use crate::viewer_core::speaker::Speaker;
 use crate::viewer_core::{
     LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
     format_window_title, generate_random_hex_token, query_history_feed_with_live_status_transport,
@@ -95,8 +96,8 @@ use self::state::{
 };
 use self::stream::{
     AskStreamParams, AttachStreamParams, CardActionReply, CardActionResult, CardPictureRequest,
-    CardPictures, CardPress, StartedTurn, StreamUiEvent, TtsUiEvent, normalize_ask_profile,
-    spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
+    CardPictures, CardPress, StartedTurn, StreamUiEvent, normalize_ask_profile, spawn_ask_stream,
+    spawn_attach_stream,
 };
 use self::theme::{DesktopTheme, app_roles, build_css, switcher_colors};
 use self::views::{
@@ -132,12 +133,9 @@ fn is_valid_app_id(id: &str) -> bool {
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 type StreamHandler = Box<dyn FnMut(StreamUiEvent)>;
-type TtsHandler = Box<dyn FnMut(TtsUiEvent)>;
 
 thread_local! {
     static STREAM_HANDLERS: RefCell<HashMap<u64, StreamHandler>> =
-        RefCell::new(HashMap::new());
-    static TTS_HANDLERS: RefCell<HashMap<u64, TtsHandler>> =
         RefCell::new(HashMap::new());
 }
 
@@ -183,38 +181,6 @@ fn deliver_stream_event(seq: u64, event: StreamUiEvent) {
     }
     if !is_terminal && let Some(cb) = taken {
         STREAM_HANDLERS.with(|map| {
-            map.borrow_mut().insert(seq, cb);
-        });
-    }
-}
-
-fn register_tts_handler(handler: impl FnMut(TtsUiEvent) + 'static) -> u64 {
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    TTS_HANDLERS.with(|map| {
-        map.borrow_mut().insert(seq, Box::new(handler));
-    });
-    seq
-}
-
-fn deliver_tts_event(seq: u64, event: TtsUiEvent) {
-    let is_terminal = matches!(event, TtsUiEvent::Finished | TtsUiEvent::Error(_));
-    let mut maybe_cb = TTS_HANDLERS.with(|map| {
-        if is_terminal {
-            map.borrow_mut().remove(&seq)
-        } else {
-            None
-        }
-    });
-    if let Some(ref mut cb) = maybe_cb {
-        cb(event);
-        return;
-    }
-    let mut taken = TTS_HANDLERS.with(|map| map.borrow_mut().remove(&seq));
-    if let Some(ref mut cb) = taken {
-        cb(event);
-    }
-    if !is_terminal && let Some(cb) = taken {
-        TTS_HANDLERS.with(|map| {
             map.borrow_mut().insert(seq, cb);
         });
     }
@@ -330,8 +296,7 @@ struct AppState {
     initial_system_dark: bool,
     initial_palette: Option<WallpaperPalette>,
     theme_monitors: RefCell<Vec<gio::FileMonitor>>,
-    tts_cancel: RefCell<Option<tokio::sync::watch::Sender<bool>>>,
-    tts_gen: Cell<u64>,
+    speaker: Speaker,
     clipboard_workers: RefCell<Vec<std::thread::JoinHandle<()>>>,
     exported_paths: RefCell<HashSet<PathBuf>>,
     exported_dirs: RefCell<HashSet<PathBuf>>,
@@ -1002,6 +967,7 @@ pub fn run() -> Result<()> {
     };
 
     let initial_active_conv = initial_thread.active_conversation_id;
+    let speaker = Speaker::new(&config.present)?;
     let state = Rc::new(AppState {
         cli,
         config,
@@ -1028,8 +994,7 @@ pub fn run() -> Result<()> {
         initial_system_dark: system_dark,
         initial_palette,
         theme_monitors: RefCell::new(Vec::new()),
-        tts_cancel: RefCell::new(None),
-        tts_gen: Cell::new(0),
+        speaker,
         clipboard_workers: RefCell::new(Vec::new()),
         exported_paths: RefCell::new(HashSet::new()),
         exported_dirs: RefCell::new(HashSet::new()),
@@ -1053,6 +1018,7 @@ pub fn run() -> Result<()> {
     });
 
     let exit = app.run_with_args::<&str>(&[]);
+    state.speaker.close();
 
     // Drain any in-flight `wl-copy` / clipboard worker threads before exiting so
     // copying right before `q`/`Esc` still completes handoff to the background owner.
@@ -1076,6 +1042,8 @@ struct LiveStreamOptions {
     explicit_reply_to: Option<u64>,
     hide_prompt: bool,
     interrupt: bool,
+    /// The request was spoken, so its answer is read aloud.
+    is_spoken: bool,
 }
 
 struct StreamTurnContext {
@@ -1156,7 +1124,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         available_profiles,
         streaming_follow: true,
         is_streaming: false,
-        tts_playing: false,
         dark_mode: initial_dark,
         find: initial_find,
         jump_list: JumpList::default(),
@@ -1202,7 +1169,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let pill = Pill::new(with_ctrl(&ctrl_slot, |c| c.toggle_switcher()));
     let tools = Tools::new(ToolCallbacks {
         on_stop: with_ctrl(&ctrl_slot, |c| c.stop()),
-        on_speak: with_ctrl(&ctrl_slot, |c| c.toggle_speak()),
+        on_speak: with_ctrl(&ctrl_slot, |c| c.toggle_reading()),
         on_copy: with_ctrl(&ctrl_slot, |c| c.copy_full_markdown()),
         on_find: with_ctrl(&ctrl_slot, |c| c.open_find(None)),
         on_export: with_ctrl(&ctrl_slot, |c| c.open_export_modal()),
@@ -1407,7 +1374,18 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         });
     }
 
-    // Clean shutdown hook: persist view state, stop TTS, passively detach active stream.
+    {
+        let ctrl = Rc::downgrade(&controller);
+        let mut said = controller.state.speaker.said();
+        glib::spawn_future_local(async move {
+            while said.changed().await.is_ok() {
+                let Some(ctrl) = ctrl.upgrade() else { break };
+                ctrl.refresh_chrome_state();
+            }
+        });
+    }
+
+    // Clean shutdown hook: persist view state, stop reading, passively detach active stream.
     {
         let ctrl_weak = Rc::downgrade(&controller);
         window.connect_close_request(move |_| {
@@ -1415,7 +1393,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
                 c.state.last_view_state.borrow_mut().scroll_y =
                     c.main_scroll.vadjustment().value().max(0.0).round();
                 persist_view_state(&c.state);
-                c.stop_tts();
+                c.stop_reading();
                 detach_active_stream(&c.state);
             }
             glib::Propagation::Proceed
@@ -1680,7 +1658,7 @@ impl ViewerController {
             },
             on_toggle_speak: {
                 let c = Rc::clone(&c);
-                Rc::new(move || c.toggle_speak())
+                Rc::new(move || c.toggle_reading())
             },
             on_toggle_info: {
                 let c = Rc::clone(&c);
@@ -1947,7 +1925,7 @@ impl ViewerController {
             ui.thread.title.clone()
         };
         let waiting = ui.feed.as_ref().map_or(0, nav::waiting);
-        let speaking = ui.tts_playing;
+        let speaking = self.state.speaker.is_reading();
         drop(ui);
 
         self.window.set_title(Some(&format_window_title(&title)));
@@ -2254,7 +2232,7 @@ impl ViewerController {
     /// The page with all conversations, which nothing is open on.
     fn open_list(self: &Rc<Self>) {
         let left = self.state.latest_turn_id.get();
-        self.stop_tts();
+        self.stop_reading();
         detach_active_stream(&self.state);
         self.state
             .thread_load_gen
@@ -2820,77 +2798,28 @@ impl ViewerController {
         Some(best)
     }
 
-    /* ----- TTS Speak / Stop ----- */
+    /* ----- Reading aloud ----- */
 
-    fn stop_tts(&self) {
-        let next_gen = self.state.tts_gen.get().wrapping_add(1);
-        self.state.tts_gen.set(next_gen);
-        if let Some(tx) = self.state.tts_cancel.borrow_mut().take() {
-            let _ = tx.send(true);
-        }
-        self.ui.borrow_mut().tts_playing = false;
+    fn stop_reading(&self) {
+        self.state.speaker.stop();
         self.refresh_chrome_state();
     }
 
-    fn toggle_speak(self: &Rc<Self>) {
-        let playing = self.ui.borrow().tts_playing;
-        if playing {
-            self.stop_tts();
+    fn toggle_reading(&self) {
+        if self.state.speaker.is_reading() {
+            self.stop_reading();
             return;
         }
-        let text = {
-            let ui = self.ui.borrow();
-            ui.thread
-                .turns
-                .last()
-                .map(|t| without_slots(&t.markdown))
-                .unwrap_or_default()
-        };
-        if text.trim().is_empty() {
-            self.toasts
-                .show(&copy::shared().action.nothing_to_read, ToastKind::Info);
-            return;
+        let turn = self.ui.borrow().thread.turns.last().cloned();
+        let text = turn.map(|t| without_slots(&t.markdown)).unwrap_or_default();
+        match self.state.speaker.read_aloud(&text) {
+            Ok(true) => self.refresh_chrome_state(),
+            Ok(false) => {
+                let words = &copy::shared().action.nothing_to_read;
+                self.toasts.show(words, ToastKind::Info);
+            }
+            Err(why) => self.toasts.show(&why, ToastKind::Warn),
         }
-
-        self.stop_tts();
-        let generation = self.state.tts_gen.get().wrapping_add(1);
-        self.state.tts_gen.set(generation);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        *self.state.tts_cancel.borrow_mut() = Some(cancel_tx);
-        self.ui.borrow_mut().tts_playing = true;
-        self.refresh_chrome_state();
-
-        let c = Rc::clone(self);
-        let seq = register_tts_handler(move |ev| {
-            if c.state.tts_gen.get() != generation {
-                return;
-            }
-            match ev {
-                TtsUiEvent::Started => {
-                    c.ui.borrow_mut().tts_playing = true;
-                    c.refresh_chrome_state();
-                }
-                TtsUiEvent::Finished => {
-                    let _ = c.state.tts_cancel.borrow_mut().take();
-                    c.ui.borrow_mut().tts_playing = false;
-                    c.refresh_chrome_state();
-                }
-                TtsUiEvent::Error(err_msg) => {
-                    let _ = c.state.tts_cancel.borrow_mut().take();
-                    c.ui.borrow_mut().tts_playing = false;
-                    c.refresh_chrome_state();
-                    c.toasts.show(&err_msg, ToastKind::Warn);
-                }
-            }
-        });
-
-        spawn_tts_stream(
-            self.state.socket.clone(),
-            self.state.config.present.speak.clone(),
-            text,
-            cancel_rx,
-            move |ev| deliver_tts_event(seq, ev),
-        );
     }
 
     /* ----- Code Snippet Runner & reMarkable ----- */
@@ -3501,6 +3430,7 @@ impl ViewerController {
             return;
         };
 
+        self.stop_reading();
         detach_active_stream(&self.state);
         let queued_messages = if opts.interrupt {
             self.end_interrupted()
@@ -3550,6 +3480,11 @@ impl ViewerController {
         let seq_cell = Rc::new(Cell::new(0u64));
         let seq_for_cb = Rc::clone(&seq_cell);
         let seq = register_stream_handler(move |ev| {
+            if let StreamUiEvent::Started { id } = ev
+                && opts.is_spoken
+            {
+                c.state.speaker.start(id, "");
+            }
             c.handle_stream_event(seq_for_cb.get(), ev, &ctx);
         });
         seq_cell.set(seq);
@@ -3567,7 +3502,11 @@ impl ViewerController {
                 interrupt: opts.interrupt,
                 new_conversation: false,
                 project,
-                source: InputSource::Typed,
+                source: if opts.is_spoken {
+                    InputSource::Voice
+                } else {
+                    InputSource::Typed
+                },
             },
             move |ev| deliver_stream_event(seq, ev),
         );
@@ -3673,6 +3612,7 @@ impl ViewerController {
         ev: StreamUiEvent,
         ctx: &Rc<RefCell<StreamTurnContext>>,
     ) {
+        self.state.speaker.take(&ev);
         match ev {
             StreamUiEvent::Snapshot {
                 conversation_id,
@@ -4168,7 +4108,7 @@ impl ViewerController {
 
     /// With `follow` the stream of a conversation that still works comes after it.
     fn load_turn(self: &Rc<Self>, turn_id: u64, scroll_y: f64, follow: bool) {
-        self.stop_tts();
+        self.stop_reading();
         detach_active_stream(&self.state);
         *self.live_turn.borrow_mut() = None;
         let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
@@ -4537,8 +4477,7 @@ mod tests {
             initial_system_dark: false,
             initial_palette: None,
             theme_monitors: RefCell::new(Vec::new()),
-            tts_cancel: RefCell::new(None),
-            tts_gen: Cell::new(0),
+            speaker: crate::viewer_core::speaker::Speaker::new(&Config::default().present).unwrap(),
             clipboard_workers: RefCell::new(Vec::new()),
             exported_paths: RefCell::new(HashSet::new()),
             exported_dirs: RefCell::new(HashSet::new()),

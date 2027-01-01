@@ -1,4 +1,4 @@
-//! Background streaming, TTS and conversation control over
+//! Background streaming and conversation control over
 //! `$XDG_RUNTIME_DIR/hey-computer.sock` or a remote [`Transport`].
 //!
 //! All daemon traffic shares one lazily initialized Tokio runtime
@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Speak as SpeakConfig;
-use crate::ipc;
 use crate::protocol::{
     ActiveThreadSummary, Base64Data, InboxMessage, InputSource, PendingQuestion, Reply, Request,
     StatusNote, Taken, ThreadRunState, TurnWidget, WidgetActionOutcome, WidgetActionRefusal,
@@ -150,13 +148,6 @@ pub enum StreamUiEvent {
         /// As in `Error`. `false` when no snapshot has come.
         connection_lost: bool,
     },
-}
-
-#[derive(Debug)]
-pub enum TtsUiEvent {
-    Started,
-    Finished,
-    Error(String),
 }
 
 /// Normalize a UI profile string into `Option<String>` for `Request::Ask`.
@@ -1061,99 +1052,6 @@ pub fn send_queue_prompt_with_callback(
     rt.spawn(async move {
         let res = queue_prompt_async(&transport, prompt, conversation_id, profile, project).await;
         on_done(res);
-    });
-}
-
-/// Stream TTS playback over `hey-computer.sock` (`Request::ReadAloud`) with
-/// automatic offline fallback to `present::speak_text_local`, delivering
-/// [`TtsUiEvent`] updates to `on_event`.
-pub fn spawn_tts_stream_with_sink(
-    socket: Option<PathBuf>,
-    speak_config: SpeakConfig,
-    text: String,
-    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-    on_event: Arc<dyn Fn(TtsUiEvent) + Send + Sync>,
-) {
-    let rt = match viewer_runtime() {
-        Ok(rt) => rt,
-        Err(err) => {
-            on_event(TtsUiEvent::Error(format!("{err:#}")));
-            return;
-        }
-    };
-
-    rt.spawn(async move {
-        if *cancel_rx.borrow() {
-            on_event(TtsUiEvent::Finished);
-            return;
-        }
-
-        let mut fallback_offline = socket.is_none();
-        if let Some(ref sock_path) = socket {
-            let req = Request::ReadAloud { text: text.clone() };
-            match ipc::Client::send(sock_path, &req).await {
-                Ok(mut client) => {
-                    let mut started = false;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            res = cancel_rx.changed() => {
-                                if res.is_err() || *cancel_rx.borrow() {
-                                    // Dropping `client` closes the socket so the daemon
-                                    // stops `piper | pw-play` and unpauses ducked media.
-                                    drop(client);
-                                    on_event(TtsUiEvent::Finished);
-                                    return;
-                                }
-                            }
-                            reply = client.next(None) => {
-                                match reply {
-                                    Ok(Reply::SpeakStarted { .. }) => {
-                                        if !started {
-                                            started = true;
-                                            on_event(TtsUiEvent::Started);
-                                        }
-                                    }
-                                    Ok(Reply::SpeakFinished { .. }) => {
-                                        on_event(TtsUiEvent::Finished);
-                                        return;
-                                    }
-                                    Ok(Reply::Error { message }) => {
-                                        on_event(TtsUiEvent::Error(message));
-                                        return;
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        if started {
-                                            on_event(TtsUiEvent::Finished);
-                                        } else {
-                                            on_event(TtsUiEvent::Error(format!("{err:#}")));
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    if err.downcast_ref::<ipc::NotRunning>().is_some() {
-                        fallback_offline = true;
-                    } else {
-                        on_event(TtsUiEvent::Error(format!("{err:#}")));
-                        return;
-                    }
-                }
-            }
-        }
-
-        if fallback_offline {
-            on_event(TtsUiEvent::Started);
-            match crate::present::speak_text_local(&speak_config, text, cancel_rx).await {
-                Ok(_) => on_event(TtsUiEvent::Finished),
-                Err(err) => on_event(TtsUiEvent::Error(format!("{err:#}"))),
-            }
-        }
     });
 }
 
