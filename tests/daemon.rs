@@ -3571,18 +3571,7 @@ async fn phase5_mcp_ui_streaming_reply_to_resumption_and_voice_tts_modality() {
             && echoed.contains("resume_after_close"),
         "expected DB-seeded history block, got: {echoed}"
     );
-    let store_deadline = Instant::now() + Duration::from_secs(2);
-    let resumed_row = loop {
-        let row = hey_computer::store::get_turn(&h.dir.join("state"), resumed_id)
-            .unwrap()
-            .unwrap();
-        if row.status == hey_computer::store::TurnStatus::Completed
-            || Instant::now() >= store_deadline
-        {
-            break row;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    let resumed_row = stored_turn(&h, resumed_id).await;
     assert_eq!(resumed_row.conversation_id, bg_id);
 
     // 5. Voice vs. text modality + post-turn `cancel` stopping TTS playback:
@@ -5351,18 +5340,7 @@ async fn notify_hold_two_stage_triage_skips_banter_and_enriches_date_questions_w
         } => {
             assert_eq!(ctx, "Samstag ab 19:00 frei (nur Brunch 11:00–13:00)");
             assert_eq!(draft, "Ja, Samstag 19 Uhr passt mir super!");
-            let store_deadline = Instant::now() + Duration::from_secs(2);
-            let turn = loop {
-                let row = hey_computer::store::get_turn(&h.dir.join("state"), tid)
-                    .unwrap()
-                    .expect("persisted Stage 2 turn");
-                if row.status == hey_computer::store::TurnStatus::Completed
-                    || Instant::now() >= store_deadline
-                {
-                    break row;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            };
+            let turn = stored_turn(&h, tid).await;
             assert_eq!(turn.lane, hey_computer::store::Lane::Restricted);
             assert_eq!(turn.profile, "notify-enrich");
         }
@@ -6355,10 +6333,7 @@ async fn the_card_of_automated_work_stays_automated_and_preserves_state_on_denia
         !all.iter()
             .any(|r| matches!(r, Reply::WidgetActionResult { .. }))
     );
-    let state_dir = h.dir.join("state");
-    let turn = hey_computer::store::get_turn(&state_dir, *started)
-        .unwrap()
-        .unwrap();
+    let turn = stored_turn(&h, *started).await;
     assert_eq!(turn.lane, hey_computer::store::Lane::Automated);
     assert!(!turn.asked_by_person);
     let card = stored_turn(&h, id).await.widgets.remove(0);
@@ -6968,10 +6943,7 @@ async fn automated_and_human_work_share_one_oauth_agent_with_distinct_lanes() {
     }
     let (followup_id, reply) = h.ask_with(&reply_req).await;
     assert_eq!(answer(&reply), oauth);
-    let state_dir = h.dir.join("state");
-    let followup_turn = hey_computer::store::get_turn(&state_dir, followup_id)
-        .unwrap()
-        .unwrap();
+    let followup_turn = stored_turn(&h, followup_id).await;
     assert_eq!(followup_turn.lane, hey_computer::store::Lane::Automated);
 
     // Notification enrichment runs on the restricted-enrich lane.
