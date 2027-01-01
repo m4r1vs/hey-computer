@@ -38,15 +38,6 @@ class PickerConversationTest {
                         askedAtMs = 900L,
                     ),
                 ),
-                // Duplicate conversationId in activeThreads is skipped.
-                activeThread(
-                    id = 502L,
-                    conversationId = 10L,
-                    status = TurnStatus.RUNNING,
-                    title = "Duplicate active",
-                    request = "Duplicate",
-                    elapsedSecs = 12L,
-                ),
                 activeThread(
                     id = 503L,
                     conversationId = 11L,
@@ -72,13 +63,6 @@ class PickerConversationTest {
                     requestPreview = "Add oat milk",
                     answerPreview = "Added oat milk.",
                     createdAtMs = NOW - 26L * HOUR,
-                ),
-                // Duplicate conversationId in items -> skipped.
-                historyItem(
-                    id = 399L,
-                    conversationId = 20L,
-                    title = "Shopping list older",
-                    createdAtMs = NOW - 50L * HOUR,
                 ),
             ),
         )

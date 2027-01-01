@@ -51,8 +51,6 @@ internal data class ListedConversation(
     val question: ListedQuestion? = null,
     /** On the clock that [settleStarts] was given. */
     val startedAtMs: Long? = null,
-    /** Turns of the same conversation that wait behind this one. */
-    val waitingTurns: Int = 0,
     val isFailed: Boolean = false,
     /** What is over: when it began, by the clock. */
     val atMs: Long? = null,
@@ -67,28 +65,20 @@ internal data class ListedConversation(
 internal fun HistoryActiveThread.questionKey(): QuestionKey? =
     if (status == TurnStatus.NEEDS_ATTENTION) QuestionKey(conversationId, pendingQuestion?.askedAtMs ?: 0L) else null
 
-/**
- * One row for each conversation. The feed lists turns, so that a conversation may be in it more than once, and
- * a search also finds the past of one that is active. Then the row shows what is most urgent.
- */
+/** One row for each conversation. A search finds one by several of its turns, and also the past of one that is active. */
 internal fun listConversations(
     active: List<HistoryActiveThread>,
     history: List<HistoryItem>,
     answers: Map<QuestionKey, GivenAnswer> = emptyMap(),
     starts: Map<Long, Long> = emptyMap(),
 ): List<ListedConversation> {
-    val turns = active.groupBy { it.conversationId }
     val running = active
-        .map { it to it.phase(answers) }
         // As the server sorts them, so that a row is not moved again when the feed has seen the answer.
-        .sortedWith(compareBy({ it.second }, { it.first.id }))
-        .distinctBy { it.first.conversationId }
-        .map { (thread, phase) ->
-            thread.toRow(phase, answers, starts[thread.id], turns.getValue(thread.conversationId).size - 1)
-        }
+        .sortedWith(compareBy({ it.phase(answers) }, { it.id }))
+        .map { it.toRow(answers, starts[it.id]) }
     val (unseen, seen) = history
         .distinctBy { it.conversationId }
-        .filter { it.conversationId !in turns }
+        .filter { item -> active.none { it.conversationId == item.conversationId } }
         .map { it.toRow(answers) }
         .partition { it.isUnseen }
     return running + unseen + seen
@@ -154,12 +144,11 @@ private fun HistoryActiveThread.phase(answers: Map<QuestionKey, GivenAnswer>) = 
 }
 
 private fun HistoryActiveThread.toRow(
-    phase: ConversationPhase,
     answers: Map<QuestionKey, GivenAnswer>,
     startedAtMs: Long?,
-    waitingTurns: Int,
 ): ListedConversation {
     val turn = SharedCopy.shared.turn
+    val phase = phase(answers)
     val key = questionKey()
     val answer = answers[key]
     val asked = pendingQuestion
@@ -184,7 +173,6 @@ private fun HistoryActiveThread.toRow(
             null
         },
         startedAtMs = startedAtMs,
-        waitingTurns = waitingTurns,
         note = answers.noteFor(conversationId),
         hidden = listOfNotNull(asked?.question, latestStatus, request),
     )

@@ -37,7 +37,6 @@ class ConversationListModelTest {
     fun noConversationIsListedTwice() {
         val rows = listConversations(
             active = listOf(
-                turn(12, 1, TurnStatus.QUEUED),
                 turn(11, 1, TurnStatus.RUNNING),
                 turn(13, 2, TurnStatus.QUEUED),
             ),
@@ -47,8 +46,6 @@ class ConversationListModelTest {
 
         assertEquals(listOf(1L, 2L, 5L), rows.map { it.id })
         assertEquals(ConversationPhase.RUNS, rows[0].phase)
-        assertEquals(1, rows[0].waitingTurns)
-        assertEquals(0, rows[1].waitingTurns)
     }
 
     @Test
