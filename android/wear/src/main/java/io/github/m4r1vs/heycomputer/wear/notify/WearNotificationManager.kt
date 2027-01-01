@@ -232,7 +232,7 @@ class WearNotificationManager(
             }
             val turnId = snapshot.turnId
             if (turnId != null && turnId > 0L) {
-                builder.addAction(0, "Cancel", buildCancelPendingIntent(turnId))
+                builder.addAction(0, SharedCopy.shared.composer.stop, buildCancelPendingIntent(turnId))
             }
 
             val statusText = if (content.isQuestion) {

@@ -85,8 +85,8 @@ sealed interface OverlayUiState {
         val widgets: List<WidgetSpec> = emptyList(),
         val pendingQuestion: PendingQuestion? = null,
         val isSubmittingAnswer: Boolean = false,
-        /** Why the last answer to [pendingQuestion] did not get through. */
-        val answerError: String? = null,
+        /** The last answer to [pendingQuestion], if it did not get through. */
+        val lostAnswer: LostAnswer? = null,
         val clearedQuestion: ClearedQuestion? = null,
         val isCancelling: Boolean = false,
         /** What was being written when a card started this turn. */
@@ -94,6 +94,8 @@ sealed interface OverlayUiState {
     ) : OverlayUiState {
         /** Not while there is a question: the server would take whatever is said for its answer. */
         val canBeNudged: Boolean get() = turnId != null && pendingQuestion == null && !isCancelling
+
+        val canBeAnswered: Boolean get() = conversationId != null && pendingQuestion != null && !isCancelling
     }
 
     data class Completed(
@@ -134,6 +136,9 @@ sealed interface OverlayUiState {
         val conversationId: Long? = null,
     ) : OverlayUiState
 }
+
+/** Each one is another: the same answer can fail twice for the same reason. */
+class LostAnswer(val text: String, val problem: String)
 
 /** Whether what is being written since [before] is still meant for the same conversation. */
 internal fun OverlayUiState.goesOnFrom(before: OverlayUiState?): Boolean {
@@ -261,6 +266,7 @@ class AssistantOverlayController(
     val isVisible: Boolean get() = isSessionVisible
     private var overlayOpenHapticJob: Job? = null
     private var lastReceivedHapticTurnId: Long = -1L
+    private var lastSeenTurnId: Long = -1L
     private var lastQuestionHapticKey: Pair<Long?, Long>? = null
     private var lastErrorHapticKey: String? = null
 
@@ -970,7 +976,7 @@ class AssistantOverlayController(
 
         _uiState.update { state ->
             if (state is OverlayUiState.Streaming) {
-                state.copy(isSubmittingAnswer = true, answerError = null)
+                state.copy(isSubmittingAnswer = true, lostAnswer = null)
             } else {
                 state
             }
@@ -996,7 +1002,7 @@ class AssistantOverlayController(
                         if (state.asks(question, conversationId)) {
                             state.copy(
                                 isSubmittingAnswer = false,
-                                answerError = error.message ?: "Failed to submit answer",
+                                lostAnswer = LostAnswer(trimmed, error.message ?: SharedCopy.shared.composer.answerNotSent),
                             )
                         } else {
                             state
@@ -1026,7 +1032,7 @@ class AssistantOverlayController(
                     if (state is OverlayUiState.Streaming) {
                         state.copy(
                             isCancelling = false,
-                            progressStatus = error.message ?: "Failed to cancel request",
+                            progressStatus = error.message ?: SharedCopy.shared.composer.notStopped,
                         )
                     } else {
                         state
@@ -1358,6 +1364,10 @@ class AssistantOverlayController(
                     statusNotes = snapshot.statusNotes,
                 )
                 val completedTurnId = snapshot.turnId ?: 0L
+                if (isSessionVisible && snapshot.turnId != null && snapshot.turnId != lastSeenTurnId) {
+                    lastSeenTurnId = snapshot.turnId
+                    backend.markSeen(snapshot.conversationId, snapshot.turnId)
+                }
                 if (isSessionVisible && completedTurnId != lastReceivedHapticTurnId) {
                     lastReceivedHapticTurnId = completedTurnId
                     haptics.play(HapticCue.MESSAGE_RECEIVED)
@@ -1405,7 +1415,7 @@ class AssistantOverlayController(
                     widgets = snapshot.widgets,
                     pendingQuestion = snapshot.pendingQuestion,
                     isSubmittingAnswer = isSameQuestion && previous?.isSubmittingAnswer == true,
-                    answerError = previous?.answerError.takeIf { isSameQuestion },
+                    lostAnswer = previous?.lostAnswer.takeIf { isSameQuestion },
                     clearedQuestion = snapshot.clearedQuestion,
                     isCancelling = keepCancelling,
                     draft = if (snapshot.startedBy != null) before.draft else "",

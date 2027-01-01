@@ -51,8 +51,6 @@ private fun activeThreadMatchesTokens(thread: HistoryActiveThread, tokens: List<
             thread.request,
             thread.latestStatus,
             thread.pendingQuestion?.question,
-            thread.scheduleName,
-            thread.projectSlug,
         ),
     )
 
@@ -64,7 +62,5 @@ private fun historyItemMatchesTokens(item: HistoryItem, tokens: List<String>): B
             item.requestPreview,
             item.answerPreview,
             item.errorPreview,
-            item.scheduleName,
-            item.projectSlug,
         ),
     )

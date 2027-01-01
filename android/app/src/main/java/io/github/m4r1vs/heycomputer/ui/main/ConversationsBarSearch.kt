@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -108,7 +109,7 @@ internal fun SearchField(
             .height(BAR_ROW)
             .then(
                 if (isLoading) {
-                    Modifier.progressSemantics().semantics { contentDescription = "Searching" }
+                    Modifier.progressSemantics().semantics { contentDescription = SharedCopy.shared.list.searching }
                 } else {
                     Modifier
                 },
@@ -137,7 +138,7 @@ internal fun SearchField(
                     onClick = if (isOpen) onClose else onOpen,
                     interactionSource = interaction,
                     modifier = Modifier.semantics {
-                        contentDescription = if (isOpen) "Close search" else "Search conversations"
+                        contentDescription = if (isOpen) SharedCopy.shared.action.close else SharedCopy.shared.list.search
                     },
                 ) {
                     SearchToBack({ state.progress }, colors.onSurfaceVariant)
@@ -158,7 +159,7 @@ internal fun SearchField(
                     .focusProperties { canFocus = state.isSearching }
                     .then(
                         if (isOpen) {
-                            Modifier.semantics { contentDescription = "Search conversations" }
+                            Modifier.semantics { contentDescription = SharedCopy.shared.list.search }
                         } else {
                             Modifier.clearAndSetSemantics {}
                         },
@@ -167,7 +168,7 @@ internal fun SearchField(
                     Box(contentAlignment = Alignment.CenterStart) {
                         if (state.textField.text.isEmpty()) {
                             Text(
-                                text = "Search conversations…",
+                                text = SharedCopy.shared.list.search,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = colors.onSurfaceVariant,
                                 maxLines = 1,
@@ -192,7 +193,7 @@ internal fun SearchField(
                             keyboard?.show()
                         },
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Clear search", tint = colors.onSurfaceVariant)
+                        Icon(Icons.Rounded.Close, contentDescription = SharedCopy.shared.list.clearSearch, tint = colors.onSurfaceVariant)
                     }
                 }
             }

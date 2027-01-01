@@ -62,12 +62,7 @@ sealed interface MainRoute {
     data object Setup : MainRoute
     data object Conversations : MainRoute
 
-    /** [startedAtMs] is that of a thread whose first turn was started for it, and tells two such apart. */
-    data class ThreadDetail(
-        val conversationId: Long?,
-        val title: String? = null,
-        val startedAtMs: Long? = null,
-    ) : MainRoute
+    data class ThreadDetail(val conversationId: Long, val title: String? = null) : MainRoute
 
     companion object {
         val Saver = listSaver<MainRoute?, Any?>(
@@ -76,14 +71,14 @@ sealed interface MainRoute {
                     null -> emptyList()
                     Setup -> listOf("setup")
                     Conversations -> listOf("conversations")
-                    is ThreadDetail -> listOf("thread", route.conversationId, route.title, route.startedAtMs)
+                    is ThreadDetail -> listOf("thread", route.conversationId, route.title)
                 }
             },
             restore = { saved ->
                 when (saved.firstOrNull()) {
                     "setup" -> Setup
                     "conversations" -> Conversations
-                    "thread" -> ThreadDetail(saved[1] as Long?, saved[2] as String?, saved.getOrNull(3) as Long?)
+                    "thread" -> ThreadDetail(saved[1] as Long, saved[2] as String?)
                     else -> null
                 }
             },
@@ -355,12 +350,10 @@ private fun HeyComputerRoot(
                 onUnavailable = {},
             )
         } else if (pendingOpenActiveTurn) {
-            val targetConversationId = if (pendingConversationId >= 0L) {
-                pendingConversationId
-            } else {
-                container.repository.activeTurn.value?.conversationId
-            }
-            route = MainRoute.ThreadDetail(conversationId = targetConversationId)
+            val targetConversationId = pendingConversationId.takeIf { it >= 0L }
+                ?: container.repository.conversationOfActiveTurn()
+            // The list has it too, if nobody knows yet which one it is.
+            route = targetConversationId?.let { MainRoute.ThreadDetail(it) } ?: MainRoute.Conversations
             onConsumeOpenActiveTurn()
             if (pendingConversationId >= 0L) {
                 onConsumeConversationId()

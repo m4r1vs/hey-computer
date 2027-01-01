@@ -52,6 +52,7 @@ import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.control.PhoneControl
 import io.github.m4r1vs.heycomputer.control.PhoneDeed
 import io.github.m4r1vs.heycomputer.ui.components.ComputerEyes
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -230,7 +231,7 @@ private fun Pill(
                             onClick = onStop,
                             shapes = ButtonDefaults.shapes(),
                             modifier = Modifier.padding(end = 12.dp),
-                        ) { Text("Stop") }
+                        ) { Text(SharedCopy.shared.composer.stop) }
                     } else {
                         Text(
                             text = word,

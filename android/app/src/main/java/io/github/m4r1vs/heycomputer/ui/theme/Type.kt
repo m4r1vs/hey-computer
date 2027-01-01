@@ -15,7 +15,8 @@ private val Gris = FontWeight.Medium
 private val Negra = FontWeight.Bold
 
 /**
- * The type of the app: Reforma speaks, Roboto works.
+ * The type of the app: Reforma speaks, Roboto works. Reforma is for answers, questions and the one large value of a
+ * card; what the app itself says, also the names of its pages and of the conversations, is in Roboto.
  *
  * Reforma's small letters are 0.49 em high and Roboto's 0.53, so Reforma gets about 6 % more size than
  * Material's token to look as large. It is dark enough in Gris from 38 sp down; above, the light
@@ -32,7 +33,8 @@ internal val HeyComputerTypography: Typography = with(Typography()) {
         displaySmall = displaySmall.reforma(38.sp, 46.sp, (-0.01).em, Gris),
         headlineLarge = headlineLarge.reforma(34.sp, 41.sp, (-0.005).em, Gris),
         headlineMedium = headlineMedium.reforma(30.sp, 36.sp, 0.em, Gris),
-        headlineSmall = headlineSmall.reforma(25.sp, 30.sp, 0.em, Gris),
+        // Of dialogs, which are about the app.
+        headlineSmall = headlineSmall.roboto(FontWeight.Medium, 0.em).copy(fontSize = 25.sp, lineHeight = 30.sp).hyphenated(),
         titleLarge = titleLarge.roboto(FontWeight.Medium, 0.em).hyphenated(),
         titleMedium = titleMedium.roboto(FontWeight.Medium, 0.em).hyphenated(),
         titleSmall = titleSmall.roboto(FontWeight.Medium, 0.em).hyphenated(),
@@ -47,7 +49,7 @@ internal val HeyComputerTypography: Typography = with(Typography()) {
         displaySmallEmphasized = displaySmall.reforma(38.sp, 46.sp, (-0.01).em, Negra),
         headlineLargeEmphasized = headlineLarge.reforma(34.sp, 41.sp, (-0.005).em, Negra),
         headlineMediumEmphasized = headlineMedium.reforma(30.sp, 36.sp, 0.em, Negra),
-        headlineSmallEmphasized = headlineSmall.reforma(25.sp, 30.sp, 0.em, Negra),
+        headlineSmallEmphasized = headlineSmall.roboto(FontWeight.Bold, 0.em).copy(fontSize = 25.sp, lineHeight = 30.sp).hyphenated(),
         titleLargeEmphasized = titleLarge.roboto(FontWeight.Bold, 0.em).hyphenated(),
         titleMediumEmphasized = titleMedium.roboto(FontWeight.Bold, 0.em).hyphenated(),
         titleSmallEmphasized = titleSmall.roboto(FontWeight.Bold, 0.em).hyphenated(),
@@ -59,6 +61,24 @@ internal val HeyComputerTypography: Typography = with(Typography()) {
         labelSmallEmphasized = labelSmall.roboto(FontWeight.Bold, 0.03.em).tabular(),
     )
 }
+
+/** The name of a page. It is no word of Computer, so it is not set in Reforma. */
+internal val Typography.pageTitle: TextStyle get() = titleLarge.copy(fontSize = 34.sp, lineHeight = 42.sp)
+
+/** The name of a conversation above it, for the same reason. */
+internal val Typography.conversationTitle: TextStyle get() = titleLarge
+
+/** The one sentence of a page that is about the app, such as how many things are left to set up. */
+internal val Typography.statement: TextStyle get() = headlineSmall
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+internal val Typography.emphasizedStatement: TextStyle get() = headlineSmallEmphasized
+
+/** What Computer asks, which it says as it says an answer. */
+internal val Typography.question: TextStyle get() = headlineSmall.reforma(25.sp, 30.sp, 0.em, Negra)
+
+/** One of many lines, with the room for it. */
+internal val Typography.longQuestion: TextStyle get() = headlineSmall.reforma(20.sp, 25.sp, 0.em, Negra)
 
 private fun TextStyle.reforma(size: TextUnit, line: TextUnit, tracking: TextUnit, weight: FontWeight) = copy(
     fontFamily = Reforma1969FontFamily,

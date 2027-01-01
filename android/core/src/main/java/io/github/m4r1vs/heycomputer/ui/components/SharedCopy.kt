@@ -91,7 +91,6 @@ data class SharedCopy(
         val yes: String,
         val no: String,
         val answerHint: String,
-        val otherAnswerHint: String,
         val sendAnswer: String,
         val copyAnswer: String,
         val cancelled: String,

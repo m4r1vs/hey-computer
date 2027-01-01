@@ -20,6 +20,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import io.github.m4r1vs.heycomputer.data.PairingLink
 import io.github.m4r1vs.heycomputer.data.UrlNormalizer
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.theme.statement
 import io.github.m4r1vs.heycomputer.wear.ConnectedWatch
 import io.github.m4r1vs.heycomputer.wear.WatchPairingTransport
 import kotlinx.coroutines.CoroutineScope
@@ -141,7 +143,7 @@ fun WatchPairingDialog(
             title = { Text("Not a pairing code") },
             text = { Text("This is not a valid Hey Computer pairing link. Create a new mobile enrollment token in the dashboard.") },
             confirmButton = {
-                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onDismiss) { Text(SharedCopy.shared.action.close) }
             },
         )
 
@@ -150,7 +152,7 @@ fun WatchPairingDialog(
             title = { Text("Sent to ${state.watchName}") },
             text = { Text("Confirm enrollment on your watch to finish setting it up.") },
             confirmButton = {
-                Button(onClick = onDismiss) { Text("Done") }
+                Button(onClick = onDismiss) { Text(SharedCopy.shared.action.done) }
             },
         )
 
@@ -167,7 +169,7 @@ fun WatchPairingDialog(
                     ) {
                         Text(
                             text = server,
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.statement,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
@@ -235,7 +237,7 @@ fun WatchPairingDialog(
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = onDismiss, enabled = !state.isSending) { Text("Cancel") }
+                    TextButton(onClick = onDismiss, enabled = !state.isSending) { Text(SharedCopy.shared.action.cancel) }
                 },
             )
         }

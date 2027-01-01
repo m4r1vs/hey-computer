@@ -361,7 +361,7 @@ class TurnNotificationManager(
         if (turnId != null && turnId > 0L) {
             builder.addAction(
                 0,
-                "Cancel",
+                SharedCopy.shared.composer.stop,
                 buildCancelPendingIntent(turnId),
             )
         }

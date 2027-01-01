@@ -9,6 +9,11 @@ import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.abs
 
 /** In the order of the screen. */
@@ -49,6 +54,10 @@ internal data class ListedConversation(
     /** Turns of the same conversation that wait behind this one. */
     val waitingTurns: Int = 0,
     val isFailed: Boolean = false,
+    /** What is over: when it began, by the clock. */
+    val atMs: Long? = null,
+    /** What is over, and nobody has opened on any device. */
+    val isUnseen: Boolean = false,
     /** Takes the place of [line] for a moment. */
     val note: String? = null,
     /** What the search also looks at, but the row does not show. */
@@ -77,12 +86,48 @@ internal fun listConversations(
         .map { (thread, phase) ->
             thread.toRow(phase, answers, starts[thread.id], turns.getValue(thread.conversationId).size - 1)
         }
-    val done = history
+    val (unseen, seen) = history
         .distinctBy { it.conversationId }
         .filter { it.conversationId !in turns }
         .map { it.toRow(answers) }
-    return running + done
+        .partition { it.isUnseen }
+    return running + unseen + seen
 }
+
+/** The rows below one [heading]. What is going on has none: each of its rows says what it is. */
+@Immutable
+internal data class ListedGroup(val heading: String?, val conversations: List<ListedConversation>)
+
+/** What [listConversations] found: what goes on, what nobody has seen, and then day by day. */
+internal fun groupConversations(
+    conversations: List<ListedConversation>,
+    today: LocalDate,
+    zone: ZoneId,
+): List<ListedGroup> {
+    val copy = SharedCopy.shared
+    val (done, active) = conversations.partition { it.phase == ConversationPhase.DONE }
+    val (unseen, seen) = done.partition { it.isUnseen }
+    val days = seen.groupBy { copy.time.day(dateOf(it.atMs ?: 0L, zone).toString(), today.toString()) }
+    return buildList {
+        if (active.isNotEmpty()) add(ListedGroup(null, active))
+        if (unseen.isNotEmpty()) add(ListedGroup(copy.list.unseen, unseen))
+        days.forEach { (day, rows) -> add(ListedGroup(day, rows)) }
+    }
+}
+
+/**
+ * The time at the end of a row that is over. Below the heading of an earlier day only the time of that day is left
+ * to say.
+ */
+internal fun ListedConversation.timeText(nowMs: Long, zone: ZoneId): String? {
+    val at = atMs ?: return null
+    val date = dateOf(at, zone)
+    val today = dateOf(nowMs, zone)
+    if (!isUnseen && date != today) return CLOCK.format(Instant.ofEpochMilli(at).atZone(zone))
+    return SharedCopy.shared.time.ago(at, nowMs, date.toString(), today.toString())
+}
+
+internal fun dateOf(atMs: Long, zone: ZoneId): LocalDate = Instant.ofEpochMilli(atMs).atZone(zone).toLocalDate()
 
 /**
  * Those of [listConversations] that a search for [query] finds: by what an active one says now, or because it is in
@@ -126,7 +171,7 @@ private fun HistoryActiveThread.toRow(
             answer is GivenAnswer.Accepted -> "You answered “${answer.isYes.answerLabel}”"
             phase == ConversationPhase.ASKS -> asked?.question ?: turn.needsInput
             phase == ConversationPhase.RUNS -> latestStatus?.takeIf(String::isNotBlank) ?: turn.thinking
-            else -> turn.queued.trimEnd('…')
+            else -> SharedCopy.shared.list.queued
         },
         question = if (phase == ConversationPhase.ASKS && key != null) {
             ListedQuestion(
@@ -141,23 +186,29 @@ private fun HistoryActiveThread.toRow(
         startedAtMs = startedAtMs,
         waitingTurns = waitingTurns,
         note = answers.noteFor(conversationId),
-        hidden = listOfNotNull(asked?.question, latestStatus, request, scheduleName, projectSlug),
+        hidden = listOfNotNull(asked?.question, latestStatus, request),
     )
 }
 
 private fun HistoryItem.toRow(answers: Map<QuestionKey, GivenAnswer>): ListedConversation {
-    val error = errorPreview?.takeIf(String::isNotBlank)
+    val copy = SharedCopy.shared
+    val isFailed = failed || status == TurnStatus.FAILED
     return ListedConversation(
         id = conversationId,
         title = title.ifBlank { "Conversation #$conversationId" },
         phase = ConversationPhase.DONE,
-        line = error
-            ?: answerPreview.takeIf(String::isNotBlank)
-            ?: requestPreview.takeIf { it.isNotBlank() && it != title }
-            ?: status.label,
-        isFailed = error != null || status == TurnStatus.FAILED,
+        line = when {
+            isFailed -> copy.turn.failed
+            status == TurnStatus.CANCELLED -> copy.turn.cancelled
+            else -> answerPreview.takeIf(String::isNotBlank)
+                ?: requestPreview.takeIf { it.isNotBlank() && it != title }
+                ?: if (widgetCount > 0) copy.action.done else copy.fail.empty
+        },
+        isFailed = isFailed,
+        atMs = createdAtMs,
+        isUnseen = unseen,
         note = answers.noteFor(conversationId),
-        hidden = listOfNotNull(answerPreview, requestPreview, scheduleName, projectSlug),
+        hidden = listOfNotNull(answerPreview, requestPreview, errorPreview),
     )
 }
 
@@ -223,17 +274,7 @@ internal fun marked(text: String, words: List<String>, style: SpanStyle): Annota
     }
 }
 
-internal fun formatElapsed(secs: Long): String {
-    val safe = secs.coerceAtLeast(0L)
-    val mins = safe / 60L
-    fun Long.padded() = toString().padStart(2, '0')
-    return when {
-        mins >= 60L -> "${mins / 60L}h ${(mins % 60L).padded()}m"
-        mins > 0L -> "${mins}m ${(safe % 60L).padded()}s"
-        else -> "${safe}s"
-    }
-}
-
+private val CLOCK = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 private const val ALREADY_ANSWERED = "Already answered"
 private const val ANSWERABLE_AFTER_MS = 500L
 private const val EXCERPT_LEAD = 24

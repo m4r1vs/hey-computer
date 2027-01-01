@@ -63,6 +63,7 @@ import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
+import io.github.m4r1vs.heycomputer.ui.theme.needsYou
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -570,7 +571,7 @@ internal fun EdgeMorph(
     val beadAccent by animateColorAsState(
         targetValue = when {
             state.inCancelZone || !state.pickerBeadHasFocus -> colors.onSurfaceVariant
-            state.pickerBeadNeedsAttention -> colors.tertiary
+            state.pickerBeadNeedsAttention -> colors.needsYou
             else -> primaryGlow
         },
         animationSpec = motion.fastEffectsSpec(),

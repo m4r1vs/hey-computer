@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.QuestionMark
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
@@ -53,8 +55,11 @@ import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
 import androidx.graphics.shapes.pill
 import androidx.graphics.shapes.star
+import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.MaterialTheme
 import io.github.m4r1vs.heycomputer.ui.components.TurnLook
+import io.github.m4r1vs.heycomputer.wear.ui.theme.needsYou
+import io.github.m4r1vs.heycomputer.wear.ui.theme.onNeedsYou
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.exp
@@ -296,6 +301,29 @@ private fun MascotEyes(look: Offset, modifier: Modifier) {
                 scale(1f, open.value, pupil) { drawCircle(MascotInk, PUPIL_RADIUS, pupil) }
             }
         }
+    }
+}
+
+/** The mark of a question on every device: a question mark on a shape with nine sides, which stands still. */
+@Composable
+internal fun WearQuestionMark(size: Dp, modifier: Modifier = Modifier) {
+    val color = MaterialTheme.colorScheme.needsYou
+    val path = remember { Path().also { Morph(WearShapes.Cookie9, WearShapes.Cookie9).writeToComposePath(0f, it) } }
+    Box(modifier.size(size), Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val middle = path.getBounds().center
+            translate(center.x, center.y) {
+                scale(this.size.minDimension, pivot = Offset.Zero) {
+                    translate(-middle.x, -middle.y) { drawPath(path, color) }
+                }
+            }
+        }
+        Icon(
+            Icons.Rounded.QuestionMark,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onNeedsYou,
+            modifier = Modifier.size(size * 0.6f),
+        )
     }
 }
 

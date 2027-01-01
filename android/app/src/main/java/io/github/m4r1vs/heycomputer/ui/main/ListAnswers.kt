@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.answerNow
 import io.github.m4r1vs.heycomputer.data.isConnected
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -44,7 +45,7 @@ internal class ListAnswers(
                 // It may have failed because the question was answered on another device.
                 isGone(question) -> GivenAnswer.TooLate
 
-                else -> GivenAnswer.Failed(isYes, result.exceptionOrNull()?.message ?: "Failed to submit answer")
+                else -> GivenAnswer.Failed(isYes, result.exceptionOrNull()?.message ?: SharedCopy.shared.composer.answerNotSent)
             }
             given += question to outcome
             outcomes++

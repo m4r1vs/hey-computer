@@ -10,7 +10,10 @@ import io.github.m4r1vs.heycomputer.wire.WidgetSpec
 data class LoadedTurns(
     val turns: List<TurnRecord> = emptyList(),
     val hasMore: Boolean = false,
-    /** What a nudge cut short. The server leaves these out, but the nudge makes no sense without them. */
+    /**
+     * What ended without an answer: cut short by a nudge, which makes no sense without it, or failed or stopped as
+     * the last one. The server leaves these out of a conversation.
+     */
     val interrupted: List<TurnRecord> = emptyList(),
 ) {
     /** All there is to read, oldest first. */
@@ -35,6 +38,13 @@ data class LoadedTurns(
             statusNotes = turn.statusNotes,
         )
         return copy(interrupted = interrupted.filterNot { it.id == id } + record)
+    }
+
+    /** [record] as the server has it, if it ended without an answer. */
+    fun withUnanswered(record: TurnRecord): LoadedTurns = when (record.status) {
+        TurnStatus.FAILED, TurnStatus.CANCELLED ->
+            copy(interrupted = interrupted.filterNot { it.id == record.id } + record)
+        else -> this
     }
 
     fun withoutInterrupted(turnId: Long): LoadedTurns =

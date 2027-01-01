@@ -7,11 +7,18 @@ import org.junit.Test
 
 class ComposerTest {
     @Test
-    fun textCanBeSentWhileATurnRuns() {
-        assertEquals(ComposerAction.DICTATE, composerAction(isListening = false, hasText = false, canCancel = false))
-        assertEquals(ComposerAction.CANCEL, composerAction(isListening = false, hasText = false, canCancel = true))
-        assertEquals(ComposerAction.SEND, composerAction(isListening = false, hasText = true, canCancel = true))
-        assertEquals(ComposerAction.STOP, composerAction(isListening = true, hasText = true, canCancel = true))
+    fun textComesBeforeStoppingAndSaysWhatItDoes() {
+        fun action(isListening: Boolean = false, hasText: Boolean = false, isRunning: Boolean = false) = composerAction(
+            isListening,
+            hasText,
+            sendAs = if (isRunning) ComposerAction.QUEUE else ComposerAction.SEND,
+            canStop = isRunning,
+        )
+        assertEquals(ComposerAction.DICTATE, action())
+        assertEquals(ComposerAction.SEND, action(hasText = true))
+        assertEquals(ComposerAction.STOP, action(isRunning = true))
+        assertEquals(ComposerAction.QUEUE, action(hasText = true, isRunning = true))
+        assertEquals(ComposerAction.HEARD, action(isListening = true, hasText = true, isRunning = true))
     }
 
     @Test

@@ -29,6 +29,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -72,8 +74,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -81,6 +85,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.m4r1vs.heycomputer.data.ActiveTurnSnapshot
@@ -97,29 +102,33 @@ import io.github.m4r1vs.heycomputer.ui.card.rememberPhotos
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
-import io.github.m4r1vs.heycomputer.ui.components.MetaPill
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.withAnswers
+import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
-import io.github.m4r1vs.heycomputer.ui.composer.NUDGE_PLACEHOLDER
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.theme.conversationTitle
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardMessage
 import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.replacedCards
+import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 @OptIn(
@@ -129,10 +138,10 @@ import kotlinx.coroutines.launch
 )
 @Composable
 internal fun ThreadDetailScreen(
-    conversationId: Long?,
+    conversationId: Long,
     initialTitle: String?,
-    /** Its first turn was started just before, so there is one to show although it has no ID yet. */
-    isJustStarted: Boolean,
+    /** A person has it in front of them. */
+    isVisible: Boolean,
     repository: HeyComputerBackend,
     cache: ThreadCache,
     dock: ComposerDock,
@@ -144,31 +153,35 @@ internal fun ThreadDetailScreen(
     cardInputs: CardInputs = remember { CardInputs() },
     cardActions: CardActions? = null,
     cardPhotos: CardPhotos? = null,
+    composer: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val activeTurn by repository.activeTurn.collectAsStateWithLifecycle()
 
-    var effectiveConversationId by rememberSaveable(conversationId) { mutableStateOf(conversationId) }
-    var startedNewTurnHere by rememberSaveable(conversationId) { mutableStateOf(isJustStarted) }
+    var startedNewTurnHere by rememberSaveable(conversationId) { mutableStateOf(false) }
     var title by rememberSaveable(conversationId) { mutableStateOf(initialTitle) }
     var attachedHere by remember(conversationId) { mutableStateOf(false) }
     var unfinishedTurnId by remember(conversationId) { mutableStateOf<Long?>(null) }
 
-    var loaded by remember(conversationId) { mutableStateOf(cache[effectiveConversationId]) }
+    val waiting = remember(conversationId) { WaitingMessages() }
+
+    var loaded by remember(conversationId) { mutableStateOf(cache[conversationId]) }
     val turns = loaded.shown
-    LaunchedEffect(loaded) { cache[effectiveConversationId] = loaded }
+    LaunchedEffect(loaded) { cache[conversationId] = loaded }
     // So that a recreated activity finds the turn it was scrolled to.
     var loadedCount by rememberSaveable(conversationId) { mutableStateOf(0) }
     LaunchedEffect(loaded.turns.size) { if (loaded.turns.isNotEmpty()) loadedCount = loaded.turns.size }
     var isLoadingOlder by remember(conversationId) { mutableStateOf(false) }
     var olderFailed by remember(conversationId) { mutableStateOf(false) }
-    var isLoading by remember(conversationId) { mutableStateOf(effectiveConversationId != null) }
+    var isLoading by remember(conversationId) { mutableStateOf(true) }
     var loadError by remember(conversationId) { mutableStateOf<String?>(null) }
 
     var questionActionError by remember { mutableStateOf<String?>(null) }
     var isSubmittingQuestion by remember { mutableStateOf(false) }
+    // Written in the input bar, for the card of the question.
+    var writtenAnswer by remember { mutableStateOf<String?>(null) }
     var isCancelling by remember { mutableStateOf(false) }
 
     var wasStreaming by remember(conversationId) { mutableStateOf(false) }
@@ -180,75 +193,84 @@ internal fun ThreadDetailScreen(
     DisposableEffect(conversationId) {
         onDispose {
             val watched = repository.activeTurn.value
-            if (attachedHere && !startedNewTurnHere && watched?.conversationId == effectiveConversationId) {
+            if (attachedHere && !startedNewTurnHere && watched?.conversationId == conversationId) {
                 repository.clearActiveTurn()
             }
         }
     }
 
-    // Track conversation ID assigned to a newly started thread.
-    LaunchedEffect(activeTurn?.conversationId, startedNewTurnHere) {
-        val liveConvId = activeTurn?.conversationId
-        if (effectiveConversationId == null && startedNewTurnHere && liveConvId != null) {
-            effectiveConversationId = liveConvId
-        }
-    }
-
     // A conversation holds completed turns only; an unfinished one is listed in the history feed.
-    suspend fun followUnfinishedTurn(targetId: Long) {
-        val unfinished = repository.fetchHistoryFeed(limit = 1).getOrNull()
-            ?.activeThreads
-            ?.firstOrNull { it.conversationId == targetId }
+    suspend fun followUnfinishedTurn() {
+        val changes = waiting.changes
+        val listed = repository.fetchHistoryFeed(limit = 1).getOrNull()?.activeThreads?.filter {
+            it.conversationId == conversationId
+        } ?: return
+        val (queued, started) = listed.partition { it.status == TurnStatus.QUEUED }
+        val isOneTaken = changes == waiting.changes && waiting.see(queued)
+        val unfinished = started.firstOrNull()
         unfinishedTurnId = unfinished?.id
+        if (title == null) title = listed.firstOrNull()?.title
+        // Taken in by the turn that runs, or over already.
+        if (isOneTaken) repository.fetchConversation(conversationId).onSuccess { loaded = loaded.withNewest(it) }
+        // The server refuses to attach to a turn that has not started.
         if (unfinished == null) return
-        if (title == null) title = unfinished.title
 
-        val live = repository.activeTurn.value?.takeIf { it.isStreaming }
+        val shown = repository.activeTurn.value
+        // It was stopped, and ends at the daemon a little later.
+        if (shown?.turnId == unfinished.id && shown.failReason == FailReason.CANCELLED) return
+        val live = shown?.takeIf { it.isStreaming }
         val alreadyFollowed = live != null && (
-            startedNewTurnHere || live.turnId == unfinished.id || live.conversationId == targetId
+            startedNewTurnHere || live.turnId == unfinished.id || live.conversationId == conversationId
             )
         if (alreadyFollowed) return
-        if (unfinished.status == TurnStatus.QUEUED) {
-            // The server refuses to attach to a turn that has not started.
-            val queued = repository.fetchTurn(unfinished.id).getOrNull() ?: return
-            loaded = loaded.copy(turns = loaded.turns.filterNot { it.id == queued.id } + queued)
-        } else {
-            attachedHere = true
-            repository.attachToConversation(targetId)
-        }
+        attachedHere = true
+        repository.attachToConversation(conversationId)
     }
 
-    fun loadConversation(targetId: Long) {
+    /** The list shows how the last turn of a conversation ended. A failed one is not among those that are loaded. */
+    suspend fun loadUnanswered() {
+        val feed = repository.cachedHistoryFeed.value ?: repository.fetchHistoryFeed().getOrNull()
+        val last = feed?.items?.firstOrNull { it.conversationId == conversationId }
+        val turnId = last?.takeIf { it.status != TurnStatus.COMPLETED }?.id
+            // It is too old for the list, and has nothing else in it.
+            ?: conversationId.takeIf { loaded.shown.isEmpty() }
+            ?: return
+        // It may have failed just now, and is still shown as it was when it ran.
+        if (loaded.shown.any { it.id == turnId } || repository.activeTurn.value?.turnId == turnId) return
+        repository.fetchTurn(turnId).getOrNull()?.let { loaded = loaded.withUnanswered(it) }
+    }
+
+    fun loadConversation() {
         isLoading = true
         loadError = null
         scope.launch {
             val limit = if (loaded.turns.isEmpty()) loadedCount.toLong() else 0L
-            repository.fetchConversation(targetId, limit = limit.coerceAtLeast(LoadedTurns.PAGE_SIZE))
+            repository.fetchConversation(conversationId, limit = limit.coerceAtLeast(LoadedTurns.PAGE_SIZE))
                 .onSuccess { fetched ->
                     loaded = loaded.withNewest(fetched)
-                    followUnfinishedTurn(targetId)
+                    loadUnanswered()
+                    followUnfinishedTurn()
                     // Opened from a notification. The id is that of the thread's first turn.
                     if (title == null) {
-                        val first = fetched.turns.firstOrNull { it.id == targetId }
-                            ?: repository.fetchTurn(targetId).getOrNull()
+                        val first = fetched.turns.firstOrNull { it.id == conversationId }
+                            ?: repository.fetchTurn(conversationId).getOrNull()
                         title = first?.request?.let(::threadTitle)
                     }
                 }
                 .onFailure { err ->
-                    loadError = err.message ?: "Failed to load conversation"
+                    loadError = err.message ?: NOT_LOADED
                 }
             isLoading = false
         }
     }
 
     fun loadOlder() {
-        val targetId = effectiveConversationId ?: return
         val first = loaded.turns.firstOrNull()?.id ?: return
         if (isLoadingOlder) return
         isLoadingOlder = true
         olderFailed = false
         scope.launch {
-            repository.fetchConversation(targetId, before = first)
+            repository.fetchConversation(conversationId, before = first)
                 .onSuccess { page ->
                     // Unless the thread was loaded anew meanwhile.
                     if (loaded.turns.firstOrNull()?.id == first) {
@@ -268,19 +290,7 @@ internal fun ThreadDetailScreen(
         }
     }
 
-    LaunchedEffect(conversationId) {
-        val targetId = effectiveConversationId
-        if (targetId != null) {
-            loadConversation(targetId)
-        } else if (!startedNewTurnHere) {
-            val currentLive = activeTurn
-            if (currentLive != null && currentLive.conversationId != null) {
-                repository.clearActiveTurn()
-            }
-            loaded = LoadedTurns()
-            isLoading = false
-        }
-    }
+    LaunchedEffect(conversationId) { loadConversation() }
 
     LaunchedEffect(repository, conversationId) {
         repository.changedCards.collect { loaded = loaded.withCards(it) }
@@ -290,21 +300,35 @@ internal fun ThreadDetailScreen(
     LaunchedEffect(turns) { MarkdownDocuments.preload(turns.map { it.answer }.asReversed()) }
 
     val matchingActiveTurn: ActiveTurnSnapshot? = activeTurn?.takeIf { snapshot ->
-        when {
-            effectiveConversationId != null -> snapshot.conversationId == effectiveConversationId ||
-                (snapshot.turnId != null && snapshot.turnId == unfinishedTurnId) ||
-                (startedNewTurnHere && snapshot.conversationId == null)
-            else -> startedNewTurnHere
+        snapshot.conversationId == conversationId ||
+            (snapshot.turnId != null && snapshot.turnId == unfinishedTurnId) ||
+            (startedNewTurnHere && snapshot.conversationId == null)
+    }
+
+    // Once a live turn is over, the authoritative record replaces the snapshot, and what has waited for it begins.
+    val isOver = matchingActiveTurn != null && !matchingActiveTurn.isStreaming && !isCancelling
+    LaunchedEffect(isOver, matchingActiveTurn?.turnId) {
+        if (!isOver) return@LaunchedEffect
+        if (matchingActiveTurn.isCompleted) {
+            repository.fetchConversation(conversationId).onSuccess { loaded = loaded.withNewest(it) }
+        } else if (waiting.all.isNotEmpty()) {
+            // The next one takes its place on the screen, and the server leaves it out.
+            loaded = loaded.withInterrupted(matchingActiveTurn)
+        }
+        if (waiting.all.isNotEmpty()) followUnfinishedTurn()
+    }
+
+    // Nothing tells that one of these starts, is taken in or goes away on another device.
+    LaunchedEffect(isVisible, waiting.all.isEmpty()) {
+        while (isVisible && waiting.all.isNotEmpty()) {
+            delay(WAITING_REFRESH_MS)
+            followUnfinishedTurn()
         }
     }
 
-    // Refresh persisted turns once a live turn finishes so the authoritative record replaces the snapshot.
-    LaunchedEffect(matchingActiveTurn?.isCompleted, matchingActiveTurn?.turnId, effectiveConversationId) {
-        val targetId = effectiveConversationId
-        if (targetId != null && matchingActiveTurn?.isCompleted == true) {
-            repository.fetchConversation(targetId)
-                .onSuccess { loaded = loaded.withNewest(it) }
-        }
+    val newestOver = matchingActiveTurn?.takeIf { isOver }?.turnId ?: loaded.turns.lastOrNull()?.id
+    LaunchedEffect(isVisible, newestOver) {
+        if (isVisible && newestOver != null) repository.markSeen(conversationId, newestOver)
     }
 
     // The turn ended between the feed and the attach: its answer is in the conversation by now, and the
@@ -312,10 +336,9 @@ internal fun ThreadDetailScreen(
     val attachRefused = attachedHere && matchingActiveTurn != null && !matchingActiveTurn.isStreaming &&
         matchingActiveTurn.turnId == null && !matchingActiveTurn.isRevoked
     LaunchedEffect(attachRefused) {
-        val targetId = effectiveConversationId
-        if (attachRefused && targetId != null) {
+        if (attachRefused) {
             // Fetched first: clearing the turn restarts this effect.
-            repository.fetchConversation(targetId).onSuccess { loaded = loaded.withNewest(it) }
+            repository.fetchConversation(conversationId).onSuccess { loaded = loaded.withNewest(it) }
             attachedHere = false
             repository.clearActiveTurn()
         }
@@ -345,6 +368,7 @@ internal fun ThreadDetailScreen(
             if (qKey != lastQuestionKey) {
                 lastQuestionKey = qKey
                 questionActionError = null
+                writtenAnswer = null
                 haptics.play(HapticCue.QUESTION_ASKED)
             }
         }
@@ -372,6 +396,19 @@ internal fun ThreadDetailScreen(
         scrolledTo = lastItem
     }
 
+    LaunchedEffect(waiting) {
+        var shown = waiting.all.size
+        snapshotFlow { waiting.all.size }.collect { count ->
+            val isMore = count > shown
+            shown = count
+            if (isMore && scrolledTo != null) {
+                // Not before the list has the new one.
+                withFrameNanos { }
+                listState.animateScrollToItem(listState.layoutInfo.totalItemsCount)
+            }
+        }
+    }
+
     // Not before the thread is at its end: a new list starts at its top.
     val canLoadOlder = loaded.hasMore && scrolledTo != null
     LaunchedEffect(canLoadOlder) {
@@ -395,16 +432,94 @@ internal fun ThreadDetailScreen(
         isCancelling = isCancelling,
         isConnected = connectionState is WsConnectionState.Connected,
         isCardStarting = cardActions?.isStarting == true,
-        lastTurnId = turns.lastOrNull()?.id ?: effectiveConversationId,
+        lastTurnId = turns.lastOrNull()?.id ?: conversationId,
     )
+    fun answerQuestion(answer: String) {
+        isSubmittingQuestion = true
+        questionActionError = null
+        scope.launch {
+            repository.answerNow(conversationId, answer).onFailure { err ->
+                val problem = err.message ?: SharedCopy.shared.composer.answerNotSent
+                // What was written goes back to where it was written, and the reason with it.
+                if (writtenAnswer == answer) dock.giveBack(answer, problem) else questionActionError = problem
+            }
+            writtenAnswer = null
+            isSubmittingQuestion = false
+        }
+    }
+
+    fun start(text: String, source: InputSource, replyTo: Long, isNudge: Boolean, onSettled: (Boolean) -> Unit) {
+        repository.startAsk(text, source, replyTo, isNudge = isNudge, onSettled = onSettled)
+        startedNewTurnHere = true
+        if (title == null) title = threadTitle(text)
+        lastCelebratedTurnId = -1L
+        wasStreaming = true
+        haptics.play(HapticCue.MESSAGE_SENT)
+    }
+
+    fun queue(message: CardMessage, source: InputSource, replyTo: Long) {
+        val own = waiting.add(message.text, source)
+        haptics.play(HapticCue.MESSAGE_SENT)
+        scope.launch {
+            repository.queueFollowUp(message.text, source, replyTo)
+                .onSuccess { waiting.accepted(own, it) }
+                .onFailure {
+                    waiting.remove(own)
+                    dock.giveBack(message.text, SharedCopy.shared.composer.notQueued)
+                }
+                .let { message.settle(it.isSuccess) }
+        }
+    }
+
+    val latestMessage by rememberUpdatedState(message)
+    val latestLive by rememberUpdatedState(matchingActiveTurn)
+
+    suspend fun takeBack(own: WaitingMessage, problem: String): Boolean {
+        val turnId = own.turnId ?: return false
+        val isBack = repository.removeQueued(turnId).getOrElse {
+            dock.problem = problem
+            return false
+        }
+        // Else it has begun, or is part of the turn that runs.
+        if (isBack) waiting.remove(own) else followUnfinishedTurn()
+        return isBack
+    }
+
+    fun nudgeNow(own: WaitingMessage) {
+        // It must not be lost between the two if this screen is left.
+        scope.launch(NonCancellable) {
+            val problem = SharedCopy.shared.composer.notNudged
+            if (!takeBack(own, problem)) return@launch
+            val live = latestLive
+            when (val to = latestMessage) {
+                is ThreadMessage.Queue -> {
+                    if (live != null) loaded = loaded.withInterrupted(live)
+                    start(own.text, own.source, to.turnId, isNudge = true) { isAccepted ->
+                        if (!isAccepted) dock.giveBack(own.text, problem)
+                    }
+                }
+                is ThreadMessage.Ask -> start(own.text, own.source, to.replyTo, isNudge = false) { isAccepted ->
+                    if (!isAccepted) dock.giveBack(own.text, problem)
+                }
+                // A question came meanwhile, and this is no answer to it.
+                ThreadMessage.Answer, is ThreadMessage.NotYet -> dock.giveBack(own.text, problem)
+            }
+        }
+    }
+
+    val words = SharedCopy.shared
     val input = ThreadInput(
         placeholder = when {
-            isCancelling -> "Cancelling…"
-            matchingActiveTurn?.openQuestion != null -> "Answer above"
-            cancellable != null -> NUDGE_PLACEHOLDER
-            else -> SharedCopy.shared.ask.placeholder
+            matchingActiveTurn?.openQuestion != null -> words.turn.answerHint
+            cancellable != null -> words.ask.queuePlaceholder
+            else -> words.ask.placeholder
         },
-        canSend = message !is ThreadMessage.NotYet,
+        canSend = message !is ThreadMessage.NotYet && !isSubmittingQuestion,
+        sendAs = when {
+            matchingActiveTurn?.openQuestion != null -> ComposerAction.ANSWER
+            cancellable != null -> ComposerAction.QUEUE
+            else -> ComposerAction.SEND
+        },
         hint = (message as? ThreadMessage.NotYet)?.reason,
         changes = changes,
         cancel = cancellable?.let { running ->
@@ -415,20 +530,26 @@ internal fun ThreadDetailScreen(
                 val turnId = running.turnId ?: return@ComposerCancel
                 isCancelling = true
                 scope.launch {
-                    repository.cancelTurn(turnId)
+                    repository.cancelTurn(turnId).onFailure { dock.problem = words.composer.notStopped }
                     isCancelling = false
                 }
             }
         },
         onSend = send@{ source, text ->
-            val sent = repository.send(message, source, text) ?: return@send false
-            if (message is ThreadMessage.Nudge) loaded = loaded.withInterrupted(message.turn)
-            questionActionError = null
-            startedNewTurnHere = true
-            if (title == null) title = threadTitle(sent.text)
-            lastCelebratedTurnId = -1L
-            wasStreaming = true
-            haptics.play(HapticCue.MESSAGE_SENT)
+            when (message) {
+                is ThreadMessage.NotYet -> return@send false
+
+                ThreadMessage.Answer -> text().text.let { answer ->
+                    writtenAnswer = answer
+                    answerQuestion(answer)
+                }
+
+                is ThreadMessage.Queue -> queue(text(), source, message.turnId)
+
+                is ThreadMessage.Ask -> text().let {
+                    start(it.text, source, message.replyTo, isNudge = false, onSettled = it::settle)
+                }
+            }
             true
         },
     )
@@ -442,11 +563,11 @@ internal fun ThreadDetailScreen(
     val cannotSend = matchingActiveTurn?.isStreaming == true || message !is ThreadMessage.Ask
     val startedBy = activeTurn?.takeIf { it.isStreaming }?.startedBy
     val photos = rememberPhotos(cardPhotos, conversationId)
-    val cards = remember(cardInputs, cardActions, photos, effectiveConversationId, cannotSend, startedBy, replaced, dock) {
+    val cards = remember(cardInputs, cardActions, photos, conversationId, cannotSend, startedBy, replaced, dock) {
         CardHost(
             inputs = cardInputs,
             isAnswering = cannotSend,
-            conversationId = effectiveConversationId,
+            conversationId = conversationId,
             actions = cardActions,
             photos = photos,
             startedBy = startedBy,
@@ -493,7 +614,7 @@ internal fun ThreadDetailScreen(
         }
     }
 
-    val titleStyle = MaterialTheme.typography.headlineSmall
+    val titleStyle = MaterialTheme.typography.conversationTitle
     // Two lines have to fit, also in large type.
     val titleHeight = with(LocalDensity.current) { titleStyle.lineHeight.toDp() * 2 + 8.dp }
         .coerceAtLeast(TopAppBarDefaults.TopAppBarExpandedHeight)
@@ -503,7 +624,7 @@ internal fun ThreadDetailScreen(
                 TopAppBar(
                     title = {
                         Text(
-                            text = title ?: if (effectiveConversationId == null) "New conversation" else "Conversation",
+                            text = title.orEmpty(),
                             style = titleStyle,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -514,19 +635,17 @@ internal fun ThreadDetailScreen(
                         IconButton(onClick = onNavigateBack) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Back",
+                                contentDescription = SharedCopy.shared.action.back,
                             )
                         }
                     },
                     actions = {
                         ConnectionProblemBadge(connectionState = connectionState)
-                        if (effectiveConversationId != null) {
-                            IconButton(onClick = { loadConversation(effectiveConversationId!!) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Refresh,
-                                    contentDescription = "Refresh conversation",
-                                )
-                            }
+                        IconButton(onClick = ::loadConversation) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = SharedCopy.shared.action.refresh,
+                            )
                         }
                     },
                 )
@@ -556,30 +675,12 @@ internal fun ThreadDetailScreen(
             loadError != null && turns.isEmpty() -> {
                 NotLoaded(
                     reason = loadError!!,
-                    onRetry = effectiveConversationId?.let { id -> { loadConversation(id) } },
+                    onRetry = ::loadConversation,
                     onOpenSetup = onOpenSetup.takeIf { enrollmentState.revoked },
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height),
                 )
-            }
-
-            turns.isEmpty() && !showLiveSnapshot -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(top = innerPadding.calculateTopPadding(), bottom = dock.height)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = SharedCopy.shared.ask.emptySubtitle,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.widthIn(max = 280.dp),
-                    )
-                }
             }
 
             else -> {
@@ -622,26 +723,33 @@ internal fun ThreadDetailScreen(
                                     isSubmittingQuestion = isSubmittingQuestion,
                                     questionActionError = questionActionError,
                                     onCopy = { copyTextToClipboard(context, it) },
-                                    onAnswerQuestion = { convId, answer ->
-                                        isSubmittingQuestion = true
-                                        questionActionError = null
-                                        scope.launch {
-                                            repository.answerNow(convId, answer)
-                                                .onFailure { err ->
-                                                    questionActionError = err.message ?: "Failed to submit answer"
-                                                }
-                                            isSubmittingQuestion = false
-                                        }
-                                    },
+                                    writtenAnswer = writtenAnswer,
+                                    onAnswerQuestion = ::answerQuestion,
                                     onOpenSetup = onOpenSetup,
                                     haptics = haptics,
+                                    dockHeight = { dock.height },
                                 )
                             }
+                        }
+
+                        items(waiting.all, key = { it.key }) { own ->
+                            WaitingMessageItem(
+                                message = own,
+                                onNudge = { nudgeNow(own) }.takeIf { cancellable != null },
+                                onRemove = {
+                                    scope.launch { takeBack(own, SharedCopy.shared.composer.notRemoved) }
+                                },
+                                enabled = own.turnId != null && connectionState is WsConnectionState.Connected,
+                                // Not faded out: what is nudged moves into the turn above it, and a list that
+                                // scrolls meanwhile leaves the faded one standing over that.
+                                modifier = Modifier.animateItem(fadeOutSpec = null),
+                            )
                         }
                     }
                 }
             }
         }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) { composer() }
     }
 }
 
@@ -649,7 +757,7 @@ internal fun ThreadDetailScreen(
 @Composable
 private fun NotLoaded(
     reason: String,
-    onRetry: (() -> Unit)?,
+    onRetry: () -> Unit,
     onOpenSetup: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -668,7 +776,7 @@ private fun NotLoaded(
                 )
             }
             Text(
-                text = "This conversation did not load",
+                text = NOT_LOADED,
                 // The headline of this screen is the title of the conversation.
                 style = MaterialTheme.typography.titleMedium,
                 textAlign = TextAlign.Center,
@@ -682,9 +790,7 @@ private fun NotLoaded(
                 modifier = Modifier.padding(top = 8.dp, bottom = 24.dp),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (onRetry != null) {
-                    Button(onClick = onRetry, shapes = ButtonDefaults.shapes()) { Text("Retry") }
-                }
+                Button(onClick = onRetry, shapes = ButtonDefaults.shapes()) { Text("Retry") }
                 if (onOpenSetup != null) {
                     FilledTonalButton(onClick = onOpenSetup, shapes = ButtonDefaults.shapes()) { Text("Open Setup") }
                 }
@@ -721,6 +827,12 @@ private fun TurnItem(
             UserPromptBubble(text = turn.request)
         }
 
+        // Not of one that a nudge cut short: what comes next says so.
+        val problem = turn.errorMessage?.takeIf { it.isNotBlank() }
+        if (turn.status == TurnStatus.FAILED || turn.status == TurnStatus.CANCELLED && turn.failReason != null) {
+            HowItEnded(isStopped = turn.status == TurnStatus.CANCELLED)
+        }
+
         Steps(notes = turn.statusNotes)
 
         if (turn.answer.isNotBlank() || turn.widgets.isNotEmpty()) {
@@ -733,18 +845,22 @@ private fun TurnItem(
                 modifier = Modifier.fillMaxWidth(),
                 selectable = true,
             )
-        } else if (turn.status == TurnStatus.RUNNING || turn.status == TurnStatus.QUEUED) {
-            MetaPill(text = "${turn.status.label}…")
         }
 
-        val errText = turn.errorMessage?.takeIf { it.isNotBlank() }
-            ?: turn.failReason?.takeIf { it.isNotBlank() }?.let { "Failed: $it" }
-        if (errText != null) {
-            StatusBanner(text = errText, isError = true)
-        }
+        if (problem != null && turn.status != TurnStatus.CANCELLED) StatusBanner(text = problem, isError = true)
 
         if (!hasNoText(turn.answer)) AnswerFooter(answer = turn.answer, onCopy = onCopy)
     }
+}
+
+@Composable
+private fun HowItEnded(isStopped: Boolean, modifier: Modifier = Modifier) {
+    Text(
+        text = with(SharedCopy.shared.turn) { if (isStopped) cancelled else failed },
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier,
+    )
 }
 
 /** What the turn did and asked. */
@@ -804,13 +920,25 @@ private fun ActiveTurnItem(
     hidePromptBubble: Boolean,
     isSubmittingQuestion: Boolean,
     questionActionError: String?,
+    writtenAnswer: String?,
     onCopy: (String) -> Unit,
-    onAnswerQuestion: (Long, String) -> Unit,
+    onAnswerQuestion: (String) -> Unit,
     onOpenSetup: () -> Unit,
     haptics: HapticsPlayer,
+    dockHeight: () -> Dp,
 ) {
     val motion = MaterialTheme.motionScheme
     val question = snapshot.openQuestion
+    // All of the question is in view with what it can be answered with: also when the keyboard opens, and when the
+    // card grows around the answer that was written for it.
+    val card = remember { BringIntoViewRequester() }
+    var cardHeight by remember { mutableIntStateOf(0) }
+    val isAsked by rememberUpdatedState(question != null)
+    LaunchedEffect(card) {
+        snapshotFlow { Triple(isAsked, cardHeight, dockHeight()) }.collectLatest { (isAsked) ->
+            if (isAsked) card.bringIntoView()
+        }
+    }
     val answeredHere = remember(snapshot.turnId) { mutableStateListOf<StatusNote>() }
     // The assistant may be open on top of this, with a wave of its own for the same turn.
     val isInFront = LocalWindowInfo.current.isWindowFocused
@@ -821,11 +949,10 @@ private fun ActiveTurnItem(
             Spacer(Modifier.height(12.dp))
         }
 
-        if (!snapshot.isStreaming && !snapshot.isCompleted) {
-            Text(
-                text = "Turn stopped",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        // Without a reason only the view of it ended, which the banner says.
+        if (!snapshot.isStreaming && snapshot.failReason != null) {
+            HowItEnded(
+                isStopped = snapshot.failReason == FailReason.CANCELLED,
                 modifier = Modifier.padding(bottom = 12.dp),
             )
         }
@@ -839,12 +966,16 @@ private fun ActiveTurnItem(
                 step = snapshot.progressStatus,
                 isThinking = hasNoText(snapshot.streamedMarkdown, isGrowing = true) && snapshot.widgets.isEmpty() && question == null && isInFront,
                 haptics = if (isInFront) haptics else NoOpHapticsPlayer,
-                modifier = Modifier.padding(bottom = 8.dp),
+                modifier = Modifier
+                    .bringIntoViewRequester(card)
+                    .onSizeChanged { cardHeight = it.height }
+                    .padding(bottom = 8.dp),
                 question = question,
                 isSubmitting = isSubmittingQuestion,
                 error = questionActionError,
                 cleared = snapshot.clearedQuestion,
-                onAnswer = { answer -> snapshot.conversationId?.let { onAnswerQuestion(it, answer) } },
+                onAnswer = onAnswerQuestion,
+                writtenAnswer = writtenAnswer,
                 onAnswered = { asked, answer ->
                     answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer)
                 },
@@ -852,12 +983,15 @@ private fun ActiveTurnItem(
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Steps(
-                notes = snapshot.statusNotes,
-                isRunning = snapshot.isStreaming,
-                current = snapshot.progressStatus,
-                answeredHere = answeredHere,
-            )
+            // All that it does then is to wait, which the card says.
+            if (question == null) {
+                Steps(
+                    notes = snapshot.statusNotes,
+                    isRunning = snapshot.isStreaming,
+                    current = snapshot.progressStatus,
+                    answeredHere = answeredHere,
+                )
+            }
 
             if (!hasNoText(snapshot.streamedMarkdown, isGrowing = snapshot.isStreaming) || snapshot.widgets.isNotEmpty()) {
                 AnswerContent(
@@ -943,6 +1077,10 @@ private const val LOAD_OLDER_WITHIN = 5
 private const val PENDING_TURN = -1L
 
 /** Its tail points to the one who said it. */
-private val PROMPT_SHAPE = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = 6.dp, bottomStart = 22.dp)
+internal val PROMPT_SHAPE = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomEnd = 6.dp, bottomStart = 22.dp)
 
 private const val COPIED_MS = 1500L
+
+private const val WAITING_REFRESH_MS = 2_500L
+
+private const val NOT_LOADED = "This conversation did not load"

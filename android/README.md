@@ -84,6 +84,13 @@ python3 android/design-reference/build.py   # android/captures/design-reference/
 Click an element on the page to write feedback; "Copy feedback" copies all of it as Markdown. An
 element keeps its ID: give a new one the next free number in `labels.py`.
 
+The watch app has its screens with made-up content as well. They need the debug APK of `:wear` on a Wear
+emulator, not beside the phone app: both have the same application id.
+
+```sh
+ANDROID_SERIAL=emulator-5556 android/design-reference/capture-wear.sh [view ...]
+```
+
 ## Physical device (Samsung Galaxy S24 Ultra)
 
 The target is an S24 Ultra on Android 17 / One UI 9.

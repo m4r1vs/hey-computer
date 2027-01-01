@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.ui.main
 
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.Lane
@@ -9,6 +10,8 @@ import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import io.github.m4r1vs.heycomputer.wire.TurnOrigin
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -154,9 +157,9 @@ class ConversationListModelTest {
         assertEquals("An answer", line(done(1, 1)).line)
         assertEquals("And then?", line(done(1, 1).copy(answerPreview = "", requestPreview = "And then?")).line)
         val cancelled = done(1, 1).copy(answerPreview = "", requestPreview = "", status = TurnStatus.CANCELLED)
-        assertEquals("Cancelled", line(cancelled).line)
+        assertEquals("Stopped", line(cancelled).line)
         val failed = line(done(1, 1).copy(errorPreview = "Timed out", status = TurnStatus.FAILED))
-        assertEquals("Timed out", failed.line)
+        assertEquals("Could not answer", failed.line)
         assertTrue(failed.isFailed)
         assertFalse(line(done(1, 1).copy(errorPreview = "")).isFailed)
     }
@@ -214,8 +217,37 @@ class ConversationListModelTest {
     }
 
     @Test
-    fun longTimesAreShort() {
-        assertEquals(listOf("0s", "59s", "1m 05s", "2h 03m"), listOf(-3L, 59L, 65L, 7_390L).map(::formatElapsed))
+    fun whatNobodyHasSeenStandsBeforeTheDays() {
+        val now = NOON.toInstant().toEpochMilli()
+        fun at(turn: Long, time: ZonedDateTime, isUnseen: Boolean = false, hasFailed: Boolean = false) =
+            done(turn, turn).copy(createdAtMs = time.toInstant().toEpochMilli(), unseen = isUnseen, failed = hasFailed)
+
+        val rows = listConversations(
+            active = listOf(turn(20, 20, TurnStatus.RUNNING)),
+            history = listOf(
+                at(9, NOON.minusMinutes(3), hasFailed = true),
+                at(8, NOON.minusHours(2)),
+                at(7, NOON.minusDays(1).plusHours(3), isUnseen = true),
+                at(6, NOON.minusDays(1)),
+                at(5, NOON.minusDays(24)),
+            ),
+        )
+        val groups = groupConversations(rows, NOON.toLocalDate(), NOON.zone)
+
+        assertEquals(
+            listOf(
+                null to listOf(20L),
+                "Not seen yet" to listOf(7L),
+                "Today" to listOf(9L, 8L),
+                "Yesterday" to listOf(6L),
+                "Tue 8 December 2026" to listOf(5L),
+            ),
+            groups.map { (heading, listed) -> heading to listed.map { it.id } },
+        )
+        assertEquals(
+            listOf(null, "21h ago", "3m ago", "2h ago", "12:00", "12:00"),
+            groups.flatMap { it.conversations }.map { it.timeText(now, NOON.zone) },
+        )
     }
 
     private fun turn(turn: Long, conversation: Long, status: TurnStatus, elapsedSecs: Long = 1L) = HistoryActiveThread(
@@ -258,5 +290,6 @@ class ConversationListModelTest {
 
     private companion object {
         const val ASKED = 1_000L
+        val NOON: ZonedDateTime = ZonedDateTime.of(2027, 1, 1, 12, 0, 0, 0, ZoneId.of("Europe/Berlin"))
     }
 }

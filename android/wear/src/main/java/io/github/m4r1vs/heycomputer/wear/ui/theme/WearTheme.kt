@@ -4,15 +4,45 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.sp
 import androidx.wear.compose.material3.ColorScheme
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.MotionScheme
+import androidx.wear.compose.material3.Typography
 import androidx.wear.compose.material3.dynamicColorScheme
 import io.github.m4r1vs.heycomputer.data.SyncedPhonePalette
 import io.github.m4r1vs.heycomputer.data.WearThemeSyncProtocol
+import io.github.m4r1vs.heycomputer.wear.R
 
 /** Semantic dark-mode green matching `:app`'s `successColor` (Material has no success role). */
 internal val wearSuccessColor = Color(0xFF81C784)
+
+/** What waits for an answer of a person, by the same name as on the phone, so that one change reaches both. */
+internal val ColorScheme.needsYou: Color get() = tertiary
+internal val ColorScheme.onNeedsYou: Color get() = onTertiary
+internal val ColorScheme.needsYouContainer: Color get() = tertiaryContainer
+internal val ColorScheme.onNeedsYouContainer: Color get() = onTertiaryContainer
+
+private val Reforma1969 = FontFamily(
+    Font(R.font.reforma_1969_gris, FontWeight.Medium),
+    Font(R.font.reforma_1969_negra, FontWeight.Bold),
+)
+
+/** What Computer says. Its letters are smaller than Roboto's of the same size, and the light face is too thin here. */
+internal val Typography.answer: TextStyle
+    get() = bodyMedium.copy(Reforma1969, FontWeight.Medium, 17.sp, 21.sp)
+
+/** What Computer asks, heavier than an answer. */
+internal val Typography.question: TextStyle
+    get() = bodyMedium.copy(Reforma1969, FontWeight.Bold, 18.sp, 22.sp)
+
+private fun TextStyle.copy(family: FontFamily, weight: FontWeight, size: TextUnit, line: TextUnit) =
+    copy(fontFamily = family, fontWeight = weight, fontSize = size, lineHeight = line, letterSpacing = 0.sp)
 
 internal fun SyncedPhonePalette.toWearColorScheme(): ColorScheme = ColorScheme(
     primary = Color(primary),

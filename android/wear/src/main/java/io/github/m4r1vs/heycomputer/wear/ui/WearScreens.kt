@@ -23,17 +23,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -88,7 +88,14 @@ import io.github.m4r1vs.heycomputer.wear.data.WearTurnSnapshot
 import io.github.m4r1vs.heycomputer.wear.text.MarkdownDetector
 import io.github.m4r1vs.heycomputer.wear.ui.components.WearComputerEyes
 import io.github.m4r1vs.heycomputer.wear.ui.components.WearLoadingIndicator
+import io.github.m4r1vs.heycomputer.wear.ui.components.WearQuestionMark
 import io.github.m4r1vs.heycomputer.wear.ui.components.WearThinkingWave
+import io.github.m4r1vs.heycomputer.wear.ui.theme.answer
+import io.github.m4r1vs.heycomputer.wear.ui.theme.needsYou
+import io.github.m4r1vs.heycomputer.wear.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.wear.ui.theme.onNeedsYou
+import io.github.m4r1vs.heycomputer.wear.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.wear.ui.theme.question
 import io.github.m4r1vs.heycomputer.wear.ui.theme.wearSuccessColor
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import kotlinx.coroutines.launch
@@ -198,7 +205,7 @@ internal fun HomeScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Settings",
+                            text = "Setup",
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                         )
@@ -209,26 +216,30 @@ internal fun HomeScreen(
     }
 }
 
+/**
+ * The room of a page that does not scroll, between the time and the edge button. Without the padding of the
+ * scaffold, which is for pages that scroll: with both, a line of text was all that fitted, and buttons had no height.
+ */
+private fun Modifier.stillPage(hasEdgeButton: Boolean): Modifier = fillMaxSize()
+    .padding(start = 20.dp, end = 20.dp, top = 30.dp, bottom = if (hasEdgeButton) 58.dp else 22.dp)
+
 @Composable
 internal fun ListeningScreen(
     partialText: String,
     rmsDb: Float,
-    isFollowUp: Boolean,
     onBeat: () -> Unit,
     onSendNow: () -> Unit,
     onCancel: () -> Unit,
 ) {
+    val copy = SharedCopy.shared
     val pulse = ((rmsDb.coerceIn(-2f, 10f) + 2f) / 12f)
     val voiceScale = 0.90f + pulse * 0.32f
     val hasSpeech = partialText.isNotBlank()
     val motion = MaterialTheme.motionScheme
 
-    ScreenScaffold { contentPadding ->
+    ScreenScaffold { _ ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(start = 18.dp, end = 18.dp, top = 22.dp, bottom = 54.dp),
+            modifier = Modifier.stillPage(hasEdgeButton = true),
             verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -252,11 +263,7 @@ internal fun ListeningScreen(
             }
 
             AnimatedContent(
-                targetState = when {
-                    hasSpeech -> partialText
-                    isFollowUp -> "Listening for reply…"
-                    else -> "Listening…"
-                },
+                targetState = if (hasSpeech) partialText else copy.composer.listening,
                 transitionSpec = {
                     fadeIn(motion.defaultEffectsSpec()) togetherWith fadeOut(motion.fastEffectsSpec())
                 },
@@ -291,10 +298,7 @@ internal fun ListeningScreen(
                 ButtonDefaults.filledTonalButtonColors()
             },
         ) {
-            Text(
-                text = if (hasSpeech) "Send" else "Cancel",
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            )
+            EdgeLabel(if (hasSpeech) copy.composer.send else copy.action.cancel)
         }
     }
 }
@@ -348,17 +352,43 @@ internal fun ActiveTurnScreen(
             }
         }
 
-        else -> ErrorTurnScreen(
-            title = if (snapshot.isRevoked) {
-                copy.status.revoked
-            } else {
-                failReasonTitle(snapshot.failReason)
+        else -> EndedTurnScreen(
+            title = when {
+                snapshot.isRevoked -> copy.status.revoked
+                snapshot.isStopped -> copy.turn.cancelled
+                else -> copy.turn.failed
             },
-            detail = snapshot.errorMessage.orEmpty(),
+            detail = when {
+                snapshot.isRevoked || snapshot.isStopped -> snapshot.errorMessage.orEmpty()
+                else -> snapshot.errorMessage?.takeIf { it.isNotBlank() } ?: failReasonTitle(snapshot.failReason)
+            },
+            isFailure = !snapshot.isStopped,
             onPrimaryAction = if (snapshot.isRevoked) onOpenSettings else onNewAsk,
-            primaryLabel = if (snapshot.isRevoked) "Setup" else "Done",
+            primaryLabel = if (snapshot.isRevoked) "Setup" else copy.action.done,
         )
     }
+}
+
+/** The size comes from the button, which has little room at the edge. */
+@Composable
+private fun EdgeLabel(text: String) = Text(text, fontWeight = FontWeight.Bold, maxLines = 1)
+
+/** What was asked. Not wider than a round watch is there. */
+@Composable
+private fun RequestPill(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .widthIn(max = 160.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    )
 }
 
 @Composable
@@ -378,31 +408,14 @@ private fun StreamingScreen(
     }?.let { MarkdownDetector.prepareWatchPlainText(it) }
     val stepKey = snapshot.progressStatus ?: snapshot.statusNotes.size
 
-    ScreenScaffold { contentPadding ->
+    ScreenScaffold { _ ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 52.dp),
+            modifier = Modifier.stillPage(hasEdgeButton = true),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (snapshot.promptText.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = snapshot.promptText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                RequestPill(snapshot.promptText)
             }
 
             WearThinkingWave(
@@ -427,7 +440,7 @@ private fun StreamingScreen(
                 Text(
                     text = displayText,
                     style = if (preview != null) {
-                        MaterialTheme.typography.bodyMedium
+                        MaterialTheme.typography.answer
                     } else {
                         MaterialTheme.typography.titleSmall
                     },
@@ -445,10 +458,20 @@ private fun StreamingScreen(
             buttonSize = EdgeButtonSize.Small,
             colors = ButtonDefaults.filledTonalButtonColors(),
         ) {
-            Text("Cancel")
+            EdgeLabel(copy.composer.stop)
         }
     }
 }
+
+/** Yes is the answer that is easier to hit, as on the phone. */
+private const val YES_WEIGHT = 1.8f
+
+@Composable
+private fun needsYouButtonColors() = ButtonDefaults.buttonColors(
+    containerColor = MaterialTheme.colorScheme.needsYou,
+    contentColor = MaterialTheme.colorScheme.onNeedsYou,
+    iconColor = MaterialTheme.colorScheme.onNeedsYou,
+)
 
 @Composable
 private fun QuestionScreen(
@@ -470,7 +493,7 @@ private fun QuestionScreen(
                 buttonSize = EdgeButtonSize.Small,
                 colors = ButtonDefaults.filledTonalButtonColors(),
             ) {
-                Text("Cancel")
+                EdgeLabel(copy.composer.stop)
             }
         },
     ) { contentPadding ->
@@ -479,21 +502,24 @@ private fun QuestionScreen(
             contentPadding = PaddingValues(
                 start = 12.dp,
                 end = 12.dp,
-                top = contentPadding.calculateTopPadding() + 24.dp,
+                // Right below the time: a short question and what it can be answered with fit in one look.
+                top = contentPadding.calculateTopPadding(),
                 bottom = contentPadding.calculateBottomPadding() + 12.dp,
             ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
             item {
-                ListHeader(
-                    transformation = SurfaceTransformation(transformationSpec),
-                    modifier = Modifier.transformedHeight(this, transformationSpec),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 ) {
+                    WearQuestionMark(size = 20.dp)
                     Text(
                         text = copy.turn.needsInput,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.tertiary,
+                        color = MaterialTheme.colorScheme.needsYou,
                     )
                 }
             }
@@ -502,29 +528,18 @@ private fun QuestionScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .transformedHeight(this, transformationSpec),
-                    shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        containerColor = MaterialTheme.colorScheme.needsYouContainer,
+                        contentColor = MaterialTheme.colorScheme.onNeedsYouContainer,
                     ),
                     transformation = SurfaceTransformation(transformationSpec),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = MarkdownDetector.prepareWatchPlainText(questionText),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        )
-                    }
+                    Text(
+                        text = MarkdownDetector.prepareWatchPlainText(questionText),
+                        style = MaterialTheme.typography.run { this.question },
+                        color = MaterialTheme.colorScheme.onNeedsYouContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
             if (kind == QuestionKind.YES_NO) {
@@ -537,6 +552,22 @@ private fun QuestionScreen(
                             .transformedHeight(this, transformationSpec),
                         transformation = SurfaceTransformation(transformationSpec),
                     ) {
+                        Button(
+                            onClick = { onAnswerYesNo(copy.turn.yes) },
+                            interactionSource = yesInteraction,
+                            colors = needsYouButtonColors(),
+                            modifier = Modifier
+                                .weight(YES_WEIGHT)
+                                .animateWidth(yesInteraction),
+                        ) {
+                            Text(
+                                text = copy.turn.yes,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                         FilledTonalButton(
                             onClick = { onAnswerYesNo(copy.turn.no) },
                             interactionSource = noInteraction,
@@ -546,20 +577,10 @@ private fun QuestionScreen(
                         ) {
                             Text(
                                 text = copy.turn.no,
-                                maxLines = 1,
-                            )
-                        }
-                        Button(
-                            onClick = { onAnswerYesNo(copy.turn.yes) },
-                            interactionSource = yesInteraction,
-                            modifier = Modifier
-                                .weight(1f)
-                                .animateWidth(yesInteraction),
-                        ) {
-                            Text(
-                                text = copy.turn.yes,
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                textAlign = TextAlign.Center,
                                 maxLines = 1,
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
@@ -568,6 +589,7 @@ private fun QuestionScreen(
                 item {
                     Button(
                         onClick = onAnswerByVoice,
+                        colors = needsYouButtonColors(),
                         transformation = SurfaceTransformation(transformationSpec),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -580,7 +602,7 @@ private fun QuestionScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Reply",
+                            text = copy.action.reply,
                             style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                         )
                     }
@@ -603,31 +625,14 @@ private fun MarkdownPhoneHandoffScreen(
     val openedText = stringResource(R.string.opened_on_phone)
     val unreachableText = stringResource(R.string.phone_unreachable)
 
-    ScreenScaffold { contentPadding ->
+    ScreenScaffold { _ ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 52.dp),
+            modifier = Modifier.stillPage(hasEdgeButton = true),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (promptText.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = promptText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                RequestPill(promptText)
             }
 
             Button(
@@ -648,7 +653,7 @@ private fun MarkdownPhoneHandoffScreen(
                 shape = RoundedCornerShape(28.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 76.dp),
+                    .heightIn(min = 64.dp),
             ) {
                 if (isOpening) {
                     WearLoadingIndicator(
@@ -664,8 +669,8 @@ private fun MarkdownPhoneHandoffScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = stringResource(R.string.open_on_phone),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        maxLines = 1,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 2,
                     )
                 }
             }
@@ -700,7 +705,7 @@ private fun MarkdownPhoneHandoffScreen(
             buttonSize = EdgeButtonSize.Small,
             colors = ButtonDefaults.filledTonalButtonColors(),
         ) {
-            Text("New")
+            EdgeLabel(SharedCopy.shared.action.done)
         }
     }
 
@@ -741,10 +746,7 @@ private fun PlainAnswerScreen(
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Follow up",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                )
+                EdgeLabel(SharedCopy.shared.action.reply)
             }
         },
     ) { contentPadding ->
@@ -753,7 +755,7 @@ private fun PlainAnswerScreen(
             contentPadding = PaddingValues(
                 start = 12.dp,
                 end = 12.dp,
-                top = contentPadding.calculateTopPadding() + 24.dp,
+                top = contentPadding.calculateTopPadding(),
                 bottom = contentPadding.calculateBottomPadding() + 12.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -761,41 +763,28 @@ private fun PlainAnswerScreen(
         ) {
             if (promptText.isNotBlank()) {
                 item {
-                    ListHeader(
-                        transformation = SurfaceTransformation(transformationSpec),
-                        modifier = Modifier.transformedHeight(this, transformationSpec),
-                    ) {
-                        Text(
-                            text = promptText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        text = promptText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp),
+                    )
                 }
             }
             item {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .transformedHeight(this, transformationSpec),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    transformation = SurfaceTransformation(transformationSpec),
-                ) {
-                    Text(
-                        text = answerText.ifBlank { SharedCopy.shared.turn.noOutput },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = TextAlign.Start,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                // On the page itself, as on the phone, and as far from the sides as the round edge needs it: nearer to
+                // them the first and last letters of a line are gone long before the line is. It keeps its height at
+                // the edges, where a surface shrinks: text that does not shrink with it loses its last line.
+                Text(
+                    text = answerText.ifBlank { SharedCopy.shared.turn.noOutput },
+                    style = MaterialTheme.typography.answer,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+                )
             }
             if (handoffError != null) {
                 item {
@@ -850,7 +839,7 @@ private fun PlainAnswerScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Check,
-                            contentDescription = "Done",
+                            contentDescription = SharedCopy.shared.action.done,
                         )
                     }
                 }
@@ -867,39 +856,31 @@ private fun PlainAnswerScreen(
 }
 
 @Composable
-private fun ErrorTurnScreen(
+private fun EndedTurnScreen(
     title: String,
     detail: String,
+    isFailure: Boolean,
     onPrimaryAction: () -> Unit,
     primaryLabel: String,
 ) {
-    ScreenScaffold { contentPadding ->
+    ScreenScaffold { _ ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(start = 18.dp, end = 18.dp, top = 22.dp, bottom = 52.dp),
+            modifier = Modifier.stillPage(hasEdgeButton = true),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.errorContainer),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (isFailure) {
                 Icon(
-                    imageVector = Icons.Rounded.ErrorOutline,
+                    imageVector = Icons.Rounded.PriorityHigh,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.size(24.dp),
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(28.dp),
                 )
             }
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.error,
+                color = if (isFailure) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center,
             )
             if (detail.isNotBlank()) {
@@ -919,10 +900,7 @@ private fun ErrorTurnScreen(
             modifier = Modifier.align(Alignment.BottomCenter),
             buttonSize = EdgeButtonSize.Small,
         ) {
-            Text(
-                text = primaryLabel,
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-            )
+            EdgeLabel(primaryLabel)
         }
     }
 }
@@ -937,12 +915,9 @@ internal fun ConfirmPairingScreen(
 ) {
     val host = remember(dashboardUrl) { UrlNormalizer.serverName(dashboardUrl) }
 
-    ScreenScaffold { contentPadding ->
+    ScreenScaffold { _ ->
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(contentPadding)
-                .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 50.dp),
+            modifier = Modifier.stillPage(hasEdgeButton = !errorMessage.isNullOrBlank()),
             verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -956,20 +931,23 @@ internal fun ConfirmPairingScreen(
                 color = MaterialTheme.colorScheme.primary,
                 textAlign = TextAlign.Center,
             )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = host,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            // What went wrong needs the room.
+            if (errorMessage.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = host,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             if (isEnrolling) {
                 WearLoadingIndicator(size = 40.dp)
@@ -1001,7 +979,7 @@ internal fun ConfirmPairingScreen(
                             .weight(1f)
                             .animateWidth(cancelInteraction),
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Cancel")
+                        Icon(Icons.Rounded.Close, contentDescription = SharedCopy.shared.action.cancel)
                     }
                     FilledIconButton(
                         onClick = onConfirm,
@@ -1024,7 +1002,7 @@ internal fun ConfirmPairingScreen(
                 buttonSize = EdgeButtonSize.Small,
                 colors = ButtonDefaults.filledTonalButtonColors(),
             ) {
-                Text("Close")
+                EdgeLabel(SharedCopy.shared.action.close)
             }
         }
     }
@@ -1246,7 +1224,7 @@ internal fun SetupScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = "Pair via Phone",
+                                text = "Pair via phone",
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                             )
                         }
@@ -1352,10 +1330,7 @@ internal fun SetupScreen(
                     onClick = onDone,
                     buttonSize = EdgeButtonSize.Small,
                 ) {
-                    Text(
-                        text = "Back",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                    )
+                    EdgeLabel(SharedCopy.shared.action.back)
                 }
             },
             content = { contentPadding -> setupContent(contentPadding) },

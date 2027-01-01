@@ -31,6 +31,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -106,7 +107,7 @@ internal fun Transcript(
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val scroll = rememberScrollState()
     Text(
-        text = if (heard.isEmpty()) AnnotatedString("Listening…") else withNewestWord(heard),
+        text = if (heard.isEmpty()) AnnotatedString(SharedCopy.shared.composer.listening) else withNewestWord(heard),
         style = style,
         color = if (heard.isEmpty()) colors.onSurfaceVariant else colors.onSurface,
         onTextLayout = {
