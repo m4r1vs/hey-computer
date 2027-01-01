@@ -192,6 +192,8 @@ pub struct ComposerCopy {
     pub dictate: String,
     pub stop_dictating: String,
     pub listening: String,
+    /// The words of a hold that is over are still being put into writing.
+    pub writing_down: String,
     pub nothing_heard: String,
     pub queue: String,
     /// Above the messages that wait.
@@ -204,6 +206,9 @@ pub struct ComposerCopy {
     pub remove_attachment: String,
     pub not_attached: String,
     pub not_sent: String,
+    /// The title and the line below it where a question could not be sent.
+    pub not_reached: String,
+    pub words_kept: String,
     pub not_queued: String,
     pub not_nudged: String,
     pub not_removed: String,
@@ -227,6 +232,7 @@ pub struct ActionCopy {
     pub nothing_to_export: String,
     pub refresh: String,
     pub reply: String,
+    pub try_again: String,
     pub answer: String,
     pub open: String,
     pub open_in_app: String,

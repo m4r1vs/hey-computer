@@ -76,6 +76,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let dictate: String
         public let stopDictating: String
         public let listening: String
+        public let writingDown: String
         public let nothingHeard: String
         public let queue: String
         public let waiting: String
@@ -87,6 +88,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let removeAttachment: String
         public let notAttached: String
         public let notSent: String
+        public let notReached: String
+        public let wordsKept: String
         public let notQueued: String
         public let notNudged: String
         public let notRemoved: String
@@ -119,6 +122,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let nothingToExport: String
         public let refresh: String
         public let reply: String
+        public let tryAgain: String
         public let answer: String
         public let open: String
         public let openInApp: String
