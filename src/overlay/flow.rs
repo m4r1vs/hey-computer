@@ -783,14 +783,17 @@ impl Flow {
         self.field
             .scroll
             .set_opacity(if is_writing || listens { 0.0 } else { 1.0 });
-        self.field.text.set_editable(!(is_writing || listens));
+        let can_type = !(is_writing || listens || at == At::Leaving);
+        self.field.text.set_editable(can_type);
         // It would stand on the first letter of what Computer does
         let waits = at == At::Thinking && !phase.asked && typed.is_empty();
-        self.field.text.set_cursor_visible(!waits);
+        self.field.text.set_cursor_visible(can_type && !waits);
         if listens {
             self.field.say(&words.composer.listening, false);
         } else if is_writing {
-            self.field.say(&words.composer.writing_down, true);
+            let heard = self.heard.get();
+            let says = (!heard).then_some(words.composer.writing_down.as_str());
+            self.field.say(says.unwrap_or_default(), true);
         } else if phase.asked {
             self.field.say(&words.turn.answer_hint, false);
         } else if at == At::Thinking {
