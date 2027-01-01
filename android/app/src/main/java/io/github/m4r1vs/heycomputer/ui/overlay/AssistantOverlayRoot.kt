@@ -72,7 +72,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
@@ -96,9 +95,10 @@ import io.github.m4r1vs.heycomputer.ui.card.rememberPhotosWhileShown
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
-import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
+import io.github.m4r1vs.heycomputer.ui.components.WaveBar
 import io.github.m4r1vs.heycomputer.ui.components.WavyProgress
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
+import io.github.m4r1vs.heycomputer.ui.composer.BarWave
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
@@ -183,8 +183,8 @@ fun AssistantOverlayRoot(
     val mascot = remember(sessionEpoch) { MascotState(scope) }
     val perchSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     val perch = remember(sessionEpoch) { MascotPerch(scope, perchSpec) }
-    val swimmer = remember(sessionEpoch) { WaveSwimmer() }
-    var caret by remember(sessionEpoch) { mutableStateOf<Offset?>(null) }
+    // It dives for what was said to the drop too, and the bar is not there yet then.
+    val wave = remember(sessionEpoch) { BarWave(mascot).apply { start(state.waveState(isWriting = false)) } }
     var isWriting by remember(sessionEpoch) { mutableStateOf(false) }
     val current by rememberUpdatedState(state)
     LaunchedEffect(mascot) {
@@ -193,9 +193,12 @@ fun AssistantOverlayRoot(
     // Its eyes close when it would go back into the edge.
     val isPushedIn = isAtEdge && morph.rightCommitted
     SideEffect {
-        mascot.mood = if (isPushedIn) Mood.ASLEEP else state.mascotCue(isWriting).mood
-        // It leaps into the wave from where it is, and only out of the drop it gets to the card first.
-        if (!state.isInTheWave || perch.edge == null) perch.standOn(if (state.hasCard) state::class else InputBar)
+        wave.mood = state.ownMood
+        if (isAtEdge) mascot.mood = if (isPushedIn) Mood.ASLEEP else Mood.LISTENING
+        // It dives from where it is, and comes out to what is the topmost thing by then.
+        if (state.waveState(isWriting) != WaveBar.State.THINKING || perch.edge == null) {
+            perch.standOn(if (state.hasCard) state::class else InputBar)
+        }
     }
 
     LaunchedEffect(state is OverlayUiState.Editing, focusRequests) {
@@ -348,15 +351,13 @@ fun AssistantOverlayRoot(
             key(sessionEpoch) {
                 MascotLayer(
                     state = state,
-                    mascot = mascot,
+                    wave = wave,
                     perch = perch,
                     morph = morph,
-                    swimmer = swimmer,
                     hasInput = state.hasInput,
                     notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
-                    screenWidth = constraints.maxWidth.toFloat(),
                     isWriting = isWriting,
-                    caret = { caret },
+                    haptics = haptics,
                     // The same small tick as for a row of the picker.
                     onPoke = { haptics.play(HapticCue.PICKER_TICK) },
                 )
@@ -368,7 +369,7 @@ fun AssistantOverlayRoot(
                     .windowInsetsPadding(
                         WindowInsets.ime.union(WindowInsets.navigationBars).union(WindowInsets.statusBars),
                     )
-                    .padding(SIDE)
+                    .padding(OVERLAY_SIDE)
                     .onGloballyPositioned { morph.target = it.boundsInRoot() }
                     .graphicsLayer { alpha = morph.contentAlpha },
             ) {
@@ -412,7 +413,7 @@ fun AssistantOverlayRoot(
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
-                                swimmer = swimmer,
+                                onToGrow = { perch.toGrow = it },
                             )
 
                             is OverlayUiState.Completed -> CompletedCard(
@@ -474,7 +475,7 @@ fun AssistantOverlayRoot(
                                 onStartVoiceFromEditing = onStartVoiceFromEditing,
                                 onCancelTurn = onCancelTurn,
                                 onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
-                                onCaret = { caret = it },
+                                wave = wave,
                                 onBarPlaced = { perch.place(InputBar, it) },
                             )
                         }
@@ -503,9 +504,6 @@ private val OverlayUiState.hasInput: Boolean
         is OverlayUiState.Error,
         -> false
     }
-
-/** Around the card and the input bar. */
-private val SIDE = 12.dp
 
 private const val PROBLEM_MS = 6_000L
 
@@ -659,7 +657,7 @@ private fun OverlayComposer(
     onStartVoiceFromEditing: () -> Unit,
     onCancelTurn: () -> Unit,
     onListeningBeat: () -> Unit,
-    onCaret: (Offset?) -> Unit,
+    wave: BarWave,
     onBarPlaced: (top: Float) -> Unit,
 ) {
     val completed = state as? OverlayUiState.Completed
@@ -743,9 +741,10 @@ private fun OverlayComposer(
         changes = composerChanges(changes, text),
         onChangesHeight = onChangesHeight,
         focusRequester = focusRequester,
-        onCaret = onCaret,
+        wave = wave,
         barModifier = Modifier.onGloballyPositioned { onBarPlaced(it.boundsInRoot().top) },
-        speaker = (MASCOT_INSET - SIDE).takeUnless { state.hasCard },
+        hasFace = false,
+        isFaceAbove = !state.hasCard,
     )
 }
 

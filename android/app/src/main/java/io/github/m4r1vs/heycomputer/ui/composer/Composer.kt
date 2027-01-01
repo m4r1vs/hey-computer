@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -23,13 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
@@ -39,6 +37,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.m4r1vs.heycomputer.ui.components.Reactions
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -61,18 +60,19 @@ class ComposerCancel(val isReady: Boolean, val onCancel: () -> Unit)
 
 /**
  * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
- * What the bar does comes from there: a color fills it while it listens, and each sound runs around its
- * edge. A [notice] is said above it. The [changes] that go along with the text are in it, above the text.
+ * The bar is filled with a [wave], which shows what goes on. A [notice] is said above it. The [changes] that go along with the text are in it, above the text.
  *
  * Text that is too long to be beside the button gets the whole width above it. Text to send comes
  * first, so that a follow-up can be sent while a turn runs; Enter starts a new line.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun Composer(
+internal fun Composer(
     text: String,
     onTextChange: (String) -> Unit,
     placeholder: String,
+    /** What the bar is filled with. */
+    wave: BarWave,
     onSend: () -> Unit,
     onDictate: () -> Unit,
     modifier: Modifier = Modifier,
@@ -88,12 +88,12 @@ fun Composer(
     /** How much higher the bar is with them. */
     onChangesHeight: (Dp) -> Unit = {},
     focusRequester: FocusRequester = remember { FocusRequester() },
-    /** Where the writing goes on, in the root, for whoever watches it. Null while there is no field. */
-    onCaret: ((Offset?) -> Unit)? = null,
     /** Of the bar itself, without the notice above it. */
     barModifier: Modifier = Modifier,
-    /** Where the middle of someone is who stands on the bar and says the notice, from its start. */
-    speaker: Dp? = null,
+    /** Whether the face is on this bar. Else its owner has it on something above. */
+    hasFace: Boolean = true,
+    /** Whether it stands on this bar, whoever has it, and so says the notice. */
+    isFaceAbove: Boolean = hasFace,
 ) {
     val isListening = listening != null
     val action = composerAction(
@@ -135,20 +135,25 @@ fun Composer(
         delay(ARRIVAL_MS)
         hasArrived = true
     }
-    LaunchedEffect(notice?.text, hasArrived) { if (notice != null && hasArrived) bar.shakeHead() }
+    LaunchedEffect(notice?.text, hasArrived) { 
+        if (notice == null || !hasArrived) return@LaunchedEffect
+        wave.mascot.react(Reactions.Rattled)
+        bar.shakeHead()
+    }
 
     val row = rememberChangesRow(changes.takeIf { hasArrived })
     val reportChanges by rememberUpdatedState(onChangesHeight)
     DisposableEffect(Unit) { onDispose { reportChanges(0.dp) } }
 
-    val voice = rememberVoiceEdge(listening?.level)
+    SideEffect { wave.level = listening?.level ?: { 0f } }
+    val tones = rememberWaveTones()
     val shown = if (listening != null) heard(text, listening.transcript) else text
     // The newest word is a little wider than it will be.
     val measured = if (isListening) withNewestWord(shown) else AnnotatedString(shown)
 
     Column(modifier.fillMaxWidth()) {
-        Notice(notice.takeIf { hasArrived }, speaker)
-        BoxWithConstraints(barModifier.fillMaxWidth()) {
+        Notice(notice.takeIf { hasArrived }, FACE_INSET.takeIf { isFaceAbove })
+        BoxWithConstraints(barModifier.fillMaxWidth().onGloballyPositioned { wave.corner = it.positionInRoot() }) {
             val isWrapped = wrapsWithin(maxWidth - TEXT_INSET - BUTTON_INSET - BUTTON_SIZE - TEXT_GAP, measured)
             var chipOnly by remember { mutableIntStateOf(0) }
             val style = if (isWrapped) wrappedStyle() else lineStyle()
@@ -165,16 +170,7 @@ fun Composer(
                     // The text takes up only a part of it.
                     .pointerInput(Unit) { detectTapGestures { edit() } }
                     .drawBehind {
-                        val middle = (PILL_HEIGHT / 2).toPx()
-                        with(voice) {
-                            drawBar(
-                                corner = middle,
-                                button = Offset(size.width - middle, size.height - middle),
-                                resting = colors.surfaceContainerHighest,
-                                listening = colors.listeningBar,
-                                edge = colors.primary,
-                            )
-                        }
+                        with(wave) { drawBar(tones) }
                         with(bar) { drawDeparture() }
                     },
                 content = {
@@ -208,7 +204,7 @@ fun Composer(
                                 style = style,
                                 enabled = enabled,
                                 focusRequester = focusRequester,
-                                onCaret = onCaret,
+                                onCaret = { wave.caret = it },
                                 written = written,
                             )
                         }
@@ -229,7 +225,7 @@ fun Composer(
                             ComposerAction.ANSWER -> SharedCopy.shared.turn.sendAnswer
                             ComposerAction.STOP -> SharedCopy.shared.composer.stop
                         },
-                        loudness = { voice.loudness },
+                        loudness = { wave.loudness },
                         onStopBeat = listening?.onBeat ?: {},
                         onClick = {
                             when (action) {
@@ -243,8 +239,10 @@ fun Composer(
                             }
                         },
                     )
+                    if (hasFace) BarFace(wave)
                 },
-            ) { (chip, lines, field, button), constraints ->
+            ) { parts, constraints ->
+                val (chip, lines, field, button) = parts
                 val width = constraints.maxWidth
                 val inset = TEXT_INSET.roundToPx()
                 val fromEnd = (BUTTON_INSET + BUTTON_SIZE).roundToPx()
@@ -293,6 +291,8 @@ fun Composer(
                 val plain = bar.height(goal).roundToInt()
                     .coerceAtMost(constraints.roomAbove(above)).coerceAtLeast(pill)
 
+                val face = parts.getOrNull(4)?.measure(Constraints())
+
                 layout(width, plain + above) {
                     val height = plain + above
                     when (room.chip) {
@@ -307,6 +307,8 @@ fun Composer(
                     }
                     placedText.place(start, above + bar.textTop(goal).roundToInt())
                     placedButton.place(width - fromEnd, height - fromEnd)
+                    // It goes where it belongs by itself.
+                    face?.place(0, 0, zIndex = 2f)
                 }
             }
         }
@@ -332,12 +334,6 @@ private fun wrapsWithin(width: Dp, text: AnnotatedString): Boolean {
         measurer.measure(text, style, maxLines = 2, constraints = Constraints(maxWidth = widthPx)).lineCount > 1
     }
 }
-
-/**
- * The bar while it listens. Mixed from the color that the voice is drawn in, and not one of the roles for
- * it: some palettes make those the same, and nothing would be seen of the voice.
- */
-private val ColorScheme.listeningBar: Color get() = lerp(surfaceContainerHighest, primary, 0.2f)
 
 /** With one line of text. */
 internal val PILL_HEIGHT = 80.dp

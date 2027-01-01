@@ -61,9 +61,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.ui.theme.longQuestion
-import io.github.m4r1vs.heycomputer.ui.theme.needsYou
-import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouMark
 import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouMark
 import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import kotlin.math.PI
@@ -206,9 +206,8 @@ private fun YesOrNo(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -
             onClick = { onAnswer(answer) },
             enabled = isEnabled,
             shape = RoundedCornerShape(lerp(BUTTON / 2, 16.dp, press()).coerceAtLeast(0.dp)),
-            // The two colors of the card the other way round: `needsYou` can be as light as the card in the dark.
-            color = lerp(colors.onNeedsYouContainer.copy(alpha = QUIET), colors.onNeedsYouContainer, loud),
-            contentColor = lerp(colors.onNeedsYouContainer, colors.needsYouContainer, loud),
+            color = lerp(colors.onNeedsYouContainer.copy(alpha = QUIET), colors.needsYouMark, loud),
+            contentColor = lerp(colors.onNeedsYouContainer, colors.onNeedsYouMark, loud),
             interactionSource = touch,
             modifier = Modifier
                 .graphicsLayer { if (isPassed) alpha = (1f - 2.5f * take).coerceIn(0f, 1f) }
@@ -327,8 +326,8 @@ private fun WrittenAnswer(card: QuestionCard) {
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = RoundedCornerShape(BUTTON / 2),
-        color = colors.onNeedsYouContainer,
-        contentColor = colors.needsYouContainer,
+        color = colors.needsYouMark,
+        contentColor = colors.onNeedsYouMark,
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer { alpha = (2.5f * card.take.value - 1f).coerceIn(0f, 1f) }

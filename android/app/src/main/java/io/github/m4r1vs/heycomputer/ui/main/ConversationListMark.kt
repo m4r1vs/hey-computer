@@ -39,9 +39,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import io.github.m4r1vs.heycomputer.ui.theme.needsYou
-import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouMark
 import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYou
-import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouMark
 import io.github.m4r1vs.heycomputer.ui.theme.question
 import kotlin.math.ceil
 import kotlinx.coroutines.currentCoroutineContext
@@ -116,8 +116,7 @@ internal fun ConversationMark(
     )
     val color by animateColorAsState(
         when (phase) {
-            // In a dark theme the color of a question is nearly that of the open row.
-            ConversationPhase.ASKS -> if (isOpen) colors.onNeedsYouContainer else colors.needsYou
+            ConversationPhase.ASKS -> if (isOpen) colors.needsYouMark else colors.needsYou
             ConversationPhase.WAITS -> colors.outlineVariant
             ConversationPhase.RUNS, ConversationPhase.DONE -> colors.primary
         },
@@ -149,7 +148,7 @@ internal fun ConversationMark(
             Icon(
                 Icons.Rounded.QuestionMark,
                 contentDescription = null,
-                tint = if (isOpen) colors.needsYouContainer else colors.onNeedsYou,
+                tint = if (isOpen) colors.onNeedsYouMark else colors.onNeedsYou,
                 modifier = Modifier.size(askSize * 0.52f).scale(asks).alpha(asks.coerceIn(0f, 1f)),
             )
         }

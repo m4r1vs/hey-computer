@@ -26,9 +26,8 @@ import io.github.m4r1vs.heycomputer.markdown.hasNoText
 import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
-import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.components.TurnQuestion
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
-import io.github.m4r1vs.heycomputer.ui.components.WaveSwimmer
 import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
@@ -47,7 +46,7 @@ internal fun StreamingCard(
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     haptics: HapticsPlayer,
-    swimmer: WaveSwimmer,
+    onToGrow: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val answeredHere = remember(state.turnId) { mutableStateListOf<StatusNote>() }
@@ -64,19 +63,15 @@ internal fun StreamingCard(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        ThinkingWave(
-            step = state.progressStatus,
-            isThinking = hasNoText(state.streamedMarkdown, isGrowing = true) && state.widgets.isEmpty() &&
-                state.pendingQuestion == null && !state.isCancelling,
-            haptics = haptics,
-            // The card of a question is wider than the rest: it has large type and stands in another card.
-            modifier = Modifier.padding(horizontal = SIDE - WIDER),
-            waveInset = WIDER,
+        TurnQuestion(
             question = state.pendingQuestion,
             isSubmitting = state.isSubmittingAnswer,
             error = state.lostAnswer?.problem,
             cleared = state.clearedQuestion,
-            swimmer = swimmer,
+            haptics = haptics,
+            // It is wider than the rest: it has large type and stands in another card.
+            modifier = Modifier.padding(horizontal = SIDE - WIDER),
+            onToGrow = onToGrow,
             onAnswer = onAnswerQuestion,
             onStop = onStop,
             writtenAnswer = writtenAnswer,
@@ -89,7 +84,7 @@ internal fun StreamingCard(
         if (state.pendingQuestion == null) {
             TurnSteps(
                 notes = withAnswers(state.statusNotes, answeredHere),
-                modifier = Modifier.padding(start = SIDE, end = SIDE, top = 6.dp),
+                modifier = Modifier.padding(horizontal = SIDE),
                 isRunning = true,
                 current = state.progressStatus,
                 maxListHeight = STEPS_HEIGHT,

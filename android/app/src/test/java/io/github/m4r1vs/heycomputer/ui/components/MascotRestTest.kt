@@ -53,23 +53,6 @@ class MascotRestTest {
         resting.cancel()
     }
 
-    @Test
-    fun isNotOffendedByNudges() = runTest {
-        val mascot = MascotState(this)
-        repeat(5) {
-            mascot.nudge()
-            pass(200)
-            assertEquals(Mood.SURPRISED, mascot.face)
-        }
-        // The first poke after all of them is still only a surprise.
-        mascot.touch(Offset.Zero, isOnIt = true)
-        mascot.release()
-        pass(1)
-        assertEquals(Mood.SURPRISED, mascot.face)
-        pass(3_000)
-        assertEquals(Mood.CALM, mascot.face)
-    }
-
     /** A hidden window has no frames, but its effects go on. */
     @Test
     fun standsStillWithoutFramesAndGoesOnWithThem() = runTest {

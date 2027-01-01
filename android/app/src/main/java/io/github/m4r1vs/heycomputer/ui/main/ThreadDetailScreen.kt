@@ -9,7 +9,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
@@ -80,7 +79,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -98,17 +96,19 @@ import io.github.m4r1vs.heycomputer.markdown.MarkdownNative
 import io.github.m4r1vs.heycomputer.markdown.hasNoText
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
-import io.github.m4r1vs.heycomputer.ui.card.rememberPhotos
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
+import io.github.m4r1vs.heycomputer.ui.card.rememberPhotos
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
-import io.github.m4r1vs.heycomputer.ui.components.ThinkingWave
+import io.github.m4r1vs.heycomputer.ui.components.TurnQuestion
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.withAnswers
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
+import io.github.m4r1vs.heycomputer.ui.composer.hasAnswer
+import io.github.m4r1vs.heycomputer.ui.composer.turnState
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
@@ -451,7 +451,12 @@ internal fun ThreadDetailScreen(
     }
 
     val words = SharedCopy.shared
+    val snapshot = matchingActiveTurn?.takeUnless { attachRefused }
     val input = ThreadInput(
+        turn = snapshot?.run {
+            turnState(isRunning = isStreaming, isAsked = openQuestion != null, hasAnswer = isCompleted || hasAnswer(streamedMarkdown, widgets))
+        },
+        step = snapshot?.progressStatus,
         placeholder = when {
             matchingActiveTurn?.openQuestion != null -> words.turn.answerHint
             cancellable != null -> words.ask.queuePlaceholder
@@ -888,8 +893,6 @@ private fun ActiveTurnItem(
         }
     }
     val answeredHere = remember(snapshot.turnId) { mutableStateListOf<StatusNote>() }
-    // The assistant may be open on top of this, with a wave of its own for the same turn.
-    val isInFront = LocalWindowInfo.current.isWindowFocused
 
     Column(modifier = Modifier.fillMaxWidth()) {
         if (snapshot.promptText.isNotBlank() && snapshot.startedBy == null) {
@@ -906,30 +909,19 @@ private fun ActiveTurnItem(
         }
 
         // The view of a turn can end while its question is still open, and it can be answered then too.
-        AnimatedVisibility(
-            visible = snapshot.isStreaming || question != null,
-            exit = shrinkVertically(motion.defaultSpatialSpec()) + fadeOut(motion.fastEffectsSpec()),
-        ) {
-            ThinkingWave(
-                step = snapshot.progressStatus,
-                isThinking = hasNoText(snapshot.streamedMarkdown, isGrowing = true) && snapshot.widgets.isEmpty() && question == null && isInFront,
-                haptics = if (isInFront) haptics else NoOpHapticsPlayer,
-                modifier = Modifier
-                    .bringIntoViewRequester(card)
-                    .onSizeChanged { cardHeight = it.height }
-                    .padding(bottom = 8.dp),
-                question = question,
-                isSubmitting = isSubmittingQuestion,
-                error = questionActionError,
-                cleared = snapshot.clearedQuestion,
-                onAnswer = onAnswerQuestion,
-                onStop = onStop,
-                writtenAnswer = writtenAnswer,
-                onAnswered = { asked, answer ->
-                    answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer)
-                },
-            )
-        }
+        TurnQuestion(
+            question = question,
+            isSubmitting = isSubmittingQuestion,
+            error = questionActionError,
+            cleared = snapshot.clearedQuestion,
+            haptics = haptics,
+            onAnswer = onAnswerQuestion,
+            onStop = onStop,
+            writtenAnswer = writtenAnswer,
+            onAnswered = { asked, answer -> answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, asked, answer) },
+            modifier = Modifier.bringIntoViewRequester(card).onSizeChanged { cardHeight = it.height },
+            below = 8.dp,
+        )
 
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             // All that it does then is to wait, which the card says.

@@ -27,12 +27,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -43,20 +45,26 @@ import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.WaveBar
+import io.github.m4r1vs.heycomputer.ui.components.rememberMascotState
+import io.github.m4r1vs.heycomputer.ui.composer.BarWave
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
+import io.github.m4r1vs.heycomputer.ui.composer.Waves
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
+import io.github.m4r1vs.heycomputer.ui.composer.composerState
 import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
 import io.github.m4r1vs.heycomputer.widget.CardChanges
 import io.github.m4r1vs.heycomputer.widget.CardInputs
-import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.CardMessage
+import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.withOffer
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import kotlinx.coroutines.delay
@@ -142,6 +150,7 @@ internal fun MainScreens(
                         enrollmentState = enrollmentState,
                         hasMicPermission = hasMicPermission,
                         onRequestMicPermission = onRequestMicPermission,
+                        haptics = haptics,
                     )
                 }
             }
@@ -195,6 +204,9 @@ internal class ThreadCache {
 }
 
 internal class ThreadInput(
+    /** What the turn that is shown is at, if there is one, and its newest step. */
+    val turn: WaveBar.State?,
+    val step: String?,
     val placeholder: String,
     val canSend: Boolean,
     /** What the button does with text. */
@@ -256,6 +268,7 @@ private fun DockedComposer(
     enrollmentState: EnrollmentState,
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
+    haptics: HapticsPlayer,
     modifier: Modifier = Modifier,
 ) {
     var draft by rememberSaveable(stateSaver = Draft.Saver) { mutableStateOf(Draft()) }
@@ -290,6 +303,16 @@ private fun DockedComposer(
         dock.problem = null
     }
 
+    val mascot = rememberMascotState()
+    val wave = remember { BarWave(mascot) }
+    var isWriting by remember { mutableStateOf(false) }
+    dock.thread?.let { thread ->
+        // The assistant may be open on top of this, with a wave of its own for the same turn.
+        val isInFront = LocalWindowInfo.current.isWindowFocused
+        val state = composerState(thread.turn, dictation.isListening, draft.text, isWriting)
+        Waves(wave, state, thread.step, if (isInFront) haptics else NoOpHapticsPlayer)
+    }
+
     val density = LocalDensity.current
     val background = MaterialTheme.colorScheme.background
     Box(
@@ -301,10 +324,12 @@ private fun DockedComposer(
                 drawRect(Brush.verticalGradient(listOf(Color.Transparent, background), endY = FADE.toPx()))
             }
             .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(start = 12.dp, end = 12.dp, top = FACE_ABOVE, bottom = 8.dp)
+            .onFocusChanged { isWriting = it.hasFocus },
     ) {
         val thread = dock.thread
         Composer(
+            wave = wave,
             text = draft.text,
             onTextChange = { draft = Draft(it, draft.isSpoken && it.isNotBlank()) },
             placeholder = hint?.takeIf { thread?.cancel == null } ?: thread?.placeholder ?: SharedCopy.shared.ask.placeholder,
@@ -347,6 +372,9 @@ private fun DockedComposer(
 }
 
 private val FADE = 44.dp
+
+/** As high as the face is above the bar, so that the thread ends above it. */
+private val FACE_ABOVE = 40.dp
 private const val ERROR_MS = 6_000L
 
 /** For a host that is never made anew. */

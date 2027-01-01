@@ -15,9 +15,9 @@
   `setGroupSummary(true)` or an `IMPORTANCE_MIN` channel.
 - Shared UI strings come from `assets/copy.json` (symlinked at
   `android/core/src/main/resources/copy.json`, loaded by `SharedCopy.kt` and shared by `:app` and
-  `:wear`) and thinking-wave motion from `assets/turn.json`
-  (`android/core/src/main/resources/turn.json`, with `face.json` next to it), and the colors of
-  code from `assets/code.json` (`CodeToken.kt`). The pictures of cards are links from `app/src/main/assets/scenes` into
-  `assets/scenes`; `nix/android.nix` puts the files in their place. Edit the files in `assets/` rather than
+  `:wear`), the motion of wave and face from `assets/turn.json` and `assets/face.json`
+  (`TurnLook.kt`; `WaveBar.kt` and `WaveDrawing.kt` draw with it in both apps), and the colors of
+  code from `assets/code.json` (`CodeToken.kt`). The pictures of cards are links from
+  `app/src/main/assets/scenes` into `assets/scenes`; `nix/android.nix` puts the files in their place. Edit the files in `assets/` rather than
   duplicating shared copy.
 - Device and emulator setup: `android/README.md`.

@@ -21,6 +21,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import io.github.m4r1vs.heycomputer.R
+import io.github.m4r1vs.heycomputer.ui.components.TurnLook
+import io.github.m4r1vs.heycomputer.ui.components.argb
 import io.github.m4r1vs.heycomputer.wear.PhoneThemeSyncPublisher
 
 val Reforma1969FontFamily =
@@ -41,13 +43,29 @@ val successColor: Color
         if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFF81C784) else Color(0xFF2E7D32)
 
 /**
- * The color of what waits for a person, and nothing else. It is a name of its own, so that it can get a value of its
- * own: today that is Material's `tertiary`.
+ * The color of what waits for the user, and nothing else. It is violet on every wallpaper, so it is not one of the roles.
+ * `needsYou` stands on any surface, `needsYouContainer` is a card, and `needsYouMark` stands out on that card.
  */
-val ColorScheme.needsYou: Color get() = tertiary
-val ColorScheme.onNeedsYou: Color get() = onTertiary
-val ColorScheme.needsYouContainer: Color get() = tertiaryContainer
-val ColorScheme.onNeedsYouContainer: Color get() = onTertiaryContainer
+val ColorScheme.needsYou: Color get() = violet.sign
+val ColorScheme.onNeedsYou: Color get() = violet.signInk
+val ColorScheme.needsYouContainer: Color get() = violet.fill
+val ColorScheme.onNeedsYouContainer: Color get() = violet.ink
+val ColorScheme.needsYouMark: Color get() = violet.mark
+val ColorScheme.onNeedsYouMark: Color get() = violet.markInk
+
+private val ColorScheme.violet: Violet get() = if (surface.luminance() < 0.5f) DarkViolet else LightViolet
+
+private class Violet(look: TurnLook.Violet) {
+    val fill = Color(argb(look.fill))
+    val ink = Color(argb(look.ink))
+    val mark = Color(argb(look.mark))
+    val markInk = Color(argb(look.markInk))
+    val sign = Color(argb(look.sign))
+    val signInk = Color(argb(look.signInk))
+}
+
+private val LightViolet = Violet(TurnLook.shared.needsYou.light)
+private val DarkViolet = Violet(TurnLook.shared.needsYou.dark)
 
 @Composable
 fun HeyComputerTheme(

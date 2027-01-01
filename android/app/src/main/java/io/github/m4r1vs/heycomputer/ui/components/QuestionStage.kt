@@ -3,9 +3,6 @@ package io.github.m4r1vs.heycomputer.ui.components
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.FiniteAnimationSpec
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -58,8 +55,8 @@ internal class QuestionCard(val question: PendingQuestion, isThere: Boolean = fa
 }
 
 /**
- * One body that is either the shape on the thinking wave or the card of a question. [QuestionPlan] says
- * what it does; here is how. The springs only ever get new targets and are never cancelled, so each step
+ * The card of a question as it opens, takes an answer and closes. [QuestionPlan] says what it does; here is how. The
+ * springs only ever get new targets and are never cancelled, so each step
  * can cut into the one before and takes over its speed.
  *
  * A question that is there from the start has its card at once: it was not asked just now.
@@ -71,23 +68,8 @@ internal class QuestionStage(
     /** Of an answer that failed while this was not on the screen. */
     problem: String? = null,
 ) {
-    /** 1 while the wave runs, 0 while it rests: how fast it goes and how high it is. */
-    val pace: Sprung = Animatable(if (question == null) 1f else 0f)
-    val swell: Sprung = Animatable(if (question == null) 1f else 0f)
-
-    /** 0 for the shape, 1 for the card. */
-    val width: Sprung = Animatable(if (question == null) 0f else 1f)
+    /** How far it is open. */
     val height: Sprung = Animatable(if (question == null) 0f else 1f)
-    val tint: Sprung = Animatable(if (question == null) 0f else 1f)
-    val hop: Sprung = Animatable(0f)
-
-    /** Drops that something threw up, from 0 to 1, and where across the wave. */
-    val spray: Sprung = Animatable(1f)
-    var sprayAt = 0f
-        private set
-
-    /** Where the shape is across the wave, for the next one. */
-    var shapeAt = 0f
 
     /** From the height of the card before to that of the next one, which takes its place. */
     val swap: Sprung = Animatable(1f)
@@ -142,7 +124,6 @@ internal class QuestionStage(
         inOrder {
             // It may be answered before all of it is there.
             card.arrive()
-            width.to(1f, motion.defaultSpatialSpec())
             height.to(1f, motion.defaultSpatialSpec())
             card.take.to(1f, motion.defaultSpatialSpec())
             // Mostly it is taken before that, and the line bends at once.
@@ -151,24 +132,6 @@ internal class QuestionStage(
         }
         watch()
         return true
-    }
-
-    /** As the wave does at each new step of the turn. */
-    fun hop() {
-        if (card != null) return
-        scope.launch { hop.animateTo(0f, spring(Look.jump.damping, Look.jump.stiffness), Look.jump.velocity) }
-    }
-
-    /** The shape falls into the water, goes under and comes up again. */
-    fun splash() {
-        if (card != null) return
-        sprayAt = shapeAt
-        scope.launch {
-            spray.snapTo(0f)
-            spray.animateTo(1f, tween(SPRAY_MS, easing = LinearEasing))
-        }
-        scope.launch { hop.animateTo(0f, spring(0.28f, 260f), -Look.jump.velocity) }
-        scope.launch { swell.animateTo(1f, spring(0.22f, 90f), SPLASH) }
     }
 
     /** The host says that it is sending, or takes the question away, a moment after it got the answer. */
@@ -183,8 +146,6 @@ internal class QuestionStage(
 
     private fun ask() = inOrder {
         val question = plan.shown ?: return@inOrder
-        pace.to(0f, motion.defaultEffectsSpec())
-        swell.to(0f, motion.defaultSpatialSpec())
         val new = QuestionCard(question)
         val old = card
         if (old == null) {
@@ -199,12 +160,10 @@ internal class QuestionStage(
             card = new
             swap.to(1f, motion.defaultSpatialSpec())
         }
-        tint.to(1f, motion.defaultEffectsSpec())
         // The one large move of a turn: at the default speed it is over before the eye has followed it.
-        width.to(1f, motion.slowSpatialSpec())
         height.to(1f, motion.slowSpatialSpec())
         // Its edge is then past the first letter.
-        snapshotFlow { minOf(width.value, height.value) }.first { it > 0.84f }
+        snapshotFlow { height.value }.first { it > 0.84f }
         new.headline.arrive()
         pause(STAGGER_MS)
         new.actions.arrive()
@@ -213,7 +172,6 @@ internal class QuestionStage(
     private fun confirm() = inOrder {
         val card = card ?: return@inOrder
         card.arrive()
-        width.to(1f, motion.defaultSpatialSpec())
         height.to(1f, motion.defaultSpatialSpec())
         card.take.to(1f, motion.defaultSpatialSpec())
         if (card.wait.value == 0f) pause(CHECK_MS)
@@ -249,15 +207,9 @@ internal class QuestionStage(
             // The edge of the card would else cut through text that can still be read.
             snapshotFlow { card.actions.alpha.value }.first { it < 0.3f }
         }
-        width.to(0f, motion.defaultSpatialSpec())
         height.to(0f, motion.defaultSpatialSpec())
-        snapshotFlow { height.value }.first { it < 0.5f }
-        tint.to(0f, motion.slowEffectsSpec())
-        snapshotFlow { height.value }.first { it < 0.08f }
-        pace.to(1f, motion.slowSpatialSpec())
-        swell.to(1f, motion.slowSpatialSpec())
+        snapshotFlow { height.value }.first { it < 0.02f }
         this@QuestionStage.card = null
-        hop()
     }
 
     private fun QuestionCard.arrive() {
@@ -292,8 +244,8 @@ internal class QuestionStage(
     }
 
     private companion object {
-        /** Until the water is nearly flat. */
-        const val REST_MS = 150L
+        /** Until the face has come out of the water. */
+        const val REST_MS = 300L
         const val STAGGER_MS = 50L
         const val WAIT_MS = 200L
         const val CHECK_MS = 90L
@@ -302,11 +254,5 @@ internal class QuestionStage(
         /** When the next question is there already. */
         const val CONFIRM_SHORT_MS = 280L
         const val GRACE_MS = 150L
-        const val SPRAY_MS = 520
-
-        /** How fast the waves get higher. */
-        const val SPLASH = 11f
     }
 }
-
-private val Look get() = TurnLook.shared.wave

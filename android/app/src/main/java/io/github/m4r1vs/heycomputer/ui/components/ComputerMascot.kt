@@ -6,7 +6,6 @@ import androidx.compose.animation.core.AnimationVector
 import androidx.compose.animation.core.TwoWayConverter
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -32,12 +31,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.isSpecified
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.util.lerp
@@ -67,34 +63,24 @@ internal suspend fun pause(millis: Long) {
     withFrameNanos { }
 }
 
-/** What the eyes do while nothing asks for their attention. */
-internal enum class Pastime {
-    NONE,
-
-    /** A glance here and there, and more often than elsewhere down to the input bar. */
-    GLANCE_AROUND,
-
-    /** Line by line, as if a list was read again, and then up: really nothing. */
-    READ_AGAIN,
-}
-
 /**
  * What Computer notices, and how it takes it. A finger on it comes first, then its own reaction, a finger
- * anywhere else, [attention], and only then its [pastime]. All positions are in the root.
+ * anywhere else, [attention], and only then does it look around. All positions are in the root.
  */
 @Stable
-internal class MascotState(
-    private val scope: CoroutineScope,
-    /** How much the eyes turn to the side for something far below, where its place would hardly show. */
-    private val sideways: Float = 1f,
-) {
+internal class MascotState(private val scope: CoroutineScope) {
     /** Where it is. */
     var bounds by mutableStateOf<() -> Rect>({ Rect.Zero })
 
     /** What it is about, when nothing happens to it. */
     var mood by mutableStateOf(Mood.CALM)
     var attention by mutableStateOf<(() -> Offset?)?>(null)
-    var pastime by mutableStateOf(Pastime.NONE)
+
+    /** A direction that it looks in without anything to be seen there, in units of its size. */
+    var heading by mutableStateOf<Offset?>(null)
+
+    /** With nothing better to do. */
+    var looksAround by mutableStateOf(false)
 
     /** How loud it is, from 0 to 1, for [Mood.LISTENING]. */
     var level by mutableStateOf<() -> Float>({ 0f })
@@ -103,7 +89,6 @@ internal class MascotState(
     var finger by mutableStateOf<Offset?>(null)
         private set
     private var isPressed by mutableStateOf(false)
-    private var isBumped by mutableStateOf(false)
     private var reaction by mutableStateOf<Beat?>(null)
     private var glance by mutableStateOf(Offset.Zero)
 
@@ -130,15 +115,14 @@ internal class MascotState(
     /** Where it was touched last, in units of its size. */
     var pressPoint by mutableStateOf(Offset.Zero)
         private set
-    val press: Float get() = if (isPressed || isBumped) 1f else 0f
+    val press: Float get() = if (isPressed) 1f else 0f
 
     private val patience = Patience()
     private var reacting: Job? = null
-    private var bumping: Job? = null
     private var forgetting: Job? = null
 
     val face: Mood get() = if (isPressed) Mood.BRACED else reaction?.mood ?: mood
-    val loudness: Float get() = if (face == Mood.LISTENING) level().coerceIn(0f, 1f) else 0f
+    val loudness: Float get() = if (face.look.voice > 0f) level().coerceIn(0f, 1f) else 0f
     val gaze: Gaze
         get() {
             val touched = finger
@@ -148,8 +132,8 @@ internal class MascotState(
                 return Gaze(point, near = (1.7f - 2f * point.getDistance()).coerceIn(0f, 1f))
             }
             if (reacts != null) return reacts.gaze
-            val noticed = attention?.invoke() ?: return Gaze(glance)
-            return Gaze(inUnits(noticed).let { Offset(it.x * sideways, it.y) })
+            val noticed = attention?.invoke() ?: return Gaze(heading ?: glance)
+            return Gaze(inUnits(noticed))
         }
 
     private fun inUnits(position: Offset): Offset {
@@ -192,11 +176,11 @@ internal class MascotState(
         isResting = false
     }
 
-    /** Lets it rest when nothing happened for [REST_AFTER_MS]. */
+    /** Lets it rest when nothing happened for [Life.restAfterMs]. */
     suspend fun restWhenQuiet() {
         snapshotFlow { listOf(news, face, finger) }.collectLatest {
             isResting = false
-            delay(REST_AFTER_MS)
+            delay(Life.restAfterMs)
             isResting = true
         }
     }
@@ -204,26 +188,11 @@ internal class MascotState(
     /** The next shape, along with a beat of something else. */
     fun beat() = changeShape(LivelyShapes)
 
-    fun greet() = react(Reactions.Greeting)
-
     /** Something worked out. */
     fun cheer(beats: List<Beat> = Reactions.Cheer) {
         pops++
         changeShape(HappyShapes)
         react(beats)
-    }
-
-    /** Pushed from below, where the input bar is. Unlike a poke it is no offence, however often it happens. */
-    fun nudge(beats: List<Beat> = Reactions.Nudged) {
-        pressPoint = Offset(0f, TOUCH_RADIUS)
-        changeShape(PokedShapes)
-        react(beats)
-        bumping?.cancel()
-        isBumped = true
-        bumping = scope.launch {
-            delay(BUMP_MS)
-            isBumped = false
-        }
     }
 
     fun react(beats: List<Beat>) {
@@ -244,53 +213,24 @@ internal class MascotState(
 
     suspend fun drift() {
         while (true) {
-            pause(DRIFT_MS)
+            pause(Life.shapeMs)
             if (!isResting && reaction == null && !isPressed) changeShape(CalmShapes, isUrgent = false)
         }
     }
 
     suspend fun passTime() {
         glance = Offset.Zero
-        when (pastime) {
-            Pastime.NONE -> Unit
-
-            Pastime.GLANCE_AROUND -> while (true) {
-                pause(Random.nextLong(1_500, 3_400) * if (isResting) RARELY else 1)
-                glance = Glances.random()
-                pause(Random.nextLong(700, 1_300))
-                glance = Offset.Zero
-            }
-
-            Pastime.READ_AGAIN -> while (true) {
-                for (line in 0..1) {
-                    for (word in -3..3 step 2) {
-                        glance = Offset(word * 0.3f, 0.05f + line * 0.4f)
-                        pause(260)
-                    }
-                }
-                glance = Offset.Zero
-                pause(if (isResting) RARE_LOOK_MS else 1_100L)
-            }
+        while (looksAround) {
+            pause(Life.glanceWaitMs.random() * if (isResting) RARELY else 1)
+            glance = Life.glances.random().toOffset()
+            pause(Life.glanceHoldMs.random())
+            glance = Offset.Zero
         }
     }
 
     private companion object {
-        val Glances = listOf(
-            Offset(-0.8f, -0.1f),
-            Offset(0.8f, -0.15f),
-            Offset(0.45f, -0.6f),
-            Offset(-0.2f, 1.2f),
-            Offset(0.25f, 1.2f),
-        )
-
         /** Of its size. */
         const val TOUCH_RADIUS = 0.5f
-
-        const val DRIFT_MS = 5_200L
-        const val BUMP_MS = 130L
-
-        /** Long enough for one change of the shape. */
-        const val REST_AFTER_MS = 6_000L
 
         /** So many times longer than usual it waits for its next glance while it rests. */
         const val RARELY = 4
@@ -298,9 +238,9 @@ internal class MascotState(
 }
 
 @Composable
-internal fun rememberMascotState(sideways: Float = 1f): MascotState {
+internal fun rememberMascotState(): MascotState {
     val scope = rememberCoroutineScope()
-    return remember { MascotState(scope, sideways) }
+    return remember { MascotState(scope) }
 }
 
 /**
@@ -322,31 +262,6 @@ internal fun Modifier.watchedBy(mascot: MascotState, canPoke: Boolean = true): M
     }
 
 /**
- * While someone writes, it follows the [caret], and now and then looks up to see whether they are done. A
- * [text] that is there from the start is no news.
- */
-@Composable
-internal fun MascotReadsAlong(mascot: MascotState, text: String, isWriting: Boolean, caret: () -> Offset?) {
-    val known = remember(mascot) { text }
-    LaunchedEffect(mascot, text, isWriting) {
-        mascot.wake()
-        mascot.attention = null
-        if (!isWriting && (text.isBlank() || text == known)) return@LaunchedEffect
-        mascot.attention = caret
-        delay(2_400)
-        mascot.attention = null
-        // Without animations, it only looks at what happens.
-        if (currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
-        while (isWriting) {
-            pause(if (mascot.isResting) RARE_LOOK_MS else 1_600L)
-            mascot.attention = caret
-            pause(1_800)
-            mascot.attention = null
-        }
-    }
-}
-
-/**
  * The eyes of the app's icon with a will of their own. This only draws them: whoever shows it tells [state]
  * about touches. It rests unless it [isAwake], for a place that something else may cover.
  */
@@ -356,9 +271,6 @@ internal fun ComputerMascot(
     state: MascotState,
     modifier: Modifier = Modifier,
     isAwake: Boolean = true,
-    /** Another color, by how much of it. */
-    tint: Color = Color.Unspecified,
-    tinted: () -> Float = { 0f },
 ) {
     val motion = MaterialTheme.motionScheme
     // The look goes ahead and the brows come late. In between, the whole face leans after the look.
@@ -367,13 +279,14 @@ internal fun ComputerMascot(
     val lean = follow(Offset.VectorConverter, motion.slowSpatialSpec()) { state.gaze.point }
     val near = follow(Float.VectorConverter, motion.defaultEffectsSpec()) { state.gaze.near }
 
-    val liftLeft = follow(Float.VectorConverter, motion.defaultSpatialSpec()) { state.face.liftLeft }
-    val liftRight = follow(Float.VectorConverter, motion.defaultSpatialSpec()) { state.face.liftRight }
-    val frown = follow(Float.VectorConverter, motion.defaultSpatialSpec()) { state.face.frown }
-    val open = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.face.open }
-    val tilt = follow(Float.VectorConverter, motion.slowSpatialSpec()) { state.face.tilt }
+    val liftLeft = follow(Float.VectorConverter, motion.defaultSpatialSpec()) { state.face.look.lifts[0] }
+    val liftRight = follow(Float.VectorConverter, motion.defaultSpatialSpec()) { state.face.look.lifts[1] }
+    val frown = follow(Float.VectorConverter, motion.defaultSpatialSpec()) { state.face.look.frown }
+    val open = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.face.look.open }
+    val tilt = follow(Float.VectorConverter, motion.slowSpatialSpec()) { state.face.look.tilt }
     val press = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.press }
     val loudness = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.loudness }
+    val voice = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.loudness * state.face.look.voice }
 
     val pop = remember { Animatable(0f) }
     val known = remember { state.pops }
@@ -387,7 +300,7 @@ internal fun ComputerMascot(
         val next = BodyMorph(from = body.now(), to = outline(state.shape))
         body = next
         // On its own it changes too slowly for anyone to be drawn away by it, which no spring of the scheme does.
-        next.progress.animateTo(1f, if (state.isShapeUrgent) motion.defaultSpatialSpec() else spring(0.8f, 14f))
+        next.progress.animateTo(1f, if (state.isShapeUrgent) motion.defaultSpatialSpec() else springOf(FaceLook.shared.springs.drift))
     }
 
     val blink = remember { Animatable(1f) }
@@ -398,21 +311,19 @@ internal fun ComputerMascot(
         if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         launch { state.drift() }
         while (true) {
-            pause(Random.nextLong(2_600, 4_800))
-            repeat(if (Random.nextInt(5) == 0) 2 else 1) {
-                blink.animateTo(0.06f, tween(80))
-                blink.animateTo(1f, tween(150))
-            }
+            pause(Life.blinkEveryMs.random())
+            repeat(if (Random.nextInt(5) == 0) 2 else 1) { blink.blink() }
         }
     }
     LaunchedEffect(state) { state.restWhenQuiet() }
-    LaunchedEffect(state, state.pastime, isAwake) {
+    LaunchedEffect(state, state.looksAround, isAwake) {
         if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         state.passTime()
     }
 
     val turned = rememberTurn(isTurning = isAwake && !state.isResting)
     val color = MaterialTheme.colorScheme.computerBody
+    val ink = MaterialTheme.colorScheme.computerEyes
     val path = remember { Path() }
     val browPaths = remember { browPaths() }
 
@@ -437,7 +348,7 @@ internal fun ComputerMascot(
             val dent = 0.09f * press.value * (state.pressPoint.getDistance() * 2f).coerceIn(0f, 1f)
             rotate(spin) {
                 body.toPath(path, center, unit, dent, (pushedDegrees - spin) / DEGREES)
-                drawPath(path, if (tint.isSpecified) lerp(color, tint, tinted().coerceIn(0f, 1f)) else color)
+                drawPath(path, color)
             }
         }
 
@@ -447,23 +358,24 @@ internal fun ComputerMascot(
             scale(scale, scale)
             translate(faceLean.x * unit, faceLean.y * unit - pop.value * 0.03f * unit)
             rotate(tilt.value + leaning.x * 3.5f)
-            val glyph = unit * EYES_WIDTH / Glyph.width
+            val glyph = unit * Glyph.part / Glyph.width
             translate(center.x, center.y)
             scale(glyph, glyph, Offset.Zero)
-            translate(-Glyph.center.x, -Glyph.center.y)
+            translate(-GlyphMiddle.x, -GlyphMiddle.y)
         }) {
             val nearness = near.value.coerceIn(0f, 1f)
             for (eye in 0..1) {
                 // From the middle of the face for what is far away, so that the eyes are parallel; from the eye
                 // itself for a finger right in front of it.
-                val from = (EyeCenters[eye] - Glyph.center) * (EYES_WIDTH / Glyph.width * nearness)
+                val from = (EyeCenters[eye] - GlyphMiddle) * (Glyph.part / Glyph.width * nearness)
                 drawEye(
                     eye = eye,
                     brow = browPaths[eye],
+                    ink = ink,
                     pupil = look(pupils.value - from, lerp(0.45f, 0.16f, nearness)),
                     brows = look(brows.value),
                     open = (open.value * blink.value).coerceIn(0.05f, 1.1f),
-                    lift = (if (eye == 0) liftLeft.value else liftRight.value) + 60f * loudness.value,
+                    lift = (if (eye == 0) liftLeft.value else liftRight.value) + voice.value,
                     frown = frown.value,
                     lid = state.eyes.value,
                 )
@@ -487,7 +399,7 @@ private fun rememberTurn(isTurning: Boolean): FloatState {
                 last = now
                 val wanted = if (isTurning) 1f else 0f
                 speed.floatValue += (wanted - speed.floatValue) * (1f - exp(-passed / TURN_EASE_MS))
-                turned.floatValue = (turned.floatValue + speed.floatValue * passed / TURN_MS) % 1f
+                turned.floatValue = (turned.floatValue + speed.floatValue * passed / Life.turnMs) % 1f
             }
         }
     }
@@ -607,8 +519,5 @@ private const val STEPS = 240
 private const val TURN = (2 * PI).toFloat()
 private const val STEP = TURN / STEPS
 private const val DEGREES = (180 / PI).toFloat()
-/** How long it is between two looks at the same thing while it rests. */
-private const val RARE_LOOK_MS = 14_000L
-private const val TURN_MS = 40_000f
 private const val TURN_EASE_MS = 350f
 private const val MEAN_RADIUS = 0.46f
