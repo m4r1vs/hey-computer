@@ -62,11 +62,6 @@
         thought_level = "low";
         mcp_servers = [];
       };
-      profiles.carbon = {
-        model = "gemini-4-carbon";
-        thought_level = "high";
-        thinking_label = "Diving deep into this rabbit hole...";
-      };
       routing = {
         enabled = true;
         fast_profile = "lean";
@@ -814,14 +809,15 @@
   assert lib.assertMsg (!(builtins.tryEval withGoogleWorkspaceMissingPkg.programs.hey-computer.settings).success)
   "googleWorkspace.enable without a package fails the module assertion";
   assert lib.assertMsg (
-    (settingsOf full).profiles.carbon
+    (settingsOf full).profiles.deep
     == {
-      model = "gemini-4-carbon";
+      model = "gemini-4-neon";
       thought_level = "high";
-      thinking_label = "Diving deep into this rabbit hole...";
+      mcp_servers = ["demo"];
+      thinking_label = "Pondering Hard…";
     }
   )
-  "profiles.carbon forwards model, thought_level, and thinking_label";
+  "profiles.<name> forwards model, thought_level, mcp_servers, and thinking_label";
   assert lib.assertMsg (!((settingsOf full) ? threads))
   "unset threads.* options keep settings free of [threads]";
   assert lib.assertMsg (

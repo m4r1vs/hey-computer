@@ -208,7 +208,6 @@ final class ConversationReducerTests: XCTestCase {
         let copy = SharedCopy.shared
         XCTAssertEqual(StepLabel.thinking.text(), copy.turn.thinking)
         XCTAssertEqual(StepLabel.thinking.text(profile: "Deep"), copy.thinking.deep)
-        XCTAssertEqual(StepLabel.thinking.text(profile: "carbon"), copy.thinking.carbon)
         XCTAssertEqual(StepLabel.thinking.text(profile: "Deep", thinkingLabels: ["deep": "Digging…"]), "Digging…")
         XCTAssertEqual(StepLabel.thinking.text(profile: "fast", thinkingLabels: ["fast": " "]), copy.turn.thinking)
         XCTAssertEqual(StepLabel.step("Reading").text(profile: "deep"), "Reading")

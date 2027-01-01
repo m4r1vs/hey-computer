@@ -225,8 +225,7 @@ final class BridgeModelsTests: XCTestCase {
         let bootJSON = #"""
         {
           "profileThinkingLabels": {
-            "deep": "Pondering Hard…",
-            "carbon": "Diving deep into this rabbit hole..."
+            "deep": "Pondering Hard…"
           },
           "remarkableAvailable": true,
           "remarkableDir": "/Reading/Morning Brief",

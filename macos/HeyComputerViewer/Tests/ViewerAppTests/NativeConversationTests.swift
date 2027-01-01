@@ -369,8 +369,8 @@ final class NativeConversationTests: XCTestCase {
         try await until("the page is empty") { self.turns.isEmpty }
         await state.selectTurn(turn)
         try await until("it is over") { self.turns.last?.turn.markdown == "First. " + Self.writing + "Second." && self.turns.last?.stream == nil && !self.state.isStreaming }
-        // A thread has no cancelled turns, unless it is opened with one.
-        XCTAssertEqual(turns.count, count + 1)
+        // The one that was stopped stays in the conversation.
+        XCTAssertEqual(turns.count, count + 2)
     }
 
     func testTheDaemonStartsAgainInTheMiddle() async throws {
@@ -499,9 +499,9 @@ final class NativeConversationTests: XCTestCase {
             self.turns.last?.turn.prompt == "and then" && self.turns.allSatisfy { $0.stream == nil && $0.queued.isEmpty }
                 && !self.state.isStreaming && self.model.state.need == nil
         }
-        // The store leaves out the one that was interrupted.
-        XCTAssertEqual(turns.map(\.turn.prompt), ["my morning brief", "and then", "take your time", "and then"])
-        XCTAssertTrue(turns[2].turn.markdown.hasSuffix("Second."))
+        // The one that was interrupted stays in the conversation.
+        XCTAssertEqual(turns.map(\.turn.prompt), ["my morning brief", "and then", "never end", "take your time", "and then"])
+        XCTAssertTrue(turns[3].turn.markdown.hasSuffix("Second."))
         XCTAssertEqual(turns.first?.turn.turnId, first)
     }
 

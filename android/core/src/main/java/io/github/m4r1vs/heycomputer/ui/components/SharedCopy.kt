@@ -49,7 +49,6 @@ data class SharedCopy(
     @Serializable
     data class Thinking(
         val deep: String,
-        val carbon: String,
     )
 
     @Serializable

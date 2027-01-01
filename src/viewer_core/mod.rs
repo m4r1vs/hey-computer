@@ -524,7 +524,7 @@ pub fn safe_join_asset(base: &Path, rel: &str) -> Option<PathBuf> {
 
 pub fn build_available_profiles(config: &Config) -> Vec<String> {
     let mut out = Vec::new();
-    for preferred in ["fast", "deep", "carbon"] {
+    for preferred in ["fast", "deep"] {
         if config.profiles.contains_key(preferred) && !preferred.starts_with("notify-") {
             out.push(preferred.to_string());
         }
@@ -550,9 +550,6 @@ pub fn build_profile_thinking_labels(config: &Config) -> BTreeMap<String, String
         }
     }
     let thinking = &crate::copy::shared().thinking;
-    labels
-        .entry("carbon".to_string())
-        .or_insert_with(|| thinking.carbon.clone());
     labels
         .entry("deep".to_string())
         .or_insert_with(|| thinking.deep.clone());
@@ -675,10 +672,6 @@ mod tests {
         assert_eq!(
             labels.get("deep").map(String::as_str),
             Some("Pondering hard…")
-        );
-        assert_eq!(
-            labels.get("carbon").map(String::as_str),
-            Some("Diving deep into this rabbit hole…")
         );
         assert_eq!(format_window_title(""), "Hey Computer");
         assert_eq!(format_window_title("Hey Computer"), "Hey Computer");

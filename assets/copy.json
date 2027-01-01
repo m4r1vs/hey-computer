@@ -32,8 +32,7 @@
     "onlyThisDevice": "No connection, so only this device was searched"
   },
   "thinking": {
-    "deep": "Pondering hard…",
-    "carbon": "Diving deep into this rabbit hole…"
+    "deep": "Pondering hard…"
   },
   "turn": {
     "thinking": "Thinking…",
