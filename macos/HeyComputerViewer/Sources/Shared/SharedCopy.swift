@@ -95,6 +95,17 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let answerNotSent: String
     }
 
+    /// What is missing for speaking to Computer.
+    public struct Voice: Decodable, Equatable, Sendable {
+        public let keyTitle: String
+        public let key: String
+        public let microphoneTitle: String
+        public let microphone: String
+        public let openSettings: String
+        public let notNow: String
+        public let failed: String
+    }
+
     /// What a button, a menu or a key does, by the same word everywhere.
     public struct Action: Decodable, Equatable, Sendable {
         public let copy: String
@@ -189,6 +200,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public let thinking: Thinking
     public let turn: Turn
     public let composer: Composer
+    public let voice: Voice
     public let action: Action
     public let time: Time
     public let fail: Fail
@@ -289,6 +301,15 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             notRemoved: "Could not remove the follow-up",
             notStopped: "Could not stop it",
             answerNotSent: "Could not send the answer"
+        ),
+        voice: Voice(
+            keyTitle: "Hold left Command and A to speak",
+            key: "macOS has to allow Hey Computer to see this key while you use other apps. Turn on Hey Computer in the list that opens.",
+            microphoneTitle: "Computer cannot hear you",
+            microphone: "macOS does not let Hey Computer use the microphone. Turn on Hey Computer in the list that opens.",
+            openSettings: "Open Settings",
+            notNow: "Not now",
+            failed: "Could not listen. Please try again."
         ),
         action: Action(
             copy: "Copy",
