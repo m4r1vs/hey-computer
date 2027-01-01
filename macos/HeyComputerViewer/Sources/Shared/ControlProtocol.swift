@@ -342,8 +342,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
                 req.turnId = parsed
             }
             req.schedule = queryValue("schedule")
-            req.history = queryBool("history", "projects", "schedules", "memory", "new_thread", "newThread", "new")
-                || queryValue("project", "slug") != nil
+            req.history = queryBool("history")
             req.recall = queryValue("recall", "q", "query")
             req.resume = queryBool("resume")
             req.focusComposer = queryBool("focus_composer", "focusComposer")
@@ -365,7 +364,7 @@ public struct OpenRequest: Codable, Equatable, Sendable {
                 req.recall = queryValue("q", "query", "recall")
             }
 
-        case "schedule", "schedules":
+        case "schedule":
             if let target = pathParts.first, !target.isEmpty {
                 req.schedule = target
             } else if let target = queryValue("name", "target", "schedule") {
@@ -373,11 +372,6 @@ public struct OpenRequest: Codable, Equatable, Sendable {
             } else {
                 req.history = true
             }
-
-        // These had pages of their own. The prompt, which begins a conversation, is not for a link: it is
-        // over other apps.
-        case "project", "projects", "memory", "new":
-            req.history = true
 
         case "resume":
             req.resume = true
@@ -685,13 +679,7 @@ public enum ViewerCLIArgs {
                     case .failure(let err): return .failure(err)
                     case .success(let val): req.schedule = val
                     }
-                // `hey-computer view` still has them, for the programs that call it. The pages are gone.
-                case "--project":
-                    switch consumeValue(flag: flag, inlineValue: inlineValue) {
-                    case .failure(let err): return .failure(err)
-                    case .success: req.history = true
-                    }
-                case "--history", "--projects", "--schedules", "--memory":
+                case "--history":
                     req.history = true
                 case "--recall":
                     switch consumeValue(flag: flag, inlineValue: inlineValue) {
@@ -710,7 +698,7 @@ public enum ViewerCLIArgs {
                     req.dropCap = true
                 case "--background":
                     req.background = true
-                case "--ask", "--new":
+                case "--ask":
                     req.ask = true
                 case "--switcher":
                     req.switcher = true
