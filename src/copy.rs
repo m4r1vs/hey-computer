@@ -334,7 +334,6 @@ pub struct MenuRowCopy {
     pub copy_id: String,
     pub reply: String,
     pub ask: String,
-    pub cancel: String,
     pub stop: String,
 }
 

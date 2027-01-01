@@ -159,7 +159,7 @@ impl History {
                 Action::new("open", &words.open),
                 Action::new("reply", &words.reply).key("alt+r"),
                 Action::new("copy-prompt", &words.copy).key("alt+c"),
-                Action::new("cancel", &words.cancel)
+                Action::new("cancel", &words.stop)
                     .key("alt+x")
                     .confirm(&copy::shared().menus.history.cancel_confirm),
                 Action::new("more", &words.more).key("alt+m"),
@@ -216,7 +216,12 @@ impl History {
             ],
             ..Row::new(talk.conversation().to_string(), trunc(&talk.title(), 52))
         }
-        .hint(ago(item.created_at_ms, now_ms))
+        // It is not in the order of its time, so the row says why it is up there
+        .hint(if item.unseen {
+            all.list.unseen.clone()
+        } else {
+            ago(item.created_at_ms, now_ms)
+        })
     }
 
     fn find(&self, row: &str) -> Option<Talk<'_>> {
@@ -520,13 +525,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_ones_come_first_with_what_they_do() {
+    async fn active_ones_come_first_and_then_what_nobody_has_opened() {
         let bench = Bench::new("history-rows");
         let daemon = FakeDaemon::start(&bench);
         let (mut window, _tools) = opened(&bench, &daemon).await;
         let page = &window.page;
         assert!(!page.view.busy);
-        assert_eq!(page.ids(), ["41", "44", "45", "38", "37", "36"]);
+        assert_eq!(page.ids(), ["41", "44", "45", "36", "38", "37"]);
         let shown: Vec<_> = page
             .rows
             .iter()
@@ -560,6 +565,13 @@ mod tests {
                 ),
                 ("Name five herbs", "", "Queued", "schedule", none),
                 (
+                    "Good morning",
+                    "2 widgets",
+                    "Not seen yet",
+                    "morning-digest",
+                    none
+                ),
+                (
                     "Bread without yeast",
                     "2 turns · Rye needs more water.",
                     "1h ago",
@@ -571,13 +583,6 @@ mod tests {
                     "Could not answer",
                     "Yesterday",
                     "failed",
-                    none
-                ),
-                (
-                    "Good morning",
-                    "2 widgets",
-                    "Yesterday",
-                    "morning-digest",
                     none
                 ),
             ]
@@ -597,6 +602,7 @@ mod tests {
             keys(page.row("41")),
             "enter:open alt+r:reply alt+c:copy-prompt alt+x:cancel alt+m:more alt+i:copy-id"
         );
+        assert_eq!(action(page.row("41"), "cancel").label, "Stop");
         assert_eq!(
             keys(page.row("38")),
             "enter:open alt+r:reply alt+c:copy-answer alt+m:more alt+i:copy-id"
