@@ -16,6 +16,7 @@ import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.EnrollRequest
 import io.github.m4r1vs.heycomputer.wire.FailReason
+import io.github.m4r1vs.heycomputer.wire.InboxMessage
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.OriginContext
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -69,6 +70,8 @@ data class ActiveTurnSnapshot(
     val startedAtMs: Long = System.currentTimeMillis(),
     /** The card whose control has started this turn. The [promptText] then is only the name of that. */
     val startedBy: CardKey? = null,
+    /** Follow-ups from any device that wait for its end, the oldest first. */
+    val waiting: List<InboxMessage> = emptyList(),
 ) {
     /**
      * Whether something of it can still be seen or answered live. A view that broke off keeps its question, but
@@ -163,7 +166,7 @@ interface HeyComputerBackend {
         query: String? = null,
     ): Result<Reply.HistoryFeed>
 
-    /** The newest [limit] completed turns, of those older than the turn [before] if it is given. */
+    /** The newest [limit] turns that are over, of those older than the turn [before] if it is given. */
     suspend fun fetchConversation(
         conversationId: Long,
         before: Long? = null,
@@ -480,6 +483,8 @@ class HeyComputerRepository(
             promptText = "",
             isStreaming = true,
             startedAtMs = nowMs(),
+            // They stay on the screen until the server has told which of them runs now.
+            waiting = _activeTurn.value?.takeIf { it.conversationId == conversationId }?.waiting.orEmpty(),
         )
 
         activeTurnJob = applicationScope.launch {
@@ -536,6 +541,7 @@ class HeyComputerRepository(
                         isStreaming = true,
                         isCompleted = false,
                         startedAtMs = before?.startedAtMs ?: nowMs(),
+                        waiting = reply.queuedMessages,
                     )
                     // Not here: the replies of the turn would wait for it.
                     if (before == null) applicationScope.launch { showRequest(reply) }
@@ -1119,6 +1125,12 @@ class HeyComputerRepository(
                     isStreaming = false,
                     failReason = FailReason.CANCELLED,
                 )
+
+                is Reply.InboxQueued -> current.copy(
+                    waiting = current.waiting.filter { it.turnId != reply.message.turnId } + reply.message,
+                )
+
+                is Reply.InboxRemoved -> current.copy(waiting = current.waiting.filter { it.turnId != reply.turnId })
 
                 // A refused request: no other reply follows.
                 is Reply.Error -> current.copy(
