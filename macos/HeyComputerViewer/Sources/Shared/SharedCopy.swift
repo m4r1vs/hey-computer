@@ -60,11 +60,9 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let noMatchesHint: String
         public let running: String
         public let queued: String
-        public let moreQueued: String
         public let unseen: String
         public let needsInput: String
         public let needInput: String
-        public let oneTurn: String
         public let turns: String
         public let open: String
         public let notLoaded: String
@@ -217,7 +215,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let changesChipOne: String
         public let changesChipMany: String
         public let changesRemove: String
-        public let cut: String
         /// Below the title of a card that this app has nothing to draw of.
         public let unavailable: String
     }

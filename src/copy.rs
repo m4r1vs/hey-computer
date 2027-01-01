@@ -158,13 +158,11 @@ pub struct ListCopy {
     pub no_matches_hint: String,
     pub running: String,
     pub queued: String,
-    pub more_queued: String,
     /// For whoever cannot see the mark of `HistoryItem::unseen`.
     pub unseen: String,
     /// How many conversations wait for the reader: one, or `{n}` with `need_input`.
     pub needs_input: String,
     pub need_input: String,
-    pub one_turn: String,
     pub turns: String,
     pub open: String,
     pub not_loaded: String,
@@ -341,7 +339,6 @@ pub struct MenuRowCopy {
     pub copy: String,
     pub copy_id: String,
     pub reply: String,
-    pub ask: String,
     pub stop: String,
 }
 
@@ -391,7 +388,6 @@ pub struct CardCopy {
     pub changes_chip_one: String,
     pub changes_chip_many: String,
     pub changes_remove: String,
-    pub cut: String,
     /// Below the title of a card that a host has nothing to draw of.
     pub unavailable: String,
 }

@@ -56,7 +56,7 @@ nix flake check                           # the gate: every commit passes it
 - **Branding & shared copy.** The app on every host is **Hey Computer**; the AI itself is
   **Computer** (prompts say **Ask Computer…**, never `"Ask Hey Computer"` or `"Ask the Computer"`).
   Never call the app `"Viewer"` or the AI `"the assistant"` in user-facing copy or prompts.
-  Canonical cross-host labels: **Conversations**, **Needs your input**, **Pause / Resume / Delete**.
+  Canonical cross-host labels: **Conversations**, **Needs your input**.
   `assets/copy.json` is the single source of truth for shared user-facing copy across Rust
   (`src/copy.rs`, including the native GTK4 Linux viewer in `src/viewer/`), macOS
   (`SharedCopy.swift`), and Android (`SharedCopy.kt`); the wave lives in `assets/turn.json` and

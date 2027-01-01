@@ -23,11 +23,9 @@
     "noMatchesHint": "Try a different search term.",
     "running": "Running",
     "queued": "Queued",
-    "moreQueued": "{n} more queued",
     "unseen": "Not seen yet",
     "needsInput": "1 needs your input",
     "needInput": "{n} need your input",
-    "oneTurn": "1 turn",
     "turns": "{n} turns",
     "open": "Open conversation",
     "notLoaded": "Could not load the conversations",
@@ -210,7 +208,6 @@
       "copy": "Copy",
       "copyId": "Copy ID",
       "reply": "Reply",
-      "ask": "Ask",
       "stop": "Stop"
     },
     "history": {
@@ -287,7 +284,6 @@
     "changesChipOne": "1 change on the card",
     "changesChipMany": "{n} changes on the card",
     "changesRemove": "Send without them",
-    "cut": "The rest of this card is too large to show.",
     "unavailable": "This card cannot be shown here."
   }
 }

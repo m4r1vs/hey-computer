@@ -94,11 +94,9 @@ data class SharedCopy(
         val noMatchesHint: String,
         val running: String,
         val queued: String,
-        val moreQueued: String,
         val unseen: String,
         val needsInput: String,
         val needInput: String,
-        val oneTurn: String,
         val turns: String,
         val open: String,
         val notLoaded: String,
@@ -291,7 +289,6 @@ data class SharedCopy(
         val changesChipOne: String,
         val changesChipMany: String,
         val changesRemove: String,
-        val cut: String,
         val unavailable: String,
     )
 
