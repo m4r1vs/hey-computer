@@ -1,7 +1,5 @@
 //! Fills the outlines of [`crate::look`] with their colors.
 
-use std::cell::RefCell;
-
 use crate::look::Rgba;
 use crate::look::bar::{Picture, Walls};
 use crate::look::face::Drawn;
@@ -16,7 +14,10 @@ pub fn rgba(color: Rgba) -> gdk::RGBA {
     gdk::RGBA::new(red, green, blue, alpha)
 }
 
-fn outline(path: &Path) -> gsk::Path {
+fn fill(snapshot: &gtk4::Snapshot, path: &Path, color: Rgba) {
+    if path.is_empty() {
+        return;
+    }
     let builder = gsk::PathBuilder::new();
     for piece in &path.0 {
         match piece.map(|part| part as f32) {
@@ -29,34 +30,12 @@ fn outline(path: &Path) -> gsk::Path {
             Piece::Close => builder.close(),
         }
     }
-    builder.to_path()
-}
-
-fn fill(snapshot: &gtk4::Snapshot, path: &gsk::Path, color: Rgba) {
-    if !path.is_empty() {
-        snapshot.append_fill(path, gsk::FillRule::Winding, &rgba(color));
-    }
-}
-
-/// The last outline of the wave. GTK paints nothing again where it gets the same
-/// one, and mostly only the face moves.
-#[derive(Debug, Default)]
-pub struct Kept(RefCell<Option<(Path, gsk::Path)>>);
-
-impl Kept {
-    fn outline(&self, path: &Path) -> gsk::Path {
-        let mut kept = self.0.borrow_mut();
-        if kept.as_ref().is_none_or(|(before, _)| before != path) {
-            *kept = Some((path.clone(), outline(path)));
-        }
-        let (_, outline) = kept.as_ref().expect("just made");
-        outline.clone()
-    }
+    snapshot.append_fill(&builder.to_path(), gsk::FillRule::Winding, &rgba(color));
 }
 
 pub fn face(snapshot: &gtk4::Snapshot, drawn: &Drawn, body: Rgba, eyes: Rgba) {
-    fill(snapshot, &outline(&drawn.body), body);
-    fill(snapshot, &outline(&drawn.eyes), eyes);
+    fill(snapshot, &drawn.body, body);
+    fill(snapshot, &drawn.eyes, eyes);
 }
 
 /// The outline of a bar. Where an end has given way, its corners reach out.
@@ -80,13 +59,12 @@ pub fn walls(walls: &Walls) -> gsk::RoundedRect {
 }
 
 /// A bar with its wave and its face, from back to front.
-pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture, kept: &Kept) {
-    let walls = walls(&picture.walls);
-    let wave = kept.outline(&picture.wave);
-    snapshot.push_rounded_clip(&walls);
-    snapshot.append_color(&rgba(picture.bar), walls.bounds());
+pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture) {
+    let outline = walls(&picture.walls);
+    snapshot.push_rounded_clip(&outline);
+    snapshot.append_color(&rgba(picture.bar), outline.bounds());
     snapshot.pop();
-    fill(snapshot, &outline(&picture.drops), picture.drop);
+    fill(snapshot, &picture.drops, picture.drop);
     if let Some(seen) = &picture.face {
         let cut = seen.until.is_finite();
         if cut {
@@ -98,13 +76,13 @@ pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture, kept: &Kept) {
             snapshot.pop();
         }
     }
-    snapshot.push_rounded_clip(&walls);
-    fill(snapshot, &wave, picture.tone);
+    snapshot.push_rounded_clip(&outline);
+    fill(snapshot, &picture.wave, picture.tone);
     if let Some(flood) = picture.flood {
         let ([x, y], radius) = (flood.middle.map(|at| at as f32), flood.radius as f32);
         let around = graphene::Rect::new(x - radius, y - radius, 2.0 * radius, 2.0 * radius);
         snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(around, radius));
-        fill(snapshot, &wave, flood.tone);
+        fill(snapshot, &picture.wave, flood.tone);
         snapshot.pop();
     }
     snapshot.pop();

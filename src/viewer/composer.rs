@@ -43,7 +43,7 @@ const ABOVE: Look = Look::At(300.0, -104.0);
 /// How far the button turns with each new job.
 const JOB_TURN: f64 = std::f64::consts::FRAC_PI_2;
 
-/// It turns on while Computer works, once in nine seconds.
+/// It turns on while it stops something, once in nine seconds.
 const TURN_EVERY: Duration = Duration::from_millis(40);
 const TURN: f64 = std::f64::consts::TAU / 9.0 * 0.04;
 
@@ -96,10 +96,10 @@ impl Job {
     /// words instead, since what it does is not what the button mostly does.
     fn look(self) -> (Form, i32, Option<Sign>) {
         match self {
-            Self::Dictate | Self::Hear => (Form::Circle, 48, Some(Sign::Mic)),
+            Self::Dictate => (Form::Circle, 48, Some(Sign::Mic)),
             Self::Send => (COOKIE4, 48, Some(Sign::Up)),
             Self::Queue => (Form::Pill(64.0 / 48.0), 64, Some(Sign::Clock)),
-            Self::Stop => (SOFT_BURST, 48, Some(Sign::Stop)),
+            Self::Hear | Self::Stop => (SOFT_BURST, 48, Some(Sign::Stop)),
             Self::Answer => (Form::Pill(126.0 / 48.0), 126, None),
         }
     }
@@ -178,7 +178,7 @@ impl ActButton {
         }
         let button = self.clone();
         glib::timeout_add_local(TURN_EVERY, move || {
-            if button.job.get() != Some(Job::Stop) {
+            if !matches!(button.job.get(), Some(Job::Hear | Job::Stop)) {
                 button.turns.set(false);
                 return glib::ControlFlow::Break;
             }
@@ -203,7 +203,7 @@ impl ActButton {
             .update_property(&[gtk4::accessible::Property::Label(job.says())]);
         self.angle.set(self.angle.get() + JOB_TURN);
         self.blob.become_form(form, self.angle.get());
-        if job == Job::Stop {
+        if matches!(job, Job::Hear | Job::Stop) {
             self.turn_on();
         }
         let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());

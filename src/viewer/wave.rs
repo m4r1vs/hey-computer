@@ -42,7 +42,6 @@ mod imp {
     pub struct WaveBar {
         pub bar: OnceCell<RefCell<Bar>>,
         pub pulse: Pulse,
-        pub kept: paint::Kept,
         pub given: Cell<[f64; 2]>,
         pub on_give: RefCell<Vec<OnGive>>,
         pub on_out: RefCell<Vec<Box<dyn Fn()>>>,
@@ -90,7 +89,7 @@ mod imp {
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             if let Some(picture) = self.obj().bar().borrow().picture() {
-                paint::bar(snapshot, &picture, &self.kept);
+                paint::bar(snapshot, &picture);
             }
         }
     }
