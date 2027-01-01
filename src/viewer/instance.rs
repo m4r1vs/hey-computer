@@ -10,6 +10,10 @@
 //! the same target, it asks that instance to refresh/focus, tells Hyprland to
 //! reveal and focus that window by PID, and exits cleanly without creating a
 //! duplicate window.
+//!
+//! The overlay uses the same sockets when somebody speaks: [`hold`] makes all
+//! windows silent and says what they show, and [`OpenWindow::hand_over`] gives the
+//! words to one of them. One line of JSON goes each way ([`Request`]).
 
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -17,14 +21,16 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::loader::ViewerThread;
+use crate::viewer_core::voice::Place;
 
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
 const SOCKET_PREFIX: &str = "viewer-";
@@ -41,6 +47,24 @@ pub enum ViewerTarget {
     },
     /// All conversations.
     Empty,
+}
+
+/// What somebody asks of a window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Request {
+    /// To come to the front if it shows this. The answer is a [`FocusResponse`].
+    Focus(FocusRequest),
+    /// The key to speak is down: the window stops reading aloud and answers with
+    /// its [`Place`].
+    Hold {},
+    /// These words were spoken for the window. With `question` they answer what
+    /// this conversation asks. The answer is a [`FocusResponse`].
+    Spoken {
+        text: String,
+        #[serde(default)]
+        question: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,50 +161,49 @@ fn parse_socket_pid(path: &Path) -> Option<u32> {
     inner.parse::<u32>().ok()
 }
 
-/// Probe live viewer sockets in `dir` and ask any instance displaying the same
-/// `state_dir` + `target` to focus itself. Returns the matched PID if found.
-pub fn try_focus_existing_in_dir(dir: &Path, req: &FocusRequest) -> Option<u32> {
-    let entries = fs::read_dir(dir).ok()?;
-    let my_pid = std::process::id();
-    let payload = format!("{}\n", serde_json::to_string(req).ok()?);
+/// Puts one request to the window behind a socket.
+fn ask<R: DeserializeOwned>(socket: &Path, request: &Request) -> std::io::Result<R> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.write_all(format!("{}\n", serde_json::to_string(request)?).as_bytes())?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    Ok(serde_json::from_str(line.trim())?)
+}
 
-    for entry in entries.flatten() {
+/// Puts one request to every other window, and removes the sockets of those that
+/// are gone.
+fn ask_windows<R: DeserializeOwned>(
+    dir: &Path,
+    request: &Request,
+) -> impl Iterator<Item = (PathBuf, R)> {
+    let sockets = fs::read_dir(dir).into_iter().flatten().flatten();
+    sockets.filter_map(move |entry| {
         let path = entry.path();
-        let Some(pid) = parse_socket_pid(&path) else {
-            continue;
-        };
-        if pid == my_pid {
-            continue;
+        if parse_socket_pid(&path)? == std::process::id() {
+            return None;
         }
-        match UnixStream::connect(&path) {
-            Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                if stream.write_all(payload.as_bytes()).is_err() {
-                    continue;
-                }
-                let _ = stream.flush();
-                let mut line = String::new();
-                let mut reader = BufReader::new(stream);
-                if reader.read_line(&mut line).is_ok()
-                    && let Ok(resp) = serde_json::from_str::<FocusResponse>(line.trim())
-                    && resp.matched
-                {
-                    return Some(if resp.pid > 0 { resp.pid } else { pid });
-                }
-            }
-            Err(err)
+        match ask(&path, request) {
+            Ok(answer) => Some((path, answer)),
+            Err(err) => {
                 if matches!(
                     err.kind(),
                     ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                ) =>
-            {
-                let _ = fs::remove_file(&path);
+                ) {
+                    let _ = fs::remove_file(&path);
+                }
+                None
             }
-            Err(_) => {}
         }
-    }
-    None
+    })
+}
+
+/// Probe live viewer sockets in `dir` and ask any instance displaying the same
+/// `state_dir` + `target` to focus itself. Returns the matched PID if found.
+pub fn try_focus_existing_in_dir(dir: &Path, req: &FocusRequest) -> Option<u32> {
+    ask_windows(dir, &Request::Focus(req.clone()))
+        .find_map(|(_, answer): (_, FocusResponse)| answer.matched.then_some(answer.pid))
 }
 
 /// Probe the default viewer instances directory for an existing instance
@@ -188,6 +211,36 @@ pub fn try_focus_existing_in_dir(dir: &Path, req: &FocusRequest) -> Option<u32> 
 pub fn try_focus_existing(req: &FocusRequest) -> Option<u32> {
     let dir = default_instances_dir();
     try_focus_existing_in_dir(&dir, req)
+}
+
+/// The window that somebody who speaks means.
+#[derive(Debug)]
+pub struct OpenWindow {
+    socket: PathBuf,
+    pub place: Place,
+}
+
+/// For the moment the key to speak goes down: every window is silent from now on.
+/// Returns the one with the focus, else one that asks something.
+pub fn hold() -> Option<OpenWindow> {
+    hold_in_dir(&default_instances_dir())
+}
+
+fn hold_in_dir(dir: &Path) -> Option<OpenWindow> {
+    ask_windows(dir, &Request::Hold {})
+        .map(|(socket, place)| OpenWindow { socket, place })
+        .max_by_key(|window| (window.place.has_focus, window.place.question.is_some()))
+}
+
+impl OpenWindow {
+    /// What was spoken appears in the window as if it was typed there, and the
+    /// window reads the answer aloud. `question` is the conversation whose question
+    /// it answers. False if the window is gone.
+    pub fn hand_over(&self, text: &str, question: Option<u64>) -> bool {
+        let text = text.to_string();
+        ask(&self.socket, &Request::Spoken { text, question })
+            .is_ok_and(|answer: FocusResponse| answer.matched)
+    }
 }
 
 /// Build the Hyprland Lua snippet to reveal (if on a special workspace) and
@@ -243,19 +296,19 @@ pub fn focus_hyprland_window_by_pid(pid: u32) -> bool {
 /// Unlinks its socket and stops the listener thread automatically on drop.
 pub struct ViewerInstanceHandle {
     socket_path: PathBuf,
-    current_target: Arc<Mutex<ViewerTarget>>,
+    shown: Arc<Mutex<(ViewerTarget, Place)>>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ViewerInstanceHandle {
     /// Start listening on `<dir>/viewer-<pid>.sock` and return the handle plus
-    /// an unbounded receiver for incoming matched focus requests.
+    /// an unbounded receiver for the requests that the window has to do.
     pub fn start_in_dir(
         dir: &Path,
         state_dir: Option<String>,
         initial_target: ViewerTarget,
-    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<FocusRequest>)> {
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Request>)> {
         ensure_private_dir(dir)?;
         let pid = std::process::id();
         let socket_path = dir.join(format!("{SOCKET_PREFIX}{pid}{SOCKET_SUFFIX}"));
@@ -264,11 +317,11 @@ impl ViewerInstanceHandle {
         let listener = UnixListener::bind(&socket_path)?;
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
 
-        let current_target = Arc::new(Mutex::new(initial_target));
+        let shown = Arc::new(Mutex::new((initial_target, Place::default())));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::unbounded_channel();
 
-        let target_bg = Arc::clone(&current_target);
+        let shown_bg = Arc::clone(&shown);
         let shutdown_bg = Arc::clone(&shutdown);
         let worker = std::thread::Builder::new()
             .name("hc-viewer-ipc".to_string())
@@ -290,22 +343,28 @@ impl ViewerInstanceHandle {
                     if reader.read_line(&mut line).is_err() {
                         continue;
                     }
-                    let Ok(req) = serde_json::from_str::<FocusRequest>(line.trim()) else {
+                    let Ok(req) = serde_json::from_str::<Request>(line.trim()) else {
                         continue;
                     };
-                    let matched = req.state_dir == state_dir
-                        && target_bg
-                            .lock()
-                            .map(|cur| *cur == req.target)
-                            .unwrap_or(false);
+                    let (target, place) = shown_bg
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let matched = match &req {
+                        Request::Focus(req) => req.state_dir == state_dir && target == req.target,
+                        Request::Hold {} | Request::Spoken { .. } => true,
+                    };
+                    let answer = match &req {
+                        Request::Hold {} => serde_json::to_string(&place),
+                        Request::Focus(_) | Request::Spoken { .. } => {
+                            serde_json::to_string(&FocusResponse { matched, pid })
+                        }
+                    };
                     if matched {
                         let _ = tx.send(req);
                     }
-                    let resp = FocusResponse { matched, pid };
-                    if let Ok(encoded) = serde_json::to_string(&resp) {
-                        let _ = stream.write_all(encoded.as_bytes());
-                        let _ = stream.write_all(b"\n");
-                        let _ = stream.flush();
+                    if let Ok(answer) = answer {
+                        let _ = stream.write_all(format!("{answer}\n").as_bytes());
                     }
                 }
             })?;
@@ -313,7 +372,7 @@ impl ViewerInstanceHandle {
         Ok((
             Self {
                 socket_path,
-                current_target,
+                shown,
                 shutdown,
                 worker: Some(worker),
             },
@@ -325,25 +384,29 @@ impl ViewerInstanceHandle {
     pub fn start(
         state_dir: Option<&Path>,
         initial_target: ViewerTarget,
-    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<FocusRequest>)> {
+    ) -> std::io::Result<(Self, mpsc::UnboundedReceiver<Request>)> {
         let dir = default_instances_dir();
         Self::start_in_dir(&dir, normalize_state_dir(state_dir), initial_target)
     }
 
     /// Update the target currently displayed by this viewer window (e.g. after
-    /// switching threads in the History sidebar or opening a Project/Schedule).
+    /// opening another conversation).
     pub fn set_target(&self, next: ViewerTarget) {
-        if let Ok(mut guard) = self.current_target.lock() {
-            *guard = next;
-        }
+        self.shown().0 = next;
+    }
+
+    /// What a spoken request finds here.
+    pub fn set_place(&self, place: Place) {
+        self.shown().1 = place;
+    }
+
+    fn shown(&self) -> MutexGuard<'_, (ViewerTarget, Place)> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
     pub fn current_target(&self) -> ViewerTarget {
-        self.current_target
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(ViewerTarget::Empty)
+        self.shown().0.clone()
     }
 }
 
@@ -435,7 +498,9 @@ mod tests {
             try_focus_existing_in_dir(&dir, &same_thread),
             Some(std::process::id())
         );
-        let received = rx.try_recv().expect("focus request delivered");
+        let Ok(Request::Focus(received)) = rx.try_recv() else {
+            panic!("focus request not delivered");
+        };
         assert_eq!(received.turn_id, Some(45));
         assert!(received.focus_composer);
 
@@ -468,6 +533,35 @@ mod tests {
             !dir.join(format!("viewer-{}.sock", std::process::id()))
                 .exists()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hold_finds_the_window_and_the_words_get_there() {
+        let dir = scratch_dir("spoken");
+        let (handle, mut rx) =
+            ViewerInstanceHandle::start_in_dir(&dir, None, ViewerTarget::Empty).unwrap();
+        let peer = dir.join("viewer-999992.sock");
+        fs::rename(&handle.socket_path, &peer).unwrap();
+        let place = Place {
+            question: Some(42),
+            turn: Some(45),
+            has_focus: true,
+        };
+        handle.set_place(place);
+
+        let window = hold_in_dir(&dir).expect("the window");
+        assert_eq!(window.place, place);
+        assert!(matches!(rx.try_recv(), Ok(Request::Hold {})));
+        assert!(window.hand_over("Yes please", place.question));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request::Spoken { text, question: Some(42) }) if text == "Yes please"
+        ));
+
+        fs::rename(&peer, &handle.socket_path).unwrap();
+        drop(handle);
+        assert!(!window.hand_over("Too late", None));
         let _ = fs::remove_dir_all(&dir);
     }
 

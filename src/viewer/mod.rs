@@ -51,6 +51,7 @@ use crate::protocol::{
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use crate::store;
 use crate::viewer_core::speaker::Speaker;
+use crate::viewer_core::voice::Place;
 use crate::viewer_core::{
     LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
     format_window_title, generate_random_hex_token, query_history_feed_with_live_status_transport,
@@ -304,7 +305,7 @@ struct AppState {
     app_id: String,
     external_editor_active: Cell<bool>,
     instance_handle: Option<ViewerInstanceHandle>,
-    focus_rx: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<FocusRequest>>>,
+    requests: RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<instance::Request>>>,
 }
 
 impl AppState {
@@ -941,7 +942,7 @@ pub fn run() -> Result<()> {
 
     let initial_target = resolve_thread_target(&initial_thread, cli.file.as_deref());
 
-    let (instance_handle, focus_rx) = if cli.snapshot.is_none() {
+    let (instance_handle, requests) = if cli.snapshot.is_none() {
         let focus_req = FocusRequest {
             state_dir: normalize_state_dir(state_dir.as_deref()),
             target: initial_target.clone(),
@@ -1002,7 +1003,7 @@ pub fn run() -> Result<()> {
         app_id: app_id.clone(),
         external_editor_active: Cell::new(false),
         instance_handle,
-        focus_rx: RefCell::new(focus_rx),
+        requests: RefCell::new(requests),
     });
     seed_hidden_cache_from_thread(&state, &state.active_thread.borrow());
     persist_view_state(&state);
@@ -1409,6 +1410,13 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         window.connect_is_active_notify(move |_| {
             if let Some(c) = ctrl_weak.upgrade() {
                 c.mark_seen();
+                c.sync_place();
+            }
+        });
+        let ctrl_weak = Rc::downgrade(&controller);
+        window.connect_suspended_notify(move |_| {
+            if let Some(c) = ctrl_weak.upgrade() {
+                c.sync_place();
             }
         });
     }
@@ -1456,12 +1464,16 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         });
     }
 
-    // Single-instance focus deduplication listener.
-    if let Some(mut focus_rx) = state.focus_rx.borrow_mut().take() {
+    // What other programs ask of this window.
+    if let Some(mut requests) = state.requests.borrow_mut().take() {
         let c = Rc::clone(&controller);
         glib::spawn_future_local(async move {
-            while let Some(req) = focus_rx.recv().await {
-                c.handle_focus_request(req);
+            while let Some(request) = requests.recv().await {
+                match request {
+                    instance::Request::Focus(request) => c.handle_focus_request(request),
+                    instance::Request::Hold {} => c.stop_reading(),
+                    instance::Request::Spoken { text, question } => c.take_spoken(text, question),
+                }
             }
         });
     }
@@ -1936,6 +1948,25 @@ impl ViewerController {
         self.composer_clamp
             .set_visible(!on_list && self.resolve_active_conversation_id().is_some());
         self.refresh_composer_state();
+        self.sync_place();
+    }
+
+    /// Tells those who speak to Computer what this window shows.
+    fn sync_place(&self) {
+        let Some(handle) = self.state.instance_handle.as_ref() else {
+            return;
+        };
+        let has_conversation = self.ui.borrow().view_mode == ViewMode::Thread
+            && self.resolve_active_conversation_id().is_some();
+        let turn = self.state.latest_turn_id.get();
+        handle.set_place(Place {
+            // Nobody answers what is on another workspace
+            question: self
+                .asking_conversation()
+                .filter(|_| has_conversation && !self.window.is_suspended()),
+            turn: turn.filter(|_| has_conversation),
+            has_focus: self.window.is_active(),
+        });
     }
 
     fn active_id_chip(&self, ui: &ViewerUiState) -> Option<String> {
@@ -3102,10 +3133,41 @@ impl ViewerController {
 
     /// What `Enter` does, or with `nudge` a word to the running answer.
     fn send_from_composer(self: &Rc<Self>, nudge: bool) {
-        let raw_text = self.composer.text();
-        let trimmed = raw_text.trim();
-        if trimmed.is_empty() {
+        let text = self.composer.text();
+        // What cannot be sent comes back into an empty field
+        self.composer.clear();
+        if !self.send(&text, nudge, false) {
+            self.composer.set_text(&text);
+        }
+    }
+
+    /// What was spoken while this window was meant. The overlay hands it over.
+    fn take_spoken(self: &Rc<Self>, text: String, question: Option<u64>) {
+        let Some(conv_id) = question.filter(|id| self.asking_conversation() == Some(*id)) else {
+            self.send(&text, false, true);
             return;
+        };
+        let asked = {
+            let live = self.live_turn.borrow();
+            let live = live.as_ref().map(|lt| (lt.turn_id, lt.markdown.clone()));
+            live.or_else(|| {
+                let ui = self.ui.borrow();
+                let last = ui.thread.turns.last()?;
+                Some((last.turn_id, last.markdown.clone()))
+            })
+        };
+        if let Some((Some(turn), so_far)) = asked {
+            self.state.speaker.start(turn, &so_far);
+        }
+        self.answer_pending_question(conv_id, text);
+    }
+
+    /// Goes on with the open conversation, or answers what it asks. False if there
+    /// was nothing to send.
+    fn send(self: &Rc<Self>, text: &str, nudge: bool, is_spoken: bool) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
         }
 
         let (slash_profile, body_text) = {
@@ -3113,7 +3175,7 @@ impl ViewerController {
             parse_composer_slash_prefix(trimmed, &ui.available_profiles)
         };
         if body_text.trim().is_empty() {
-            return;
+            return false;
         }
 
         self.sync_card_states_to_ui();
@@ -3126,9 +3188,8 @@ impl ViewerController {
         if phase.asked
             && let Some(conv_id) = self.asking_conversation()
         {
-            self.composer.clear();
             self.answer_pending_question(conv_id, body_text);
-            return;
+            return true;
         }
 
         let prompt = append_unsent_changes_to_prompt(&body_text, &unsent_changes);
@@ -3143,24 +3204,23 @@ impl ViewerController {
         let profile = slash_profile.or_else(|| normalize_ask_profile(Some(&selected_profile)));
 
         let active_conv = self.resolve_active_conversation_id();
-
-        self.composer.clear();
-
         if let Some(conv_id) = active_conv.filter(|_| phase.working) {
             if nudge {
                 self.nudge(conv_id, prompt, profile);
             } else {
-                self.queue_followup_prompt(conv_id, prompt, profile);
+                self.queue_followup_prompt(conv_id, prompt, profile, is_spoken);
             }
-            return;
+            return true;
         }
         self.start_live_stream(
             prompt,
             LiveStreamOptions {
                 profile,
+                is_spoken,
                 ..LiveStreamOptions::default()
             },
         );
+        true
     }
 
     /// Interrupts the running answer, which goes on with this.
@@ -3243,6 +3303,7 @@ impl ViewerController {
         conv_id: u64,
         prompt: String,
         profile: Option<String>,
+        is_spoken: bool,
     ) {
         let words = &copy::shared().composer;
         let Some(transport) = self.state.effective_transport() else {
@@ -3260,7 +3321,12 @@ impl ViewerController {
             project,
             move |res| match res {
                 // The stream brings the message
-                Ok(_) => c.refresh_feed(),
+                Ok(turn) => {
+                    if is_spoken {
+                        c.state.speaker.start(turn, "");
+                    }
+                    c.refresh_feed();
+                }
                 Err(err) => {
                     tracing::warn!("a follow-up was not queued: {err:#}");
                     c.composer.give_back(&prompt);
@@ -4486,7 +4552,7 @@ mod tests {
             app_id: DEFAULT_APP_ID.to_string(),
             external_editor_active: Cell::new(false),
             instance_handle: None,
-            focus_rx: RefCell::new(None),
+            requests: RefCell::new(None),
         }
     }
 

@@ -5,7 +5,7 @@
 //! The feed has one [`HoldEvent`] per line, as JSON. The Mac has the same rules in
 //! `Sources/Voice/{Hold,Destination}.swift`, and `tests/fixtures/voice.json` checks both.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HoldEvent {
@@ -142,7 +142,7 @@ impl Hold {
 }
 
 /// What one of the two places for conversations shows: the overlay, or the window of the app.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Place {
     /// The conversation whose question is open and on the screen.
