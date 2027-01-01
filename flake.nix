@@ -513,11 +513,6 @@
           for asset in viewer.css markdown.css markdown.js turn.json face.json code.json; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
-          for sound in assets/sounds/*.wav; do
-            [ -e "$sound" ] || continue
-            mkdir -p "$APP_DIR/Contents/Resources/sounds"
-            cp "$sound" "$APP_DIR/Contents/Resources/sounds/"
-          done
           cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"
           cp assets/scenes/*.webp "$APP_DIR/Contents/Resources/scenes/"
           cp -r assets/sounds "$APP_DIR/Contents/Resources/sounds"
