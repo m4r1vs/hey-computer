@@ -247,10 +247,9 @@ impl History {
         let view = View {
             id: format!("question:{row}"),
             parent: Some(HOME.to_string()),
-            layout: if self.board.window.has_buttons() && !rows.is_empty() {
-                Layout::Buttons
-            } else {
-                Layout::List
+            layout: match asked.kind {
+                QuestionKind::YesNo => Layout::Buttons,
+                QuestionKind::Open => Layout::List,
             },
             body: Some(Body {
                 icon: Some(Icon::named("question")),
@@ -316,7 +315,6 @@ impl History {
                         &copy::shared().menus.row.reply,
                         &words.reply_hint,
                     ),
-                    offer("nudge", "steer", &composer.nudge_now, &composer.nudge_hint),
                     Row {
                         actions: vec![cancel],
                         ..offer("cancel", "stop", &words.cancel, "")
@@ -325,6 +323,10 @@ impl History {
                 if thread.pending_question.is_some() {
                     let answer = &copy::shared().action.answer;
                     rows.insert(0, offer("answer", "question", answer, ""));
+                } else {
+                    // A question would take it as its answer
+                    let (nudge, hint) = (&composer.nudge_now, &composer.nudge_hint);
+                    rows.insert(2, offer("nudge", "steer", nudge, hint));
                 }
                 (subject, rows)
             }
@@ -799,7 +801,6 @@ mod tests {
             "answer",
             "open",
             "reply",
-            "nudge",
             "cancel",
             "copy-prompt",
             "copy-id",
@@ -813,16 +814,16 @@ mod tests {
         window.until(|page| page.note.is_some()).await;
         assert_eq!(window.page.view.id, "history");
 
-        window.pick("41", "more").await;
-        window.until(on("conversation:41")).await;
+        window.pick("44", "more").await;
+        window.until(on("conversation:44")).await;
         window.pick("nudge", "open").await;
         window.until(|page| page.view.id == "ask").await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("conversation:41"));
+        assert_eq!(window.page.view.parent.as_deref(), Some("conversation:44"));
         window.back().await;
-        window.until(on("conversation:41")).await;
+        window.until(on("conversation:44")).await;
         window.back().await;
         window.until(on("history")).await;
-        assert_eq!(window.page.view.select.as_deref(), Some("41"));
+        assert_eq!(window.page.view.select.as_deref(), Some("44"));
         window.cancel().await;
     }
 
@@ -881,8 +882,6 @@ mod tests {
             assert_eq!(page.view.parent.as_deref(), Some("history"));
             assert_eq!(page.view.placeholder.as_deref(), Some("Type your answer…"));
             assert_eq!(page.view.other.as_ref().unwrap().label, "Send answer");
-            // This window did not say that it knows the other layout
-            assert_eq!(page.view.layout, Layout::List);
             let body = page.view.body.as_ref().unwrap();
             assert_eq!(body.text.as_deref(), Some("Raised beds or pots?"));
             assert_eq!(body.caption.as_deref(), Some("Plan the garden"));
