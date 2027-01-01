@@ -262,3 +262,9 @@ commands and the rules, [`docs/OPERATIONS.md`](docs/OPERATIONS.md) the deploymen
 
 Licence: MIT, except for the photos in `assets/scenes`, which are © Marius Niveri, all rights reserved
 ([`SOURCES.md`](assets/scenes/SOURCES.md) names them).
+
+The Android app contains the typeface [Reforma](https://pampatype.com/reforma), © 2018 Universidad
+Nacional de Córdoba, designed by Alejandro Lo Celso, PampaType, under
+[CC BY-ND 4.0](https://creativecommons.org/licenses/by-nd/4.0/), unchanged
+([notice](android/app/src/main/assets/fonts/Reforma-LICENSE.txt)). The Linux and macOS apps only use
+it if it is installed.

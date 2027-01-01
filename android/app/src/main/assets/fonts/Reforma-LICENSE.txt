@@ -1,0 +1,24 @@
+Reforma 1969
+
+© Copyright 2018 by the Universidad Nacional de Córdoba [AR]. All rights reserved.
+Designed by Alejandro Lo Celso. Programmed by Guido Ferreyra. PampaType font foundry.
+
+This Font Software is licensed under the Creative Commons BY-ND 4.0
+(Attribution-NoDerivatives 4.0 International). The full license is available at
+https://creativecommons.org/licenses/by-nd/4.0/
+
+Source: https://pampatype.com/reforma
+
+Hey Computer has these six files in android/app/src/main/res/font. They are as PampaType
+published them, and only the names of the files were changed, because Android allows no capital
+letters there. They must stay whole: a part of a font, or one in another format, would be a
+derivative, which this license does not allow to share.
+
+  reforma_1969_blanca.otf          Reforma1969-Blanca.otf
+  reforma_1969_blanca_italica.otf  Reforma1969-BlancaItalica.otf
+  reforma_1969_gris.otf            Reforma1969-Gris.otf
+  reforma_1969_gris_italica.otf    Reforma1969-GrisItalica.otf
+  reforma_1969_negra.otf           Reforma1969-Negra.otf
+  reforma_1969_negra_italica.otf   Reforma1969-NegraItalica.otf
+
+The first two paragraphs are the notices in the files themselves.
