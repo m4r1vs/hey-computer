@@ -1178,7 +1178,7 @@
                 onclick={() => loadHealth(true, true)}
               >
                 <Icon name="refresh" size={13} />
-                <span>Re-check Health</span>
+                <span>Refresh Health</span>
               </button>
               <button type="button" class="btn" disabled={agyBusy} onclick={closeAgyModal}>
                 Cancel
@@ -1198,7 +1198,7 @@
             onclick={() => loadHealth(true, true)}
           >
             <Icon name="refresh" size={13} />
-            <span>Re-check Health</span>
+            <span>Refresh Health</span>
           </button>
           <button type="button" class="btn" onclick={closeAgyModal}>Close</button>
         </div>
@@ -1275,7 +1275,7 @@
             onclick={() => loadHealth(true, true)}
           >
             <Icon name="refresh" size={13} />
-            <span>Re-check Health</span>
+            <span>Refresh Health</span>
           </button>
           <button type="button" class="btn" disabled={claudeBusy} onclick={closeClaudeModal}>
             Cancel
@@ -1346,7 +1346,7 @@
               onclick={() => loadHealth(true, true)}
             >
               <Icon name="refresh" size={13} />
-              <span>Re-check Health</span>
+              <span>Refresh Health</span>
             </button>
             <button type="button" class="btn" disabled={gwBusy} onclick={closeGoogleWorkspaceModal}>
               Cancel
@@ -1416,7 +1416,7 @@
                 onclick={() => loadHealth(true, true)}
               >
                 <Icon name="refresh" size={13} />
-                <span>Re-check Health</span>
+                <span>Refresh Health</span>
               </button>
               <button type="button" class="btn" disabled={gwBusy} onclick={closeGoogleWorkspaceModal}>
                 Cancel
@@ -1528,7 +1528,7 @@
             onclick={() => loadHealth(true, true)}
           >
             <Icon name="refresh" size={13} />
-            <span>Re-check Health</span>
+            <span>Refresh Health</span>
           </button>
           <button type="button" class="btn" disabled={spotifyBusy} onclick={closeSpotifyModal}>
             Cancel
@@ -1597,7 +1597,7 @@
           onclick={() => loadHealth(true, true)}
         >
           <Icon name="refresh" size={13} />
-          <span>Re-check Health</span>
+          <span>Refresh Health</span>
         </button>
         {#if qrStatus === 'starting' || qrStatus === 'qr'}
           <button
@@ -1707,7 +1707,7 @@
               onclick={() => loadHealth(true, true)}
             >
               <Icon name="refresh" size={13} />
-              <span>Re-check Health</span>
+              <span>Refresh Health</span>
             </button>
             <button
               type="button"
@@ -1803,7 +1803,7 @@
             onclick={() => loadHealth(true, true)}
           >
             <Icon name="refresh" size={13} />
-            <span>Re-check Health</span>
+            <span>Refresh Health</span>
           </button>
           <button
             type="button"
@@ -1888,7 +1888,7 @@
             </button>
           </div>
           <span class="xs muted">
-            After approving in your SSO provider, click Re-check Health to confirm GitLab
+            After approving in your SSO provider, click Refresh Health to confirm GitLab
             reachability.
           </span>
         </div>
@@ -1950,7 +1950,7 @@
           onclick={() => loadHealth(true, true)}
         >
           <Icon name="refresh" size={13} />
-          <span>Re-check Health</span>
+          <span>Refresh Health</span>
         </button>
         <button type="button" class="btn" disabled={vpnBusy} onclick={closeVpnLoginModal}>
           Close
@@ -2048,7 +2048,7 @@
           onclick={() => loadHealth(true, true)}
         >
           <Icon name="refresh" size={13} />
-          <span>{refreshing ? 'Checking…' : 'Re-check Health'}</span>
+          <span>{refreshing ? 'Checking…' : 'Refresh Health'}</span>
         </button>
         <button type="button" class="btn btn-primary btn-sm" onclick={closeGuideModal}>
           Done
