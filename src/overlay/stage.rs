@@ -20,6 +20,7 @@ use crate::look::Rgba;
 use crate::look::bar::{Carried, Phase, State};
 use crate::look::motion::{Kind, Spring, Tween, lerp, smooth};
 use crate::look::path::Path;
+use crate::viewer::composer::LARGE;
 use crate::viewer::motion::animated;
 use crate::viewer::paint::{self, Pose, rgba};
 use crate::viewer::wave::WaveBar;
@@ -33,7 +34,7 @@ pub const GAP: f64 = 12.0;
 /// Of the face on its seat, and where that is.
 pub const FACE: f64 = 60.0;
 pub const SEAT: f64 = 84.0;
-pub const BUTTON: f64 = 64.0;
+const BUTTON: f64 = LARGE as f64;
 /// Of everything that the answer can take, in the middle of the monitor.
 const COLUMN: f64 = 736.0;
 /// The request above the answer has to fit.

@@ -32,14 +32,13 @@ use super::stage::{Moment, Parts, Stage, role};
 use crate::config::Config;
 use crate::copy;
 use crate::look::bar::{Phase as FacePhase, State, Tones};
-use crate::look::face::Look;
 use crate::menus::context::{self, Context, Places};
 use crate::menus::daemon::Daemon;
 use crate::menus::settings::Settings;
 use crate::protocol::{AttachmentKind, InputSource, QuestionKind, WidgetActionOutcome};
 use crate::transport::Transport;
 use crate::viewer::cards::CardCallbacks;
-use crate::viewer::composer::{Job, Phase, parse_composer_slash_prefix};
+use crate::viewer::composer::{Job, Phase, job, look_at_caret, parse_composer_slash_prefix};
 use crate::viewer::instance::{self, OpenWindow};
 use crate::viewer::markdown_view::MarkdownViewCallbacks;
 use crate::viewer::pictures;
@@ -173,7 +172,7 @@ impl Flow {
             text: field.scroll.clone().upcast(),
             line: field.line.clone().upcast(),
             hint: field.hint.clone(),
-            button: field.button.clone().upcast(),
+            button: field.button.root.clone().upcast(),
             panel: answer.panel.clone().upcast(),
         });
         let window = gtk4::Window::builder()
@@ -281,7 +280,7 @@ impl Flow {
             .connect_cursor_position_notify(move |_| caret());
         self.field.connect_enter(with(Self::enter));
         let press = with(Self::press);
-        self.field.button.connect_clicked(move |_| press());
+        self.field.button.root.connect_clicked(move |_| press());
         let copy = with(Self::copy);
         self.answer.copy.connect_clicked(move |_| copy());
         let open = with(Self::open_in_app);
@@ -851,7 +850,9 @@ impl Flow {
             self.field.hint.set_text(&hint);
         }
         let can_send = has_text || (at == At::Open && subject.default.is_some());
-        self.field.paint(phase, can_send, self.hears.get(), listens);
+        let job = job(phase, can_send, self.hears.get(), listens);
+        let needs_text = matches!(job, Job::Send | Job::Queue | Job::Answer);
+        self.field.button.show(job, can_send || !needs_text);
     }
 
     fn typed(self: &Rc<Self>) {
@@ -889,8 +890,7 @@ impl Flow {
     }
 
     fn look_at_caret(self: &Rc<Self>) {
-        let look = self.field.caret().map(|[x, y]| Look::At(x, y));
-        self.field.bar.look_at(State::Typing, look);
+        look_at_caret(&self.field.text, &self.field.bar);
     }
 
     // ---- Keys and buttons ----------------------------------------------------
@@ -943,7 +943,7 @@ impl Flow {
     }
 
     fn press(self: &Rc<Self>) {
-        match self.field.job() {
+        match self.field.button.job() {
             Some(Job::Dictate) => feed::press("hold"),
             Some(Job::Hear) => feed::press("stop"),
             Some(Job::Stop) => self.stop(),

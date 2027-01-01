@@ -1,16 +1,14 @@
 //! What is in the field: the text, the line behind it, and the one button.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::{gdk, glib, pango, prelude::*};
 use wayland_shell_daemon::theme::SCOPE;
 
-use super::stage::{BUTTON, FACE, ROUND, SEAT, SIZES};
+use super::stage::{FACE, ROUND, SEAT, SIZES};
 use crate::copy;
-use crate::viewer::composer::{Job, Phase, job};
-use crate::viewer::icons::{Sign, SignIcon};
-use crate::viewer::shape::{Blob, COOKIE4, COOKIE9, Form, SOFT_BURST};
+use crate::viewer::composer::ActButton;
 use crate::viewer::wave::{Fitting, WaveBar};
 
 /// How long a line rolls.
@@ -23,10 +21,7 @@ pub struct Field {
     pub scroll: gtk4::ScrolledWindow,
     pub line: gtk4::Stack,
     pub hint: gtk4::Label,
-    pub button: gtk4::Button,
-    blob: Blob,
-    sign: SignIcon,
-    job: Rc<Cell<Option<Job>>>,
+    pub button: ActButton,
     says: Rc<RefCell<String>>,
 }
 
@@ -67,25 +62,13 @@ impl Field {
             .can_target(false)
             .css_classes([SCOPE, "hc-ask", "hc-ask-hint"])
             .build();
-        let blob = Blob::new(COOKIE9, BUTTON as i32, BUTTON as i32);
-        let sign = SignIcon::new(Sign::Mic, 30);
-        let layers = gtk4::Overlay::builder().child(&blob).build();
-        layers.add_overlay(&sign);
-        let button = gtk4::Button::builder()
-            .child(&layers)
-            .focusable(false)
-            .css_classes(["hc-ask-act"])
-            .build();
         Self {
             bar,
             text,
             scroll,
             line,
             hint,
-            button,
-            blob,
-            sign,
-            job: Rc::default(),
+            button: ActButton::new(true),
             says: Rc::default(),
         }
     }
@@ -165,48 +148,6 @@ impl Field {
                 }
             });
         }
-    }
-
-    /// The button shows what Enter does, or what it does itself while nothing is typed.
-    pub fn paint(&self, phase: Phase, can_send: bool, can_dictate: bool, hearing: bool) -> Job {
-        let job = job(phase, can_send, can_dictate, hearing);
-        self.button
-            .set_sensitive(can_send || !matches!(job, Job::Send | Job::Queue | Job::Answer));
-        if self.job.replace(Some(job)) == Some(job) {
-            return job;
-        }
-        let words = copy::shared();
-        let (form, sign, says): (Form, Sign, &str) = match job {
-            Job::Dictate => (COOKIE9, Sign::Mic, &words.composer.dictate),
-            Job::Hear => (Form::Circle, Sign::Mic, &words.composer.stop_dictating),
-            Job::Send => (COOKIE4, Sign::Up, &words.composer.send),
-            Job::Queue => (COOKIE4, Sign::Clock, &words.composer.queue),
-            Job::Stop => (SOFT_BURST, Sign::Stop, &words.composer.stop),
-            Job::Answer => (COOKIE4, Sign::Check, &words.turn.send_answer),
-        };
-        self.blob.become_form(form, std::f64::consts::FRAC_PI_4);
-        self.sign.set_sign(sign);
-        self.button
-            .update_property(&[gtk4::accessible::Property::Label(says)]);
-        job
-    }
-
-    pub fn job(&self) -> Option<Job> {
-        self.job.get()
-    }
-
-    /// Where the face looks while somebody types: at the caret.
-    pub fn caret(&self) -> Option<[f64; 2]> {
-        let buffer = self.text.buffer();
-        let at = self
-            .text
-            .iter_location(&buffer.iter_at_mark(&buffer.get_insert()));
-        let (x, y) =
-            self.text
-                .buffer_to_window_coords(gtk4::TextWindowType::Widget, at.x(), at.y());
-        let point = gtk4::graphene::Point::new(x as f32, y as f32);
-        let at = self.text.compute_point(&self.bar, &point)?;
-        Some([f64::from(at.x()), f64::from(at.y())])
     }
 
     /// Enter sends. With Shift it is a new line.

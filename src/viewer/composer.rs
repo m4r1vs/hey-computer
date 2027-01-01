@@ -21,10 +21,14 @@ use gtk4::{gio, glib, graphene, prelude::*};
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring};
-use super::shape::{Blob, COOKIE4, Form, SOFT_BURST};
+use super::shape::{Blob, COOKIE4, COOKIE9, Form, SOFT_BURST};
 use super::wave::{Fitting, Pushed, WaveBar};
 
 const DICTATE: &str = "npu-dictate";
+
+/// Of the button.
+const SIZE: i32 = 48;
+pub const LARGE: i32 = 64;
 
 /// Puts a single line into the middle of the bar.
 const LINE_TOP: i32 = 13;
@@ -92,14 +96,19 @@ fn state(phase: Phase, has_text: bool, hearing: bool, ended: State) -> State {
 }
 
 impl Job {
-    /// The shape, how wide the button is for it, and the sign. An answer has its
-    /// words instead, since what it does is not what the button mostly does.
-    fn look(self) -> (Form, i32, Option<Sign>) {
+    /// The shape, how wide the button is for it, and the sign. In the app an answer
+    /// has its words instead, since what it does is not what the button mostly does.
+    /// The large one of the overlay keeps its width.
+    fn look(self, large: bool) -> (Form, i32, Option<Sign>) {
+        let size = if large { LARGE } else { SIZE };
         match self {
-            Self::Dictate => (Form::Circle, 48, Some(Sign::Mic)),
-            Self::Send => (COOKIE4, 48, Some(Sign::Up)),
+            Self::Dictate if large => (COOKIE9, size, Some(Sign::Mic)),
+            Self::Dictate => (Form::Circle, size, Some(Sign::Mic)),
+            Self::Send => (COOKIE4, size, Some(Sign::Up)),
+            Self::Queue if large => (COOKIE4, size, Some(Sign::Clock)),
             Self::Queue => (Form::Pill(64.0 / 48.0), 64, Some(Sign::Clock)),
-            Self::Hear | Self::Stop => (SOFT_BURST, 48, Some(Sign::Stop)),
+            Self::Hear | Self::Stop => (SOFT_BURST, size, Some(Sign::Stop)),
+            Self::Answer if large => (COOKIE4, size, Some(Sign::Check)),
             Self::Answer => (Form::Pill(126.0 / 48.0), 126, None),
         }
     }
@@ -123,10 +132,11 @@ struct Motion {
     running: Cell<bool>,
 }
 
-/// The one button. Its shape becomes that of the next job.
+/// The one button, here and in the overlay. Its shape becomes that of the next job.
 #[derive(Clone)]
-struct ActButton {
-    root: gtk4::Button,
+pub struct ActButton {
+    pub root: gtk4::Button,
+    large: bool,
     blob: Blob,
     sign: SignIcon,
     words: gtk4::Label,
@@ -137,9 +147,10 @@ struct ActButton {
 }
 
 impl ActButton {
-    fn new() -> Self {
-        let blob = Blob::new(Form::Circle, 48, 48);
-        let sign = SignIcon::new(Sign::Up, 24);
+    pub fn new(large: bool) -> Self {
+        let (form, size, _) = Job::Dictate.look(large);
+        let blob = Blob::new(form, size, size);
+        let sign = SignIcon::new(Sign::Up, if large { 30 } else { 24 });
         let layers = gtk4::Overlay::builder().child(&blob).build();
         layers.add_overlay(&sign);
         let words = gtk4::Label::builder()
@@ -151,12 +162,13 @@ impl ActButton {
             .child(&layers)
             .focusable(false)
             .valign(gtk4::Align::End)
-            .width_request(48)
-            .height_request(48)
+            .width_request(size)
+            .height_request(size)
             .css_classes(["hc-act"])
             .build();
         Self {
             root,
+            large,
             blob,
             sign,
             words,
@@ -164,7 +176,7 @@ impl ActButton {
             angle: Rc::default(),
             turns: Rc::default(),
             motion: Rc::new(Motion {
-                wide: Cell::new(Spring::new(48.0, motion::FAST)),
+                wide: Cell::new(Spring::new(f64::from(size), motion::FAST)),
                 clear: Cell::new(Spring::new(1.0, motion::EFFECTS)),
                 running: Cell::new(false),
             }),
@@ -190,13 +202,18 @@ impl ActButton {
         });
     }
 
-    fn show(&self, job: Job, enabled: bool) {
+    /// What it did the last time it was shown.
+    pub fn job(&self) -> Option<Job> {
+        self.job.get()
+    }
+
+    pub fn show(&self, job: Job, enabled: bool) {
         self.root.set_sensitive(enabled);
         let before = self.job.replace(Some(job));
         if before == Some(job) {
             return;
         }
-        let (form, wide, sign) = job.look();
+        let (form, wide, sign) = job.look(self.large);
         set_css_flag(&self.root, "hc-dictates", job == Job::Dictate);
         self.root.set_tooltip_text(Some(job.says()));
         self.root
@@ -208,7 +225,7 @@ impl ActButton {
         }
         let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());
         width.go(f64::from(wide));
-        if before.is_some_and(|before| before.look().2 != sign) {
+        if before.is_some_and(|before| before.look(self.large).2 != sign) {
             clear.jump(0.0);
             clear.go(1.0);
         }
@@ -371,7 +388,7 @@ impl ComposerWidgets {
         input.add_overlay(&placeholder);
         bar.append(&input);
 
-        let button = ActButton::new();
+        let button = ActButton::new(false);
         // At the wall of the vessel, and it goes along when that gives way
         let pushed = Pushed::by_right_wall(&wave, &button.root);
         pushed.set_valign(gtk4::Align::End);
@@ -419,7 +436,7 @@ impl ComposerWidgets {
                 .connect_cursor_position_notify(move |_| {
                     // Once the text has its new lines
                     let c = c.clone();
-                    glib::idle_add_local_once(move || c.look_at_caret());
+                    glib::idle_add_local_once(move || look_at_caret(&c.text_view, &c.wave));
                 });
         }
         {
@@ -470,20 +487,6 @@ impl ComposerWidgets {
     /// How the work ended that was seen here, for the next paint. See [`state`].
     pub fn ended(&self, how: State) {
         self.ended.set(how);
-    }
-
-    fn look_at_caret(&self) {
-        let (caret, _) = self.text_view.cursor_locations(None);
-        let (x, y) = self.text_view.buffer_to_window_coords(
-            gtk4::TextWindowType::Widget,
-            caret.x(),
-            caret.y() + caret.height() / 2,
-        );
-        let at = graphene::Point::new(x as f32, y as f32);
-        if let Some(at) = self.text_view.compute_point(&self.wave, &at) {
-            let at = Look::At(f64::from(at.x()), f64::from(at.y()));
-            self.wave.look_at(State::Typing, Some(at));
-        }
     }
 
     pub fn text(&self) -> String {
@@ -618,6 +621,19 @@ impl ComposerWidgets {
             );
         }
     }
+}
+
+/// Where the face looks while somebody types.
+pub fn look_at_caret(text: &gtk4::TextView, wave: &WaveBar) {
+    let (caret, _) = text.cursor_locations(None);
+    let (x, y) = text.buffer_to_window_coords(
+        gtk4::TextWindowType::Widget,
+        caret.x(),
+        caret.y() + caret.height() / 2,
+    );
+    let at = text.compute_point(wave, &graphene::Point::new(x as f32, y as f32));
+    let at = at.map(|at| Look::At(f64::from(at.x()), f64::from(at.y())));
+    wave.look_at(State::Typing, at);
 }
 
 fn on_path(program: &str) -> bool {
