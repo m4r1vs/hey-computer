@@ -181,7 +181,7 @@ class Tree:
 
     def badge(self):
         """The topmost: others have the same words."""
-        labels = ("Connected", "Connecting", "Revoked", "Error", "Offline")
+        labels = ("Connected*", "Connecting*", "Revoked", "Error", "Offline")
         found = [Box(self, node["dp"], node).up() for label in labels for node in self.matching(label)]
         return min((box for box in found if box.rect[3] < 30), key=lambda box: box.rect[1])
 
