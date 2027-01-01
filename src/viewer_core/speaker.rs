@@ -369,8 +369,9 @@ mod tests {
 
     #[test]
     fn an_answer_without_words_is_not_read() {
-        let (speaker, _) = speaker("silent", WRITES);
+        let (speaker, log) = speaker("silent", WRITES);
         assert_eq!(speaker.read_aloud("```\ncode\n```"), Ok(false));
         assert!(!speaker.is_reading());
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
     }
 }

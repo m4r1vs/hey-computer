@@ -3583,6 +3583,7 @@ impl ViewerController {
     }
 
     fn follow_card_turn(self: &Rc<Self>, turn: StartedTurn) {
+        self.stop_reading();
         detach_active_stream(&self.state);
         let ctx = Rc::new(RefCell::new(StreamTurnContext {
             prompt_for_ui: String::new(),

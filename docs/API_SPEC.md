@@ -138,8 +138,8 @@ properties and treat unknown `type`/`op` values as opaque.
 **Disconnecting** (closing the NDJSON response or the WebSocket, or `cancel_request`) closes the
 reply channel. `ask` with `wait: true`, or with `stream: true` and `caller`: the turn is cancelled
 and coding sessions it started stop. `ask` with `stream: true` and no `caller`: the turn keeps
-running and is presented as if asked without `wait`. `attach`: the observer leaves. `read_aloud`:
-speech stops.
+running and is presented as if asked without `wait`, but never spoken: whoever asks by voice on a
+stream speaks the answer. `attach`: the observer leaves. `read_aloud`: speech stops.
 
 **Cancelling.** `cancel {id}` with a turn or conversation id replies `cancelled {id}` (`id: null` if
 nothing matched); coding sessions started by the turn stop unless `keep_coding: true`. `cancel`
