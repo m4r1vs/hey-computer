@@ -12,9 +12,9 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 1. **Blur active input** — unfocus the bottom composer, sidebar search field, memory editor, or a card (on Linux: a field of it, or a day of a calendar card). A calendar card that shows another day goes back to its own first. In the find field, `Esc` closes the Find bar at once.
 2. **Close active modal overlay or sheet** — dismiss Shortcuts (`?`), Export, or Code Snippet confirmation dialogs.
-3. **Close the sidebar / drawer** — collapse Conversations, Projects, Schedules, Memory, or Coding navigation.
+3. **Close the sidebar / switcher** — on Linux the switcher comes first, and what was typed into it goes before it closes.
 4. **Close the Find bar** — dismiss in-page search and clear active match highlights.
-5. **Dismiss the window** — hides the resident window on macOS (for instant reopen) or closes the window on Linux.
+5. **Dismiss the window** — hides the resident window on macOS (for instant reopen) or closes the window on Linux. From **All conversations** Linux first goes back to the conversation that was open.
 
 > `Esc` **never** cancels an actively streaming turn. Use the explicit **Cancel** control on the turn card or composer to stop a running request.
 
@@ -37,9 +37,9 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
-| `/` or `⌘F` or `Ctrl+f` | `/` or `Ctrl+f` | Open Find in page (or focus sidebar search when the sidebar is open) |
+| `/` or `⌘F` or `Ctrl+f` | `/` or `Ctrl+f` | Open Find in page (or focus the search of the conversations when they are shown) |
 | `n` / `N` | `n` / `N` | Jump to next / previous find match |
-| `⌘K` | `h` then `/` | Open sidebar and focus FTS5 Recall search across Conversations |
+| `⌘K` | `Ctrl+k` | Search the conversations |
 
 ---
 
@@ -69,13 +69,15 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
-| `h` | `h` | Toggle Conversations & Recall sidebar / drawer |
-| `p` | `p` (drawer open) | Open Projects view |
-| `s` | `s` (drawer open) | Open Schedules view |
-| `m` or `M` | `M`, or `m` (drawer open) | Open durable Memory editor |
+| `h` | `h` | Toggle the conversations: the sidebar (macOS) / the switcher (Linux) |
+| — | `H` | All conversations |
+| — | `←` / `→` | Choose an answer to the selected question, with nothing typed |
+| `p` | — | Open Projects view |
+| `s` | — | Open Schedules view |
+| `m` or `M` | — | Open durable Memory editor |
 | `⌘1` – `⌘5` | — | Switch sidebar tab: Conversations (`1`), Projects (`2`), Schedules (`3`), Memory (`4`), Coding (`5`) |
-| `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | Move selection down / up in the open sidebar list |
-| `Enter` | `Enter` | Open the selected sidebar item |
+| `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | `j` / `k`, `↓` / `↑`, `Ctrl+n` / `Ctrl+p` | Move the selection down / up in a list of conversations |
+| `Enter` | `Enter` | Open the selected conversation |
 
 ---
 
@@ -89,7 +91,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | `⌘A` or `Ctrl+a` | `Ctrl+a` | Select all text in the input |
 | `Ctrl+w` | `Ctrl+w` | Delete word backward inside text inputs |
 | `⌘V` | `Ctrl+v` | Paste text, local files, or clipboard screenshots into the composer |
-| `⌘S` or `Ctrl+s` | `Ctrl+s` | Save durable Memory or Project Memory |
+| `⌘S` or `Ctrl+s` | — | Save durable Memory or Project Memory |
 
 ---
 

@@ -2,7 +2,8 @@
 //!
 //! Renders editorial Markdown and interactive cards natively in GTK4 via
 //! `markdown-reformed-gtk4` and [`self::cards`], enforces the exact 5-step
-//! `Escape` chain and Vim normal/drawer/input keybindings ([`self::keys`]),
+//! `Escape` chain and the Vim keys ([`self::keys`]), shows all conversations and
+//! a switcher between them ([`self::nav`]),
 //! syncs `$HOME/.theme/mode`, GTK `prefer-dark-theme`, and
 //! `$HOME/.theme/palette.json` live via GIO `FileMonitor` into dynamic M3
 //! Expressive GTK4 CSS ([`self::theme`]), streams live turns and card actions
@@ -12,14 +13,18 @@
 
 pub mod actions;
 pub mod cards;
-pub mod chrome;
+pub mod composer;
 pub mod external_editor;
+pub mod icons;
 pub mod instance;
 pub mod keys;
 pub mod loader;
 pub mod markdown_view;
+pub mod motion;
+pub mod nav;
 pub mod overlays;
 pub mod palette;
+pub mod shape;
 pub mod state;
 pub mod stream;
 pub mod theme;
@@ -39,8 +44,7 @@ use gtk4::{gdk, gio, glib, graphene, prelude::*};
 use hey_computer::config::Config;
 use hey_computer::copy;
 use hey_computer::ipc;
-use hey_computer::projects::{self, ProjectStatus};
-use hey_computer::protocol::{Reply, Request, StatusNote, TurnWidget, WidgetSpec};
+use hey_computer::protocol::{StatusNote, TurnWidget, WidgetSpec};
 use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
 use hey_computer::viewer_core::{
@@ -56,48 +60,41 @@ use self::actions::{
     REMARKABLE_SEND_TIMEOUT, SnippetOutcome, ViewerResumeState, check_snippet_denied,
     copy_to_clipboard_persistent, execute_snippet_with_timeout, export_text_document_to_dir,
     format_snippet_confirm_preview, is_remarkable_available, load_viewer_resume_state,
-    normalize_lexical, open_obsidian_note, open_path_with_xdg, resolve_downloads_dir,
-    save_to_vault, save_viewer_resume_state, send_url_to_remarkable, validate_remarkable_url,
+    normalize_lexical, open_path_with_xdg, resolve_downloads_dir, save_to_vault,
+    save_viewer_resume_state, send_url_to_remarkable, validate_remarkable_url,
 };
 use self::cards::CardCallbacks;
-use self::chrome::{
-    ComposerCallbacks, ComposerWidgets, DrawerCallbacks, DrawerItemTarget, DrawerWidgets,
-    TopbarCallbacks, TopbarWidgets, parse_composer_slash_prefix,
-};
+use self::composer::{ComposerCallbacks, ComposerWidgets, parse_composer_slash_prefix};
 use self::external_editor::{ExternalEditOutcome, launch_external_editor};
 use self::instance::{
     FocusRequest, ViewerInstanceHandle, ViewerTarget, focus_hyprland_window_by_pid,
-    normalize_state_dir, resolve_initial_target, try_focus_existing,
+    normalize_state_dir, resolve_thread_target, try_focus_existing,
 };
 use self::keys::{KeyDispatcher, install_key_controller};
-use self::loader::{
-    ViewerHistoryFeed, ViewerProjectDetail, ViewerProjectSummary, ViewerScheduleDetail,
-    ViewerScheduleSummary, ViewerThread, is_live_morning_brief, preview_project_subpage,
-};
+use self::loader::{ViewerHistoryFeed, ViewerThread, is_live_morning_brief};
 use self::markdown_view::{
     CardStateMap, MarkdownViewCallbacks, RemarkableButtonRegistry, clear_box, parse_widget_card,
     render_code_output_box, update_remarkable_buttons,
 };
+use self::motion::Spring;
+use self::nav::{ListPage, Pill, RowCallbacks, Switcher, ToolCallbacks, Tools};
 use self::overlays::{
     ExportToastCallbacks, FindCallbacks, FindPillWidgets, ModalOverlayWidgets, ToastKind,
     ToastStackWidgets,
 };
 use self::palette::{WallpaperPalette, detect_system_dark, load_wallpaper_palette};
 use self::state::{
-    CodeRunOutput, CodeRunStatus, DrawerTab, FindState, JumpEntry, JumpList, RemarkableState,
-    ViewMode, ViewerUiState, append_unsent_changes_to_prompt, collect_unsent_card_changes,
+    CodeRunOutput, CodeRunStatus, FindState, JumpEntry, JumpList, RemarkableState, ViewMode,
+    ViewerUiState, append_unsent_changes_to_prompt, collect_unsent_card_changes,
 };
 use self::stream::{
     AskStreamParams, AttachStreamParams, CardActionReply, CardActionResult, CardPictureRequest,
     CardPictures, CardPress, StartedTurn, StreamUiEvent, TtsUiEvent, normalize_ask_profile,
-    send_projects_reload_best_effort, send_schedule_reload_best_effort, spawn_ask_stream,
-    spawn_attach_stream, spawn_tts_stream,
+    spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
 };
-use self::theme::build_css;
+use self::theme::{build_css, switcher_colors};
 use self::views::{
-    ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult, render_project_detail,
-    render_projects_overview, render_schedule_inspector, render_schedules_overview,
-    render_thread_view,
+    ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult, render_thread_view,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -105,6 +102,16 @@ const DEFAULT_APP_ID: &str = "hey_computer.answer";
 
 /// Maximum size for a remote card picture fetch (15 MiB).
 const MAX_REMOTE_CARD_PICTURE_BYTES: usize = 15 * 1024 * 1024;
+
+/// As many conversations as one call gives.
+const FEED_LIMIT: usize = 50;
+
+/// How often a list in sight is read again. Nothing tells an app that an answer
+/// was seen or a question asked somewhere else.
+const FEED_POLL: Duration = Duration::from_secs(3);
+
+/// Every so many of those while no list is in sight, for the count in the pill.
+const QUIET_POLLS: u32 = 4;
 
 /// GLib accepts `-` in every element of an application ID, xdg-desktop-portal
 /// only in the last one.
@@ -239,48 +246,36 @@ pub struct Cli {
     #[arg(long, value_name = "ID")]
     pub turn_id: Option<u64>,
 
-    /// Open the Schedules overview.
-    #[arg(long)]
-    pub schedules: bool,
-
-    /// Open the Schedule Inspector for a schedule ID or name (plus latest output).
+    /// Open the latest conversation of a schedule (ID or name).
     #[arg(long, value_name = "TARGET")]
     pub schedule: Option<String>,
 
-    /// Open the Projects overview.
-    #[arg(
-        long,
-        conflicts_with_all = ["turn_id", "schedule", "schedules", "resume", "project"]
-    )]
-    pub projects: bool,
-
-    /// Open the Project Detail view for a project slug.
-    #[arg(
-        long,
-        value_name = "SLUG",
-        conflicts_with_all = ["turn_id", "schedule", "schedules", "resume", "projects"]
-    )]
-    pub project: Option<String>,
-
-    /// Open the Conversations sidebar drawer on startup.
+    /// Open all conversations.
     #[arg(long)]
     pub history: bool,
 
-    /// Open the Conversations sidebar drawer pre-filtered with this query.
+    /// Open all conversations with this in the search field.
     #[arg(long, value_name = "QUERY")]
     pub recall: Option<String>,
+
+    /// Had pages of their own. Launchers that still ask for one get all
+    /// conversations.
+    #[arg(long, hide = true)]
+    pub schedules: bool,
+    #[arg(long, hide = true)]
+    pub projects: bool,
+    #[arg(long, hide = true, value_name = "SLUG")]
+    pub project: Option<String>,
+    #[arg(long, hide = true)]
+    pub memory: bool,
 
     /// Enable editorial drop caps initially (`D` toggles interactively).
     #[arg(long)]
     pub drop_cap: bool,
 
-    /// Reopen the last viewed conversation/schedule at its saved scroll position.
+    /// Reopen the last viewed conversation at its saved scroll position.
     #[arg(long)]
     pub resume: bool,
-
-    /// Open the Memory tab inside the sidebar drawer.
-    #[arg(long)]
-    pub memory: bool,
 
     /// Auto-focus the bottom "Ask Computer" composer on load.
     #[arg(long)]
@@ -324,8 +319,6 @@ struct AppState {
     active_conversation_id: Cell<Option<u64>>,
     active_stream_abort: RefCell<Option<tokio::task::AbortHandle>>,
     active_stream_seq: Cell<u64>,
-    active_schedule_target: RefCell<Option<String>>,
-    active_project_slug: RefCell<Option<String>>,
     last_view_state: RefCell<ViewerResumeState>,
     hidden_turn_cache: RefCell<HashMap<u64, bool>>,
     last_persisted_state: RefCell<Option<ViewerResumeState>>,
@@ -333,16 +326,11 @@ struct AppState {
     persist_in_flight: Cell<bool>,
     history_search_gen: Cell<u64>,
     thread_load_gen: Cell<u64>,
-    startup_deferred_schedules: bool,
-    startup_deferred_projects: bool,
-    startup_deferred_history: bool,
-    initial_view: &'static str,
+    /// Starts with all conversations.
+    initial_list: bool,
     initial_scroll_y: f64,
-    initial_schedules: RefCell<Vec<ViewerScheduleSummary>>,
-    initial_schedule_detail: RefCell<Option<ViewerScheduleDetail>>,
-    initial_projects: RefCell<Vec<ViewerProjectSummary>>,
-    initial_project_detail: RefCell<Option<ViewerProjectDetail>>,
-    initial_history_feed: RefCell<ViewerHistoryFeed>,
+    /// Already loaded where the window is only a picture.
+    initial_feed: RefCell<Option<ViewerHistoryFeed>>,
     initial_system_dark: bool,
     initial_palette: Option<WallpaperPalette>,
     theme_monitors: RefCell<Vec<gio::FileMonitor>>,
@@ -389,24 +377,13 @@ impl AppState {
     }
 }
 
-fn is_local_daemon_not_running(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ipc::NotRunning>().is_some()
-}
-
 struct ResolvedStartup {
     thread: ViewerThread,
     latest_turn_id: Option<u64>,
-    initial_view: &'static str,
-    schedule_detail: Option<ViewerScheduleDetail>,
-    initial_schedule_target: Option<String>,
-    project_detail: Option<ViewerProjectDetail>,
-    initial_project_slug: Option<String>,
+    /// No conversation was asked for, or there is none.
+    list: bool,
     initial_scroll_y: f64,
     resume_state: ViewerResumeState,
-    schedules: Vec<ViewerScheduleSummary>,
-    projects: Vec<ViewerProjectSummary>,
-    deferred_schedules: bool,
-    deferred_projects: bool,
 }
 
 fn absolutize_path(path: PathBuf) -> PathBuf {
@@ -434,213 +411,66 @@ fn resolve_startup_with_transport(
         .flatten();
     let effective_transport = transport.or(fallback_socket_transport.as_ref());
 
-    let explicit_target = cli.turn_id.is_some()
-        || cli.file.is_some()
-        || cli.schedule.is_some()
-        || cli.schedules
-        || cli.project.is_some()
-        || cli.projects;
-    let saved_resume = if cli.resume && !explicit_target {
-        load_viewer_resume_state(state_dir)
-    } else {
-        None
-    };
-
-    let mut effective_turn_id = cli.turn_id;
-    let mut effective_file = cli.file.clone();
-    let mut effective_schedule = cli.schedule.clone();
-    let mut effective_schedules = cli.schedules;
-    let mut effective_project = cli.project.clone();
-    let mut effective_projects = cli.projects;
-    let mut initial_scroll_y = 0.0;
-
-    if let Some(ref saved) = saved_resume {
-        match saved.view_mode.as_str() {
-            "schedules_overview" => {
-                effective_schedules = true;
-                initial_scroll_y = saved.scroll_y;
-            }
-            "schedule_inspector" if saved.schedule_target.is_some() => {
-                effective_schedule = saved.schedule_target.clone();
-                initial_scroll_y = saved.scroll_y;
-            }
-            "projects_overview" => {
-                effective_projects = true;
-                initial_scroll_y = saved.scroll_y;
-            }
-            "project_detail" if saved.project_slug.is_some() => {
-                effective_project = saved.project_slug.clone();
-                initial_scroll_y = saved.scroll_y;
-            }
-            _ => {
-                effective_turn_id = saved.turn_id;
-                effective_file = saved.file.clone().filter(|p| p.exists());
-                initial_scroll_y = saved.scroll_y;
-            }
-        }
-    }
-
-    let (mut initial_thread, mut latest_turn_id) = loader::resolve_initial_thread_with_transport(
-        local_db_dir,
-        effective_transport,
-        effective_turn_id,
-        effective_file.as_deref(),
-        cli.drop_cap,
-    )?;
-
-    if let Some(ref saved) = saved_resume
-        && saved.view_mode == "thread"
-        && saved.turn_id.is_some()
-        && latest_turn_id.is_none()
-        && initial_thread.turns.is_empty()
-    {
-        let (fallback_thread, fallback_latest) = loader::resolve_initial_thread_with_transport(
-            local_db_dir,
-            effective_transport,
-            None,
-            None,
-            cli.drop_cap,
-        )?;
-        initial_thread = fallback_thread;
-        latest_turn_id = fallback_latest;
-        initial_scroll_y = 0.0;
-    }
-
-    if let Some(ref saved) = saved_resume
-        && saved.view_mode == "thread"
-    {
-        let matched = if let Some(wanted_id) = saved.turn_id {
-            initial_thread
-                .turns
-                .iter()
-                .any(|t| t.turn_id == Some(wanted_id))
-                || latest_turn_id == Some(wanted_id)
-        } else {
-            effective_file.is_some()
-        };
-        if !matched {
-            initial_scroll_y = 0.0;
-        }
-    }
-
-    let eager_all = cli.snapshot.is_some();
-    let load_schedules_eager = eager_all || effective_schedules || effective_schedule.is_some();
-    let load_projects_eager = eager_all || effective_projects || effective_project.is_some();
-
-    let running_ids = if effective_schedules || effective_schedule.is_some() {
-        stream::query_running_schedule_ids_with_transport(effective_transport)
-    } else {
-        Default::default()
-    };
-    let schedules = if load_schedules_eager {
-        loader::load_schedule_summaries_with_transport(
-            local_db_dir,
-            effective_transport,
-            &running_ids,
-        )
-    } else {
-        Vec::new()
-    };
-    let projects_list = if load_projects_eager {
-        loader::load_project_summaries_with_transport(config, local_db_dir, effective_transport)
-    } else {
-        Vec::new()
-    };
-
-    let mut initial_view = "thread";
-    let mut schedule_detail = None;
-    let mut initial_schedule_target = None;
-    let mut project_detail = None;
-    let mut initial_project_slug = None;
-
-    if let Some(ref slug) = effective_project {
-        match loader::load_project_detail_with_transport(
-            config,
-            local_db_dir,
-            effective_transport,
-            slug,
-        ) {
-            Ok(Some(detail)) => {
-                initial_project_slug = Some(detail.summary.slug.clone());
-                project_detail = Some(detail);
-                initial_view = "project_detail";
-            }
-            Ok(None) => {
-                eprintln!(
-                    "hey-computer-viewer: project `{slug}` not found; opening projects overview"
-                );
-                initial_view = "projects_overview";
-                initial_scroll_y = 0.0;
-            }
-            Err(err) => {
-                tracing::warn!("cannot load project `{slug}`: {err:#}");
-                initial_view = "projects_overview";
-                initial_scroll_y = 0.0;
-            }
-        }
-    } else if effective_projects {
-        initial_view = "projects_overview";
-    } else if let Some(ref target) = effective_schedule {
-        match loader::load_schedule_detail_with_transport(
+    let mut turn_id = cli.turn_id;
+    let mut file = cli.file.clone();
+    let mut scroll_y = 0.0;
+    let explicit = turn_id.is_some() || file.is_some();
+    if !explicit && let Some(ref target) = cli.schedule {
+        turn_id = loader::load_schedule_detail_with_transport(
             local_db_dir,
             effective_transport,
             target,
-            &running_ids,
+            &HashSet::new(),
             cli.drop_cap,
-        ) {
-            Ok(Some(detail)) => {
-                if let Some(lt_id) = detail.latest_turn.as_ref().and_then(|t| t.turn_id) {
-                    latest_turn_id = Some(lt_id);
-                }
-                initial_schedule_target = Some(detail.summary.name.clone());
-                schedule_detail = Some(detail);
-                initial_view = "schedule_inspector";
-            }
-            Ok(None) => {
-                eprintln!(
-                    "hey-computer-viewer: schedule `{target}` not found; opening schedules overview"
-                );
-                initial_view = "schedules_overview";
-                initial_scroll_y = 0.0;
-            }
-            Err(err) => {
-                tracing::warn!("cannot load schedule `{target}`: {err:#}");
-                initial_view = "schedules_overview";
-                initial_scroll_y = 0.0;
-            }
-        }
-    } else if effective_schedules {
-        initial_view = "schedules_overview";
+        )?
+        .and_then(|detail| detail.latest_turn)
+        .and_then(|turn| turn.turn_id);
+    } else if !explicit
+        && cli.resume
+        && let Some(saved) = load_viewer_resume_state(state_dir)
+        // Another one is from a page that is gone
+        && saved.view_mode == "thread"
+    {
+        turn_id = saved.turn_id;
+        file = saved.file.filter(|path| path.exists());
+        scroll_y = saved.scroll_y;
+    }
+
+    let (thread, latest_turn_id) = if turn_id.is_some() || file.is_some() {
+        loader::resolve_initial_thread_with_transport(
+            local_db_dir,
+            effective_transport,
+            turn_id,
+            file.as_deref(),
+            cli.drop_cap,
+        )?
+    } else {
+        (loader::empty_thread(cli.drop_cap), None)
+    };
+    let list = thread.turns.is_empty();
+    if list {
+        scroll_y = 0.0;
     }
 
     let resume_state = ViewerResumeState {
-        view_mode: initial_view.to_string(),
+        view_mode: "thread".to_string(),
         turn_id: latest_turn_id,
-        file: if initial_view == "thread" && latest_turn_id.is_none() {
-            effective_file.filter(|p| p.exists()).map(absolutize_path)
-        } else {
+        file: if list || latest_turn_id.is_some() {
             None
+        } else {
+            file.filter(|path| path.exists()).map(absolutize_path)
         },
-        schedule_target: initial_schedule_target.clone(),
-        project_slug: initial_project_slug.clone(),
-        scroll_y: initial_scroll_y,
+        scroll_y,
+        ..ViewerResumeState::default()
     }
     .normalized();
 
     Ok(ResolvedStartup {
-        thread: initial_thread,
+        thread,
         latest_turn_id,
-        initial_view,
-        schedule_detail,
-        initial_schedule_target,
-        project_detail,
-        initial_project_slug,
-        initial_scroll_y,
+        list,
+        initial_scroll_y: scroll_y,
         resume_state,
-        schedules,
-        projects: projects_list,
-        deferred_schedules: !load_schedules_eager,
-        deferred_projects: !load_projects_eager,
     })
 }
 
@@ -699,20 +529,8 @@ fn sync_instance_target(state: &AppState) {
     };
     let last = state.last_view_state.borrow();
     let thread = state.active_thread.borrow();
-    let project_slug = state.active_project_slug.borrow();
-    let schedule_target = state.active_schedule_target.borrow();
-    let file_path = last.file.as_deref().map(Path::new);
-    let mut target = resolve_initial_target(
-        &last.view_mode,
-        &thread,
-        file_path,
-        project_slug.as_deref().or(last.project_slug.as_deref()),
-        schedule_target
-            .as_deref()
-            .or(last.schedule_target.as_deref()),
-    );
+    let mut target = resolve_thread_target(&thread, last.file.as_deref());
     if matches!(target, ViewerTarget::Empty)
-        && last.view_mode == "thread"
         && let Some(cid) = state
             .active_conversation_id
             .get()
@@ -813,14 +631,6 @@ fn persist_view_state_async(state: &Rc<AppState>) {
             }
         }
     });
-}
-
-fn effective_memory_config(state: &AppState) -> Config {
-    let mut cfg = state.config.clone();
-    if let Some(ref dir) = state.state_dir {
-        cfg.state_dir = dir.clone();
-    }
-    cfg
 }
 
 fn resolve_is_dark(force_theme: Option<ForceTheme>, system_dark: bool) -> bool {
@@ -1150,29 +960,18 @@ pub fn run() -> Result<()> {
     )?;
     let initial_thread = startup.thread;
     let latest_turn_id = startup.latest_turn_id;
-    let initial_view = startup.initial_view;
-    let schedule_detail = startup.schedule_detail;
-    let initial_schedule_target = startup.initial_schedule_target;
-    let project_detail = startup.project_detail;
-    let initial_project_slug = startup.initial_project_slug;
     let initial_scroll_y = startup.initial_scroll_y;
     let initial_resume_state = startup.resume_state;
-    let schedules = startup.schedules;
-    let projects_list = startup.projects;
 
-    let initial_recall_query = cli.recall.as_deref().unwrap_or("");
-    let load_history_eager = cli.snapshot.is_some() || cli.history || cli.recall.is_some();
-    let history_feed = if load_history_eager {
+    let initial_feed = cli.snapshot.is_some().then(|| {
         query_history_feed_with_live_status_transport(
             local_store_dir,
             None,
             transport.as_ref(),
-            initial_recall_query,
-            30,
+            "",
+            FEED_LIMIT,
         )
-    } else {
-        ViewerHistoryFeed::default()
-    };
+    });
 
     let system_dark = detect_system_dark();
     let initial_palette = load_wallpaper_palette();
@@ -1188,13 +987,7 @@ pub fn run() -> Result<()> {
     };
     glib::set_prgname(Some(&app_id));
 
-    let initial_target = resolve_initial_target(
-        initial_view,
-        &initial_thread,
-        cli.file.as_deref(),
-        initial_project_slug.as_deref(),
-        initial_schedule_target.as_deref(),
-    );
+    let initial_target = resolve_thread_target(&initial_thread, cli.file.as_deref());
 
     let (instance_handle, focus_rx) = if cli.snapshot.is_none() {
         let focus_req = FocusRequest {
@@ -1203,7 +996,6 @@ pub fn run() -> Result<()> {
             turn_id: latest_turn_id,
             focus_composer: cli.focus_composer,
             open_history: cli.history || cli.recall.is_some(),
-            open_memory: cli.memory,
             recall_query: cli.recall.clone(),
             initial_find: cli.initial_find.clone(),
         };
@@ -1236,8 +1028,6 @@ pub fn run() -> Result<()> {
         active_conversation_id: Cell::new(initial_active_conv),
         active_stream_abort: RefCell::new(None),
         active_stream_seq: Cell::new(0),
-        active_schedule_target: RefCell::new(initial_schedule_target),
-        active_project_slug: RefCell::new(initial_project_slug),
         last_view_state: RefCell::new(initial_resume_state),
         hidden_turn_cache: RefCell::new(HashMap::new()),
         last_persisted_state: RefCell::new(None),
@@ -1245,16 +1035,9 @@ pub fn run() -> Result<()> {
         persist_in_flight: Cell::new(false),
         history_search_gen: Cell::new(0),
         thread_load_gen: Cell::new(0),
-        startup_deferred_schedules: startup.deferred_schedules,
-        startup_deferred_projects: startup.deferred_projects,
-        startup_deferred_history: !load_history_eager,
-        initial_view,
+        initial_list: startup.list,
         initial_scroll_y,
-        initial_schedules: RefCell::new(schedules),
-        initial_schedule_detail: RefCell::new(schedule_detail),
-        initial_projects: RefCell::new(projects_list),
-        initial_project_detail: RefCell::new(project_detail),
-        initial_history_feed: RefCell::new(history_feed),
+        initial_feed: RefCell::new(initial_feed),
         initial_system_dark: system_dark,
         initial_palette,
         theme_monitors: RefCell::new(Vec::new()),
@@ -1304,8 +1087,6 @@ Live GTK4 Controller
 struct LiveStreamOptions {
     profile: Option<String>,
     explicit_reply_to: Option<u64>,
-    new_conversation: bool,
-    project: Option<String>,
     hide_prompt: bool,
     interrupt: bool,
 }
@@ -1326,8 +1107,13 @@ struct ViewerController {
     css_provider: gtk4::CssProvider,
     main_scroll: gtk4::ScrolledWindow,
     column_box: gtk4::Box,
-    topbar: TopbarWidgets,
-    drawer: DrawerWidgets,
+    column_clamp: ClampBin,
+    /// The conversation, and all of them.
+    pages: gtk4::Stack,
+    tools: Tools,
+    switcher: Switcher,
+    list_page: ListPage,
+    composer_clamp: ClampBin,
     composer: ComposerWidgets,
     find_pill: FindPillWidgets,
     modal: ModalOverlayWidgets,
@@ -1338,12 +1124,14 @@ struct ViewerController {
     remarkable_buttons: RemarkableButtonRegistry,
     last_render: RefCell<ViewRenderResult>,
     current_palette: RefCell<Option<WallpaperPalette>>,
-    scroll_anim_gen: Cell<u64>,
+    scroll_spring: Cell<Option<Spring>>,
+    scroll_running: Cell<bool>,
     scroll_save_debounce: RefCell<Option<glib::SourceId>>,
     suppress_scroll_follow_check: Cell<bool>,
     card_pictures: Arc<CardPictures>,
     remarkable_available: bool,
-    memory_loaded: Cell<bool>,
+    /// The turn that was last reported as seen, and whether it was still running.
+    seen: Cell<Option<(u64, bool)>>,
 }
 
 fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
@@ -1354,36 +1142,14 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     }
     let glass = state.cli.snapshot.is_none();
     let initial_dark = resolve_is_dark(state.cli.force_theme, state.initial_system_dark);
-    let initial_mode = match state.initial_view {
-        "schedules_overview" => ViewMode::SchedulesOverview,
-        "schedule_inspector" => ViewMode::ScheduleInspector(
-            state
-                .active_schedule_target
-                .borrow()
-                .clone()
-                .unwrap_or_default(),
-        ),
-        "projects_overview" => ViewMode::ProjectsOverview,
-        "project_detail" => ViewMode::ProjectDetail(
-            state
-                .active_project_slug
-                .borrow()
-                .clone()
-                .unwrap_or_default(),
-        ),
-        _ => ViewMode::Thread,
+    let initial_mode = if state.initial_list {
+        ViewMode::List
+    } else {
+        ViewMode::Thread
     };
 
     let available_profiles = build_available_profiles(&state.config);
     let initial_thread = state.active_thread.borrow().clone();
-    let initial_drawer_open = state.cli.history || state.cli.recall.is_some() || state.cli.memory;
-    let initial_drawer_tab = if state.cli.memory {
-        DrawerTab::Memory
-    } else {
-        DrawerTab::Conversations
-    };
-    let initial_drawer_query = state.cli.recall.clone().unwrap_or_default();
-
     let mut initial_find = FindState::default();
     if let Some(ref fq) = state.cli.initial_find
         && !fq.is_empty()
@@ -1395,16 +1161,8 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     let ui_state = ViewerUiState {
         view_mode: initial_mode,
         thread: initial_thread,
-        schedules: state.initial_schedules.borrow_mut().drain(..).collect(),
-        schedule_detail: state.initial_schedule_detail.borrow_mut().take(),
-        projects: state.initial_projects.borrow_mut().drain(..).collect(),
-        project_detail: state.initial_project_detail.borrow_mut().take(),
-        history_feed: std::mem::take(&mut *state.initial_history_feed.borrow_mut()),
-        drawer_open: initial_drawer_open,
-        drawer_tab: initial_drawer_tab,
-        drawer_query: initial_drawer_query.clone(),
-        drawer_selected: 0,
-        projects_show_all: false,
+        feed: state.initial_feed.borrow_mut().take(),
+        search: None,
         drop_cap_enabled: state.cli.drop_cap,
         show_turn_info: false,
         selected_profile: "auto".to_string(),
@@ -1419,7 +1177,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         turns_runtime: HashMap::new(),
         card_states: HashMap::new(),
         remarkable_states: HashMap::new(),
-        expanded_subpages: HashMap::new(),
         active_card_day_key: None,
     };
 
@@ -1444,62 +1201,55 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         })
     }
 
-    let topbar = TopbarWidgets::build(TopbarCallbacks {
-        on_toggle_drawer: with_ctrl(&ctrl_slot, |c| c.toggle_drawer()),
-        on_copy_id: with_ctrl(&ctrl_slot, |c| c.copy_active_id()),
-        on_toggle_speak: with_ctrl(&ctrl_slot, |c| c.toggle_speak()),
-        on_copy_markdown: with_ctrl(&ctrl_slot, |c| c.copy_full_markdown()),
-        on_toggle_info: with_ctrl(&ctrl_slot, |c| c.toggle_turn_info()),
-        on_toggle_help: with_ctrl(&ctrl_slot, |c| c.toggle_shortcuts_modal()),
-    });
+    fn with_ctrl_arg<T: 'static>(
+        slot: &Rc<RefCell<Option<std::rc::Weak<ViewerController>>>>,
+        f: impl Fn(&Rc<ViewerController>, T) + 'static,
+    ) -> Rc<dyn Fn(T)> {
+        let s = Rc::clone(slot);
+        Rc::new(move |arg| {
+            if let Some(c) = s.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                f(&c, arg);
+            }
+        })
+    }
 
-    let drawer = DrawerWidgets::build(DrawerCallbacks {
-        on_close: with_ctrl(&ctrl_slot, |c| c.close_drawer()),
-        on_select_tab: {
-            let s = Rc::clone(&ctrl_slot);
-            Rc::new(move |tab| {
-                if let Some(c) = s.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    c.select_drawer_tab(tab);
-                }
-            })
-        },
-        on_search_changed: {
-            let s = Rc::clone(&ctrl_slot);
-            Rc::new(move |query| {
-                if let Some(c) = s.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    c.on_drawer_search_changed(query);
-                }
-            })
-        },
-        on_toggle_projects_scope: with_ctrl(&ctrl_slot, |c| c.toggle_projects_scope()),
-        on_open_projects_overview: with_ctrl(&ctrl_slot, |c| {
-            c.close_drawer();
-            c.open_projects_overview();
-        }),
-        on_open_schedules_overview: with_ctrl(&ctrl_slot, |c| {
-            c.close_drawer();
-            c.open_schedules_overview();
-        }),
-        on_refresh_schedules: with_ctrl(&ctrl_slot, |c| c.refresh_schedules()),
-        on_new_conversation: with_ctrl(&ctrl_slot, |c| c.start_new_conversation()),
-        on_activate_item: {
-            let s = Rc::clone(&ctrl_slot);
-            Rc::new(move |target| {
-                if let Some(c) = s.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    c.activate_drawer_item(target);
-                }
-            })
-        },
-        on_reload_memory: with_ctrl(&ctrl_slot, |c| c.load_memory()),
-        on_save_memory: {
-            let s = Rc::clone(&ctrl_slot);
-            Rc::new(move |content| {
-                if let Some(c) = s.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                    c.save_memory(content);
-                }
-            })
-        },
+    let pill = Pill::new(with_ctrl(&ctrl_slot, |c| c.toggle_switcher()));
+    let tools = Tools::new(ToolCallbacks {
+        on_speak: with_ctrl(&ctrl_slot, |c| c.toggle_speak()),
+        on_copy: with_ctrl(&ctrl_slot, |c| c.copy_full_markdown()),
+        on_find: with_ctrl(&ctrl_slot, |c| c.open_find(None)),
+        on_export: with_ctrl(&ctrl_slot, |c| c.open_export_modal()),
+        on_info: with_ctrl(&ctrl_slot, |c| c.toggle_turn_info()),
+        on_shortcuts: with_ctrl(&ctrl_slot, |c| c.toggle_shortcuts_modal()),
     });
+    let row_callbacks = RowCallbacks {
+        on_open: with_ctrl_arg(&ctrl_slot, |c, turn_id| {
+            c.close_switcher();
+            c.push_jump_point();
+            c.open_turn(turn_id);
+        }),
+        on_answer: {
+            let s = Rc::clone(&ctrl_slot);
+            Rc::new(move |conversation, answer| {
+                if let Some(c) = s.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                    c.answer_pending_question(conversation, answer);
+                }
+            })
+        },
+    };
+    let on_search = with_ctrl_arg(&ctrl_slot, |c, query: String| c.search(query));
+    let switcher = Switcher::new(
+        &pill,
+        row_callbacks.clone(),
+        Rc::clone(&on_search),
+        with_ctrl(&ctrl_slot, |c| {
+            c.close_switcher();
+            c.push_jump_point();
+            c.open_list();
+        }),
+        with_ctrl(&ctrl_slot, |c| c.close_switcher()),
+    );
+    let list_page = ListPage::new(row_callbacks, on_search);
 
     let composer = ComposerWidgets::build(ComposerCallbacks {
         on_send: with_ctrl(&ctrl_slot, |c| c.send_from_composer(false)),
@@ -1542,6 +1292,17 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .child(&column_clamp)
         .build();
 
+    // What was there fades while the new one slides into its place
+    let pages = gtk4::Stack::builder()
+        .transition_type(gtk4::StackTransitionType::Crossfade)
+        .transition_duration(150)
+        .hhomogeneous(true)
+        .vhomogeneous(true)
+        .vexpand(true)
+        .build();
+    pages.add_named(&main_scroll, Some(ViewMode::Thread.page()));
+    pages.add_named(&list_page.root, Some(ViewMode::List.page()));
+
     let composer_clamp = ClampBin::new(760);
     composer_clamp.set_child(Some(&composer.root));
 
@@ -1552,15 +1313,15 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .vexpand(true)
         .css_classes(["hc-root"])
         .build();
-    root_box.append(&topbar.root);
-    root_box.append(&main_scroll);
+    root_box.append(&pages);
     root_box.append(&composer_clamp);
 
     let root_overlay = gtk4::Overlay::new();
     root_overlay.set_child(Some(&root_box));
+    root_overlay.add_overlay(&pill.root);
+    root_overlay.add_overlay(&tools.root);
     root_overlay.add_overlay(&find_pill.root);
-    root_overlay.add_overlay(&drawer.scrim);
-    root_overlay.add_overlay(&drawer.panel);
+    root_overlay.add_overlay(&switcher.root);
     root_overlay.add_overlay(&modal.scrim);
     root_overlay.add_overlay(&modal.card_holder);
     root_overlay.add_overlay(&toasts.root);
@@ -1594,8 +1355,12 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         css_provider,
         main_scroll: main_scroll.clone(),
         column_box,
-        topbar,
-        drawer,
+        column_clamp,
+        pages,
+        tools,
+        switcher,
+        list_page,
+        composer_clamp,
         composer,
         find_pill,
         modal,
@@ -1606,12 +1371,13 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         remarkable_buttons: Rc::new(RefCell::new(HashMap::new())),
         last_render: RefCell::new(ViewRenderResult::default()),
         current_palette: RefCell::new(state.initial_palette.clone()),
-        scroll_anim_gen: Cell::new(0),
+        scroll_spring: Cell::new(None),
+        scroll_running: Cell::new(false),
         scroll_save_debounce: RefCell::new(None),
         suppress_scroll_follow_check: Cell::new(false),
         card_pictures: Arc::new(CardPictures::default()),
         remarkable_available,
-        memory_loaded: Cell::new(false),
+        seen: Cell::new(None),
     });
 
     *ctrl_slot.borrow_mut() = Some(Rc::downgrade(&controller));
@@ -1656,26 +1422,28 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     // Live theme & wallpaper palette watcher.
     setup_live_theme_watcher(&controller);
 
+    // An answer that came while another window was in front is seen now.
+    {
+        let ctrl_weak = Rc::downgrade(&controller);
+        window.connect_is_active_notify(move |_| {
+            if let Some(c) = ctrl_weak.upgrade() {
+                c.mark_seen();
+            }
+        });
+    }
+
     // Initial UI sync & render.
-    if !initial_drawer_query.is_empty() {
-        controller
-            .drawer
-            .set_search_text_silent(&initial_drawer_query);
-    }
-    controller.drawer.set_open(initial_drawer_open);
-    if initial_drawer_open {
-        controller.refresh_drawer_contents();
-        if initial_drawer_tab == DrawerTab::Memory {
-            controller.load_memory();
-        }
-    }
     if let Some(ref fq) = state.cli.initial_find
         && !fq.is_empty()
     {
         controller.find_pill.open(Some(fq));
     }
 
+    controller.pages.set_visible_child_name(initial_mode.page());
     controller.render_current_view();
+    if state.cli.history || state.cli.recall.is_some() {
+        controller.show_history(state.cli.recall.as_deref());
+    }
 
     // Restore saved scroll offset after layout settles.
     if state.initial_scroll_y > 0.0 {
@@ -1687,7 +1455,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     }
 
     // Focus composer if requested via `--focus-composer`.
-    if state.cli.focus_composer {
+    if state.cli.focus_composer && !state.initial_list {
         let c = Rc::clone(&controller);
         glib::idle_add_local_once(move || {
             c.composer.focus_end();
@@ -1698,7 +1466,8 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     if state.cli.snapshot.is_none() {
         let c = Rc::clone(&controller);
         glib::idle_add_local_once(move || {
-            c.run_startup_warmup();
+            c.refresh_feed();
+            c.poll_feed();
             let is_thread = c.ui.borrow().view_mode == ViewMode::Thread;
             if is_thread && let Some(conv_id) = c.state.active_conversation_id.get() {
                 c.start_attach_stream(conv_id);
@@ -1734,6 +1503,10 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
 
     window.present();
     controller.drop_label_focus();
+    if state.initial_list && state.cli.recall.is_none() {
+        // The keys of the list come first, and `/` is the way into its search
+        gtk4::prelude::GtkWindowExt::set_focus(&window, gtk4::Widget::NONE);
+    }
 }
 
 impl ViewerController {
@@ -1752,6 +1525,8 @@ impl ViewerController {
         let pal = self.current_palette.borrow();
         let css = build_css(pal.as_ref(), dark, glass);
         self.css_provider.load_from_string(&css);
+        self.switcher
+            .set_colors(switcher_colors(pal.as_ref(), dark));
         if glass {
             self.window.add_css_class("hc-glass");
         } else {
@@ -1764,20 +1539,24 @@ impl ViewerController {
         let dispatcher = Rc::new(KeyDispatcher {
             window: self.window.clone(),
             find_entry: self.find_pill.entry.clone(),
-            drawer_search_entry: self.drawer.search_entry.clone(),
-            drawer_memory_view: self.drawer.memory_text_view.clone(),
+            switcher_entry: self.switcher.entry.clone(),
+            list_entry: self.list_page.entry.clone(),
             composer_view: self.composer.text_view.clone(),
-            get_project_memory_view: {
+            is_switcher_open: {
                 let c = Rc::clone(&c);
-                Rc::new(move || c.last_render.borrow().project_memory_editor.clone())
+                Rc::new(move || c.switcher.is_open())
             },
-            is_drawer_open: {
+            is_on_list: {
                 let c = Rc::clone(&c);
-                Rc::new(move || c.ui.borrow().drawer_open)
+                Rc::new(move || c.ui.borrow().view_mode == ViewMode::List)
             },
-            drawer_tab: {
+            has_way_back: {
                 let c = Rc::clone(&c);
-                Rc::new(move || c.ui.borrow().drawer_tab)
+                Rc::new(move || c.ui.borrow().jump_list.has_past())
+            },
+            is_menu_open: {
+                let c = Rc::clone(&c);
+                Rc::new(move || c.tools.is_menu_open())
             },
             is_find_open: {
                 let c = Rc::clone(&c);
@@ -1802,9 +1581,26 @@ impl ViewerController {
                 let c = Rc::clone(&c);
                 Rc::new(move || c.modal.close())
             },
-            on_close_drawer: {
+            on_close_menu: {
                 let c = Rc::clone(&c);
-                Rc::new(move || c.close_drawer())
+                Rc::new(move || c.tools.close_menu())
+            },
+            on_close_switcher: {
+                let c = Rc::clone(&c);
+                // What was typed goes first
+                Rc::new(move || {
+                    if !c.switcher.clear() {
+                        c.close_switcher();
+                    }
+                })
+            },
+            on_clear_list_search: {
+                let c = Rc::clone(&c);
+                Rc::new(move || {
+                    if !c.list_page.clear() {
+                        gtk4::prelude::GtkWindowExt::set_focus(&c.window, gtk4::Widget::NONE);
+                    }
+                })
             },
             on_close_find: {
                 let c = Rc::clone(&c);
@@ -1901,36 +1697,44 @@ impl ViewerController {
                 let c = Rc::clone(&c);
                 Rc::new(move || c.toggle_shortcuts_modal())
             },
-            on_toggle_drawer: {
+            on_toggle_switcher: {
                 let c = Rc::clone(&c);
-                Rc::new(move || c.toggle_drawer())
+                Rc::new(move || c.toggle_switcher())
             },
-            on_open_drawer_tab: {
-                let c = Rc::clone(&c);
-                Rc::new(move |tab| {
-                    c.open_drawer(tab);
-                })
-            },
-            on_open_projects_overview: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.open_projects_overview())
-            },
-            on_open_schedules_overview: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.open_schedules_overview())
-            },
-            on_drawer_move: {
-                let c = Rc::clone(&c);
-                Rc::new(move |delta| {
-                    let next = c.drawer.move_selection(delta);
-                    c.ui.borrow_mut().drawer_selected = next;
-                })
-            },
-            on_drawer_activate: {
+            on_open_list: {
                 let c = Rc::clone(&c);
                 Rc::new(move || {
-                    if let Some(target) = c.drawer.selected_target() {
-                        c.activate_drawer_item(target);
+                    c.push_jump_point();
+                    c.open_list();
+                })
+            },
+            on_list_move: {
+                let c = Rc::clone(&c);
+                Rc::new(move |by| {
+                    if c.switcher.is_open() {
+                        c.switcher.step(by);
+                    } else {
+                        c.list_page.step(by);
+                    }
+                })
+            },
+            on_list_answer: {
+                let c = Rc::clone(&c);
+                Rc::new(move |by| {
+                    if c.switcher.is_open() {
+                        c.switcher.step_answer(by)
+                    } else {
+                        c.list_page.step_answer(by)
+                    }
+                })
+            },
+            on_list_activate: {
+                let c = Rc::clone(&c);
+                Rc::new(move || {
+                    if c.switcher.is_open() {
+                        c.switcher.activate();
+                    } else {
+                        c.list_page.activate();
                     }
                 })
             },
@@ -1945,17 +1749,6 @@ impl ViewerController {
             on_composer_external_edit: {
                 let c = Rc::clone(&c);
                 Rc::new(move || c.launch_composer_external_editor())
-            },
-            on_save_memory: {
-                let c = Rc::clone(&c);
-                Rc::new(move || {
-                    let content = c.drawer.memory_text();
-                    c.save_memory(content);
-                })
-            },
-            on_save_project_memory: {
-                let c = Rc::clone(&c);
-                Rc::new(move |slug, content| c.save_project_memory(slug, content))
             },
         });
 
@@ -2070,78 +1863,6 @@ impl ViewerController {
         };
 
         ViewCallbacks {
-            on_open_project: {
-                let c = Rc::clone(&c);
-                Rc::new(move |slug| c.open_project(slug))
-            },
-            on_untag_project: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.untag_thread_project())
-            },
-            on_open_projects_overview: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.open_projects_overview())
-            },
-            on_toggle_projects_scope: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.toggle_projects_scope())
-            },
-            on_refresh_projects: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.refresh_projects())
-            },
-            on_update_project_meta: {
-                let c = Rc::clone(&c);
-                Rc::new(move |slug, status, pinned| c.update_project_meta(slug, status, pinned))
-            },
-            on_open_obsidian: {
-                let c = Rc::clone(&c);
-                Rc::new(move |rel_path| c.open_obsidian_note_action(rel_path))
-            },
-            on_toggle_subpage_preview: {
-                let c = Rc::clone(&c);
-                Rc::new(move |slug, rel_path| c.toggle_subpage_preview(slug, rel_path))
-            },
-            on_save_project_memory: {
-                let c = Rc::clone(&c);
-                Rc::new(move |slug, content| c.save_project_memory(slug, content))
-            },
-            on_ask_in_project: {
-                let c = Rc::clone(&c);
-                Rc::new(move |slug| c.ask_in_project(slug))
-            },
-            on_coding_takeover: {
-                let c = Rc::clone(&c);
-                Rc::new(move |id| c.run_coding_action(id, true))
-            },
-            on_coding_handback: {
-                let c = Rc::clone(&c);
-                Rc::new(move |id| c.run_coding_action(id, false))
-            },
-            on_open_schedules_overview: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.open_schedules_overview())
-            },
-            on_open_schedule: {
-                let c = Rc::clone(&c);
-                Rc::new(move |target| c.open_schedule(target))
-            },
-            on_refresh_schedules: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.refresh_schedules())
-            },
-            on_schedule_action: {
-                let c = Rc::clone(&c);
-                Rc::new(move |action, target| c.run_schedule_action(action, target))
-            },
-            on_back_to_chat: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.switch_to_thread_view())
-            },
-            on_open_turn: {
-                let c = Rc::clone(&c);
-                Rc::new(move |turn_id| c.open_turn(turn_id))
-            },
             on_copy_turn_id: {
                 let c = Rc::clone(&c);
                 Rc::new(move |cid, tid| {
@@ -2201,37 +1922,7 @@ impl ViewerController {
             callbacks: &callbacks,
         };
 
-        let rendered = match &ui_guard.view_mode {
-            ViewMode::Thread => render_thread_view(&self.column_box, &env),
-            ViewMode::SchedulesOverview => {
-                render_schedules_overview(&self.column_box, &ui_guard.schedules, &callbacks)
-            }
-            ViewMode::ScheduleInspector(_) => {
-                if let Some(ref detail) = ui_guard.schedule_detail {
-                    render_schedule_inspector(&self.column_box, detail, &env)
-                } else {
-                    render_schedules_overview(&self.column_box, &ui_guard.schedules, &callbacks)
-                }
-            }
-            ViewMode::ProjectsOverview => render_projects_overview(
-                &self.column_box,
-                &ui_guard.projects,
-                ui_guard.projects_show_all,
-                &callbacks,
-            ),
-            ViewMode::ProjectDetail(_) => {
-                if let Some(ref detail) = ui_guard.project_detail {
-                    render_project_detail(&self.column_box, detail, &env)
-                } else {
-                    render_projects_overview(
-                        &self.column_box,
-                        &ui_guard.projects,
-                        ui_guard.projects_show_all,
-                        &callbacks,
-                    )
-                }
-            }
-        };
+        let rendered = render_thread_view(&self.column_box, &env);
 
         let total_matches = rendered.find_matches.len();
         drop(ui_guard);
@@ -2255,38 +1946,22 @@ impl ViewerController {
 
     fn refresh_chrome_state(&self) {
         let ui = self.ui.borrow();
-        let (title, id_chip) = match &ui.view_mode {
-            ViewMode::Thread => {
-                let chip = self.active_id_chip(&ui);
-                (ui.thread.title.clone(), chip)
-            }
-            ViewMode::SchedulesOverview => (copy::shared().sections.schedules.clone(), None),
-            ViewMode::ScheduleInspector(target) => {
-                let t = ui
-                    .schedule_detail
-                    .as_ref()
-                    .map(|d| d.summary.title.clone())
-                    .unwrap_or_else(|| target.clone());
-                (t, None)
-            }
-            ViewMode::ProjectsOverview => (copy::shared().sections.projects.clone(), None),
-            ViewMode::ProjectDetail(slug) => {
-                let t = ui
-                    .project_detail
-                    .as_ref()
-                    .map(|d| d.summary.title.clone())
-                    .unwrap_or_else(|| slug.clone());
-                (t, None)
-            }
+        let on_list = ui.view_mode == ViewMode::List;
+        let title = if on_list {
+            copy::shared().list.all.clone()
+        } else {
+            ui.thread.title.clone()
         };
-        let drawer_open = ui.drawer_open;
-        let tts = ui.tts_playing;
-        let show_info = ui.show_turn_info;
+        let waiting = ui.feed.as_ref().map_or(0, nav::waiting);
+        let speaking = ui.tts_playing;
         drop(ui);
 
         self.window.set_title(Some(&format_window_title(&title)));
-        self.topbar
-            .update(&title, id_chip.as_deref(), drawer_open, tts, show_info);
+        self.switcher.set_title(&title, waiting);
+        self.tools.update(on_list, speaking);
+        // A file has nobody to go on talking with
+        self.composer_clamp
+            .set_visible(!on_list && self.resolve_active_conversation_id().is_some());
         self.refresh_composer_state();
     }
 
@@ -2346,7 +2021,7 @@ impl ViewerController {
     fn current_jump_entry(&self) -> JumpEntry {
         let ui = self.ui.borrow();
         JumpEntry {
-            mode: ui.view_mode.clone(),
+            mode: ui.view_mode,
             turn_id: self.state.latest_turn_id.get(),
             scroll_y: self.main_scroll.vadjustment().value(),
         }
@@ -2379,35 +2054,14 @@ impl ViewerController {
             self.scroll_to_smooth(entry.scroll_y);
             return;
         }
-        match entry.mode {
-            ViewMode::Thread => {
-                if let Some(tid) = entry.turn_id {
-                    self.open_turn_at_scroll(tid, entry.scroll_y);
-                } else {
-                    self.switch_to_thread_view();
-                    self.scroll_to_immediate(entry.scroll_y);
-                }
-            }
-            ViewMode::SchedulesOverview => {
-                self.open_schedules_overview();
-                self.scroll_to_immediate(entry.scroll_y);
-            }
-            ViewMode::ScheduleInspector(target) => {
-                self.open_schedule(target);
-            }
-            ViewMode::ProjectsOverview => {
-                self.open_projects_overview();
-                self.scroll_to_immediate(entry.scroll_y);
-            }
-            ViewMode::ProjectDetail(slug) => {
-                self.open_project(slug);
-            }
+        match (entry.mode, entry.turn_id) {
+            (ViewMode::Thread, Some(turn_id)) => self.open_turn_at_scroll(turn_id, entry.scroll_y),
+            (ViewMode::Thread, None) | (ViewMode::List, _) => self.open_list(),
         }
     }
 
     fn scroll_to_immediate(&self, target_y: f64) {
-        self.scroll_anim_gen
-            .set(self.scroll_anim_gen.get().wrapping_add(1));
+        self.scroll_spring.set(None);
         let vadj = self.main_scroll.vadjustment();
         let max_v = (vadj.upper() - vadj.page_size()).max(0.0);
         self.suppress_scroll_follow_check.set(true);
@@ -2431,29 +2085,38 @@ impl ViewerController {
             vadj.set_value(end_y);
             return;
         }
-        let anim_seq = self.scroll_anim_gen.get().wrapping_add(1);
-        self.scroll_anim_gen.set(anim_seq);
-
-        let steps = 6u32;
-        let step = Cell::new(0u32);
-        let c = Rc::clone(self);
-        glib::timeout_add_local(Duration::from_millis(14), move || {
-            if c.scroll_anim_gen.get() != anim_seq {
-                return glib::ControlFlow::Break;
-            }
-            let next_step = step.get() + 1;
-            step.set(next_step);
-            let t = f64::from(next_step) / f64::from(steps);
-            let eased = 1.0 - (1.0 - t) * (1.0 - t);
-            let vadj = c.main_scroll.vadjustment();
-            let max_now = (vadj.upper() - vadj.page_size()).max(0.0);
-            vadj.set_value((start_y + (end_y - start_y) * eased).clamp(0.0, max_now));
-            if next_step >= steps {
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
-        });
+        // A second key moves the target of the same spring, which keeps its speed
+        let mut spring = self
+            .scroll_spring
+            .get()
+            .unwrap_or_else(|| Spring::new(start_y, motion::SCROLL));
+        spring.go(end_y);
+        self.scroll_spring.set(Some(spring));
+        let c = Rc::downgrade(self);
+        motion::animate(
+            &self.main_scroll,
+            &self.scroll_running,
+            move |scroll, dt| {
+                let Some(c) = c.upgrade() else {
+                    return false;
+                };
+                let mut moving = false;
+                // None after a jump, or when the hand took over
+                if let Some(mut spring) = c.scroll_spring.get()
+                    && (scroll.vadjustment().value() - spring.value).abs() < 2.0
+                {
+                    moving = spring.step(dt);
+                    let vadj = scroll.vadjustment();
+                    let max_now = (vadj.upper() - vadj.page_size()).max(0.0);
+                    vadj.set_value(spring.value.clamp(0.0, max_now));
+                    c.scroll_spring.set(moving.then_some(spring));
+                } else {
+                    c.scroll_spring.set(None);
+                }
+                c.scroll_running.set(moving);
+                moving
+            },
+        );
     }
 
     fn scroll_to_widget(self: &Rc<Self>, widget: &gtk4::Widget) {
@@ -2571,241 +2234,197 @@ impl ViewerController {
         }
     }
 
-    /* ----- Drawer ----- */
+    /* ----- From one conversation to another ----- */
 
-    fn toggle_drawer(self: &Rc<Self>) {
-        let open = self.ui.borrow().drawer_open;
-        if open {
-            self.close_drawer();
+    fn toggle_switcher(self: &Rc<Self>) {
+        if self.switcher.is_open() {
+            self.close_switcher();
         } else {
-            self.open_drawer(DrawerTab::Conversations);
+            self.open_switcher();
         }
     }
 
-    fn open_drawer(self: &Rc<Self>, tab: DrawerTab) {
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.drawer_open = true;
-            ui.drawer_tab = tab;
-            ui.drawer_selected = 0;
-        }
-        self.drawer.set_open(true);
-        self.refresh_drawer_contents();
-        self.refresh_chrome_state();
-        match tab {
-            DrawerTab::Conversations => {
-                let q = self.ui.borrow().drawer_query.clone();
-                self.refresh_history(q, false);
-            }
-            DrawerTab::Projects => self.refresh_projects(),
-            DrawerTab::Schedules => self.refresh_schedules(),
-            DrawerTab::Memory => {
-                if !self.memory_loaded.get() {
-                    self.load_memory();
-                }
-            }
-        }
+    fn open_switcher(self: &Rc<Self>) {
+        self.switcher.clear();
+        self.show_feed();
+        self.switcher.open();
+        self.refresh_feed();
     }
 
-    fn close_drawer(self: &Rc<Self>) {
-        self.ui.borrow_mut().drawer_open = false;
-        self.drawer.set_open(false);
+    fn close_switcher(self: &Rc<Self>) {
+        if !self.switcher.is_open() {
+            return;
+        }
+        self.switcher.close();
+        self.switcher.clear();
         gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
-        self.refresh_chrome_state();
     }
 
-    fn select_drawer_tab(self: &Rc<Self>, tab: DrawerTab) {
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.drawer_tab = tab;
-            ui.drawer_selected = 0;
-        }
-        self.refresh_drawer_contents();
-        match tab {
-            DrawerTab::Conversations => {
-                let q = self.ui.borrow().drawer_query.clone();
-                self.refresh_history(q, false);
-            }
-            DrawerTab::Projects => self.refresh_projects(),
-            DrawerTab::Schedules => self.refresh_schedules(),
-            DrawerTab::Memory => self.load_memory(),
-        }
-    }
-
-    fn on_drawer_search_changed(self: &Rc<Self>, query: String) {
-        let tab = {
-            let mut ui = self.ui.borrow_mut();
-            ui.drawer_query = query.clone();
-            ui.drawer_selected = 0;
-            ui.drawer_tab
-        };
-        match tab {
-            DrawerTab::Conversations => self.refresh_history(query, true),
-            DrawerTab::Projects | DrawerTab::Schedules => self.refresh_drawer_contents(),
-            DrawerTab::Memory => {}
-        }
-    }
-
-    fn refresh_drawer_contents(self: &Rc<Self>) {
-        let ui = self.ui.borrow();
-        let active_count = ui.history_feed.active_threads.len();
-        self.drawer
-            .set_tab(ui.drawer_tab, ui.projects_show_all, active_count);
-
-        match ui.drawer_tab {
-            DrawerTab::Conversations => {
-                self.drawer
-                    .populate_conversations(&ui.history_feed, ui.drawer_selected);
-            }
-            DrawerTab::Projects => {
-                self.drawer.populate_projects(
-                    &ui.projects,
-                    &ui.drawer_query,
-                    ui.projects_show_all,
-                    ui.drawer_selected,
-                );
-            }
-            DrawerTab::Schedules => {
-                self.drawer
-                    .populate_schedules(&ui.schedules, &ui.drawer_query, ui.drawer_selected);
-            }
-            DrawerTab::Memory => {}
-        }
-    }
-
-    fn activate_drawer_item(self: &Rc<Self>, target: DrawerItemTarget) {
-        self.close_drawer();
-        match target {
-            DrawerItemTarget::ActiveThread { turn_id }
-            | DrawerItemTarget::HistoryTurn { turn_id } => {
-                self.push_jump_point();
-                self.open_turn(turn_id);
-            }
-            DrawerItemTarget::Project { slug } => {
-                self.push_jump_point();
-                self.open_project(slug);
-            }
-            DrawerItemTarget::Schedule { target } => {
-                self.push_jump_point();
-                self.open_schedule(target);
-            }
-        }
-    }
-
-    /* ----- View Transitions & Actions ----- */
-
-    fn start_new_conversation(self: &Rc<Self>) {
-        self.close_drawer();
+    /// The page with all conversations, which nothing is open on.
+    fn open_list(self: &Rc<Self>) {
+        let left = self.state.latest_turn_id.get();
         self.stop_tts();
         detach_active_stream(&self.state);
-        self.state.active_conversation_id.set(None);
-        self.state.latest_turn_id.set(None);
-        *self.state.active_project_slug.borrow_mut() = None;
-        *self.state.active_schedule_target.borrow_mut() = None;
+        self.state
+            .thread_load_gen
+            .set(self.state.thread_load_gen.get().wrapping_add(1));
         *self.live_turn.borrow_mut() = None;
+        self.state.latest_turn_id.set(None);
+        self.state.active_conversation_id.set(None);
+        let empty = loader::empty_thread(self.ui.borrow().drop_cap_enabled);
+        *self.state.active_thread.borrow_mut() = empty.clone();
         self.live_card_states.borrow_mut().clear();
-
-        let fresh = loader::empty_thread(self.ui.borrow().drop_cap_enabled);
-        *self.state.active_thread.borrow_mut() = fresh.clone();
         {
             let mut ui = self.ui.borrow_mut();
-            ui.view_mode = ViewMode::Thread;
-            ui.thread = fresh;
+            ui.view_mode = ViewMode::List;
+            ui.thread = empty;
             ui.is_streaming = false;
             ui.card_states.clear();
             ui.active_card_day_key = None;
         }
-        {
-            let mut last = self.state.last_view_state.borrow_mut();
-            last.view_mode = "thread".to_string();
-            last.turn_id = None;
-            last.file = None;
-            last.schedule_target = None;
-            last.project_slug = None;
-            last.scroll_y = 0.0;
-        }
-        sync_instance_target(&self.state);
-        self.render_current_view();
-        self.scroll_to_immediate(0.0);
-        self.composer.focus_end();
-    }
-
-    fn switch_to_thread_view(self: &Rc<Self>) {
-        self.push_jump_point();
-        self.ui.borrow_mut().view_mode = ViewMode::Thread;
-        *self.state.active_schedule_target.borrow_mut() = None;
-        *self.state.active_project_slug.borrow_mut() = None;
-        {
-            let mut last = self.state.last_view_state.borrow_mut();
-            last.view_mode = "thread".to_string();
-            last.turn_id = self.state.latest_turn_id.get();
-            last.schedule_target = None;
-            last.project_slug = None;
-            last.scroll_y = 0.0;
-        }
+        *self.state.last_view_state.borrow_mut() = ViewerResumeState::default();
         persist_view_state_async(&self.state);
-        self.render_current_view();
-        self.scroll_to_immediate(0.0);
+        self.list_page.clear();
+        self.show_page(ViewMode::List);
+        self.refresh_chrome_state();
+        self.show_feed();
+        if let Some(turn_id) = left {
+            self.list_page.select_turn(turn_id);
+        }
+        gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
+        self.refresh_feed();
     }
 
-    fn open_schedules_overview(self: &Rc<Self>) {
-        self.stop_tts();
-        detach_active_stream(&self.state);
-        *self.live_turn.borrow_mut() = None;
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.view_mode = ViewMode::SchedulesOverview;
-            ui.is_streaming = false;
+    /// Slides a page in, also if it is another conversation on the same one.
+    fn show_page(&self, mode: ViewMode) {
+        self.pages.set_visible_child_name(mode.page());
+        match mode {
+            ViewMode::Thread => self.column_clamp.enter(),
+            ViewMode::List => self.list_page.clamp.enter(),
         }
-        *self.state.active_schedule_target.borrow_mut() = None;
-        *self.state.active_project_slug.borrow_mut() = None;
-        {
-            let mut last = self.state.last_view_state.borrow_mut();
-            last.view_mode = "schedules_overview".to_string();
-            last.schedule_target = None;
-            last.project_slug = None;
-            last.scroll_y = 0.0;
-        }
-        persist_view_state_async(&self.state);
-        self.render_current_view();
-        self.scroll_to_immediate(0.0);
-        self.refresh_schedules();
     }
 
-    fn open_projects_overview(self: &Rc<Self>) {
-        self.stop_tts();
-        detach_active_stream(&self.state);
-        *self.live_turn.borrow_mut() = None;
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.view_mode = ViewMode::ProjectsOverview;
-            ui.is_streaming = false;
-        }
-        *self.state.active_schedule_target.borrow_mut() = None;
-        *self.state.active_project_slug.borrow_mut() = None;
-        {
-            let mut last = self.state.last_view_state.borrow_mut();
-            last.view_mode = "projects_overview".to_string();
-            last.schedule_target = None;
-            last.project_slug = None;
-            last.scroll_y = 0.0;
-        }
-        persist_view_state_async(&self.state);
-        self.render_current_view();
-        self.scroll_to_immediate(0.0);
-        self.refresh_projects();
+    /// What `--history` and `--recall` ask for.
+    fn show_history(self: &Rc<Self>, query: Option<&str>) {
+        let entry = if self.ui.borrow().view_mode == ViewMode::List {
+            &self.list_page.entry
+        } else {
+            self.open_switcher();
+            &self.switcher.entry
+        };
+        entry.set_text(query.unwrap_or_default());
+        entry.grab_focus_without_selecting();
+        entry.set_position(-1);
     }
 
-    fn toggle_projects_scope(self: &Rc<Self>) {
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.projects_show_all = !ui.projects_show_all;
+    fn search(self: &Rc<Self>, query: String) {
+        let next = self.state.history_search_gen.get().wrapping_add(1);
+        self.state.history_search_gen.set(next);
+        if query.trim().is_empty() {
+            self.ui.borrow_mut().search = None;
+            self.show_feed();
+            return;
         }
-        self.refresh_drawer_contents();
-        if self.ui.borrow().view_mode == ViewMode::ProjectsOverview {
-            self.render_current_view();
+        let c = Rc::clone(self);
+        self.load_feed(query.clone(), move |feed| {
+            if c.state.history_search_gen.get() == next {
+                c.ui.borrow_mut().search = Some((query, feed));
+                c.show_feed();
+            }
+        });
+    }
+
+    fn load_feed(&self, query: String, then: impl FnOnce(ViewerHistoryFeed) + 'static) {
+        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
+        let transport = self.state.effective_transport();
+        let load = move || {
+            query_history_feed_with_live_status_transport(
+                local_dir.as_deref(),
+                None,
+                transport.as_ref(),
+                &query,
+                FEED_LIMIT,
+            )
+        };
+        if self.state.cli.snapshot.is_some() {
+            then(load());
+            return;
+        }
+        glib::spawn_future_local(async move {
+            then(gio::spawn_blocking(load).await.unwrap_or_default());
+        });
+    }
+
+    fn refresh_feed(self: &Rc<Self>) {
+        let c = Rc::clone(self);
+        self.load_feed(String::new(), move |feed| {
+            c.ui.borrow_mut().feed = Some(feed);
+            c.show_feed();
+            c.refresh_chrome_state();
+        });
+    }
+
+    fn poll_feed(self: &Rc<Self>) {
+        let c = Rc::downgrade(self);
+        let round = Cell::new(0u32);
+        glib::timeout_add_local(FEED_POLL, move || {
+            let Some(c) = c.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            round.set(round.get().wrapping_add(1));
+            let in_sight = c.window.is_active()
+                && (c.switcher.is_open() || c.ui.borrow().view_mode == ViewMode::List);
+            if in_sight || round.get().is_multiple_of(QUIET_POLLS) {
+                c.refresh_feed();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn show_feed(&self) {
+        let ui = self.ui.borrow();
+        let (now_ms, today) = (store::unix_timestamp_ms(), store::local_today_ymd());
+        let loading = ui.feed.is_none();
+        let empty = ViewerHistoryFeed::default();
+        let searched = ui.search.is_some();
+        let feed = match (&ui.search, &ui.feed) {
+            (Some((_, found)), _) => found,
+            (None, Some(feed)) => feed,
+            (None, None) => &empty,
+        };
+        if self.switcher.is_open() || !searched {
+            self.switcher.show(feed, searched, now_ms, &today);
+        }
+        if ui.view_mode == ViewMode::List {
+            self.list_page.show(feed, loading, searched, now_ms, &today);
         }
     }
+
+    /// Tells the daemon that the newest answer on the screen was seen, so that
+    /// its mark goes away on every device. Only with the window in front: a
+    /// stream in the background is read by nobody.
+    fn mark_seen(&self) {
+        let ui = self.ui.borrow();
+        if self.state.cli.snapshot.is_some()
+            || ui.view_mode != ViewMode::Thread
+            || !self.window.is_active()
+        {
+            return;
+        }
+        let Some(turn_id) = self.state.latest_turn_id.get() else {
+            return;
+        };
+        let now = (turn_id, ui.is_streaming);
+        if self.seen.get() == Some(now) {
+            return;
+        }
+        if let Some(transport) = self.state.effective_transport() {
+            self.seen.set(Some(now));
+            stream::send_turn_seen(transport, turn_id);
+        }
+    }
+
+    /* ----- View Transitions & Actions ----- */
 
     fn toggle_turn_info(self: &Rc<Self>) {
         {
@@ -3556,13 +3175,7 @@ impl ViewerController {
 
         let is_streaming = self.ui.borrow().is_streaming;
         let active_conv = self.resolve_active_conversation_id();
-        let project_slug = self
-            .ui
-            .borrow()
-            .thread
-            .project_slug
-            .clone()
-            .or_else(|| self.state.active_project_slug.borrow().clone());
+        let project_slug = self.ui.borrow().thread.project_slug.clone();
 
         self.composer.clear();
 
@@ -3581,7 +3194,6 @@ impl ViewerController {
                 LiveStreamOptions {
                     profile,
                     explicit_reply_to: Some(conv_id),
-                    project: project_slug,
                     interrupt: true,
                     ..LiveStreamOptions::default()
                 },
@@ -3589,49 +3201,13 @@ impl ViewerController {
             return;
         }
 
-        let in_project_detail = matches!(self.ui.borrow().view_mode, ViewMode::ProjectDetail(_));
-        if in_project_detail {
-            self.ui.borrow_mut().view_mode = ViewMode::Thread;
-            *self.state.active_project_slug.borrow_mut() = None;
-            let mut fresh = loader::empty_thread(self.ui.borrow().drop_cap_enabled);
-            fresh.project_slug = project_slug.clone();
-            *self.state.active_thread.borrow_mut() = fresh.clone();
-            self.ui.borrow_mut().thread = fresh;
-            self.state.latest_turn_id.set(None);
-            self.state.active_conversation_id.set(None);
-        }
-
         self.start_live_stream(
             prompt,
             LiveStreamOptions {
                 profile,
-                new_conversation: in_project_detail,
-                project: project_slug,
                 ..LiveStreamOptions::default()
             },
         );
-    }
-
-    fn ask_in_project(self: &Rc<Self>, slug: String) {
-        self.stop_tts();
-        detach_active_stream(&self.state);
-        *self.live_turn.borrow_mut() = None;
-        self.state.latest_turn_id.set(None);
-        self.state.active_conversation_id.set(None);
-        *self.state.active_project_slug.borrow_mut() = None;
-        *self.state.active_schedule_target.borrow_mut() = None;
-
-        let mut fresh = loader::empty_thread(self.ui.borrow().drop_cap_enabled);
-        fresh.project_slug = Some(slug.clone());
-        *self.state.active_thread.borrow_mut() = fresh.clone();
-        {
-            let mut ui = self.ui.borrow_mut();
-            ui.view_mode = ViewMode::Thread;
-            ui.thread = fresh;
-            ui.is_streaming = false;
-        }
-        self.render_current_view();
-        self.composer.focus_end();
     }
 
     fn resolve_active_conversation_id(&self) -> Option<u64> {
@@ -3697,7 +3273,7 @@ impl ViewerController {
                     if c.state.active_stream_seq.get() == 0 {
                         c.start_attach_stream(conv_id);
                     }
-                    c.refresh_history(String::new(), false);
+                    c.refresh_feed();
                 }
                 Err(err) => {
                     if let Some(rt) = c.ui.borrow_mut().turns_runtime.get_mut(&turn_key)
@@ -3725,7 +3301,7 @@ impl ViewerController {
         stream::send_cancel_thread_with_transport(transport, conv_id, move |res| match res {
             Ok(_) => {
                 c.toasts.show("Cancellation requested", ToastKind::Info);
-                c.refresh_history(String::new(), false);
+                c.refresh_feed();
             }
             Err(err) => {
                 c.toasts
@@ -3756,7 +3332,7 @@ impl ViewerController {
                     if c.state.active_stream_seq.get() == 0 {
                         c.start_attach_stream(conv_id);
                     }
-                    c.refresh_history(String::new(), false);
+                    c.refresh_feed();
                 }
                 Err(err) => {
                     c.toasts
@@ -3766,7 +3342,17 @@ impl ViewerController {
         );
     }
 
+    /// Goes on with the open conversation. Without one there is nothing to go on
+    /// with: a new conversation starts in the overlays of the desktop.
     fn start_live_stream(self: &Rc<Self>, prompt: String, opts: LiveStreamOptions) {
+        let Some(reply_to) = opts
+            .explicit_reply_to
+            .or_else(|| self.state.latest_turn_id.get())
+        else {
+            tracing::debug!("no conversation is open to go on with");
+            return;
+        };
+        let project = self.ui.borrow().thread.project_slug.clone();
         let (prompt_for_ui, hide_prompt) =
             resolve_live_prompt_visibility(&prompt, opts.hide_prompt);
         let Some(transport) = self.state.effective_transport() else {
@@ -3779,12 +3365,6 @@ impl ViewerController {
 
         detach_active_stream(&self.state);
         let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-        let reply_to = if opts.new_conversation {
-            None
-        } else {
-            opts.explicit_reply_to
-                .or_else(|| self.state.latest_turn_id.get())
-        };
 
         *self.live_turn.borrow_mut() = Some(LiveTurnView {
             turn_id: None,
@@ -3795,7 +3375,7 @@ impl ViewerController {
                 .profile
                 .clone()
                 .unwrap_or_else(|| "default".to_string()),
-            project_slug: opts.project.clone(),
+            project_slug: project.clone(),
             status: "running".to_string(),
             progress: Some(copy::shared().turn.thinking.clone()),
             markdown: String::new(),
@@ -3818,7 +3398,7 @@ impl ViewerController {
             prompt_for_ui,
             hide_prompt,
             start_profile: opts.profile.clone(),
-            requested_project: opts.project.clone(),
+            requested_project: project.clone(),
             status_notes: Vec::new(),
         }));
 
@@ -3839,10 +3419,10 @@ impl ViewerController {
                 state_dir: self.state.local_store_dir().map(Path::to_path_buf),
                 prompt,
                 profile: opts.profile,
-                reply_to,
+                reply_to: Some(reply_to),
                 interrupt: opts.interrupt,
-                new_conversation: opts.new_conversation,
-                project: opts.project,
+                new_conversation: false,
+                project,
             },
             move |ev| deliver_stream_event(seq, ev),
         );
@@ -4206,13 +3786,12 @@ impl ViewerController {
                     last.view_mode = "thread".to_string();
                     last.turn_id = Some(id);
                     last.file = None;
-                    last.schedule_target = None;
-                    last.project_slug = None;
                 }
                 persist_view_state_async(&self.state);
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
-                self.refresh_history(String::new(), false);
+                self.mark_seen();
+                self.refresh_feed();
             }
             StreamUiEvent::Error { message, .. } => {
                 clear_stream_slot_if_current(&self.state, seq);
@@ -4222,7 +3801,7 @@ impl ViewerController {
                 self.ui.borrow_mut().is_streaming = false;
                 self.toasts.show(&message, ToastKind::Error);
                 self.render_current_view();
-                self.refresh_history(String::new(), false);
+                self.refresh_feed();
             }
             StreamUiEvent::AttachUnavailable {
                 conversation_id, ..
@@ -4420,56 +3999,7 @@ impl ViewerController {
         });
     }
 
-    /* ----- Backend Data Loaders (History, Turn, Schedules, Projects, Memory) ----- */
-
-    fn run_startup_warmup(self: &Rc<Self>) {
-        if self.state.startup_deferred_history {
-            self.refresh_history(String::new(), false);
-        }
-        if self.state.startup_deferred_schedules {
-            self.refresh_schedules();
-        }
-        if self.state.startup_deferred_projects {
-            self.refresh_projects();
-        }
-    }
-
-    fn refresh_history(self: &Rc<Self>, query: String, bump_gen: bool) {
-        let expected_gen = if bump_gen {
-            let next = self.state.history_search_gen.get().wrapping_add(1);
-            self.state.history_search_gen.set(next);
-            next
-        } else {
-            self.state.history_search_gen.get()
-        };
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let feed = gio::spawn_blocking(move || {
-                query_history_feed_with_live_status_transport(
-                    local_dir.as_deref(),
-                    None,
-                    transport.as_ref(),
-                    &query,
-                    30,
-                )
-            })
-            .await
-            .unwrap_or_default();
-            if c.state.history_search_gen.get() != expected_gen {
-                return;
-            }
-            c.ui.borrow_mut().history_feed = feed;
-            let should_refresh = {
-                let ui = c.ui.borrow();
-                ui.drawer_open && ui.drawer_tab == DrawerTab::Conversations
-            };
-            if should_refresh {
-                c.refresh_drawer_contents();
-            }
-        });
-    }
+    /* ----- Loading a conversation ----- */
 
     fn open_turn(self: &Rc<Self>, turn_id: u64) {
         self.open_turn_at_scroll(turn_id, 0.0);
@@ -4510,8 +4040,6 @@ impl ViewerController {
                     let active_conv_id = thread.active_conversation_id;
                     c.state.latest_turn_id.set(Some(latest_id));
                     c.state.active_conversation_id.set(active_conv_id);
-                    *c.state.active_schedule_target.borrow_mut() = None;
-                    *c.state.active_project_slug.borrow_mut() = None;
                     *c.state.active_thread.borrow_mut() = thread.clone();
                     c.live_card_states.borrow_mut().clear();
 
@@ -4528,12 +4056,12 @@ impl ViewerController {
                         last.view_mode = "thread".to_string();
                         last.turn_id = Some(latest_id);
                         last.file = None;
-                        last.schedule_target = None;
-                        last.project_slug = None;
                         last.scroll_y = scroll_y;
                     }
                     persist_view_state_async(&c.state);
                     c.render_current_view();
+                    c.show_page(ViewMode::Thread);
+                    c.mark_seen();
                     if scroll_y > 0.0 {
                         let c2 = Rc::clone(&c);
                         glib::idle_add_local_once(move || c2.scroll_to_immediate(scroll_y));
@@ -4559,736 +4087,6 @@ impl ViewerController {
         });
     }
 
-    fn refresh_schedules(self: &Rc<Self>) {
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let schedules = gio::spawn_blocking(move || {
-                let running = stream::query_running_schedule_ids_with_transport(transport.as_ref());
-                loader::load_schedule_summaries_with_transport(
-                    local_dir.as_deref(),
-                    transport.as_ref(),
-                    &running,
-                )
-            })
-            .await
-            .unwrap_or_default();
-            c.ui.borrow_mut().schedules = schedules;
-            let (in_overview, in_drawer) = {
-                let ui = c.ui.borrow();
-                (
-                    ui.view_mode == ViewMode::SchedulesOverview,
-                    ui.drawer_open && ui.drawer_tab == DrawerTab::Schedules,
-                )
-            };
-            if in_overview {
-                c.render_current_view();
-            }
-            if in_drawer {
-                c.refresh_drawer_contents();
-            }
-        });
-    }
-
-    fn open_schedule(self: &Rc<Self>, target: String) {
-        self.stop_tts();
-        detach_active_stream(&self.state);
-        *self.live_turn.borrow_mut() = None;
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let transport = self.state.effective_transport();
-        let drop_cap = self.ui.borrow().drop_cap_enabled;
-        let target_for_err = target.clone();
-        let c = Rc::clone(self);
-
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || {
-                let running = stream::query_running_schedule_ids_with_transport(transport.as_ref());
-                loader::load_schedule_detail_with_transport(
-                    local_dir.as_deref(),
-                    transport.as_ref(),
-                    &target,
-                    &running,
-                    drop_cap,
-                )
-            })
-            .await;
-
-            match result {
-                Ok(Ok(Some(detail))) => {
-                    if let Some(lt_id) = detail.latest_turn.as_ref().and_then(|t| t.turn_id) {
-                        c.state.latest_turn_id.set(Some(lt_id));
-                    }
-                    *c.state.active_schedule_target.borrow_mut() =
-                        Some(detail.summary.name.clone());
-                    *c.state.active_project_slug.borrow_mut() = None;
-                    {
-                        let mut last = c.state.last_view_state.borrow_mut();
-                        last.view_mode = "schedule_inspector".to_string();
-                        last.turn_id = detail.latest_turn.as_ref().and_then(|t| t.turn_id);
-                        last.file = None;
-                        last.schedule_target = Some(detail.summary.name.clone());
-                        last.project_slug = None;
-                        last.scroll_y = 0.0;
-                    }
-                    {
-                        let mut ui = c.ui.borrow_mut();
-                        ui.view_mode = ViewMode::ScheduleInspector(detail.summary.name.clone());
-                        ui.schedule_detail = Some(detail);
-                        ui.is_streaming = false;
-                    }
-                    persist_view_state_async(&c.state);
-                    c.render_current_view();
-                    c.scroll_to_immediate(0.0);
-                }
-                Ok(Ok(None)) => {
-                    c.toasts.show(
-                        &format!("Schedule `{target_for_err}` not found"),
-                        ToastKind::Warn,
-                    );
-                    c.open_schedules_overview();
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(
-                        &format!("Failed loading schedule `{target_for_err}`: {err:#}"),
-                        ToastKind::Error,
-                    );
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn run_schedule_action(self: &Rc<Self>, action: String, target: String) {
-        let is_remote_mode = self.state.is_remote_mode();
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let socket = self.state.socket.clone();
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-
-        glib::spawn_future_local(async move {
-            let target_bg = target.clone();
-            let action_bg = action.clone();
-            let outcome = gio::spawn_blocking(move || -> Result<(String, bool)> {
-                match action_bg.as_str() {
-                    "run" => {
-                        let message = stream::send_schedule_run_with_transport(
-                            transport.as_ref(),
-                            &target_bg,
-                        )?;
-                        Ok((message, false))
-                    }
-                    "pause" | "resume" => {
-                        let enable = action_bg == "resume";
-                        let sc = &copy::shared().schedules;
-                        let verb = if enable { &sc.resumed } else { &sc.paused };
-                        if let Some(ref t) = transport {
-                            match stream::send_rpc_blocking(
-                                t,
-                                &Request::ScheduleSetEnabled {
-                                    target: target_bg.clone(),
-                                    enabled: enable,
-                                },
-                            ) {
-                                Ok(Reply::Schedule { schedule: job }) => {
-                                    return Ok((format!("{verb} schedule `{}`", job.name), false));
-                                }
-                                Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
-                                Ok(other) => {
-                                    anyhow::bail!("unexpected schedule toggle reply: {other:?}")
-                                }
-                                Err(err) => {
-                                    if is_remote_mode
-                                        || t.is_remote()
-                                        || !is_local_daemon_not_running(&err)
-                                    {
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                        } else if is_remote_mode {
-                            anyhow::bail!("No remote transport available");
-                        }
-                        let Some(dir) = local_dir.as_deref() else {
-                            anyhow::bail!("No state directory configured");
-                        };
-                        let next_run_at = if enable {
-                            let Some(existing) = store::get_schedule(dir, &target_bg)? else {
-                                anyhow::bail!("Schedule `{target_bg}` not found");
-                            };
-                            let spec = hey_computer::scheduler::ScheduleSpec::parse(
-                                &existing.schedule_spec,
-                            )?;
-                            Some(spec.first_run_after(store::unix_timestamp_ms())?)
-                        } else {
-                            None
-                        };
-                        let job =
-                            store::set_schedule_enabled(dir, &target_bg, enable, next_run_at)?;
-                        send_schedule_reload_best_effort(socket.as_deref());
-                        Ok((format!("{verb} schedule `{}`", job.name), false))
-                    }
-                    "delete" => {
-                        let sc = &copy::shared().schedules;
-                        if let Some(ref t) = transport {
-                            match stream::send_rpc_blocking(
-                                t,
-                                &Request::ScheduleRemove {
-                                    target: target_bg.clone(),
-                                },
-                            ) {
-                                Ok(Reply::Ok { message }) => return Ok((message, true)),
-                                Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
-                                Ok(other) => {
-                                    anyhow::bail!("unexpected schedule delete reply: {other:?}")
-                                }
-                                Err(err) => {
-                                    if is_remote_mode
-                                        || t.is_remote()
-                                        || !is_local_daemon_not_running(&err)
-                                    {
-                                        return Err(err);
-                                    }
-                                }
-                            }
-                        } else if is_remote_mode {
-                            anyhow::bail!("No remote transport available");
-                        }
-                        let Some(dir) = local_dir.as_deref() else {
-                            anyhow::bail!("No state directory configured");
-                        };
-                        let Some(job) = store::get_schedule(dir, &target_bg)? else {
-                            anyhow::bail!("Schedule `{target_bg}` not found");
-                        };
-                        if job.managed {
-                            anyhow::bail!("{}", sc.managed_pause_hint);
-                        }
-                        let _ = store::delete_schedule(dir, &target_bg)?;
-                        send_schedule_reload_best_effort(socket.as_deref());
-                        Ok((format!("{} schedule `{}`", sc.deleted, job.name), true))
-                    }
-                    other => anyhow::bail!("Unknown schedule action `{other}`"),
-                }
-            })
-            .await;
-
-            match outcome {
-                Ok(Ok((message, removed))) => {
-                    c.toasts.show(&message, ToastKind::Ok);
-                    c.refresh_schedules();
-                    let inspecting = c.state.active_schedule_target.borrow().clone();
-                    if removed && inspecting.as_deref() == Some(target.as_str()) {
-                        c.open_schedules_overview();
-                    } else if !removed && inspecting.as_deref() == Some(target.as_str()) {
-                        c.open_schedule(target);
-                    }
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(&format!("{err:#}"), ToastKind::Warn);
-                    c.refresh_schedules();
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn refresh_projects(self: &Rc<Self>) {
-        let config = effective_memory_config(&self.state);
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let list = gio::spawn_blocking(move || {
-                loader::load_project_summaries_with_transport(
-                    &config,
-                    local_dir.as_deref(),
-                    transport.as_ref(),
-                )
-            })
-            .await
-            .unwrap_or_default();
-            c.ui.borrow_mut().projects = list;
-            let (in_overview, in_drawer) = {
-                let ui = c.ui.borrow();
-                (
-                    ui.view_mode == ViewMode::ProjectsOverview,
-                    ui.drawer_open && ui.drawer_tab == DrawerTab::Projects,
-                )
-            };
-            if in_overview {
-                c.render_current_view();
-            }
-            if in_drawer {
-                c.refresh_drawer_contents();
-            }
-        });
-    }
-
-    fn open_project(self: &Rc<Self>, slug: String) {
-        self.stop_tts();
-        detach_active_stream(&self.state);
-        *self.live_turn.borrow_mut() = None;
-        let config = effective_memory_config(&self.state);
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let transport = self.state.effective_transport();
-        let slug_err = slug.clone();
-        let c = Rc::clone(self);
-
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || {
-                loader::load_project_detail_with_transport(
-                    &config,
-                    local_dir.as_deref(),
-                    transport.as_ref(),
-                    &slug,
-                )
-            })
-            .await;
-
-            match result {
-                Ok(Ok(Some(detail))) => {
-                    *c.state.active_project_slug.borrow_mut() = Some(detail.summary.slug.clone());
-                    *c.state.active_schedule_target.borrow_mut() = None;
-                    {
-                        let mut last = c.state.last_view_state.borrow_mut();
-                        last.view_mode = "project_detail".to_string();
-                        last.file = None;
-                        last.schedule_target = None;
-                        last.project_slug = Some(detail.summary.slug.clone());
-                        last.scroll_y = 0.0;
-                    }
-                    {
-                        let mut ui = c.ui.borrow_mut();
-                        ui.view_mode = ViewMode::ProjectDetail(detail.summary.slug.clone());
-                        ui.project_detail = Some(detail);
-                        ui.expanded_subpages.clear();
-                        ui.is_streaming = false;
-                    }
-                    persist_view_state_async(&c.state);
-                    c.render_current_view();
-                    c.scroll_to_immediate(0.0);
-                }
-                Ok(Ok(None)) => {
-                    c.toasts
-                        .show(&format!("Project `{slug_err}` not found"), ToastKind::Warn);
-                    c.open_projects_overview();
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(
-                        &format!("Failed loading project `{slug_err}`: {err:#}"),
-                        ToastKind::Error,
-                    );
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn toggle_subpage_preview(self: &Rc<Self>, slug: String, rel_path: String) {
-        if self
-            .ui
-            .borrow_mut()
-            .expanded_subpages
-            .remove(&rel_path)
-            .is_some()
-        {
-            self.render_current_view();
-            return;
-        }
-        let Some(dir) = self.state.state_dir.clone() else {
-            return;
-        };
-        let config = effective_memory_config(&self.state);
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let rel_bg = rel_path.clone();
-            let outcome =
-                gio::spawn_blocking(move || preview_project_subpage(&config, &dir, &slug, &rel_bg))
-                    .await;
-            match outcome {
-                Ok(Ok(preview)) => {
-                    c.ui.borrow_mut()
-                        .expanded_subpages
-                        .insert(rel_path, preview.markdown);
-                    c.render_current_view();
-                }
-                Ok(Err(err)) => {
-                    c.toasts
-                        .show(&format!("Cannot preview page: {err:#}"), ToastKind::Error);
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn update_project_meta(
-        self: &Rc<Self>,
-        slug: String,
-        status: Option<ProjectStatus>,
-        pinned: Option<bool>,
-    ) {
-        let Some(dir) = self.state.state_dir.clone() else {
-            return;
-        };
-        let config = effective_memory_config(&self.state);
-        let socket = self.state.socket.clone();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let slug_bg = slug.clone();
-            let outcome = gio::spawn_blocking(move || -> Result<projects::ProjectSummary> {
-                projects::validate_slug(&slug_bg)?;
-                let updated =
-                    projects::update_project_meta(&config, &dir, &slug_bg, status, pinned, None)?;
-                send_projects_reload_best_effort(socket.as_deref());
-                Ok(updated)
-            })
-            .await;
-            match outcome {
-                Ok(Ok(summary)) => {
-                    if let Some(ref mut detail) = c.ui.borrow_mut().project_detail
-                        && detail.summary.slug == slug
-                    {
-                        detail.summary = summary.clone();
-                    }
-                    c.toasts.show(
-                        &format!(
-                            "Updated `{}` ({}{})",
-                            summary.title,
-                            summary.status.as_str(),
-                            if summary.pinned { ", pinned" } else { "" }
-                        ),
-                        ToastKind::Ok,
-                    );
-                    c.refresh_projects();
-                    let in_detail = matches!(c.ui.borrow().view_mode, ViewMode::ProjectDetail(_));
-                    if in_detail {
-                        c.render_current_view();
-                    }
-                }
-                Ok(Err(err)) => {
-                    c.toasts
-                        .show(&format!("Project update failed: {err:#}"), ToastKind::Error);
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn open_obsidian_note_action(self: &Rc<Self>, rel_path: String) {
-        if self.state.cli.snapshot.is_some() {
-            return;
-        }
-        let vault = self.state.vault.clone();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let rel_bg = rel_path.clone();
-            let res =
-                gio::spawn_blocking(move || open_obsidian_note(vault.as_deref(), &rel_bg)).await;
-            match res {
-                Ok(Ok(_)) => {
-                    c.toasts
-                        .show(&format!("Opened in Obsidian: {rel_path}"), ToastKind::Info);
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(
-                        &format!("Cannot open Obsidian note: {err:#}"),
-                        ToastKind::Error,
-                    );
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn untag_thread_project(self: &Rc<Self>) {
-        let Some(conv_id) = self.resolve_active_conversation_id() else {
-            return;
-        };
-        let transport = self.state.effective_transport();
-        let is_remote = self.state.is_remote_mode();
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let outcome = gio::spawn_blocking(move || -> Result<String> {
-                match stream::tag_conversation_project_with_transport(
-                    transport.as_ref(),
-                    conv_id,
-                    None,
-                ) {
-                    Ok(msg) => Ok(msg),
-                    Err(err) => {
-                        if !is_remote
-                            && is_local_daemon_not_running(&err)
-                            && let Some(ref dir) = local_dir
-                        {
-                            let _ = store::tag_conversation_project(dir, conv_id, None)?;
-                            Ok("Cleared thread project tag".to_string())
-                        } else {
-                            Err(err)
-                        }
-                    }
-                }
-            })
-            .await;
-            match outcome {
-                Ok(Ok(msg)) => {
-                    {
-                        let mut th = c.state.active_thread.borrow_mut();
-                        th.project_slug = None;
-                        for t in &mut th.turns {
-                            t.project_slug = None;
-                        }
-                    }
-                    c.ui.borrow_mut().thread = c.state.active_thread.borrow().clone();
-                    c.toasts.show(&msg, ToastKind::Ok);
-                    c.render_current_view();
-                    c.refresh_history(String::new(), false);
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(
-                        &format!("Failed updating thread project: {err:#}"),
-                        ToastKind::Error,
-                    );
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn run_coding_action(self: &Rc<Self>, session_id: String, takeover: bool) {
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-        let action_name = if takeover { "takeover" } else { "handback" };
-        glib::spawn_future_local(async move {
-            let id_bg = session_id.clone();
-            let req = if takeover {
-                Request::CodingTakeover { id: id_bg }
-            } else {
-                Request::CodingHandback {
-                    id: id_bg,
-                    prompt: None,
-                }
-            };
-            let outcome = gio::spawn_blocking(move || {
-                stream::coding_action_with_transport(transport.as_ref(), req)
-            })
-            .await;
-            match outcome {
-                Ok(Ok(payload)) => {
-                    let msg = payload
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| {
-                            if takeover {
-                                format!("Handed off coding session `{session_id}`")
-                            } else {
-                                format!("Handed back coding session `{session_id}`")
-                            }
-                        });
-                    c.toasts.show(&msg, ToastKind::Ok);
-                    if let Some(slug) = c.state.active_project_slug.borrow().clone() {
-                        c.open_project(slug);
-                    }
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(
-                        &format!("Coding {action_name} failed: {err:#}"),
-                        ToastKind::Error,
-                    );
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn load_memory(self: &Rc<Self>) {
-        let mem_cfg = effective_memory_config(&self.state);
-        let is_remote = self.state.is_remote_mode();
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let outcome = gio::spawn_blocking(move || {
-                if let Some(ref t) = transport {
-                    match stream::send_rpc_blocking(t, &Request::MemoryInspect) {
-                        Ok(Reply::MemorySnapshot { snapshot }) => return Ok(snapshot),
-                        Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
-                        Ok(other) => anyhow::bail!("unexpected memory reply: {other:?}"),
-                        Err(err) => {
-                            if is_remote || t.is_remote() || !is_local_daemon_not_running(&err) {
-                                return Err(err);
-                            }
-                        }
-                    }
-                } else if is_remote {
-                    anyhow::bail!("No remote transport available");
-                }
-                hey_computer::memory::inspect_memory(&mem_cfg)
-            })
-            .await;
-            match outcome {
-                Ok(Ok(snapshot)) => {
-                    c.memory_loaded.set(true);
-                    c.drawer.set_memory_snapshot(&snapshot);
-                }
-                Ok(Err(err)) => {
-                    let msg = format!("{err:#}");
-                    c.drawer.set_memory_error(&msg);
-                    c.toasts
-                        .show(&format!("Failed loading memory: {msg}"), ToastKind::Error);
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn save_memory(self: &Rc<Self>, content: String) {
-        let mem_cfg = effective_memory_config(&self.state);
-        let is_remote = self.state.is_remote_mode();
-        let socket = self.state.socket.clone();
-        let transport = self.state.effective_transport();
-        let c = Rc::clone(self);
-        glib::spawn_future_local(async move {
-            let outcome =
-                gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
-                    if let Some(ref t) = transport {
-                        match stream::send_rpc_blocking(
-                            t,
-                            &Request::MemoryWrite {
-                                content: content.clone(),
-                            },
-                        ) {
-                            Ok(Reply::MemoryWritten { .. }) => {
-                                return match stream::send_rpc_blocking(t, &Request::MemoryInspect)?
-                                {
-                                    Reply::MemorySnapshot { snapshot } => Ok(snapshot),
-                                    Reply::Error { message } => anyhow::bail!("{message}"),
-                                    other => anyhow::bail!("unexpected memory reply: {other:?}"),
-                                };
-                            }
-                            Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
-                            Ok(other) => anyhow::bail!("unexpected memory write reply: {other:?}"),
-                            Err(err) => {
-                                if is_remote || t.is_remote() || !is_local_daemon_not_running(&err)
-                                {
-                                    return Err(err);
-                                }
-                            }
-                        }
-                    } else if is_remote {
-                        anyhow::bail!("No remote transport available");
-                    }
-                    let _ = hey_computer::memory::write_mutable_memory(&mem_cfg, &content, true)?;
-                    stream::send_memory_reload_best_effort(socket.as_deref());
-                    hey_computer::memory::inspect_memory(&mem_cfg)
-                })
-                .await;
-            match outcome {
-                Ok(Ok(snapshot)) => {
-                    c.memory_loaded.set(true);
-                    c.drawer.set_memory_snapshot(&snapshot);
-                    c.toasts.show(
-                        &format!(
-                            "Saved memory ({}/{} chars)",
-                            snapshot.combined_used_chars, snapshot.max_chars
-                        ),
-                        ToastKind::Ok,
-                    );
-                }
-                Ok(Err(err)) => {
-                    let msg = format!("{err:#}");
-                    c.drawer.set_memory_error(&msg);
-                    c.toasts
-                        .show(&format!("Memory save failed: {msg}"), ToastKind::Error);
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
-    fn save_project_memory(self: &Rc<Self>, slug: String, content: String) {
-        let config = effective_memory_config(&self.state);
-        let is_remote = self.state.is_remote_mode();
-        let local_dir = self.state.local_store_dir().map(Path::to_path_buf);
-        let transport = self.state.effective_transport();
-        let socket = self.state.socket.clone();
-        let c = Rc::clone(self);
-
-        glib::spawn_future_local(async move {
-            let slug_bg = slug.clone();
-            let outcome =
-                gio::spawn_blocking(move || -> Result<hey_computer::memory::MemorySnapshot> {
-                    projects::validate_slug(&slug_bg)?;
-                    if let Some(ref t) = transport {
-                        match stream::send_rpc_blocking(
-                            t,
-                            &Request::ProjectMemoryWrite {
-                                slug: slug_bg.clone(),
-                                content: content.clone(),
-                            },
-                        ) {
-                            Ok(Reply::MemoryWritten { .. }) => {
-                                return match stream::send_rpc_blocking(
-                                    t,
-                                    &Request::ProjectGet {
-                                        slug: slug_bg.clone(),
-                                    },
-                                )? {
-                                    Reply::ProjectDetail { detail: Some(d) } => Ok(d.memory),
-                                    Reply::ProjectDetail { detail: None } => {
-                                        anyhow::bail!("project `{slug_bg}` not found")
-                                    }
-                                    Reply::Error { message } => anyhow::bail!("{message}"),
-                                    other => anyhow::bail!("unexpected project reply: {other:?}"),
-                                };
-                            }
-                            Ok(Reply::Error { message }) => anyhow::bail!("{message}"),
-                            Ok(other) => {
-                                anyhow::bail!("unexpected project memory write reply: {other:?}")
-                            }
-                            Err(err) => {
-                                if is_remote || t.is_remote() || !is_local_daemon_not_running(&err)
-                                {
-                                    return Err(err);
-                                }
-                            }
-                        }
-                    }
-                    let Some(dir) = local_dir.as_deref() else {
-                        anyhow::bail!("No state directory configured");
-                    };
-                    let _ = projects::write_project_memory(&config, dir, &slug_bg, &content, true)?;
-                    send_projects_reload_best_effort(socket.as_deref());
-                    projects::inspect_project_memory(&config, dir, &slug_bg)
-                })
-                .await;
-
-            match outcome {
-                Ok(Ok(snapshot)) => {
-                    if let Some(ref mut detail) = c.ui.borrow_mut().project_detail
-                        && detail.summary.slug == slug
-                    {
-                        detail.memory = snapshot.clone();
-                    }
-                    c.toasts.show(
-                        &format!(
-                            "Saved project memory ({}/{} chars)",
-                            snapshot.target_used_chars, snapshot.target_max_chars
-                        ),
-                        ToastKind::Ok,
-                    );
-                }
-                Ok(Err(err)) => {
-                    c.toasts.show(
-                        &format!("Project memory save failed: {err:#}"),
-                        ToastKind::Error,
-                    );
-                }
-                Err(_) => {}
-            }
-        });
-    }
-
     /* ----- Single-Instance Focus Requests ----- */
 
     fn handle_focus_request(self: &Rc<Self>, req: FocusRequest) {
@@ -5300,14 +4098,8 @@ impl ViewerController {
                 self.open_turn(target_tid);
             }
         }
-        if req.open_memory {
-            self.open_drawer(DrawerTab::Memory);
-        } else if req.open_history || req.recall_query.is_some() {
-            if let Some(ref q) = req.recall_query {
-                self.ui.borrow_mut().drawer_query = q.clone();
-                self.drawer.set_search_text_silent(q);
-            }
-            self.open_drawer(DrawerTab::Conversations);
+        if req.open_history || req.recall_query.is_some() {
+            self.show_history(req.recall_query.as_deref());
         }
         if let Some(ref fq) = req.initial_find
             && !fq.is_empty()
@@ -5757,8 +4549,6 @@ mod tests {
             active_conversation_id: Cell::new(None),
             active_stream_abort: RefCell::new(None),
             active_stream_seq: Cell::new(0),
-            active_schedule_target: RefCell::new(None),
-            active_project_slug: RefCell::new(None),
             last_view_state: RefCell::new(ViewerResumeState::default()),
             hidden_turn_cache: RefCell::new(HashMap::new()),
             last_persisted_state: RefCell::new(None),
@@ -5766,16 +4556,9 @@ mod tests {
             persist_in_flight: Cell::new(false),
             history_search_gen: Cell::new(0),
             thread_load_gen: Cell::new(0),
-            startup_deferred_schedules: false,
-            startup_deferred_projects: false,
-            startup_deferred_history: false,
-            initial_view: "thread",
+            initial_list: false,
             initial_scroll_y: 0.0,
-            initial_schedules: RefCell::new(Vec::new()),
-            initial_schedule_detail: RefCell::new(None),
-            initial_projects: RefCell::new(Vec::new()),
-            initial_project_detail: RefCell::new(None),
-            initial_history_feed: RefCell::new(ViewerHistoryFeed::default()),
+            initial_feed: RefCell::new(None),
             initial_system_dark: false,
             initial_palette: None,
             theme_monitors: RefCell::new(Vec::new()),
@@ -5892,21 +4675,28 @@ mod tests {
     }
 
     #[test]
-    fn resolve_startup_defers_non_active_lists_except_in_snapshot_mode() {
-        let root = temp_test_dir("startup-defer");
+    fn what_had_a_page_of_its_own_opens_all_conversations() {
+        let root = temp_test_dir("startup-list");
         let cfg = Config::default();
-
-        let cli_normal = Cli::try_parse_from(["hey-computer-viewer"]).unwrap();
-        let normal = super::resolve_startup(&cli_normal, &cfg, Some(&root), None).unwrap();
-        assert!(normal.deferred_schedules);
-        assert!(normal.deferred_projects);
-
-        let cli_snap =
-            Cli::try_parse_from(["hey-computer-viewer", "--snapshot", "/tmp/snap.png"]).unwrap();
-        let snap = super::resolve_startup(&cli_snap, &cfg, Some(&root), None).unwrap();
-        assert!(!snap.deferred_schedules);
-        assert!(!snap.deferred_projects);
-
+        for flags in [
+            &[][..],
+            &["--schedules"],
+            &["--schedule", "gone"],
+            &["--projects"],
+            &["--project", "alpha"],
+            &["--memory"],
+            &["--history"],
+            &["--recall", "harbor"],
+            &["--resume"],
+            // There is no such turn
+            &["--turn-id", "4711"],
+        ] {
+            let args = ["hey-computer-viewer"].iter().chain(flags);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let startup = super::resolve_startup(&cli, &cfg, Some(&root), None).unwrap();
+            assert!(startup.list, "{flags:?}");
+            assert!(startup.thread.turns.is_empty(), "{flags:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6738,7 +5528,7 @@ mod tests {
         let cli_resume = Cli::try_parse_from(["hey-computer-viewer", "--resume"]).unwrap();
         let resumed =
             resolve_startup(&cli_resume, &cfg, Some(&dir), None).expect("resolve --resume");
-        assert_eq!(resumed.initial_view, "thread");
+        assert!(!resumed.list);
         assert_eq!(resumed.latest_turn_id, Some(10));
         assert_eq!(resumed.initial_scroll_y, 433.0);
 
@@ -6754,10 +5544,10 @@ mod tests {
             },
         )
         .expect("save stale resume state");
-        let resumed_stale = resolve_startup(&cli_resume, &cfg, Some(&dir), None)
-            .expect("resolve stale --resume fallback");
-        assert_eq!(resumed_stale.initial_view, "thread");
-        assert_eq!(resumed_stale.latest_turn_id, Some(20));
+        let resumed_stale =
+            resolve_startup(&cli_resume, &cfg, Some(&dir), None).expect("resolve stale --resume");
+        assert!(resumed_stale.list);
+        assert_eq!(resumed_stale.latest_turn_id, None);
         assert_eq!(resumed_stale.initial_scroll_y, 0.0);
 
         let cli_explicit =
@@ -6780,9 +5570,9 @@ mod tests {
         )
         .unwrap();
         let resumed_sched = resolve_startup(&cli_resume, &cfg, Some(&dir), None)
-            .expect("resolve schedules overview");
-        assert_eq!(resumed_sched.initial_view, "schedules_overview");
-        assert_eq!(resumed_sched.initial_scroll_y, 180.0);
+            .expect("resolve a page that is gone");
+        assert!(resumed_sched.list);
+        assert_eq!(resumed_sched.initial_scroll_y, 0.0);
 
         save_viewer_resume_state(
             Some(&dir),
@@ -7142,42 +5932,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_project_flags_parse_and_enforce_mutual_exclusion() {
-        let cli_overview =
-            Cli::try_parse_from(["hey-computer-viewer", "--projects"]).expect("parse --projects");
-        assert!(cli_overview.projects);
-        assert!(cli_overview.project.is_none());
-
-        let cli_detail = Cli::try_parse_from(["hey-computer-viewer", "--project", "meetovo-mcp"])
-            .expect("parse --project");
-        assert_eq!(cli_detail.project.as_deref(), Some("meetovo-mcp"));
-        assert!(!cli_detail.projects);
-
-        for bad in [
-            vec!["hey-computer-viewer", "--projects", "--project", "foo"],
-            vec!["hey-computer-viewer", "--projects", "--turn-id", "12"],
-            vec!["hey-computer-viewer", "--projects", "--schedules"],
-            vec!["hey-computer-viewer", "--projects", "--schedule", "daily"],
-            vec!["hey-computer-viewer", "--projects", "--resume"],
-            vec!["hey-computer-viewer", "--project", "foo", "--turn-id", "12"],
-            vec!["hey-computer-viewer", "--project", "foo", "--schedules"],
-            vec![
-                "hey-computer-viewer",
-                "--project",
-                "foo",
-                "--schedule",
-                "daily",
-            ],
-            vec!["hey-computer-viewer", "--project", "foo", "--resume"],
-        ] {
-            assert!(
-                Cli::try_parse_from(&bad).is_err(),
-                "expected CLI conflict for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
     fn builds_safe_obsidian_uris_and_blocks_traversal() {
         use super::actions::build_obsidian_open_uri;
 
@@ -7197,7 +5951,6 @@ mod tests {
     #[test]
     fn loads_project_views_previews_subpages_and_blocks_traversal() {
         use super::loader::{load_project_detail, load_project_summaries, preview_project_subpage};
-        use super::resolve_startup;
         use hey_computer::projects::{CreateProjectOpts, ProjectStatus, create_project};
         use hey_computer::store::{
             CodingSessionOwner, CodingSessionRecord, CodingSessionStatus, upsert_coding_session,
@@ -7350,36 +6103,8 @@ mod tests {
         assert!(preview_project_subpage(&cfg, &state_dir, "meetovo-mcp", "Outside.md").is_err());
         assert!(preview_project_subpage(&cfg, &state_dir, "meetovo-mcp", "../Outside.md").is_err());
 
-        let cli_proj =
-            Cli::try_parse_from(["hey-computer-viewer", "--project", "meetovo-mcp"]).unwrap();
-        let startup = resolve_startup(&cli_proj, &cfg, Some(&state_dir), None).unwrap();
-        assert_eq!(startup.initial_view, "project_detail");
-        assert_eq!(startup.initial_project_slug.as_deref(), Some("meetovo-mcp"));
-        assert_eq!(
-            startup.resume_state.project_slug.as_deref(),
-            Some("meetovo-mcp")
-        );
-
-        super::actions::save_viewer_resume_state(
-            Some(&state_dir),
-            &ViewerResumeState {
-                view_mode: "project_detail".to_string(),
-                turn_id: None,
-                file: None,
-                schedule_target: None,
-                project_slug: Some("meetovo-mcp".to_string()),
-                scroll_y: 240.0,
-            },
-        )
-        .unwrap();
-        let cli_resume = Cli::try_parse_from(["hey-computer-viewer", "--resume"]).unwrap();
-        let resumed = resolve_startup(&cli_resume, &cfg, Some(&state_dir), None).unwrap();
-        assert_eq!(resumed.initial_view, "project_detail");
-        assert_eq!(resumed.initial_project_slug.as_deref(), Some("meetovo-mcp"));
-        assert_eq!(resumed.initial_scroll_y, 240.0);
-
         let app_state = make_test_app_state(
-            cli_resume,
+            Cli::try_parse_from(["hey-computer-viewer"]).unwrap(),
             cfg.clone(),
             Some(state_dir.clone()),
             super::loader::empty_thread(false),
@@ -7394,9 +6119,8 @@ mod tests {
             scroll_y: 50.0,
         };
         super::persist_view_state(&app_state);
-        let after_hidden = super::actions::load_viewer_resume_state(Some(&state_dir)).unwrap();
-        assert_eq!(after_hidden.view_mode, "project_detail");
-        assert_eq!(after_hidden.project_slug.as_deref(), Some("meetovo-mcp"));
+        // A hidden turn is not what the app opens with the next time
+        assert!(super::actions::load_viewer_resume_state(Some(&state_dir)).is_none());
 
         let proj_mem_path =
             hey_computer::projects::project_memory_path(&state_dir, "meetovo-mcp").unwrap();
@@ -8770,8 +7494,8 @@ journal: Journal
             Some(&transport),
         )
         .unwrap();
-        assert_eq!(startup_latest.thread.title, "REMOTE SERVER TURN");
-        assert_eq!(startup_latest.latest_turn_id, Some(1));
+        assert!(startup_latest.list);
+        assert!(startup_latest.thread.turns.is_empty());
 
         let cli_turn2 = Cli::try_parse_from(["hey-computer-viewer", "--turn-id", "2"]).unwrap();
         let startup2 = super::resolve_startup_with_transport(
@@ -8797,17 +7521,19 @@ journal: Journal
         assert_eq!(feed.items.len(), 1);
         assert_eq!(feed.items[0].title, "REMOTE SERVER TURN");
 
-        let cli_scheds = Cli::try_parse_from(["hey-computer-viewer", "--schedules"]).unwrap();
-        let startup_scheds = super::resolve_startup_with_transport(
-            &cli_scheds,
+        let cli_sched =
+            Cli::try_parse_from(["hey-computer-viewer", "--schedule", "remote-morning-brief"])
+                .unwrap();
+        let startup_sched = super::resolve_startup_with_transport(
+            &cli_sched,
             &cfg,
             Some(&stale_state),
             Some(&proxy_sock),
             Some(&transport),
         )
         .unwrap();
-        assert_eq!(startup_scheds.schedules.len(), 1);
-        assert_eq!(startup_scheds.schedules[0].name, "remote-morning-brief");
+        // The latest conversation of a schedule
+        assert_eq!(startup_sched.latest_turn_id, Some(1));
 
         let local_sock_t = Transport::LocalSocket(proxy_sock.clone());
         let (local_sock_thread, _) = super::loader::load_thread_for_turn_with_transport(

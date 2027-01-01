@@ -8,8 +8,11 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use gtk4::gdk;
 use hey_computer::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
 use markdown_reformed_gtk4::Palette as MarkdownPalette;
+
+use super::nav::SwitcherColors;
 
 /// Build a [`MarkdownPalette`] matching the active mode and wallpaper palette.
 pub fn markdown_palette(palette: Option<&WallpaperPalette>, dark: bool) -> MarkdownPalette {
@@ -58,6 +61,23 @@ pub fn markdown_palette(palette: Option<&WallpaperPalette>, dark: bool) -> Markd
     }
 }
 
+/// The colors that the switcher mixes itself on its way.
+pub fn switcher_colors(palette: Option<&WallpaperPalette>, dark: bool) -> SwitcherColors {
+    let roles = resolved_material_roles(palette, dark);
+    let role = |name: &str| {
+        roles
+            .iter()
+            .find(|(key, _)| key.strip_prefix("--md-sys-color-") == Some(name))
+            .and_then(|(_, hex)| gdk::RGBA::parse(hex.as_str()).ok())
+            .unwrap_or(gdk::RGBA::BLACK)
+    };
+    SwitcherColors {
+        pill: role("surface-container-high"),
+        field: role("primary-container"),
+        panel: role("surface-container-low"),
+    }
+}
+
 /// Build the complete Material Design 3 Expressive GTK4 stylesheet for the viewer.
 pub fn build_css(palette: Option<&WallpaperPalette>, dark: bool, glass: bool) -> String {
     let roles = resolved_material_roles(palette, dark);
@@ -86,6 +106,9 @@ pub fn build_css(palette: Option<&WallpaperPalette>, dark: bool, glass: bool) ->
     let _ = writeln!(css, "  --paper: {paper};");
     let _ = writeln!(css, "  --paper-card: {paper_card};");
     let _ = writeln!(css, "  --window-bg: {window_bg};");
+    // What waits for the reader, in every place that says so
+    css.push_str("  --needs-you: var(--primary-container);\n");
+    css.push_str("  --on-needs-you: var(--on-primary-container);\n");
     // Feed `markdown-reformed-gtk4` tokens directly from our M3 roles.
     let on_surface = role_map
         .get("--md-sys-color-on-surface")
@@ -145,24 +168,166 @@ window.hc-glass {
   color: var(--on-surface);
 }
 
-/* ---- Expressive Floating Topbar ---- */
-.hc-topbar-wrap {
-  padding: 12px 18px 8px 18px;
+/* ---- The pill, the tools and the lists ---- */
+.hc-title-pill, .hc-round, .hc-row, .hc-button, .hc-answer, .hc-menu-row {
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  text-shadow: none;
 }
-.hc-topbar {
-  background: var(--surface-container);
-  border: 1px solid var(--outline-variant);
-  border-radius: 28px;
-  padding: 6px 12px 6px 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.10);
-}
-.hc-topbar-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 20px;
-  font-weight: 500;
+.hc-title-pill {
+  min-height: 48px;
+  padding: 0 10px 0 20px;
+  border-radius: 24px;
+  background: var(--surface-container-high);
   color: var(--on-surface);
-  margin-left: 6px;
+  transition: background-color 150ms linear;
 }
+.hc-title-pill:hover { background: var(--surface-container-highest); }
+.hc-ghost { padding: 0 10px 0 20px; min-height: 48px; color: var(--on-surface); }
+.hc-pill-content sign { opacity: 0.7; margin-left: -4px; }
+.hc-pill-title { font-size: 15px; font-weight: 600; margin-right: 10px; }
+.hc-count {
+  min-width: 10px;
+  min-height: 24px;
+  padding: 0 7px;
+  margin-left: -4px;
+  border-radius: 12px;
+  background: var(--needs-you);
+  color: var(--on-needs-you);
+  font-size: 13px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+.hc-round {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 20px;
+  background: var(--window-bg);
+  color: var(--on-surface-variant);
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-round:hover { background: var(--surface-container-high); color: var(--on-surface); }
+.hc-round:active { border-radius: 12px; }
+.hc-round.hc-on { background: var(--secondary-container); color: var(--on-secondary-container); }
+.hc-menu > contents {
+  padding: 8px;
+  border-radius: 20px;
+  border: none;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
+  font-family: initial;
+}
+.hc-menu-row {
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--on-surface);
+  font-size: 14px;
+  font-weight: 500;
+}
+.hc-menu-row:hover { background: var(--surface-container-highest); }
+.hc-key {
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: var(--surface-container-highest);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+}
+.hc-switcher-field { padding: 0 28px 0 24px; color: var(--on-primary-container); }
+.hc-switcher-field text { font-size: 20px; font-weight: 600; caret-color: var(--primary); }
+.hc-switcher-field text > placeholder { color: alpha(var(--on-primary-container), 0.7); }
+.hc-switcher-panel { padding: 12px; color: var(--on-surface); }
+.hc-switcher-rows { border-radius: 26px; }
+.hc-search-field {
+  min-height: 56px;
+  padding: 0 24px 0 20px;
+  margin-bottom: 12px;
+  border-radius: 28px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+}
+.hc-search-field sign { opacity: 0.7; }
+.hc-search-field text { font-size: 16px; font-weight: 500; caret-color: var(--primary); }
+.hc-search-field text > placeholder { color: var(--on-surface-variant); }
+.hc-list-page { padding: 88px 24px 40px 24px; }
+.hc-list-head {
+  min-height: 40px;
+  margin-top: 8px;
+  padding: 0 20px;
+  color: var(--on-surface-variant);
+  font-size: 14px;
+  font-weight: 600;
+}
+.hc-list-empty { padding: 48px 20px; color: var(--on-surface-variant); }
+.hc-button {
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 20px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-button:hover { background: var(--surface-container-highest); }
+.hc-button:active { border-radius: 12px; }
+.hc-row {
+  min-height: 64px;
+  padding: 0 20px;
+  border-radius: 6px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  transition: background-color 150ms linear, border-radius 200ms, box-shadow 120ms linear;
+}
+.hc-row:hover { background: var(--surface-container-highest); }
+.hc-row:active { border-radius: 20px; }
+.hc-row.hc-row-first { border-top-left-radius: 20px; border-top-right-radius: 20px; }
+.hc-row.hc-row-last { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
+.hc-row.hc-row-selected { border-radius: 20px; box-shadow: inset 0 0 0 2px var(--primary); }
+.hc-row-title { font-size: 15px; font-weight: 600; }
+.hc-row-line { font-size: 13px; font-weight: 400; color: var(--on-surface-variant); }
+.hc-row-time {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--on-surface-variant);
+  font-feature-settings: "tnum";
+}
+.hc-row.hc-row-asks {
+  padding: 14px 20px 18px 20px;
+  background: var(--needs-you);
+  color: var(--on-needs-you);
+}
+.hc-row.hc-row-asks .hc-row-line, .hc-row.hc-row-asks .hc-row-time { color: var(--on-needs-you); opacity: 0.8; }
+.hc-row-question { font-family: "Reforma 1969", "Reforma 2018", Georgia, serif; font-size: 21px; font-weight: 500; line-height: 1.3; margin: 10px 0 0 50px; }
+.hc-row-answers { margin: 14px 0 0 50px; }
+.hc-answer {
+  min-height: 40px;
+  min-width: 72px;
+  padding: 0 20px;
+  border-radius: 20px;
+  background: alpha(var(--on-needs-you), 0.12);
+  color: var(--on-needs-you);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-answer:hover { background: alpha(var(--on-needs-you), 0.2); }
+.hc-answer:active, .hc-answer.hc-chosen { border-radius: 12px; }
+.hc-answer.hc-yes { background: var(--on-needs-you); color: var(--needs-you); }
+.hc-answer.hc-chosen { box-shadow: 0 0 0 2px var(--needs-you), 0 0 0 4px var(--on-needs-you); }
+.hc-unseen-dot { min-width: 10px; min-height: 10px; border-radius: 5px; background: var(--primary); }
+.hc-mark-question { color: var(--on-needs-you); }
+.hc-mark-question .hc-mark-sign { color: var(--needs-you); font-size: 17px; font-weight: 800; }
+.hc-mark-running { color: var(--primary); }
+.hc-mark-failed { color: var(--error); }
+.hc-mark-failed .hc-mark-sign { color: var(--on-error); font-size: 13px; font-weight: 800; }
+
+/* ---- Small buttons ---- */
 .hc-pill-btn {
   border-radius: 999px;
   padding: 6px 14px;
@@ -228,22 +393,7 @@ window.hc-glass {
 
 /* ---- Main Reading Column ---- */
 .hc-column {
-  padding: 12px 28px 28px 28px;
-}
-.hc-empty-state {
-  padding: 72px 24px;
-}
-.hc-empty-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 44px;
-  font-weight: 400;
-  letter-spacing: -0.015em;
-  color: var(--on-surface);
-  margin-bottom: 10px;
-}
-.hc-empty-sub {
-  font-size: 15px;
-  color: var(--on-surface-variant);
+  padding: 88px 28px 28px 28px;
 }
 
 /* ---- Turn Cards ---- */
@@ -343,13 +493,6 @@ window.hc-glass {
 .hc-stream-dot {
   color: var(--primary);
   font-size: 14px;
-}
-.hc-project-banner {
-  padding: 10px 16px;
-  margin-bottom: 14px;
-  border-radius: 20px;
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
 }
 .hc-remarkable-btn {
   padding: 3px 10px;
@@ -677,111 +820,16 @@ window.hc-glass {
   font-weight: 500;
 }
 
-/* ---- Slide-Over 4-Tab M3 Expressive Drawer ---- */
+
+/* ---- Behind a dialog ---- */
 .hc-scrim {
   background: rgba(16, 15, 15, 0.42);
-}
-.hc-drawer {
-  background: var(--surface-container);
-  color: var(--on-surface);
-  border-right: 1px solid var(--outline-variant);
-  border-radius: 0 28px 28px 0;
-  padding: 14px;
-  box-shadow: 8px 0 32px rgba(0, 0, 0, 0.28);
-}
-.hc-drawer-tab {
-  padding: 7px 12px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 500;
-  background: transparent;
-  color: var(--on-surface-variant);
-  border: none;
-  box-shadow: none;
-}
-.hc-drawer-tab.hc-tab-active {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-weight: 700;
-}
-.hc-drawer-search {
-  border-radius: 999px;
-  padding: 6px 14px;
-  background: var(--surface-container-highest);
-  color: var(--on-surface);
-  border: 1px solid transparent;
-}
-.hc-drawer-search:focus-within {
-  border-color: var(--primary);
-}
-.hc-drawer-group-lbl {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--on-surface-variant);
-  margin: 10px 0 4px 8px;
-}
-.hc-drawer-row {
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: var(--surface-container-low);
-  color: var(--on-surface);
-  margin-bottom: 3px;
-  transition: border-radius 140ms, background-color 140ms;
-}
-.hc-drawer-row.hc-row-first { border-top-left-radius: 18px; border-top-right-radius: 18px; }
-.hc-drawer-row.hc-row-last { border-bottom-left-radius: 18px; border-bottom-right-radius: 18px; }
-.hc-drawer-row:hover { background: var(--surface-container-high); }
-.hc-drawer-row.hc-row-selected {
-  border-radius: 22px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-drawer-row-title {
-  font-size: 14px;
-  font-weight: 600;
-}
-.hc-drawer-row-sub {
-  font-size: 12px;
-  color: var(--on-surface-variant);
-}
-
-/* ---- Schedules & Projects Overview / Detail Cards ---- */
-.hc-overview-card {
-  padding: 18px 20px;
-  margin-bottom: 12px;
-  border-radius: 22px;
-  background: var(--surface-container-low);
-  border: 1px solid var(--outline-variant);
-}
-.hc-overview-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 23px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.hc-meta-cell {
-  padding: 8px 12px;
-  border-radius: 14px;
-  background: var(--surface-container);
-}
-.hc-meta-cell-lbl {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--on-surface-variant);
-}
-.hc-meta-cell-val {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--on-surface);
 }
 
 /* ---- Floating Find Pill, Popovers, Modals, Snackbars ---- */
 .hc-find-pill {
   padding: 6px 12px;
-  margin: 12px 18px;
+  margin: 72px 18px 12px 18px;
   border-radius: 999px;
   background: var(--surface-container-high);
   color: var(--on-surface);
@@ -805,15 +853,10 @@ window.hc-glass {
 }
 .hc-find-pill entry selection,
 .hc-card-item entry selection,
-.hc-drawer-search selection,
 .hc-composer-input selection,
 label selection {
   background: var(--primary-container);
   color: var(--on-primary-container);
-}
-.hc-drawer-search {
-  caret-color: var(--primary);
-  box-shadow: none;
 }
 .hc-modal-card {
   padding: 20px 24px;

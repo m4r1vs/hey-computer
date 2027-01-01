@@ -281,9 +281,6 @@ pub struct MenusCopy {
     pub ask: MenuAskCopy,
     pub row: MenuRowCopy,
     pub history: MenuHistoryCopy,
-    pub projects: MenuProjectsCopy,
-    pub schedules: MenuSchedulesCopy,
-    pub coding: MenuCodingCopy,
 }
 
 /// Why a request came to nothing, besides [`FailCopy`].
@@ -312,7 +309,6 @@ pub struct MenuAskCopy {
     pub commands_reply: String,
     pub locked: String,
     pub starting: String,
-    pub project: String,
     pub active: String,
     pub spoken: String,
     pub overview: String,
@@ -342,7 +338,6 @@ pub struct MenuRowCopy {
 pub struct MenuHistoryCopy {
     pub placeholder: String,
     pub actions: String,
-    pub schedules: String,
     pub one_widget: String,
     pub widgets: String,
     pub conversation: String,
@@ -363,84 +358,6 @@ pub struct MenuHistoryCopy {
     pub copied_answer: String,
     pub copied_prompt: String,
     pub copied_id: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MenuProjectsCopy {
-    pub placeholder: String,
-    pub actions: String,
-    pub empty_hint: String,
-    pub active: String,
-    pub planning: String,
-    pub done: String,
-    pub archived: String,
-    pub other: String,
-    pub ask: String,
-    pub open_note: String,
-    pub note: String,
-    pub no_note: String,
-    pub note_opened: String,
-    pub note_not_opened: String,
-    pub pin: String,
-    pub unpin: String,
-    pub pinned: String,
-    pub unpinned: String,
-    pub set_planning: String,
-    pub set_active: String,
-    pub set_done: String,
-    pub set_archived: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MenuSchedulesCopy {
-    pub placeholder: String,
-    pub actions: String,
-    pub running: String,
-    pub active: String,
-    pub failed: String,
-    pub failing: String,
-    pub last: String,
-    pub all: String,
-    pub all_value: String,
-    pub all_hint: String,
-    pub open_hint: String,
-    pub run: String,
-    pub triggered: String,
-    pub pause: String,
-    pub resume: String,
-    pub latest_turn: String,
-    pub delete: String,
-    pub delete_confirm: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MenuCodingCopy {
-    pub placeholder: String,
-    pub actions: String,
-    pub empty_hint: String,
-    pub no_results: String,
-    pub search_all: String,
-    pub results: String,
-    pub live: String,
-    pub live_computer: String,
-    pub live_background: String,
-    pub live_taken_over: String,
-    pub elsewhere: String,
-    /// As a `host` of `elsewhere`.
-    pub server: String,
-    pub sandbox: String,
-    pub open_in_tmux: String,
-    pub copy_resume: String,
-    pub no_id: String,
-    pub no_metadata: String,
-    pub stop: String,
-    pub stop_confirm: String,
-    pub stopped: String,
-    pub handback_confirm: String,
-    pub handed_back: String,
 }
 
 /// What a host says on a card besides the card's own text.

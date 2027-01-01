@@ -48,7 +48,7 @@ macro_rules! words {
 }
 
 words! {
-    Layout { List, Grid, Tiles, Text, Prompt }
+    Layout { List, Grid, Tiles, Buttons, Text, Prompt }
     Input { Filter, Query, Text, Secret, None }
     /// The menus keep the order of the daemon, `None`.
     Sort { Match, None }
@@ -112,6 +112,7 @@ messages! {
         state: State,
         size: Size,
         mono: bool,
+        markdown: bool,
     }
     View {
         id: String,
@@ -313,6 +314,7 @@ pub struct Sender {
     /// `None` is the end.
     queue: mpsc::UnboundedSender<Option<ToShell>>,
     open: Arc<AtomicBool>,
+    buttons: Arc<AtomicBool>,
 }
 
 impl Sender {
@@ -354,6 +356,11 @@ impl Sender {
         self.open.store(false, Ordering::Release);
     }
 
+    /// Whether the shell knows [`Layout::Buttons`]. An older one would skip the whole page.
+    pub fn has_buttons(&self) -> bool {
+        self.buttons.load(Ordering::Acquire)
+    }
+
     /// Whether anybody still sees what is written.
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
@@ -383,12 +390,17 @@ impl Shell {
         output: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
         let open = Arc::new(AtomicBool::new(true));
+        let buttons = Arc::new(AtomicBool::new(false));
         let (queue, messages) = mpsc::unbounded_channel();
         let (events, received) = mpsc::unbounded_channel();
         Self {
-            reader: tokio::spawn(read(input, events, open.clone())),
+            reader: tokio::spawn(read(input, events, open.clone(), buttons.clone())),
             writer: tokio::spawn(write(output, messages, open.clone())),
-            to: Sender { queue, open },
+            to: Sender {
+                queue,
+                open,
+                buttons,
+            },
             events: received,
         }
     }
@@ -421,6 +433,7 @@ async fn read(
     mut input: impl AsyncBufRead + Unpin,
     events: mpsc::UnboundedSender<FromShell>,
     open: Arc<AtomicBool>,
+    buttons: Arc<AtomicBool>,
 ) {
     while let Ok(line) = lines::read(&mut input, MAX_LINE).await {
         let event = match line {
@@ -431,6 +444,10 @@ async fn read(
         };
         match event {
             Ok(event) => {
+                if let FromShell::Opened(opened) = &event {
+                    let known = opened.features.iter().any(|word| word == "buttons");
+                    buttons.store(known, Ordering::Release);
+                }
                 let last = matches!(event, FromShell::Closed(_));
                 if last {
                     open.store(false, Ordering::Release);

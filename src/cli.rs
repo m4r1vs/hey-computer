@@ -305,28 +305,28 @@ enum Command {
         /// Conversation turn ID to load from `history.db`.
         #[arg(long, value_name = "ID", conflicts_with_all = ["schedule", "schedules", "project", "projects"])]
         turn_id: Option<u64>,
-        /// Open the Schedule Inspector for one scheduled job (numeric ID or name).
+        /// Open the latest conversation of a scheduled job (numeric ID or name).
         #[arg(long, value_name = "TARGET", conflicts_with_all = ["schedules", "turn_id", "history", "recall", "project", "projects"])]
         schedule: Option<String>,
-        /// Open the Schedules overview in Hey Computer.
+        /// Open all conversations. The app has no page for schedules any more.
         #[arg(long, conflicts_with_all = ["schedule", "turn_id", "history", "recall", "project", "projects"])]
         schedules: bool,
-        /// Open the Project Workspace for one project slug in Hey Computer.
+        /// Open all conversations. The app has no page for a project any more.
         #[arg(long, value_name = "SLUG", conflicts_with_all = ["projects", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
         project: Option<String>,
-        /// Open the Projects overview in Hey Computer.
+        /// Open all conversations. The app has no page for projects any more.
         #[arg(long, conflicts_with_all = ["project", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
         projects: bool,
-        /// Open Hey Computer with the Conversations drawer expanded.
+        /// Open all conversations.
         #[arg(long, conflicts_with_all = ["schedule", "schedules", "recall", "project", "projects"])]
         history: bool,
-        /// Open Hey Computer with the Conversations drawer pre-filtered by this recall query.
+        /// Open all conversations with this in the search field.
         #[arg(long, value_name = "QUERY", conflicts_with_all = ["schedule", "schedules", "history", "project", "projects"])]
         recall: Option<String>,
-        /// Reopen the last viewed conversation or schedule at its saved scroll position.
+        /// Reopen the last viewed conversation at its saved scroll position.
         #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "project", "projects"])]
         resume: bool,
-        /// Open the Memory Editor tab in Hey Computer.
+        /// Open all conversations. The app has no editor for the memory any more.
         #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "resume", "project", "projects"])]
         memory: bool,
         /// Focus the bottom follow-up composer on startup.

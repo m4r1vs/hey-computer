@@ -87,23 +87,6 @@ pub struct MarkdownTurnContext<'a> {
     pub md_callbacks: MarkdownViewCallbacks,
 }
 
-/// Parameters for rendering plain note Markdown (Project Hub Notes & Linked Page Previews).
-pub struct PlainMarkdownContext<'a> {
-    pub scope_key: &'a str,
-    pub dark: bool,
-    pub palette: Option<&'a WallpaperPalette>,
-    pub vault_dir: Option<&'a Path>,
-    pub find_query: Option<&'a str>,
-    pub active_find_match: Option<usize>,
-    pub find_offset: usize,
-    pub remarkable_available: bool,
-    pub remarkable_states: &'a HashMap<String, RemarkableState>,
-    pub remarkable_buttons: RemarkableButtonRegistry,
-    pub details_state: Rc<RefCell<HashMap<usize, bool>>>,
-    pub code_outputs: &'a HashMap<usize, CodeRunOutput>,
-    pub md_callbacks: MarkdownViewCallbacks,
-}
-
 /// Decode a [`WidgetSpec`]'s pre-expanded `view` into a [`Card`], falling back to
 /// pure local expansion when `view` is absent (e.g. older daemon or stored rows).
 pub fn parse_widget_card(widget: &WidgetSpec) -> Card {
@@ -294,57 +277,6 @@ pub fn render_turn_markdown_and_cards(
 
     reattach_code_outputs(ctx.turn_key, &session, ctx.code_outputs, &ctx.md_callbacks);
 
-    session
-}
-
-/// Render plain Obsidian/note Markdown (Project Hub Notes, Linked Page Previews)
-/// without widget slots, with code Copy/Run, reMarkable links, and local image support.
-pub fn render_plain_markdown(
-    container: &gtk4::Box,
-    markdown: &str,
-    ctx: PlainMarkdownContext<'_>,
-) -> RenderSession {
-    let parse_options = ParseOptions::notes();
-    let doc = parse_with(markdown, parse_options);
-
-    let options = RenderOptions {
-        base_rem: 15.2,
-        max_width: 700,
-        max_image_height: 420.0,
-        justify: true,
-        drop_cap: false,
-        selectable: true,
-        code_toolbar: true,
-        code_runnable: true,
-        find_query: ctx.find_query.map(ToString::to_string),
-        active_find_match: ctx.active_find_match,
-        parse_options,
-        palette: markdown_palette(ctx.palette, ctx.dark),
-    };
-
-    let hooks = build_render_hooks(
-        ctx.scope_key,
-        ctx.vault_dir,
-        ctx.remarkable_available,
-        ctx.remarkable_states,
-        &ctx.remarkable_buttons,
-        Rc::clone(&ctx.details_state),
-        &ctx.md_callbacks,
-        options.max_width,
-        options.max_image_height,
-    );
-
-    let mut session = RenderSession::new();
-    session.find_count = ctx.find_offset;
-    render_block_slice(
-        container,
-        &doc.blocks,
-        markdown,
-        &options,
-        &hooks,
-        &mut session,
-    );
-    reattach_code_outputs(ctx.scope_key, &session, ctx.code_outputs, &ctx.md_callbacks);
     session
 }
 

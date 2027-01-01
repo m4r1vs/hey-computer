@@ -1,6 +1,6 @@
 //! Pure-Rust, display-free UI state machine for the native GTK4 viewer.
 //!
-//! Keeps view modes, slide-over drawer state, 100-entry Vim jump list,
+//! Keeps view modes, 100-entry Vim jump list,
 //! smartcase Find state, per-turn runtime state (`<details>`, activity log,
 //! snippet outputs, reMarkable link states), and per-card interactive state
 //! (local edits, optimistic RPC locks, `Card::group` superseding, unsent
@@ -13,28 +13,25 @@ use std::rc::Rc;
 use hey_computer::protocol::WidgetSpec;
 use hey_computer::widget::tree::{Card, CardState, InputValue, Node, Portion, Values};
 
-use super::loader::{
-    ViewerHistoryFeed, ViewerProjectDetail, ViewerProjectSummary, ViewerScheduleDetail,
-    ViewerScheduleSummary, ViewerThread,
-};
+use super::loader::{ViewerHistoryFeed, ViewerThread};
 
 pub const MAX_JUMP_LIST: usize = 100;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Thread,
-    SchedulesOverview,
-    ScheduleInspector(String),
-    ProjectsOverview,
-    ProjectDetail(String),
+    /// All conversations, with nothing open.
+    List,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerTab {
-    Conversations,
-    Projects,
-    Schedules,
-    Memory,
+impl ViewMode {
+    /// Its name in the stack of pages.
+    pub fn page(self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::List => "list",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +79,11 @@ impl JumpList {
         }
         self.cursor = self.cursor.saturating_sub(1);
         self.entries.get(self.cursor).cloned()
+    }
+
+    /// Whether there is anything to go back to.
+    pub fn has_past(&self) -> bool {
+        !self.entries.is_empty() && self.cursor > 0
     }
 
     pub fn forward(&mut self) -> Option<JumpEntry> {
@@ -398,14 +400,18 @@ pub fn superseded_card_keys(turns: &[super::loader::ViewerTurn]) -> HashSet<(Str
     out
 }
 
-/// 5-step `Escape` action outcome (never cancels running turns!).
+/// What `Escape` does. It never stops a running answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscapeAction {
     ResetCardDay,
     BlurInput,
+    /// Takes what was typed away, or leaves the field.
+    ClearListSearch,
     CloseModalOrPopover,
-    CloseDrawer,
+    /// Takes what was typed away, or closes it.
+    CloseSwitcher,
     CloseFind,
+    BackToConversation,
     CloseWindow,
 }
 
@@ -414,16 +420,25 @@ pub struct EscapeContext {
     pub has_card_day_selected: bool,
     pub input_focused: bool,
     pub find_input_focused: bool,
+    pub list_search_focused: bool,
     pub modal_or_popover_open: bool,
-    pub drawer_open: bool,
+    pub switcher_open: bool,
     pub find_open: bool,
+    /// All conversations are shown, and a conversation was open before.
+    pub way_back: bool,
 }
 
-/// Exact 5-step Escape precedence matching `docs/VIEWER_SHORTCUTS.md`.
-/// Never cancels an active streaming turn.
+/// One layer after the other, as in `docs/VIEWER_SHORTCUTS.md`.
 pub fn resolve_escape(ctx: EscapeContext) -> EscapeAction {
+    // It lies over everything and has the focus
+    if ctx.switcher_open {
+        return EscapeAction::CloseSwitcher;
+    }
     if ctx.find_input_focused {
         return EscapeAction::CloseFind;
+    }
+    if ctx.list_search_focused {
+        return EscapeAction::ClearListSearch;
     }
     if ctx.input_focused {
         return EscapeAction::BlurInput;
@@ -431,14 +446,14 @@ pub fn resolve_escape(ctx: EscapeContext) -> EscapeAction {
     if ctx.modal_or_popover_open {
         return EscapeAction::CloseModalOrPopover;
     }
-    if ctx.drawer_open {
-        return EscapeAction::CloseDrawer;
-    }
     if ctx.find_open {
         return EscapeAction::CloseFind;
     }
     if ctx.has_card_day_selected {
         return EscapeAction::ResetCardDay;
+    }
+    if ctx.way_back {
+        return EscapeAction::BackToConversation;
     }
     EscapeAction::CloseWindow
 }
@@ -486,16 +501,10 @@ pub fn append_unsent_changes_to_prompt(prompt: &str, changes: &[(String, String)
 pub struct ViewerUiState {
     pub view_mode: ViewMode,
     pub thread: ViewerThread,
-    pub schedules: Vec<ViewerScheduleSummary>,
-    pub schedule_detail: Option<ViewerScheduleDetail>,
-    pub projects: Vec<ViewerProjectSummary>,
-    pub project_detail: Option<ViewerProjectDetail>,
-    pub history_feed: ViewerHistoryFeed,
-    pub drawer_open: bool,
-    pub drawer_tab: DrawerTab,
-    pub drawer_query: String,
-    pub drawer_selected: usize,
-    pub projects_show_all: bool,
+    /// None until it was loaded once.
+    pub feed: Option<ViewerHistoryFeed>,
+    /// What was searched for, and what was found.
+    pub search: Option<(String, ViewerHistoryFeed)>,
     pub drop_cap_enabled: bool,
     pub show_turn_info: bool,
     pub selected_profile: String,
@@ -510,7 +519,6 @@ pub struct ViewerUiState {
     pub turns_runtime: HashMap<String, TurnRuntimeState>,
     pub card_states: HashMap<(String, String), CardRuntimeState>,
     pub remarkable_states: HashMap<String, RemarkableState>,
-    pub expanded_subpages: HashMap<String, String>,
     pub active_card_day_key: Option<(String, String)>,
 }
 
@@ -532,58 +540,35 @@ mod tests {
     use hey_computer::widget::tree::{Action, Tone};
 
     #[test]
-    fn five_step_escape_never_cancels_active_stream() {
-        assert_eq!(
-            resolve_escape(EscapeContext {
-                find_input_focused: true,
-                find_open: true,
-                drawer_open: true,
-                ..Default::default()
-            }),
-            EscapeAction::CloseFind
-        );
-        assert_eq!(
-            resolve_escape(EscapeContext {
-                input_focused: true,
-                modal_or_popover_open: true,
-                ..Default::default()
-            }),
-            EscapeAction::BlurInput
-        );
-        assert_eq!(
-            resolve_escape(EscapeContext {
-                modal_or_popover_open: true,
-                drawer_open: true,
-                ..Default::default()
-            }),
-            EscapeAction::CloseModalOrPopover
-        );
-        assert_eq!(
-            resolve_escape(EscapeContext {
-                drawer_open: true,
-                find_open: true,
-                ..Default::default()
-            }),
-            EscapeAction::CloseDrawer
-        );
-        assert_eq!(
-            resolve_escape(EscapeContext {
-                find_open: true,
-                ..Default::default()
-            }),
-            EscapeAction::CloseFind
-        );
-        assert_eq!(
-            resolve_escape(EscapeContext {
-                has_card_day_selected: true,
-                ..Default::default()
-            }),
-            EscapeAction::ResetCardDay
-        );
-        assert_eq!(
-            resolve_escape(EscapeContext::default()),
-            EscapeAction::CloseWindow
-        );
+    fn escape_takes_one_layer_after_the_other() {
+        // Everything open at once, and then what is on top goes away
+        let mut ctx = EscapeContext {
+            has_card_day_selected: true,
+            input_focused: true,
+            find_input_focused: true,
+            list_search_focused: true,
+            modal_or_popover_open: true,
+            switcher_open: true,
+            find_open: true,
+            way_back: true,
+        };
+        assert_eq!(resolve_escape(ctx), EscapeAction::CloseSwitcher);
+        ctx.switcher_open = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::CloseFind);
+        ctx.find_input_focused = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::ClearListSearch);
+        ctx.list_search_focused = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::BlurInput);
+        ctx.input_focused = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::CloseModalOrPopover);
+        ctx.modal_or_popover_open = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::CloseFind);
+        ctx.find_open = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::ResetCardDay);
+        ctx.has_card_day_selected = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::BackToConversation);
+        ctx.way_back = false;
+        assert_eq!(resolve_escape(ctx), EscapeAction::CloseWindow);
     }
 
     #[test]

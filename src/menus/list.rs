@@ -50,9 +50,13 @@ pub trait List: Send + Sized {
     fn take(&mut self, found: Self::Found);
     /// The list as it is known now.
     fn page(&self) -> (View, Vec<Row>);
-    /// The actions for a row, `None` if it is gone. The id of each is one for [`Self::act`].
-    fn submenu(&self, row: &str) -> Option<(View, Vec<Row>)>;
+    /// The page that an action opens about a row: `more` has its actions, whose ids are for
+    /// [`Self::act`]. `None` if there is no such page, or the row is gone.
+    fn submenu(&self, row: &str, page: &str) -> Option<(View, Vec<Row>)>;
     fn act(&mut self, row: &str, action: &str) -> Next;
+
+    /// Something typed on a page about a row that is none of its rows.
+    fn typed(&mut self, _row: &str, _text: &str) {}
 
     fn extra(&mut self, _: Self::Extra) {}
 }
@@ -72,8 +76,8 @@ pub struct Board<T, X> {
     /// By row.
     acting: BTreeMap<String, Acting>,
     note: Option<String>,
-    /// The row whose actions are shown.
-    about: Option<String>,
+    /// The row that the page is about, and the action that opened it.
+    about: Option<(String, String)>,
     /// What the window has.
     shown: Option<(View, Vec<Row>)>,
     /// Whether it had a page of this menu.
@@ -172,7 +176,7 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
     fn show(&mut self, mut view: View, mut rows: Vec<Row>, select: Option<String>) {
         for row in &mut rows {
             let busy = match &self.about {
-                Some(about) => self.acting.get(about).is_some_and(|a| a.action == row.id),
+                Some((about, _)) => self.acting.get(about).is_some_and(|a| a.action == row.id),
                 None => self.acting.contains_key(&row.id),
             };
             if busy {
@@ -213,7 +217,7 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
 /// Shows the page that is current now.
 fn draw<L: List>(menu: &mut L, select: Option<String>) {
     let about = menu.board().about.clone();
-    let submenu = about.as_deref().and_then(|row| menu.submenu(row));
+    let submenu = about.and_then(|(row, page)| menu.submenu(&row, &page));
     let (view, rows) = match submenu {
         Some(submenu) => submenu,
         None => {
@@ -261,7 +265,7 @@ fn news<L: List>(menu: &mut L, news: News<L::Found, L::Extra>) {
                         .acting
                         .entry(row.clone())
                         .and_modify(|a| a.done = true);
-                    let leaves = board.about.as_ref() == Some(&row);
+                    let leaves = board.about.as_ref().is_some_and(|(about, _)| *about == row);
                     if leaves {
                         board.about = None;
                     }
@@ -297,17 +301,22 @@ fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
         return Next::Stay;
     }
     let (row, action) = match board.about.clone() {
-        Some(about) => (about, pick.id),
+        Some((about, _)) if pick.id.is_empty() => {
+            if !pick.query.trim().is_empty() && !board.acting.contains_key(&about) {
+                menu.typed(&about, pick.query.trim());
+                draw(menu, None);
+            }
+            return Next::Stay;
+        }
+        Some((about, _)) => (about, pick.id),
         None => (pick.id, pick.action),
     };
     if row.is_empty() || menu.board().acting.contains_key(&row) {
         return Next::Stay;
     }
-    if action == "more" {
-        if menu.submenu(&row).is_some() {
-            menu.board().about = Some(row);
-            draw(menu, None);
-        }
+    if menu.submenu(&row, &action).is_some() {
+        menu.board().about = Some((row, action));
+        draw(menu, None);
         return Next::Stay;
     }
     let next = menu.act(&row, &action);
@@ -318,7 +327,7 @@ fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
 }
 
 fn back<L: List>(menu: &mut L) -> Next {
-    if let Some(row) = menu.board().about.take() {
+    if let Some((row, _)) = menu.board().about.take() {
         draw(menu, Some(row));
         Next::Stay
     } else {

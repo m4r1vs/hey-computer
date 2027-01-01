@@ -226,6 +226,18 @@ impl Daemon {
             other => Err(unexpected(&other)),
         }
     }
+
+    /// Answers what a conversation asks.
+    pub(crate) async fn answer(&self, conversation_id: u64, answer: String) -> Answer<()> {
+        let request = Request::AnswerQuestion {
+            conversation_id,
+            answer,
+        };
+        match self.request(&request).await? {
+            Reply::Ok { .. } => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
 
 /// A reply that does not fit the request, from a daemon of another version.

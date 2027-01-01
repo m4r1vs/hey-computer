@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::{glib, pango, prelude::*};
+use hey_computer::copy;
 use hey_computer::render::{ExportFormat, ExportScope};
 
 use super::markdown_view::clear_box;
@@ -53,7 +54,7 @@ impl FindPillWidgets {
             .css_classes(["hc-keycap"])
             .build();
         let entry = gtk4::Entry::builder()
-            .placeholder_text("Find in page…")
+            .placeholder_text(&copy::shared().action.find)
             .width_chars(22)
             .build();
         let status_label = gtk4::Label::builder()
@@ -431,7 +432,7 @@ impl ModalOverlayWidgets {
         let card = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(14)
-            .width_request(760)
+            .width_request(720)
             .css_classes(["hc-modal-card"])
             .build();
 
@@ -443,14 +444,14 @@ impl ModalOverlayWidgets {
             .build();
         title_col.append(
             &gtk4::Label::builder()
-                .label("Keyboard Shortcuts")
+                .label(&copy::shared().action.shortcuts)
                 .xalign(0.0)
                 .css_classes(["hc-card-title"])
                 .build(),
         );
         title_col.append(
             &gtk4::Label::builder()
-                .label("Single-letter keys apply in Normal Mode · Esc peels back one layer at a time and never cancels running turns")
+                .label("Single letters work while no field has the focus. Esc takes one layer after the other away and never stops an answer.")
                 .xalign(0.0)
                 .wrap(true)
                 .css_classes(["hc-card-subtitle"])
@@ -480,7 +481,7 @@ impl ModalOverlayWidgets {
             .spacing(12)
             .build();
         left_col.append(&shortcut_section(
-            "NAVIGATION & SCROLLING",
+            "Scroll",
             &[
                 ("j / k", "Scroll down / up smoothly"),
                 ("Ctrl+d / Ctrl+u", "Scroll half-page down / up"),
@@ -490,52 +491,40 @@ impl ModalOverlayWidgets {
             ],
         ));
         left_col.append(&shortcut_section(
-            "SEARCH & FIND",
+            "Conversations",
             &[
-                ("/  or  Ctrl+f", "Find in page (or focus drawer search)"),
-                ("n / N", "Next / previous find match"),
-                ("h  then  /", "Open drawer and search conversations"),
+                ("h  or  Ctrl+k", "Go to another conversation"),
+                ("H", "All conversations"),
+                ("↑ / ↓ / Enter", "Choose one and open it"),
+                ("← / →", "Choose an answer to a question"),
+                ("/  or  Ctrl+f", "Find in the conversation, or in the list"),
+                ("n / N", "Next / previous match"),
             ],
         ));
-        left_col.append(&shortcut_section(
-            "ESCAPE PRECEDENCE",
-            &[
-                ("1 · Esc", "Blur active input (or close Find if focused)"),
-                ("2 · Esc", "Close modal overlay or export sheet"),
-                ("3 · Esc", "Close slide-over drawer"),
-                ("4 · Esc", "Close Find bar & clear highlights"),
-                ("5 · Esc", "Reset selected card day, then close window"),
-            ],
-        ));
-
         let right_col = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(12)
             .build();
         right_col.append(&shortcut_section(
-            "COMPOSER & ACTIONS",
+            "This conversation",
             &[
-                ("i  or  c", "Focus the Ask Computer composer"),
-                ("y / Y", "Copy selection or full thread / always full MD"),
-                ("#", "Copy active thread / turn reference"),
-                ("v", "Save conversation to Obsidian vault"),
-                ("Ctrl+e", "Open Export sheet (.md, .html, .txt)"),
+                ("y / Y", "Copy the selection, or all of it"),
+                ("#", "Copy its number"),
+                ("v", "Save it to the Obsidian vault"),
+                ("Ctrl+e", "Export it"),
                 ("s", "Read aloud, or stop reading"),
-                ("I / D", "Toggle Turn Info strip / editorial drop caps"),
-                ("?", "Toggle this shortcuts cheatsheet"),
-                ("q / Ctrl+w / Ctrl+q", "Close window"),
+                ("I / D", "Info / drop caps"),
+                ("q / Ctrl+w / Ctrl+q", "Close the window"),
             ],
         ));
         right_col.append(&shortcut_section(
-            "DRAWER & INPUT MODE",
+            "Composer",
             &[
-                ("h / M", "Toggle Conversations drawer / open Memory"),
-                ("p / s / m", "Projects / Schedules / Memory (drawer open)"),
-                ("j / k / ↑ / ↓ / ⏎", "Navigate & open drawer items"),
-                ("Enter", "Send prompt (or queue follow-up)"),
-                ("Shift+⏎ / Ctrl+⏎", "Insert newline in composer"),
-                ("Ctrl+Shift+⏎", "Interrupt and steer active stream"),
-                ("Ctrl+g / Ctrl+s", "External $EDITOR / Save durable memory"),
+                ("i  or  c", "Write"),
+                ("Enter", "Send, or queue a follow-up"),
+                ("Shift+Enter", "New line"),
+                ("Ctrl+Shift+Enter", "Nudge: interrupt and redirect"),
+                ("Ctrl+g", "Write in $EDITOR"),
             ],
         ));
 

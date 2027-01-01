@@ -169,11 +169,13 @@ waits on the server, for up to a day, until one is unlocked.
 
 ## The desktop app
 
-Hey Computer ships a native desktop window (`hey-computer-viewer` on Linux with GTK4 + WebKitGTK,
+Hey Computer ships a native desktop window (`hey-computer-viewer` on Linux with GTK4,
 and `Hey Computer.app` on macOS with SwiftUI) for long and rich answers. It follows a running
 conversation live, takes follow-ups (**Ask Computer…**), nudges and answers when Computer asks
-back, browses Conversations, Projects, Schedules, Memory and Coding Sessions, and exports to
-Markdown, HTML or text. Closing it never cancels a conversation. Raw HTML and remote images in
+back, and exports to Markdown, HTML or text. On Linux the title at the top left opens a switcher
+to the other conversations; with nothing open the window shows all of them, first those that need
+you. A new conversation starts in the menus and overlays, not in the window. Closing it never
+cancels a conversation. Raw HTML and remote images in
 an answer are disarmed before they are rendered. On macOS, `hey-computer-viewer --ask` opens a
 floating prompt over whatever is on the screen. Keys:
 [`docs/VIEWER_SHORTCUTS.md`](docs/VIEWER_SHORTCUTS.md).
