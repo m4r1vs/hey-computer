@@ -1,0 +1,34 @@
+{
+  "feed": [
+    { "event": { "event": "down", "id": 1 }, "phase": "down", "words": "" },
+    { "event": { "event": "open", "id": 1 }, "phase": "open", "words": "" },
+    { "event": { "event": "level", "id": 1, "level": 0.5 }, "phase": "open", "words": "", "level": 0.5 },
+    { "event": { "event": "words", "id": 1, "final": "", "live": "Do" }, "phase": "open", "words": "Do", "level": 0.5 },
+    { "event": { "event": "words", "id": 1, "final": "Do I need ", "live": "an umb" }, "phase": "open", "words": "Do I need an umb", "level": 0.5 },
+    { "event": { "event": "up", "id": 1, "verdict": "speech", "held_ms": 900, "voice_ms": 640 }, "phase": "speech", "words": "Do I need an umb" },
+    { "event": { "event": "text", "id": 1, "text": "Do I need an umbrella?" }, "phase": { "text": "Do I need an umbrella?" }, "words": "Do I need an umb" },
+    { "event": { "event": "down", "id": 2 }, "phase": "down", "words": "" },
+    { "event": { "event": "up", "id": 2, "verdict": "tap", "held_ms": 120, "voice_ms": 0 }, "phase": "tap", "words": "" },
+    { "event": { "event": "down", "id": 3 }, "phase": "down", "words": "" },
+    { "event": { "event": "words", "id": 3, "final": "", "live": "And" }, "phase": "down", "words": "And" },
+    { "event": { "event": "up", "id": 3, "verdict": "speech", "held_ms": 700, "voice_ms": 400 }, "phase": "speech", "words": "And" },
+    { "event": { "event": "down", "id": 4 }, "phase": "down", "words": "" },
+    { "event": { "event": "text", "id": 3, "text": "And tomorrow?" }, "phase": "down", "words": "" },
+    { "event": { "event": "something new", "id": 4, "with": 1 }, "phase": "down", "words": "" },
+    { "event": { "event": "cancelled", "id": 4 }, "phase": "cancelled", "words": "" },
+    { "event": { "event": "down", "id": 5 }, "phase": "down", "words": "" },
+    { "event": { "event": "failed", "id": 5, "reason": "microphone" }, "phase": { "failed": "microphone" }, "words": "" }
+  ],
+  "destinations": [
+    { "why": "nothing is open", "overlay": null, "window": null, "goes": "new" },
+    { "why": "a question in the window", "overlay": null, "window": { "question": 7, "turn": 9 }, "goes": { "answer": 7, "inWindow": true } },
+    { "why": "a question in the overlay", "overlay": { "question": 7, "turn": 9 }, "window": null, "goes": { "answer": 7, "inWindow": false } },
+    { "why": "two questions, and the overlay is above", "overlay": { "question": 7, "turn": 9 }, "window": { "question": 3, "turn": 4 }, "goes": { "answer": 7, "inWindow": false } },
+    { "why": "two questions, and the window has the focus", "overlay": { "question": 7, "turn": 9 }, "window": { "question": 3, "turn": 4, "hasFocus": true }, "goes": { "answer": 3, "inWindow": true } },
+    { "why": "a question comes before the conversation in the window", "overlay": { "question": 7, "turn": 9 }, "window": { "turn": 4, "hasFocus": true }, "goes": { "answer": 7, "inWindow": false } },
+    { "why": "the window has the focus", "overlay": null, "window": { "turn": 9, "hasFocus": true }, "goes": { "turn": 9 } },
+    { "why": "the window is only to be seen", "overlay": null, "window": { "turn": 9 }, "goes": "new" },
+    { "why": "the window shows the list", "overlay": null, "window": { "hasFocus": true }, "goes": "new" },
+    { "why": "a conversation in the overlay does not go on by itself", "overlay": { "turn": 9, "hasFocus": true }, "window": null, "goes": "new" }
+  ]
+}

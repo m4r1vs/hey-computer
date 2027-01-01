@@ -2,33 +2,89 @@ import Foundation
 import Testing
 @testable import ViewerVoice
 
+/// The same cases as for the overlay on Linux (`src/viewer_core/voice.rs`).
 @MainActor
-struct HoldStateTests {
-    @Test func aHoldFromBeginningToEnd() {
-        let state = HoldState()
-        let take = { state.take(HoldEvent(id: 1, what: $0)) }
-        #expect(state.phase == .idle && !state.isHeld)
-        take(.down)
-        #expect(state.phase == .down && state.isHeld)
-        take(.open)
-        take(.level(0.4))
-        take(.words(final: "Do I need ", live: "an umb"))
-        #expect(state.phase == .open && state.isHeld)
-        #expect(state.level == 0.4 && state.words == "Do I need an umb")
-        take(.up(.speech, heldMs: 900, voiceMs: nil))
-        #expect(state.phase == .speech && !state.isHeld && state.level == 0)
-        #expect(state.words == "Do I need an umb")
-        take(.text("Do I need an umbrella?"))
-        #expect(state.phase == .text("Do I need an umbrella?"))
+struct VoiceFixtureTests {
+    private struct Fixture: Decodable {
+        struct Step: Decodable {
+            let event: [String: Value], phase: Value, words: String, level: Double?
+        }
+
+        struct Case: Decodable {
+            struct Place: Decodable { let question: UInt64?, turn: UInt64?, hasFocus: Bool? }
+            let why: String, overlay: Place?, window: Place?, goes: Value
+        }
+
+        let feed: [Step], destinations: [Case]
     }
 
-    @Test func whatComesLateFromTheHoldBeforeIsNotShown() {
+    private enum Value: Decodable, Equatable {
+        case text(String), number(Double), flag(Bool), fields([String: Value])
+
+        init(from decoder: any Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let flag = try? value.decode(Bool.self) {
+                self = .flag(flag)
+            } else if let number = try? value.decode(Double.self) {
+                self = .number(number)
+            } else if let text = try? value.decode(String.self) {
+                self = .text(text)
+            } else {
+                self = .fields(try value.decode([String: Value].self))
+            }
+        }
+
+        var string: String { if case .text(let text) = self { text } else { "" } }
+        var double: Double { if case .number(let number) = self { number } else { 0 } }
+    }
+
+    private func fixture() throws -> Fixture {
+        let file = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../tests/fixtures/voice.json")
+        return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: file.standardizedFileURL))
+    }
+
+    /// Nil for what this app has no word for.
+    private func what(_ event: [String: Value]) -> HoldEvent.What? {
+        func string(_ name: String) -> String { event[name]?.string ?? "" }
+        switch string("event") {
+        case "down": return .down
+        case "open": return .open
+        case "level": return .level(event["level"]?.double ?? 0)
+        case "words": return .words(final: string("final"), live: string("live"))
+        case "up": return HoldVerdict(rawValue: string("verdict")).map { .up($0, heldMs: 0, voiceMs: nil) }
+        case "text": return .text(string("text"))
+        case "cancelled": return .cancelled
+        case "failed": return HoldFailure(rawValue: string("reason")).map { .failed($0) }
+        default: return nil
+        }
+    }
+
+    @Test func aHoldIsWhatTheFeedSays() throws {
         let state = HoldState()
-        state.take(HoldEvent(id: 1, what: .words(final: "One", live: "")))
-        state.take(HoldEvent(id: 2, what: .down))
-        #expect(state.words.isEmpty)
-        state.take(HoldEvent(id: 1, what: .text("One.")))
-        #expect(state.phase == .down && state.id == 2)
+        for step in try fixture().feed {
+            if let what = what(step.event) { state.take(HoldEvent(id: Int(step.event["id"]?.double ?? 0), what: what)) }
+            let phase: Value = switch state.phase {
+            case .text(let text): .fields(["text": .text(text)])
+            case .failed(let reason): .fields(["failed": .text(reason.rawValue)])
+            default: .text("\(state.phase)")
+            }
+            #expect(phase == step.phase && state.words == step.words && state.level == step.level ?? 0, "after \(step.event)")
+        }
+    }
+
+    @Test func theWordsGoToWhatIsOnTheScreen() throws {
+        func place(_ place: Fixture.Case.Place?) -> Destination.Place? {
+            place.map { .init(question: $0.question, turn: $0.turn, hasFocus: $0.hasFocus ?? false) }
+        }
+        for one in try fixture().destinations {
+            let goes: Value = switch Destination(prompt: place(one.overlay), window: place(one.window)) {
+            case .answer(let conversation, let inWindow):
+                .fields(["answer": .number(Double(conversation)), "inWindow": .flag(inWindow)])
+            case .conversation(let turn): .fields(["turn": .number(Double(turn))])
+            case .new: .text("new")
+            }
+            #expect(goes == one.goes, "\(one.why)")
+        }
     }
 }
 
@@ -88,29 +144,5 @@ struct LoudnessTests {
         #expect(loudness.take([.max, .min], at: start + .milliseconds(996)) == nil)
         #expect(loudness.take([0], at: start + .milliseconds(1100)) == 1)
         #expect(loudness.take([0], at: start + .milliseconds(1200)) == 0.8)
-    }
-}
-
-struct DestinationTests {
-    private typealias Place = Destination.Place
-
-    @Test func aQuestionOnTheScreenComesFirst() {
-        let asks = Place(question: 7, turn: 9)
-        #expect(Destination(prompt: nil, window: asks) == .answer(conversation: 7, inWindow: true))
-        #expect(Destination(prompt: asks, window: nil) == .answer(conversation: 7, inWindow: false))
-        let other = Place(question: 3, turn: 4)
-        #expect(Destination(prompt: asks, window: other) == .answer(conversation: 7, inWindow: false))
-        #expect(
-            Destination(prompt: asks, window: Place(question: 3, turn: 4, hasFocus: true))
-                == .answer(conversation: 3, inWindow: true)
-        )
-    }
-
-    @Test func aConversationOnlyIfItsWindowHasTheFocus() {
-        #expect(Destination(prompt: nil, window: Place(turn: 9, hasFocus: true)) == .conversation(turn: 9))
-        #expect(Destination(prompt: nil, window: Place(turn: 9)) == .new)
-        #expect(Destination(prompt: nil, window: Place(hasFocus: true)) == .new)
-        #expect(Destination(prompt: Place(turn: 9, hasFocus: true), window: nil) == .new)
-        #expect(Destination(prompt: nil, window: nil) == .new)
     }
 }

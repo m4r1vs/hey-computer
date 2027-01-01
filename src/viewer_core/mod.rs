@@ -9,6 +9,7 @@ pub mod loader;
 pub mod palette;
 pub mod segments;
 pub mod stream;
+pub mod voice;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
