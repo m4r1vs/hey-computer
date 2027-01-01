@@ -306,7 +306,7 @@ struct Typing {
     text: String,
     new: bool,
     profile: Option<&'static str>,
-    steer: bool,
+    nudge: bool,
 }
 
 /// A command is the whole text. Prefixes come in any order, and the last profile counts.
@@ -326,7 +326,8 @@ fn read(typed: &str) -> Typed {
             "/deep" | "/d" => typing.profile = Some("deep"),
             "/carbon" | "/c" => typing.profile = Some("carbon"),
             "/fast" => typing.profile = Some("fast"),
-            "/steer" | "!steer" => typing.steer = true,
+            // The word was "steer" until 2027, and hands keep it.
+            "/nudge" | "!nudge" | "/steer" | "!steer" => typing.nudge = true,
             _ => break,
         }
         text = rest.trim_start();
@@ -440,7 +441,7 @@ impl Page {
             return placeholder.clone();
         }
         match (self.subject.reply_to, self.attachments()) {
-            (Some(id), _) if self.subject.interrupt => fill(&ask.steer, "id", id),
+            (Some(id), _) if self.subject.interrupt => fill(&ask.nudge, "id", id),
             (Some(id), _) => fill(&ask.reply, "id", id),
             (None, 0) => copy.ask.placeholder.clone(),
             (None, 1) => ask.about_one.clone(),
@@ -465,7 +466,10 @@ impl Page {
             trouble,
             self.subject.context.clone().unwrap_or_default(),
             project.map_or(String::new(), |slug| fill(&ask.project, "slug", slug)),
-            self.count(&ask.needs_input, |status| status.needs_attention_count),
+            match &self.status {
+                Some(Ok(status)) => copy.list.waiting(status.needs_attention_count),
+                _ => String::new(),
+            },
             if speaks {
                 ask.spoken.clone()
             } else {
@@ -637,7 +641,7 @@ impl Page {
         let question = Question {
             // Files without a conversation begin one.
             new: typing.new || (reply_to.is_none() && !(files.is_empty() && images.is_empty())),
-            interrupt: reply_to.is_some() && (typing.steer || self.subject.interrupt),
+            interrupt: reply_to.is_some() && (typing.nudge || self.subject.interrupt),
             text: typing.text,
             profile: typing.profile.map(str::to_string),
             source: InputSource::Typed,
@@ -818,13 +822,13 @@ mod tests {
 
     #[test]
     fn prefixes_come_in_any_order() {
-        let typing = |text: &str, new, profile, steer| {
+        let typing = |text: &str, new, profile, nudge| {
             let text = text.to_string();
             Typed::Question(Typing {
                 text,
                 new,
                 profile,
-                steer,
+                nudge,
             })
         };
         for (typed, wanted) in [
@@ -839,11 +843,13 @@ mod tests {
             ("/carbon x", typing("x", false, Some("carbon"), false)),
             ("/c x", typing("x", false, Some("carbon"), false)),
             ("/fast x", typing("x", false, Some("fast"), false)),
+            ("/nudge x", typing("x", false, None, true)),
+            ("!nudge x", typing("x", false, None, true)),
             ("/steer x", typing("x", false, None, true)),
             ("!steer x", typing("x", false, None, true)),
             // Each kind once, the last profile
             (
-                "/new ! /deep /steer /fast x",
+                "/new ! /deep /nudge /fast x",
                 typing("x", true, Some("fast"), true),
             ),
             // Nothing to ask
@@ -896,7 +902,9 @@ mod tests {
         assert_eq!(page.view.status.as_deref(), Some("1 active"));
         assert_eq!(
             page.view.hint.as_deref(),
-            Some("1 needs input · Spoken answers on · /deep · /fast · /carbon · /new · /speak")
+            Some(
+                "1 needs your input · Spoken answers on · /deep · /fast · /carbon · /new · /speak"
+            )
         );
         assert_eq!(pose(page), "default");
         assert!(page.rows.is_empty() && page.error.is_none());
@@ -1059,7 +1067,7 @@ mod tests {
         type Variables = [(&'static str, &'static str); 4];
         const NONE: (&str, &str) = ("", "");
         let reply = ("HEY_COMPUTER_REPLY_TO", "41");
-        let steer = ("HEY_COMPUTER_INTERRUPT", "1");
+        let nudge = ("HEY_COMPUTER_INTERRUPT", "1");
         let project = ("HEY_COMPUTER_PROJECT", "garden");
         let headphones = ("HEY_COMPUTER_POSE", "with-headphones");
         let cases: Vec<(&str, Variables, &str, &str, &str, Asked)> = vec![
@@ -1068,7 +1076,7 @@ mod tests {
                 [reply, NONE, NONE, NONE],
                 "Reply to #41…",
                 "with-microphone",
-                "/steer",
+                "/nudge",
                 Asked {
                     reply_to: Some(41),
                     ..question("x")
@@ -1080,7 +1088,7 @@ mod tests {
                 [reply, NONE, NONE, NONE],
                 "Reply to #7…",
                 "with-microphone",
-                "/steer",
+                "/nudge",
                 Asked {
                     reply_to: Some(7),
                     ..question("x")
@@ -1088,10 +1096,10 @@ mod tests {
             ),
             (
                 "",
-                [reply, steer, NONE, NONE],
-                "Steer #41…",
+                [reply, nudge, NONE, NONE],
+                "Nudge #41…",
                 "sending",
-                "/steer",
+                "/nudge",
                 Asked {
                     reply_to: Some(41),
                     interrupt: true,
@@ -1103,7 +1111,7 @@ mod tests {
                 [reply, ("HEY_COMPUTER_INTERRUPT", "yes"), headphones, NONE],
                 "Reply to #41…",
                 "with-headphones",
-                "/steer",
+                "/nudge",
                 Asked {
                     reply_to: Some(41),
                     ..question("x")
@@ -1112,7 +1120,7 @@ mod tests {
             // Without a conversation there is nothing to interrupt
             (
                 "",
-                [steer, project, NONE, NONE],
+                [nudge, project, NONE, NONE],
                 "Ask Computer…",
                 "with-notebook",
                 "Project: garden",
@@ -1167,7 +1175,7 @@ mod tests {
         let daemon = FakeDaemon::start(&bench);
         for (typed, wanted) in [
             (
-                "/steer x",
+                "/nudge x",
                 Asked {
                     reply_to: Some(41),
                     interrupt: true,
@@ -1175,7 +1183,7 @@ mod tests {
                 },
             ),
             (
-                "/steer /new x",
+                "/nudge /new x",
                 Asked {
                     new: true,
                     ..question("x")
@@ -1538,7 +1546,7 @@ mod tests {
         // Without room for the commands
         assert_eq!(
             hint("A song").await,
-            "A song · 1 needs input · Spoken answers on"
+            "A song · 1 needs your input · Spoken answers on"
         );
         let long = hint(&"long ".repeat(30)).await;
         assert!(
@@ -1740,13 +1748,13 @@ mod tests {
         });
         let page = window.until(known).await;
         assert_eq!(page.view.parent.as_deref(), Some("history"));
-        assert_eq!(page.view.placeholder.as_deref(), Some("Steer #41…"));
+        assert_eq!(page.view.placeholder.as_deref(), Some("Nudge #41…"));
         assert!(
             page.view
                 .hint
                 .as_deref()
                 .unwrap()
-                .starts_with("Plan the garden · 1 needs input")
+                .starts_with("Plan the garden · 1 needs your input")
         );
         window.back().await;
         window.until(|page| !known(page)).await;

@@ -658,7 +658,7 @@ mod tests {
         session.status = DiscoveredSessionStatus::Idle;
         assert_eq!(label(&session), "Live");
         session.is_live = false;
-        assert_eq!(label(&session), "just now");
+        assert_eq!(label(&session), "Just now");
         assert_eq!(icon(&session), "claude");
         session.title = " ".to_string();
         assert_eq!(title(&session), session.session_id);

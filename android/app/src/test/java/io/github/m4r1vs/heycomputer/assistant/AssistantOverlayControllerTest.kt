@@ -512,7 +512,7 @@ class AssistantOverlayControllerTest {
 
             val editing = controller.uiState.value as OverlayUiState.Editing
             assertEquals("run full build", editing.draftText)
-            assertEquals("Cancelled", editing.infoBanner)
+            assertEquals("Stopped", editing.infoBanner)
         }
     }
 

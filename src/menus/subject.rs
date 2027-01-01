@@ -57,7 +57,7 @@ mod tests {
             icon: "working".to_string(),
             state: State::Active,
             title: "Compare\ntwo lamps".to_string(),
-            label: "Working".to_string(),
+            label: "Running".to_string(),
             detail: String::new(),
         };
         let page = subject.page("thread", "44", "history", "Conversation action…");
@@ -68,7 +68,7 @@ mod tests {
                 "accent": "tertiary", "placeholder": "Conversation action…",
                 "body": {
                     "icon": {"name": "working"}, "state": "active",
-                    "text": "Compare two lamps", "caption": "Working",
+                    "text": "Compare two lamps", "caption": "Running",
                 }
             })
         );

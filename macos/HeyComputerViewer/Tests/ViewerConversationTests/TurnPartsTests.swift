@@ -15,9 +15,9 @@ final class TurnPartsTests: XCTestCase {
     func testTheEndOfATurnIsSaidOnce() {
         XCTAssertEqual(banners("completed"), [])
         XCTAssertEqual(banners("running"), [])
-        XCTAssertEqual(banners("cancelled"), [.cancelled("Cancelled")])
-        XCTAssertEqual(banners("cancelled", "Request cancelled: The request was cancelled."), [.cancelled("Cancelled")])
-        XCTAssertEqual(banners("cancelled", "Request cancelled: too slow"), [.cancelled("Cancelled · too slow")])
+        XCTAssertEqual(banners("cancelled"), [.cancelled("Stopped")])
+        XCTAssertEqual(banners("cancelled", "Request cancelled: The request was cancelled."), [.cancelled("Stopped")])
+        XCTAssertEqual(banners("cancelled", "Request cancelled: too slow"), [.cancelled("Stopped · too slow")])
         XCTAssertEqual(banners("failed"), [.failed(title: "Could not answer", text: "")])
         XCTAssertEqual(banners("failed", "Network error: No route.\nTry again."), [.failed(title: "Network error", text: "No route.\nTry again.")])
         XCTAssertEqual(

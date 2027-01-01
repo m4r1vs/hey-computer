@@ -2,11 +2,15 @@ package io.github.m4r1vs.heycomputer.ui.components
 
 import io.github.m4r1vs.heycomputer.notify.failReasonTitle
 import io.github.m4r1vs.heycomputer.wire.FailReason
+import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -21,11 +25,33 @@ class SharedCopyTest {
         assertEquals("Computer", copy.brand.ai)
         assertEquals("Ask Computer…", copy.ask.placeholder)
         assertEquals("Conversations", copy.sections.conversations)
-        assertEquals("Active Conversations", copy.sections.activeConversations)
+        assertEquals("Active", copy.sections.activeConversations)
         assertEquals("Needs your input", copy.turn.needsInput)
         assertEquals("Input?", copy.turn.needsInputShort)
         assertEquals("1 step", copy.turn.steps(1))
         assertEquals("3 steps", copy.turn.steps(3))
+        assertEquals("", copy.list.waiting(0))
+        assertEquals("1 needs your input", copy.list.waiting(1))
+        assertEquals("3 need your input", copy.list.waiting(3))
+        assertEquals("", copy.list.turns(1))
+        assertEquals("6 turns", copy.list.turns(6))
+    }
+
+    @Test
+    fun writesDaysAndTimesAsTheOtherHosts() {
+        val file = File(checkNotNull(System.getProperty("hc.fixtures.path")), "copy-times.json")
+        val cases = Json.parseToJsonElement(file.readText()).jsonObject
+        val time = SharedCopy.shared.time
+        fun JsonElement.text(key: String) = jsonObject.getValue(key).jsonPrimitive.content
+        fun each(list: String, says: (JsonElement) -> String) {
+            val all = cases.getValue(list).jsonArray
+            assertTrue(list, all.isNotEmpty())
+            for (case in all) assertEquals("$case", case.text("says"), says(case))
+        }
+        val now = 1_798_560_000_000L
+        each("day") { time.day(it.text("date"), it.text("today")) }
+        each("ago") { time.ago(now - it.text("minutes").toLong() * 60_000, now, it.text("date"), it.text("today")) }
+        each("elapsed") { time.elapsed(it.text("secs").toLong()) }
     }
 
     @Test

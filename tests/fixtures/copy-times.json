@@ -1,0 +1,36 @@
+{
+  "day": [
+    {"date": "2027-01-01", "today": "2027-01-01", "says": "Today"},
+    {"date": "2026-12-31", "today": "2027-01-01", "says": "Yesterday"},
+    {"date": "2026-12-29", "today": "2026-12-31", "says": "Tue 29 December"},
+    {"date": "2026-12-29", "today": "2027-01-01", "says": "Tue 29 December 2026"},
+    {"date": "2024-02-29", "today": "2024-03-02", "says": "Thu 29 February"},
+    {"date": "2024-02-29", "today": "2024-03-01", "says": "Yesterday"},
+    {"date": "2026-01-04", "today": "2026-12-31", "says": "Sun 4 January"},
+    {"date": "2026-06-01", "today": "2026-12-31", "says": "Mon 1 June"},
+    {"date": "2028-01-02", "today": "2027-01-01", "says": "Sun 2 January 2028"},
+    {"date": "soon", "today": "2027-01-01", "says": "soon"}
+  ],
+  "ago": [
+    {"minutes": -1, "date": "2026-12-29", "today": "2026-12-29", "says": "Just now"},
+    {"minutes": 0, "date": "2026-12-29", "today": "2026-12-29", "says": "Just now"},
+    {"minutes": 5, "date": "2026-12-29", "today": "2026-12-29", "says": "5m ago"},
+    {"minutes": 59, "date": "2026-12-28", "today": "2026-12-29", "says": "59m ago"},
+    {"minutes": 60, "date": "2026-12-29", "today": "2026-12-29", "says": "1h ago"},
+    {"minutes": 1439, "date": "2026-12-28", "today": "2026-12-29", "says": "23h ago"},
+    {"minutes": 1440, "date": "2026-12-28", "today": "2026-12-29", "says": "Yesterday"},
+    {"minutes": 1800, "date": "2026-12-27", "today": "2026-12-29", "says": "2d ago"},
+    {"minutes": 8700, "date": "2026-12-23", "today": "2026-12-29", "says": "6d ago"},
+    {"minutes": 10000, "date": "2026-12-22", "today": "2026-12-29", "says": "Tue 22 December"},
+    {"minutes": 600000, "date": "2025-11-07", "today": "2026-12-29", "says": "Fri 7 November 2025"}
+  ],
+  "elapsed": [
+    {"secs": 0, "says": "0s"},
+    {"secs": 48, "says": "48s"},
+    {"secs": 60, "says": "1m 0s"},
+    {"secs": 72, "says": "1m 12s"},
+    {"secs": 3599, "says": "59m 59s"},
+    {"secs": 3600, "says": "1h 0m"},
+    {"secs": 7500, "says": "2h 5m"}
+  ]
+}

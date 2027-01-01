@@ -45,6 +45,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let streaming: String
         public let queued: String
         public let resuming: String
+        public let takenIn: String
         public let retrying: String
         public let waitingForInput: String
         public let waitingForCoding: String
@@ -66,6 +67,103 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let failedDetail: String
         public let refused: String
         public let noOutput: String
+    }
+
+    /// The list of conversations: questions, running, queued, finished and not seen, then by day (`Time.day`).
+    public struct List: Decodable, Equatable, Sendable {
+        public let all: String
+        public let search: String
+        public let clearSearch: String
+        public let searching: String
+        public let loading: String
+        public let noMatches: String
+        public let noMatchesHint: String
+        public let running: String
+        public let queued: String
+        public let moreQueued: String
+        public let unseen: String
+        public let needsInput: String
+        public let needInput: String
+        public let spoken: String
+        public let oneTurn: String
+        public let turns: String
+        public let open: String
+        public let notLoaded: String
+        public let onlyThisDevice: String
+    }
+
+    /// The one button of the composer, and a message that waits for the running turn.
+    public struct Composer: Decodable, Equatable, Sendable {
+        public let send: String
+        public let stop: String
+        public let dictate: String
+        public let stopDictating: String
+        public let listening: String
+        public let nothingHeard: String
+        public let queue: String
+        public let waiting: String
+        public let nudge: String
+        public let nudgeNow: String
+        public let nudgeHint: String
+        public let remove: String
+        public let edit: String
+        public let attach: String
+        public let removeAttachment: String
+        public let notAttached: String
+        public let notSent: String
+        public let notQueued: String
+        public let notNudged: String
+        public let notRemoved: String
+        public let notStopped: String
+        public let answerNotSent: String
+    }
+
+    /// What a button, a menu or a key does, by the same word everywhere.
+    public struct Action: Decodable, Equatable, Sendable {
+        public let copy: String
+        public let copied: String
+        public let copyCode: String
+        public let nothingToCopy: String
+        public let readAloud: String
+        public let stopReading: String
+        public let nothingToRead: String
+        public let info: String
+        public let export: String
+        public let nothingToExport: String
+        public let refresh: String
+        public let reply: String
+        public let answer: String
+        public let open: String
+        public let openInApp: String
+        public let more: String
+        public let less: String
+        public let expanded: String
+        public let collapsed: String
+        public let back: String
+        public let close: String
+        public let cancel: String
+        public let done: String
+        public let save: String
+        public let find: String
+        public let shortcuts: String
+        public let notOpened: String
+    }
+
+    /// Days and times of day. `tests/fixtures/copy-times.json` has the cases that all hosts follow.
+    public struct Time: Decodable, Equatable, Sendable {
+        public let today: String
+        public let yesterday: String
+        public let day: String
+        public let dayOfYear: String
+        public let justNow: String
+        public let minutesAgo: String
+        public let hoursAgo: String
+        public let daysAgo: String
+        public let seconds: String
+        public let minutes: String
+        public let hours: String
+        public let weekdays: [String]
+        public let months: [String]
     }
 
     public struct Fail: Decodable, Equatable, Sendable {
@@ -127,9 +225,13 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public let brand: Brand
     public let ask: Ask
     public let sections: Sections
+    public let list: List
     public let schedules: Schedules
     public let thinking: Thinking
     public let turn: Turn
+    public let composer: Composer
+    public let action: Action
+    public let time: Time
     public let fail: Fail
     public let status: Status
     public let empty: Empty
@@ -167,12 +269,33 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         ),
         sections: Sections(
             conversations: "Conversations",
-            activeConversations: "Active Conversations",
+            activeConversations: "Active",
             projects: "Projects",
             schedules: "Schedules",
             memory: "Memory",
             coding: "Coding",
             codingSessions: "Coding Sessions"
+        ),
+        list: List(
+            all: "All conversations",
+            search: "Search conversations…",
+            clearSearch: "Clear search",
+            searching: "Searching…",
+            loading: "Loading conversations…",
+            noMatches: "No matching conversations",
+            noMatchesHint: "Try a different search term.",
+            running: "Running",
+            queued: "Queued",
+            moreQueued: "{n} more queued",
+            unseen: "Not seen yet",
+            needsInput: "1 needs your input",
+            needInput: "{n} need your input",
+            spoken: "Spoken",
+            oneTurn: "1 turn",
+            turns: "{n} turns",
+            open: "Open conversation",
+            notLoaded: "Could not load the conversations",
+            onlyThisDevice: "No connection, so only this device was searched"
         ),
         schedules: Schedules(
             pause: "Pause",
@@ -192,8 +315,9 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             streaming: "Streaming…",
             queued: "Queued…",
             resuming: "Resuming…",
+            takenIn: "Added to the running answer",
             retrying: "Retrying with deep profile…",
-            waitingForInput: "Waiting for your input",
+            waitingForInput: "Needs your input",
             waitingForCoding: "Waiting for coding session…",
             oneStep: "1 step",
             steps: "{n} steps",
@@ -201,18 +325,107 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             hideSteps: "Hide steps",
             needsInput: "Needs your input",
             needsInputShort: "Input?",
-            question: "Question",
+            question: "Needs your input",
             yes: "Yes",
             no: "No",
             answerHint: "Type your answer…",
             otherAnswerHint: "Or type another answer…",
             sendAnswer: "Send answer",
             copyAnswer: "Copy answer",
-            cancelled: "Cancelled",
+            cancelled: "Stopped",
             failed: "Could not answer",
             failedDetail: "Computer could not complete this request.",
             refused: "Refused commands",
             noOutput: "(no output)"
+        ),
+        composer: Composer(
+            send: "Send",
+            stop: "Stop",
+            dictate: "Dictate",
+            stopDictating: "Stop dictating",
+            listening: "Listening…",
+            nothingHeard: "Nothing heard",
+            queue: "Queue follow-up",
+            waiting: "Queued follow-ups",
+            nudge: "Nudge",
+            nudgeNow: "Nudge now",
+            nudgeHint: "Interrupt and redirect",
+            remove: "Remove",
+            edit: "Edit",
+            attach: "Attach files or images",
+            removeAttachment: "Remove attachment",
+            notAttached: "Could not attach every file",
+            notSent: "Your message was not sent. It is still in the composer.",
+            notQueued: "Could not queue the follow-up",
+            notNudged: "Could not nudge Computer",
+            notRemoved: "Could not remove the follow-up",
+            notStopped: "Could not stop it",
+            answerNotSent: "Could not send the answer"
+        ),
+        action: Action(
+            copy: "Copy",
+            copied: "Copied",
+            copyCode: "Copy code",
+            nothingToCopy: "Nothing to copy yet",
+            readAloud: "Read aloud",
+            stopReading: "Stop reading",
+            nothingToRead: "Nothing to read aloud yet",
+            info: "Info",
+            export: "Export",
+            nothingToExport: "Nothing to export yet",
+            refresh: "Refresh",
+            reply: "Reply",
+            answer: "Answer",
+            open: "Open",
+            openInApp: "Open in Hey Computer",
+            more: "More",
+            less: "Less",
+            expanded: "Expanded",
+            collapsed: "Collapsed",
+            back: "Back",
+            close: "Close",
+            cancel: "Cancel",
+            done: "Done",
+            save: "Save",
+            find: "Find in page…",
+            shortcuts: "Keyboard shortcuts",
+            notOpened: "Could not open the conversation"
+        ),
+        time: Time(
+            today: "Today",
+            yesterday: "Yesterday",
+            day: "{weekday} {day} {month}",
+            dayOfYear: "{weekday} {day} {month} {year}",
+            justNow: "Just now",
+            minutesAgo: "{n}m ago",
+            hoursAgo: "{n}h ago",
+            daysAgo: "{n}d ago",
+            seconds: "{n}s",
+            minutes: "{m}m {s}s",
+            hours: "{h}h {m}m",
+            weekdays: [
+                "Mon",
+                "Tue",
+                "Wed",
+                "Thu",
+                "Fri",
+                "Sat",
+                "Sun",
+            ],
+            months: [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ]
         ),
         fail: Fail(
             cancelled: "Request cancelled",
@@ -241,8 +454,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             codingSessions: "No coding sessions"
         ),
         coding: Coding(
-            takeover: "Takeover from Computer",
-            handback: "Handback to Computer"
+            takeover: "Take over from Computer",
+            handback: "Hand back to Computer"
         ),
         card: Card(
             done: "Done",
@@ -271,6 +484,86 @@ public extension SharedCopy.Card {
 
     func changesChip(_ count: Int) -> String {
         count == 1 ? changesChipOne : changesChipMany.replacingOccurrences(of: "{n}", with: "\(count)")
+    }
+}
+
+public extension SharedCopy.List {
+    /// How many conversations wait for the reader. Nothing for none.
+    func waiting(_ count: Int) -> String {
+        switch count {
+        case ..<1: return ""
+        case 1: return needsInput
+        default: return needInput.replacingOccurrences(of: "{n}", with: "\(count)")
+        }
+    }
+
+    /// Nothing for a conversation of one turn.
+    func turns(_ count: Int) -> String {
+        count <= 1 ? "" : turns.replacingOccurrences(of: "{n}", with: "\(count)")
+    }
+}
+
+public extension SharedCopy.Time {
+    /// The heading of a day: `Today`, `Yesterday`, `Tue 29 December`, and with the year if it is
+    /// another one. Both dates are local, as `2026-12-29`. What is no date is given back.
+    func day(_ date: String, today now: String) -> String {
+        guard let then = Self.parsed(date), let current = Self.parsed(now) else { return date }
+        switch current.number - then.number {
+        case 0: return today
+        case 1: return yesterday
+        default: break
+        }
+        // 1970-01-01 was a Thursday.
+        let weekday = weekdays[((then.number + 3) % 7 + 7) % 7]
+        let form: String = then.year == current.year ? day : dayOfYear
+        return form
+            .replacingOccurrences(of: "{weekday}", with: weekday)
+            .replacingOccurrences(of: "{day}", with: "\(then.day)")
+            .replacingOccurrences(of: "{month}", with: months[then.month - 1])
+            .replacingOccurrences(of: "{year}", with: "\(then.year)")
+    }
+
+    /// How long ago something was, and after a week its day. `date` is the local date of `atMs`.
+    func ago(atMs: Int64, nowMs: Int64, date: String, today now: String) -> String {
+        func fill(_ form: String, _ n: Int) -> String {
+            form.replacingOccurrences(of: "{n}", with: "\(n)")
+        }
+        let minutes = Int(max(0, nowMs - atMs) / 60_000)
+        switch minutes {
+        case 0: return justNow
+        case 1..<60: return fill(minutesAgo, minutes)
+        case 60..<1440: return fill(hoursAgo, minutes / 60)
+        default:
+            if let then = Self.parsed(date), let current = Self.parsed(now),
+                (2..<7).contains(current.number - then.number)
+            {
+                return fill(daysAgo, current.number - then.number)
+            }
+            return day(date, today: now)
+        }
+    }
+
+    /// How long something has been running: `48s`, `1m 12s`, `2h 5m`.
+    func elapsed(_ secs: Int) -> String {
+        (secs < 60 ? seconds : secs < 3600 ? minutes : hours)
+            .replacingOccurrences(of: "{h}", with: "\(secs / 3600)")
+            .replacingOccurrences(of: "{m}", with: "\(secs / 60 % 60)")
+            .replacingOccurrences(of: "{s}", with: "\(secs % 60)")
+            .replacingOccurrences(of: "{n}", with: "\(secs)")
+    }
+
+    /// `number` counts the days since 1970-01-01.
+    private static func parsed(_ date: String) -> (number: Int, year: Int, month: Int, day: Int)? {
+        let parts = date.split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+        guard parts.count == 3, let year = parts[0], let month = parts[1], let day = parts[2],
+            (1...12).contains(month), (1...31).contains(day), year > 0
+        else { return nil }
+        let shifted = month > 2 ? year : year - 1
+        let era = shifted / 400
+        let yearOfEra = shifted % 400
+        let dayOfYear = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        return (era * 146_097 + dayOfEra - 719_468, year, month, day)
     }
 }
 

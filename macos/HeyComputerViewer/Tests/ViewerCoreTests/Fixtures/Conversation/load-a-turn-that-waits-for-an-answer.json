@@ -53,7 +53,7 @@
     "live": {
       "conversationId": 12,
       "item": 1,
-      "label": "Waiting for your input"
+      "label": "Needs your input"
     },
     "need": {
       "attach": 12,

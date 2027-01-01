@@ -101,20 +101,10 @@ fn activity(thread: &HistoryActiveThread) -> (&'static str, State, &'static str,
             let question = question.map_or(String::new(), |asked| trunc(&asked.question, 68));
             ("question", State::Urgent, &words.turn.needs_input, question)
         }
-        TurnStatus::Queued => (
-            "schedule",
-            State::Other,
-            &words.menus.history.queued,
-            String::new(),
-        ),
+        TurnStatus::Queued => ("schedule", State::Other, &words.list.queued, String::new()),
         _ => {
             let doing = trunc(thread.latest_status.as_deref().unwrap_or_default(), 68);
-            (
-                "working",
-                State::Active,
-                &words.menus.history.working,
-                doing,
-            )
+            ("working", State::Active, &words.list.running, doing)
         }
     }
 }
@@ -187,14 +177,11 @@ impl History {
         let talk = Talk::Past(item);
         let project = item.project_slug.as_deref().unwrap_or_default();
         let ended = match item.status {
-            TurnStatus::Failed => &words.failed,
+            TurnStatus::Failed => &all.turn.failed,
             TurnStatus::Cancelled => &all.turn.cancelled,
             _ => "",
         };
-        let turns = match item.turn_count {
-            0 | 1 => String::new(),
-            n => fill(&words.turns, "n", n),
-        };
+        let turns = all.list.turns(item.turn_count);
         // Of a failed one the preview is the error, which the app explains better
         let preview = match (ended, item.widget_count) {
             ("", _) if !clean(&item.answer_preview).is_empty() => trunc(&item.answer_preview, 90),
@@ -246,6 +233,7 @@ impl History {
     fn actions(&self, row: &str) -> Option<(View, Vec<Row>)> {
         let talk = self.find(row)?;
         let words = &copy::shared().menus.history;
+        let composer = &copy::shared().composer;
         let number = format!("#{}", talk.conversation());
         let conversation = fill(&words.conversation, "id", talk.conversation());
         let copies = [
@@ -275,7 +263,7 @@ impl History {
                         &copy::shared().menus.row.reply,
                         &words.reply_hint,
                     ),
-                    offer("steer", "steer", &words.steer, &words.steer_hint),
+                    offer("nudge", "steer", &composer.nudge_now, &composer.nudge_hint),
                     Row {
                         actions: vec![cancel],
                         ..offer("cancel", "stop", &words.cancel, "")
@@ -423,7 +411,7 @@ impl List for History {
         match action {
             "follow-up" => self.board.open(&view),
             "reply" => return self.ask(about),
-            "steer" => {
+            "nudge" => {
                 return self.ask(About {
                     interrupt: true,
                     ..about
@@ -566,7 +554,7 @@ mod tests {
                 (
                     "Compare two lamps",
                     "Reading the second data sheet",
-                    "Working",
+                    "Running",
                     "working",
                     State::Active
                 ),
@@ -578,11 +566,17 @@ mod tests {
                     "typed",
                     none
                 ),
-                ("Broken question", "Failed", "yesterday", "failed", none),
+                (
+                    "Broken question",
+                    "Could not answer",
+                    "Yesterday",
+                    "failed",
+                    none
+                ),
                 (
                     "Good morning",
                     "2 widgets",
-                    "yesterday",
+                    "Yesterday",
                     "morning-digest",
                     none
                 ),
@@ -643,12 +637,12 @@ mod tests {
         let daemon = FakeDaemon::start(&bench);
         let (mut window, tools) = opened(&bench, &daemon).await;
         let cancel = action(window.page.row("44"), "cancel");
-        assert_eq!(cancel.confirm.as_deref(), Some("Cancel it?"));
+        assert_eq!(cancel.confirm.as_deref(), Some("Stop it?"));
         window.pick("44", "cancel").await;
         let busy = |page: &Shown| page.row("44").state.contains(&State::Busy);
         window.until(busy).await;
         window.until(|page| page.note.is_some()).await;
-        assert_eq!(window.page.note.as_deref(), Some("Cancelled"));
+        assert_eq!(window.page.note.as_deref(), Some("Stopped"));
         assert!(!busy(&window.page));
         tools.settle().await;
         assert_eq!(bench.calls("wake"), ["now"]);
@@ -668,7 +662,7 @@ mod tests {
             matches!(request, Request::Cancel { .. }).then_some(Reply::Cancelled { id: None })
         });
         window.pick("44", "cancel").await;
-        assert_eq!(window.error().await, "Nothing to cancel");
+        assert_eq!(window.error().await, "Nothing to stop");
         window.until(|page| !busy(page)).await;
         assert_eq!(bench.calls("wake").len(), 1);
         window.cancel().await;
@@ -752,7 +746,7 @@ mod tests {
         assert_eq!(body.caption.as_deref(), Some("Needs your input"));
         assert_eq!(body.detail.as_deref(), Some("Raised beds or pots?"));
         assert_eq!(body.state, State::Urgent);
-        let order = ["open", "reply", "steer", "cancel", "copy-prompt", "copy-id"];
+        let order = ["open", "reply", "nudge", "cancel", "copy-prompt", "copy-id"];
         assert_eq!(page.ids(), order);
         assert_eq!(page.row("copy-id").hint.as_deref(), Some("#41"));
         assert!(page.row("cancel").actions[0].confirm.is_some());
@@ -764,7 +758,7 @@ mod tests {
 
         window.pick("41", "more").await;
         window.until(on("conversation:41")).await;
-        window.pick("steer", "open").await;
+        window.pick("nudge", "open").await;
         window.until(|page| page.view.id == "ask").await;
         assert_eq!(window.page.view.parent.as_deref(), Some("conversation:41"));
         window.back().await;
@@ -899,7 +893,7 @@ mod tests {
         };
         let garden = "Plan the garden".to_string();
         assert_eq!(about("41", "reply"), (Some(41), false, garden.clone()));
-        assert_eq!(about("41", "steer"), (Some(41), true, garden));
+        assert_eq!(about("41", "nudge"), (Some(41), true, garden));
         let bread = "Bread without yeast".to_string();
         assert_eq!(about("38", "reply"), (Some(40), false, bread));
     }

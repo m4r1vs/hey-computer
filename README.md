@@ -39,7 +39,7 @@ is where it runs and how clients reach it.
   `[present.speak]`, answers to voice requests are also spoken.
 - **Follow-ups.** `ask --reply-to ID` continues a conversation, on its still-warm session or on a
   fresh one seeded from history. Sent to a conversation that is still running, it is queued for that
-  conversation; with `--interrupt` it steers it at once. Computer can ask back in the middle of a
+  conversation; with `--interrupt` it nudges it at once. Computer can ask back in the middle of a
   turn (`ask_user`): the conversation waits for your input without holding a slot.
 - **Automated work.** Scheduled jobs, notification and messenger triage, phone self-chat, `distill`
   and replies to any of them run on the same warm agent under automated or restricted lane policies
@@ -171,7 +171,7 @@ waits on the server, for up to a day, until one is unlocked.
 
 Hey Computer ships a native desktop window (`hey-computer-viewer` on Linux with GTK4 + WebKitGTK,
 and `Hey Computer.app` on macOS with SwiftUI) for long and rich answers. It follows a running
-conversation live, takes follow-ups (**Ask Computer…**), steering and answers when Computer asks
+conversation live, takes follow-ups (**Ask Computer…**), nudges and answers when Computer asks
 back, browses Conversations, Projects, Schedules, Memory and Coding Sessions, and exports to
 Markdown, HTML or text. Closing it never cancels a conversation. Raw HTML and remote images in
 an answer are disarmed before they are rendered. On macOS, `hey-computer-viewer --ask` opens a

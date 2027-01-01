@@ -63,7 +63,7 @@
     "live": {
       "conversationId": 12,
       "item": 2,
-      "label": "Waiting for your input"
+      "label": "Needs your input"
     },
     "thread": {
       "activeConversationId": 12,
