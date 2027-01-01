@@ -79,6 +79,27 @@ fn rest_costs_next_to_nothing() {
 }
 
 #[test]
+fn without_the_focus_it_holds_still_until_there_is_work() {
+    let mut bar = bar();
+    bar.set_away(true);
+    bar.advance(15.0);
+    assert_eq!(pictures(&mut bar, 60.0), 0);
+    bar.face.pointer(Some([300.0, 0.0]));
+    assert_eq!(pictures(&mut bar, 60.0), 0);
+
+    bar.set_state(State::Thinking);
+    assert!(pictures(&mut bar, 10.0) >= 300);
+    bar.set_state(State::Answering);
+    assert!(pictures(&mut bar, 10.0) >= 300);
+    bar.set_state(State::Answer);
+    bar.advance(15.0);
+    assert_eq!(pictures(&mut bar, 60.0), 0);
+
+    bar.set_away(false);
+    assert!(pictures(&mut bar, 60.0) > 0);
+}
+
+#[test]
 fn work_is_painted_thirty_times_a_second() {
     let mut bar = bar();
     bar.set_state(State::Thinking);

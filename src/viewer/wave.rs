@@ -192,6 +192,11 @@ impl WaveBar {
         self.change(|bar| bar.set_state(state));
     }
 
+    /// While its window does not have the focus, a face at rest holds still.
+    pub fn set_away(&self, away: bool) {
+        self.change(|bar| bar.set_away(away));
+    }
+
     /// A step of the running turn.
     pub fn step(&self) {
         self.change(Bar::step);

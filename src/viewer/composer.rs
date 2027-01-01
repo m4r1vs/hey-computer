@@ -482,6 +482,11 @@ impl ComposerWidgets {
         self.wave.follow(area);
     }
 
+    /// The window does not have the focus.
+    pub fn set_away(&self, away: bool) {
+        self.wave.set_away(away);
+    }
+
     /// The work goes on with its next step.
     pub fn step(&self) {
         self.wave.step();

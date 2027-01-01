@@ -1365,6 +1365,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     controller.apply_theme_css();
 
     controller.composer.follow(&root_overlay);
+    controller.composer.set_away(!window.is_active());
 
     // Install centralized keyboard controller (`docs/VIEWER_SHORTCUTS.md`).
     controller.install_keys();
@@ -1432,6 +1433,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         let ctrl_weak = Rc::downgrade(&controller);
         window.connect_is_active_notify(move |_| {
             if let Some(c) = ctrl_weak.upgrade() {
+                c.composer.set_away(!c.window.is_active());
                 c.mark_seen();
                 c.sync_place();
             }

@@ -243,6 +243,8 @@ pub struct Bar {
     place: Place,
     carried: Option<Carried>,
     left_wave: bool,
+    /// Nobody has this window in front of them.
+    away: bool,
     later: Option<(f64, Later)>,
     still_due: Option<f64>,
 
@@ -295,6 +297,7 @@ impl Bar {
             },
             carried: None,
             left_wave: false,
+            away: false,
             later: None,
             still_due: None,
             face: Face::new(seed, Idle::Seated, reduced),
@@ -381,10 +384,17 @@ impl Bar {
         if from == State::Thinking {
             self.cheers = matches!(state, State::Answering | State::Answer);
         }
+        self.liven();
         if self.phase == Phase::Seat {
             self.express();
         }
         self.settle();
+    }
+
+    /// While its window does not have the focus, a face at rest holds still.
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+        self.liven();
     }
 
     /// A step of the work: the crest jumps and throws a swell to both sides.
@@ -491,6 +501,13 @@ impl Bar {
         self.state == State::Thinking && !self.reduced
     }
 
+    /// Nobody sees what it does under the surface.
+    fn liven(&mut self) {
+        let still = self.phase == Phase::Under || (self.away && !self.works());
+        self.face
+            .set_idle(if still { Idle::Nothing } else { Idle::Seated });
+    }
+
     fn express(&mut self) {
         let look = look_index(self.state).and_then(|at| self.looks[at]);
         let life = &data::face().life;
@@ -541,11 +558,7 @@ impl Bar {
         self.began = self.clock.now();
         self.flight = None;
         self.wet = false;
-        self.face.set_idle(if phase == Phase::Under {
-            Idle::Nothing
-        } else {
-            Idle::Seated
-        });
+        self.liven();
         match phase {
             Phase::Seat => {
                 self.express();

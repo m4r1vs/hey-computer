@@ -303,8 +303,9 @@ impl Face {
     }
 
     /// The pointer is somewhere, or has gone. It looks there for a while after
-    /// the last move.
+    /// the last move, unless it holds still.
     pub fn pointer(&mut self, at: Option<Point>) {
+        let at = at.filter(|_| self.pressed || self.idle != Idle::Nothing);
         if self.pressed {
             if let Some(at) = at {
                 self.finger = Some(at);
