@@ -65,12 +65,9 @@ use tokio::task::JoinSet;
 
 use crate::attachments;
 use crate::config::Config;
-use crate::ipc::{self, NotRunning};
-use crate::memory;
-use crate::projects::{self, FrontmatterValue, ProjectStatus};
+use crate::ipc;
 use crate::protocol::{Attachment, AttachmentKind, InputSource, Reply, Request, StatusNote};
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn, render_markdown};
-use crate::scheduler::ScheduleSpec;
 use crate::store::{self, HistoryActiveThread, HistoryFeedOptions, HistoryItem, TurnOrigin};
 use crate::transport::{self, Transport};
 use crate::viewer_core::actions::{self, SnippetOutcome, ViewerResumeState};
@@ -81,7 +78,7 @@ use crate::viewer_core::stream::{
 };
 use crate::viewer_core::{
     self, LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
-    build_live_stream_start_payload, build_profile_thinking_labels, memory_snapshot_payload,
+    build_live_stream_start_payload, build_profile_thinking_labels,
     overlay_live_active_thread_statuses, parse_hc_local_image_uri, resolve_assets_dir,
     resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
     thread_run_state_as_str,
@@ -481,21 +478,11 @@ enum BridgeCommand {
         #[serde(default)]
         file: Option<String>,
         #[serde(default)]
-        schedule: Option<String>,
-        #[serde(default)]
-        schedules: bool,
-        #[serde(default)]
-        project: Option<String>,
-        #[serde(default)]
-        projects: bool,
-        #[serde(default)]
         history: bool,
         #[serde(default)]
         recall: Option<String>,
         #[serde(default)]
         resume: bool,
-        #[serde(default)]
-        memory: bool,
         #[serde(default, alias = "focusComposer")]
         focus_composer: bool,
     },
@@ -527,8 +514,6 @@ enum BridgeCommand {
         new_conversation: Option<bool>,
         #[serde(default)]
         profile: Option<String>,
-        #[serde(default, alias = "projectSlug", alias = "project")]
-        project_slug: Option<String>,
         #[serde(default, alias = "hidePrompt")]
         hide_prompt: bool,
         #[serde(default)]
@@ -550,8 +535,6 @@ enum BridgeCommand {
         prompt: String,
         #[serde(default)]
         profile: Option<String>,
-        #[serde(default, alias = "projectSlug")]
-        project_slug: Option<String>,
     },
     CancelThread {
         #[serde(alias = "conversationId")]
@@ -581,63 +564,9 @@ enum BridgeCommand {
         confirmed: bool,
     },
     CardAction(CardPress),
-    LoadProjects {},
-    OpenProject {
-        slug: String,
-    },
-    PreviewProjectPage {
-        slug: String,
-        #[serde(alias = "relPath")]
-        rel_path: String,
-    },
-    SaveProjectMemory {
-        slug: String,
-        content: String,
-    },
-    UpdateProjectMeta {
-        slug: String,
-        #[serde(default)]
-        status: Option<String>,
-        #[serde(default)]
-        pinned: Option<bool>,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default, alias = "repoPaths")]
-        repo_paths: Option<Vec<String>>,
-    },
-    SetThreadProject {
-        #[serde(alias = "conversationId")]
-        conversation_id: u64,
-        #[serde(default, alias = "projectSlug", alias = "slug")]
-        project_slug: Option<String>,
-    },
-    LoadSchedules {},
-    OpenSchedule {
-        target: String,
-    },
-    ScheduleAction {
-        action: String,
-        target: String,
-    },
-    LoadMemory {},
-    SaveMemory {
-        content: String,
-    },
-    ListCoding {
-        #[serde(default)]
-        limit: Option<usize>,
-        #[serde(default, alias = "includeTerminal")]
-        include_terminal: bool,
-        #[serde(default)]
-        query: Option<String>,
-        #[serde(default)]
-        target: Option<String>,
-    },
-    CodingAction {
-        action: String,
-        id: String,
-        #[serde(default)]
-        prompt: Option<String>,
+    /// The turn of the last run of a schedule.
+    ScheduleRun {
+        name: String,
     },
     ExportAnswer {
         format: String,
@@ -691,16 +620,10 @@ enum BridgeCommand {
     },
     CardPicture(stream::CardPictureRequest),
     SaveViewState {
-        #[serde(alias = "viewMode")]
-        view_mode: String,
         #[serde(default, alias = "turnId")]
         turn_id: Option<u64>,
         #[serde(default)]
         file: Option<String>,
-        #[serde(default, alias = "scheduleTarget")]
-        schedule_target: Option<String>,
-        #[serde(default, alias = "projectSlug")]
-        project_slug: Option<String>,
         #[serde(default, alias = "scrollY")]
         scroll_y: Option<f64>,
     },
@@ -737,14 +660,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
         BridgeCommand::Boot {
             turn_id,
             file,
-            schedule,
-            schedules,
-            project,
-            projects,
             history,
             recall,
             resume,
-            memory,
             focus_composer,
         } => {
             handle_boot(
@@ -752,14 +670,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
                 BootArgs {
                     turn_id,
                     file,
-                    schedule,
-                    schedules,
-                    project,
-                    projects,
                     history,
                     recall,
                     resume,
-                    memory,
                     focus_composer,
                 },
             )
@@ -779,7 +692,6 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             reply_to,
             new_conversation,
             profile,
-            project_slug,
             hide_prompt,
             interrupt,
             attachments,
@@ -792,7 +704,6 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
                     reply_to,
                     new_conversation,
                     profile,
-                    project_slug,
                     hide_prompt,
                     interrupt,
                     attachments,
@@ -809,8 +720,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             conversation_id,
             prompt,
             profile,
-            project_slug,
-        } => handle_queue_prompt(state, conversation_id, prompt, profile, project_slug).await,
+        } => handle_queue_prompt(state, conversation_id, prompt, profile).await,
         BridgeCommand::CancelThread { conversation_id } => {
             handle_cancel_thread(state, conversation_id).await
         }
@@ -828,41 +738,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             confirmed,
         } => handle_run_code(state, code, lang, code_index, turn_id, block_id, confirmed),
         BridgeCommand::CardAction(press) => handle_card_action(state, press).await,
-        BridgeCommand::LoadProjects {} => handle_load_projects(state).await,
-        BridgeCommand::OpenProject { slug } => handle_open_project(state, slug).await,
-        BridgeCommand::PreviewProjectPage { slug, rel_path } => {
-            handle_preview_project_page(state, slug, rel_path).await
-        }
-        BridgeCommand::SaveProjectMemory { slug, content } => {
-            handle_save_project_memory(state, slug, content).await
-        }
-        BridgeCommand::UpdateProjectMeta {
-            slug,
-            status,
-            pinned,
-            description,
-            repo_paths,
-        } => handle_update_project_meta(state, slug, status, pinned, description, repo_paths).await,
-        BridgeCommand::SetThreadProject {
-            conversation_id,
-            project_slug,
-        } => handle_set_thread_project(state, conversation_id, project_slug).await,
-        BridgeCommand::LoadSchedules {} => handle_load_schedules(state).await,
-        BridgeCommand::OpenSchedule { target } => handle_open_schedule(state, target).await,
-        BridgeCommand::ScheduleAction { action, target } => {
-            handle_schedule_action(state, action, target).await
-        }
-        BridgeCommand::LoadMemory {} => handle_load_memory(state).await,
-        BridgeCommand::SaveMemory { content } => handle_save_memory(state, content).await,
-        BridgeCommand::ListCoding {
-            limit,
-            include_terminal,
-            query,
-            target,
-        } => handle_list_coding(state, limit, include_terminal, query, target).await,
-        BridgeCommand::CodingAction { action, id, prompt } => {
-            handle_coding_action(state, action, id, prompt).await
-        }
+        BridgeCommand::ScheduleRun { name } => handle_schedule_run(state, name).await,
         BridgeCommand::ExportAnswer {
             format,
             scope,
@@ -908,24 +784,10 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
         BridgeCommand::ResolveLocalImage { uri } => handle_resolve_local_image(state, uri).await,
         BridgeCommand::CardPicture(wanted) => handle_card_picture(state, wanted).await,
         BridgeCommand::SaveViewState {
-            view_mode,
             turn_id,
             file,
-            schedule_target,
-            project_slug,
             scroll_y,
-        } => {
-            handle_save_view_state(
-                state,
-                view_mode,
-                turn_id,
-                file,
-                schedule_target,
-                project_slug,
-                scroll_y,
-            )
-            .await
-        }
+        } => handle_save_view_state(state, turn_id, file, scroll_y).await,
         BridgeCommand::Status {} => handle_status(state).await,
     }
 }
@@ -937,14 +799,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
 struct BootArgs {
     turn_id: Option<u64>,
     file: Option<String>,
-    schedule: Option<String>,
-    schedules: bool,
-    project: Option<String>,
-    projects: bool,
     history: bool,
     recall: Option<String>,
     resume: bool,
-    memory: bool,
     focus_composer: bool,
 }
 
@@ -968,15 +825,8 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
     })
     .await?;
 
-    let explicit_target = args.turn_id.is_some()
-        || args.file.is_some()
-        || args.schedule.is_some()
-        || args.schedules
-        || args.project.is_some()
-        || args.projects
-        || args.history
-        || args.recall.is_some()
-        || args.memory;
+    let explicit_target =
+        args.turn_id.is_some() || args.file.is_some() || args.history || args.recall.is_some();
 
     let mut eff_turn_id = args.turn_id.filter(|&id| id > 0);
     let mut eff_file = args
@@ -985,59 +835,19 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let mut eff_schedule = args
-        .schedule
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let mut eff_schedules = args.schedules;
-    let mut eff_project = args
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let mut eff_projects = args.projects;
-
     if args.resume
         && !explicit_target
         && let Some(ref saved) = resume_state
     {
-        match saved.view_mode.as_str() {
-            "schedules_overview" => eff_schedules = true,
-            "schedule_inspector" if saved.schedule_target.is_some() => {
-                eff_schedule = saved.schedule_target.clone();
-            }
-            "projects_overview" => eff_projects = true,
-            "project_detail" if saved.project_slug.is_some() => {
-                eff_project = saved.project_slug.clone();
-            }
-            _ => {
-                eff_turn_id = saved.turn_id;
-                eff_file = saved
-                    .file
-                    .as_ref()
-                    .filter(|p| p.exists())
-                    .map(|p| p.display().to_string());
-            }
-        }
+        eff_turn_id = saved.turn_id;
+        eff_file = saved
+            .file
+            .as_ref()
+            .filter(|p| p.exists())
+            .map(|p| p.display().to_string());
     }
 
     let recall_query = args.recall.clone().unwrap_or_default();
-    let running_ids = if eff_schedules || eff_schedule.is_some() {
-        query_running_schedule_ids_async(state.effective_transport().as_ref()).await
-    } else {
-        HashSet::new()
-    };
-
-    let want_memory = args.memory;
-    let memory_payload = if want_memory {
-        handle_load_memory(Arc::clone(&state)).await.ok()
-    } else {
-        None
-    };
-
     let cfg_for_io = config.clone();
     let sock_for_io = socket.clone();
     let transport_for_io = transport.clone();
@@ -1052,70 +862,11 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
             30,
         );
 
-        let projects_list = if eff_projects || eff_project.is_some() {
-            loader::load_project_summaries_with_transport(
-                &cfg_for_io,
-                local_store_dir.as_deref(),
-                transport_for_io.as_ref(),
-            )
-        } else {
-            Vec::new()
-        };
-
-        let schedules_list = if eff_schedules || eff_schedule.is_some() {
-            loader::load_schedule_summaries_with_transport(
-                local_store_dir.as_deref(),
-                transport_for_io.as_ref(),
-                &running_ids,
-            )
-        } else {
-            Vec::new()
-        };
-
-        let mut initial_view: &'static str = "new";
+        let mut initial_view: &'static str = "history";
         let mut thread: Option<ViewerThread> = None;
         let mut markdown_doc: Option<Value> = None;
-        let mut project_detail = None;
-        let mut schedule_detail = None;
 
-        if want_memory {
-            initial_view = "memory";
-        } else if let Some(ref slug) = eff_project {
-            match loader::load_project_detail_with_transport(
-                &cfg_for_io,
-                local_store_dir.as_deref(),
-                transport_for_io.as_ref(),
-                slug,
-            ) {
-                Ok(Some(detail)) => {
-                    project_detail = Some(detail);
-                    initial_view = "project";
-                }
-                _ => {
-                    initial_view = "projects";
-                }
-            }
-        } else if eff_projects {
-            initial_view = "projects";
-        } else if let Some(ref target) = eff_schedule {
-            match loader::load_schedule_detail_with_transport(
-                local_store_dir.as_deref(),
-                transport_for_io.as_ref(),
-                target,
-                &running_ids,
-                false,
-            ) {
-                Ok(Some(detail)) => {
-                    schedule_detail = Some(detail);
-                    initial_view = "schedule";
-                }
-                _ => {
-                    initial_view = "schedules";
-                }
-            }
-        } else if eff_schedules {
-            initial_view = "schedules";
-        } else if args.history || args.recall.is_some() {
+        if args.history || args.recall.is_some() {
             initial_view = "history";
             if let Some(tid) = eff_turn_id
                 && let Ok(Some((th, _))) = loader::load_thread_for_turn_with_transport(
@@ -1183,10 +934,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
             thread,
             markdown_doc,
             history: history_feed,
-            projects: projects_list,
-            project_detail,
-            schedules: schedules_list,
-            schedule_detail,
             remarkable_available,
         })
     })
@@ -1214,11 +961,6 @@ async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
         "thread": loaded.thread,
         "markdownDoc": loaded.markdown_doc,
         "history": loaded.history,
-        "projects": loaded.projects,
-        "projectDetail": loaded.project_detail,
-        "schedules": loaded.schedules,
-        "scheduleDetail": loaded.schedule_detail,
-        "memory": memory_payload,
     }))
 }
 
@@ -1227,10 +969,6 @@ struct BootLoadedData {
     thread: Option<ViewerThread>,
     markdown_doc: Option<Value>,
     history: ViewerHistoryFeed,
-    projects: Vec<loader::ViewerProjectSummary>,
-    project_detail: Option<loader::ViewerProjectDetail>,
-    schedules: Vec<loader::ViewerScheduleSummary>,
-    schedule_detail: Option<loader::ViewerScheduleDetail>,
     remarkable_available: bool,
 }
 
@@ -1512,7 +1250,6 @@ struct AskArgs {
     reply_to: Option<u64>,
     new_conversation: Option<bool>,
     profile: Option<String>,
-    project_slug: Option<String>,
     hide_prompt: bool,
     interrupt: bool,
     attachments: Vec<BridgeAttachmentInput>,
@@ -1550,16 +1287,6 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
         .unwrap_or_else(|| PathBuf::from("hey-computer.sock"));
 
     let profile = stream::normalize_ask_profile(args.profile.as_deref());
-    let project = args
-        .project_slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    if let Some(ref slug) = project {
-        projects::validate_slug(slug)?;
-    }
-
     let reply_to = args.conversation_id.or(args.reply_to).filter(|&id| id > 0);
     let new_conversation = args.new_conversation.unwrap_or(reply_to.is_none());
     let effective_reply_to = if new_conversation { None } else { reply_to };
@@ -1587,7 +1314,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
         prompt_for_ui: prompt_for_ui.clone(),
         hide_prompt,
         profile: profile.clone(),
-        project_slug: project.clone(),
+        project_slug: None,
         conversation_id: effective_reply_to,
         status_notes: Vec::new(),
         taken: false,
@@ -1606,7 +1333,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
                 reply_to: effective_reply_to,
                 interrupt: args.interrupt,
                 new_conversation,
-                project: project.clone(),
+                project: None,
             },
             on_event,
         )
@@ -1622,7 +1349,6 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
             effective_reply_to,
             args.interrupt,
             new_conversation,
-            project.clone(),
             resolved_attachments,
             on_event,
         ));
@@ -1642,7 +1368,6 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
         "hidePrompt": hide_prompt,
         "profile": profile.as_deref().unwrap_or(""),
         "badge": badge,
-        "projectSlug": project,
         "status": "running",
         "createdAt": created_at,
     });
@@ -1692,7 +1417,6 @@ async fn run_ask_stream_with_attachments(
     reply_to: Option<u64>,
     interrupt: bool,
     new_conversation: bool,
-    project: Option<String>,
     attachments: Vec<Attachment>,
     on_event: Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
 ) {
@@ -1716,7 +1440,7 @@ async fn run_ask_stream_with_attachments(
         distill: false,
         schedule_id: None,
         automated: false,
-        project,
+        project: None,
         caller: None,
         caller_cwd: None,
         depth: 0,
@@ -2372,7 +2096,6 @@ async fn handle_queue_prompt(
     conversation_id: u64,
     prompt: String,
     profile: Option<String>,
-    project_slug: Option<String>,
 ) -> Result<Value> {
     if conversation_id == 0 {
         bail!("conversation_id must be positive");
@@ -2384,18 +2107,8 @@ async fn handle_queue_prompt(
         .effective_transport()
         .ok_or_else(|| anyhow::anyhow!("no daemon transport configured"))?;
     let norm_profile = stream::normalize_ask_profile(profile.as_deref());
-    let turn_id = stream::queue_prompt_async(
-        &transport,
-        prompt,
-        conversation_id,
-        norm_profile,
-        project_slug
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-    )
-    .await?;
+    let turn_id =
+        stream::queue_prompt_async(&transport, prompt, conversation_id, norm_profile, None).await?;
     Ok(json!({ "queued": true, "turnId": turn_id }))
 }
 
@@ -2633,591 +2346,35 @@ async fn handle_card_action(state: Arc<BridgeState>, press: CardPress) -> Result
 }
 
 /* --------------------------------------------------------------------------
-13-18. Projects
+13. Last Run of a Schedule
 -------------------------------------------------------------------------- */
 
-async fn handle_load_projects(state: Arc<BridgeState>) -> Result<Value> {
-    let cfg = state.effective_config();
+async fn handle_schedule_run(state: Arc<BridgeState>, name: String) -> Result<Value> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        bail!("schedule name must not be empty");
+    }
     let local_store_dir = state.local_store_dir();
     let transport = state.effective_transport();
-    let projects = run_off_runtime(move || {
-        loader::load_project_summaries_with_transport(
-            &cfg,
-            local_store_dir.as_deref(),
-            transport.as_ref(),
-        )
-    })
-    .await?;
-    Ok(json!({ "projects": projects }))
-}
-
-async fn handle_open_project(state: Arc<BridgeState>, slug: String) -> Result<Value> {
-    let clean = slug.trim().to_string();
-    projects::validate_slug(&clean)?;
-    let cfg = state.effective_config();
-    let local_store_dir = state.local_store_dir();
-    let transport = state.effective_transport();
-    let detail = run_off_runtime(move || {
-        loader::load_project_detail_with_transport(
-            &cfg,
-            local_store_dir.as_deref(),
-            transport.as_ref(),
-            &clean,
-        )
-    })
-    .await??;
-    let Some(detail) = detail else {
-        bail!("project `{}` not found", slug.trim());
-    };
-    Ok(serde_json::to_value(detail)?)
-}
-
-async fn handle_preview_project_page(
-    state: Arc<BridgeState>,
-    slug: String,
-    rel_path: String,
-) -> Result<Value> {
-    let Some(dir) = state.cfg.state_dir.clone() else {
-        bail!("no state directory configured");
-    };
-    let cfg = state.effective_config();
-    let preview = tokio::task::spawn_blocking(move || {
-        loader::preview_project_subpage(&cfg, &dir, &slug, &rel_path)
-    })
-    .await
-    .context("project page preview worker panicked")??;
-    Ok(serde_json::to_value(preview)?)
-}
-
-async fn handle_save_project_memory(
-    state: Arc<BridgeState>,
-    slug: String,
-    content: String,
-) -> Result<Value> {
-    let clean = slug.trim().to_string();
-    projects::validate_slug(&clean)?;
-
-    if let Some(t) = state.effective_transport() {
-        match t
-            .request(&Request::ProjectMemoryWrite {
-                slug: clean.clone(),
-                content: content.clone(),
-            })
-            .await
-        {
-            Ok(Reply::MemoryWritten { .. } | Reply::Ok { .. }) => {
-                if t.is_remote() {
-                    let snapshot = match t
-                        .request(&Request::ProjectGet {
-                            slug: clean.clone(),
-                        })
-                        .await?
-                    {
-                        Reply::ProjectDetail { detail: Some(d) } => d.memory,
-                        Reply::ProjectDetail { detail: None } => {
-                            bail!("project `{clean}` not found after write")
-                        }
-                        Reply::Error { message } => bail!("{message}"),
-                        other => bail!("unexpected project detail reply: {other:?}"),
-                    };
-                    return Ok(json!({ "memory": snapshot }));
-                }
-                if let Some(dir) = state.cfg.state_dir.clone() {
-                    let cfg = state.effective_config();
-                    let snapshot = tokio::task::spawn_blocking(move || {
-                        projects::inspect_project_memory(&cfg, &dir, &clean)
-                    })
-                    .await
-                    .context("project memory inspect worker panicked")??;
-                    return Ok(json!({ "memory": snapshot }));
-                }
-                let snapshot = match t
-                    .request(&Request::ProjectGet {
-                        slug: clean.clone(),
-                    })
-                    .await?
-                {
-                    Reply::ProjectDetail { detail: Some(d) } => d.memory,
-                    other => bail!("unexpected project detail reply: {other:?}"),
-                };
-                return Ok(json!({ "memory": snapshot }));
-            }
-            Ok(Reply::Error { message }) => bail!("{message}"),
-            Ok(other) => bail!("unexpected project memory write reply: {other:?}"),
-            Err(err) if t.is_remote() || !is_offline_local_error(&err) => return Err(err),
-            Err(_) => {
-                // Local daemon offline -> fall back to local private project store write.
-            }
-        }
-    }
-
-    let Some(dir) = state.cfg.state_dir.clone() else {
-        bail!("no state directory configured");
-    };
-    let cfg = state.effective_config();
-    let transport = state.effective_transport();
-    let snapshot = run_off_runtime(move || {
-        let _ = projects::write_project_memory(&cfg, &dir, &clean, &content, true)?;
-        stream::send_projects_reload_best_effort_with_transport(transport.as_ref());
-        projects::inspect_project_memory(&cfg, &dir, &clean)
-    })
-    .await??;
-    Ok(json!({ "memory": snapshot }))
-}
-
-async fn handle_update_project_meta(
-    state: Arc<BridgeState>,
-    slug: String,
-    status: Option<String>,
-    pinned: Option<bool>,
-    description: Option<String>,
-    repo_paths: Option<Vec<String>>,
-) -> Result<Value> {
-    let clean = slug.trim().to_string();
-    projects::validate_slug(&clean)?;
-    let Some(dir) = state.cfg.state_dir.clone() else {
-        bail!("no state directory configured");
-    };
-    let parsed_status = match status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(raw.parse::<ProjectStatus>()?),
-        None => None,
-    };
-
-    let cfg = state.effective_config();
-    let transport = state.effective_transport();
-    let detail = run_off_runtime(move || -> Result<loader::ViewerProjectDetail> {
-        let mut summary = if parsed_status.is_some() || pinned.is_some() {
-            projects::update_project_meta(&cfg, &dir, &clean, parsed_status, pinned, None)?
-        } else {
-            projects::get_project(&cfg, &dir, &clean)?
-                .ok_or_else(|| anyhow::anyhow!("project `{clean}` not found"))?
-        };
-
-        let mut extra_updates: Vec<(String, FrontmatterValue)> = Vec::new();
-        if let Some(desc) = description {
-            let trimmed = desc.trim();
-            if trimmed.is_empty() {
-                extra_updates.push(("description".to_string(), FrontmatterValue::Null));
-            } else {
-                extra_updates.push((
-                    "description".to_string(),
-                    FrontmatterValue::String(trimmed.to_string()),
-                ));
-            }
-        }
-        if let Some(paths) = repo_paths {
-            let cleaned: Vec<String> = paths
-                .into_iter()
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect();
-            extra_updates.push(("paths".to_string(), FrontmatterValue::List(cleaned)));
-        }
-        if !extra_updates.is_empty() {
-            projects::patch_frontmatter_file(
-                &summary.hub_path,
-                &extra_updates,
-                Some(summary.fingerprint),
-            )?;
-            summary = projects::get_project(&cfg, &dir, &clean)?
-                .ok_or_else(|| anyhow::anyhow!("updated project `{clean}` not found on rescan"))?;
-        }
-
-        let _ = summary;
-        stream::send_projects_reload_best_effort_with_transport(transport.as_ref());
-        loader::load_project_detail(&cfg, Some(&dir), &clean)?
-            .ok_or_else(|| anyhow::anyhow!("updated project `{clean}` not found"))
-    })
-    .await??;
-
-    Ok(json!({
-        "project": detail,
-        "summary": detail.summary,
-    }))
-}
-
-async fn handle_set_thread_project(
-    state: Arc<BridgeState>,
-    conversation_id: u64,
-    project_slug: Option<String>,
-) -> Result<Value> {
-    if conversation_id == 0 {
-        bail!("conversation_id must be positive");
-    }
-    let clean_slug = project_slug
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    if let Some(ref s) = clean_slug {
-        projects::validate_slug(s)?;
-    }
-
-    let transport = state.effective_transport();
-    let state_dir = state.cfg.state_dir.clone();
-    let slug_for_io = clean_slug.clone();
-
-    run_off_runtime(move || -> Result<()> {
-        match stream::tag_conversation_project_with_transport(
-            transport.as_ref(),
-            conversation_id,
-            slug_for_io.clone(),
-        ) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                if transport.as_ref().is_none_or(|t| !t.is_remote())
-                    && let Some(ref dir) = state_dir
-                {
-                    let _ = store::tag_conversation_project(
-                        dir,
-                        conversation_id,
-                        slug_for_io.as_deref(),
-                    )?;
-                    Ok(())
-                } else {
-                    Err(err)
-                }
-            }
-        }
-    })
-    .await??;
-
-    if let Ok(mut guard) = state.last_thread.lock()
-        && let Some(ref mut th) = *guard
-        && th.turns.iter().any(|t| {
-            t.conversation_id == Some(conversation_id) || t.turn_id == Some(conversation_id)
-        })
-    {
-        th.project_slug = clean_slug.clone();
-        for t in &mut th.turns {
-            t.project_slug = clean_slug.clone();
-        }
-    }
-
-    Ok(json!({
-        "conversationId": conversation_id,
-        "projectSlug": clean_slug,
-    }))
-}
-
-/* --------------------------------------------------------------------------
-19-21. Schedules
--------------------------------------------------------------------------- */
-
-async fn query_running_schedule_ids_async(transport: Option<&Transport>) -> HashSet<u64> {
-    let Some(t) = transport else {
-        return HashSet::new();
-    };
-    let timeout_ms = if t.is_remote() { 1500 } else { 250 };
-    match tokio::time::timeout(
-        Duration::from_millis(timeout_ms),
-        t.request(&Request::Status),
-    )
-    .await
-    {
-        Ok(Ok(Reply::Status(status))) => status.running_schedules.into_iter().collect(),
-        _ => HashSet::new(),
-    }
-}
-
-async fn handle_load_schedules(state: Arc<BridgeState>) -> Result<Value> {
-    let running_ids = query_running_schedule_ids_async(state.effective_transport().as_ref()).await;
-    let local_store_dir = state.local_store_dir();
-    let transport = state.effective_transport();
-    let schedules = run_off_runtime(move || {
-        loader::load_schedule_summaries_with_transport(
-            local_store_dir.as_deref(),
-            transport.as_ref(),
-            &running_ids,
-        )
-    })
-    .await?;
-    Ok(json!({ "schedules": schedules }))
-}
-
-async fn handle_open_schedule(state: Arc<BridgeState>, target: String) -> Result<Value> {
-    let trimmed = target.trim().to_string();
-    if trimmed.is_empty() {
-        bail!("schedule target must not be empty");
-    }
-    let running_ids = query_running_schedule_ids_async(state.effective_transport().as_ref()).await;
-    let local_store_dir = state.local_store_dir();
-    let transport = state.effective_transport();
-    let target_for_io = trimmed.clone();
+    let target = name.clone();
     let detail = run_off_runtime(move || {
         loader::load_schedule_detail_with_transport(
             local_store_dir.as_deref(),
             transport.as_ref(),
-            &target_for_io,
-            &running_ids,
+            &target,
+            &HashSet::new(),
             false,
         )
     })
     .await??;
     let Some(detail) = detail else {
-        bail!("schedule `{trimmed}` not found");
+        bail!("schedule `{name}` not found");
     };
-    Ok(serde_json::to_value(detail)?)
-}
-
-async fn handle_schedule_action(
-    state: Arc<BridgeState>,
-    action: String,
-    target: String,
-) -> Result<Value> {
-    let target = target.trim().to_string();
-    if target.is_empty() {
-        bail!("schedule target must not be empty");
-    }
-    let norm_action = action.trim().to_ascii_lowercase();
-    let req = match norm_action.as_str() {
-        "run" => Request::ScheduleRun {
-            target: target.clone(),
-        },
-        "enable" | "resume" => Request::ScheduleSetEnabled {
-            target: target.clone(),
-            enabled: true,
-        },
-        "disable" | "pause" => Request::ScheduleSetEnabled {
-            target: target.clone(),
-            enabled: false,
-        },
-        "delete" | "remove" => Request::ScheduleRemove {
-            target: target.clone(),
-        },
-        other => bail!(
-            "Unsupported schedule action `{other}` (expected `run`, `pause`, `resume`, or `delete`)"
-        ),
-    };
-
-    let sched_copy = &crate::copy::shared().schedules;
-    if let Some(t) = state.effective_transport() {
-        match t.request(&req).await {
-            Ok(Reply::Ok { message }) => {
-                return Ok(json!({ "ok": true, "message": message }));
-            }
-            Ok(Reply::Schedule { schedule }) => {
-                let verb = match norm_action.as_str() {
-                    "enable" | "resume" => sched_copy.resumed.as_str(),
-                    "disable" | "pause" => sched_copy.paused.as_str(),
-                    _ => "Updated",
-                };
-                return Ok(json!({
-                    "ok": true,
-                    "message": format!("{verb} schedule `{}`", schedule.name),
-                    "schedule": schedule,
-                }));
-            }
-            Ok(Reply::Error { message }) => bail!("{message}"),
-            Ok(other) => bail!("unexpected schedule action reply: {other:?}"),
-            Err(err) if t.is_remote() || norm_action == "run" || !is_offline_local_error(&err) => {
-                return Err(err);
-            }
-            Err(_) => {
-                // Local daemon offline -> fall back to local SQLite mutation for pause/resume/delete.
-            }
-        }
-    } else if norm_action == "run" {
-        bail!("No daemon transport configured");
-    }
-
-    let Some(dir) = state.cfg.state_dir.clone() else {
-        bail!("No state directory configured");
-    };
-    let transport = state.effective_transport();
-    let msg = run_off_runtime(move || -> Result<String> {
-        let sched_copy = &crate::copy::shared().schedules;
-        match norm_action.as_str() {
-            "enable" | "resume" | "disable" | "pause" => {
-                let enable = matches!(norm_action.as_str(), "enable" | "resume");
-                let next_run_at = if enable {
-                    let Some(existing) = store::get_schedule(&dir, &target)? else {
-                        bail!("Schedule `{target}` not found");
-                    };
-                    let spec = ScheduleSpec::parse(&existing.schedule_spec)?;
-                    Some(spec.first_run_after(store::unix_timestamp_ms())?)
-                } else {
-                    None
-                };
-                let job = store::set_schedule_enabled(&dir, &target, enable, next_run_at)?;
-                stream::send_schedule_reload_best_effort_with_transport(transport.as_ref());
-                let verb = if enable {
-                    sched_copy.resumed.as_str()
-                } else {
-                    sched_copy.paused.as_str()
-                };
-                Ok(format!("{verb} schedule `{}`", job.name))
-            }
-            "delete" | "remove" => {
-                let Some(job) = store::get_schedule(&dir, &target)? else {
-                    bail!("Schedule `{target}` not found");
-                };
-                if job.managed {
-                    bail!("{}", sched_copy.managed_pause_hint);
-                }
-                let _ = store::delete_schedule(&dir, &target)?;
-                stream::send_schedule_reload_best_effort_with_transport(transport.as_ref());
-                Ok(format!("{} schedule `{}`", sched_copy.deleted, job.name))
-            }
-            _ => bail!("Schedule action `{norm_action}` requires a running daemon"),
-        }
-    })
-    .await??;
-
-    Ok(json!({ "ok": true, "message": msg }))
+    Ok(json!({ "turnId": detail.latest_turn.and_then(|turn| turn.turn_id) }))
 }
 
 /* --------------------------------------------------------------------------
-22-23. Memory
--------------------------------------------------------------------------- */
-
-async fn handle_load_memory(state: Arc<BridgeState>) -> Result<Value> {
-    if let Some(t) = state.effective_transport() {
-        match t.request(&Request::MemoryInspect).await {
-            Ok(Reply::MemorySnapshot { snapshot }) => {
-                return Ok(memory_snapshot_payload(&snapshot));
-            }
-            Ok(Reply::Error { message }) => bail!("{message}"),
-            Ok(other) => bail!("unexpected memory reply: {other:?}"),
-            Err(err) if t.is_remote() || !is_offline_local_error(&err) => return Err(err),
-            Err(_) => {}
-        }
-    }
-
-    let cfg = state.effective_config();
-    let snapshot = tokio::task::spawn_blocking(move || memory::inspect_memory(&cfg))
-        .await
-        .context("memory inspect worker panicked")??;
-    Ok(memory_snapshot_payload(&snapshot))
-}
-
-async fn handle_save_memory(state: Arc<BridgeState>, content: String) -> Result<Value> {
-    if let Some(t) = state.effective_transport() {
-        match t
-            .request(&Request::MemoryWrite {
-                content: content.clone(),
-            })
-            .await
-        {
-            Ok(Reply::MemoryWritten { .. }) => {
-                let snapshot = match t.request(&Request::MemoryInspect).await? {
-                    Reply::MemorySnapshot { snapshot } => snapshot,
-                    Reply::Error { message } => bail!("{message}"),
-                    other => bail!("unexpected memory inspect reply: {other:?}"),
-                };
-                return Ok(memory_snapshot_payload(&snapshot));
-            }
-            Ok(Reply::Error { message }) => bail!("{message}"),
-            Ok(other) => bail!("unexpected memory write reply: {other:?}"),
-            Err(err) if t.is_remote() || !is_offline_local_error(&err) => return Err(err),
-            Err(_) => {}
-        }
-    }
-
-    let cfg = state.effective_config();
-    let transport = state.effective_transport();
-    let snapshot = run_off_runtime(move || {
-        let _ = memory::write_mutable_memory(&cfg, &content, true)?;
-        stream::send_memory_reload_best_effort_with_transport(transport.as_ref());
-        memory::inspect_memory(&cfg)
-    })
-    .await??;
-    Ok(memory_snapshot_payload(&snapshot))
-}
-
-/* --------------------------------------------------------------------------
-24-25. Coding Sessions
--------------------------------------------------------------------------- */
-
-async fn handle_list_coding(
-    state: Arc<BridgeState>,
-    limit: Option<usize>,
-    include_terminal: bool,
-    query: Option<String>,
-    target: Option<String>,
-) -> Result<Value> {
-    let Some(t) = state.effective_transport() else {
-        return Ok(json!({
-            "sessions": [],
-            "warnings": ["no daemon transport configured"],
-        }));
-    };
-    let req = Request::CodingList {
-        limit,
-        query: query
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        include_terminal,
-        target: target
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-    };
-    match t.request(&req).await {
-        Ok(Reply::CodingList { sessions, warnings }) => Ok(json!({
-            "sessions": sessions,
-            "warnings": warnings,
-        })),
-        Ok(Reply::Error { message }) => bail!("{message}"),
-        Ok(other) => bail!("unexpected coding list reply: {other:?}"),
-        Err(err) if !t.is_remote() && is_offline_local_error(&err) => Ok(json!({
-            "sessions": [],
-            "warnings": ["daemon is not running"],
-        })),
-        Err(err) => Err(err),
-    }
-}
-
-async fn handle_coding_action(
-    state: Arc<BridgeState>,
-    action: String,
-    id: String,
-    prompt: Option<String>,
-) -> Result<Value> {
-    let clean_id = id.trim().to_string();
-    if clean_id.is_empty() {
-        bail!("coding session id must not be empty");
-    }
-    let transport = state
-        .effective_transport()
-        .ok_or_else(|| anyhow::anyhow!("no daemon transport configured"))?;
-    let clean_prompt = prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    let req = match action.trim().to_ascii_lowercase().as_str() {
-        "takeover" => Request::CodingTakeover { id: clean_id },
-        "handback" => Request::CodingHandback {
-            id: clean_id,
-            prompt: clean_prompt,
-        },
-        "stop" => Request::CodingStop { id: clean_id },
-        other => bail!(
-            "unsupported coding action `{other}` (expected `takeover`, `handback`, or `stop`)"
-        ),
-    };
-
-    match transport.request(&req).await? {
-        Reply::CodingResult { payload } => Ok(json!({
-            "ok": true,
-            "payload": payload,
-        })),
-        Reply::Ok { message } => Ok(json!({
-            "ok": true,
-            "payload": { "ok": true, "message": message },
-        })),
-        Reply::Error { message } => bail!("{message}"),
-        other => bail!("unexpected daemon reply: {other:?}"),
-    }
-}
-
-/* --------------------------------------------------------------------------
-26. Export Answer
+14. Export Answer
 -------------------------------------------------------------------------- */
 
 struct ExportArgs {
@@ -3494,9 +2651,8 @@ async fn build_export_document(
 }
 
 /* --------------------------------------------------------------------------
-27. Send to reMarkable, 28. Save to Vault, 29. Save Skill Template,
-30. Open Obsidian Note, 31. Open Path, 32. Resolve Local Image,
-33. Save View State, 34. Status
+15. Send to reMarkable, 16. Save to Vault, 17. Open Obsidian Note, 18. Open Path,
+19. Resolve Local Image, 20. Save View State, 21. Status
 -------------------------------------------------------------------------- */
 
 fn handle_send_to_remarkable(
@@ -3721,37 +2877,25 @@ async fn handle_card_picture(
 
 async fn handle_save_view_state(
     state: Arc<BridgeState>,
-    view_mode: String,
     turn_id: Option<u64>,
     file: Option<String>,
-    schedule_target: Option<String>,
-    project_slug: Option<String>,
     scroll_y: Option<f64>,
 ) -> Result<Value> {
-    let normalized_mode = match view_mode.trim() {
-        "schedules" | "schedules_overview" => "schedules_overview".to_string(),
-        "schedule" | "schedule_inspector" => "schedule_inspector".to_string(),
-        "projects" | "projects_overview" => "projects_overview".to_string(),
-        "project" | "project_detail" => "project_detail".to_string(),
-        _ => "thread".to_string(),
-    };
     let state_dir = state.cfg.state_dir.clone();
     let resume = ViewerResumeState {
-        view_mode: normalized_mode,
+        view_mode: "thread".to_string(),
         turn_id: turn_id.filter(|&id| id > 0),
         file: file
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(expand_user_path),
-        schedule_target,
-        project_slug,
         scroll_y: scroll_y.unwrap_or(0.0),
+        ..Default::default()
     };
 
     tokio::task::spawn_blocking(move || -> Result<()> {
-        if resume.view_mode == "thread"
-            && let Some(tid) = resume.turn_id
+        if let Some(tid) = resume.turn_id
             && let Some(ref dir) = state_dir
             && store::is_turn_hidden(dir, tid).unwrap_or(false)
         {
@@ -3793,22 +2937,6 @@ async fn handle_status(state: Arc<BridgeState>) -> Result<Value> {
         Reply::Error { message } => bail!("{message}"),
         other => bail!("unexpected daemon status reply: {other:?}"),
     }
-}
-
-fn is_offline_local_error(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<NotRunning>().is_some() {
-        return true;
-    }
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| {
-                matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                )
-            })
-    })
 }
 
 /* --------------------------------------------------------------------------
@@ -4366,7 +3494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_history_thread_memory_vault_skills_view_state_and_widgets() {
+    async fn boot_history_thread_vault_and_view_state() {
         let root = temp_dir("full-local");
         let cfg = base_test_cfg(&root);
         let state_dir = root.join("state");
@@ -4455,33 +3583,7 @@ mod tests {
         assert_eq!(th["ok"], true);
         assert_eq!(th["data"]["title"], "Rust Lifetimes");
 
-        // 4. save_memory & load_memory
-        send_cmd(
-            &mut client_in,
-            4,
-            json!({ "type": "save_memory", "content": "## Prefs\n- Prefer concise summaries\n" }),
-        )
-        .await;
-        let mem_save = read_json_line(&mut out).await;
-        assert_eq!(mem_save["ok"], true);
-        assert!(
-            mem_save["data"]["targetContent"]
-                .as_str()
-                .unwrap()
-                .contains("concise summaries")
-        );
-
-        send_cmd(&mut client_in, 5, json!({ "type": "load_memory" })).await;
-        let mem_load = read_json_line(&mut out).await;
-        assert_eq!(mem_load["ok"], true);
-        assert!(
-            mem_load["data"]["targetContent"]
-                .as_str()
-                .unwrap()
-                .contains("concise summaries")
-        );
-
-        // 5. save_to_vault
+        // 4. save_to_vault
         send_cmd(
             &mut client_in,
             6,
@@ -4500,13 +3602,12 @@ mod tests {
                 .contains("- [ ] Buy milk")
         );
 
-        // 6. save_view_state persists mode 0600 viewer_last.json
+        // 5. save_view_state persists mode 0600 viewer_last.json
         send_cmd(
             &mut client_in,
             8,
             json!({
                 "type": "save_view_state",
-                "view_mode": "thread",
                 "turn_id": 7,
                 "scroll_y": 240.0
             }),
@@ -5302,82 +4403,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A schedule has no page in the app. Its name leads to what it did last.
     #[tokio::test]
-    async fn projects_schedules_coding_and_remarkable_commands_end_to_end() {
-        let root = temp_dir("proj-sched-coding");
-        let mut cfg = base_test_cfg(&root);
-        cfg.config.present.remarkable_command =
-            vec!["/nonexistent/hc-remarkable-binary".to_string()];
+    async fn the_last_run_of_a_schedule_is_found_by_its_name() {
+        let root = temp_dir("schedule-run");
+        let cfg = base_test_cfg(&root);
         let state_dir = root.join("state");
-
-        // Create a dual-store project with one sub-page.
-        let summary = projects::create_project(
-            &cfg.config,
-            &state_dir,
-            projects::CreateProjectOpts {
-                title: "Bridge Demo".to_string(),
-                slug: Some("bridge-demo".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let subpage = summary.project_dir.join("notes.md");
-        std::fs::write(&subpage, "# Design Notes\n\nSub-page content.\n").unwrap();
-
-        // Create a scheduled job in SQLite.
         let now_ms = store::unix_timestamp_ms();
-        let _job = store::create_schedule(
-            &state_dir,
-            &store::NewSchedule {
-                name: "morning-check".to_string(),
-                schedule_spec: "every 1h".to_string(),
-                prompt: "Check alerts".to_string(),
-                profile: "fast".to_string(),
-                script: String::new(),
-                no_agent: false,
-                suppress_token: None,
-                failure_deliver: store::FailureDeliver::Notify,
-                max_runs: None,
-                expires_at: None,
-                next_run_at: now_ms + 3_600_000,
-            },
-            32,
-        )
-        .unwrap();
-
-        // Seed a turn so set_thread_project can tag it offline.
-        let (store_handle, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
-        store_handle.create_turn(NewTurn {
-            id: 21,
-            lane: store::Lane::Thread,
-            status: TurnStatus::Running,
+        let schedule = |name: &str| store::NewSchedule {
+            name: name.to_string(),
+            schedule_spec: "every 1h".to_string(),
+            prompt: "Check alerts".to_string(),
             profile: "fast".to_string(),
-            conversation_id: 21,
-            created_at_ms: now_ms - 1_000,
-            request: "Project kickoff".to_string(),
-            attachments: Vec::new(),
-            origin: TurnOrigin::Typed,
-            schedule_id: None,
-            hidden: false,
-            caller: None,
-            project_slug: None,
-            thread_hop: 0,
-            origin_device_id: None,
-            origin_host: None,
-            origin_platform: None,
-            origin_location: None,
-            started_by_action: None,
-            asked_by_person: false,
-        });
-        store_handle.finish_completed_with_details(
-            21,
-            "Kickoff complete.".to_string(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            now_ms,
-        );
+            script: String::new(),
+            no_agent: false,
+            suppress_token: None,
+            failure_deliver: store::FailureDeliver::Notify,
+            max_runs: None,
+            expires_at: None,
+            next_run_at: now_ms + 3_600_000,
+        };
+        let job = store::create_schedule(&state_dir, &schedule("morning-check"), 32).unwrap();
+        store::create_schedule(&state_dir, &schedule("never-ran"), 32).unwrap();
+        let (store_handle, _) = Store::open(&state_dir, &HistoryConfig::default()).unwrap();
+        for id in [21, 22] {
+            store_handle.create_turn(NewTurn {
+                id,
+                lane: store::Lane::Thread,
+                status: TurnStatus::Running,
+                profile: "fast".to_string(),
+                conversation_id: id,
+                created_at_ms: now_ms - 10_000 + id as i64,
+                request: "Check alerts".to_string(),
+                attachments: Vec::new(),
+                origin: TurnOrigin::Schedule,
+                schedule_id: Some(job.id),
+                hidden: false,
+                caller: None,
+                project_slug: None,
+                thread_hop: 0,
+                origin_device_id: None,
+                origin_host: None,
+                origin_platform: None,
+                origin_location: None,
+                started_by_action: None,
+                asked_by_person: false,
+            });
+            store_handle.finish_completed_with_details(
+                id,
+                "All quiet.".to_string(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                now_ms - 5_000 + id as i64,
+            );
+        }
         store_handle.flush().await;
         store_handle.shutdown().await;
 
@@ -5385,150 +4466,35 @@ mod tests {
         let (server_out, client_out) = tokio::io::duplex(128 * 1024);
         let bridge_task = tokio::spawn(handle_stream(cfg, BufReader::new(server_in), server_out));
         let mut out = BufReader::new(client_out);
+        let mut ask = async |id: u64, name: &str| {
+            let cmd = json!({ "type": "schedule_run", "name": name });
+            send_cmd(&mut client_in, id, cmd).await;
+            read_json_line(&mut out).await
+        };
+        assert_eq!(ask(1, "morning-check").await["data"]["turnId"], 22);
+        let never = ask(2, "never-ran").await;
+        assert_eq!(never["ok"], true);
+        assert_eq!(never["data"]["turnId"], Value::Null);
+        assert_eq!(ask(3, "unknown").await["ok"], false);
 
-        // 1. load_projects & open_project
-        send_cmd(&mut client_in, 1, json!({ "type": "load_projects" })).await;
-        let lp = read_json_line(&mut out).await;
-        assert_eq!(lp["ok"], true);
-        assert_eq!(lp["data"]["projects"].as_array().unwrap().len(), 1);
-        assert_eq!(lp["data"]["projects"][0]["summary"]["slug"], "bridge-demo");
+        drop(client_in);
+        bridge_task.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        send_cmd(
-            &mut client_in,
-            2,
-            json!({ "type": "open_project", "slug": "bridge-demo" }),
-        )
-        .await;
-        let op = read_json_line(&mut out).await;
-        assert_eq!(op["ok"], true);
-        assert_eq!(op["data"]["summary"]["slug"], "bridge-demo");
+    #[tokio::test]
+    async fn send_to_remarkable_says_how_it_ended() {
+        let root = temp_dir("remarkable");
+        let mut cfg = base_test_cfg(&root);
+        cfg.config.present.remarkable_command =
+            vec!["/nonexistent/hc-remarkable-binary".to_string()];
 
-        // 2. preview_project_page succeeds for sub-page and blocks traversal
-        send_cmd(
-            &mut client_in,
-            3,
-            json!({ "type": "preview_project_page", "slug": "bridge-demo", "rel_path": "notes.md" }),
-        )
-        .await;
-        let pp = read_json_line(&mut out).await;
-        assert_eq!(pp["ok"], true);
-        assert_eq!(pp["data"]["title"], "Design Notes");
-        assert!(
-            pp["data"]["html"]
-                .as_str()
-                .unwrap()
-                .contains("Sub-page content.")
-        );
+        let (mut client_in, server_in) = tokio::io::duplex(128 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(128 * 1024);
+        let bridge_task = tokio::spawn(handle_stream(cfg, BufReader::new(server_in), server_out));
+        let mut out = BufReader::new(client_out);
 
-        send_cmd(
-            &mut client_in,
-            4,
-            json!({ "type": "preview_project_page", "slug": "bridge-demo", "rel_path": "../secret.md" }),
-        )
-        .await;
-        let pp_bad = read_json_line(&mut out).await;
-        assert_eq!(pp_bad["ok"], false);
-
-        // 3. save_project_memory & update_project_meta & set_thread_project
-        send_cmd(
-            &mut client_in,
-            5,
-            json!({
-                "type": "save_project_memory",
-                "slug": "bridge-demo",
-                "content": "## Decisions\n- Use NDJSON over stdio\n"
-            }),
-        )
-        .await;
-        let spm = read_json_line(&mut out).await;
-        assert_eq!(spm["ok"], true);
-        assert!(
-            spm["data"]["memory"]["target_content"]
-                .as_str()
-                .unwrap()
-                .contains("Use NDJSON over stdio")
-        );
-
-        send_cmd(
-            &mut client_in,
-            6,
-            json!({
-                "type": "update_project_meta",
-                "slug": "bridge-demo",
-                "status": "done",
-                "pinned": true,
-                "description": "Viewer sidecar project",
-                "repo_paths": ["/tmp/demo-repo"]
-            }),
-        )
-        .await;
-        let upm = read_json_line(&mut out).await;
-        assert_eq!(upm["ok"], true);
-        assert_eq!(upm["data"]["project"]["summary"]["status"], "done");
-        assert_eq!(upm["data"]["project"]["summary"]["pinned"], true);
-
-        send_cmd(
-            &mut client_in,
-            7,
-            json!({ "type": "set_thread_project", "conversation_id": 21, "project_slug": "bridge-demo" }),
-        )
-        .await;
-        let stp = read_json_line(&mut out).await;
-        assert_eq!(stp["ok"], true);
-        assert_eq!(stp["data"]["conversationId"], 21);
-        assert_eq!(stp["data"]["projectSlug"], "bridge-demo");
-
-        // 4. load_schedules, open_schedule, schedule_action (disable -> enable -> delete)
-        send_cmd(&mut client_in, 8, json!({ "type": "load_schedules" })).await;
-        let ls = read_json_line(&mut out).await;
-        assert_eq!(ls["ok"], true);
-        assert_eq!(ls["data"]["schedules"].as_array().unwrap().len(), 1);
-
-        send_cmd(
-            &mut client_in,
-            9,
-            json!({ "type": "open_schedule", "target": "morning-check" }),
-        )
-        .await;
-        let os = read_json_line(&mut out).await;
-        assert_eq!(os["ok"], true);
-        assert_eq!(os["data"]["summary"]["name"], "morning-check");
-
-        send_cmd(
-            &mut client_in,
-            10,
-            json!({ "type": "schedule_action", "action": "disable", "target": "morning-check" }),
-        )
-        .await;
-        let sa_dis = read_json_line(&mut out).await;
-        assert_eq!(sa_dis["ok"], true);
-        assert_eq!(sa_dis["data"]["ok"], true);
-        assert_eq!(sa_dis["data"]["message"], "Paused schedule `morning-check`");
-
-        send_cmd(
-            &mut client_in,
-            11,
-            json!({ "type": "schedule_action", "action": "enable", "target": "morning-check" }),
-        )
-        .await;
-        let sa_en = read_json_line(&mut out).await;
-        assert_eq!(sa_en["ok"], true);
-        assert_eq!(sa_en["data"]["message"], "Resumed schedule `morning-check`");
-
-        send_cmd(
-            &mut client_in,
-            12,
-            json!({ "type": "schedule_action", "action": "delete", "target": "morning-check" }),
-        )
-        .await;
-        let sa_del = read_json_line(&mut out).await;
-        assert_eq!(sa_del["ok"], true);
-        assert_eq!(
-            sa_del["data"]["message"],
-            "Deleted schedule `morning-check`"
-        );
-
-        // 5. send_to_remarkable rejects invalid scheme synchronously, emits remarkable_result for valid URL
+        // It rejects invalid scheme synchronously, emits remarkable_result for valid URL
         send_cmd(
             &mut client_in,
             13,
@@ -5572,8 +4538,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coding_and_attachment_ask_work_over_mock_daemon() {
-        let root = temp_dir("coding-attach");
+    async fn an_ask_with_an_attachment_works_over_mock_daemon() {
+        let root = temp_dir("attach");
         let sock_path = root.join("daemon.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -5598,50 +4564,28 @@ mod tests {
                         s.push('\n');
                         s
                     };
-                    match req {
-                        Request::CodingList { .. } => {
-                            let rep = Reply::CodingList {
-                                sessions: Vec::new(),
-                                warnings: vec!["no active sessions".to_string()],
-                            };
-                            let _ = w.write_all(write_reply(&rep).as_bytes()).await;
-                        }
-                        Request::CodingTakeover { id } => {
-                            let rep = Reply::CodingResult {
-                                payload: json!({ "id": id, "takenOver": true }),
-                            };
-                            let _ = w.write_all(write_reply(&rep).as_bytes()).await;
-                        }
-                        Request::CodingStop { id } => {
-                            let rep = Reply::Ok {
-                                message: format!("stopped {id}"),
-                            };
-                            let _ = w.write_all(write_reply(&rep).as_bytes()).await;
-                        }
-                        Request::Ask { attachments, .. } => {
-                            let count = attachments.len();
-                            let _ = w
-                                .write_all(write_reply(&Reply::Accepted { id: 88 }).as_bytes())
-                                .await;
-                            let _ = w
-                                .write_all(
-                                    write_reply(&Reply::Answer {
-                                        id: 88,
-                                        text: format!("Received {count} attachment(s)."),
-                                        denied: Vec::new(),
-                                        suppressed: false,
-                                        widgets: Vec::new(),
-                                        conversation_id: Some(88),
-                                        profile: None,
-                                        tool_icons: Vec::new(),
-                                        project_slug: None,
-                                        status_notes: Vec::new(),
-                                    })
-                                    .as_bytes(),
-                                )
-                                .await;
-                        }
-                        _ => {}
+                    if let Request::Ask { attachments, .. } = req {
+                        let count = attachments.len();
+                        let _ = w
+                            .write_all(write_reply(&Reply::Accepted { id: 88 }).as_bytes())
+                            .await;
+                        let _ = w
+                            .write_all(
+                                write_reply(&Reply::Answer {
+                                    id: 88,
+                                    text: format!("Received {count} attachment(s)."),
+                                    denied: Vec::new(),
+                                    suppressed: false,
+                                    widgets: Vec::new(),
+                                    conversation_id: Some(88),
+                                    profile: None,
+                                    tool_icons: Vec::new(),
+                                    project_slug: None,
+                                    status_notes: Vec::new(),
+                                })
+                                .as_bytes(),
+                            )
+                            .await;
                     }
                     let _ = w.flush().await;
                 });
@@ -5657,38 +4601,7 @@ mod tests {
         let bridge_task = tokio::spawn(handle_stream(cfg, BufReader::new(server_in), server_out));
         let mut out = BufReader::new(client_out);
 
-        // 1. list_coding & coding_action
-        send_cmd(
-            &mut client_in,
-            1,
-            json!({ "type": "list_coding", "limit": 10, "include_terminal": true }),
-        )
-        .await;
-        let lc = read_json_line(&mut out).await;
-        assert_eq!(lc["ok"], true);
-        assert_eq!(lc["data"]["warnings"], json!(["no active sessions"]));
-
-        send_cmd(
-            &mut client_in,
-            2,
-            json!({ "type": "coding_action", "action": "takeover", "id": "sess-1" }),
-        )
-        .await;
-        let ca1 = read_json_line(&mut out).await;
-        assert_eq!(ca1["ok"], true);
-        assert_eq!(ca1["data"]["payload"]["takenOver"], true);
-
-        send_cmd(
-            &mut client_in,
-            3,
-            json!({ "type": "coding_action", "action": "stop", "id": "sess-1" }),
-        )
-        .await;
-        let ca2 = read_json_line(&mut out).await;
-        assert_eq!(ca2["ok"], true);
-        assert_eq!(ca2["data"]["payload"]["message"], "stopped sess-1");
-
-        // 2. ask with missing attachment fails fast
+        // 1. ask with missing attachment fails fast
         send_cmd(
             &mut client_in,
             4,
@@ -5703,7 +4616,7 @@ mod tests {
         assert_eq!(bad_att["id"], 4);
         assert_eq!(bad_att["ok"], false);
 
-        // 3. ask with valid attachment streams answer cleanly
+        // 2. ask with valid attachment streams answer cleanly
         send_cmd(
             &mut client_in,
             5,
