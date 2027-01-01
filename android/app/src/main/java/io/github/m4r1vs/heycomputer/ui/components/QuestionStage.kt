@@ -43,6 +43,9 @@ internal class QuestionCard(val question: PendingQuestion, isThere: Boolean = fa
 
     /** Why the answer came back. */
     var problem by mutableStateOf(problem)
+    /** Where it was written says what went wrong with it. */
+    var isWritten = false
+
     val trouble: Sprung = Animatable(if (problem == null) 0f else 1f)
 
     /** Not before it can be read, so that a tap meant for what was there before is no answer. */
@@ -124,7 +127,9 @@ internal class QuestionStage(
     }
 
     fun answer(text: String) {
-        if (answered(text)) onAnswer(text)
+        if (!answered(text)) return
+        card?.isWritten = false
+        onAnswer(text)
     }
 
     /** Shows [text] as the answer, which is on its way already. False if there is none to give now. */
@@ -132,6 +137,7 @@ internal class QuestionStage(
         val card = card?.takeIf { it.takesAnswer && it.question == plan.shown } ?: return false
         if (!plan.send()) return false
         card.answer = text
+        card.isWritten = true
         card.trouble.to(0f, motion.defaultSpatialSpec())
         inOrder {
             // It may be answered before all of it is there.
@@ -224,8 +230,10 @@ internal class QuestionStage(
 
     private fun giveBack() = inOrder {
         val card = card ?: return@inOrder
-        card.problem = error?.takeIf(String::isNotBlank) ?: SharedCopy.shared.composer.answerNotSent
-        card.trouble.to(1f, motion.defaultSpatialSpec())
+        if (!card.isWritten) {
+            card.problem = error?.takeIf(String::isNotBlank) ?: SharedCopy.shared.composer.answerNotSent
+            card.trouble.to(1f, motion.defaultSpatialSpec())
+        }
         play(HapticCue.ERROR)
         card.wait.to(0f, motion.fastEffectsSpec())
         card.take.to(0f, motion.defaultSpatialSpec())

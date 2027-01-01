@@ -423,10 +423,8 @@ internal fun ThreadDetailScreen(
         scope.launch {
             repository.answerNow(conversationId, answer).onFailure { err ->
                 val problem = err.message ?: SharedCopy.shared.composer.answerNotSent
-                questionActionError = problem
-                // Its words go back to where they were written. The card may not have seen them leave, if there
-                // was no connection to begin with, and says nothing then.
-                if (writtenAnswer == answer) dock.giveBack(answer, problem)
+                // What was written goes back to where it was written, and the reason with it.
+                if (writtenAnswer == answer) dock.giveBack(answer, problem) else questionActionError = problem
             }
             writtenAnswer = null
             isSubmittingQuestion = false
