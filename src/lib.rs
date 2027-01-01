@@ -28,8 +28,9 @@
 //! `notify_filter` triage of other programs' notifications,
 //! `menus` the menus that the desktop's launcher shows (feature `menus`, which
 //! the server leaves out), `keyring` the Secret Service watcher, `icons` tool icons, `attachments`
-//! `--file`/`--image` loading, `lines` bounded line reading, `debug` the hidden
-//! check commands, `config` the TOML configuration, `widget` the tree of a
+//! `--file`/`--image` loading, `lines` bounded line reading, `look` Computer's
+//! face and the wave it dives into (feature `viewer`), `debug` the hidden check
+//! commands, `config` the TOML configuration, `widget` the tree of a
 //! card that every host draws natively, `card_actions` what a control of a
 //! card does, `card_tools` the music and the lights among that, `card_pictures`
 //! the picture of a card that is in the vault, `mock` a scripted agent for the
@@ -58,6 +59,8 @@ pub mod ipc;
 pub mod keyring;
 pub mod lines;
 pub mod liveness;
+#[cfg(feature = "viewer")]
+pub mod look;
 pub mod mcp;
 pub mod memory;
 #[cfg(feature = "menus")]
