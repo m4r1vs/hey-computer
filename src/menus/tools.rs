@@ -1,7 +1,7 @@
 //! What a menu has at hand besides its window: the settings, the daemon, what its caller gave it,
 //! and other programs.
 //!
-//! A program that outlives the menu (the app, a session in tmux) is started detached, in the
+//! A program that outlives the menu (the app) is started detached, in the
 //! `scope` of the settings, and watched for a moment: one that fails at once says so in the window
 //! if that is still there, else in a notification. For this the process stays a little after its
 //! window, see [`Tools::settle`].
@@ -27,10 +27,9 @@ use crate::present::{self, Urgency};
 /// The only variables that a caller can give to `ask`, together with `HEY_COMPUTER_SOCKET`. The
 /// module names them one by one: with others, such as `HEY_COMPUTER_AGENT_TURN`, asking is refused,
 /// and one is a secret.
-pub const VARIABLES: [&str; 11] = [
+pub const VARIABLES: [&str; 10] = [
     "HEY_COMPUTER_REPLY_TO",
     "HEY_COMPUTER_INTERRUPT",
-    "HEY_COMPUTER_PROJECT",
     "HEY_COMPUTER_ATTACH_FILE",
     "HEY_COMPUTER_ATTACH_IMAGE",
     "HEY_COMPUTER_PROMPT_PREFIX",
@@ -122,7 +121,7 @@ impl Tools {
     }
 
     /// The same for any program with its arguments. `failure` is what is said if it fails.
-    pub fn open_program(&self, window: &Sender, command: Vec<OsString>, failure: &str) {
+    fn open_program(&self, window: &Sender, command: Vec<OsString>, failure: &str) {
         let started = match self.start(command) {
             Ok(started) => started,
             Err(why) => {
@@ -186,12 +185,6 @@ impl Tools {
                 }
             }
         });
-    }
-
-    /// Says in a notification what was done by an action that closed the window.
-    pub fn tell(&self, said: String) {
-        let tools = self.clone();
-        self.spawn(async move { tools.show(&said).await });
     }
 
     async fn show(&self, said: &str) {
@@ -282,12 +275,12 @@ mod tests {
             Settings::default(),
             vec![],
             [
-                ("HEY_COMPUTER_PROJECT", "garden"),
+                ("HEY_COMPUTER_POSE", "sending"),
                 ("HEY_COMPUTER_CONTEXT", ""),
                 ("HEY_COMPUTER_CALLER_TOKEN", "secret"),
             ],
         );
-        assert_eq!(tools.variable("PROJECT"), Some("garden"));
+        assert_eq!(tools.variable("POSE"), Some("sending"));
         assert_eq!(tools.variable("CONTEXT"), None);
         assert_eq!(tools.variable("CALLER_TOKEN"), None);
     }
@@ -326,13 +319,10 @@ mod tests {
         let tools = bench.tools(&FakeDaemon::start(&bench));
         let (shell, mut window) = bench.window();
         let command = vec![bench.dir().join("nothing").into()];
-        tools.open_program(&shell.sender(), command, "Obsidian could not be opened");
+        tools.open_program(&shell.sender(), command, "It could not be opened");
         assert!(shell.is_open());
         let error = window.error().await;
-        assert!(
-            error.starts_with("Obsidian could not be opened: "),
-            "{error}"
-        );
+        assert!(error.starts_with("It could not be opened: "), "{error}");
         assert!(bench.calls("notify").is_empty());
     }
 

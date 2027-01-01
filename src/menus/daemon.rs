@@ -8,25 +8,18 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::cli::{
-    ProjectListItem, Question, ScheduleListEntry, enrich_schedule, enrich_schedule_from_turns,
-    notify_projects_reload, submit_ask,
-};
-use crate::coding::DiscoveredCodingSession;
+use crate::cli::{Question, submit_ask};
 use crate::config::Config;
 use crate::copy;
 use crate::ipc::{NotRunning, Unanswered};
-use crate::projects::{self, ProjectStatus};
 use crate::protocol::{FailReason, Reply, Request, Status};
-use crate::store::{self, HistoryFeed, ScheduleRecord, TurnRecord};
+use crate::store::{HistoryFeed, TurnRecord};
 use crate::transport::Transport;
 
 /// For the answer to a request.
 pub const LIMIT: Duration = Duration::from_secs(5);
 /// Until a question is taken, which may have to load attachments first.
 pub const ASK_LIMIT: Duration = Duration::from_secs(20);
-/// How many turns of a schedule are searched for its latest answer, as `schedule list` does.
-const RECENT_TURNS: usize = 10;
 
 /// Why a request came to nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,11 +131,6 @@ impl Daemon {
         Ok(transport)
     }
 
-    /// Whether the state is with a server. This machine then has no projects to change.
-    pub fn is_remote(&self) -> bool {
-        self.transport().map_or(true, |t| t.is_remote())
-    }
-
     /// Never returns an `error` or `failed` reply; these are failures.
     pub async fn request(&self, request: &Request) -> Answer<Reply> {
         let transport = self.transport()?;
@@ -238,193 +226,6 @@ impl Daemon {
             other => Err(unexpected(&other)),
         }
     }
-
-    /// All schedules. Through a server or a node they lack `latest_turn_id`, which
-    /// [`Self::schedule`] has.
-    pub(crate) async fn schedules(&self) -> Answer<Vec<ScheduleListEntry>> {
-        let request = Request::ScheduleList {
-            include_disabled: true,
-        };
-        let (list, running) = tokio::join!(self.request(&request), self.running_schedules());
-        let schedules = match list? {
-            Reply::ScheduleList { schedules } => schedules,
-            other => return Err(unexpected(&other)),
-        };
-        let now_ms = store::unix_timestamp_ms();
-        let state_dir = if self.is_remote() {
-            None
-        } else {
-            self.config.state_dir().ok()
-        };
-        let enrich = move || {
-            let entry = |job: ScheduleRecord| match &state_dir {
-                Some(dir) => enrich_schedule(dir, job, &running, now_ms, RECENT_TURNS).0,
-                None => enrich_schedule_from_turns(job, Vec::new(), &running, now_ms).0,
-            };
-            schedules.into_iter().map(entry).collect()
-        };
-        tokio::task::spawn_blocking(enrich)
-            .await
-            .map_err(|error| Failure::Said(error.to_string()))
-    }
-
-    /// One schedule by its name, with its latest turn. `None` if it was removed.
-    pub(crate) async fn schedule(&self, name: &str) -> Answer<Option<ScheduleListEntry>> {
-        let request = Request::ScheduleGet {
-            target: name.to_string(),
-            recent_turns_limit: Some(RECENT_TURNS),
-        };
-        let (detail, running) = tokio::join!(self.request(&request), self.running_schedules());
-        match detail? {
-            Reply::ScheduleDetail {
-                schedule,
-                recent_turns,
-            } => Ok(schedule.map(|job| {
-                let now_ms = store::unix_timestamp_ms();
-                enrich_schedule_from_turns(job, recent_turns, &running, now_ms).0
-            })),
-            other => Err(unexpected(&other)),
-        }
-    }
-
-    async fn running_schedules(&self) -> Vec<u64> {
-        // Only a detail of the list, which is there without it.
-        self.status()
-            .await
-            .map(|status| status.running_schedules)
-            .unwrap_or_default()
-    }
-
-    pub(crate) async fn run_schedule(&self, name: &str) -> Answer<()> {
-        let target = name.to_string();
-        self.acknowledge(Request::ScheduleRun { target }).await
-    }
-
-    pub(crate) async fn enable_schedule(&self, name: &str, enabled: bool) -> Answer<()> {
-        let target = name.to_string();
-        self.acknowledge(Request::ScheduleSetEnabled { target, enabled })
-            .await
-    }
-
-    pub(crate) async fn remove_schedule(&self, name: &str) -> Answer<()> {
-        let target = name.to_string();
-        self.acknowledge(Request::ScheduleRemove { target }).await
-    }
-
-    async fn acknowledge(&self, request: Request) -> Answer<()> {
-        match self.request(&request).await? {
-            Reply::Ok { .. } | Reply::Schedule { .. } | Reply::CodingResult { .. } => Ok(()),
-            other => Err(unexpected(&other)),
-        }
-    }
-
-    /// Projects of every status. From a server they have the defaults as `agent`.
-    pub(crate) async fn projects(&self) -> Answer<Vec<ProjectListItem>> {
-        let projects = match self
-            .request(&Request::ProjectsList { include_all: true })
-            .await?
-        {
-            Reply::ProjectsList { projects } => projects,
-            other => return Err(unexpected(&other)),
-        };
-        let state_dir = if self.is_remote() {
-            None
-        } else {
-            self.config.state_dir().ok()
-        };
-        let items = move || {
-            let item = |summary: projects::ProjectSummary| ProjectListItem {
-                agent: state_dir
-                    .as_ref()
-                    .and_then(|dir| projects::load_agent_config(dir, &summary.slug).ok())
-                    .unwrap_or_default(),
-                summary,
-            };
-            projects.into_iter().map(item).collect()
-        };
-        tokio::task::spawn_blocking(items)
-            .await
-            .map_err(|error| Failure::Said(error.to_string()))
-    }
-
-    /// What `projects set` does: it changes the note in the vault of this machine. There is no
-    /// request for it, so with [`Self::is_remote`] it must not be offered.
-    pub(crate) async fn set_project(
-        &self,
-        slug: &str,
-        status: Option<ProjectStatus>,
-        pinned: Option<bool>,
-    ) -> Answer<projects::ProjectSummary> {
-        let transport = self.transport()?;
-        let socket = match (transport.is_remote(), transport.local_socket()) {
-            (false, Some(socket)) => socket.to_path_buf(),
-            _ => return Err(Failure::Offline),
-        };
-        let (config, slug) = (self.config.clone(), slug.to_string());
-        let change = move || {
-            let state_dir = config.state_dir()?;
-            projects::update_project_meta(&config, &state_dir, &slug, status, pinned, None)
-        };
-        let changed = tokio::task::spawn_blocking(change)
-            .await
-            .map_err(|error| Failure::Said(error.to_string()))?
-            .map_err(|error| Failure::Said(format!("{error:#}")))?;
-        let _ = tokio::time::timeout(self.limit, notify_projects_reload(&socket)).await;
-        Ok(changed)
-    }
-
-    /// Sessions, and what is wrong with a machine that was asked for them.
-    pub(crate) async fn coding(
-        &self,
-        limit: usize,
-        query: Option<String>,
-    ) -> Answer<(Vec<DiscoveredCodingSession>, Vec<String>)> {
-        let request = Request::CodingList {
-            limit: Some(limit),
-            query,
-            include_terminal: false,
-            target: None,
-        };
-        match self.request(&request).await? {
-            Reply::CodingList { sessions, warnings } => Ok((sessions, warnings)),
-            other => Err(unexpected(&other)),
-        }
-    }
-
-    /// The number of this machine at its server, which `target_host` of its sessions ends in.
-    pub(crate) fn device_id(&self) -> Option<String> {
-        let state_dir = self.config.state_dir().ok()?;
-        let dir = self.config.client.effective_cert_dir(&state_dir);
-        crate::transport::load_enrolled_credentials(&dir)
-            .ok()
-            .map(|credentials| credentials.device_id)
-    }
-
-    /// Closes the program in its pane first, where this machine knows it.
-    pub(crate) async fn hand_back(&self, id: &str, pane: Option<&str>) -> Answer<()> {
-        let transport = self.transport()?;
-        if let (false, Some(socket)) = (transport.is_remote(), transport.local_socket()) {
-            let state_dir = self
-                .config
-                .state_dir()
-                .map_err(|error| Failure::Said(format!("{error:#}")))?;
-            let done = crate::coding::handback_pane(&state_dir, socket, pane, Some(id), None);
-            return match tokio::time::timeout(ASK_LIMIT, done).await {
-                Err(_) => Err(Failure::Unanswered),
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) if error.is::<NotRunning>() => Err(Failure::NotRunning),
-                Ok(Err(error)) => Err(Failure::Said(format!("{error:#}"))),
-            };
-        }
-        let (id, prompt) = (id.to_string(), None);
-        self.acknowledge(Request::CodingHandback { id, prompt })
-            .await
-    }
-
-    pub(crate) async fn stop_coding(&self, id: &str) -> Answer<()> {
-        let id = id.to_string();
-        self.acknowledge(Request::CodingStop { id }).await
-    }
 }
 
 /// A reply that does not fit the request, from a daemon of another version.
@@ -458,9 +259,9 @@ mod tests {
                 "Connection lost. Your message may have arrived.",
             ),
             (
-                "schedule not found",
-                Failure::Said("schedule not found".to_string()),
-                "schedule not found",
+                "turn not found",
+                Failure::Said("turn not found".to_string()),
+                "turn not found",
             ),
         ] {
             fake.refuse(message);
@@ -557,67 +358,5 @@ mod tests {
         assert!(turn.answer.ends_with("Knead it less."));
         assert_eq!(daemon.turn(9).await.unwrap(), None);
         assert_eq!(daemon.cancel(41).await, Ok(Some(41)));
-
-        let schedules = daemon.schedules().await.unwrap();
-        assert_eq!(schedules[0].title, "Morning Brief");
-        assert_eq!(schedules[1].mode, "reminder");
-        let schedule = daemon.schedule("morning-digest").await.unwrap().unwrap();
-        assert_eq!(schedule.latest_turn_id, Some(36));
-        assert!(daemon.schedule("gone").await.unwrap().is_none());
-        assert_eq!(daemon.run_schedule("morning-digest").await, Ok(()));
-        assert_eq!(
-            daemon.enable_schedule("morning-digest", false).await,
-            Ok(())
-        );
-        let said = daemon.enable_schedule("gone", false).await.unwrap_err();
-        assert_eq!(said.to_string(), "schedule `gone` not found");
-        assert_eq!(daemon.remove_schedule("water-plants").await, Ok(()));
-
-        let projects = daemon.projects().await.unwrap();
-        assert_eq!(projects[0].summary.slug, "garden");
-        assert_eq!(projects.len(), 3);
-
-        let (sessions, warnings) = daemon.coding(80, None).await.unwrap();
-        assert_eq!(sessions.len(), 3);
-        assert_eq!(warnings, ["node greenhouse did not answer"]);
-        assert_eq!(daemon.stop_coding("hc-1").await, Ok(()));
-        assert_eq!(daemon.device_id(), None);
-    }
-
-    #[tokio::test]
-    async fn a_project_is_changed_in_the_vault_of_this_machine_only() {
-        let bench = Bench::new("daemon-projects");
-        let vault = bench.dir().join("Vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        let note = vault.join("Garden.md");
-        std::fs::write(
-            &note,
-            "---\ntype: project\nslug: garden\nstatus: active\npinned: false\n---\n# Garden\n",
-        )
-        .unwrap();
-        let mut fake = FakeDaemon::start(&bench);
-        let mut config = bench.config();
-        config.instructions.vault = vault;
-        let config = Arc::new(config);
-        let local = Daemon::at(config.clone(), fake.transport(), fake.limit);
-        assert!(!local.is_remote());
-        let done = Some(ProjectStatus::Done);
-        let changed = local.set_project("garden", done, Some(true)).await.unwrap();
-        assert!(changed.pinned && changed.status == ProjectStatus::Done);
-        let written = std::fs::read_to_string(&note).unwrap();
-        assert!(written.contains("status: done") && written.contains("pinned: true"));
-        assert_eq!(fake.asked(), [Request::ProjectsReload]);
-        assert!(local.set_project("gone", None, Some(true)).await.is_err());
-
-        fake.node = true;
-        let node = Daemon::at(config, fake.transport(), fake.limit);
-        assert!(node.is_remote());
-        assert!(node.set_project("garden", None, Some(false)).await.is_err());
-        assert_eq!(node.hand_back("hc-1", Some("%12")).await, Ok(()));
-        assert!(
-            std::fs::read_to_string(&note)
-                .unwrap()
-                .contains("pinned: true")
-        );
     }
 }

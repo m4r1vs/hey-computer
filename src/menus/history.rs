@@ -111,16 +111,11 @@ fn activity(thread: &HistoryActiveThread) -> (&'static str, State, &'static str,
 
 impl History {
     fn icon(&self, item: &HistoryItem) -> String {
-        let schedule = item.schedule_name.as_deref().unwrap_or_default();
-        let own = self.board.tools.settings.schedules.get(schedule);
         let icon = match (item.status, item.origin) {
             (TurnStatus::Failed | TurnStatus::Cancelled, _) => "failed",
-            _ if own.is_some_and(|look| look.icon.is_some()) => {
-                return own.and_then(|look| look.icon.clone()).unwrap_or_default();
-            }
             (_, TurnOrigin::Distill) => "distill",
             (_, TurnOrigin::Schedule | TurnOrigin::ScheduleScript) => "schedule",
-            _ if !schedule.is_empty() => "schedule",
+            _ if item.schedule_name.is_some() => "schedule",
             (_, TurnOrigin::Voice) => "voice",
             _ => "typed",
         };
@@ -132,14 +127,12 @@ impl History {
         let words = &copy::shared().menus.row;
         let (icon, state, label, detail) = activity(thread);
         let talk = Talk::Active(thread);
-        let project = thread.project_slug.as_deref().unwrap_or_default();
         let question = thread.pending_question.as_ref();
         let keywords = [
             "active conversation thread",
             thread.status.as_str(),
             "needs input",
             &thread.profile,
-            project,
             &format!("#{} #{}", thread.conversation_id, thread.id),
             &thread.request,
             thread.latest_status.as_deref().unwrap_or_default(),
@@ -149,7 +142,7 @@ impl History {
         ]
         .join(" ");
         Row {
-            subtitle: line([project, &detail]),
+            subtitle: line([&detail]),
             keywords: Some(clean(&keywords)),
             state: Some(state)
                 .filter(|s| *s != State::Other)
@@ -175,7 +168,6 @@ impl History {
         let all = copy::shared();
         let (words, row) = (&all.menus.history, &all.menus.row);
         let talk = Talk::Past(item);
-        let project = item.project_slug.as_deref().unwrap_or_default();
         let ended = match item.status {
             TurnStatus::Failed => &all.turn.failed,
             TurnStatus::Cancelled => &all.turn.cancelled,
@@ -197,14 +189,13 @@ impl History {
             &item.profile,
             item.status.as_str(),
             item.schedule_name.as_deref().unwrap_or_default(),
-            project,
             date.get(..10).unwrap_or_default(),
             &item.title,
             &item.answer_preview,
         ]
         .join(" ");
         Row {
-            subtitle: line([ended, project, &turns, &preview]),
+            subtitle: line([ended, &turns, &preview]),
             keywords: Some(clean(&keywords)),
             icon: Some(Icon::named(self.icon(item))),
             actions: vec![
@@ -330,7 +321,6 @@ impl History {
 
 const HOME: &str = "history";
 const NEW: &str = "ask";
-const SCHEDULES: &str = "schedules";
 
 impl List for History {
     type Found = HistoryFeed;
@@ -378,12 +368,6 @@ impl List for History {
                 &words.ask.placeholder,
                 &words.empty.conversations,
             ));
-            rows.push(offer(
-                SCHEDULES,
-                "clock",
-                &words.menus.history.schedules,
-                "",
-            ));
         }
         (view, rows)
     }
@@ -393,10 +377,8 @@ impl List for History {
     }
 
     fn act(&mut self, row: &str, action: &str) -> Next {
-        match row {
-            NEW => return self.ask(About::default()),
-            SCHEDULES => return Next::Open(Page::Schedules),
-            _ => {}
+        if row == NEW {
+            return self.ask(About::default());
         }
         let Some(talk) = self.find(row) else {
             return Next::Stay;
@@ -467,7 +449,6 @@ impl List for History {
 #[cfg(test)]
 mod tests {
     use super::super::daemon::Failure;
-    use super::super::settings::{ScheduleLook, Settings};
     use super::super::test::{Bench, FakeDaemon, Shown, Window};
     use super::*;
     use crate::protocol::{Reply, Request};
@@ -488,15 +469,7 @@ mod tests {
     }
 
     async fn opened(bench: &Bench, daemon: &FakeDaemon) -> (Window, Tools) {
-        let looks = [("morning-digest", "morning-digest")].map(|(name, icon)| {
-            let icon = Some(icon.to_string());
-            (name.to_string(), ScheduleLook { title: None, icon })
-        });
-        let settings = Settings {
-            schedules: looks.into(),
-            ..bench.settings()
-        };
-        let tools = bench.tools_with(daemon, settings, vec![], []);
+        let tools = bench.tools(daemon);
         let mut window = bench.open(Page::History, &tools);
         window
             .until(|page| !page.rows.is_empty() && !page.view.busy)
@@ -551,7 +524,7 @@ mod tests {
             [
                 (
                     "Plan the garden",
-                    "garden · Raised beds or pots?",
+                    "Raised beds or pots?",
                     "Needs your input",
                     "question",
                     State::Urgent
@@ -568,7 +541,7 @@ mod tests {
                     "Good morning",
                     "2 widgets",
                     "Not seen yet",
-                    "morning-digest",
+                    "schedule",
                     none
                 ),
                 (
@@ -588,7 +561,7 @@ mod tests {
             ]
         );
         let words = page.row("41").keywords.as_deref().unwrap();
-        for word in ["needs input", "active", "deep", "garden", "#41 #43", "pots"] {
+        for word in ["needs input", "active", "deep", "#41 #43", "pots"] {
             assert!(words.contains(word), "{word}: {words}");
         }
         let words = page.row("36").keywords.as_deref().unwrap();
@@ -708,7 +681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_conversations_it_leads_to_others() {
+    async fn without_conversations_it_leads_to_the_question() {
         let bench = Bench::new("history-empty");
         let daemon = FakeDaemon::start(&bench);
         daemon.answer(|request| {
@@ -724,11 +697,7 @@ mod tests {
             (ask.title.as_str(), ask.hint.as_deref()),
             ("Ask Computer…", Some("No conversations yet"))
         );
-        window.pick("schedules", "open").await;
-        window.until(on("schedules")).await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("history"));
-        window.back().await;
-        window.until(on("history")).await;
+        assert_eq!(window.page.rows.len(), 1);
         window.pick("ask", "open").await;
         window.until(|page| page.view.id == "ask").await;
         assert_eq!(window.page.view.parent.as_deref(), Some("history"));

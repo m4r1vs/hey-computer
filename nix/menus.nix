@@ -16,7 +16,7 @@
   cfg = hc.menus;
   hasShell = options.programs ? wayland-shell;
 
-  all = ["ask" "history" "projects" "schedules" "coding"];
+  all = ["ask" "history"];
 
   copy = lib.importJSON ../assets/copy.json;
 
@@ -32,12 +32,6 @@
         accent = "tertiary";
       }
       // more;
-    list = id: icon: more:
-      page id {name = icon;} ({
-          inherit (copy.menus.${id}) placeholder;
-          busy = true;
-        }
-        // more);
   in {
     ask =
       page "ask" (
@@ -49,13 +43,10 @@
         input = "text";
         hint = copy.menus.ask.commands;
       };
-    history = list "history" "conversation" {};
-    projects = list "projects" "folder" {columns = 2;};
-    schedules = list "schedules" "clock" {
-      layout = "tiles";
-      columns = 3;
+    history = page "history" {name = "conversation";} {
+      inherit (copy.menus.history) placeholder;
+      busy = true;
     };
-    coding = list "coding" "code" {};
   };
 
   # What a caller can say to `ask`, by name: with `HEY_COMPUTER_*` it would also get
@@ -65,7 +56,6 @@
     ask = [
       "HEY_COMPUTER_REPLY_TO"
       "HEY_COMPUTER_INTERRUPT"
-      "HEY_COMPUTER_PROJECT"
       "HEY_COMPUTER_ATTACH_FILE"
       "HEY_COMPUTER_ATTACH_IMAGE"
       "HEY_COMPUTER_PROMPT_PREFIX"
@@ -84,7 +74,7 @@
       program = lib.getExe hc.package;
       # A program that a menu starts would end with the launcher's service otherwise
       scope = ["${pkgs.systemd}/bin/systemd-run" "--user" "--scope" "--quiet" "--collect" "--"];
-      inherit (cfg) poses schedules wake hyprctl tmux ya open vault;
+      inherit (cfg) poses wake hyprctl tmux ya;
     }
     // cfg.extraSettings
   );
@@ -102,9 +92,9 @@ in {
       default = isLinux && hasShell && config.programs.wayland-shell.enable;
       defaultText = literalExpression "config.programs.wayland-shell.enable, or false without that module";
       description = ''
-        Register the menus of Hey Computer (asking, conversations, projects, schedules and coding
-        sessions) in `programs.wayland-shell.menus`. Does nothing without the Home Manager module
-        of wayland-shell. Linux only.
+        Register the menus of Hey Computer (asking, and the conversations) in
+        `programs.wayland-shell.menus`. Does nothing without the Home Manager module of
+        wayland-shell. Linux only.
       '';
     };
 
@@ -120,30 +110,10 @@ in {
       example = literalExpression ''{sleepy = ./sleepy.png;}'';
       description = ''
         Pictures in the field of `ask`, drawn as they are, by the name that a caller gives in
-        `HEY_COMPUTER_POSE`. The menu itself uses `default`, `with-notebook` (about a project or a
+        `HEY_COMPUTER_POSE`. The menu itself uses `default`, `with-notebook` (about a
         file), `with-microphone` (a reply), `sending`, `sleepy` (offline) and `with-shield`
         (locked). Without a picture there is an icon.
       '';
-    };
-
-    schedules = mkOption {
-      type = types.attrsOf (types.submodule {
-        options = {
-          title = mkOption {
-            type = types.nullOr types.str;
-            default = null;
-            description = "Title instead of the one made from the name.";
-          };
-          icon = mkOption {
-            type = types.nullOr types.str;
-            default = null;
-            description = "Name of an icon of wayland-shell.";
-          };
-        };
-      });
-      default = {};
-      example = {water-plants.title = "Water the Plants";};
-      description = "How schedules are called and drawn, by their name.";
     };
 
     wake = mkOption {
@@ -163,26 +133,6 @@ in {
         else null;
       defaultText = literalExpression "that of programs.yazi, if it is enabled";
       description = "`ya` of the file manager yazi, which says what is selected in it.";
-    };
-
-    open = mkOption {
-      type = types.nullOr types.path;
-      default =
-        if isLinux
-        then lib.getExe' pkgs.xdg-utils "xdg-open"
-        else null;
-      defaultText = literalExpression ''lib.getExe' pkgs.xdg-utils "xdg-open"'';
-      description = "Opens a link, such as one to a note in Obsidian.";
-    };
-
-    vault = mkOption {
-      type = types.nullOr types.str;
-      default = hc.vault;
-      defaultText = literalExpression "config.programs.hey-computer.vault";
-      description = ''
-        The Obsidian vault that the notes of projects are opened in; its last part is the name of
-        the vault. On a host node, where `vault` is not set, this says it.
-      '';
     };
 
     extraSettings = mkOption {

@@ -1,5 +1,5 @@
-//! What conversations, projects, schedules and coding sessions have in common: a page of rows, a
-//! page of actions for each of them, and one way to load, act and say what came of it.
+//! A page of rows, a page of actions for each of them, and one way to load, act and say what came
+//! of it.
 //!
 //! - The daemon is asked in tasks, so the window always reacts. What is on the page stays when a
 //!   request fails, with the error above it.
@@ -28,7 +28,6 @@ pub enum News<T, X> {
     /// An action, with what to say if it worked.
     Acted {
         row: String,
-        action: String,
         done: Answer<String>,
     },
     Extra(X),
@@ -56,26 +55,6 @@ pub trait List: Send + Sized {
     fn act(&mut self, row: &str, action: &str) -> Next;
 
     fn extra(&mut self, _: Self::Extra) {}
-    /// Text that is no row.
-    fn typed(&mut self, _text: &str) {}
-    /// Whether there was something to leave on the page of the list itself.
-    fn leave(&mut self) -> bool {
-        false
-    }
-    /// What is wrong with an answer that has its rows.
-    fn warning(&self) -> Option<String> {
-        None
-    }
-    /// Whether the submenu stays after an action that worked.
-    fn stays(&self, _action: &str) -> bool {
-        false
-    }
-    /// Whether leaving a submenu loads the list again.
-    fn refreshes(&self) -> bool {
-        false
-    }
-    /// A submenu was opened.
-    fn opened(&mut self, _row: &str) {}
 }
 
 struct Acting {
@@ -93,8 +72,6 @@ pub struct Board<T, X> {
     /// By row.
     acting: BTreeMap<String, Acting>,
     note: Option<String>,
-    /// Whether the next list only comes because of an action, whose result counts more than a warning.
-    acted: bool,
     /// The row whose actions are shown.
     about: Option<String>,
     /// What the window has.
@@ -121,7 +98,6 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
             loading: None,
             acting: BTreeMap::new(),
             note: None,
-            acted: false,
             about: None,
             shown: None,
             begun: false,
@@ -153,14 +129,14 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
     ) {
         self.starts(row, action);
         let (tools, window, news) = (self.tools.clone(), self.window.clone(), self.news.clone());
-        let (row, action) = (row.to_string(), action.to_string());
+        let row = row.to_string();
         self.tools.spawn(async move {
             let done = job.await;
             match &done {
                 Ok(_) => tools.wake(),
                 Err(failure) => tools.fail(&window, failure).await,
             }
-            let _ = news.send(News::Acted { row, action, done });
+            let _ = news.send(News::Acted { row, done });
         });
     }
 
@@ -171,11 +147,6 @@ impl<T: Send + 'static, X: Send + 'static> Board<T, X> {
         self.acting
             .entry(row.to_string())
             .and_modify(|a| a.done = true);
-        self.fetch(job);
-    }
-
-    /// The same without a row that waits for it.
-    pub fn fetch(&self, job: impl Future<Output = X> + Send + 'static) {
         let news = self.news.clone();
         tokio::spawn(async move {
             let _ = news.send(News::Extra(job.await));
@@ -254,7 +225,7 @@ fn draw<L: List>(menu: &mut L, select: Option<String>) {
 }
 
 /// Loads the list, for the first time or again.
-pub fn load<L: List>(menu: &mut L) {
+fn load<L: List>(menu: &mut L) {
     let job = menu.load();
     menu.board().load(job);
 }
@@ -266,11 +237,10 @@ fn news<L: List>(menu: &mut L, news: News<L::Found, L::Extra>) {
             board.loading = None;
             board.acting.retain(|_, acting| !acting.done);
             let note = board.note.take();
-            let acted = std::mem::take(&mut board.acted);
             let failure = match answer {
                 Ok(found) => {
                     menu.take(found);
-                    menu.warning().filter(|_| !acted)
+                    None
                 }
                 Err(failure) => Some(failure.to_string()),
             };
@@ -282,18 +252,16 @@ fn news<L: List>(menu: &mut L, news: News<L::Found, L::Extra>) {
                 .into_iter()
                 .for_each(|failure| window.error(failure));
         }
-        News::Acted { row, action, done } => {
-            menu.board().acted = true;
+        News::Acted { row, done } => {
             match done {
                 Ok(note) => {
-                    let stays = menu.stays(&action);
                     let board = menu.board();
                     board.note = Some(note).filter(|note| !note.is_empty());
                     board
                         .acting
                         .entry(row.clone())
                         .and_modify(|a| a.done = true);
-                    let leaves = !stays && board.about.as_ref() == Some(&row);
+                    let leaves = board.about.as_ref() == Some(&row);
                     if leaves {
                         board.about = None;
                     }
@@ -332,16 +300,15 @@ fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
         Some(about) => (about, pick.id),
         None => (pick.id, pick.action),
     };
-    if row.is_empty() {
-        menu.typed(&pick.query);
-        draw(menu, None);
-        return Next::Stay;
-    }
-    if menu.board().acting.contains_key(&row) {
+    if row.is_empty() || menu.board().acting.contains_key(&row) {
         return Next::Stay;
     }
     if action == "more" {
-        return more(menu, &row);
+        if menu.submenu(&row).is_some() {
+            menu.board().about = Some(row);
+            draw(menu, None);
+        }
+        return Next::Stay;
     }
     let next = menu.act(&row, &action);
     if let Next::Stay = next {
@@ -350,28 +317,13 @@ fn pick<L: List>(menu: &mut L, pick: Pick) -> Next {
     next
 }
 
-/// Opens the submenu of a row.
-pub fn more<L: List>(menu: &mut L, row: &str) -> Next {
-    if menu.submenu(row).is_some() {
-        menu.board().about = Some(row.to_string());
-        menu.opened(row);
-        draw(menu, None);
-    }
-    Next::Stay
-}
-
 fn back<L: List>(menu: &mut L) -> Next {
     if let Some(row) = menu.board().about.take() {
         draw(menu, Some(row));
-        if menu.refreshes() {
-            load(menu);
-        }
-    } else if menu.leave() {
-        draw(menu, None);
+        Next::Stay
     } else {
-        return Next::Back;
+        Next::Back
     }
-    Next::Stay
 }
 
 /// A menu from its first page to its end.

@@ -166,7 +166,6 @@ struct Offer {
 struct Subject {
     reply_to: Option<u64>,
     interrupt: bool,
-    project: Option<String>,
     files: Vec<PathBuf>,
     images: Vec<PathBuf>,
     /// The whole placeholder.
@@ -189,7 +188,6 @@ impl From<About> for Subject {
         Self {
             reply_to: about.reply_to,
             interrupt: about.interrupt,
-            project: about.project,
             context: about.context,
             ..Self::default()
         }
@@ -218,7 +216,6 @@ impl Subject {
         let (files, images) = (files.unwrap_or_default(), images.unwrap_or_default());
         let mut subject = Self {
             interrupt: tools.variable("INTERRUPT") == Some("1"),
-            project: line("PROJECT"),
             placeholder: line("PROMPT_PREFIX"),
             context: line("CONTEXT"),
             pose: line("POSE"),
@@ -297,7 +294,6 @@ fn paths(list: &str) -> Vec<PathBuf> {
 enum Typed {
     Speak,
     Distill,
-    Memory,
     Question(Typing),
 }
 
@@ -315,7 +311,6 @@ fn read(typed: &str) -> Typed {
     match text {
         "/speak" | "/tts" => return Typed::Speak,
         "/distill" => return Typed::Distill,
-        "/memory" | "/mem" => return Typed::Memory,
         _ => {}
     }
     let mut typing = Typing::default();
@@ -460,12 +455,10 @@ impl Page {
             Some(Ok(_)) if down => copy.fail.agent_down.clone(),
             _ => String::new(),
         };
-        let project = self.subject.project.as_ref();
         let speaks = matches!(&self.status, Some(Ok(status)) if status.speak);
         let context = join([
             trouble,
             self.subject.context.clone().unwrap_or_default(),
-            project.map_or(String::new(), |slug| fill(&ask.project, "slug", slug)),
             match &self.status {
                 Some(Ok(status)) => copy.list.waiting(status.needs_attention_count),
                 _ => String::new(),
@@ -499,7 +492,7 @@ impl Page {
             (_, Some(pose), _) => pose,
             (_, None, Some(_)) if subject.interrupt => "sending",
             (_, None, Some(_)) => "with-microphone",
-            _ if subject.project.is_some() || self.attachments() > 0 => "with-notebook",
+            _ if self.attachments() > 0 => "with-notebook",
             _ => "default",
         };
         let poses = &self.tools.settings.poses;
@@ -566,7 +559,6 @@ impl Page {
                 return None;
             }
             Typed::Distill => return self.open(&["distill"], true),
-            Typed::Memory => return self.open(&["view", "--memory"], false),
             Typed::Question(typing) => typing,
         };
         if typing.text.is_empty() {
@@ -645,7 +637,6 @@ impl Page {
             text: typing.text,
             profile: typing.profile.map(str::to_string),
             source: InputSource::Typed,
-            project: self.subject.project.clone(),
             reply_to,
             files,
             images,
@@ -765,7 +756,6 @@ mod tests {
         profile: Option<String>,
         reply_to: Option<u64>,
         interrupt: bool,
-        project: Option<String>,
         attached: Vec<PathBuf>,
     }
 
@@ -777,7 +767,7 @@ mod tests {
                 profile,
                 reply_to,
                 interrupt,
-                project,
+                project: None,
                 attachments,
                 wait,
                 automated,
@@ -792,7 +782,6 @@ mod tests {
                     profile,
                     reply_to,
                     interrupt,
-                    project,
                     attached,
                 }
             }
@@ -865,8 +854,6 @@ mod tests {
             ("/speak", Typed::Speak),
             (" /tts ", Typed::Speak),
             ("/distill", Typed::Distill),
-            ("/memory", Typed::Memory),
-            ("/mem", Typed::Memory),
         ] {
             assert_eq!(read(typed), wanted, "{typed}");
         }
@@ -1068,7 +1055,6 @@ mod tests {
         const NONE: (&str, &str) = ("", "");
         let reply = ("HEY_COMPUTER_REPLY_TO", "41");
         let nudge = ("HEY_COMPUTER_INTERRUPT", "1");
-        let project = ("HEY_COMPUTER_PROJECT", "garden");
         let headphones = ("HEY_COMPUTER_POSE", "with-headphones");
         let cases: Vec<(&str, Variables, &str, &str, &str, Asked)> = vec![
             (
@@ -1120,29 +1106,25 @@ mod tests {
             // Without a conversation there is nothing to interrupt
             (
                 "",
-                [nudge, project, NONE, NONE],
+                [nudge, NONE, NONE, NONE],
                 "Ask Computer…",
-                "with-notebook",
-                "Project: garden",
-                Asked {
-                    project: Some("garden".into()),
-                    ..question("x")
-                },
+                "default",
+                "/new",
+                question("x"),
             ),
             (
                 "",
                 [
                     ("HEY_COMPUTER_PROMPT_PREFIX", "Details for #41…"),
                     reply,
-                    project,
+                    NONE,
                     ("HEY_COMPUTER_CONTEXT", "Plan the\ngarden"),
                 ],
                 "Details for #41…",
                 "with-microphone",
-                "Plan the garden · Project: garden",
+                "Plan the garden · ",
                 Asked {
                     reply_to: Some(41),
-                    project: Some("garden".into()),
                     ..question("x")
                 },
             ),
@@ -1563,7 +1545,6 @@ mod tests {
             ("/speak", "speak toggle", 1),
             ("/tts ", "speak toggle", 2),
             ("/distill", "distill", 3),
-            ("/memory", "view --memory", 3),
         ] {
             // Also in a reply
             let tools = bench.tools_with(&daemon, bench.settings(), vec!["41".into()], []);
@@ -1590,7 +1571,7 @@ mod tests {
         let tools = bench.tools_with(&daemon, settings, vec![], []);
         let mut window = bench.open(Opened::Ask(None), &tools);
         window.until(|page| !page.view.id.is_empty()).await;
-        window.submit("/memory").await;
+        window.submit("/distill").await;
         let said = window.error().await;
         assert!(
             said.starts_with("Hey Computer could not be opened: "),
@@ -1726,7 +1707,6 @@ mod tests {
                 reply_to: Some(41),
                 interrupt: true,
                 context: Some("Plan the garden".to_string()),
-                ..About::default()
             };
             let first = run_in(
                 &tools,
