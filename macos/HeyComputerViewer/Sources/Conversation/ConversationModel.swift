@@ -25,9 +25,8 @@ public final class ConversationModel {
         /// Sends `remarkable_result` with this id.
         public var sendToRemarkable: (_ url: URL, _ title: String, _ request: String) -> Void = { _, _, _ in }
         public var open: (URL) -> Void = { _ in }
-        public var openProject: (String) -> Void = { _ in }
-        /// By its name.
-        public var openSchedule: (String) -> Void = { _ in }
+        /// Nudge Computer with a message that waits, or take it back.
+        public var queue: (QueueAction, InboxMessage) -> Void = { _, _ in }
         /// Put text into the composer.
         public var compose: (_ text: String) -> Void = { _ in }
 
@@ -43,6 +42,15 @@ public final class ConversationModel {
     public var onAwaitingAnswer: (Bool) -> Void = { _ in }
     private var isAwaitingAnswer = false {
         didSet { if isAwaitingAnswer != oldValue { onAwaitingAnswer(isAwaitingAnswer) } }
+    }
+
+    /// What Computer waits for, and the conversation that an answer goes to.
+    public var openQuestion: (conversation: UInt64, question: PendingQuestion)? {
+        for case .turn(let turn) in state.items.reversed() {
+            guard let question = turn.turn.pendingQuestion, let conversation = Self.conversation(of: turn) else { continue }
+            return (conversation, question)
+        }
+        return nil
     }
 
     /// A message is on its way, which nothing of the state says yet.
@@ -119,25 +127,21 @@ public final class ConversationModel {
 
     private let reducer: ConversationReducer
     private let copy: SharedCopy
-    /// Of several models, only one knows a block or a link by it.
-    private let name: String
     private var reader = ConversationPage.Reader()
     private let parts = ConversationPage.PartCache()
     private var need: ConversationNeed?
     private var needed: Task<Void, Never>?
     private var updating: Task<Void, Never>?
 
-    public init(assets: MarkdownAssets, look: PageLook, cards: CardContext, copy: SharedCopy, name: String = "") {
+    public init(assets: MarkdownAssets, look: PageLook, cards: CardContext, copy: SharedCopy) {
         self.copy = copy
-        self.name = name
         self.cards = cards
         reducer = ConversationReducer(copy: copy)
         view = ConversationView(assets: assets, look: look, cards: cards, copy: copy)
         view.actions.toggleSteps = { [weak self] in self?.toggleSteps($0) }
         view.actions.answer = { [weak self] in await self?.answer($0, $1) }
         view.actions.copyAnswer = { [weak self] in self?.copyAnswer($0) }
-        view.actions.openProject = { [weak self] in self?.commands.openProject($0) }
-        view.actions.openSchedule = { [weak self] in self?.commands.openSchedule($0) }
+        view.actions.queue = { [weak self] in self?.commands.queue($0, $1) }
         view.actions.part = { [weak self] in self?.perform($1, turn: $0) }
         cards.apply = { [weak self] in self?.apply($0) }
         show()
@@ -235,10 +239,11 @@ public final class ConversationModel {
         ), place: place, hasSent: hasSent)
     }
 
-    public func setLook(_ look: PageLook, accent: Color) {
+    public func setLook(_ look: PageLook, accent: Color, needsYou: Color) {
         view.pool.look = look
-        guard cards.accent != accent else { return }
+        guard cards.accent != accent || view.needsYou != needsYou else { return }
         cards.accent = accent
+        view.needsYou = needsYou
         view.accentChanged()
     }
 
@@ -262,8 +267,8 @@ public final class ConversationModel {
     }
 
     private func answer(_ key: Int, _ text: String) async -> String? {
-        guard let turn = turn(key), let conversation = turn.stream?.conversation.id ?? turn.turn.conversationId ?? turn.turn.turnId else {
-            return copy.turn.failed
+        guard let turn = turn(key), let conversation = Self.conversation(of: turn) else {
+            return copy.composer.answerNotSent
         }
         do {
             try await commands.answer(conversation, text)
@@ -273,11 +278,15 @@ public final class ConversationModel {
         }
     }
 
+    private static func conversation(of turn: ConversationTurn) -> UInt64? {
+        turn.stream?.conversation.id ?? turn.turn.conversationId ?? turn.turn.turnId
+    }
+
     private func perform(_ action: PartAction, turn key: Int) {
         guard let turn = turn(key) else { return }
         switch action {
         case .copy(let code): commands.copy(code.source)
-        case .run(let code): commands.run(code, turn.turn.turnId, "\(name)\(key)/\(code.number)")
+        case .run(let code): commands.run(code, turn.turn.turnId, "\(key)/\(code.number)")
         case .askAboutOutput(let code):
             guard case .finished(let result) = reader.parts[key]?.runs[code.number] else { return }
             commands.compose(Self.about(code, result))
@@ -287,7 +296,7 @@ public final class ConversationModel {
         case .sendToRemarkable(let url, let title):
             reader.parts[key, default: PartState()].remarkable[url.absoluteString] = .sending
             show()
-            commands.sendToRemarkable(url, title, "\(name)\(key)/\(url.absoluteString)")
+            commands.sendToRemarkable(url, title, "\(key)/\(url.absoluteString)")
         case .footnote(let label): showFootnote(label, of: turn)
         case .open(let url): commands.open(url)
         case .details(let number, let isOpen):
@@ -305,8 +314,7 @@ public final class ConversationModel {
 
     /// `3/7` is code block 7 of the turn with key 3.
     private func split(_ id: String?) -> (key: Int, rest: String)? {
-        guard let id, id.hasPrefix(name), let slash = id.firstIndex(of: "/"),
-              let key = Int(id[..<slash].dropFirst(name.count))
+        guard let id, let slash = id.firstIndex(of: "/"), let key = Int(id[..<slash])
         else { return nil }
         return (key, String(id[id.index(after: slash)...]))
     }

@@ -43,10 +43,8 @@ enum DisplayFont {
 extension Font {
     init(_ font: NSFont) { self.init(font as CTFont) }
 
-    /// For the title of a page, as large as `largeTitle`.
-    public static func pageTitle(_ title: String) -> Font {
-        Font(DisplayFont.font(for: title, NSFont.preferredFont(forTextStyle: .largeTitle).pointSize, .bold))
-    }
+    /// For what Computer asks, in the letters of its answers.
+    public static func question(_ text: String) -> Font { Font(DisplayFont.font(for: text, 22, .bold)) }
 }
 
 /// Gives a line of text the height that its ink has, whatever its font asks for.

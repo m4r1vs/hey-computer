@@ -14,7 +14,7 @@ struct ConversationBlock: Equatable {
     enum Part: Hashable {
         case prompt, steps, question, banners, queue, footer, notice
         /// Above the first turn.
-        case empty, project, document
+        case document
         /// By the id of the segment.
         case segment(String)
 
@@ -31,11 +31,10 @@ struct ConversationBlock: Equatable {
         case card(WidgetSpec, ConversationTurn)
         case question(PendingQuestion)
         case banners(ViewerTurn)
-        case queue([InboxMessage])
+        /// `canNudge`: not while a question is open, which the daemon would take the message as an answer to.
+        case queue([InboxMessage], canNudge: Bool)
         case footer(ViewerTurn, showsInfo: Bool)
         case notice(ConversationNotice)
-        case empty(title: String)
-        case project(String)
         case document(ConversationDocument)
     }
 
@@ -57,10 +56,10 @@ struct ConversationBlock: Equatable {
         case .card(let widget, _): [widget.title, widget.view.map(Self.words) ?? ""].joined(separator: "\n")
         case .question(let question): question.question
         case .banners(let turn): turn.errorMessage ?? ""
-        case .queue(let messages): messages.map(\.text).joined(separator: "\n")
+        case .queue(let messages, _): messages.map(\.text).joined(separator: "\n")
         case .notice(let notice): notice.message
         case .document(let document): [document.title, document.path].joined(separator: "\n")
-        case .footer, .empty, .project: ""
+        case .footer: ""
         }
     }
 
@@ -147,16 +146,12 @@ struct ConversationPage {
         isAnswering = isSending || state.items.contains { item in
             if case .turn(let turn) = item { turn.stream != nil } else { false }
         }
+        let canNudge = !state.isAwaitingAnswer
         func addHead(_ part: ConversationBlock.Part, _ content: ConversationBlock.Content, gap: CGFloat = 0) {
             blocks.append(.init(id: .init(item: Self.head, part: part), content: content, gap: gap, isLive: false))
         }
         if let document = state.document {
             addHead(.document, .document(document))
-        } else if state.items.isEmpty {
-            // What was just sent comes in a moment.
-            if !isSending { addHead(.empty, .empty(title: state.thread?.title ?? ""), gap: 72) }
-        } else if let slug = state.thread?.projectSlug, !slug.isEmpty {
-            addHead(.project, .project(slug))
         }
         let isBelowHead = !blocks.isEmpty
         for item in state.items {
@@ -166,7 +161,8 @@ struct ConversationPage {
                 blocks.append(.init(id: .init(item: notice.key, part: .notice), content: .notice(notice), gap: 0, isLive: false))
             case .turn(let turn):
                 blocks += Self.blocks(
-                    of: turn, isDocument: state.document != nil, reader: reader, label: labels(turn), answer: cache.answer(of: turn)
+                    of: turn, isDocument: state.document != nil, reader: reader, label: labels(turn), canNudge: canNudge,
+                    answer: cache.answer(of: turn)
                 )
             }
             if first < blocks.count {
@@ -191,7 +187,7 @@ struct ConversationPage {
     }
 
     private static func blocks(
-        of turn: ConversationTurn, isDocument: Bool, reader: Reader, label: String?, answer: PartCache.Answer
+        of turn: ConversationTurn, isDocument: Bool, reader: Reader, label: String?, canNudge: Bool, answer: PartCache.Answer
     ) -> [ConversationBlock] {
         let isLive = turn.stream != nil
         // What the small parts show of a turn is not its answer, which changes with
@@ -210,7 +206,9 @@ struct ConversationPage {
 
         if !about.hidePrompt, !about.prompt.isEmpty { add(.prompt, .prompt(about)) }
         let notes = turn.turn.statusNotes
-        let steps = ConversationBlock.Content.steps(notes, label: isLive && reader.showsWork ? label : nil, isOpen: reader.steps[turn.key] ?? false)
+        // The card of a question says itself what the turn waits for.
+        let saysWork = isLive && reader.showsWork && turn.turn.pendingQuestion == nil
+        let steps = ConversationBlock.Content.steps(notes, label: saysWork ? label : nil, isOpen: reader.steps[turn.key] ?? false)
         // Without that line, they come with the answer.
         if !notes.isEmpty, reader.showsWork || !isLive || !answer.segments.isEmpty { add(.steps, steps) }
         for (index, segment) in answer.segments.enumerated() {
@@ -227,10 +225,10 @@ struct ConversationPage {
             }
         }
         // Without steps, the line goes at the end. Above the answer, it would take the answer along.
-        if isLive, notes.isEmpty, reader.showsWork { add(.steps, steps) }
+        if saysWork, notes.isEmpty { add(.steps, steps) }
         if let question = turn.turn.pendingQuestion { add(.question, .question(question)) }
         if !TurnBanners.isEmpty(about) { add(.banners, .banners(about)) }
-        if !turn.queued.isEmpty { add(.queue, .queue(turn.queued)) }
+        if !turn.queued.isEmpty { add(.queue, .queue(turn.queued, canNudge: canNudge)) }
         if !isLive, !isDocument { add(.footer, .footer(about, showsInfo: reader.showsInfo)) }
         return blocks
     }

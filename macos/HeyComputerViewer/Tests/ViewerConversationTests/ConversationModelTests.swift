@@ -150,10 +150,18 @@ final class ConversationModelTests: XCTestCase {
         stage.load(Made.thread(1))
         start(2, stream: 3)
         model.receive("stream_question", ["turnId": 2, "question": ["question": "Tea?", "kind": "choice", "options": ["Yes", "No"]]], stream: 3)
-        XCTAssertEqual(parts.suffix(3), [.prompt, .steps, .question])
+        XCTAssertEqual(parts.suffix(2), [.prompt, .question])
         model.receive("stream_question_cleared", ["turnId": 2, "answer": "Yes"], stream: 3)
         model.receive("stream_inbox_queued", ["conversationId": 1, "message": ["text": "And then?", "from": "user"]], stream: 3)
         XCTAssertEqual(parts.last, .queue)
+        func canNudge() -> [Bool] {
+            stage.view.blocks.compactMap { if case .queue(_, let canNudge) = $0.content { canNudge } else { nil } }
+        }
+        XCTAssertEqual(canNudge(), [true])
+        model.receive("stream_question", ["turnId": 2, "question": ["question": "Milk?", "kind": "yes_no"]], stream: 3)
+        XCTAssertEqual(canNudge(), [false], "it would be taken as the answer")
+        model.receive("stream_question_cleared", ["turnId": 2, "answer": "No"], stream: 3)
+        XCTAssertEqual(canNudge(), [true])
         model.receive("stream_error", ["turnId": 2, "message": "The kettle is broken."], stream: 3)
         XCTAssertTrue(parts.contains(.banners))
         XCTAssertFalse(model.state.items.contains { $0.isLive })

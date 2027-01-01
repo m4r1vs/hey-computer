@@ -1,7 +1,9 @@
 import SwiftUI
 import ViewerCards
+import ViewerShared
 
 public struct ShortcutsSheetView: View {
+    public let copy: SharedCopy
     public let accentColor: Color
     public let onClose: () -> Void
 
@@ -9,9 +11,11 @@ public struct ShortcutsSheetView: View {
     @State private var filterQuery: String = ""
 
     public init(
+        copy: SharedCopy,
         accentColor: Color,
         onClose: @escaping () -> Void
     ) {
+        self.copy = copy
         self.accentColor = accentColor
         self.onClose = onClose
     }
@@ -39,11 +43,8 @@ public struct ShortcutsSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Keyboard Shortcuts")
+                    Text(copy.action.shortcuts)
                         .font(.system(size: 16, weight: .semibold))
-                    Text("Vim Normal mode, sidebar navigation, and macOS commands")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()
@@ -83,7 +84,7 @@ public struct ShortcutsSheetView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Close (Esc or ?)")
+                .help("\(copy.action.close) (Esc)")
             }
 
             // 5-Step Escape Precedence Summary
@@ -150,7 +151,7 @@ public struct ShortcutsSheetView: View {
 
                 Spacer()
 
-                Button("Done") {
+                Button(copy.action.done) {
                     onClose()
                 }
                 .buttonStyle(.borderedProminent)

@@ -196,9 +196,9 @@ final class Gallery: XCTestCase {
                 TurnPrompt(turn: turn(), copy: copy)
                 TurnSteps(notes: notes, label: nil, isOpen: true, toggle: {}, copy: copy)
                 answer
-                TurnFooter(turn: turn(), showsInfo: true, copyAnswer: {}, openProject: { _ in }, openSchedule: { _ in }, copy: copy)
+                TurnFooter(turn: turn(), showsInfo: true, copyAnswer: {}, copy: copy)
                 TurnSteps(notes: notes, label: nil, isOpen: false, toggle: {}, copy: copy)
-                TurnFooter(turn: turn(), showsInfo: false, copyAnswer: {}, openProject: nil, openSchedule: nil, copy: copy)
+                TurnFooter(turn: turn(), showsInfo: false, copyAnswer: {}, copy: copy)
             }
         }
         try await draw("turn-live") {
@@ -223,7 +223,6 @@ final class Gallery: XCTestCase {
                 TurnBanners(turn: turn(denied: ["rm -r build", "git push"]), copy: copy)
                 TurnBanners(turn: turn("cancelled"), copy: copy)
                 TurnNotice(notice: ConversationNotice(key: 1, cancelled: false, message: "The queue is full."), copy: copy)
-                ConversationEmpty(title: "", subtitle: "", copy: copy).padding(.top, 40)
             }
         }
     }

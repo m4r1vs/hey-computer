@@ -180,187 +180,6 @@ final class BridgeModelsTests: XCTestCase {
         XCTAssertEqual(feed.items[0].projectSlug, "hey-computer")
     }
 
-    func testDecodesViewerProjectDetailWithMixedRustSerdeCasing() throws {
-        // Matches real Rust output: ViewerProjectDetail is camelCase while nested
-        // ProjectSummary, ProjectSubpage, AgentProjectConfig, MemorySnapshot, and
-        // CodingSessionRecord serialize in snake_case.
-        let json = #"""
-        {
-          "summary": {
-            "slug": "liquid-glass",
-            "title": "Liquid Glass Viewer",
-            "status": "active",
-            "pinned": true,
-            "work": false,
-            "hub_path": "/vault/Projects/liquid-glass/README.md",
-            "hub_rel_path": "Projects/liquid-glass/README.md",
-            "project_dir": "/vault/Projects/liquid-glass",
-            "project_dir_rel": "Projects/liquid-glass",
-            "linear_project": ["HC-Mac"],
-            "linear_issues": ["HC-101"],
-            "repos": ["hey-computer"],
-            "paths": ["~/Projects/hey-computer"],
-            "expanded_paths": ["/Users/demo/Projects/hey-computer"],
-            "tags": ["macos", "swiftui"],
-            "aliases": ["mac-viewer"],
-            "fingerprint": [12345, 67890],
-            "mtime_ms": 1700000100000
-          },
-          "hubHtml": "<h1>Liquid Glass Viewer</h1>",
-          "subpages": [
-            {
-              "name": "Architecture.md",
-              "title": "Architecture",
-              "rel_path": "Projects/liquid-glass/Architecture.md",
-              "path": "/vault/Projects/liquid-glass/Architecture.md",
-              "mtime_ms": 1700000100000,
-              "bytes": 4096
-            }
-          ],
-          "agent": {
-            "schema_version": 1,
-            "preferred_cli": "codex",
-            "routing_tags": ["swift", "macos"],
-            "workflow_instructions": "Run swift test after edits.",
-            "default_cwd": "/Users/demo/Projects/hey-computer",
-            "memory_max_chars": 8000
-          },
-          "memory": {
-            "read_only": [],
-            "target_file": "/state/projects/liquid-glass/memory.md",
-            "target_content": "Zero external SPM dependencies.",
-            "target_used_chars": 30,
-            "target_max_chars": 8000,
-            "combined_used_chars": 30,
-            "max_chars": 8000
-          },
-          "docs": ["spec.md"],
-          "threads": [],
-          "codingSessions": [
-            {
-              "id": "cs-1",
-              "cli": "claude",
-              "conv_id": "conv-abc",
-              "project_slug": "liquid-glass",
-              "cwd": "/Users/demo/Projects/hey-computer",
-              "title": "Build Swift Package",
-              "model": "sonnet",
-              "owner": "agent",
-              "status": "running",
-              "tmux_pane": "%4",
-              "tmux_window": "@2",
-              "handback_requested": false,
-              "created_at_ms": 1700000000000,
-              "updated_at_ms": 1700000050000,
-              "last_summary": "Scaffolding Package.swift",
-              "parent_turn_id": 42,
-              "target_host": "local"
-            }
-          ]
-        }
-        """#
-
-        let detail = try JSONDecoder().decode(ViewerProjectDetail.self, from: Data(json.utf8))
-        XCTAssertEqual(detail.id, "liquid-glass")
-        XCTAssertTrue(detail.summary.pinned)
-        XCTAssertEqual(detail.summary.fingerprint, [12345, 67890])
-        XCTAssertEqual(detail.subpages.first?.relPath, "Projects/liquid-glass/Architecture.md")
-        XCTAssertEqual(detail.agent.preferredCli, "codex")
-        XCTAssertEqual(detail.memory.targetContent, "Zero external SPM dependencies.")
-        XCTAssertEqual(detail.codingSessions.count, 1)
-        XCTAssertEqual(detail.codingSessions[0].tmuxPane, "%4")
-        XCTAssertEqual(detail.codingSessions[0].parentTurnId, 42)
-    }
-
-    func testDecodesMemorySnapshotBothCamelCaseAndSnakeCase() throws {
-        // CamelCase format from `viewer_core::memory_snapshot_payload`
-        let camelJSON = #"""
-        {
-          "targetFile": "/state/memory.md",
-          "targetContent": "Prefers concise answers.",
-          "targetUsedChars": 24,
-          "targetMaxChars": 12000,
-          "combinedUsedChars": 124,
-          "maxChars": 12100,
-          "readOnly": [
-            { "path": "/etc/profile-memory.md", "content": "Base profile", "chars": 100 }
-          ]
-        }
-        """#
-        let camel = try JSONDecoder().decode(MemorySnapshot.self, from: Data(camelJSON.utf8))
-        XCTAssertEqual(camel.targetFile, "/state/memory.md")
-        XCTAssertEqual(camel.targetUsedChars, 24)
-        XCTAssertEqual(camel.readOnly.count, 1)
-        XCTAssertEqual(camel.readOnly[0].chars, 100)
-
-        // Snake_case format from `src/memory.rs::MemorySnapshot`
-        let snakeJSON = #"""
-        {
-          "read_only": [],
-          "target_file": "/state/memory.md",
-          "target_content": "Snake case works too.",
-          "target_used_chars": 21,
-          "target_max_chars": 10000,
-          "combined_used_chars": 21,
-          "max_chars": 10000
-        }
-        """#
-        let snake = try JSONDecoder().decode(MemorySnapshot.self, from: Data(snakeJSON.utf8))
-        XCTAssertEqual(snake.targetContent, "Snake case works too.")
-        XCTAssertEqual(snake.maxChars, 10000)
-    }
-
-    func testDecodesViewerScheduleDetail() throws {
-        let json = #"""
-        {
-          "summary": {
-            "id": 3,
-            "name": "morning-brief",
-            "title": "Morning Brief",
-            "enabled": true,
-            "managed": true,
-            "running": false,
-            "status": "scheduled",
-            "mode": "agent",
-            "scheduleSpec": "daily 07:30",
-            "humanSchedule": "Every day at 07:30",
-            "profile": "deep",
-            "runCount": 14,
-            "consecutiveFailures": 0,
-            "nextRunLocal": "Tomorrow 07:30",
-            "lastRunLocal": "Today 07:30",
-            "lastStatus": "completed",
-            "latestTurnId": 42
-          },
-          "prompt": "Generate morning brief",
-          "script": "",
-          "noAgent": false,
-          "suppressToken": "NO_NEWS",
-          "failureDeliver": "notify",
-          "maxRuns": 100,
-          "recentRuns": [
-            {
-              "turnId": 42,
-              "status": "completed",
-              "createdAt": "2026-12-21 07:30",
-              "durationMs": 3100,
-              "headline": "3 meetings, 2 tasks due",
-              "widgetCount": 1
-            }
-          ],
-          "latestTurn": null
-        }
-        """#
-
-        let detail = try JSONDecoder().decode(ViewerScheduleDetail.self, from: Data(json.utf8))
-        XCTAssertEqual(detail.id, 3)
-        XCTAssertEqual(detail.summary.name, "morning-brief")
-        XCTAssertEqual(detail.summary.runCount, 14)
-        XCTAssertEqual(detail.suppressToken, "NO_NEWS")
-        XCTAssertEqual(detail.recentRuns.count, 1)
-        XCTAssertEqual(detail.recentRuns[0].headline, "3 meetings, 2 tasks due")
-    }
-
     func testBridgeEnvelopeAndIncomingLines() throws {
         let req = BridgeRequestEnvelope.command(
             id: 7,
@@ -373,7 +192,7 @@ final class BridgeModelsTests: XCTestCase {
         XCTAssertEqual(decoded.cmd["type"]?.stringValue, "history")
         XCTAssertEqual(decoded.cmd["limit"]?.intValue, 50)
 
-        let replyJSON = #"{"id":7,"ok":true,"data":{"daemonConnected":true,"codingSessionsCount":2},"error":null}"#
+        let replyJSON = #"{"id":7,"ok":true,"data":{"daemonConnected":true,"handled":2},"error":null}"#
         let replyLine = try JSONDecoder().decode(BridgeIncomingLine.self, from: Data(replyJSON.utf8))
         guard case .reply(let reply) = replyLine else {
             return XCTFail("Expected .reply")
@@ -382,7 +201,7 @@ final class BridgeModelsTests: XCTestCase {
         XCTAssertTrue(reply.ok)
         let status = try XCTUnwrap(reply.data).decode(BridgeStatus.self)
         XCTAssertTrue(status.daemonConnected)
-        XCTAssertEqual(status.codingSessionsCount, 2)
+        XCTAssertEqual(status.handled, 2)
 
         let eventJSON = #"{"event":"stream_chunk","stream_id":"s-42","data":{"delta":"Hello","html":"<p>Hello</p>"}}"#
         let eventLine = try JSONDecoder().decode(BridgeIncomingLine.self, from: Data(eventJSON.utf8))
@@ -449,7 +268,6 @@ final class BridgeModelsTests: XCTestCase {
           ],
           "queuedThreads": 2,
           "needsAttentionCount": 1,
-          "runningSchedules": [3, 8],
           "mcpOauthWarnings": ["linear: token expires soon"],
           "speaking": false,
           "handled": 19
@@ -462,7 +280,6 @@ final class BridgeModelsTests: XCTestCase {
         XCTAssertEqual(status.activeThreads[0].elapsedSecs, 12)
         XCTAssertEqual(status.queuedThreads, 2)
         XCTAssertEqual(status.pendingQuestionsCount, 1)
-        XCTAssertEqual(status.runningScheduleIds, [3, 8])
         XCTAssertEqual(status.mcpOauthWarnings, ["linear: token expires soon"])
         XCTAssertEqual(status.handled, 19)
 

@@ -41,7 +41,7 @@ public enum ViewerShortcutRegistry {
     public static let escapePrecedenceSteps: [String] = [
         "Blur active text input (composer, search field, or in-page editable control)",
         "Close active modal overlay or sheet (Shortcuts, Export, Snippet Confirmation)",
-        "Close the sidebar",
+        "Close the list of conversations",
         "Close the floating Find bar",
         "Hide the Hey Computer window",
     ]
@@ -54,7 +54,7 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "escape-chain",
                     keys: ["Esc"],
-                    description: "Blur input → Close overlay/sheet → Close sidebar → Close find bar → Hide window (never cancels an active stream)"
+                    description: "Blur input → Close overlay/sheet → Close the list → Close find bar → Hide window (never cancels an active stream)"
                 ),
             ]
         ),
@@ -120,18 +120,12 @@ public enum ViewerShortcutRegistry {
                 ViewerShortcutItem(
                     id: "search-find",
                     keys: ["/", "⌘F", "Ctrl+f"],
-                    description: "Find in page (or focus sidebar search when sidebar is open)"
+                    description: "Find in page, or search the conversations while their list is open"
                 ),
                 ViewerShortcutItem(
                     id: "search-next-prev",
                     keys: ["n", "N"],
                     description: "Jump to next / previous find match"
-                ),
-                ViewerShortcutItem(
-                    id: "search-recall",
-                    keys: ["⌘K"],
-                    description: "Open sidebar and focus conversation search",
-                    platforms: "macOS"
                 ),
             ]
         ),
@@ -143,12 +137,6 @@ public enum ViewerShortcutRegistry {
                     id: "action-focus-composer",
                     keys: ["i", "c", "⌘L"],
                     description: "Focus the bottom prompt composer"
-                ),
-                ViewerShortcutItem(
-                    id: "action-new-thread",
-                    keys: ["⌘N"],
-                    description: "Start a new conversation",
-                    platforms: "macOS"
                 ),
                 ViewerShortcutItem(
                     id: "action-copy-md",
@@ -204,55 +192,46 @@ public enum ViewerShortcutRegistry {
             ]
         ),
         ViewerShortcutSection(
-            id: "sidebar",
-            title: "Sidebar Navigation",
+            id: "conversations",
+            title: "Conversations",
             items: [
                 ViewerShortcutItem(
-                    id: "sidebar-history",
-                    keys: ["h"],
-                    description: "Toggle Conversations sidebar"
+                    id: "list-switch",
+                    keys: ["h", "⌘K"],
+                    description: "Switch to another conversation"
                 ),
                 ViewerShortcutItem(
-                    id: "sidebar-projects",
-                    keys: ["p"],
-                    description: "Open Projects tab in sidebar"
-                ),
-                ViewerShortcutItem(
-                    id: "sidebar-schedules",
-                    keys: ["s"],
-                    description: "Open Schedules tab in sidebar"
-                ),
-                ViewerShortcutItem(
-                    id: "sidebar-memory",
-                    keys: ["m", "M"],
-                    description: "Open Memory editor"
-                ),
-                ViewerShortcutItem(
-                    id: "sidebar-tabs-cmd",
-                    keys: ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5"],
-                    description: "Switch sidebar tab: Conversations / Projects / Schedules / Memory / Coding",
+                    id: "list-all",
+                    keys: ["⌘["],
+                    description: "Show all conversations",
                     platforms: "macOS"
                 ),
                 ViewerShortcutItem(
-                    id: "sidebar-move",
-                    keys: ["j", "k", "↓", "↑", "Ctrl+n", "Ctrl+p"],
-                    description: "Move sidebar selection down / up"
+                    id: "list-move",
+                    keys: ["↓", "↑", "Ctrl+n", "Ctrl+p"],
+                    description: "Move down / up in the list"
                 ),
                 ViewerShortcutItem(
-                    id: "sidebar-activate",
+                    id: "list-choose",
+                    keys: ["←", "→"],
+                    description: "Choose an answer to a question in the list",
+                    platforms: "macOS"
+                ),
+                ViewerShortcutItem(
+                    id: "list-open",
                     keys: ["Enter"],
-                    description: "Open the currently selected sidebar item"
+                    description: "Open the conversation, or send the chosen answer"
                 ),
             ]
         ),
         ViewerShortcutSection(
             id: "editing",
-            title: "Composer & Memory Editing",
+            title: "Composer",
             items: [
                 ViewerShortcutItem(
                     id: "edit-send",
                     keys: ["Enter"],
-                    description: "Send prompt (or queue follow-up while streaming)"
+                    description: "Send, queue a follow-up while Computer works, or answer its question"
                 ),
                 ViewerShortcutItem(
                     id: "edit-newline",
@@ -260,9 +239,15 @@ public enum ViewerShortcutRegistry {
                     description: "Insert a newline in the composer"
                 ),
                 ViewerShortcutItem(
-                    id: "edit-steer",
+                    id: "edit-nudge",
                     keys: ["⌥Enter"],
-                    description: "Interrupt and steer the active stream immediately"
+                    description: "Nudge: interrupt and redirect the running answer at once"
+                ),
+                ViewerShortcutItem(
+                    id: "edit-answer",
+                    keys: ["1", "2", "⌥1", "⌥2"],
+                    description: "Answer a question with that choice (⌥ while the composer has the keyboard)",
+                    platforms: "macOS"
                 ),
                 ViewerShortcutItem(
                     id: "edit-select-all",
@@ -280,11 +265,6 @@ public enum ViewerShortcutRegistry {
                     keys: ["⌘V"],
                     description: "Paste text, local files, or clipboard screenshots into composer",
                     platforms: "macOS"
-                ),
-                ViewerShortcutItem(
-                    id: "edit-save-memory",
-                    keys: ["⌘S", "Ctrl+s"],
-                    description: "Save Memory or Project Memory"
                 ),
             ]
         ),

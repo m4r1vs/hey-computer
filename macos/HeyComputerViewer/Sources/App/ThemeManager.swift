@@ -108,9 +108,14 @@ public final class ThemeManager {
     }
 
     /// The theme color of the app: the first of the palette, and never the accent of the system.
-    public var accent: Color {
-        let (red, green, blue) = effectivePalette.primary ?? surfacePalette.accent.primary ?? (0, 0, 0)
-        return Color(red: Double(red) / 255, green: Double(green) / 255, blue: Double(blue) / 255)
+    public var accent: Color { Self.color(effectivePalette.primaryRgb) ?? Self.color(surfacePalette.accent.primaryRgb) ?? .black }
+
+    /// For a question of Computer and the count of those that wait, and for nothing else. The palette may
+    /// name one. Until it does, it is the theme color.
+    public var needsYou: Color { effectivePalette.needsYouRgb.flatMap(Self.color) ?? accent }
+
+    private static func color(_ rgb: String) -> Color? {
+        WallpaperPalette.parseRgbTriplet(rgb).map { Color(red: Double($0) / 255, green: Double($1) / 255, blue: Double($2) / 255) }
     }
 
     /// Always `nil` so SwiftUI inherits macOS system Light / Dark mode natively.

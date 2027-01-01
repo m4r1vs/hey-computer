@@ -11,18 +11,22 @@ public struct SheetStack: Equatable {
     }
 
     struct Item: Equatable {
-        enum Kind { case prompt, card, text, line }
+        enum Kind { case prompt, card, text, line, question }
 
         var kind: Kind
         /// Those of one turn lie on one sheet.
         var turn = 0
         var gap: CGFloat
         var height: CGFloat
+
+        /// It lies on a sheet of its own.
+        var isAlone: Bool { kind == .prompt || kind == .question }
     }
 
     struct Sheet: Equatable {
         var blocks: Range<Int>
         var isPrompt: Bool
+        var isQuestion = false
         var top: CGFloat
         var height: CGFloat
     }
@@ -51,7 +55,7 @@ public struct SheetStack: Equatable {
     static func runs(of items: [Item]) -> [Range<Int>] {
         var runs: [Range<Int>] = []
         for index in items.indices {
-            if let last = runs.last, items[index].kind != .prompt, items[index - 1].kind != .prompt, items[index].turn == items[index - 1].turn {
+            if let last = runs.last, !items[index].isAlone, !items[index - 1].isAlone, items[index].turn == items[index - 1].turn {
                 runs[runs.count - 1] = last.lowerBound..<index + 1
             } else {
                 runs.append(index..<index + 1)
@@ -68,7 +72,7 @@ public struct SheetStack: Equatable {
                 continue
             }
             let isPrompt = items[run.lowerBound].kind == .prompt
-            var padding = isPrompt ? Padding(top: 0, bottom: 0) : items[run].allSatisfy { $0.kind == .line } ? Self.slim : padding
+            var padding = items[run.lowerBound].isAlone ? Padding(top: 0, bottom: 0) : items[run].allSatisfy { $0.kind == .line } ? Self.slim : padding
             // A card has its own room at its edges.
             if items[run.lowerBound].kind == .card { padding.top = 0 }
             if items[run.upperBound - 1].kind == .card { padding.bottom = 0 }
@@ -81,7 +85,7 @@ public struct SheetStack: Equatable {
                 y += items[index].height
             }
             height = y + padding.bottom
-            sheets.append(Sheet(blocks: run, isPrompt: isPrompt, top: top, height: height - top))
+            sheets.append(Sheet(blocks: run, isPrompt: isPrompt, isQuestion: items[run.lowerBound].kind == .question, top: top, height: height - top))
         }
     }
 
@@ -104,8 +108,10 @@ public enum SheetSurface {
     case answer
     /// What was asked. An answer can be below it.
     case bubble
+    /// What Computer asks, which the reader is to see first.
+    case question
 
-    public var radius: CGFloat { self == .answer ? SheetStack.radius : SheetStack.promptRadius }
+    public var radius: CGFloat { self == .bubble ? SheetStack.promptRadius : SheetStack.radius }
 }
 
 /// One sheet of glass. The text on it is no part of it: that is above it, and has the clicks.
@@ -209,6 +215,7 @@ extension ConversationBlock {
         switch content {
         case .prompt: .prompt
         case .card: .card
+        case .question: .question
         case .footer, .steps(_, label: _, isOpen: false): .line
         default: .text
         }

@@ -21,7 +21,7 @@ final class ConversationSequenceTests: XCTestCase {
     func testAnAskOverADocument() throws {
         var state = ConversationState()
         let reducer = ConversationReducer()
-        let notes = ConversationDocument(kind: .markdown, title: "Notes", path: "/tmp/notes.md")
+        let notes = ConversationDocument(title: "Notes", path: "/tmp/notes.md")
         reducer.reduce(&state, .documentLoaded(notes, html: "<p>Notes</p>"), stream: nil, nowMs: 1000)
         XCTAssertEqual(state.document, notes)
         let start = try XCTUnwrap(ConversationEvent(type: "stream_start", payload: [

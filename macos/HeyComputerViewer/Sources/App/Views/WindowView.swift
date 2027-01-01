@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ViewerCards
+import ViewerConversation
 import ViewerShared
 
 // MARK: - Local Keyboard Shortcut Monitor
@@ -24,103 +25,49 @@ private final class ViewerKeyMonitor {
     }
 }
 
-// MARK: - MainSplitView
-
-public struct MainSplitView: View {
+/// The window: one conversation or document, or the list of all of them. Its title is above it, and grows into
+/// the switcher.
+public struct WindowView: View {
     @Bindable var appState: AppState
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var columnVisibility: NavigationSplitViewVisibility
+    @Environment(\.accessibilityReduceMotion) private var isStill
+    @Namespace private var glass
     @State private var keyMonitor = ViewerKeyMonitor()
-    @State private var recallFocusTrigger: Int = 0
-    @State private var selectedCodingSessionId: String?
     @State private var composerHeight = ComposerHeight(whole: 112)
     @State private var lastGKeyTime: Date?
     @State private var waveMotion: WaveMotion?
 
-    private let topChromeInset: CGFloat = 52
+    /// The title and the buttons beside it. What is read begins below, and is gone before it gets there.
+    private static let barInset: CGFloat = 8, barHeight: CGFloat = 36, topInset: CGFloat = 88
+    /// Beside the buttons of the window.
+    private static let titleInset: CGFloat = 96
+    private static let composerBottom: CGFloat = 16
 
     public init(appState: AppState) {
         self.appState = appState
-        self._columnVisibility = State(
-            initialValue: appState.sidebarVisible ? .all : .detailOnly
-        )
     }
 
-    private var isDark: Bool {
-        colorScheme == .dark
-    }
+    private var isDark: Bool { colorScheme == .dark }
+    private var accentColor: Color { appState.themeManager.accent }
 
-    private var accentColor: Color {
-        appState.themeManager.accent
-    }
+    /// A document has none, and neither has the list: a conversation begins in the prompt.
+    private var hasComposer: Bool { appState.hasThread && !appState.showsList }
+    private var bottomInset: CGFloat { hasComposer ? max(120, composerHeight.whole + 34) : 48 }
 
-    private var isThreadOrMarkdownActive: Bool {
-        appState.selectedTab == .threads
-    }
-
-    private var computedBottomInset: CGFloat {
-        // The end of the text always clears the floating Liquid Glass composer dock.
-        max(120, composerHeight.whole + 34)
-    }
-
-    private var hasExportableContent: Bool {
-        appState.activeThread != nil
-            || appState.standaloneMarkdown != nil
-            || appState.selectedSchedule?.latestTurn != nil
-    }
+    private var hasExportableContent: Bool { !appState.showsList }
 
     private var exportDocumentTitle: String {
-        if let doc = appState.standaloneMarkdown, !doc.title.isEmpty {
-            return doc.title
-        }
-        if let thread = appState.activeThread, !thread.title.isEmpty {
-            return thread.title
-        }
-        if let sched = appState.selectedSchedule {
-            return sched.summary.title.isEmpty ? sched.summary.name : sched.summary.title
-        }
-        return appState.copy.brand.app
-    }
-
-    private var nativeWindowTitle: String {
-        let subtitle: String
-        switch appState.selectedTab {
-        case .threads:
-            if let doc = appState.standaloneMarkdown, !doc.title.isEmpty {
-                subtitle = doc.title
-            } else if let thread = appState.activeThread, !thread.title.isEmpty {
-                subtitle = thread.title
-            } else {
-                subtitle = ""
-            }
-        case .projects:
-            subtitle = appState.selectedProject?.summary.title ?? appState.copy.sections.projects
-        case .schedules:
-            subtitle = appState.selectedSchedule?.summary.title ?? appState.copy.sections.schedules
-        case .memory:
-            subtitle = appState.copy.sections.memory
-        case .coding:
-            subtitle = appState.copy.sections.codingSessions
-        }
-        return appState.copy.windowTitle(subtitle)
+        [appState.standaloneMarkdown?.title, appState.activeThread?.title].compactMap(\.self).first { !$0.isEmpty }
+            ?? appState.copy.brand.app
     }
 
     public var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            SidebarView(
-                appState: appState,
-                recallFocusTrigger: recallFocusTrigger,
-                selectedCodingSessionId: $selectedCodingSessionId
-            )
-        } detail: {
-            detailContainer
-        }
-        .navigationSplitViewStyle(.balanced)
-        .navigationTitle(nativeWindowTitle)
+        content
         .sheet(item: $appState.snippetConfirmRequest) { request in
             SnippetConfirmSheet(
                 request: request,
+                copy: appState.copy,
                 accentColor: accentColor,
                 onConfirm: {
                     Task { await appState.confirmSnippetRun() }
@@ -131,7 +78,7 @@ public struct MainSplitView: View {
             )
         }
         .sheet(isPresented: $appState.shortcutsSheetVisible) {
-            ShortcutsSheetView(accentColor: accentColor) {
+            ShortcutsSheetView(copy: appState.copy, accentColor: accentColor) {
                 appState.shortcutsSheetVisible = false
             }
         }
@@ -139,6 +86,7 @@ public struct MainSplitView: View {
             ExportSheetView(
                 documentTitle: exportDocumentTitle,
                 hasExportableContent: hasExportableContent,
+                copy: appState.copy,
                 accentColor: accentColor,
                 onSelectFormat: { format in
                     appState.exportSheetVisible = false
@@ -151,8 +99,6 @@ public struct MainSplitView: View {
         }
         .onAppear {
             appState.themeManager.syncSystemColorScheme(colorScheme)
-            columnVisibility = appState.sidebarVisible ? .all : .detailOnly
-            syncWindowTitle(nativeWindowTitle)
             installKeyMonitor()
         }
         .onDisappear {
@@ -162,167 +108,180 @@ public struct MainSplitView: View {
             waveMotion = AssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
                 .flatMap { try? WaveMotion(turnLook: $0) }
         }
-        .onChange(of: nativeWindowTitle) { _, nextTitle in
-            syncWindowTitle(nextTitle)
-        }
         .onChange(of: colorScheme) { _, nextScheme in
             appState.themeManager.syncSystemColorScheme(nextScheme)
         }
-        .onChange(of: appState.sidebarVisible) { _, visible in
+        .onChange(of: appState.switcherVisible) { _, isOpen in
+            guard isOpen else { return }
             // The arrows and Return are for its list now.
-            if visible { appState.visibleConversation?.view.releaseCard() }
-            let target: NavigationSplitViewVisibility = visible ? .all : .detailOnly
-            if columnVisibility != target {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    columnVisibility = target
-                }
-            }
+            appState.conversation.view.releaseCard()
+            appState.switcher.reset()
+            appState.switcher.focus()
+            Task { await appState.loadHistory(quietly: true) }
         }
-        .onChange(of: columnVisibility) { _, newVisibility in
-            let isOpen = (newVisibility != .detailOnly)
-            if appState.sidebarVisible != isOpen {
-                appState.sidebarVisible = isOpen
-            }
-        }
-        .onChange(of: appState.isBooted) { _, booted in
-            if booted && appState.projects.isEmpty {
-                Task { await appState.loadProjects() }
-            }
-        }
-        .onChange(of: appState.selectedTab) { _, nextTab in
-            if appState.findVisible && (nextTab == .memory || nextTab == .coding) {
-                closeFindBar()
-            }
+        .onChange(of: appState.showsList) { _, isShown in
+            if isShown, appState.findVisible { closeFindBar() }
         }
         // Around the sheets too.
-        .themeColor(accentColor)
+        .themeColor(accentColor, needsYou: appState.themeManager.needsYou)
     }
 
-    // MARK: - Detail Area
+    private var content: some View {
+        GeometryReader { space in
+            ZStack(alignment: .top) {
+                WindowGlass(isDark: isDark)
 
-    private var detailContainer: some View {
-        ZStack(alignment: .bottom) {
-            // Extends behind both the detail area and macOS 27's floating Liquid Glass
-            // sidebar & toolbar chrome.
-            WindowGlass(isDark: isDark)
-                .ignoresSafeArea()
-
-            // Stays when another tab is shown. Only the safe areas at the top and the bottom are
-            // ignored, so that the sidebar of macOS 27 never lies over the text.
-            ConversationHost(
-                model: appState.conversation, topInset: topChromeInset, bottomInset: computedBottomInset,
-                changesHeight: composerHeight.changes
-            )
-                .ignoresSafeArea(edges: [.top, .bottom])
-                .opacity(isThreadOrMarkdownActive ? 1 : 0)
-                .allowsHitTesting(isThreadOrMarkdownActive)
-                .accessibilityHidden(!isThreadOrMarkdownActive)
-
-            // Section-specific native detail views
-            switch appState.selectedTab {
-            case .threads:
-                EmptyView()
-            case .projects:
-                ProjectDetailView(appState: appState)
-            case .schedules:
-                ScheduleDetailView(appState: appState)
-            case .memory:
-                MemoryEditorView(appState: appState)
-            case .coding:
-                CodingSessionsView(
-                    appState: appState,
-                    selectedSessionId: $selectedCodingSessionId
+                // Stays while the list is shown.
+                ConversationHost(
+                    model: appState.conversation, topInset: Self.topInset, bottomInset: bottomInset,
+                    changesHeight: composerHeight.changes
                 )
+                    .opacity(appState.showsList ? 0 : 1)
+                    .allowsHitTesting(!appState.showsList)
+                    .accessibilityHidden(appState.showsList)
+
+                if appState.showsList { ConversationListPage(appState: appState, topInset: Self.topInset - 24) }
+                if hasComposer { composer }
+                bar
+                notices
+                switcher(in: space.size)
             }
-
-            // Smooth progressive top-edge blur behind the native macOS titlebar so
-            // scrolling prose dissolves softly without competing with the window title.
-            topTitlebarProgressiveBlur
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .ignoresSafeArea(edges: [.top])
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
-            // Bottom floating Liquid Glass composer (Threads / Standalone Markdown mode)
-            if isThreadOrMarkdownActive {
-                FloatingComposerView(appState: appState) { measured in
-                    guard abs(composerHeight.whole - measured.whole) > 1 || composerHeight.changes != measured.changes
-                    else { return }
-                    composerHeight = measured
-                }
-                .background {
-                    if let waveMotion {
-                        GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount)
-                            .padding(1)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 16)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            // Top overlays: floating glass toasts (top-center) & floating find bar (top-trailing)
-            VStack(spacing: 0) {
-                ZStack(alignment: .top) {
-                    toastOverlay
-                        .frame(maxWidth: .infinity, alignment: .top)
-
-                    if appState.findVisible {
-                        HStack {
-                            Spacer()
-                            FloatingFindBar(
-                                appState: appState,
-                                onClose: closeFindBar
-                            )
-                        }
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.horizontal, 18)
-
-                Spacer()
-            }
-            .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty)
+            .animation(.smooth(duration: 0.18), value: appState.showsList)
+            .animation(isStill ? .smooth(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.8), value: appState.switcherVisible)
+            .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.findVisible)
+            .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.toasts.count)
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.findVisible)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: appState.toasts.count)
+        // The title bar is a part of the page.
+        .ignoresSafeArea()
     }
 
-    // MARK: - Top Titlebar Progressive Blur
-
-    private var topTitlebarProgressiveBlur: some View {
-        let paper = FlexokiPalette.paperBackground(isDark: isDark)
-
-        return ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0.0),
-                            .init(color: .black.opacity(0.95), location: 0.42),
-                            .init(color: .black.opacity(0.45), location: 0.68),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-            LinearGradient(
-                stops: [
-                    .init(color: paper.opacity(isDark ? 0.82 : 0.86), location: 0.0),
-                    .init(color: paper.opacity(isDark ? 0.62 : 0.68), location: 0.45),
-                    .init(color: paper.opacity(isDark ? 0.22 : 0.24), location: 0.72),
-                    .init(color: .clear, location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+    private var composer: some View {
+        FloatingComposerView(appState: appState) { measured in
+            guard abs(composerHeight.whole - measured.whole) > 1 || composerHeight.changes != measured.changes
+            else { return }
+            composerHeight = measured
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 84)
+        .background {
+            if let waveMotion {
+                GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount).padding(1)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, Self.composerBottom)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .transition(.opacity)
+    }
+
+    // MARK: - Title & Switcher
+
+    private var bar: some View {
+        HStack(spacing: 8) {
+            Spacer()
+            moreMenu
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, Self.barInset)
+    }
+
+    private func switcher(in space: CGSize) -> some View {
+        ZStack(alignment: .top) {
+            if appState.switcherVisible {
+                // Nothing below is dark for it. A click there puts it away.
+                Button { appState.switcherVisible = false } label: { Color.clear.contentShape(.rect) }
+                    .buttonStyle(.plain).focusable(false).accessibilityHidden(true)
+            }
+            GlassEffectContainer {
+                if appState.switcherVisible {
+                    SwitcherPanel(appState: appState, picker: appState.switcher, maxHeight: switcherHeight(in: space)) {
+                        appState.showList()
+                    }
+                    .modifier(PaperGlass(shape: .rect(cornerRadius: SwitcherPanel.radius), isDark: isDark))
+                    .glassEffectID("switcher", in: glass)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 96)
+                    .frame(maxWidth: .infinity)
+                } else {
+                    title
+                        .glassEffectID("switcher", in: glass)
+                        .padding(.leading, Self.titleInset)
+                        .padding(.top, Self.barInset)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func switcherHeight(in space: CGSize) -> CGFloat {
+        space.height - 96 - 16 - (hasComposer ? composerHeight.whole + Self.composerBottom : 0)
+    }
+
+    private var waiting: Int { appState.historyFeed.activeThreads.count { $0.pendingQuestion != nil } }
+
+    private var title: some View {
+        Button { appState.switcherVisible = true } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left").font(.system(size: 14, weight: .medium)).accessibilityHidden(true)
+                Text(appState.windowTitle).font(.system(size: 14, weight: .semibold)).lineLimit(1).frame(maxWidth: 320, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+                if waiting > 0 {
+                    Text("\(waiting)")
+                        .font(.system(size: 12, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(minWidth: 20, minHeight: 20)
+                        .background { Capsule().fill(.tint).prominentTint(appState.themeManager.needsYou) }
+                        .accessibilityLabel(appState.copy.list.waiting(waiting))
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: Self.barHeight)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: Self.barHeight / 2))
+        .help("\(appState.copy.list.all) (⌘K)")
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if !appState.showsList {
+                Button(appState.copy.action.find) { openFindBar() }
+                if appState.hasThread {
+                    Button(appState.copy.turn.copyAnswer) { appState.copyLatestAnswer(plain: false) }
+                    Toggle(appState.copy.action.info, isOn: Binding(
+                        get: { appState.bootFlags.showTurnInfo }, set: { _ in appState.toggleTurnInfo() }
+                    ))
+                }
+                Button(appState.copy.action.export) { appState.exportSheetVisible = true }
+                Divider()
+            }
+            Button(appState.copy.action.shortcuts) { appState.shortcutsSheetVisible = true }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold)).frame(width: Self.barHeight, height: Self.barHeight)
+                .contentShape(.circle)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .glassEffect(.regular.interactive(), in: .circle)
+        .help(appState.copy.action.more)
+        .accessibilityLabel(appState.copy.action.more)
+    }
+
+    private var notices: some View {
+        ZStack(alignment: .top) {
+            toastOverlay.frame(maxWidth: .infinity, alignment: .top)
+            if appState.findVisible {
+                FloatingFindBar(appState: appState, onClose: closeFindBar)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .padding(.top, Self.barInset + Self.barHeight + 8)
+        .padding(.horizontal, 12)
+        .allowsHitTesting(appState.findVisible || !appState.toasts.isEmpty)
     }
 
     // MARK: - Floating Liquid Glass Toast Stack
@@ -365,7 +324,7 @@ public struct MainSplitView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
+                    .modifier(PaperGlass(shape: .capsule, isDark: isDark))
                     .overlay(
                         Capsule()
                             .stroke(FlexokiPalette.subtleBorder(isDark: isDark), lineWidth: 1)
@@ -375,13 +334,6 @@ public struct MainSplitView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-    }
-
-    private func syncWindowTitle(_ title: String) {
-        if appState.windowTitle != title {
-            appState.windowTitle = title
-        }
-        appState.onWindowCommand?(.setTitle(title))
     }
 
     // MARK: - Global Keyboard Shortcuts (Linux-Parity Vim Normal Mode + macOS Commands)
@@ -405,7 +357,7 @@ public struct MainSplitView: View {
         else {
             return false
         }
-        return field.placeholderString == "Find in page…"
+        return field.placeholderString == appState.copy.action.find
     }
 
     private var anySheetOpen: Bool {
@@ -431,6 +383,17 @@ public struct MainSplitView: View {
         let textFocused = isTextInputFocused
         let sheetOpen = anySheetOpen
 
+        // The list has its field, which it is worked from.
+        if !sheetOpen, event.window === appState.conversation.view.window, let picker = openPicker, textFocused {
+            switch picker.press(event) {
+            case .done: return nil
+            case .escape:
+                if appState.switcherVisible { appState.switcherVisible = false } else { event.window?.makeFirstResponder(nil) }
+                return nil
+            case nil: break
+            }
+        }
+
         // 1. 5-Step Escape Precedence (keyCode 53, unmodified)
         //    Never cancels an active streaming turn.
         if event.keyCode == 53 && flags.isEmpty {
@@ -448,7 +411,7 @@ public struct MainSplitView: View {
             }
 
             // A card that has the focus goes back to its own day first.
-            if !sheetOpen, let page = appState.visibleConversation?.view, event.window === page.window, let card = page.focusedCard {
+            if !sheetOpen, let page = openConversation?.view, event.window === page.window, let card = page.focusedCard {
                 if !card.showOwnPage() { page.window?.makeFirstResponder(nil) }
                 return nil
             }
@@ -470,9 +433,9 @@ public struct MainSplitView: View {
                 return event
             }
 
-            // Step 3: Open sidebar
-            if appState.sidebarVisible {
-                appState.sidebarVisible = false
+            // Step 3: Open switcher
+            if appState.switcherVisible {
+                appState.switcherVisible = false
                 return nil
             }
 
@@ -509,64 +472,42 @@ public struct MainSplitView: View {
                 // Inside text inputs, let ComposerNSTextView / NSTextView delete word backward.
                 return event
 
-            case "s":
-                if appState.selectedTab == .memory || appState.selectedTab == .projects {
-                    Task { await appState.triggerSaveActiveMemory() }
-                    return nil
-                }
-
             case "f":
-                if appState.sidebarVisible && appState.selectedTab == .threads {
-                    recallFocusTrigger += 1
-                } else {
-                    openFindBar()
-                }
+                toggleSearch()
                 return nil
 
-            case "n":
-                if appState.sidebarVisible && appState.selectedTab != .memory {
-                    appState.moveSidebarSelection(delta: 1)
-                    return nil
-                }
-
-            case "p":
-                if appState.sidebarVisible && appState.selectedTab != .memory {
-                    appState.moveSidebarSelection(delta: -1)
-                    return nil
-                }
-
             case "e":
-                if !textFocused {
+                if !textFocused, !appState.showsList {
                     appState.exportSheetVisible.toggle()
                     return nil
                 }
 
             case "d":
-                if !textFocused && !appState.sidebarVisible && !sheetOpen {
+                if !textFocused && !sheetOpen {
                     dispatchVimScroll("half_down")
                     return nil
                 }
 
             case "u":
-                if !textFocused && !appState.sidebarVisible && !sheetOpen {
+                if !textFocused && !sheetOpen {
                     dispatchVimScroll("half_up")
                     return nil
                 }
 
             case "y":
-                if !textFocused && !appState.sidebarVisible && !sheetOpen {
+                if !textFocused && !sheetOpen {
                     dispatchVimScroll("line_up")
                     return nil
                 }
 
             case "o":
-                if !textFocused && !appState.sidebarVisible && !sheetOpen {
+                if !textFocused && !sheetOpen {
                     dispatchVimScroll("jump_back")
                     return nil
                 }
 
             case "i":
-                if !textFocused && !appState.sidebarVisible && !sheetOpen {
+                if !textFocused && !sheetOpen {
                     dispatchVimScroll("jump_forward")
                     return nil
                 }
@@ -580,45 +521,20 @@ public struct MainSplitView: View {
         if flags == [.command] {
             lastGKeyTime = nil
             switch baseChars {
-            case "n":
-                appState.startNewThread(focusComposer: true)
-                return nil
             case "f":
-                toggleFindBar()
+                toggleSearch()
                 return nil
             case "k":
-                appState.selectedTab = .threads
-                appState.sidebarVisible = true
-                recallFocusTrigger += 1
+                openSwitcher()
                 return nil
             case "l":
-                appState.selectedTab = .threads
-                appState.triggerComposerFocus()
+                focusComposer()
                 return nil
             case "e":
-                appState.exportSheetVisible.toggle()
+                if !appState.showsList { appState.exportSheetVisible.toggle() }
                 return nil
-            case "s":
-                if appState.selectedTab == .projects && !appState.projectMemoryDirty {
-                    Task { await appState.triggerSaveActiveMemory() }
-                    return event
-                }
-                Task { await appState.triggerSaveActiveMemory() }
-                return nil
-            case "1":
-                appState.selectedTab = .threads
-                return nil
-            case "2":
-                appState.selectedTab = .projects
-                return nil
-            case "3":
-                appState.selectedTab = .schedules
-                return nil
-            case "4":
-                appState.selectedTab = .memory
-                return nil
-            case "5":
-                appState.selectedTab = .coding
+            case "[":
+                appState.showList()
                 return nil
             default:
                 break
@@ -629,6 +545,12 @@ public struct MainSplitView: View {
         if flags == [.command, .shift] && baseChars == "c" {
             lastGKeyTime = nil
             appState.copyLatestAnswer(plain: false)
+            return nil
+        }
+
+        if !sheetOpen, openPicker == nil, event.window === appState.conversation.view.window,
+           appState.answers(with: event, isTyping: textFocused)
+        {
             return nil
         }
 
@@ -673,82 +595,25 @@ public struct MainSplitView: View {
         }
 
         // The arrows, Return and the space are for what has the focus on a card.
-        if [125, 126, 36, 76, 49].contains(event.keyCode), let page = appState.visibleConversation?.view,
+        if [125, 126, 36, 76, 49].contains(event.keyCode), let page = openConversation?.view,
            event.window === page.window, page.focusedCard != nil
         {
             lastGKeyTime = nil
             return event
         }
 
-        // 5. Sidebar-Open Navigation
-        if appState.sidebarVisible {
+        // 5. The list, without its field
+        if let picker = openPicker, event.window === appState.conversation.view.window {
             lastGKeyTime = nil
-
-            // DownArrow (125) / UpArrow (126) / Enter (36, 76)
-            if event.keyCode == 125 {
-                appState.moveSidebarSelection(delta: 1)
-                return nil
-            }
-            if event.keyCode == 126 {
-                appState.moveSidebarSelection(delta: -1)
-                return nil
-            }
-            if event.keyCode == 36 || event.keyCode == 76 {
-                Task {
-                    await appState.activateSidebarSelection()
-                    if appState.selectedTab == .threads {
-                        appState.sidebarVisible = false
-                    }
-                }
-                return nil
-            }
-
             switch typedChars {
-            case "h":
-                if appState.selectedTab != .threads {
-                    appState.selectedTab = .threads
-                } else {
-                    appState.sidebarVisible = false
-                }
-                return nil
-            case "p":
-                if appState.selectedTab != .projects {
-                    appState.selectedTab = .projects
-                } else {
-                    appState.sidebarVisible = false
-                }
-                return nil
-            case "s":
-                if appState.selectedTab != .schedules {
-                    appState.selectedTab = .schedules
-                } else {
-                    appState.sidebarVisible = false
-                }
-                return nil
-            case "m", "M":
-                appState.selectedTab = .memory
-                return nil
-            case "/":
-                if appState.selectedTab == .threads {
-                    recallFocusTrigger += 1
-                    return nil
-                }
-            case "j":
-                appState.moveSidebarSelection(delta: 1)
-                return nil
-            case "k":
-                appState.moveSidebarSelection(delta: -1)
-                return nil
-            case "q":
-                appState.sidebarVisible = false
-                return nil
-            case "?":
-                appState.shortcutsSheetVisible = true
-                return nil
-            default:
-                break
+            case "j": picker.move(by: 1)
+            case "k": picker.move(by: -1)
+            case "/", "i", "h": picker.focus()
+            case "?": appState.shortcutsSheetVisible = true
+            case "q": if appState.switcherVisible { appState.switcherVisible = false } else { hideWindow() }
+            default: return picker.press(event) == nil ? event : nil
             }
-            return event
+            return nil
         }
 
         // 6. Normal-Mode Single-Key Shortcuts (layout-safe via `event.characters` for US & German keyboards)
@@ -757,7 +622,7 @@ public struct MainSplitView: View {
         }
 
         // The space goes on to the page, for what has the focus there.
-        if let page = appState.visibleConversation?.view,
+        if let page = openConversation?.view,
            flags.subtracting([.shift, .numericPad, .function]).isEmpty, event.window === page.window,
            page.scroll(byKey: event.keyCode, shift: flags.contains(.shift))
         {
@@ -796,8 +661,7 @@ public struct MainSplitView: View {
             return nil
 
         case "i", "c":
-            appState.selectedTab = .threads
-            appState.triggerComposerFocus()
+            focusComposer()
             return nil
 
         case "I":
@@ -809,23 +673,7 @@ public struct MainSplitView: View {
             return nil
 
         case "h":
-            appState.selectedTab = .threads
-            appState.sidebarVisible = true
-            return nil
-
-        case "p":
-            appState.selectedTab = .projects
-            appState.sidebarVisible = true
-            return nil
-
-        case "s":
-            appState.selectedTab = .schedules
-            appState.sidebarVisible = true
-            return nil
-
-        case "m", "M":
-            appState.selectedTab = .memory
-            appState.sidebarVisible = false
+            openSwitcher()
             return nil
 
         case "y", "Y":
@@ -854,7 +702,35 @@ public struct MainSplitView: View {
     }
 
     private func dispatchVimScroll(_ action: String, isRepeat: Bool = false) {
-        appState.visibleConversation?.view.scroll(by: action, isRepeat: isRepeat)
+        openConversation?.view.scroll(by: action, isRepeat: isRepeat)
+    }
+
+    /// The list that the keys are for.
+    private var openPicker: ConversationPicker? {
+        appState.switcherVisible ? appState.switcher : appState.showsList ? appState.library : nil
+    }
+
+    private var openConversation: ConversationModel? { openPicker == nil ? appState.conversation : nil }
+
+    /// The list has all that the switcher has.
+    private func openSwitcher() {
+        if appState.switcherVisible {
+            appState.switcherVisible = false
+        } else if appState.showsList {
+            appState.library.focus()
+        } else {
+            appState.switcherVisible = true
+        }
+    }
+
+    private func toggleSearch() {
+        if let openPicker { openPicker.focus() } else if appState.findVisible { closeFindBar() } else { openFindBar() }
+    }
+
+    private func focusComposer() {
+        guard hasComposer else { return }
+        appState.switcherVisible = false
+        appState.triggerComposerFocus()
     }
 
     private func hideWindow() {
@@ -869,21 +745,7 @@ public struct MainSplitView: View {
     // MARK: - Actions (Find & Export)
 
     private func openFindBar() {
-        guard appState.selectedTab == .threads || appState.selectedTab == .projects || appState.selectedTab == .schedules else {
-            return
-        }
-        appState.findVisible = true
-    }
-
-    private func toggleFindBar() {
-        guard appState.selectedTab == .threads || appState.selectedTab == .projects || appState.selectedTab == .schedules else {
-            return
-        }
-        if appState.findVisible {
-            closeFindBar()
-        } else {
-            appState.findVisible = true
-        }
+        if !appState.showsList { appState.findVisible = true }
     }
 
     private func closeFindBar() {
@@ -893,7 +755,7 @@ public struct MainSplitView: View {
 
     private func copySelectionOrAnswer(plain: Bool) {
         Task {
-            if let selected = await appState.visibleConversation?.selectedText() { return appState.copyText(selected) }
+            if let selected = await appState.conversation.selectedText() { return appState.copyText(selected) }
             appState.copyLatestAnswer(plain: plain)
         }
     }
@@ -928,15 +790,8 @@ public struct MainSplitView: View {
             }
             fields["turns"] = .array(encodedTurns)
             fields["title"] = .string(thread.title)
-        } else if let sched = appState.selectedSchedule, let turn = sched.latestTurn {
-            if let tid = turn.turnId {
-                fields["turn_id"] = .uint(tid)
-            } else {
-                fields["markdown"] = .string(turn.markdown)
-            }
-            fields["title"] = .string(sched.summary.title.isEmpty ? sched.summary.name : sched.summary.title)
         } else {
-            appState.showToast("Nothing to export yet", kind: .info)
+            appState.showToast(appState.copy.action.nothingToExport, kind: .info)
             return
         }
 

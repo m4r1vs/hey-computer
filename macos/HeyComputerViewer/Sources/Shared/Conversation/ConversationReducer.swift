@@ -92,8 +92,13 @@ public struct ConversationReducer: Sendable {
             change(&state, turnId, stream) { ask(&$0, question, conversationId: conversationId) }
         case .questionCleared(let turnId, _, let answer):
             change(&state, turnId, stream) { clearQuestion(&$0, answer: answer, nowMs: nowMs) }
-        case .queued(_, let message):
+        case .queued(let conversation, let message):
+            if let turnId = message.turnId { remember(&state, message, as: turnId, in: conversation) }
             queue(&state, message, stream: stream)
+        case .withdrawn(let turnId):
+            guard let index = state.waiting.firstIndex(where: { $0.turnId == turnId }) else { return }
+            state.waiting[index].isGone = true
+            for index in state.items.indices { state.withTurn(at: index) { $0.queued.removeAll { $0.turnId == turnId } } }
         case .chunk(let turnId, let delta, let html, let segments):
             change(&state, turnId, stream) { append(&$0, delta: delta, html: html, segments: segments) }
         case .widgets(let turnId, let widgets, let segments):
@@ -213,6 +218,9 @@ public struct ConversationReducer: Sendable {
     private func leaveQueue(_ state: inout ConversationState, _ item: ConversationTurn) {
         let prompt = item.turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, let root = state.root(of: item) else { return }
+        if let known = state.waiting.firstIndex(where: { !$0.isGone && $0.text == prompt && ($0.root == nil || $0.root == root) }) {
+            state.waiting.remove(at: known)
+        }
         for index in state.items.indices {
             guard case .turn(let other) = state.items[index], other.key != item.key, state.root(of: other) == root,
                   let waiting = other.queued.firstIndex(where: { $0.text == prompt })
@@ -582,6 +590,7 @@ public struct ConversationReducer: Sendable {
         item.stream = TurnStream(owner: stream)
         item.stream?.isAttached = true
         fill(&item, snapshot)
+        item.queued = Self.named(item.queued, by: state.waiting, in: state.root(of: item))
         item.stream?.hasSpoken = item.turn.status != "queued"
         state.items[index] = .turn(item)
         if item.stream?.hasSpoken == true { leaveQueue(&state, item) }
@@ -694,6 +703,43 @@ public struct ConversationReducer: Sendable {
                 $0.atMs == message.atMs && $0.from == message.from && $0.text == message.text
             }
             if !known { item.queued.append(message) }
+        }
+        nameQueued(&state)
+    }
+
+    private func remember(_ state: inout ConversationState, _ message: InboxMessage, as turnId: UInt64, in conversation: UInt64?) {
+        guard let message = Self.normalized(message), !state.waiting.contains(where: { $0.turnId == turnId }) else { return }
+        let asked = state.items.lazy.compactMap { if case .turn(let turn) = $0, turn.turn.turnId == conversation { turn } else { nil } }.first
+        state.waiting.append(WaitingMessage(root: asked.flatMap(state.root) ?? conversation, text: message.text, turnId: turnId))
+        nameQueued(&state)
+    }
+
+    private func nameQueued(_ state: inout ConversationState) {
+        for index in state.items.indices {
+            guard case .turn(let item) = state.items[index], !item.queued.isEmpty else { continue }
+            let queued = Self.named(item.queued, by: state.waiting, in: state.root(of: item))
+            state.withTurn(at: index) { $0.queued = queued }
+        }
+    }
+
+    /// The same words can wait twice. What is listed once more than it waits was taken back.
+    private static func named(_ queued: [InboxMessage], by waiting: [WaitingMessage], in root: UInt64?) -> [InboxMessage] {
+        let own = waiting.filter { $0.root == nil || root == nil || $0.root == root }
+        var left = Dictionary(grouping: own, by: \.text)
+        var listed = Dictionary(grouping: queued, by: \.text).mapValues(\.count)
+        return queued.compactMap { message in
+            let text = message.text, known = left[text] ?? []
+            let there = known.filter { !$0.isGone }
+            defer { listed[text, default: 1] -= 1 }
+            if let gone = known.firstIndex(where: \.isGone), listed[text, default: 0] > there.count {
+                left[text]?.remove(at: gone)
+                return nil
+            }
+            guard let next = known.firstIndex(where: { !$0.isGone }) else { return message }
+            left[text]?.remove(at: next)
+            var message = message
+            message.turnId = known[next].turnId
+            return message
         }
     }
 
@@ -926,7 +972,7 @@ public struct ConversationReducer: Sendable {
     static func normalized(_ message: InboxMessage) -> InboxMessage? {
         let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        return InboxMessage(atMs: message.atMs, from: message.from.isEmpty ? "user" : message.from, text: text)
+        return InboxMessage(atMs: message.atMs, from: message.from.isEmpty ? "user" : message.from, text: text, turnId: message.turnId)
     }
 }
 

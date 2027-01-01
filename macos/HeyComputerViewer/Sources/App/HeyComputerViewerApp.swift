@@ -305,7 +305,7 @@ final class ControlSocketServer: @unchecked Sendable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static let defaultWindowTitle = SharedCopy.fallback.brand.app
+    private static let appName = SharedCopy.fallback.brand.app
     private static let defaultContentSize = NSSize(width: 1120, height: 820)
     private static let frameAutosaveName = "HeyComputerViewerMainWindow"
 
@@ -315,12 +315,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var prompt = PromptController(notifications: appState.notifications) { [weak self] request in
         Task { await self?.appState.handleOpenRequest(request) }
     }
+    private lazy var switcher = SwitcherController(appState: appState) { [weak self] request in
+        Task { await self?.appState.handleOpenRequest(request) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
 
         let launchRequest = parseLaunchArguments()
-        let startInBackground = launchRequest.ask
+        let startInBackground = launchRequest.ask || launchRequest.switcher
             || launchRequest.background && !launchRequest.hasExplicitDestination
 
         // Keep Dock clean while resident in background; switch to `.regular` when launching
@@ -394,8 +397,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func handleIncomingURL(_ url: URL) {
         guard let openReq = OpenRequest.from(url: url) else { return }
-        Task {
-            await appState.handleOpenRequest(openReq)
+        Task { await appState.handleOpenRequest(openReq) }
+    }
+
+    /// Of a program: the prompt or the switcher over what is there, or the window.
+    private func open(_ request: OpenRequest) async {
+        if request.ask {
+            await prompt.prepare(request)
+            prompt.open(request.askContext)
+        } else if request.switcher {
+            // Without the window, but with what it starts.
+            await appState.handleOpenRequest(OpenRequest(
+                background: true, config: request.config, socket: request.socket, stateDir: request.stateDir
+            ))
+            switcher.toggle()
+        } else {
+            await appState.handleOpenRequest(request)
         }
     }
 
@@ -407,9 +424,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Application menu
         let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: Self.defaultWindowTitle)
+        let appMenu = NSMenu(title: Self.appName)
         appMenu.addItem(
-            withTitle: "Hide \(Self.defaultWindowTitle)",
+            withTitle: "Hide \(Self.appName)",
             action: #selector(NSApplication.hide(_:)),
             keyEquivalent: "h"
         )
@@ -426,7 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: "Quit \(Self.defaultWindowTitle)",
+            withTitle: "Quit \(Self.appName)",
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
@@ -513,10 +530,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .toggle:
                 self.toggleWindow()
             case .setTitle(let title):
-                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.mainWindow?.title = trimmed.isEmpty ? Self.defaultWindowTitle : trimmed
+                self.mainWindow?.title = title
             }
         }
+
+        appState.isInFront = { [weak self] in self?.mainWindow?.isKeyWindow == true }
 
         appState.notifications.onOpenTurn = { [weak self] turnId, conversationId, focusComposer in
             guard let self else { return }
@@ -536,9 +554,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 if isQuestion, let convId = conversationId ?? turnId {
                     await self.appState.answerQuestion(conversationId: convId, answer: text)
+                } else if let turn = turnId ?? conversationId {
+                    await self.appState.sendPromptText(text, to: .turn(turn))
                 } else {
-                    let turn = turnId ?? conversationId
-                    await self.appState.sendPromptText(text, to: turn.map { .turn($0) } ?? .new(project: nil))
+                    // Only the prompt begins a conversation.
+                    await self.open(OpenRequest(ask: true))
+                    self.prompt.appState.composerText = text
                 }
             }
         }
@@ -570,6 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     )
                 }
                 await appState.boot()
+                if parsed.switcher { switcher.open() }
             }
         } else {
             Task {
@@ -583,13 +605,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .ping:
             return .success
 
-        case .open(let openReq) where openReq.ask:
-            await prompt.prepare(openReq)
-            prompt.open(openReq.askContext)
-            return .success
-
         case .open(let openReq):
-            await appState.handleOpenRequest(openReq)
+            await open(openReq)
             return .success
 
         case .presentNotification(let req):
@@ -611,25 +628,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return existing
         }
 
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: Self.defaultContentSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        let currentTitle = appState.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        window.title = currentTitle.isEmpty ? Self.defaultWindowTitle : currentTitle
-        window.minSize = NSSize(width: 760, height: 520)
-        window.titlebarAppearsTransparent = true
-        window.toolbarStyle = .unified
-        window.isMovableByWindowBackground = false
-        window.isReleasedWhenClosed = false
+        let window = Self.makeWindow(appState)
         window.delegate = self
-
-        let rootView = MainSplitView(appState: appState)
-        let hostingController = NSHostingController(rootView: rootView)
-        hostingController.sizingOptions = []
-        window.contentViewController = hostingController
 
         window.setFrameAutosaveName(Self.frameAutosaveName)
         if !window.setFrameUsingName(Self.frameAutosaveName)
@@ -644,6 +644,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return window
     }
 
+    static func makeWindow(_ appState: AppState) -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: defaultContentSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        // For the list of windows. In the window itself the title is a button.
+        window.title = appState.windowTitle
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: 760, height: 520)
+        window.titlebarAppearsTransparent = true
+        // It has nothing in it, and makes the title bar as high as the buttons beside it.
+        window.toolbar = NSToolbar()
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
+        window.isMovableByWindowBackground = false
+        window.isReleasedWhenClosed = false
+        let hostingController = NSHostingController(rootView: WindowView(appState: appState))
+        hostingController.sizingOptions = []
+        window.contentViewController = hostingController
+        window.setContentSize(defaultContentSize)
+        return window
+    }
+
     private func showAndFocusWindow() {
         // Ensure regular activation policy so macOS & yabai attach an AXUIElement
         // with subrole `AXStandardWindow` and retain tracking across scratchpad toggles.
@@ -652,9 +677,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let isNew = mainWindow == nil, window = ensureMainWindow()
-        if window.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            window.title = Self.defaultWindowTitle
-        }
 
         NSApp.unhide(nil)
         _ = NSRunningApplication.current.activate(options: [.activateAllWindows])
@@ -662,7 +684,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         // A new one gives the focus to the first view that can have it.
-        if isNew, appState.visibleConversation?.view.focusedCard != nil { window.makeFirstResponder(nil) }
+        if isNew, appState.conversation.view.focusedCard != nil { window.makeFirstResponder(nil) }
         appState.setWindowVisible(true)
     }
 
@@ -680,6 +702,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     // MARK: - NSWindowDelegate
+
+    func windowDidBecomeKey(_ notification: Notification) { appState.noteSeen() }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // Hide instead of quitting so resident scratchpad toggle stays instant.

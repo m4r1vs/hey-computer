@@ -339,11 +339,14 @@ public struct InboxMessage: Codable, Equatable, Identifiable, Sendable {
     public var atMs: Int64
     public var from: String
     public var text: String
+    /// The turn that it becomes, for a message that this app has sent. The daemon does not name it.
+    public var turnId: UInt64?
 
-    public init(atMs: Int64 = 0, from: String = "user", text: String) {
+    public init(atMs: Int64 = 0, from: String = "user", text: String, turnId: UInt64? = nil) {
         self.atMs = atMs
         self.from = from
         self.text = text
+        self.turnId = turnId
     }
 
     public init(from decoder: Decoder) throws {
@@ -351,6 +354,7 @@ public struct InboxMessage: Codable, Equatable, Identifiable, Sendable {
         self.atMs = try c.decodeFlexIfPresent(Int64.self, "at_ms", "atMs") ?? 0
         self.from = try c.decodeFlexIfPresent(String.self, "from") ?? "user"
         self.text = try c.decodeFlex(String.self, "text", "prompt")
+        self.turnId = try c.decodeFlexIfPresent(UInt64.self, "turn_id", "turnId")
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -358,6 +362,7 @@ public struct InboxMessage: Codable, Equatable, Identifiable, Sendable {
         try c.encode(atMs, forKey: FlexKey("at_ms"))
         try c.encode(from, forKey: FlexKey("from"))
         try c.encode(text, forKey: FlexKey("text"))
+        try c.encodeIfPresent(turnId, forKey: FlexKey("turn_id"))
     }
 }
 
@@ -796,619 +801,27 @@ public struct ViewerHistoryFeed: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Memory & Projects
-
-public struct ReadOnlyMemoryFile: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { path }
-    public var path: String
-    public var content: String
-    public var chars: Int
-
-    public init(path: String, content: String, chars: Int) {
-        self.path = path
-        self.content = content
-        self.chars = chars
-    }
-}
-
-public struct MemorySnapshot: Codable, Equatable, Sendable {
-    public var readOnly: [ReadOnlyMemoryFile]
-    public var targetFile: String
-    public var targetContent: String
-    public var targetUsedChars: Int
-    public var targetMaxChars: Int
-    public var combinedUsedChars: Int
-    public var maxChars: Int
-
-    public init(
-        readOnly: [ReadOnlyMemoryFile] = [],
-        targetFile: String = "",
-        targetContent: String = "",
-        targetUsedChars: Int = 0,
-        targetMaxChars: Int = 0,
-        combinedUsedChars: Int = 0,
-        maxChars: Int = 0
-    ) {
-        self.readOnly = readOnly
-        self.targetFile = targetFile
-        self.targetContent = targetContent
-        self.targetUsedChars = targetUsedChars
-        self.targetMaxChars = targetMaxChars
-        self.combinedUsedChars = combinedUsedChars
-        self.maxChars = maxChars
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.readOnly = try c.decodeFlexIfPresent([ReadOnlyMemoryFile].self, "readOnly", "read_only") ?? []
-        self.targetFile = try c.decodeFlexIfPresent(String.self, "targetFile", "target_file") ?? ""
-        self.targetContent = try c.decodeFlexIfPresent(String.self, "targetContent", "target_content") ?? ""
-        self.targetUsedChars = try c.decodeFlexIfPresent(Int.self, "targetUsedChars", "target_used_chars") ?? 0
-        self.targetMaxChars = try c.decodeFlexIfPresent(Int.self, "targetMaxChars", "target_max_chars") ?? 0
-        self.combinedUsedChars = try c.decodeFlexIfPresent(Int.self, "combinedUsedChars", "combined_used_chars") ?? 0
-        self.maxChars = try c.decodeFlexIfPresent(Int.self, "maxChars", "max_chars") ?? 0
-    }
-}
-
-public struct ProjectSummary: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { slug }
-    public var slug: String
-    public var title: String
-    public var status: String
-    public var pinned: Bool
-    public var completedAt: String?
-    public var work: Bool?
-    public var hubPath: String
-    public var hubRelPath: String
-    public var projectDir: String
-    public var projectDirRel: String
-    public var linearProject: [String]
-    public var linearIssues: [String]
-    public var repos: [String]
-    public var paths: [String]
-    public var expandedPaths: [String]
-    public var tags: [String]
-    public var aliases: [String]
-    public var fingerprint: [UInt64]
-    public var mtimeMs: Int64
-
-    public init(
-        slug: String,
-        title: String,
-        status: String = "active",
-        pinned: Bool = false,
-        completedAt: String? = nil,
-        work: Bool? = nil,
-        hubPath: String = "",
-        hubRelPath: String = "",
-        projectDir: String = "",
-        projectDirRel: String = "",
-        linearProject: [String] = [],
-        linearIssues: [String] = [],
-        repos: [String] = [],
-        paths: [String] = [],
-        expandedPaths: [String] = [],
-        tags: [String] = [],
-        aliases: [String] = [],
-        fingerprint: [UInt64] = [],
-        mtimeMs: Int64 = 0
-    ) {
-        self.slug = slug
-        self.title = title
-        self.status = status
-        self.pinned = pinned
-        self.completedAt = completedAt
-        self.work = work
-        self.hubPath = hubPath
-        self.hubRelPath = hubRelPath
-        self.projectDir = projectDir
-        self.projectDirRel = projectDirRel
-        self.linearProject = linearProject
-        self.linearIssues = linearIssues
-        self.repos = repos
-        self.paths = paths
-        self.expandedPaths = expandedPaths
-        self.tags = tags
-        self.aliases = aliases
-        self.fingerprint = fingerprint
-        self.mtimeMs = mtimeMs
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.slug = try c.decodeFlex(String.self, "slug")
-        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? self.slug
-        self.status = try c.decodeFlexIfPresent(String.self, "status") ?? "active"
-        self.pinned = try c.decodeFlexIfPresent(Bool.self, "pinned") ?? false
-        self.completedAt = try c.decodeFlexIfPresent(String.self, "completedAt", "completed_at")
-        self.work = try c.decodeFlexIfPresent(Bool.self, "work")
-        self.hubPath = try c.decodeFlexIfPresent(String.self, "hubPath", "hub_path") ?? ""
-        self.hubRelPath = try c.decodeFlexIfPresent(String.self, "hubRelPath", "hub_rel_path") ?? ""
-        self.projectDir = try c.decodeFlexIfPresent(String.self, "projectDir", "project_dir") ?? ""
-        self.projectDirRel = try c.decodeFlexIfPresent(String.self, "projectDirRel", "project_dir_rel") ?? ""
-        self.linearProject = try c.decodeFlexIfPresent([String].self, "linearProject", "linear_project") ?? []
-        self.linearIssues = try c.decodeFlexIfPresent([String].self, "linearIssues", "linear_issues") ?? []
-        self.repos = try c.decodeFlexIfPresent([String].self, "repos") ?? []
-        self.paths = try c.decodeFlexIfPresent([String].self, "paths") ?? []
-        self.expandedPaths = try c.decodeFlexIfPresent([String].self, "expandedPaths", "expanded_paths") ?? []
-        self.tags = try c.decodeFlexIfPresent([String].self, "tags") ?? []
-        self.aliases = try c.decodeFlexIfPresent([String].self, "aliases") ?? []
-        self.fingerprint = try c.decodeFlexIfPresent([UInt64].self, "fingerprint") ?? []
-        self.mtimeMs = try c.decodeFlexIfPresent(Int64.self, "mtimeMs", "mtime_ms") ?? 0
-    }
-}
-
-public struct ProjectSubpage: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { relPath }
-    public var name: String
-    public var title: String
-    public var relPath: String
-    public var path: String
-    public var mtimeMs: Int64
-    public var bytes: UInt64
-
-    public init(
-        name: String,
-        title: String,
-        relPath: String,
-        path: String = "",
-        mtimeMs: Int64 = 0,
-        bytes: UInt64 = 0
-    ) {
-        self.name = name
-        self.title = title
-        self.relPath = relPath
-        self.path = path
-        self.mtimeMs = mtimeMs
-        self.bytes = bytes
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.name = try c.decodeFlex(String.self, "name")
-        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? self.name
-        self.relPath = try c.decodeFlexIfPresent(String.self, "relPath", "rel_path") ?? self.name
-        self.path = try c.decodeFlexIfPresent(String.self, "path") ?? ""
-        self.mtimeMs = try c.decodeFlexIfPresent(Int64.self, "mtimeMs", "mtime_ms") ?? 0
-        self.bytes = try c.decodeFlexIfPresent(UInt64.self, "bytes") ?? 0
-    }
-}
-
-public struct AgentProjectConfig: Codable, Equatable, Sendable {
-    public var schemaVersion: UInt32
-    public var preferredCli: String?
-    public var routingTags: [String]
-    public var workflowInstructions: String
-    public var defaultCwd: String?
-    public var memoryMaxChars: Int?
-
-    public init(
-        schemaVersion: UInt32 = 1,
-        preferredCli: String? = nil,
-        routingTags: [String] = [],
-        workflowInstructions: String = "",
-        defaultCwd: String? = nil,
-        memoryMaxChars: Int? = nil
-    ) {
-        self.schemaVersion = schemaVersion
-        self.preferredCli = preferredCli
-        self.routingTags = routingTags
-        self.workflowInstructions = workflowInstructions
-        self.defaultCwd = defaultCwd
-        self.memoryMaxChars = memoryMaxChars
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.schemaVersion = try c.decodeFlexIfPresent(UInt32.self, "schemaVersion", "schema_version") ?? 1
-        self.preferredCli = try c.decodeFlexIfPresent(String.self, "preferredCli", "preferred_cli")
-        self.routingTags = try c.decodeFlexIfPresent([String].self, "routingTags", "routing_tags") ?? []
-        self.workflowInstructions = try c.decodeFlexIfPresent(String.self, "workflowInstructions", "workflow_instructions") ?? ""
-        self.defaultCwd = try c.decodeFlexIfPresent(String.self, "defaultCwd", "default_cwd")
-        self.memoryMaxChars = try c.decodeFlexIfPresent(Int.self, "memoryMaxChars", "memory_max_chars")
-    }
-}
-
-public struct ViewerProjectSummary: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { summary.slug }
-    public var summary: ProjectSummary
-    public var threadCount: Int
-    public var activeCodingCount: Int
-
-    public init(summary: ProjectSummary, threadCount: Int = 0, activeCodingCount: Int = 0) {
-        self.summary = summary
-        self.threadCount = threadCount
-        self.activeCodingCount = activeCodingCount
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.summary = try c.decodeFlex(ProjectSummary.self, "summary")
-        self.threadCount = try c.decodeFlexIfPresent(Int.self, "threadCount", "thread_count") ?? 0
-        self.activeCodingCount = try c.decodeFlexIfPresent(Int.self, "activeCodingCount", "active_coding_count") ?? 0
-    }
-}
-
-public struct ViewerProjectDetail: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { summary.slug }
-    public var summary: ProjectSummary
-    public var hubHtml: String
-    public var subpages: [ProjectSubpage]
-    public var agent: AgentProjectConfig
-    public var memory: MemorySnapshot
-    public var docs: [String]
-    public var threads: [HistoryEntry]
-    public var codingSessions: [CodingSessionItem]
-
-    public init(
-        summary: ProjectSummary,
-        hubHtml: String = "",
-        subpages: [ProjectSubpage] = [],
-        agent: AgentProjectConfig = AgentProjectConfig(),
-        memory: MemorySnapshot = MemorySnapshot(),
-        docs: [String] = [],
-        threads: [HistoryEntry] = [],
-        codingSessions: [CodingSessionItem] = []
-    ) {
-        self.summary = summary
-        self.hubHtml = hubHtml
-        self.subpages = subpages
-        self.agent = agent
-        self.memory = memory
-        self.docs = docs
-        self.threads = threads
-        self.codingSessions = codingSessions
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.summary = try c.decodeFlex(ProjectSummary.self, "summary")
-        self.hubHtml = try c.decodeFlexIfPresent(String.self, "hubHtml", "hub_html") ?? ""
-        self.subpages = try c.decodeFlexIfPresent([ProjectSubpage].self, "subpages") ?? []
-        self.agent = try c.decodeFlexIfPresent(AgentProjectConfig.self, "agent") ?? AgentProjectConfig()
-        self.memory = try c.decodeFlexIfPresent(MemorySnapshot.self, "memory") ?? MemorySnapshot()
-        self.docs = try c.decodeFlexIfPresent([String].self, "docs") ?? []
-        self.threads = try c.decodeFlexIfPresent([HistoryEntry].self, "threads") ?? []
-        self.codingSessions = try c.decodeFlexIfPresent([CodingSessionItem].self, "codingSessions", "coding_sessions") ?? []
-    }
-}
-
-public struct ProjectPagePreview: Codable, Equatable, Sendable {
-    public var title: String
-    public var relPath: String
-    public var html: String
-
-    public init(title: String, relPath: String, html: String) {
-        self.title = title
-        self.relPath = relPath
-        self.html = html
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? ""
-        self.relPath = try c.decodeFlexIfPresent(String.self, "relPath", "rel_path") ?? ""
-        self.html = try c.decodeFlexIfPresent(String.self, "html") ?? ""
-    }
-}
-
-// MARK: - Schedules
-
-public struct ViewerScheduleSummary: Codable, Equatable, Identifiable, Sendable {
-    public var id: UInt64
-    public var name: String
-    public var title: String
-    public var enabled: Bool
-    public var managed: Bool
-    public var running: Bool
-    public var status: String
-    public var mode: String
-    public var scheduleSpec: String
-    public var humanSchedule: String
-    public var profile: String
-    public var runCount: UInt64
-    public var consecutiveFailures: UInt64
-    public var nextRunLocal: String?
-    public var lastRunLocal: String?
-    public var lastStatus: String?
-    public var lastError: String?
-    public var latestTurnId: UInt64?
-
-    public init(
-        id: UInt64,
-        name: String,
-        title: String,
-        enabled: Bool = true,
-        managed: Bool = false,
-        running: Bool = false,
-        status: String = "idle",
-        mode: String = "agent",
-        scheduleSpec: String = "",
-        humanSchedule: String = "",
-        profile: String = "",
-        runCount: UInt64 = 0,
-        consecutiveFailures: UInt64 = 0,
-        nextRunLocal: String? = nil,
-        lastRunLocal: String? = nil,
-        lastStatus: String? = nil,
-        lastError: String? = nil,
-        latestTurnId: UInt64? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.title = title
-        self.enabled = enabled
-        self.managed = managed
-        self.running = running
-        self.status = status
-        self.mode = mode
-        self.scheduleSpec = scheduleSpec
-        self.humanSchedule = humanSchedule
-        self.profile = profile
-        self.runCount = runCount
-        self.consecutiveFailures = consecutiveFailures
-        self.nextRunLocal = nextRunLocal
-        self.lastRunLocal = lastRunLocal
-        self.lastStatus = lastStatus
-        self.lastError = lastError
-        self.latestTurnId = latestTurnId
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.id = try c.decodeFlex(UInt64.self, "id")
-        self.name = try c.decodeFlex(String.self, "name")
-        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? self.name
-        self.enabled = try c.decodeFlexIfPresent(Bool.self, "enabled") ?? true
-        self.managed = try c.decodeFlexIfPresent(Bool.self, "managed") ?? false
-        self.running = try c.decodeFlexIfPresent(Bool.self, "running") ?? false
-        self.status = try c.decodeFlexIfPresent(String.self, "status") ?? "idle"
-        self.mode = try c.decodeFlexIfPresent(String.self, "mode") ?? "agent"
-        self.scheduleSpec = try c.decodeFlexIfPresent(String.self, "scheduleSpec", "schedule_spec") ?? ""
-        self.humanSchedule = try c.decodeFlexIfPresent(String.self, "humanSchedule", "human_schedule") ?? ""
-        self.profile = try c.decodeFlexIfPresent(String.self, "profile") ?? ""
-        self.runCount = try c.decodeFlexIfPresent(UInt64.self, "runCount", "run_count") ?? 0
-        self.consecutiveFailures = try c.decodeFlexIfPresent(UInt64.self, "consecutiveFailures", "consecutive_failures") ?? 0
-        self.nextRunLocal = try c.decodeFlexIfPresent(String.self, "nextRunLocal", "next_run_local")
-        self.lastRunLocal = try c.decodeFlexIfPresent(String.self, "lastRunLocal", "last_run_local")
-        self.lastStatus = try c.decodeFlexIfPresent(String.self, "lastStatus", "last_status")
-        self.lastError = try c.decodeFlexIfPresent(String.self, "lastError", "last_error")
-        self.latestTurnId = try c.decodeFlexIfPresent(UInt64.self, "latestTurnId", "latest_turn_id")
-    }
-}
-
-public struct ViewerScheduleRun: Codable, Equatable, Identifiable, Sendable {
-    public var id: UInt64 { turnId }
-    public var turnId: UInt64
-    public var status: String
-    public var createdAt: String
-    public var durationMs: UInt64?
-    public var headline: String
-    public var suppressedToken: String?
-    public var failReason: String?
-    public var errorMessage: String?
-    public var widgetCount: Int
-
-    public init(
-        turnId: UInt64,
-        status: String = "completed",
-        createdAt: String = "",
-        durationMs: UInt64? = nil,
-        headline: String = "",
-        suppressedToken: String? = nil,
-        failReason: String? = nil,
-        errorMessage: String? = nil,
-        widgetCount: Int = 0
-    ) {
-        self.turnId = turnId
-        self.status = status
-        self.createdAt = createdAt
-        self.durationMs = durationMs
-        self.headline = headline
-        self.suppressedToken = suppressedToken
-        self.failReason = failReason
-        self.errorMessage = errorMessage
-        self.widgetCount = widgetCount
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.turnId = try c.decodeFlex(UInt64.self, "turnId", "turn_id")
-        self.status = try c.decodeFlexIfPresent(String.self, "status") ?? "completed"
-        self.createdAt = try c.decodeFlexIfPresent(String.self, "createdAt", "created_at") ?? ""
-        self.durationMs = try c.decodeFlexIfPresent(UInt64.self, "durationMs", "duration_ms")
-        self.headline = try c.decodeFlexIfPresent(String.self, "headline") ?? ""
-        self.suppressedToken = try c.decodeFlexIfPresent(String.self, "suppressedToken", "suppressed_token")
-        self.failReason = try c.decodeFlexIfPresent(String.self, "failReason", "fail_reason")
-        self.errorMessage = try c.decodeFlexIfPresent(String.self, "errorMessage", "error_message")
-        self.widgetCount = try c.decodeFlexIfPresent(Int.self, "widgetCount", "widget_count") ?? 0
-    }
-}
-
-public struct ViewerScheduleDetail: Codable, Equatable, Identifiable, Sendable {
-    public var id: UInt64 { summary.id }
-    public var summary: ViewerScheduleSummary
-    public var prompt: String
-    public var script: String
-    public var noAgent: Bool
-    public var suppressToken: String?
-    public var failureDeliver: String
-    public var maxRuns: UInt64?
-    public var expiresAtLocal: String?
-    public var recentRuns: [ViewerScheduleRun]
-    public var latestTurn: ViewerTurn?
-
-    public init(
-        summary: ViewerScheduleSummary,
-        prompt: String = "",
-        script: String = "",
-        noAgent: Bool = false,
-        suppressToken: String? = nil,
-        failureDeliver: String = "notify",
-        maxRuns: UInt64? = nil,
-        expiresAtLocal: String? = nil,
-        recentRuns: [ViewerScheduleRun] = [],
-        latestTurn: ViewerTurn? = nil
-    ) {
-        self.summary = summary
-        self.prompt = prompt
-        self.script = script
-        self.noAgent = noAgent
-        self.suppressToken = suppressToken
-        self.failureDeliver = failureDeliver
-        self.maxRuns = maxRuns
-        self.expiresAtLocal = expiresAtLocal
-        self.recentRuns = recentRuns
-        self.latestTurn = latestTurn
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.summary = try c.decodeFlex(ViewerScheduleSummary.self, "summary")
-        self.prompt = try c.decodeFlexIfPresent(String.self, "prompt") ?? ""
-        self.script = try c.decodeFlexIfPresent(String.self, "script") ?? ""
-        self.noAgent = try c.decodeFlexIfPresent(Bool.self, "noAgent", "no_agent") ?? false
-        self.suppressToken = try c.decodeFlexIfPresent(String.self, "suppressToken", "suppress_token")
-        self.failureDeliver = try c.decodeFlexIfPresent(String.self, "failureDeliver", "failure_deliver") ?? "notify"
-        self.maxRuns = try c.decodeFlexIfPresent(UInt64.self, "maxRuns", "max_runs")
-        self.expiresAtLocal = try c.decodeFlexIfPresent(String.self, "expiresAtLocal", "expires_at_local")
-        self.recentRuns = try c.decodeFlexIfPresent([ViewerScheduleRun].self, "recentRuns", "recent_runs") ?? []
-        self.latestTurn = try c.decodeFlexIfPresent(ViewerTurn.self, "latestTurn", "latest_turn")
-    }
-}
-
-// MARK: - Coding Sessions, Resume State, Boot, Status & Bridge Helpers
-
-public struct CodingSessionItem: Codable, Equatable, Identifiable, Sendable {
-    public var id: String
-    public var cli: String
-    public var convId: String?
-    public var projectSlug: String?
-    public var cwd: String
-    public var title: String
-    public var model: String
-    public var owner: String
-    public var status: String
-    public var tmuxPane: String?
-    public var tmuxWindow: String?
-    public var handbackRequested: Bool
-    public var createdAtMs: Int64
-    public var updatedAtMs: Int64
-    public var handedOffAtMs: Int64?
-    public var lastSummary: String
-    public var lastError: String?
-    public var parentTurnId: UInt64?
-    public var pendingQuestion: AnyCodable?
-    public var lastOutputPath: String?
-    public var targetHost: String
-    public var sandboxId: String?
-
-    public init(
-        id: String,
-        cli: String,
-        convId: String? = nil,
-        projectSlug: String? = nil,
-        cwd: String = "",
-        title: String = "",
-        model: String = "",
-        owner: String = "agent",
-        status: String = "idle",
-        tmuxPane: String? = nil,
-        tmuxWindow: String? = nil,
-        handbackRequested: Bool = false,
-        createdAtMs: Int64 = 0,
-        updatedAtMs: Int64 = 0,
-        handedOffAtMs: Int64? = nil,
-        lastSummary: String = "",
-        lastError: String? = nil,
-        parentTurnId: UInt64? = nil,
-        pendingQuestion: AnyCodable? = nil,
-        lastOutputPath: String? = nil,
-        targetHost: String = "local",
-        sandboxId: String? = nil
-    ) {
-        self.id = id
-        self.cli = cli
-        self.convId = convId
-        self.projectSlug = projectSlug
-        self.cwd = cwd
-        self.title = title
-        self.model = model
-        self.owner = owner
-        self.status = status
-        self.tmuxPane = tmuxPane
-        self.tmuxWindow = tmuxWindow
-        self.handbackRequested = handbackRequested
-        self.createdAtMs = createdAtMs
-        self.updatedAtMs = updatedAtMs
-        self.handedOffAtMs = handedOffAtMs
-        self.lastSummary = lastSummary
-        self.lastError = lastError
-        self.parentTurnId = parentTurnId
-        self.pendingQuestion = pendingQuestion
-        self.lastOutputPath = lastOutputPath
-        self.targetHost = targetHost
-        self.sandboxId = sandboxId
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.id = try c.decodeFlex(String.self, "id")
-        self.cli = try c.decodeFlexIfPresent(String.self, "cli") ?? ""
-        self.convId = try c.decodeFlexIfPresent(String.self, "convId", "conv_id")
-        self.projectSlug = try c.decodeFlexIfPresent(String.self, "projectSlug", "project_slug")
-        self.cwd = try c.decodeFlexIfPresent(String.self, "cwd") ?? ""
-        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? ""
-        self.model = try c.decodeFlexIfPresent(String.self, "model") ?? ""
-        self.owner = try c.decodeFlexIfPresent(String.self, "owner") ?? "agent"
-        self.status = try c.decodeFlexIfPresent(String.self, "status") ?? "idle"
-        self.tmuxPane = try c.decodeFlexIfPresent(String.self, "tmuxPane", "tmux_pane")
-        self.tmuxWindow = try c.decodeFlexIfPresent(String.self, "tmuxWindow", "tmux_window")
-        self.handbackRequested = try c.decodeFlexIfPresent(Bool.self, "handbackRequested", "handback_requested") ?? false
-        self.createdAtMs = try c.decodeFlexIfPresent(Int64.self, "createdAtMs", "created_at_ms") ?? 0
-        self.updatedAtMs = try c.decodeFlexIfPresent(Int64.self, "updatedAtMs", "updated_at_ms") ?? 0
-        self.handedOffAtMs = try c.decodeFlexIfPresent(Int64.self, "handedOffAtMs", "handed_off_at_ms")
-        self.lastSummary = try c.decodeFlexIfPresent(String.self, "lastSummary", "last_summary") ?? ""
-        self.lastError = try c.decodeFlexIfPresent(String.self, "lastError", "last_error")
-        self.parentTurnId = try c.decodeFlexIfPresent(UInt64.self, "parentTurnId", "parent_turn_id")
-        self.pendingQuestion = try c.decodeFlexIfPresent(AnyCodable.self, "pendingQuestion", "pending_question")
-        self.lastOutputPath = try c.decodeFlexIfPresent(String.self, "lastOutputPath", "last_output_path")
-        self.targetHost = try c.decodeFlexIfPresent(String.self, "targetHost", "target_host") ?? "local"
-        self.sandboxId = try c.decodeFlexIfPresent(String.self, "sandboxId", "sandbox_id")
-    }
-}
+// MARK: - Boot & Look
 
 public struct ViewerResumeState: Codable, Equatable, Sendable {
-    public var viewMode: String
     public var turnId: UInt64?
     public var file: String?
-    public var scheduleTarget: String?
-    public var projectSlug: String?
     public var scrollY: Double
 
     public init(
-        viewMode: String = "thread",
         turnId: UInt64? = nil,
         file: String? = nil,
-        scheduleTarget: String? = nil,
-        projectSlug: String? = nil,
         scrollY: Double = 0
     ) {
-        self.viewMode = viewMode
         self.turnId = turnId
         self.file = file
-        self.scheduleTarget = scheduleTarget
-        self.projectSlug = projectSlug
         self.scrollY = scrollY
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: FlexKey.self)
-        self.viewMode = try c.decodeFlexIfPresent(String.self, "viewMode", "view_mode") ?? "thread"
         self.turnId = try c.decodeFlexIfPresent(UInt64.self, "turnId", "turn_id")
         self.file = try c.decodeFlexIfPresent(String.self, "file")
-        self.scheduleTarget = try c.decodeFlexIfPresent(String.self, "scheduleTarget", "schedule_target")
-        self.projectSlug = try c.decodeFlexIfPresent(String.self, "projectSlug", "project_slug")
         self.scrollY = try c.decodeFlexIfPresent(Double.self, "scrollY", "scroll_y") ?? 0
     }
 }
@@ -1419,14 +832,18 @@ public struct WallpaperPalette: Codable, Equatable, Sendable {
     public var primaryRgb: String
     public var secondaryRgb: String
     public var onPrimaryHex: String
+    /// The color of what waits for the reader, if the palette has one of its own for that.
+    public var needsYouRgb: String?
 
     public init(
         primaryHex: String,
         secondaryHex: String,
         primaryRgb: String,
         secondaryRgb: String,
-        onPrimaryHex: String
+        onPrimaryHex: String,
+        needsYouRgb: String? = nil
     ) {
+        self.needsYouRgb = needsYouRgb
         self.primaryHex = primaryHex
         self.secondaryHex = secondaryHex
         self.primaryRgb = primaryRgb
@@ -1440,6 +857,7 @@ public struct WallpaperPalette: Codable, Equatable, Sendable {
         self.secondaryHex = try c.decodeFlex(String.self, "secondaryHex", "secondary_hex")
         self.primaryRgb = try c.decodeFlex(String.self, "primaryRgb", "primary_rgb")
         self.secondaryRgb = try c.decodeFlex(String.self, "secondaryRgb", "secondary_rgb")
+        self.needsYouRgb = try c.decodeFlexIfPresent(String.self, "needsYouRgb", "needs_you_rgb")
         // `~/.theme/palette.json` names only the two colors, so the text color is worked out here.
         self.onPrimaryHex = try c.decodeFlexIfPresent(String.self, "onPrimaryHex", "on_primary_hex")
             ?? Self.onPrimaryHex(forRgb: primaryRgb)
@@ -1492,14 +910,8 @@ public struct BootPayload: Codable, Equatable, Sendable {
     public var systemDark: Bool?
     public var dropCap: Bool
     public var resumeState: ViewerResumeState?
-    public var initialView: String?
     public var thread: ViewerThread?
     public var history: ViewerHistoryFeed?
-    public var projects: [ViewerProjectSummary]
-    public var projectDetail: ViewerProjectDetail?
-    public var schedules: [ViewerScheduleSummary]
-    public var scheduleDetail: ViewerScheduleDetail?
-    public var memory: MemorySnapshot?
     public var vaultDir: String?
     public var stateDir: String?
     public var remoteMode: Bool
@@ -1518,14 +930,8 @@ public struct BootPayload: Codable, Equatable, Sendable {
         systemDark: Bool? = nil,
         dropCap: Bool = false,
         resumeState: ViewerResumeState? = nil,
-        initialView: String? = nil,
         thread: ViewerThread? = nil,
         history: ViewerHistoryFeed? = nil,
-        projects: [ViewerProjectSummary] = [],
-        projectDetail: ViewerProjectDetail? = nil,
-        schedules: [ViewerScheduleSummary] = [],
-        scheduleDetail: ViewerScheduleDetail? = nil,
-        memory: MemorySnapshot? = nil,
         vaultDir: String? = nil,
         stateDir: String? = nil,
         remoteMode: Bool = false
@@ -1543,14 +949,8 @@ public struct BootPayload: Codable, Equatable, Sendable {
         self.systemDark = systemDark
         self.dropCap = dropCap
         self.resumeState = resumeState
-        self.initialView = initialView
         self.thread = thread
         self.history = history
-        self.projects = projects
-        self.projectDetail = projectDetail
-        self.schedules = schedules
-        self.scheduleDetail = scheduleDetail
-        self.memory = memory
         self.vaultDir = vaultDir
         self.stateDir = stateDir
         self.remoteMode = remoteMode
@@ -1571,14 +971,8 @@ public struct BootPayload: Codable, Equatable, Sendable {
         self.systemDark = try c.decodeFlexIfPresent(Bool.self, "systemDark", "system_dark")
         self.dropCap = try c.decodeFlexIfPresent(Bool.self, "dropCap", "drop_cap") ?? false
         self.resumeState = try c.decodeFlexIfPresent(ViewerResumeState.self, "resumeState", "resume_state")
-        self.initialView = try c.decodeFlexIfPresent(String.self, "initialView", "initial_view")
         self.thread = try c.decodeFlexIfPresent(ViewerThread.self, "thread")
         self.history = try c.decodeFlexIfPresent(ViewerHistoryFeed.self, "history")
-        self.projects = try c.decodeFlexIfPresent([ViewerProjectSummary].self, "projects") ?? []
-        self.projectDetail = try c.decodeFlexIfPresent(ViewerProjectDetail.self, "projectDetail", "project_detail")
-        self.schedules = try c.decodeFlexIfPresent([ViewerScheduleSummary].self, "schedules") ?? []
-        self.scheduleDetail = try c.decodeFlexIfPresent(ViewerScheduleDetail.self, "scheduleDetail", "schedule_detail")
-        self.memory = try c.decodeFlexIfPresent(MemorySnapshot.self, "memory")
         self.vaultDir = try c.decodeFlexIfPresent(String.self, "vaultDir", "vault_dir")
         self.stateDir = try c.decodeFlexIfPresent(String.self, "stateDir", "state_dir")
         self.remoteMode = try c.decodeFlexIfPresent(Bool.self, "remoteMode", "remote_mode") ?? false
@@ -1590,8 +984,6 @@ public struct BridgeStatus: Codable, Equatable, Sendable {
     public var remoteMode: Bool
     public var activeThreads: [ViewerActiveThread]
     public var queuedThreads: Int
-    public var runningScheduleIds: [UInt64]
-    public var codingSessionsCount: Int
     public var pendingQuestionsCount: Int
     public var speaking: Bool
     public var speakingTurnId: UInt64?
@@ -1604,8 +996,6 @@ public struct BridgeStatus: Codable, Equatable, Sendable {
         remoteMode: Bool = false,
         activeThreads: [ViewerActiveThread] = [],
         queuedThreads: Int = 0,
-        runningScheduleIds: [UInt64] = [],
-        codingSessionsCount: Int = 0,
         pendingQuestionsCount: Int = 0,
         speaking: Bool = false,
         speakingTurnId: UInt64? = nil,
@@ -1617,8 +1007,6 @@ public struct BridgeStatus: Codable, Equatable, Sendable {
         self.remoteMode = remoteMode
         self.activeThreads = activeThreads
         self.queuedThreads = queuedThreads
-        self.runningScheduleIds = runningScheduleIds
-        self.codingSessionsCount = codingSessionsCount
         self.pendingQuestionsCount = pendingQuestionsCount
         self.speaking = speaking
         self.speakingTurnId = speakingTurnId
@@ -1634,8 +1022,6 @@ public struct BridgeStatus: Codable, Equatable, Sendable {
         let threads = try c.decodeFlexIfPresent([ViewerActiveThread].self, "activeThreads", "active_threads") ?? []
         self.activeThreads = threads
         self.queuedThreads = try c.decodeFlexIfPresent(Int.self, "queuedThreads", "queued_threads") ?? 0
-        self.runningScheduleIds = try c.decodeFlexIfPresent([UInt64].self, "runningScheduleIds", "running_schedule_ids", "runningSchedules", "running_schedules") ?? []
-        self.codingSessionsCount = try c.decodeFlexIfPresent(Int.self, "codingSessionsCount", "coding_sessions_count") ?? 0
         let derivedPending = threads.filter { $0.status == "needs_attention" || $0.pendingQuestion != nil }.count
         self.pendingQuestionsCount = try c.decodeFlexIfPresent(Int.self, "pendingQuestionsCount", "pending_questions_count", "needsAttentionCount", "needs_attention_count") ?? derivedPending
         self.speaking = try c.decodeFlexIfPresent(Bool.self, "speaking") ?? false

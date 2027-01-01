@@ -5,34 +5,12 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public struct Brand: Decodable, Equatable, Sendable {
         public let app: String
         public let ai: String
-        public let windowTitleWith: String
     }
 
     public struct Ask: Decodable, Equatable, Sendable {
         public let action: String
         public let placeholder: String
         public let queuePlaceholder: String
-        public let emptySubtitle: String
-    }
-
-    public struct Sections: Decodable, Equatable, Sendable {
-        public let conversations: String
-        public let activeConversations: String
-        public let projects: String
-        public let schedules: String
-        public let memory: String
-        public let coding: String
-        public let codingSessions: String
-    }
-
-    public struct Schedules: Decodable, Equatable, Sendable {
-        public let pause: String
-        public let paused: String
-        public let resume: String
-        public let resumed: String
-        public let delete: String
-        public let deleted: String
-        public let managedPauseHint: String
     }
 
     public struct Thinking: Decodable, Equatable, Sendable {
@@ -59,7 +37,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let yes: String
         public let no: String
         public let answerHint: String
-        public let otherAnswerHint: String
         public let sendAnswer: String
         public let copyAnswer: String
         public let cancelled: String
@@ -181,24 +158,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let unknown: String
     }
 
-    public struct Status: Decodable, Equatable, Sendable {
-        public let connected: String
-        public let connecting: String
-        public let offline: String
-        public let revoked: String
-        public let error: String
-    }
-
     public struct Empty: Decodable, Equatable, Sendable {
         public let conversations: String
-        public let projects: String
-        public let schedules: String
-        public let codingSessions: String
-    }
-
-    public struct Coding: Decodable, Equatable, Sendable {
-        public let takeover: String
-        public let handback: String
     }
 
     /// What the desktop apps say where an answer is written to a file.
@@ -266,29 +227,17 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
 
     public let brand: Brand
     public let ask: Ask
-    public let sections: Sections
     public let list: List
-    public let schedules: Schedules
     public let thinking: Thinking
     public let turn: Turn
     public let composer: Composer
     public let action: Action
     public let time: Time
     public let fail: Fail
-    public let status: Status
     public let empty: Empty
-    public let coding: Coding
     public let exportSheet: ExportSheet
     public let shortcuts: Shortcuts
     public let card: Card
-
-    public func windowTitle(_ subtitle: String) -> String {
-        let trimmed = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed == brand.app {
-            return brand.app
-        }
-        return brand.windowTitleWith.replacingOccurrences(of: "{title}", with: trimmed)
-    }
 
     public var defaultThinkingLabels: [String: String] {
         [
@@ -302,23 +251,12 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public static let fallback = SharedCopy(
         brand: Brand(
             app: "Hey Computer",
-            ai: "Computer",
-            windowTitleWith: "Hey Computer — {title}"
+            ai: "Computer"
         ),
         ask: Ask(
             action: "Ask Computer",
             placeholder: "Ask Computer…",
-            queuePlaceholder: "Queue follow-up…",
-            emptySubtitle: "Ask a question below to start a new conversation."
-        ),
-        sections: Sections(
-            conversations: "Conversations",
-            activeConversations: "Active",
-            projects: "Projects",
-            schedules: "Schedules",
-            memory: "Memory",
-            coding: "Coding",
-            codingSessions: "Coding Sessions"
+            queuePlaceholder: "Queue follow-up…"
         ),
         list: List(
             all: "All conversations",
@@ -340,15 +278,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             open: "Open conversation",
             notLoaded: "Could not load the conversations",
             onlyThisDevice: "No connection, so only this device was searched"
-        ),
-        schedules: Schedules(
-            pause: "Pause",
-            paused: "Paused",
-            resume: "Resume",
-            resumed: "Resumed",
-            delete: "Delete",
-            deleted: "Deleted",
-            managedPauseHint: "Managed in config — pause instead of deleting"
         ),
         thinking: Thinking(
             deep: "Pondering hard…",
@@ -373,7 +302,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             yes: "Yes",
             no: "No",
             answerHint: "Type your answer…",
-            otherAnswerHint: "Or type another answer…",
             sendAnswer: "Send answer",
             copyAnswer: "Copy answer",
             cancelled: "Stopped",
@@ -484,22 +412,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             mayHaveArrived: "Connection lost. Your message may have arrived.",
             unknown: "Request failed"
         ),
-        status: Status(
-            connected: "Connected",
-            connecting: "Connecting…",
-            offline: "Offline",
-            revoked: "Revoked",
-            error: "Error"
-        ),
         empty: Empty(
-            conversations: "No conversations yet",
-            projects: "No projects found",
-            schedules: "No schedules configured",
-            codingSessions: "No coding sessions"
-        ),
-        coding: Coding(
-            takeover: "Take over from Computer",
-            handback: "Hand back to Computer"
+            conversations: "No conversations yet"
         ),
         exportSheet: ExportSheet(
             hint: "Goes to the Downloads folder and replaces no file there.",
