@@ -451,7 +451,9 @@ impl List for History {
             Talk::Past(_) => turn,
         };
         let about = about.to_string();
-        let reply = [about.as_str(), "--context", &title];
+        // In one word, as a title can begin with a dash
+        let title = format!("--context={title}");
+        let reply = [about.as_str(), &title];
         let turn_id = turn.to_string();
         let view = ["view", "--turn-id", &turn_id, "--focus-composer"];
         match action {
@@ -995,13 +997,13 @@ mod tests {
         let bench = Bench::new("history-about");
         let daemon = FakeDaemon::start(&bench);
         for (row, action, called) in [
-            ("41", "reply", "ask 41 --context Plan the garden"),
+            ("41", "reply", "ask 41 --context=Plan the garden"),
             (
                 "41",
                 "nudge",
-                "ask 41 --context Plan the garden --interrupt",
+                "ask 41 --context=Plan the garden --interrupt",
             ),
-            ("38", "reply", "ask 40 --context Bread without yeast"),
+            ("38", "reply", "ask 40 --context=Bread without yeast"),
         ] {
             let (mut window, tools) = opened(&bench, &daemon).await;
             window.pick(row, action).await;
