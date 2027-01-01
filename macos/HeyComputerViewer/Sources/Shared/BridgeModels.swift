@@ -339,7 +339,7 @@ public struct InboxMessage: Codable, Equatable, Identifiable, Sendable {
     public var atMs: Int64
     public var from: String
     public var text: String
-    /// The turn that it becomes, for a message that this app has sent. The daemon does not name it.
+    /// The turn that it becomes. A message from another conversation becomes none.
     public var turnId: UInt64?
 
     public init(atMs: Int64 = 0, from: String = "user", text: String, turnId: UInt64? = nil) {

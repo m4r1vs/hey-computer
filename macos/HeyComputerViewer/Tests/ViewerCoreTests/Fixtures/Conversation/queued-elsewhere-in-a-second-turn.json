@@ -5,7 +5,7 @@
     ]}, "activatedDayPlanDates": [], "activeTurnId": 12},
     {"type": "stream_start", "optimistic": true, "id": "stream-2", "localId": "stream-2", "conversationId": 12, "prompt": "And tomorrow?", "hidePrompt": false, "profile": "", "badge": "default", "projectSlug": null, "status": "running", "createdAt": "2026-03-02 09:31"},
     {"type": "stream_start", "id": 13, "turnId": 13, "prompt": "And tomorrow?", "hidePrompt": false, "createdAt": "2026-03-02 09:31", "localId": "stream-2", "conversationId": 12},
-    {"type": "stream_inbox_queued", "conversationId": 44, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices."}, "stream": 44}
+    {"type": "stream_inbox_queued", "conversationId": 44, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices.", "turn_id": 60}, "stream": 44}
   ],
   "expect": {
     "items": [

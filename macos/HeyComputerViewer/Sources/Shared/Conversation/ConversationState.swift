@@ -30,9 +30,6 @@ public struct ConversationState: Equatable, Sendable {
     var asks: [UInt64: BridgeAsk]
     /// What `need` is derived from, beside the turns.
     var follow: FollowUp
-    /// What this app has queued. The daemon tells of a message that waits without its turn, which is what
-    /// takes it back. It outlives the page, as the messages do.
-    var waiting: [WaitingMessage] = []
 
     public init() {
         thread = nil
@@ -54,15 +51,6 @@ public struct ConversationState: Equatable, Sendable {
         guard let turn = liveTurn, let stream = turn.stream else { return nil }
         return LiveStream(key: turn.key, conversation: stream.conversation, label: stream.label)
     }
-}
-
-struct WaitingMessage: Equatable, Sendable {
-    /// Of the conversation, as far as it is known.
-    var root: UInt64?
-    var text: String
-    var turnId: UInt64
-    /// Taken back. The daemon may still tell of it.
-    var isGone = false
 }
 
 struct BridgeAsk: Equatable, Sendable {
