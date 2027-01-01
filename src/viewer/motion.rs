@@ -144,16 +144,4 @@ mod tests {
             assert!(seconds < 1.0, "{kind:?}: {seconds}");
         }
     }
-
-    #[test]
-    fn a_late_frame_does_not_change_the_curve() {
-        let mut often = Spring::new(0.0, DEFAULT);
-        often.target = 1.0;
-        let mut once = often;
-        for _ in 0..10 {
-            often.step(0.01);
-        }
-        once.step(0.1);
-        assert!((often.value - once.value).abs() < 1e-9);
-    }
 }

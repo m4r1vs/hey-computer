@@ -205,20 +205,13 @@ impl ModalOverlayWidgets {
         self.kind.set(ModalKind::None);
     }
 
-    /// Show the `Ctrl+E` Export modal offering `.md`, `.html`, and `.txt` (no PDF).
-    pub fn show_export(
-        &self,
-        initial_scope: ExportScope,
-        turn_count: usize,
-        on_export: Rc<dyn Fn(ExportFormat, ExportScope)>,
-    ) {
-        let words = &copy::shared().export_sheet;
+    /// An empty one, with its name and a button to close it.
+    fn sheet(&self, width: i32, title: &str, hint: &str) -> gtk4::Box {
         clear_box(&self.card_holder);
-
         let card = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(14)
-            .width_request(440)
+            .width_request(width)
             .css_classes(["hc-modal-card"])
             .build();
 
@@ -230,15 +223,16 @@ impl ModalOverlayWidgets {
             .build();
         title_col.append(
             &gtk4::Label::builder()
-                .label(&copy::shared().action.export)
+                .label(title)
                 .xalign(0.0)
                 .css_classes(["hc-card-title"])
                 .build(),
         );
         title_col.append(
             &gtk4::Label::builder()
-                .label(&words.hint)
+                .label(hint)
                 .xalign(0.0)
+                .wrap(true)
                 .css_classes(["hc-card-subtitle"])
                 .build(),
         );
@@ -255,6 +249,18 @@ impl ModalOverlayWidgets {
         head.append(&title_col);
         head.append(&close_btn);
         card.append(&head);
+        card
+    }
+
+    /// Show the `Ctrl+E` Export modal offering `.md`, `.html`, and `.txt` (no PDF).
+    pub fn show_export(
+        &self,
+        initial_scope: ExportScope,
+        turn_count: usize,
+        on_export: Rc<dyn Fn(ExportFormat, ExportScope)>,
+    ) {
+        let words = &copy::shared().export_sheet;
+        let card = self.sheet(440, &copy::shared().action.export, &words.hint);
 
         // Scope toggle: this answer or the whole conversation
         let scope_cell = Rc::new(Cell::new(if turn_count <= 1 {
@@ -428,49 +434,7 @@ impl ModalOverlayWidgets {
     /// Show the 2-column Linux Keyboard Shortcuts cheatsheet (`?`).
     pub fn show_shortcuts(&self) {
         let words = &copy::shared().shortcuts;
-        clear_box(&self.card_holder);
-
-        let card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(14)
-            .width_request(820)
-            .css_classes(["hc-modal-card"])
-            .build();
-
-        let head = gtk4::Box::builder().spacing(8).build();
-        let title_col = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(2)
-            .hexpand(true)
-            .build();
-        title_col.append(
-            &gtk4::Label::builder()
-                .label(&copy::shared().action.shortcuts)
-                .xalign(0.0)
-                .css_classes(["hc-card-title"])
-                .build(),
-        );
-        title_col.append(
-            &gtk4::Label::builder()
-                .label(&words.hint)
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["hc-card-subtitle"])
-                .build(),
-        );
-        let close_btn = gtk4::Button::builder()
-            .child(&SignIcon::new(Sign::Close, 20))
-            .valign(gtk4::Align::Start)
-            .css_classes(["hc-round"])
-            .focusable(false)
-            .build();
-        {
-            let this = self.clone();
-            close_btn.connect_clicked(move |_| this.close());
-        }
-        head.append(&title_col);
-        head.append(&close_btn);
-        card.append(&head);
+        let card = self.sheet(820, &copy::shared().action.shortcuts, &words.hint);
 
         let grid = gtk4::Grid::builder()
             .column_spacing(28)

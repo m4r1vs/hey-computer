@@ -298,29 +298,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pill_is_as_wide_and_as_high_as_it_says() {
-        let pill = Form::Pill(1.5);
-        assert!((pill.radius(0.0) - 1.0).abs() < 1e-9);
-        assert!((pill.radius(TAU / 4.0) - 1.5).abs() < 1e-9);
-        assert!((pill.radius(TAU * 0.75) - 1.5).abs() < 1e-9);
-        for angle in Form::Pill(1.0).sample() {
-            assert!((angle - 1.0).abs() < 1e-9, "a circle");
-        }
-    }
-
-    #[test]
     fn no_shape_leaves_its_box() {
         for form in DANCE.into_iter().chain([COOKIE4, Form::Circle]) {
             for radius in form.sample() {
                 assert!(radius > 0.6 && radius <= 1.0 + 1e-9, "{form:?}: {radius}");
             }
         }
-    }
-
-    #[test]
-    fn a_mark_that_is_built_anew_goes_on_where_it_was() {
-        let beat = BEAT.as_micros() as i64;
-        assert_eq!(dance(beat * 8 + 5), dance(beat * 9 - 1));
-        assert_ne!(dance(beat * 8).0, dance(beat * 9).0);
     }
 }

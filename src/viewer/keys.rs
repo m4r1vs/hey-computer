@@ -89,7 +89,7 @@ pub struct KeyDispatcher {
 pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
     let controller = gtk4::EventControllerKey::new();
     controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    let last_g: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let last_g = Cell::new(None::<Instant>);
 
     let window = dispatcher.window.clone();
     controller.connect_key_pressed(move |_ctrl, key, _keycode, mods| {
@@ -97,19 +97,18 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         let super_mod = mods.contains(gdk::ModifierType::SUPER_MASK);
+        let last = last_g.take();
         let ctrl_only = ctrl && !alt && !super_mod && !shift;
         let no_mods = !ctrl && !alt && !super_mod;
 
         // 1. Ctrl+q ALWAYS closes the window.
         if ctrl && !alt && !super_mod && matches!(key, gdk::Key::q | gdk::Key::Q) {
-            last_g.set(None);
             (dispatcher.on_close_window)();
             return glib::Propagation::Stop;
         }
 
         let modal_open = (dispatcher.modal_kind)() != ModalKind::None;
         if ctrl_only && !modal_open && matches!(key, gdk::Key::k | gdk::Key::K) {
-            last_g.set(None);
             if (dispatcher.is_on_list)() && !(dispatcher.is_switcher_open)() {
                 dispatcher.list_entry.grab_focus();
             } else {
@@ -127,7 +126,6 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
 
         // 2. Escape (never stops a running answer).
         if key == gdk::Key::Escape {
-            last_g.set(None);
             let action = resolve_escape(EscapeContext {
                 has_card_day_selected: (dispatcher.has_card_day_selected)(),
                 input_focused,
@@ -171,14 +169,11 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
             && !(dispatcher.is_on_list)()
             && (dispatcher.on_answer)(yes)
         {
-            last_g.set(None);
             return glib::Propagation::Stop;
         }
 
         // 3. Input Mode (any Entry / TextView / card Field has focus).
         if input_focused {
-            last_g.set(None);
-
             // Ctrl+w deletes a word backward inside text inputs (matches docs/VIEWER_SHORTCUTS.md).
             if ctrl_only && matches!(key, gdk::Key::w | gdk::Key::W) {
                 if let Some(ref w) = focus
@@ -261,7 +256,6 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
         // 4. Modal overlay open (non-input focus)
         let active_modal = (dispatcher.modal_kind)();
         if active_modal != ModalKind::None {
-            last_g.set(None);
             let is_shortcuts_toggle = active_modal == ModalKind::Shortcuts
                 && (key == gdk::Key::question || key.to_unicode() == Some('?'));
             let is_quit_modal = !shift && matches!(key, gdk::Key::q);
@@ -280,7 +274,6 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
 
         // 6. All conversations
         if (dispatcher.is_on_list)() {
-            last_g.set(None);
             let ch = key.to_unicode().filter(|_| no_mods);
             let next = key == gdk::Key::Down
                 || ch == Some('j')
@@ -322,141 +315,47 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
 
         // 7. A conversation, without the focus in an input
         if ctrl_only {
-            last_g.set(None);
             match key {
-                gdk::Key::y | gdk::Key::Y => {
-                    (dispatcher.on_scroll_step)(-36.0);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::d | gdk::Key::D => {
-                    (dispatcher.on_scroll_half_page)(true);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::u | gdk::Key::U => {
-                    (dispatcher.on_scroll_half_page)(false);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::o | gdk::Key::O => {
-                    (dispatcher.on_jump_back)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::i | gdk::Key::I => {
-                    (dispatcher.on_jump_forward)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::f | gdk::Key::F => {
-                    (dispatcher.on_open_find)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::e | gdk::Key::E => {
-                    (dispatcher.on_open_export)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::w | gdk::Key::W => {
-                    (dispatcher.on_close_window)();
-                    return glib::Propagation::Stop;
-                }
+                gdk::Key::y | gdk::Key::Y => (dispatcher.on_scroll_step)(-36.0),
+                gdk::Key::d | gdk::Key::D => (dispatcher.on_scroll_half_page)(true),
+                gdk::Key::u | gdk::Key::U => (dispatcher.on_scroll_half_page)(false),
+                gdk::Key::o | gdk::Key::O => (dispatcher.on_jump_back)(),
+                gdk::Key::i | gdk::Key::I => (dispatcher.on_jump_forward)(),
+                gdk::Key::f | gdk::Key::F => (dispatcher.on_open_find)(),
+                gdk::Key::e | gdk::Key::E => (dispatcher.on_open_export)(),
+                gdk::Key::w | gdk::Key::W => (dispatcher.on_close_window)(),
                 _ => return glib::Propagation::Proceed,
             }
-        }
-
-        if no_mods {
-            let ch = key.to_unicode();
-            if ch == Some('g') {
-                let now = Instant::now();
-                if last_g
-                    .get()
-                    .is_some_and(|prev| now.duration_since(prev) <= GG_CHORD_TIMEOUT)
-                {
-                    last_g.set(None);
+        } else if no_mods {
+            match key.to_unicode() {
+                Some('g') if last.is_some_and(|last| last.elapsed() <= GG_CHORD_TIMEOUT) => {
                     (dispatcher.on_jump_top)();
-                } else {
-                    last_g.set(Some(now));
                 }
-                return glib::Propagation::Stop;
-            }
-            last_g.set(None);
-
-            match ch {
-                Some('G') => {
-                    (dispatcher.on_jump_bottom)();
-                    return glib::Propagation::Stop;
-                }
-                Some('j') => {
-                    (dispatcher.on_scroll_step)(64.0);
-                    return glib::Propagation::Stop;
-                }
-                Some('k') => {
-                    (dispatcher.on_scroll_step)(-64.0);
-                    return glib::Propagation::Stop;
-                }
-                Some('/') => {
-                    (dispatcher.on_open_find)();
-                    return glib::Propagation::Stop;
-                }
-                Some('n') => {
-                    (dispatcher.on_find_next)();
-                    return glib::Propagation::Stop;
-                }
-                Some('N') => {
-                    (dispatcher.on_find_prev)();
-                    return glib::Propagation::Stop;
-                }
-                Some('i') | Some('c') => {
-                    (dispatcher.on_focus_composer)();
-                    return glib::Propagation::Stop;
-                }
-                Some('y') => {
-                    (dispatcher.on_copy_selection_or_md)();
-                    return glib::Propagation::Stop;
-                }
-                Some('Y') => {
-                    (dispatcher.on_copy_full_md)();
-                    return glib::Propagation::Stop;
-                }
-                Some('#') => {
-                    (dispatcher.on_copy_id)();
-                    return glib::Propagation::Stop;
-                }
-                Some('v') => {
-                    (dispatcher.on_save_vault)();
-                    return glib::Propagation::Stop;
-                }
-                Some('s') => {
-                    (dispatcher.on_toggle_speak)();
-                    return glib::Propagation::Stop;
-                }
-                Some('I') => {
-                    (dispatcher.on_toggle_info)();
-                    return glib::Propagation::Stop;
-                }
-                Some('D') => {
-                    (dispatcher.on_toggle_drop_cap)();
-                    return glib::Propagation::Stop;
-                }
-                Some('?') => {
-                    (dispatcher.on_toggle_shortcuts)();
-                    return glib::Propagation::Stop;
-                }
-                Some('q') => {
-                    (dispatcher.on_close_window)();
-                    return glib::Propagation::Stop;
-                }
-                Some('h') => {
-                    (dispatcher.on_toggle_switcher)();
-                    return glib::Propagation::Stop;
-                }
-                Some('H') => {
-                    (dispatcher.on_open_list)();
-                    return glib::Propagation::Stop;
-                }
-                _ => {}
+                Some('g') => last_g.set(Some(Instant::now())),
+                Some('G') => (dispatcher.on_jump_bottom)(),
+                Some('j') => (dispatcher.on_scroll_step)(64.0),
+                Some('k') => (dispatcher.on_scroll_step)(-64.0),
+                Some('/') => (dispatcher.on_open_find)(),
+                Some('n') => (dispatcher.on_find_next)(),
+                Some('N') => (dispatcher.on_find_prev)(),
+                Some('i') | Some('c') => (dispatcher.on_focus_composer)(),
+                Some('y') => (dispatcher.on_copy_selection_or_md)(),
+                Some('Y') => (dispatcher.on_copy_full_md)(),
+                Some('#') => (dispatcher.on_copy_id)(),
+                Some('v') => (dispatcher.on_save_vault)(),
+                Some('s') => (dispatcher.on_toggle_speak)(),
+                Some('I') => (dispatcher.on_toggle_info)(),
+                Some('D') => (dispatcher.on_toggle_drop_cap)(),
+                Some('?') => (dispatcher.on_toggle_shortcuts)(),
+                Some('q') => (dispatcher.on_close_window)(),
+                Some('h') => (dispatcher.on_toggle_switcher)(),
+                Some('H') => (dispatcher.on_open_list)(),
+                _ => return glib::Propagation::Proceed,
             }
         } else {
-            last_g.set(None);
+            return glib::Propagation::Proceed;
         }
-
-        glib::Propagation::Proceed
+        glib::Propagation::Stop
     });
 
     window.add_controller(controller);
