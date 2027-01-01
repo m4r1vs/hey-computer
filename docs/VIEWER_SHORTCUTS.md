@@ -87,7 +87,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | :--- | :--- | :--- |
 | `Enter` | `Enter` | Send prompt (or queue a follow-up while a turn is streaming) |
 | `Shift+Enter` | `Shift+Enter` or `Ctrl+Enter` | Insert a newline in the composer |
-| `⌥Enter` | `Ctrl+Shift+Enter` | Nudge: interrupt and redirect the running answer at once |
+| `⌥Enter` | `Ctrl+Shift+Enter` | Nudge: interrupt and redirect the running answer at once. While a question is open it sends the answer, as `Enter` does (Linux) |
 | — | `1` / `2`, `Alt+1` / `Alt+2` while you write | Answer a yes/no question |
 | `⌘A` or `Ctrl+a` | `Ctrl+a` | Select all text in the input |
 | `Ctrl+w` | `Ctrl+w` | Delete word backward inside text inputs |

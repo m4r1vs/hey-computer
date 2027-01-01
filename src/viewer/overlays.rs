@@ -433,7 +433,7 @@ impl ModalOverlayWidgets {
         let card = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(14)
-            .width_request(720)
+            .width_request(820)
             .css_classes(["hc-modal-card"])
             .build();
 
@@ -524,7 +524,7 @@ impl ModalOverlayWidgets {
             &words.composer,
             &[
                 ("i  or  c", &words.write),
-                ("1 / 2, Alt+1 / Alt+2", &words.answer),
+                ("Alt+1 / Alt+2", &words.answer),
                 ("Enter", &words.send),
                 ("Shift+Enter", &words.new_line),
                 ("Ctrl+Shift+Enter", &words.nudge),
@@ -583,7 +583,7 @@ fn shortcut_section(title: &str, rows: &[(&str, &str)]) -> gtk4::Box {
             &gtk4::Label::builder()
                 .label(*keys)
                 .xalign(0.0)
-                .width_chars(17)
+                .width_chars(15)
                 .css_classes(["hc-keycap"])
                 .build(),
         );
