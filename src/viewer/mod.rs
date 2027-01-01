@@ -126,7 +126,8 @@ const FEED_LIMIT: usize = 50;
 /// seen or a question asked somewhere else.
 const FEED_POLL: Duration = Duration::from_secs(3);
 
-/// Every so many of those while another window is in front.
+/// Every so many of those while the window cannot be seen. Beside another window
+/// it goes on at once with what another device or the overlay asks.
 const QUIET_POLLS: u32 = 4;
 
 /// GLib accepts `-` in every element of an application ID, xdg-desktop-portal
@@ -2497,7 +2498,7 @@ impl ViewerController {
                 return glib::ControlFlow::Break;
             };
             round.set(round.get().wrapping_add(1));
-            if c.window.is_active() || round.get().is_multiple_of(QUIET_POLLS) {
+            if !c.window.is_suspended() || round.get().is_multiple_of(QUIET_POLLS) {
                 c.refresh_feed();
             }
             glib::ControlFlow::Continue
