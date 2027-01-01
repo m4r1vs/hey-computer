@@ -777,19 +777,6 @@ public struct WindowView: View {
             if let title = appState.activeThread?.title, !title.isEmpty {
                 fields["title"] = .string(title)
             }
-        } else if let thread = appState.activeThread, !thread.turns.isEmpty {
-            let encodedTurns: [AnyCodable] = thread.turns.map { turn in
-                .object([
-                    "prompt": .string(turn.prompt),
-                    "hidePrompt": .bool(turn.hidePrompt),
-                    "createdAt": .string(turn.createdAt),
-                    "profile": .string(turn.profile),
-                    "lane": .string(turn.lane),
-                    "markdown": .string(turn.markdown),
-                ])
-            }
-            fields["turns"] = .array(encodedTurns)
-            fields["title"] = .string(thread.title)
         } else {
             appState.showToast(appState.copy.action.nothingToExport, kind: .info)
             return

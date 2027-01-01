@@ -230,7 +230,7 @@ final class WindowGallery: XCTestCase {
         let thread = ViewerThread(id: "3", title: "When does the ferry leave?", turns: turns)
         func json(_ value: some Encodable) throws -> Any { try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) }
         let data: [String: Any] = try [
-            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": ""],
+            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": "", "profileThinkingLabels": [:], "remarkableAvailable": false, "remarkableDir": ""],
             "render_markdown_file": ["title": "Knots", "filePath": "/tmp/notes/knots.md", "html": words(6), "markdown": "a"],
         ]
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("hc-gallery-\(UUID().uuidString)")

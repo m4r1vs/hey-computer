@@ -13,20 +13,17 @@ import XCTest
 final class ScratchDaemon {
     let folder: URL
     let binary: String
-    private let daemonBinary: String
     private var process: Process?
 
     var socket: String { folder.appendingPathComponent("s.sock").path }
     var config: String { folder.appendingPathComponent("config.toml").path }
     var state: URL { folder.appendingPathComponent("state") }
 
-    /// `other` is a daemon of another version, for the same app and bridge.
-    init(script: [String: Any], other: String? = nil) throws {
+    init(script: [String: Any]) throws {
         guard let binary = ProcessInfo.processInfo.environment["HC_SCRATCH_BINARY"] else {
             throw XCTSkip("HC_SCRATCH_BINARY is not set")
         }
         self.binary = binary
-        daemonBinary = other ?? binary
         // The path of a socket has to be short.
         folder = URL(fileURLWithPath: "/tmp/hc-scratch-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(4))")
         let home = folder.appendingPathComponent("home")
@@ -54,7 +51,7 @@ final class ScratchDaemon {
         try """
         state_dir = "\(state.path)"
         [agent]
-        command = ["\(daemonBinary)", "debug", "mock-agent", "\(scriptPath)", "--log", "\(folder.path)/agent.log", "--gemini-dir", "{agent_dir}"]
+        command = ["\(binary)", "debug", "mock-agent", "\(scriptPath)", "--log", "\(folder.path)/agent.log", "--gemini-dir", "{agent_dir}"]
         restart_delay_secs = 0.1
         [instructions]
         vault = "\(vault.path)"
@@ -71,7 +68,7 @@ final class ScratchDaemon {
 
     func start() async throws {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: daemonBinary)
+        process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = ["--config", config, "--socket", socket, "daemon"]
         process.currentDirectoryURL = folder
         let log = folder.appendingPathComponent("daemon.log")

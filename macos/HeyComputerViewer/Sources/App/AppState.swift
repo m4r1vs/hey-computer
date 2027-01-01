@@ -146,25 +146,19 @@ public struct BootFlags: Equatable, Sendable {
     public var assetsDir: String?
     public var dropCap: Bool
     public var showTurnInfo: Bool
-    public var vaultDir: String?
-    public var stateDir: String?
 
     public init(
         remarkableAvailable: Bool = false,
         remarkableDir: String = "/Reading/Morning Brief",
         assetsDir: String? = nil,
         dropCap: Bool = false,
-        showTurnInfo: Bool = false,
-        vaultDir: String? = nil,
-        stateDir: String? = nil
+        showTurnInfo: Bool = false
     ) {
         self.remarkableAvailable = remarkableAvailable
         self.remarkableDir = remarkableDir
         self.assetsDir = assetsDir
         self.dropCap = dropCap
         self.showTurnInfo = showTurnInfo
-        self.vaultDir = vaultDir
-        self.stateDir = stateDir
     }
 }
 
@@ -370,24 +364,17 @@ public final class AppState {
     }
 
     private func applyBootPayload(_ payload: BootPayload) {
-        if !payload.profileThinkingLabels.isEmpty {
-            profileThinkingLabels = payload.profileThinkingLabels
-        } else {
-            profileThinkingLabels = copy.defaultThinkingLabels
-        }
+        profileThinkingLabels = payload.profileThinkingLabels
         if let history = payload.history {
             setHistory(history)
         }
         bootFlags = BootFlags(
             remarkableAvailable: payload.remarkableAvailable,
-            remarkableDir: payload.remarkableDir.isEmpty ? "/Reading/Morning Brief" : payload.remarkableDir,
+            remarkableDir: payload.remarkableDir,
             assetsDir: payload.assetsDir,
-            dropCap: payload.dropCap,
-            showTurnInfo: bootFlags.showTurnInfo,
-            vaultDir: payload.vaultDir,
-            stateDir: payload.stateDir
+            dropCap: bootFlags.dropCap,
+            showTurnInfo: bootFlags.showTurnInfo
         )
-        themeManager.applyBootPalette(payload.palette, systemDarkOverride: payload.systemDark)
         syncLook()
     }
 
@@ -493,9 +480,7 @@ public final class AppState {
 
     /// The list, if there is nothing to go on with.
     private func resumeLastView() async {
-        guard let boot = try? await bridge.send(command: "boot", fields: ["resume": .bool(true)], as: BootPayload.self) else { return }
-        applyBootPayload(boot)
-        guard let resume = boot.resumeState else { return }
+        guard let resume = try? await bridge.send(command: "boot", as: BootPayload.self).resumeState else { return }
         if let tid = resume.turnId, tid > 0 {
             await open(tid, at: SavedReading.place(openedBy: tid) ?? (resume.scrollY > 0 ? .y(resume.scrollY) : nil)).task.value
         } else if let file = resume.file, !file.isEmpty {

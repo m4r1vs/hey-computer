@@ -26,8 +26,7 @@ public extension Card {
 }
 
 public extension Card {
-    /// In the place of a card that came without a tree: from an older daemon, or of a
-    /// kind that is gone.
+    /// In the place of a card without a tree, which the daemon has stored before there were any.
     init(unavailable title: String, note: String) {
         self.init(
             title: title.isEmpty ? note : title, isActive: true,
@@ -37,7 +36,6 @@ public extension Card {
 }
 
 public extension WidgetSpec {
-    /// `nil` from an older daemon.
     var card: Card? {
         var card = Card(view: view)
         card?.rev = rev

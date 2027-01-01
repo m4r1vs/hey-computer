@@ -48,16 +48,16 @@ final class ConversationViewTests: XCTestCase {
 
     private var parts: [ConversationBlock.Part] { stage.view.blocks.map(\.id.part) }
 
-    /// From an older bridge there is only the whole HTML, and from an older server no tree.
-    func testWhatIsOlderIsShownToo() async throws {
+    /// What did not come in parts, and a card that was stored before there were trees.
+    func testAWholeTextIsShown() async throws {
         let card: AnyCodable = ["id": "w", "kind": "custom_html", "title": "A map of the coves"]
-        var old = Made.turn(1, segments: [], widgets: [card])
-        if case .object(var turn) = old {
+        var stored = Made.turn(1, segments: [], widgets: [card])
+        if case .object(var turn) = stored {
             turn["segments"] = nil
             turn["html"] = "<h2>Coves</h2><p>There are <em>three</em> &amp; a <a href=\"https://example.org\">fourth</a>.</p>"
-            old = .object(turn)
+            stored = .object(turn)
         }
-        stage.load([old])
+        stage.load([stored])
         XCTAssertEqual(parts, [.prompt, .segment("m0"), .segment("c:w"), .footer])
         XCTAssertEqual(stage.view.blocks[1].text, "Coves\nThere are three & a fourth.\n")
         await stage.settle()

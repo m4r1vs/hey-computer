@@ -373,7 +373,7 @@ public struct WidgetSpec: Codable, Equatable, Identifiable, Sendable {
     public var kind: String
     public var title: String
     public var data: AnyCodable
-    /// The card as a tree of elements, or `nil` from an older daemon. Raw, so that a tree this app
+    /// The card as a tree of elements, or `nil` from before there were any. Raw, so that a tree this app
     /// cannot read costs one card and not the thread.
     public var view: AnyCodable?
     /// Which version of the card `view` shows. See `CardPress`.
@@ -891,87 +891,13 @@ public struct WallpaperPalette: Codable, Equatable, Sendable {
     }
 }
 
-public struct BootPayload: Codable, Equatable, Sendable {
-    public var availableProfiles: [String]
+public struct BootPayload: Decodable, Equatable, Sendable {
     public var profileThinkingLabels: [String: String]
-    public var defaultProfile: String?
-    public var vaultConfigured: Bool
-    public var skillsDirConfigured: Bool
-    public var stateDirConfigured: Bool
     public var remarkableAvailable: Bool
     public var remarkableDir: String
     public var assetsDir: String?
-    public var palette: WallpaperPalette?
-    public var systemDark: Bool?
-    public var dropCap: Bool
     public var resumeState: ViewerResumeState?
-    public var thread: ViewerThread?
     public var history: ViewerHistoryFeed?
-    public var vaultDir: String?
-    public var stateDir: String?
-    public var remoteMode: Bool
-
-    public init(
-        availableProfiles: [String] = ["fast", "deep"],
-        profileThinkingLabels: [String: String] = SharedCopy.shared.defaultThinkingLabels,
-        defaultProfile: String? = nil,
-        vaultConfigured: Bool = false,
-        skillsDirConfigured: Bool = false,
-        stateDirConfigured: Bool = false,
-        remarkableAvailable: Bool = false,
-        remarkableDir: String = "/Reading/Morning Brief",
-        assetsDir: String? = nil,
-        palette: WallpaperPalette? = nil,
-        systemDark: Bool? = nil,
-        dropCap: Bool = false,
-        resumeState: ViewerResumeState? = nil,
-        thread: ViewerThread? = nil,
-        history: ViewerHistoryFeed? = nil,
-        vaultDir: String? = nil,
-        stateDir: String? = nil,
-        remoteMode: Bool = false
-    ) {
-        self.availableProfiles = availableProfiles
-        self.profileThinkingLabels = profileThinkingLabels
-        self.defaultProfile = defaultProfile
-        self.vaultConfigured = vaultConfigured
-        self.skillsDirConfigured = skillsDirConfigured
-        self.stateDirConfigured = stateDirConfigured
-        self.remarkableAvailable = remarkableAvailable
-        self.remarkableDir = remarkableDir
-        self.assetsDir = assetsDir
-        self.palette = palette
-        self.systemDark = systemDark
-        self.dropCap = dropCap
-        self.resumeState = resumeState
-        self.thread = thread
-        self.history = history
-        self.vaultDir = vaultDir
-        self.stateDir = stateDir
-        self.remoteMode = remoteMode
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: FlexKey.self)
-        self.availableProfiles = try c.decodeFlexIfPresent([String].self, "availableProfiles", "available_profiles") ?? ["fast", "deep"]
-        self.profileThinkingLabels = try c.decodeFlexIfPresent([String: String].self, "profileThinkingLabels", "profile_thinking_labels") ?? [:]
-        self.defaultProfile = try c.decodeFlexIfPresent(String.self, "defaultProfile", "default_profile")
-        self.vaultConfigured = try c.decodeFlexIfPresent(Bool.self, "vaultConfigured", "vault_configured") ?? false
-        self.skillsDirConfigured = try c.decodeFlexIfPresent(Bool.self, "skillsDirConfigured", "skills_dir_configured") ?? false
-        self.stateDirConfigured = try c.decodeFlexIfPresent(Bool.self, "stateDirConfigured", "state_dir_configured") ?? false
-        self.remarkableAvailable = try c.decodeFlexIfPresent(Bool.self, "remarkableAvailable", "remarkable_available") ?? false
-        self.remarkableDir = try c.decodeFlexIfPresent(String.self, "remarkableDir", "remarkable_dir") ?? "/Reading/Morning Brief"
-        self.assetsDir = try c.decodeFlexIfPresent(String.self, "assetsDir", "assets_dir")
-        self.palette = try c.decodeFlexIfPresent(WallpaperPalette.self, "palette")
-        self.systemDark = try c.decodeFlexIfPresent(Bool.self, "systemDark", "system_dark")
-        self.dropCap = try c.decodeFlexIfPresent(Bool.self, "dropCap", "drop_cap") ?? false
-        self.resumeState = try c.decodeFlexIfPresent(ViewerResumeState.self, "resumeState", "resume_state")
-        self.thread = try c.decodeFlexIfPresent(ViewerThread.self, "thread")
-        self.history = try c.decodeFlexIfPresent(ViewerHistoryFeed.self, "history")
-        self.vaultDir = try c.decodeFlexIfPresent(String.self, "vaultDir", "vault_dir")
-        self.stateDir = try c.decodeFlexIfPresent(String.self, "stateDir", "state_dir")
-        self.remoteMode = try c.decodeFlexIfPresent(Bool.self, "remoteMode", "remote_mode") ?? false
-    }
 }
 
 public struct BridgeStatus: Codable, Equatable, Sendable {
