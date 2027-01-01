@@ -332,7 +332,7 @@ class WearRepository(
 
     /** A person has [turnId] in front of them, and with it all before it in its conversation. Nobody waits for it. */
     fun markSeen(turnId: Long) {
-        applicationScope.launch { wsClient.tellSeen(turnId) }
+        applicationScope.launch { runCatching { wsClient.sendRequest(Request.TurnSeen(id = turnId)).firstOrNull() } }
     }
 
     fun clearActiveTurn() {

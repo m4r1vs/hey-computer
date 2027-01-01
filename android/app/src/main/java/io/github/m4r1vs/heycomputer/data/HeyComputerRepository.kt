@@ -699,7 +699,7 @@ class HeyComputerRepository(
                 },
             )
         }
-        applicationScope.launch { wsClient.tellSeen(turnId) }
+        applicationScope.launch { singleReplyRequest(Request.TurnSeen(id = turnId)) { Result.success(Unit) } }
     }
 
     override fun clearActiveTurn() {

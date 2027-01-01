@@ -26,12 +26,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import okhttp3.OkHttpClient
@@ -69,7 +66,6 @@ class HeyComputerWsClient(
     private val reconnectMaxMs: Long = 30_000L,
     private val helloTimeoutMs: Long = 10_000L,
     private val pingIntervalMs: Long = 30_000L,
-    private val seenTimeoutMs: Long = 10_000L,
 ) {
     private val _connectionState = MutableStateFlow<WsConnectionState>(WsConnectionState.Disconnected)
     val connectionState: StateFlow<WsConnectionState> = _connectionState.asStateFlow()
@@ -89,12 +85,6 @@ class HeyComputerWsClient(
     private var backoffMs: Long = reconnectBaseMs
     private var loopJob: Job? = null
     private var pingJob: Job? = null
-
-    /** One at a time, so that what has gathered without a connection does not go to an older server at once. */
-    private val seenMutex = Mutex()
-
-    /** The connection to a server that does not know [Request.TurnSeen]. */
-    private var unawareSocket: WebSocket? = null
 
     private class InFlightRequest(
         val reqId: String,
@@ -254,32 +244,6 @@ class HeyComputerWsClient(
                     sendCancelFrame(reqId)
                 }
             }
-        }
-    }
-
-    /**
-     * Tells the server that a person has [turnId] in front of them, and with it all before it in its conversation.
-     * It may get lost: then the turn keeps its mark and loses it where it is opened next.
-     *
-     * A server from before this request cannot read its frame, and says so without the id of the request. Nobody
-     * would take it off the list of those that wait for an answer, until there is no room left for any other.
-     */
-    suspend fun tellSeen(turnId: Long) {
-        seenMutex.withLock {
-            val state = _connectionState.first { it !is WsConnectionState.Connecting && it !is WsConnectionState.Error }
-            if (state !is WsConnectionState.Connected) return
-            val socket = synchronized(stateLock) { currentSocket.takeIf { it !== unawareSocket } } ?: return
-            val isOver = withTimeoutOrNull(seenTimeoutMs) {
-                try {
-                    sendRequest(Request.TurnSeen(id = turnId)).firstOrNull()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // Refused, or the connection was lost.
-                }
-                true
-            }
-            if (isOver == null) synchronized(stateLock) { if (currentSocket === socket) unawareSocket = socket }
         }
     }
 
