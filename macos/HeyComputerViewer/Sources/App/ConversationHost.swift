@@ -81,7 +81,10 @@ extension AppState {
         model.commands.reload = { [weak self] in try await self?.reloadThread(at: $0) }
         model.commands.answer = { [weak self] in try await self?.sendAnswer(conversationId: $0, answer: $1) }
         model.commands.copy = { [weak self] in self?.copyText($0) }
-        model.commands.readAloud = { [weak self] in self?.voice?.readAloud(turn: $0, text: $1) }
+        model.commands.readAloud = { [weak self] in
+            guard let self else { return }
+            self.voice?.readAloud(turn: $0, text: $1, on: self)
+        }
         model.view.aloud = Aloud { [weak self] turn in
             self?.voice.map { $0.reader.reading == SpokenAnswers.name(ofTurn: turn) }
         }

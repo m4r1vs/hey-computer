@@ -97,17 +97,16 @@ public final class Listener {
     /// The key is up, or the button pressed again.
     public func end(at time: ContinuousClock.Instant = .now) {
         guard let hold = letGo() else { return }
-        let held = max(hold.began.duration(to: time), .zero)
-        if hold.isKey, held < HoldVerdict.shortest {
+        if hold.isKey, hold.began.duration(to: time) < HoldVerdict.shortest {
             source.stop {}
-            judge(hold, .tap, held)
+            judge(hold, .tap)
             drop(hold.ear)
             return
         }
         // Words are on the screen already, so the answer to "tap or not" need not wait.
-        if hold.hasWords || !hold.isKey { judge(hold, .speech, held) }
+        if hold.hasWords || !hold.isKey { judge(hold, .speech) }
         source.stop { [weak self] in
-            Task { @MainActor in await self?.finish(hold, held) }
+            Task { @MainActor in await self?.finish(hold) }
         }
     }
 
@@ -125,12 +124,12 @@ public final class Listener {
         return hold
     }
 
-    private func judge(_ hold: Hold, _ verdict: HoldVerdict, _ held: Duration) {
+    private func judge(_ hold: Hold, _ verdict: HoldVerdict) {
         hold.isOver = true
-        hold.tell(.up(verdict, heldMs: Int(held / .milliseconds(1)), voiceMs: nil))
+        hold.tell(.up(verdict))
     }
 
-    private func finish(_ hold: Hold, _ held: Duration) async {
+    private func finish(_ hold: Hold) async {
         let ear = hold.ear, listening = hold.listening
         let text: String?
         do {
@@ -142,7 +141,7 @@ public final class Listener {
             text = nil
         }
         if let text {
-            if !hold.isOver { judge(hold, text.isEmpty ? .tap : .speech, held) }
+            if !hold.isOver { judge(hold, text.isEmpty ? .tap : .speech) }
             if !(text.isEmpty && hold.isKey && !hold.hasWords) { hold.tell(.text(text)) }
             prepare()
         } else {
