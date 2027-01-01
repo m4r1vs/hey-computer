@@ -317,12 +317,16 @@ pub struct Poke {
 /// Behind the upper edge of the bar: `above` is how far its middle is over that
 /// edge, `body` how wide the body is, and at `gone` nothing of it is left above.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Seat {
     pub above: f64,
     pub body: f64,
     pub gone: f64,
     pub hop: Hop,
     pub land: Land,
+    /// So long it looks at a new answer, and wonders why it was stopped.
+    pub answer_ms: f64,
+    pub puzzled_ms: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -592,6 +596,8 @@ pub struct Splash {
 pub struct Catch {
     pub height: f64,
     pub width: f64,
+    /// The part of it by which the middle of the matter goes up.
+    pub sink: f64,
     #[serde(flatten)]
     pub kind: Kind,
 }

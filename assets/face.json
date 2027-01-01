@@ -71,7 +71,8 @@
   "seat": {
     "above": 0.27, "body": 0.92, "gone": 0.62,
     "hop": { "damping": 0.6, "stiffness": 800, "push": 340 },
-    "land": { "bounce": 0.45, "most": 400, "squash": 2.4, "widen": 0.5 }
+    "land": { "bounce": 0.45, "most": 400, "squash": 2.4, "widen": 0.5 },
+    "answerMs": 2400, "puzzledMs": 1400
   },
   "dive": {
     "gravity": 2300, "clear": 46, "entry": 1.05, "deep": 0.64,

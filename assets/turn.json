@@ -35,9 +35,13 @@
     "in": { "lifts": [[0, 30, -13], [-62, 22, 7], [62, 22, 7]], "push": [44, -120], "drops": 8, "power": 1 },
     "swell": { "lifts": [], "push": [52, 190], "drops": 0, "power": 0 },
     "out": { "lifts": [[0, 26, 9], [-50, 20, -5], [50, 20, -5]], "push": [0, 0], "drops": 9, "power": 1.25 },
-    "catch": { "height": 9, "width": 30, "damping": 0.8, "stiffness": 380 },
-    "drop": { "gravity": 1500, "from": [6, 20], "wide": [0.25, 1], "aside": [30, 180], "up": [170, 400], "radius": [1.8, 4.4], "ring": [8, 0.9] },
-    "ring": 26
+    "catch": { "height": 9, "width": 30, "sink": 0.3, "damping": 0.8, "stiffness": 380 },
+    "drop": { "gravity": 1500, "from": [6, 20], "wide": [0.25, 1], "aside": [30, 180], "up": [170, 400], "radius": [1.8, 4.4], "ring": [8, 0.9] }
+  },
+  "glass": {
+    "ring": { "in": 26, "out": 18.2 },
+    "columns": { "up": 2.4, "down": 0.8 }, "catch": { "part": 1.6, "width": 34 },
+    "away": { "surface": [-0.15, 0.5], "edge": [0.25, 0.7] }
   },
   "swell": { "height": 7, "width": 38 },
   "voice": {

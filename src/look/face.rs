@@ -951,8 +951,9 @@ impl Face {
         }
     }
 
-    /// Whether a spring moves, apart from the change of the shape that it does
-    /// by itself: that is too slow to need every frame.
+    /// Whether a spring moves, apart from two that do not need every frame: the
+    /// change of the shape that it does by itself is slow, and a voice moves it
+    /// by a pixel or two.
     fn hurries(&self) -> bool {
         let drifts = self.way.kind == data::face().springs.shape_drift;
         self.pupils.moving()
@@ -964,7 +965,6 @@ impl Face {
             || self.open.moving()
             || self.tilt.moving()
             || self.press.moving()
-            || self.loud.moving()
             || self.pop.moving()
             || (self.way.moving() && !drifts)
             || self.grown.moving()
@@ -1001,7 +1001,7 @@ impl Face {
         let wait = self.next_due().map_or(Pace::Never, Pace::After);
         if self.hurries() {
             Pace::EveryFrame
-        } else if self.turns() || self.way.moving() {
+        } else if self.turns() || self.way.moving() || self.loud.moving() {
             Pace::OFTEN.or(wait)
         } else {
             wait
@@ -1010,7 +1010,7 @@ impl Face {
 
     /// The seconds in which nothing but its clock runs.
     pub(super) fn quiet_for(&self) -> Option<f64> {
-        let moves = self.hurries() || self.way.moving() || self.turns();
+        let moves = self.hurries() || self.way.moving() || self.loud.moving() || self.turns();
         (!moves).then(|| self.next_due().unwrap_or(f64::INFINITY))
     }
 

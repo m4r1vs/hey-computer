@@ -209,7 +209,8 @@ struct Spot {
 }
 
 impl Spot {
-    fn new(setup: Setup, tones: &dyn Fn(bool) -> Tones) -> Rc<Self> {
+    /// A `film` has no texts and cards at which the face could look.
+    fn new(setup: Setup, tones: &dyn Fn(bool) -> Tones, film: bool) -> Rc<Self> {
         let measures = setup.measures();
         let [x, y, width, height] = measures.bar;
         let bar = WaveBar::new(measures.fitting, measures.seed);
@@ -229,9 +230,11 @@ impl Spot {
         bar.follow(&page);
         // To the text, the question above the bar and the answer
         let size = measures.fitting.face;
-        bar.look_at(State::Typing, Some(Look::Toward(3.0, 0.9)));
-        bar.look_at(State::Question, Some(Look::At(300.0, -2.0 * size)));
-        bar.look_at(State::Answer, Some(Look::At(300.0, -2.0 * size)));
+        if !film {
+            bar.look_at(State::Typing, Some(Look::Toward(3.0, 0.9)));
+            bar.look_at(State::Question, Some(Look::At(300.0, -2.0 * size)));
+            bar.look_at(State::Answer, Some(Look::At(300.0, -2.0 * size)));
+        }
         Rc::new(Self {
             page,
             bar,
@@ -386,7 +389,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let setups = args.setup.map_or(Setup::ALL.to_vec(), |setup| vec![setup]);
     let spots: Vec<Rc<Spot>> = setups
         .into_iter()
-        .map(|setup| Spot::new(setup, &tones))
+        .map(|setup| Spot::new(setup, &tones, film.is_some()))
         .collect();
 
     let pages = gtk4::Box::new(gtk4::Orientation::Vertical, 0);

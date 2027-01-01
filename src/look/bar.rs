@@ -494,6 +494,7 @@ impl Bar {
 
     fn express(&mut self) {
         let look = look_index(self.state).and_then(|at| self.looks[at]);
+        let seat = &data::face().seat;
         let now = self.clock.now();
         let face = &mut self.face;
         if self.state != State::Listening {
@@ -526,12 +527,12 @@ impl Bar {
             State::Answer => {
                 face.set_mood(Mood::Calm, Pastime::Auto);
                 face.look_at(look);
-                self.later = Some((now + 2.4, Later::LookUp));
+                self.later = Some((now + seat.answer_ms / 1000.0, Later::LookUp));
             }
             State::Stopped => {
                 face.set_mood(Mood::Puzzled, Pastime::None);
                 face.look_at(None);
-                self.later = Some((now + 1.4, Later::CalmDown));
+                self.later = Some((now + seat.puzzled_ms / 1000.0, Later::CalmDown));
             }
         }
     }
@@ -810,7 +811,7 @@ impl Bar {
         let half = moment.half(at) * unit + vessel.fat * up + caught;
         let middle = self.shape.height - filled * (1.0 - vessel.level) + moment.middle(at) * unit
             - vessel.rise * up
-            - 0.3 * caught;
+            - turn.splash.catch.sink * caught;
         middle - half.max(0.0)
     }
 
