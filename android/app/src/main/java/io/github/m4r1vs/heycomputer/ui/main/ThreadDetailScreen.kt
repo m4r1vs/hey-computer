@@ -422,9 +422,11 @@ internal fun ThreadDetailScreen(
         questionActionError = null
         scope.launch {
             repository.answerNow(conversationId, answer).onFailure { err ->
-                questionActionError = err.message ?: SharedCopy.shared.composer.answerNotSent
-                // The card only has the buttons.
-                if (writtenAnswer == answer) dock.offer = ComposerOffer(answer, hint = null)
+                val problem = err.message ?: SharedCopy.shared.composer.answerNotSent
+                questionActionError = problem
+                // Its words go back to where they were written. The card may not have seen them leave, if there
+                // was no connection to begin with, and says nothing then.
+                if (writtenAnswer == answer) dock.giveBack(answer, problem)
             }
             writtenAnswer = null
             isSubmittingQuestion = false
@@ -724,7 +726,9 @@ internal fun ThreadDetailScreen(
                                     scope.launch { takeBack(own, SharedCopy.shared.composer.notRemoved) }
                                 },
                                 enabled = own.turnId != null && connectionState is WsConnectionState.Connected,
-                                modifier = Modifier.animateItem(),
+                                // Not faded out: what is nudged moves into the turn above it, and a list that
+                                // scrolls meanwhile leaves the faded one standing over that.
+                                modifier = Modifier.animateItem(fadeOutSpec = null),
                             )
                         }
                     }
