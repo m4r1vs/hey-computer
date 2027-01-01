@@ -2184,6 +2184,15 @@ impl ViewerController {
         }
     }
 
+    /// Where to go on reading when the running turn is loaded as it ended.
+    fn place_to_read(&self) -> f64 {
+        if self.ui.borrow().streaming_follow {
+            f64::MAX
+        } else {
+            self.main_scroll.vadjustment().value()
+        }
+    }
+
     fn scroll_to_bottom_if_following(&self) {
         if !self.ui.borrow().streaming_follow {
             return;
@@ -2479,7 +2488,7 @@ impl ViewerController {
         if works {
             self.start_attach_stream(conv_id);
         } else if let Some(turn) = missing {
-            self.open_turn_at_scroll(turn, self.main_scroll.vadjustment().value());
+            self.open_turn_at_scroll(turn, self.place_to_read());
         }
     }
 
@@ -4021,7 +4030,7 @@ impl ViewerController {
                 let turn = live.as_ref().and_then(|lt| lt.turn_id);
                 // What is stored says how it ended, in its place, and what goes on
                 if let Some(turn) = turn {
-                    self.open_turn_at_scroll(turn, self.main_scroll.vadjustment().value());
+                    self.open_turn_at_scroll(turn, self.place_to_read());
                 } else {
                     self.toasts.show(&message, ToastKind::Error);
                     if let Some(live) = live.filter(|lt| !lt.hide_prompt) {
@@ -4041,7 +4050,7 @@ impl ViewerController {
                 self.ui.borrow_mut().is_streaming = false;
                 self.state.active_conversation_id.set(None);
                 let target_tid = self.state.latest_turn_id.get().unwrap_or(conversation_id);
-                let scroll_y = self.main_scroll.vadjustment().value();
+                let scroll_y = self.place_to_read();
                 // Mostly it has just ended, and is stored. If not, the daemon is away
                 self.load_turn(target_tid, scroll_y, false);
             }
@@ -4242,7 +4251,9 @@ impl ViewerController {
     /// With `follow` the stream of a conversation that still works comes after it.
     fn load_turn(self: &Rc<Self>, turn_id: u64, scroll_y: f64, follow: bool) {
         self.stop_reading();
-        self.composer.ended(State::Rest);
+        if self.state.latest_turn_id.get() != Some(turn_id) {
+            self.composer.ended(State::Rest);
+        }
         self.goes_to_end.set(false);
         detach_active_stream(&self.state);
         *self.live_turn.borrow_mut() = None;
@@ -4293,12 +4304,13 @@ impl ViewerController {
                         last.view_mode = "thread".to_string();
                         last.turn_id = Some(latest_id);
                         last.file = None;
-                        last.scroll_y = scroll_y;
+                        last.scroll_y = scroll_y.min(c.main_scroll.vadjustment().upper());
                     }
                     persist_view_state_async(&c.state);
                     c.render_current_view();
                     c.show_page(ViewMode::Thread);
                     c.mark_seen();
+                    c.goes_to_end.set(scroll_y == f64::MAX);
                     if scroll_y > 0.0 {
                         let c2 = Rc::clone(&c);
                         glib::idle_add_local_once(move || c2.scroll_to_immediate(scroll_y));
