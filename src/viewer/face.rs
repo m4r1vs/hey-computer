@@ -8,7 +8,7 @@
 use std::cell::{OnceCell, RefCell};
 
 use gtk4::{glib, prelude::*, subclass::prelude::*};
-use hey_computer::look::face::{Cue, Face, Idle, Look, Pastime};
+use hey_computer::look::face::{Face, Idle, Look};
 use hey_computer::look::path::Affine;
 use hey_computer::look::{Mood, Pace, Rgba};
 
@@ -109,7 +109,7 @@ impl FaceView {
     /// the same time.
     pub fn new(size: i32, seed: u32) -> Self {
         let view: Self = glib::Object::new();
-        let face = Face::new(seed, Idle::ALL, reduced(&view));
+        let face = Face::new(seed, Idle::Alive, reduced(&view));
         let _ = view.imp().face.set(RefCell::new(face));
         view.imp().size.set(size);
         on_reduced(&view, |view, reduced| {
@@ -131,7 +131,7 @@ impl FaceView {
     }
 
     pub fn set_mood(&self, mood: Mood) {
-        self.change(|face| face.set_mood(mood, Pastime::Auto));
+        self.change(|face| face.set_mood(mood));
     }
 
     /// How loud the voice is, from 0 to 1, for a mood that shows it.
@@ -142,15 +142,6 @@ impl FaceView {
     /// In the coordinates of this widget. `None` is "at you".
     pub fn look_at(&self, at: Option<Look>) {
         self.change(|face| face.look_at(at));
-    }
-
-    /// Without a body there are only its eyes. It grows and shrinks around them.
-    pub fn set_body(&self, there: bool) {
-        self.change(|face| face.set_body(there));
-    }
-
-    pub fn cue(&self, cue: Cue) {
-        self.change(|face| face.cue(cue));
     }
 
     /// It looks at the pointer while that is on `area`, and can be poked there.

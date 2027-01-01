@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use gtk4::{gdk, glib, graphene, prelude::*};
 use hey_computer::look::bar::{State, Tones};
-use hey_computer::look::face::{Cue, Look};
+use hey_computer::look::face::Look;
 use hey_computer::look::motion::smooth;
 use hey_computer::look::{Mood, Rgba, turn};
 use hey_computer::viewer_core::palette::resolved_material_roles;
@@ -497,17 +497,6 @@ fn controls(spots: &[Rc<Spot>]) -> gtk4::Box {
     }
     let more = row();
     add(&more, "Step", Box::new(|spot| spot.happen(Happening::Step)));
-    for (name, cue) in [
-        ("Greet", Cue::Greet),
-        ("Cheer", Cue::Cheer),
-        ("Nod", Cue::Nod),
-        ("Nudge", Cue::Nudge),
-        ("Rattle", Cue::Rattle),
-        ("Close eyes", Cue::CloseEyes),
-        ("Open eyes", Cue::OpenEyes),
-    ] {
-        add(&more, name, Box::new(move |spot| spot.bar.cue(cue)));
-    }
     add(
         &more,
         "Drop in",

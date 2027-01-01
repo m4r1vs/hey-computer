@@ -14,7 +14,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use gtk4::{glib, graphene, prelude::*, subclass::prelude::*};
 use hey_computer::look::Pace;
 use hey_computer::look::bar::{Bar, Carried, Phase, Shape, State, Tones};
-use hey_computer::look::face::{Cue, Look};
+use hey_computer::look::face::Look;
 
 use super::face::{Pointer, follow, on_reduced, reduced};
 use super::paint;
@@ -206,10 +206,6 @@ impl WaveBar {
     /// What the face looks at in the states typing, question and answer.
     pub fn look_at(&self, state: State, look: Option<Look>) {
         self.change(|bar| bar.set_look(state, look));
-    }
-
-    pub fn cue(&self, cue: Cue) {
-        self.change(|bar| bar.face.cue(cue));
     }
 
     /// The edge that the face looks over is so many pixels above the bar, and

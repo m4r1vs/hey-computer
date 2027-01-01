@@ -13,11 +13,30 @@
 use std::f64::consts::TAU;
 
 use super::data::{self, Mood};
-use super::face::{Cue, Drawn, Face, Idle, Look, Pastime};
+use super::face::{Drawn, Face, Idle, Look};
 use super::motion::{Spring, Tween, bell, lerp, smooth, standard};
 use super::path::{Affine, Path, Point};
-use super::surface::{Clock, Moment, Surface};
+use super::surface::{BOX, Clock, Moment, Surface};
 use super::{Pace, Rgba};
+
+// Parts of the face: how far its middle is above the edge that it looks over,
+// where the surface feels it on its way in and on its way out, and where all of
+// it is above the edge.
+const SEAT: f64 = 0.27;
+const WET: f64 = 0.42;
+const OUT: f64 = 0.3;
+const ABOVE: f64 = 0.62;
+
+/// A bar that is higher is filled no higher than one of this height.
+const TALLEST: f64 = 96.0;
+/// How the wave follows a column that is up: its middle goes up and it gets
+/// thicker.
+const RISE: f64 = 0.7;
+const FAT: f64 = 0.45;
+/// The part of what comes to meet the face by which the middle goes up.
+const CATCH_RISE: f64 = 0.3;
+/// How fast the wave follows a voice, in 1/s.
+const HEARS: f64 = 14.0;
 
 /// What the conversation of this bar is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,12 +99,11 @@ impl Tones {
 
     /// On `primary-container`, as a field that stands on the desktop.
     pub fn colored(role: impl Fn(&str) -> Rgba) -> Self {
-        let look = &data::turn().tones.colored;
         let (bar, primary) = (role("primary-container"), role("primary"));
         Self {
             bar,
-            rest: bar.mix(primary, look.rest),
-            work: bar.mix(primary, look.work),
+            rest: bar.mix(primary, 0.06),
+            work: bar.mix(primary, 0.12),
             body: bar,
             eyes: role("on-primary-container"),
         }
@@ -257,14 +275,12 @@ pub struct Bar {
 enum Later {
     LookUp,
     CalmDown,
-    Brace,
+    Enjoy,
 }
 
 impl Bar {
     pub fn new(shape: Shape, seed: u32, reduced: bool) -> Self {
-        let turn = data::turn();
-        let (walls, catch) = (&turn.vessel.walls, &turn.splash.catch);
-        let hop = data::face().seat.hop.kind;
+        let springs = &data::face().springs;
         let mut bar = Self {
             shape,
             tones: None,
@@ -273,10 +289,10 @@ impl Bar {
             looks: [None; 3],
             clock: Clock::new(reduced),
             surface: Surface::new(),
-            give: Spring::new([0.0; 2], walls.kind, 0.02),
+            give: Spring::new([0.0; 2], springs.quick, 0.02),
             pushed: [0.0; 2],
             shoved: false,
-            caught: Spring::new([0.0], catch.kind, 0.02),
+            caught: Spring::new([0.0], springs.mood, 0.02),
             flood: Tween::new([0.0], standard),
             tint: Tween::new([0.0], standard),
             drops: Vec::new(),
@@ -290,8 +306,8 @@ impl Bar {
             flight: None,
             wet: false,
             cheers: false,
-            hop: Spring::new([0.0], hop, 0.02),
-            squash: Spring::new([0.0], hop, 0.001),
+            hop: Spring::new([0.0], springs.quick, 0.02),
+            squash: Spring::new([0.0], springs.quick, 0.001),
             place: Place {
                 x: shape.seat,
                 y: 0.0,
@@ -303,7 +319,7 @@ impl Bar {
             left_wave: false,
             later: None,
             still_due: None,
-            face: Face::new(seed, Idle::SEATED, reduced),
+            face: Face::new(seed, Idle::Seated, reduced),
         };
         bar.express();
         bar.stir();
@@ -370,8 +386,8 @@ impl Bar {
         };
         self.flood.go([flooded], ms, self.reduced);
         self.surface.damping = match state {
-            State::Stopped => turn.vessel.columns.stopped,
-            _ => turn.vessel.columns.damping,
+            State::Stopped => turn.vessel.stopped,
+            _ => turn.vessel.damping,
         };
         let (worked, ms) = match state {
             State::Thinking => (1.0, turn.tones.work_ms),
@@ -393,11 +409,11 @@ impl Bar {
 
     /// A step of the work: the crest jumps and throws a swell to both sides.
     pub fn step(&mut self) {
-        let swell = &data::turn().swell;
+        let bump = &data::turn().step;
         self.clock.step();
         if !self.reduced {
             self.surface
-                .lift(self.clock.moment().crest, swell.width, swell.height);
+                .lift(self.clock.moment().crest, bump.width, bump.height);
         }
         if self.phase == Phase::Seat {
             self.hop_up();
@@ -407,7 +423,7 @@ impl Bar {
 
     /// A small hop on its seat.
     pub fn hop_up(&mut self) {
-        self.hop.kick([-data::face().seat.hop.push], self.reduced);
+        self.hop.kick([-data::face().jump.hop], self.reduced);
     }
 
     /// The voice, from 0 to 1, as often as there is a level.
@@ -445,7 +461,7 @@ impl Bar {
         } else {
             self.clock.drift();
         }
-        let after = data::turn().ribbon.flow.still_after_ms / 1000.0;
+        let after = data::turn().flow.still_after_ms / 1000.0;
         let rests = !matches!(self.state, State::Thinking | State::Listening);
         self.still_due = (rests && !self.reduced).then(|| self.clock.now() + after);
     }
@@ -467,10 +483,9 @@ impl Bar {
     /// The face comes down on its seat from so far above it (less than 0), with
     /// a speed in pixels per second.
     pub fn land(&mut self, above: f64, speed: f64) {
-        let look = &data::face().seat.land;
-        let bounce = (speed * look.bounce).clamp(-look.most, look.most);
+        let bounce = (speed * 0.45).clamp(-400.0, 400.0);
         self.hop.set_off([above], [bounce], self.reduced);
-        self.squash.kick([-look.squash], self.reduced);
+        self.squash.kick([-2.4], self.reduced);
         self.enter(Phase::Seat);
     }
 
@@ -494,7 +509,7 @@ impl Bar {
 
     fn express(&mut self) {
         let look = look_index(self.state).and_then(|at| self.looks[at]);
-        let seat = &data::face().seat;
+        let life = &data::face().life;
         let now = self.clock.now();
         let face = &mut self.face;
         if self.state != State::Listening {
@@ -502,94 +517,90 @@ impl Bar {
         }
         match self.state {
             State::Rest => {
-                face.set_mood(Mood::Calm, Pastime::Auto);
+                face.set_mood(Mood::Calm);
                 face.look_at(None);
             }
             State::Typing => {
-                face.set_mood(Mood::Reading, Pastime::None);
+                face.set_mood(Mood::Reading);
                 face.look_at(look);
             }
             State::Listening => {
-                face.set_mood(Mood::Listening, Pastime::None);
+                face.set_mood(Mood::Listening);
                 face.look_at(None);
             }
             // Only without motion it is seen while it works
             State::Thinking => {
                 if self.reduced {
-                    face.set_mood(Mood::Thinking, Pastime::Ponder);
+                    face.set_mood(Mood::Thinking);
                     face.look_at(None);
                 }
             }
             State::Question => {
-                face.set_mood(Mood::Asking, Pastime::None);
+                face.set_mood(Mood::Asking);
                 face.look_at(look);
             }
             State::Answer => {
-                face.set_mood(Mood::Calm, Pastime::Auto);
+                face.set_mood(Mood::Calm);
                 face.look_at(look);
-                self.later = Some((now + seat.answer_ms / 1000.0, Later::LookUp));
+                self.later = Some((now + life.answer_ms / 1000.0, Later::LookUp));
             }
             State::Stopped => {
-                face.set_mood(Mood::Puzzled, Pastime::None);
+                face.set_mood(Mood::Puzzled);
                 face.look_at(None);
-                self.later = Some((now + seat.puzzled_ms / 1000.0, Later::CalmDown));
+                self.later = Some((now + life.puzzled_ms / 1000.0, Later::CalmDown));
             }
         }
     }
 
     fn enter(&mut self, phase: Phase) {
-        let look = data::face();
         self.phase = phase;
         self.began = self.clock.now();
         self.flight = None;
         self.wet = false;
         self.face.set_idle(if phase == Phase::Under {
-            Idle::NONE
+            Idle::Nothing
         } else {
-            Idle::SEATED
+            Idle::Seated
         });
-        let toward = |[x, y]: Point| Some(Look::Toward(x, y));
         match phase {
             Phase::Seat => {
                 self.express();
                 if self.cheers {
-                    self.face.cue(Cue::Nod);
+                    self.face.nod();
                     self.cheers = false;
                 }
             }
             Phase::Dive => {
                 self.face.set_level(0.0);
-                self.face.set_mood(look.dive.mood, Pastime::None);
-                self.face.look_at(toward(look.dive.look));
+                self.face.set_mood(Mood::Braced);
+                self.face.look_at(Some(Look::Toward(0.6, 0.5)));
                 self.caught
                     .go([data::turn().splash.catch.height], self.reduced);
-                let at = self.began + look.dive.mood_after_ms / 1000.0;
-                self.later = Some((at, Later::Brace));
+                self.later = Some((self.began + 0.3, Later::Enjoy));
             }
             Phase::Under => self.caught.go([0.0], self.reduced),
             Phase::Rise => {
-                self.face.set_mood(look.rise.mood, Pastime::None);
-                self.face.look_at(toward(look.rise.look));
+                self.face.set_mood(Mood::Surprised);
+                self.face.look_at(Some(Look::Toward(-0.5, -0.6)));
             }
         }
     }
 
     fn seat_y(&self) -> f64 {
-        self.line[0] - data::face().seat.above * self.shape.face
+        self.line[0] - SEAT * self.shape.face
     }
 
     /// Where it goes into the wave and comes out of it.
     fn entry(&self) -> f64 {
-        self.shape.seat + data::face().dive.entry * self.shape.face
+        self.shape.seat + data::face().jump.beside * self.shape.face
     }
 
     fn deep(&self) -> f64 {
-        self.surface_at(self.entry()) + data::face().dive.deep * self.shape.face
+        self.surface_at(self.entry()) + data::face().jump.deep * self.shape.face
     }
 
     /// Puts the face where it belongs at this moment.
     fn settle(&mut self) {
-        let look = data::face();
         let size = self.shape.face;
         let t = self.clock.now() - self.began;
         let squash = self.squash.now();
@@ -597,7 +608,7 @@ impl Bar {
             x: self.shape.seat,
             y: self.seat_y() + self.hop.now(),
             angle: 0.0,
-            scale: [1.0 - look.seat.land.widen * squash, 1.0 + squash],
+            scale: [1.0 - 0.5 * squash, 1.0 + squash],
             until: Until::Edge,
         };
         let gone = Place {
@@ -625,7 +636,7 @@ impl Bar {
                 gone
             }
             Phase::Rise => {
-                let wait = look.rise.wait_ms / 1000.0;
+                let wait = data::face().jump.swell_ms / 1000.0;
                 if t < wait {
                     // First the surface swells where it will come out
                     if !self.wet {
@@ -647,19 +658,20 @@ impl Bar {
 
     /// It crouches, jumps, turns over and goes in head first.
     fn dive(&mut self, t: f64, seat: Place) -> Place {
-        let look = &data::face().dive;
+        const CROUCH: f64 = 6.0;
+        let look = &data::face().jump;
         let size = self.shape.face;
-        let crouch = look.crouch.ms / 1000.0;
+        let crouch = look.crouch_ms / 1000.0;
         if t < crouch {
             let part = (t / crouch * TAU / 4.0).sin();
             return Place {
-                y: seat.y + look.crouch.down * part,
-                scale: [1.0 + look.crouch.wide * part, 1.0 - look.crouch.flat * part],
+                y: seat.y + CROUCH * part,
+                scale: [1.0 + 0.06 * part, 1.0 - 0.1 * part],
                 ..seat
             };
         }
         let mut flight = self.flight.unwrap_or_else(|| {
-            let from = self.seat_y() + look.crouch.down;
+            let from = self.seat_y() + CROUCH;
             let speed = -(2.0 * look.gravity * look.clear).sqrt();
             let fall = self.deep() - from;
             Flight {
@@ -677,13 +689,13 @@ impl Bar {
         let x = lerp(self.shape.seat, self.entry(), part);
         // It comes up from behind the edge and goes down in front of it: the
         // change is made while all of it is above
-        flight.clear |= y + size * look.above < self.line[0];
+        flight.clear |= y + size * ABOVE < self.line[0];
         self.flight = Some(flight);
-        if !self.wet && y + size * look.wet >= self.surface_at(x) {
+        if !self.wet && y + size * WET >= self.surface_at(x) {
             self.wet = true;
             self.caught = {
                 let mut caught = self.caught;
-                caught.kind = data::turn().vessel.walls.kind;
+                caught.kind = data::face().springs.quick;
                 caught.go([0.0], self.reduced);
                 caught
             };
@@ -695,8 +707,8 @@ impl Bar {
         Place {
             x,
             y,
-            angle: look.turn * smooth(look.turn_from, 1.0, part),
-            scale: look.stretch.at(flight.speed + look.gravity * s),
+            angle: look.turn * smooth(0.05, 1.0, part),
+            scale: stretched(200.0, flight.speed + look.gravity * s),
             until: if flight.clear {
                 Until::Surface
             } else {
@@ -707,46 +719,46 @@ impl Bar {
 
     /// It shoots out of the wave and lands on its seat.
     fn rise(&mut self, t: f64, seat: Place) -> Place {
-        let (dive, look) = (&data::face().dive, &data::face().rise);
+        let look = &data::face().jump;
         let size = self.shape.face;
-        let to = self.line[1] - data::face().seat.above * size;
+        let to = self.line[1] - SEAT * size;
         let mut flight = self.flight.unwrap_or_else(|| {
             let from = self.deep();
-            let top = to.min(from) - dive.clear;
-            let speed = -(2.0 * dive.gravity * (from - top)).sqrt();
-            let left = (speed * speed - 2.0 * dive.gravity * (from - to)).max(0.0);
+            let top = to.min(from) - look.clear;
+            let speed = -(2.0 * look.gravity * (from - top)).sqrt();
+            let left = (speed * speed - 2.0 * look.gravity * (from - to)).max(0.0);
             Flight {
                 from,
                 speed,
-                time: (-speed + left.sqrt()) / dive.gravity,
+                time: (-speed + left.sqrt()) / look.gravity,
                 clear: false,
                 out: false,
             }
         });
         let s = t.min(flight.time);
         let part = s / flight.time;
-        let y = flight.from + flight.speed * s + dive.gravity * s * s / 2.0;
+        let y = flight.from + flight.speed * s + look.gravity * s * s / 2.0;
         let x = lerp(self.entry(), self.shape.seat, part);
-        if !flight.out && y - size * look.out < self.surface_at(x) {
+        if !flight.out && y - size * OUT < self.surface_at(x) {
             flight.out = true;
             self.splash(x, &data::turn().splash.out);
         }
-        if !flight.clear && y + size * look.above < self.line[0] {
+        if !flight.clear && y + size * ABOVE < self.line[0] {
             flight.clear = true;
             self.left_wave = true;
         }
         self.flight = Some(flight);
-        let speed = flight.speed + dive.gravity * s;
+        let speed = flight.speed + look.gravity * s;
         let place = Place {
             x,
             y,
             // A whole turn on the way when there is something to cheer about
             angle: if self.cheers {
-                -look.cheer * smooth(look.cheer_from, look.cheer_to, part)
+                -360.0 * smooth(0.08, 0.92, part)
             } else {
                 -look.lean * (TAU / 2.0 * part).sin()
             },
-            scale: look.stretch.at(speed),
+            scale: stretched(300.0, speed),
             until: if flight.clear {
                 Until::Edge
             } else {
@@ -768,7 +780,7 @@ impl Bar {
 
     /// A place of the bar on the columns and the ribbon.
     fn in_box(&self, x: f64) -> f64 {
-        x * data::turn().ribbon.room[0] / self.shape.width
+        x * BOX[0] / self.shape.width
     }
 
     fn button(&self) -> f64 {
@@ -778,29 +790,26 @@ impl Bar {
     /// How high the bar is for the wave: a field with many lines is not filled
     /// any higher.
     fn filled(&self) -> f64 {
-        self.shape.height.min(data::turn().vessel.tallest)
+        self.shape.height.min(TALLEST)
     }
 
     /// The ribbon at this moment, whose lift is measured in pixels of the bar.
     /// While it listens the crest sits at the microphone.
     fn moment(&self) -> Moment {
-        let turn = data::turn();
         let mut moment = self.clock.moment();
         let wet = self.flood.now();
         if wet > 0.001 {
             moment.crest = lerp(moment.crest, self.in_box(self.button()), wet);
-            let [least, more] = turn.voice.energy;
-            moment.energy = moment.energy.max(wet * (least + more * self.heard));
+            moment.energy = moment.energy.max(wet * (0.3 + 0.7 * self.heard));
         }
-        moment.lift *= turn.ribbon.room[1] / self.filled();
+        moment.lift *= BOX[1] / self.filled();
         moment
     }
 
     fn surface_of(&self, moment: &Moment, x: f64) -> f64 {
         let turn = data::turn();
-        let vessel = &turn.vessel;
         let filled = self.filled();
-        let (unit, at) = (filled / turn.ribbon.room[1], self.in_box(x));
+        let (unit, at) = (filled / BOX[1], self.in_box(x));
         let up = self.surface.at(at);
         let caught = self.caught.now();
         let caught = if caught.abs() > 0.05 {
@@ -808,10 +817,11 @@ impl Bar {
         } else {
             0.0
         };
-        let half = moment.half(at) * unit + vessel.fat * up + caught;
-        let middle = self.shape.height - filled * (1.0 - vessel.level) + moment.middle(at) * unit
-            - vessel.rise * up
-            - turn.splash.catch.sink * caught;
+        let half = moment.half(at) * unit + FAT * up + caught;
+        let middle = self.shape.height - filled * (1.0 - turn.vessel.level)
+            + moment.middle(at) * unit
+            - RISE * up
+            - CATCH_RISE * caught;
         middle - half.max(0.0)
     }
 
@@ -834,18 +844,15 @@ impl Bar {
         if width > 0.0 {
             self.surface.push(at, width, speed);
         }
-        let drops = &data::turn().splash.drop;
-        let between = |[low, high]: [f64; 2], part: f64| lerp(low, high, part);
         for i in 0..look.drops {
             let side = if i % 2 == 1 { 1.0 } else { -1.0 };
-            let wide = between(drops.wide, self.chance());
-            let from = between(drops.from, self.chance());
-            let aside = side * between(drops.aside, wide) * look.power;
-            let up = -between(drops.up, self.chance()) * look.power;
-            let radius = between(drops.radius, self.chance());
+            let aside = lerp(30.0, 180.0, lerp(0.25, 1.0, self.chance()));
+            let from = lerp(6.0, 20.0, self.chance());
+            let up = lerp(170.0, 400.0, self.chance());
+            let radius = lerp(1.8, 4.4, self.chance());
             self.drops.push(Drop {
                 at: [x + side * from, top - 2.0],
-                speed: [aside, up],
+                speed: [side * aside * look.power, -up * look.power],
                 radius,
             });
         }
@@ -859,11 +866,10 @@ impl Bar {
 
     /// Moves the drops, and says where one falls back in, with its radius.
     fn fall(&mut self, dt: f64) -> Vec<[f64; 2]> {
-        let gravity = data::turn().splash.drop.gravity;
         let mut drops = std::mem::take(&mut self.drops);
         let mut hits = Vec::new();
         drops.retain_mut(|drop| {
-            drop.speed[1] += gravity * dt;
+            drop.speed[1] += 1500.0 * dt;
             drop.at[0] += drop.speed[0] * dt;
             drop.at[1] += drop.speed[1] * dt;
             let [x, y] = drop.at;
@@ -879,7 +885,7 @@ impl Bar {
 
     /// A wall gives way under the wave that stands at it.
     fn push_walls(&mut self) {
-        let look = &data::turn().vessel.walls;
+        let look = &data::turn().vessel;
         let soft = if self.state == State::Listening {
             look.listening
         } else {
@@ -970,11 +976,8 @@ impl Bar {
         if let Some((_, what)) = self.later.take_if(|(at, _)| *at <= now) {
             match what {
                 Later::LookUp => self.face.look_at(None),
-                Later::CalmDown => self.face.set_mood(Mood::Calm, Pastime::Auto),
-                Later::Brace => {
-                    let mood = data::face().dive.mood_after;
-                    self.face.set_mood(mood, Pastime::None);
-                }
+                Later::CalmDown => self.face.set_mood(Mood::Calm),
+                Later::Enjoy => self.face.set_mood(Mood::Beaming),
             }
         }
         for spring in [&mut self.hop, &mut self.squash, &mut self.caught] {
@@ -987,7 +990,7 @@ impl Bar {
         if !self.reduced {
             self.surface.step(dt);
             let voice = &data::turn().voice;
-            self.heard += (self.loudness - self.heard) * (dt * voice.follow).min(1.0);
+            self.heard += (self.loudness - self.heard) * (dt * HEARS).min(1.0);
             if self.state == State::Listening {
                 // Each sound lifts the matter at the microphone, and the columns
                 // carry it along the bar
@@ -996,9 +999,8 @@ impl Bar {
                 let at = self.in_box(self.button());
                 self.surface.drive(at, voice.loud * self.heard * high);
             }
-            let [ring, high] = data::turn().splash.drop.ring;
             for [x, radius] in hits {
-                self.surface.lift(self.in_box(x), ring, -high * radius);
+                self.surface.lift(self.in_box(x), 8.0, -0.9 * radius);
             }
             self.push_walls();
         }
@@ -1146,9 +1148,8 @@ fn look_index(state: State) -> Option<usize> {
     }
 }
 
-impl data::Stretch {
-    fn at(&self, speed: f64) -> [f64; 2] {
-        let part = smooth(self.speed[0], self.speed[1], speed.abs());
-        [1.0 - self.thin * part, 1.0 + self.long * part]
-    }
+/// At a speed above `from` the face gets longer and thinner.
+fn stretched(from: f64, speed: f64) -> [f64; 2] {
+    let part = smooth(from, from + 700.0, speed.abs());
+    [1.0 - 0.07 * part, 1.0 + 0.12 * part]
 }

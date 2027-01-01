@@ -15,7 +15,7 @@ pub struct Kind {
 impl Kind {
     /// Where a spring is `dt` seconds later, from its distance to the target
     /// and its speed.
-    fn step(self, distance: f64, speed: f64, dt: f64) -> (f64, f64) {
+    pub(super) fn step(self, distance: f64, speed: f64, dt: f64) -> (f64, f64) {
         let Self { damping, stiffness } = self;
         let w = stiffness.sqrt();
         let fade = (-damping * w * dt).exp();
@@ -240,8 +240,8 @@ pub fn bell(x: f64, width: f64) -> f64 {
     (-(x / width) * (x / width)).exp()
 }
 
-/// Chance that is the same on every run with the same seed (mulberry32, as in
-/// the prototype), so that pictures can be compared.
+/// Chance that is the same on every run with the same seed (mulberry32), so that
+/// a picture can be repeated.
 #[derive(Debug, Clone)]
 pub struct Chance(u32);
 

@@ -73,7 +73,7 @@ fn rest_costs_next_to_nothing() {
     let count = pictures(&mut bar, 60.0);
     assert!(count < 900, "{count} pictures in a minute of rest");
 
-    bar.face.set_idle(Idle::NONE);
+    bar.face.set_idle(Idle::Nothing);
     bar.advance(1.0);
     assert_eq!(bar.pace(), Pace::Never);
 }
@@ -173,7 +173,7 @@ fn any_width_and_height_gives_a_picture() {
 
 #[test]
 fn several_pokes_offend_it() {
-    let mut face = Face::new(3, Idle::ALL, false);
+    let mut face = Face::new(3, Idle::Alive, false);
     face.set_place(0.0, 0.0, 40.0);
     assert!(!face.press([30.0, 0.0]));
     for mood in [Mood::Surprised, Mood::Surprised, Mood::Offended] {

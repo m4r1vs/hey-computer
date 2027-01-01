@@ -1,5 +1,7 @@
 //! Outlines as plain numbers, which whoever paints turns into its own paths.
 
+use serde::Deserialize;
+
 /// Two columns and a shift, as `matrix()` in CSS.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Affine(pub [f64; 6]);
@@ -65,7 +67,8 @@ impl Piece {
 }
 
 /// Closed outlines that are filled by the non-zero rule.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Path(pub Vec<Piece>);
 
 impl Path {
@@ -118,7 +121,7 @@ impl Path {
 
     /// One closed outline of an SVG, made of `M` and `C` with absolute places,
     /// which goes around with the clock whatever way it was drawn.
-    pub fn from_svg(text: &str) -> Option<Self> {
+    fn from_svg(text: &str) -> Option<Self> {
         let numbers: Option<Vec<f64>> = text
             .strip_prefix('M')?
             .strip_suffix('Z')?
@@ -147,5 +150,13 @@ impl Path {
         );
         path.push(Piece::Close);
         Some(Self(path))
+    }
+}
+
+impl TryFrom<String> for Path {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::from_svg(&text).ok_or("not an outline of M and C")
     }
 }

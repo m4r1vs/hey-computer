@@ -6,6 +6,13 @@ use std::f64::consts::PI;
 use super::data;
 use super::motion::{bell, lerp};
 
+/// The wave is measured in this, and every bar is laid onto it.
+pub const BOX: [f64; 2] = [755.0, 140.0];
+/// How close to the ends of the box the crest gets.
+const MARGIN: f64 = 110.0;
+/// A step throws a swell out to both sides for so many seconds.
+const SWELL: f64 = 1.4;
+
 /// The ribbon between drifting and running. Its speed and how much it is stirred
 /// up glide to their targets, so it keeps its place when they change.
 #[derive(Debug, Clone)]
@@ -34,7 +41,7 @@ pub struct Moment {
 
 impl Clock {
     pub fn new(reduced: bool) -> Self {
-        let drifting = data::turn().ribbon.flow.drifting;
+        let drifting = data::turn().flow.drifting;
         Self {
             now: 0.0,
             since: 0.0,
@@ -55,12 +62,12 @@ impl Clock {
     }
 
     fn glide(&self, [from, to]: [f64; 2]) -> f64 {
-        let glide = data::turn().ribbon.flow.glide;
+        let glide = data::turn().flow.glide;
         to + (from - to) * (-(self.now - self.since) / glide).exp()
     }
 
     fn phase(&self) -> f64 {
-        let glide = data::turn().ribbon.flow.glide;
+        let glide = data::turn().flow.glide;
         let passed = self.now - self.since;
         let [from, to] = self.speed;
         self.phase + to * passed + (from - to) * glide * (1.0 - (-passed / glide).exp())
@@ -77,11 +84,11 @@ impl Clock {
     }
 
     pub fn run(&mut self) {
-        self.head(1.0, data::turn().ribbon.flow.running);
+        self.head(1.0, data::turn().flow.running);
     }
 
     pub fn drift(&mut self) {
-        self.head(0.0, data::turn().ribbon.flow.drifting);
+        self.head(0.0, data::turn().flow.drifting);
     }
 
     /// Glides to a stop.
@@ -92,13 +99,7 @@ impl Clock {
     fn lift(&self) -> f64 {
         let jump = &data::turn().wave.jump;
         self.step.map_or(0.0, |(at, start)| {
-            let seconds = self.now - at;
-            let pull = jump.stiffness.sqrt();
-            let decay = jump.damping * pull;
-            let pace = pull * (1.0 - jump.damping * jump.damping).sqrt();
-            let push = (jump.velocity + decay * start) / pace;
-            let (sin, cos) = (pace * seconds).sin_cos();
-            (-decay * seconds).exp() * (start * cos + push * sin)
+            jump.kind.step(start, jump.velocity, self.now - at).0
         })
     }
 
@@ -108,7 +109,7 @@ impl Clock {
     }
 
     fn settled(&self) -> bool {
-        self.now - self.since > data::turn().ribbon.flow.glide * 4.0
+        self.now - self.since > data::turn().flow.glide * 4.0
     }
 
     /// Whether it runs, comes to an end of running, or jumps.
@@ -128,10 +129,9 @@ impl Clock {
         let turn = data::turn();
         let time = turn.wave.start_ms / 1000.0 + if self.reduced { 0.0 } else { self.phase() };
         let crossing = (1.0 - (PI * time * 1000.0 / turn.wave.crossing_ms).cos()) / 2.0;
-        let (width, margin) = (turn.ribbon.room[0], turn.ribbon.margin);
         Moment {
             time,
-            crest: margin + (width - 2.0 * margin) * crossing,
+            crest: MARGIN + (BOX[0] - 2.0 * MARGIN) * crossing,
             lift: if self.reduced {
                 0.0
             } else {
@@ -153,46 +153,30 @@ impl Clock {
 impl Moment {
     /// 1 at the crest and 0 far from it.
     fn near(&self, x: f64) -> f64 {
-        bell(x - self.crest, data::turn().ribbon.near)
+        bell(x - self.crest, 170.0)
     }
 
     /// How far the middle line is below the middle of the box.
     pub fn middle(&self, x: f64) -> f64 {
-        let ribbon = &data::turn().ribbon;
-        let near = self.near(x);
-        let wave: f64 = ribbon
-            .waves
-            .iter()
-            .map(|wave| wave.height * (x / wave.length + self.time * wave.speed).sin())
-            .sum();
-        (ribbon.far + (1.0 - ribbon.far) * near) * wave * (1.0 + ribbon.stir * self.energy)
-            - self.lift * near
+        let (t, near) = (self.time, self.near(x));
+        let wave = 13.0 * (x / 52.0 - 3.4 * t).sin() + 4.0 * (x / 83.0 + 2.1 * t).sin();
+        (0.3 + 0.7 * near) * wave * (1.0 + 0.6 * self.energy) - self.lift * near
     }
 
-    /// 1 where the ribbon faces you, 0 where you see its edge.
-    fn facing(&self, x: f64) -> f64 {
-        let turn = &data::turn().ribbon.turn;
-        (x / turn.length
-            + self.time * turn.speed
-            + turn.sway * (x / turn.sway_length + self.time * turn.sway_speed).sin())
-        .cos()
-    }
-
-    /// Half its thickness.
+    /// Half the thickness of the ribbon. It turns over as it runs along: `facing`
+    /// is 1 where it faces you, and 0 where you see its edge.
     pub fn half(&self, x: f64) -> f64 {
-        let ribbon = &data::turn().ribbon;
-        let facing = self.facing(x);
-        let (half, swell) = (&ribbon.half, &ribbon.swell);
-        let edge = (half.edge + (1.0 - half.edge) * facing * facing).sqrt();
-        let out = match self.since {
-            Some(since) if since < swell.seconds => {
-                let front = (x - self.crest).abs() - swell.speed * since;
-                swell.height * bell(front, swell.width) * (1.0 - since / swell.seconds)
+        let t = self.time;
+        let facing = (x / 105.0 - 1.5 * t + 0.5 * (x / 170.0 + 0.8 * t).sin()).cos();
+        let swell = match self.since {
+            Some(since) if since < SWELL => {
+                let front = (x - self.crest).abs() - 420.0 * since;
+                12.0 * bell(front, 46.0) * (1.0 - since / SWELL)
             }
             _ => 0.0,
         };
-        let wide = half.least + (half.near + half.energy * self.energy) * self.near(x) + out;
-        half.hair + (wide + half.body) * edge
+        let wide = 8.0 + (20.0 + 14.0 * self.energy) * self.near(x) + swell;
+        0.8 + (wide + 5.0) * (0.1 + 0.9 * facing * facing).sqrt()
     }
 }
 
@@ -202,25 +186,25 @@ impl Moment {
 pub struct Surface {
     height: Vec<f64>,
     speed: Vec<f64>,
-    gap: f64,
     spare: f64,
     pub awake: bool,
     pub damping: f64,
 }
 
 const DT: f64 = 1.0 / 240.0;
+const COLUMNS: usize = 152;
+const GAP: f64 = BOX[0] / (COLUMNS - 1) as f64;
+/// Lower than this they rest.
+const STILL: f64 = 0.03;
 
 impl Surface {
     pub fn new() -> Self {
-        let turn = data::turn();
-        let columns = &turn.vessel.columns;
         Self {
-            height: vec![0.0; columns.count],
-            speed: vec![0.0; columns.count],
-            gap: turn.ribbon.room[0] / (columns.count - 1) as f64,
+            height: vec![0.0; COLUMNS],
+            speed: vec![0.0; COLUMNS],
             spare: 0.0,
             awake: false,
-            damping: columns.damping,
+            damping: data::turn().vessel.damping,
         }
     }
 
@@ -240,15 +224,15 @@ impl Surface {
             .iter()
             .zip(&self.speed)
             .fold(0.0f64, |most, (h, v)| most.max(h.abs()).max(v.abs() / 30.0));
-        if most < data::turn().vessel.columns.still {
+        if most < STILL {
             self.calm();
         }
     }
 
     fn part(&mut self) {
-        let look = &data::turn().vessel.columns;
+        let look = &data::turn().vessel;
         let pull = look.pull * look.pull;
-        let joined = (look.speed / self.gap).powi(2);
+        let joined = (look.speed / GAP).powi(2);
         let (h, v) = (&mut self.height, &mut self.speed);
         let last = h.len() - 1;
         let mut before = h[1];
@@ -266,7 +250,7 @@ impl Surface {
         let mut left = v[0];
         for i in 1..last {
             let own = v[i];
-            v[i] += look.smooth * (left + v[i + 1] - 2.0 * own);
+            v[i] += 0.02 * (left + v[i + 1] - 2.0 * own);
             left = own;
         }
         for (h, v) in h.iter_mut().zip(v) {
@@ -276,15 +260,15 @@ impl Surface {
 
     fn near(&self, x: f64, reach: f64) -> std::ops::RangeInclusive<usize> {
         let last = self.height.len() - 1;
-        let from = ((x - reach) / self.gap).floor().max(0.0) as usize;
-        let to = ((x + reach) / self.gap).ceil().max(0.0) as usize;
+        let from = ((x - reach) / GAP).floor().max(0.0) as usize;
+        let to = ((x + reach) / GAP).ceil().max(0.0) as usize;
         from.min(last)..=to.min(last)
     }
 
     /// Adds a bump at once. It splits and runs out to both sides.
     pub fn lift(&mut self, x: f64, width: f64, height: f64) {
         for i in self.near(x, 3.0 * width) {
-            self.height[i] += height * bell(i as f64 * self.gap - x, width);
+            self.height[i] += height * bell(i as f64 * GAP - x, width);
         }
         self.awake = true;
     }
@@ -292,16 +276,15 @@ impl Surface {
     /// Adds speed: the place bobs up and the wave follows.
     pub fn push(&mut self, x: f64, width: f64, speed: f64) {
         for i in self.near(x, 3.0 * width) {
-            self.speed[i] += speed * bell(i as f64 * self.gap - x, width);
+            self.speed[i] += speed * bell(i as f64 * GAP - x, width);
         }
         self.awake = true;
     }
 
     /// Holds a place at a height, for a voice that makes waves.
     pub fn drive(&mut self, x: f64, height: f64) {
-        let voice = &data::turn().voice;
-        for i in self.near(x, voice.reach) {
-            let part = bell(i as f64 * self.gap - x, voice.width);
+        for i in self.near(x, 24.0) {
+            let part = bell(i as f64 * GAP - x, 10.0);
             self.height[i] = lerp(self.height[i], height, part);
             self.speed[i] *= 1.0 - part;
         }
@@ -319,7 +302,7 @@ impl Surface {
             return 0.0;
         }
         let last = self.height.len() - 1;
-        let place = (x / self.gap).clamp(0.0, last as f64);
+        let place = (x / GAP).clamp(0.0, last as f64);
         let i = (place as usize).min(last - 1);
         lerp(self.height[i], self.height[i + 1], place - i as f64)
     }

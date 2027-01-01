@@ -35,13 +35,7 @@ fn fill(snapshot: &gtk4::Snapshot, path: &Path, color: Rgba) {
 
 pub fn face(snapshot: &gtk4::Snapshot, drawn: &Drawn, body: Rgba, eyes: Rgba) {
     fill(snapshot, &drawn.body, body);
-    if drawn.eyes_shown < 1.0 {
-        let [red, green, blue, alpha] = eyes.0;
-        let eyes = Rgba([red, green, blue, alpha * drawn.eyes_shown]);
-        fill(snapshot, &drawn.eyes, eyes);
-    } else {
-        fill(snapshot, &drawn.eyes, eyes);
-    }
+    fill(snapshot, &drawn.eyes, eyes);
 }
 
 /// The outline of a bar. Where an end has given way, its corners reach out.
