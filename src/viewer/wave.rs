@@ -17,7 +17,7 @@ use crate::look::face::Look;
 use gtk4::{glib, graphene, prelude::*, subclass::prelude::*};
 
 use super::face::{Pointer, follow, on_reduced, reduced};
-use super::paint;
+use super::paint::{self, Pose};
 use super::pulse::{self, Lives, Pulse};
 
 /// What of its [`Shape`] does not follow from the size of the widget.
@@ -43,6 +43,7 @@ mod imp {
         pub bar: OnceCell<RefCell<Bar>>,
         pub pulse: Pulse,
         pub given: Cell<[f64; 2]>,
+        pub pose: Cell<Pose>,
         pub on_give: RefCell<Vec<OnGive>>,
         pub on_out: RefCell<Vec<Box<dyn Fn()>>>,
     }
@@ -89,7 +90,7 @@ mod imp {
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             if let Some(picture) = self.obj().bar().borrow().picture() {
-                paint::bar(snapshot, &picture);
+                paint::bar(snapshot, &picture, &self.pose.get());
             }
         }
     }
@@ -223,6 +224,12 @@ impl WaveBar {
     /// speed in pixels per second.
     pub fn land(&self, above: f64, speed: f64) {
         self.change(|bar| bar.land(above, speed));
+    }
+
+    /// For an owner that moves the bar itself and knows when it has to be painted.
+    pub fn set_pose(&self, pose: Pose) {
+        self.imp().pose.set(pose);
+        self.queue_draw();
     }
 
     pub fn phase(&self) -> Phase {

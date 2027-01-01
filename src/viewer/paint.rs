@@ -9,12 +9,24 @@ use gtk4::{gdk, graphene, gsk, prelude::*};
 /// More than any face or drop is away from its bar.
 const FAR: f32 = 4000.0;
 
+/// How a bar is seen that is not at rest in its window.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pose {
+    /// Only so much of it is there yet, as it grows out of something else.
+    pub body: Option<gsk::RoundedRect>,
+    /// A face that is carried goes behind the bar, not in front of it.
+    pub behind: bool,
+    /// The edge that the face looks over is so far below where the bar was told
+    /// it is, because that edge moves.
+    pub shift: f64,
+}
+
 pub fn rgba(color: Rgba) -> gdk::RGBA {
     let [red, green, blue, alpha] = color.0.map(|part| part as f32);
     gdk::RGBA::new(red, green, blue, alpha)
 }
 
-fn fill(snapshot: &gtk4::Snapshot, path: &Path, color: Rgba) {
+pub fn fill(snapshot: &gtk4::Snapshot, path: &Path, color: Rgba) {
     if path.is_empty() {
         return;
     }
@@ -59,22 +71,23 @@ pub fn walls(walls: &Walls) -> gsk::RoundedRect {
 }
 
 /// A bar with its wave and its face, from back to front.
-pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture) {
-    let outline = walls(&picture.walls);
+pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture, pose: &Pose) {
+    let outline = pose.body.unwrap_or_else(|| walls(&picture.walls));
+    let seen = |snapshot: &gtk4::Snapshot| {
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(0.0, pose.shift as f32));
+        face_of(snapshot, picture);
+        snapshot.restore();
+    };
+    if pose.behind {
+        seen(snapshot);
+    }
     snapshot.push_rounded_clip(&outline);
     snapshot.append_color(&rgba(picture.bar), outline.bounds());
     snapshot.pop();
     fill(snapshot, &picture.drops, picture.drop);
-    if let Some(seen) = &picture.face {
-        let cut = seen.until.is_finite();
-        if cut {
-            let until = seen.until as f32;
-            snapshot.push_clip(&graphene::Rect::new(-FAR, until - FAR, 3.0 * FAR, FAR));
-        }
-        face(snapshot, &seen.drawn, seen.body, seen.eyes);
-        if cut {
-            snapshot.pop();
-        }
+    if !pose.behind {
+        seen(snapshot);
     }
     snapshot.push_rounded_clip(&outline);
     fill(snapshot, &picture.wave, picture.tone);
@@ -86,4 +99,18 @@ pub fn bar(snapshot: &gtk4::Snapshot, picture: &Picture) {
         snapshot.pop();
     }
     snapshot.pop();
+}
+
+fn face_of(snapshot: &gtk4::Snapshot, picture: &Picture) {
+    if let Some(seen) = &picture.face {
+        let cut = seen.until.is_finite();
+        if cut {
+            let until = seen.until as f32;
+            snapshot.push_clip(&graphene::Rect::new(-FAR, until - FAR, 3.0 * FAR, FAR));
+        }
+        face(snapshot, &seen.drawn, seen.body, seen.eyes);
+        if cut {
+            snapshot.pop();
+        }
+    }
 }
