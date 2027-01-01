@@ -396,12 +396,15 @@ fn render_turn_card(
         .css_classes(["md"])
         .build();
 
+    // Another turn has answered it, and these words are only for programs
+    let taken = !is_live && store::taken_by(turn.markdown.trim()).is_some();
+    let markdown = if taken { "" } else { &turn.markdown };
     let session = render_turn_markdown_and_cards(
         &body_box,
         MarkdownTurnContext {
             turn_key: &turn.id,
             turn_id: turn.turn_id,
-            markdown: &turn.markdown,
+            markdown,
             streaming: is_live,
             widgets: &turn.widgets,
             superseded_cards: superseded,
@@ -430,7 +433,7 @@ fn render_turn_card(
 
     append_turn_status_banners(&card, turn);
 
-    if !is_live && !turn.markdown.trim().is_empty() {
+    if !is_live && !markdown.trim().is_empty() {
         card.append(&build_turn_foot(turn, env.callbacks));
     }
 

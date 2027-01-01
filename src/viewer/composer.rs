@@ -80,14 +80,15 @@ pub fn goes(phase: Phase, nudge: bool) -> Goes {
 }
 
 impl Job {
-    /// The shape, how wide the button is for it, and the sign.
-    fn look(self) -> (Form, i32, Sign) {
+    /// The shape, how wide the button is for it, and the sign. An answer has its
+    /// words instead, since what it does is not what the button mostly does.
+    fn look(self) -> (Form, i32, Option<Sign>) {
         match self {
-            Self::Dictate | Self::Hear => (Form::Circle, 48, Sign::Mic),
-            Self::Send => (COOKIE4, 48, Sign::Up),
-            Self::Queue => (Form::Pill(64.0 / 48.0), 64, Sign::Clock),
-            Self::Stop => (SOFT_BURST, 48, Sign::Stop),
-            Self::Answer => (COOKIE4, 48, Sign::Check),
+            Self::Dictate | Self::Hear => (Form::Circle, 48, Some(Sign::Mic)),
+            Self::Send => (COOKIE4, 48, Some(Sign::Up)),
+            Self::Queue => (Form::Pill(64.0 / 48.0), 64, Some(Sign::Clock)),
+            Self::Stop => (SOFT_BURST, 48, Some(Sign::Stop)),
+            Self::Answer => (Form::Pill(126.0 / 48.0), 126, None),
         }
     }
 
@@ -116,6 +117,7 @@ struct ActButton {
     root: gtk4::Button,
     blob: Blob,
     sign: SignIcon,
+    words: gtk4::Label,
     job: Rc<Cell<Option<Job>>>,
     motion: Rc<Motion>,
 }
@@ -126,6 +128,11 @@ impl ActButton {
         let sign = SignIcon::new(Sign::Up, 24);
         let layers = gtk4::Overlay::builder().child(&blob).build();
         layers.add_overlay(&sign);
+        let words = gtk4::Label::builder()
+            .label(&copy::shared().turn.send_answer)
+            .visible(false)
+            .build();
+        layers.add_overlay(&words);
         let root = gtk4::Button::builder()
             .child(&layers)
             .focusable(false)
@@ -138,6 +145,7 @@ impl ActButton {
             root,
             blob,
             sign,
+            words,
             job: Rc::default(),
             motion: Rc::new(Motion {
                 wide: Cell::new(Spring::new(48.0, motion::FAST)),
@@ -165,10 +173,15 @@ impl ActButton {
             clear.jump(0.0);
             clear.go(1.0);
         }
-        self.sign.set_sign(sign);
+        if let Some(sign) = sign {
+            self.sign.set_sign(sign);
+        }
+        self.sign.set_visible(sign.is_some());
+        self.words.set_visible(sign.is_none());
         self.motion.wide.set(width);
         self.motion.clear.set(clear);
-        let (sign, motion) = (self.sign.clone(), Rc::clone(&self.motion));
+        let (sign, words) = (self.sign.clone(), self.words.clone());
+        let motion = Rc::clone(&self.motion);
         motion::animate(&self.root, &self.motion.running, move |root, dt| {
             let (mut width, mut clear) = (motion.wide.get(), motion.clear.get());
             let moving = width.step(dt) | clear.step(dt);
@@ -176,6 +189,7 @@ impl ActButton {
             motion.clear.set(clear);
             root.set_width_request(width.value.round() as i32);
             sign.set_opacity(clear.value.clamp(0.0, 1.0));
+            words.set_opacity(clear.value.clamp(0.0, 1.0));
             motion.running.set(moving);
             moving
         });

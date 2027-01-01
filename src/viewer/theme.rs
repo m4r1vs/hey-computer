@@ -717,7 +717,8 @@ window.hc-window {
   transition: opacity 150ms linear;
 }
 .hc-act blob { color: var(--primary); transition: color 150ms linear; }
-.hc-act sign { color: var(--on-primary); }
+.hc-act sign, .hc-act label { color: var(--on-primary); }
+.hc-act label { font-size: 14px; font-weight: 600; }
 .hc-act.hc-hears blob { color: var(--tertiary-container); }
 .hc-act.hc-hears sign { color: var(--on-tertiary-container); }
 .hc-act > overlay { transition: transform 200ms cubic-bezier(0.3, 1.5, 0.6, 1); }

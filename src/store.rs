@@ -310,7 +310,8 @@ pub fn answer_of_taken(how: TakenAs, by: u64) -> String {
     format!("({words} turn #{by})")
 }
 
-fn taken_by(answer: &str) -> Option<u64> {
+/// Of an answer, what [`TurnRecord::taken_by`] says.
+pub fn taken_by(answer: &str) -> Option<u64> {
     let by = answer.strip_suffix(')')?.rsplit_once('#')?.1.parse().ok()?;
     [TakenAs::Absorbed, TakenAs::Answer]
         .into_iter()
