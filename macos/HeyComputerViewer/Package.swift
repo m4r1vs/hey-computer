@@ -46,9 +46,15 @@ let package = Package(
             dependencies: ["ViewerShared", "ViewerMarkdown", "ViewerCards"],
             path: "Sources/Conversation"
         ),
+        // The key to hold, listening, and reading aloud. It knows neither the app's state nor its
+        // socket, and draws nothing.
+        .target(
+            name: "ViewerVoice",
+            path: "Sources/Voice"
+        ),
         .executableTarget(
             name: "HeyComputerViewer",
-            dependencies: ["ViewerShared", "ViewerCards", "ViewerConversation", "ViewerMarkdown"],
+            dependencies: ["ViewerShared", "ViewerCards", "ViewerConversation", "ViewerMarkdown", "ViewerVoice"],
             path: "Sources/App"
         ),
         .executableTarget(
@@ -78,10 +84,15 @@ let package = Package(
             dependencies: ["ViewerConversation", "ViewerMarkdown"],
             path: "Tests/ViewerConversationTests"
         ),
+        .testTarget(
+            name: "ViewerVoiceTests",
+            dependencies: ["ViewerVoice"],
+            path: "Tests/ViewerVoiceTests"
+        ),
         // The app with the real bridge and a daemon of its own. See `ScratchDaemon`.
         .testTarget(
             name: "ViewerAppTests",
-            dependencies: ["HeyComputerViewer", "ViewerConversation", "ViewerMarkdown", "ViewerCards", "ViewerShared"],
+            dependencies: ["HeyComputerViewer", "ViewerConversation", "ViewerMarkdown", "ViewerCards", "ViewerShared", "ViewerVoice"],
             path: "Tests/ViewerAppTests"
         ),
     ]
