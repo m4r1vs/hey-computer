@@ -159,12 +159,18 @@ impl Answer {
         self.live.replace(Some(LiveTurnView {
             // Above the answer already
             hide_prompt: true,
-            status: "running".to_string(),
-            created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
-            started_ms: Some(store::unix_timestamp_ms()),
-            ..LiveTurnView::default()
+            ..running()
         }));
         self.scroll.vadjustment().set_value(0.0);
+    }
+
+    /// The next question of the same conversation, below what is there.
+    pub fn go_on(&self, text: &str) {
+        self.notes.borrow_mut().clear();
+        self.live.replace(Some(LiveTurnView {
+            prompt: text.to_string(),
+            ..running()
+        }));
     }
 
     pub fn turn(&self) -> Option<u64> {
@@ -175,11 +181,9 @@ impl Answer {
         self.live.borrow().is_some()
     }
 
-    /// The conversation of the running turn.
+    /// The conversation whose question is open.
     pub fn conversation(&self) -> Option<u64> {
-        let live = self.live.borrow();
-        live.as_ref()
-            .and_then(|live| live.conversation_id.or(live.turn_id))
+        self.live.borrow().as_ref()?.conversation_id
     }
 
     pub fn question(&self) -> Option<PendingQuestion> {
@@ -196,6 +200,9 @@ impl Answer {
 
     /// There is something to read.
     pub fn has_text(&self) -> bool {
+        if !self.ui.borrow().thread.turns.is_empty() {
+            return true;
+        }
         let live = self.live.borrow();
         live.as_ref().is_none_or(|live| {
             !live.markdown.trim().is_empty()
@@ -340,11 +347,12 @@ impl Answer {
             return;
         };
         let notes = self.notes.borrow();
+        let live = self.live.take().unwrap_or_default();
         let (turn, _) = build_live_completed_turn(&LiveCompletedTurnInput {
             id: *id,
             conversation_id: *conversation_id,
-            prompt_for_ui: "",
-            hide_prompt: true,
+            prompt_for_ui: &live.prompt,
+            hide_prompt: live.hide_prompt,
             markdown,
             html,
             segments: None,
@@ -363,9 +371,8 @@ impl Answer {
             is_morning_brief: false,
             activated_day_plan_dates,
         });
-        self.live.take();
         self.turn.set(Some(*id));
-        self.ui.borrow_mut().thread.turns = vec![turn];
+        self.ui.borrow_mut().thread.turns.push(turn);
     }
 
     /// It ends here, and what there is of it stays.
@@ -374,8 +381,8 @@ impl Answer {
         let (turn, _) = build_live_completed_turn(&LiveCompletedTurnInput {
             id: live.turn_id.unwrap_or_default(),
             conversation_id: live.conversation_id.or(live.turn_id).unwrap_or_default(),
-            prompt_for_ui: "",
-            hide_prompt: true,
+            prompt_for_ui: &live.prompt,
+            hide_prompt: live.hide_prompt,
             markdown: &live.markdown,
             html: "",
             segments: None,
@@ -390,7 +397,7 @@ impl Answer {
             is_morning_brief: false,
             activated_day_plan_dates: &[],
         });
-        self.ui.borrow_mut().thread.turns = vec![turn];
+        self.ui.borrow_mut().thread.turns.push(turn);
     }
 
     pub fn draw(&self, callbacks: &ViewCallbacks) {
@@ -473,6 +480,15 @@ fn hide(widget: &gtk4::Widget, class: &str) {
     while let Some(next) = child {
         hide(&next, class);
         child = next.next_sibling();
+    }
+}
+
+fn running() -> LiveTurnView {
+    LiveTurnView {
+        status: "running".to_string(),
+        created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
+        started_ms: Some(store::unix_timestamp_ms()),
+        ..LiveTurnView::default()
     }
 }
 

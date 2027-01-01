@@ -27,6 +27,7 @@ button.hc-ask-act:disabled { opacity: 0.5; }
 /* Of the whole window in the app, of a panel here */
 .hc-column.hc-ask-answer { padding: 20px 28px; }
 .hc-ask-answer .hc-turn-card { margin-bottom: 0; }
+.hc-ask-answer .hc-turn-card + .hc-turn-card { margin-top: 24px; }
 .hc-ask-answer .hc-question-card { margin: 0 -28px -20px -28px; }
 .hc-ask-answer .hc-question-card:first-child { margin-top: -20px; }
 .hc-ask-foot { padding: 6px 12px 0 0; }

@@ -85,6 +85,14 @@ struct Listening {
     draft: String,
 }
 
+/// What was typed while an answer came. It is asked already, and its own answer is next.
+struct Waiting {
+    number: u64,
+    text: String,
+    stream: Option<tokio::task::AbortHandle>,
+    early: Vec<StreamUiEvent>,
+}
+
 /// What was sent, until the daemon has it.
 struct Sent {
     text: String,
@@ -98,6 +106,8 @@ enum News {
     Caller(Caller),
     Context(u64, Option<Context>),
     Stream(u64, StreamUiEvent),
+    /// By its number, also when it does not wait any more.
+    Waiting(u64, StreamUiEvent),
 }
 
 pub struct Flow {
@@ -132,6 +142,10 @@ pub struct Flow {
     sent: RefCell<Option<Sent>>,
     closed: RefCell<Option<mpsc::Sender<bool>>>,
     stream: RefCell<Option<tokio::task::AbortHandle>>,
+    waiting: RefCell<Vec<Waiting>>,
+    /// The number of the last one that waited, and of the one whose turn it is now.
+    numbers: Cell<u64>,
+    follows: Cell<Option<u64>>,
     began: Cell<Instant>,
     clock: RefCell<Option<glib::SourceId>>,
     step: RefCell<String>,
@@ -209,6 +223,9 @@ impl Flow {
             sent: RefCell::default(),
             closed: RefCell::default(),
             stream: RefCell::default(),
+            waiting: RefCell::default(),
+            numbers: Cell::new(0),
+            follows: Cell::new(None),
             began: Cell::new(Instant::now()),
             clock: RefCell::default(),
             step: RefCell::default(),
@@ -316,6 +333,10 @@ impl Flow {
                 }
             }
             News::Stream(round, event) if round == self.round.get() => self.streamed(event),
+            News::Waiting(number, event) if self.follows.get() == Some(number) => {
+                self.streamed(event);
+            }
+            News::Waiting(number, event) => self.waits(number, event),
             News::App(..) | News::Context(..) | News::Stream(..) => {}
         }
     }
@@ -391,9 +412,15 @@ impl Flow {
     fn leave_turn(&self) {
         self.round.set(self.round.get() + 1);
         self.opens.set(false);
-        if let Some(stream) = self.stream.take() {
+        let waiting = self
+            .waiting
+            .take()
+            .into_iter()
+            .map(|waiting| waiting.stream);
+        for stream in waiting.chain([self.stream.take()]).flatten() {
             stream.abort();
         }
+        self.follows.set(None);
         if let Some(clock) = self.clock.take() {
             clock.remove();
         }
@@ -1108,28 +1135,88 @@ impl Flow {
 
     /// What is typed while an answer comes waits behind it.
     fn queue(self: &Rc<Self>, text: String) {
-        let Some(conversation) = self.answer.conversation() else {
+        let turn = self.answer.turn();
+        if turn.is_none() {
             return;
-        };
+        }
         self.field.set_text("");
+        let number = self.numbers.get() + 1;
+        self.numbers.set(number);
+        self.waiting.borrow_mut().push(Waiting {
+            number,
+            text: text.clone(),
+            stream: None,
+            early: Vec::new(),
+        });
         let flow = Rc::clone(self);
         self.with_transport(move |transport| {
-            let kept = text.clone();
-            let again = Rc::clone(&flow);
-            let told = move |said: anyhow::Result<u64>| {
-                if said.is_err() {
-                    again.give_back(&kept, &copy::shared().composer.not_queued);
-                }
+            let state_dir = flow.config.state_dir().ok();
+            let params = AskStreamParams {
+                socket: PathBuf::new(),
+                state_dir: state_dir.filter(|_| !transport.is_remote()),
+                transport: Some(transport),
+                prompt: text,
+                profile: None,
+                reply_to: turn,
+                interrupt: false,
+                new_conversation: false,
+                project: None,
+                source: InputSource::Typed,
+                attachments: Vec::new(),
             };
-            stream::send_queue_prompt_with_transport(
-                transport,
-                text,
-                conversation,
-                None,
-                None,
-                told,
-            );
+            let news = flow.news.clone();
+            let stream = stream::spawn_ask_stream(params, move |event| {
+                let _ = news.send(News::Waiting(number, event));
+            });
+            let mut waiting = flow.waiting.borrow_mut();
+            match waiting.iter_mut().find(|other| other.number == number) {
+                Some(waiting) => waiting.stream = stream,
+                None if flow.follows.get() == Some(number) => {
+                    flow.stream.replace(stream);
+                }
+                None => {}
+            }
         });
+    }
+
+    /// Its own answer is shown when the one before it is over.
+    fn waits(self: &Rc<Self>, number: u64, event: StreamUiEvent) {
+        let mut waiting = self.waiting.borrow_mut();
+        let Some(at) = waiting.iter().position(|other| other.number == number) else {
+            return;
+        };
+        match event {
+            StreamUiEvent::Error { id: None, .. } => {
+                let lost = waiting.remove(at);
+                drop(waiting);
+                self.give_back(&lost.text, &copy::shared().composer.not_queued);
+            }
+            // Taken back, or the running answer has taken it in
+            StreamUiEvent::Error { .. } | StreamUiEvent::Progress { taken: Some(_), .. } => {
+                waiting.remove(at);
+            }
+            event => waiting[at].early.push(event),
+        }
+    }
+
+    /// The next of those that waited, below the answer that is there.
+    fn go_on(self: &Rc<Self>) {
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting.is_empty() {
+            return;
+        }
+        let next = waiting.remove(0);
+        drop(waiting);
+        self.follows.set(Some(next.number));
+        self.stream.replace(next.stream);
+        self.answer.go_on(&next.text);
+        self.at.set(At::Thinking);
+        self.began.set(Instant::now());
+        self.step.replace(copy::shared().turn.thinking.clone());
+        self.start_clock();
+        for event in next.early {
+            self.streamed(event);
+        }
     }
 
     /// Something that did not arrive can be sent again.
@@ -1189,9 +1276,9 @@ impl Flow {
 
     /// The work ends, and the words are in the field again, to be changed.
     fn stop(self: &Rc<Self>) {
-        if let Some(conversation) = self.answer.conversation() {
+        if let Some(turn) = self.answer.turn() {
             self.with_transport(move |transport| {
-                stream::send_cancel_thread_with_transport(transport, conversation, |said| {
+                stream::send_cancel_thread_with_transport(transport, turn, |said| {
                     if let Err(error) = said {
                         tracing::warn!("the answer was not stopped: {error:#}");
                     }
@@ -1199,7 +1286,8 @@ impl Flow {
             });
         }
         self.speaker.stop();
-        if self.at.get() == At::Reading {
+        if self.answer.has_text() {
+            self.at.set(At::Reading);
             // What there is of the answer stays
             self.leave_turn();
             self.answer.stay();
@@ -1299,6 +1387,7 @@ impl Flow {
                 }
                 let id = *id;
                 self.with_transport(move |transport| stream::send_turn_seen(transport, id));
+                self.go_on();
             }
             _ => {}
         }
