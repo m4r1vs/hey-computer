@@ -162,11 +162,22 @@ public final class Listener {
             }
             if let level = hold.loudness.take(samples, at: .now) { hold.tell(.level(level)) }
         case .failed:
-            _ = letGo()
-            source.stop {}
-            hold.tell(.failed(.microphone))
-            drop(hold.ear)
+            let early = hold.isKey ? HoldVerdict.shortest - hold.began.duration(to: .now) : .zero
+            guard early > .zero else { return fail(hold) }
+            // A tap needs no microphone, and it can still become one.
+            Task { [weak self] in
+                try? await Task.sleep(for: early)
+                self?.fail(hold)
+            }
         }
+    }
+
+    private func fail(_ hold: Hold) {
+        guard self.hold === hold else { return }
+        _ = letGo()
+        source.stop {}
+        hold.tell(.failed(.microphone))
+        drop(hold.ear)
     }
 
     private func take(_ words: LiveWords, of hold: Hold) {

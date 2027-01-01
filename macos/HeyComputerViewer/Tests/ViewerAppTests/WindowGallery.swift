@@ -1,10 +1,12 @@
 import AppKit
+import os
 @testable import HeyComputerViewer
 import SwiftUI
 @testable import ViewerCards
 @testable import ViewerConversation
 @testable import ViewerMarkdown
 @testable import ViewerShared
+@testable import ViewerVoice
 import XCTest
 
 /// Pictures of the window in all its states, of the switcher, and of the controls of cards, in several
@@ -62,6 +64,7 @@ final class WindowGallery: XCTestCase {
                     let state = try await Self.state(file, scene, in: folder)
                     let window = WindowView(appState: state)
                     try await draw(scene.rawValue, window)
+                    if scene == .thread, name == "olive" || name == "yellow" { try await Self.speak(state) { try await draw($0, window, NSSize(width: 1_120, height: 1_250)) } }
                     // Down to the one that failed.
                     if scene == .list, name == "olive" {
                         try await draw("list-tall", window, NSSize(width: 1_120, height: 1_250))
@@ -165,6 +168,26 @@ final class WindowGallery: XCTestCase {
         try await click(500, fromTop: 690)
         XCTAssertFalse(state.switcherVisible, "a click beside it closes it")
         await state.bridge.stop()
+    }
+
+    /// The button of an empty composer, and with words coming in, and an answer that is read aloud.
+    private static func speak(_ state: AppState, draw: (String) async throws -> Void) async throws {
+        let settings = try XCTUnwrap(UserDefaults(suiteName: "hc-gallery"))
+        settings.set(false, forKey: Sounds.setting)
+        defer { settings.removePersistentDomain(forName: "hc-gallery") }
+        let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
+        let voice = VoiceController(
+            window: state, prompt: AppState(isPrompt: true),
+            surroundings: .init(places: { (nil, nil) }, openPrompt: {}, hasKeyboard: { true }, explain: { _ in }),
+            settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice()
+        )
+        try await draw("voice")
+        voice.toggleDictation(into: state)
+        // Dictation stops what is read, so the two are together only here, to be seen in one picture.
+        voice.reader.read(["It leaves at nine."], in: .en, of: SpokenAnswers.name(ofTurn: 3), isWhole: true)
+        try await draw("dictating")
+        _ = voice.escape()
+        voice.reader.stop()
     }
 
     private static func card(_ fixture: String) throws -> some View {

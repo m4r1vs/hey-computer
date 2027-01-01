@@ -1,0 +1,393 @@
+import AppKit
+import Observation
+import os
+import ViewerShared
+import ViewerVoice
+
+/// Everything about speaking to Computer that is not drawn: the key to hold, dictation into the
+/// composer, where the words go, the two sounds, and the spoken answers.
+///
+/// What is drawn reads `hold`, which has the states of the live feed of the Linux program, and `reader`.
+@MainActor
+@Observable
+final class VoiceController {
+    /// What the controller needs of the rest of the app, so that a test can stand in for it.
+    struct Surroundings {
+        /// What the prompt and the window show. Nil is what is not on the screen.
+        var places: () -> (prompt: Destination.Place?, window: Destination.Place?)
+        /// The text field over other apps, for a new conversation.
+        var openPrompt: () -> Void
+        /// A window of this app has the keyboard.
+        var hasKeyboard: () -> Bool
+        var explain: (VoicePermissions.Kind) -> Void
+    }
+
+    /// Dictation into a composer. Its words are in the field, and not in `hold`: on Linux too, what is
+    /// dictated into an app is not part of the feed.
+    @MainActor
+    final class Dictation {
+        private(set) weak var target: AppState?
+        let words = HoldState()
+        /// What was typed before.
+        fileprivate let typed: String
+        /// What the field had last from here. If it has something else, somebody types.
+        fileprivate var shown: String
+        fileprivate var end: CheckedContinuation<Void, Never>?
+
+        fileprivate init(into target: AppState) {
+            self.target = target
+            (typed, shown) = (target.composerText, target.composerText)
+        }
+    }
+
+    private(set) var hold = HoldState()
+    private(set) var dictation: Dictation?
+
+    let reader: Reader
+    @ObservationIgnored let sounds: Sounds
+    @ObservationIgnored let answers: SpokenAnswers
+    @ObservationIgnored private let window: AppState
+    @ObservationIgnored private let prompt: AppState
+    @ObservationIgnored private let listener: Listener
+    @ObservationIgnored private let microphone: Microphone?
+    @ObservationIgnored private let surroundings: Surroundings
+    @ObservationIgnored private let settings: UserDefaults
+    @ObservationIgnored private let tap = HoldKeyTap()
+    @ObservationIgnored private var destination = Destination.new
+    @ObservationIgnored private var observers: [(NotificationCenter, any NSObjectProtocol)] = []
+    @ObservationIgnored private var keys: Any?
+    @ObservationIgnored private var waits: Task<Void, Never>?
+    @ObservationIgnored private let trace = VoiceTrace()
+
+    /// Dictation can be longer than a request: nobody has to keep a key down.
+    private static let longestDictation: Duration = .seconds(300)
+    nonisolated private static let language = "voiceLanguage"
+    private static let toldOfKey = "holdKeyExplained"
+
+    convenience init(window: AppState, prompt: AppState, surroundings: Surroundings) {
+        let microphone = Microphone()
+        self.init(
+            window: window, prompt: prompt, surroundings: surroundings, settings: .standard, source: microphone,
+            makeEar: Self.ear(.standard), voice: SystemVoice(), microphone: microphone
+        )
+    }
+
+    init(
+        window: AppState, prompt: AppState, surroundings: Surroundings, settings: UserDefaults,
+        source: any SoundSource, makeEar: @escaping () -> any Ear, voice: any Voice, microphone: Microphone? = nil
+    ) {
+        (self.window, self.prompt, self.surroundings, self.settings) = (window, prompt, surroundings, settings)
+        self.microphone = microphone
+        listener = Listener(source: source, makeEar: makeEar)
+        reader = Reader(voice: voice)
+        sounds = Sounds(settings: settings) { [weak window] in
+            AssetResolver.resolveAsset(relativePath: $0, bootAssetsDir: window?.bootFlags.assetsDir)
+        }
+        answers = SpokenAnswers(reader: reader) { [weak window] text, part, isOver, hasCards in
+            let data = try? await window?.bridge.send(command: "speakable", fields: [
+                "text": .string(text), "part": .string(part), "isOver": .bool(isOver), "hasCards": .bool(hasCards),
+            ])
+            guard let sentences = data?["sentences"]?.arrayValue?.compactMap(\.stringValue) else { return nil }
+            let language = (data?["lang"]?.stringValue).flatMap(SpokenLanguage.init)
+            return .init(language: language ?? .en, sentences: sentences)
+        }
+        for (page, state) in [("window", window), ("prompt", prompt)] {
+            state.voice = self
+            state.onBridgeEvent = { [weak self] in self?.answers.take($0, from: page) }
+        }
+    }
+
+    private static func ear(_ settings: UserDefaults) -> () -> any Ear {
+        nonisolated(unsafe) let settings = settings
+        return {
+            DictationEar(
+                vocabulary: Vocabulary.words, last: settings.string(forKey: language).flatMap(SpokenLanguage.init)
+                    ?? (Locale.preferredLanguages.first?.hasPrefix("de") == true ? .de : .en)
+            ) { settings.set($0.rawValue, forKey: language) }
+        }
+    }
+
+    // MARK: The key
+
+    /// `holdsKey` is the start option. Without it the key belongs to whoever else has it.
+    func start(holdsKey: Bool) {
+        observe()
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53, let self, self.escape() else { return event }
+            return nil
+        }
+        guard holdsKey else { return }
+        warmUp()
+        Task { [weak self, presses = tap.presses] in
+            for await press in presses { self?.take(press) }
+        }
+        if !startTap() {
+            // Given and taken back: then it is worth saying again.
+            if !settings.bool(forKey: Self.toldOfKey) {
+                settings.set(true, forKey: Self.toldOfKey)
+                // Not before the app has started: it waits for an answer.
+                Task { surroundings.explain(.key) }
+            }
+            waitForPermission()
+        }
+    }
+
+    func stop() {
+        waits?.cancel()
+        listener.cancel()
+        reader.stop()
+        tap.stop()
+        if let keys { NSEvent.removeMonitor(keys) }
+        keys = nil
+        for (center, observer) in observers { center.removeObserver(observer) }
+        observers = []
+    }
+
+    private func warmUp() {
+        listener.prepare()
+        if Microphone.isAllowed { microphone?.prepare() }
+    }
+
+    private func startTap() -> Bool {
+        guard tap.start() else { return false }
+        settings.removeObject(forKey: Self.toldOfKey)
+        trace.note("the key is ours")
+        return true
+    }
+
+    /// macOS tells when the list of allowed apps changes, and a slow look makes up for a message that is lost.
+    private func waitForPermission() {
+        waits?.cancel()
+        waits = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15), tolerance: .seconds(5))
+                guard let self, !self.startTap() else { return }
+            }
+        }
+    }
+
+    private func observe() {
+        let here = NSWorkspace.shared.notificationCenter, everywhere = DistributedNotificationCenter.default()
+        func on(_ center: NotificationCenter, _ name: Notification.Name, _ act: @escaping @MainActor (VoiceController) -> Void) {
+            observers.append((center, center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if let self { act(self) } }
+            }))
+        }
+        // Nobody is listening to what is said then, or the key goes up unseen.
+        on(everywhere, .init("com.apple.screenIsLocked")) { $0.abandon() }
+        on(here, NSWorkspace.willSleepNotification) { $0.abandon() }
+        on(here, NSWorkspace.sessionDidResignActiveNotification) { $0.abandon() }
+        on(here, NSWorkspace.didWakeNotification) { $0.listener.prepareAgain() }
+        on(everywhere, .init("com.apple.accessibility.api")) { voice in
+            Task {
+                // It comes before the list has changed.
+                try? await Task.sleep(for: .milliseconds(500))
+                voice.permissionChanged()
+            }
+        }
+    }
+
+    private func permissionChanged() {
+        guard waits != nil || tap.isRunning else { return }
+        if AXIsProcessTrusted() {
+            if startTap() { waits?.cancel() }
+        } else {
+            tap.stop()
+            waitForPermission()
+        }
+    }
+
+    private func abandon() {
+        tap.endHold()
+        listener.cancel()
+        answers.silence()
+    }
+
+    private func take(_ press: HoldKeyTap.Press) {
+        trace.note("key \(press.change)", at: press.time)
+        switch press.change {
+        case .pressed: pressed(at: press.time)
+        case .released: released(at: press.time)
+        case .cancelled: cancelled()
+        // With a window of ours in front, the key comes by there and may mean something else.
+        case .escape: if !surroundings.hasKeyboard() { answers.silence() }
+        }
+    }
+
+    func pressed(at time: ContinuousClock.Instant = .now) {
+        // Else Computer hears itself.
+        answers.silence()
+        // What is on the screen now, not what is when the words are there.
+        let places = surroundings.places()
+        destination = Destination(prompt: places.prompt, window: places.window)
+        listener.begin(isKey: true, at: time) { [weak self] in self?.take($0) }
+    }
+
+    func released(at time: ContinuousClock.Instant = .now) { if hold.isHeld { listener.end(at: time) } }
+
+    func cancelled() { if hold.isHeld { listener.cancel() } }
+
+    private func take(_ event: HoldEvent) {
+        trace.note(event)
+        hold.take(event)
+        switch event.what {
+        case .open: sounds.play(.listen)
+        case .up(let verdict, _, _):
+            tap.endHold()
+            if verdict == .tap { surroundings.openPrompt() }
+        case .text(let text): text.isEmpty ? window.showToast(window.copy.composer.nothingHeard) : send(text, to: destination)
+        case .failed(let reason):
+            tap.endHold()
+            explain(reason)
+        case .down, .level, .words, .cancelled: break
+        }
+    }
+
+    private func explain(_ reason: HoldFailure) {
+        guard reason == .microphone, !Microphone.isAllowed, microphone != nil else {
+            return window.showToast(window.copy.voice.failed, kind: .error)
+        }
+        guard Microphone.isUndecided else { return surroundings.explain(.microphone) }
+        Task { if await Microphone.ask() { warmUp() } }
+    }
+
+    // MARK: Where the words go
+
+    private func send(_ text: String, to destination: Destination) {
+        sounds.play(.sent)
+        Task {
+            switch destination {
+            case .answer(let conversation, let inWindow):
+                await answer(conversation, text, on: inWindow ? window : prompt)
+            case .conversation(let turn):
+                await window.sendPromptText(text, to: .turn(turn), isSpoken: true)
+            case .new:
+                surroundings.openPrompt()
+                await prompt.sendPromptText(text, to: .page(prompt.page.number), isSpoken: true)
+            }
+        }
+    }
+
+    private func answer(_ conversation: UInt64, _ text: String, on state: AppState) async {
+        // Somebody can have answered it on another device, while this was being said.
+        guard let question = state.conversation.openQuestion, question.conversation == conversation else {
+            return await state.sendPromptText(text, to: .turn(conversation), isSpoken: true)
+        }
+        // Before it is sent: what Computer says to it can come before the reply.
+        if let turn = state.conversation.waitingTurn { answers.adopt(turn: turn) }
+        do {
+            try await state.sendAnswer(conversationId: conversation, answer: text)
+        } catch {
+            state.composerText = Self.join(state.composerText, text)
+            state.showToast("\(state.copy.composer.answerNotSent): \(error.localizedDescription)", kind: .error)
+        }
+    }
+
+    // MARK: Into the composer
+
+    func isDictating(into state: AppState) -> Bool { dictation?.target === state }
+
+    /// The one button of an empty composer, and the same button while it listens.
+    func toggleDictation(into state: AppState) {
+        if isDictating(into: state) { return listener.end() }
+        answers.silence()
+        let dictation = Dictation(into: state)
+        // Ends one into the other composer, with its words.
+        listener.begin(isKey: false, longest: Self.longestDictation) { [weak self] event in
+            if case .down = event.what { self?.dictation = dictation }
+            self?.take(event, of: dictation)
+        }
+    }
+
+    private func take(_ event: HoldEvent, of dictation: Dictation) {
+        trace.note(event)
+        dictation.words.take(event)
+        switch event.what {
+        case .open: sounds.play(.listen)
+        case .words: write(dictation.words.words, of: dictation)
+        case .text(let text):
+            if text.isEmpty, let state = dictation.target { state.showToast(state.copy.composer.nothingHeard) }
+            write(text, of: dictation)
+            end(dictation)
+        case .cancelled:
+            write("", of: dictation)
+            end(dictation)
+        case .failed(let reason):
+            end(dictation)
+            explain(reason)
+        case .down, .level, .up: break
+        }
+    }
+
+    /// The words after what was typed before, in the place of those that were there. Somebody who types
+    /// ends the dictation, and the field stays as they have it.
+    private func write(_ words: String, of dictation: Dictation) {
+        guard let state = dictation.target else { return }
+        guard state.composerText == dictation.shown else {
+            if self.dictation === dictation { listener.cancel() }
+            return end(dictation)
+        }
+        dictation.shown = Self.join(dictation.typed, words)
+        state.composerText = dictation.shown
+    }
+
+    private func end(_ dictation: Dictation) {
+        if self.dictation === dictation { self.dictation = nil }
+        dictation.end?.resume()
+        dictation.end = nil
+    }
+
+    /// What is sent has the last words too.
+    func finishDictation(into state: AppState) async {
+        guard let dictation, dictation.target === state, dictation.end == nil else { return }
+        await withCheckedContinuation {
+            dictation.end = $0
+            listener.end()
+        }
+    }
+
+    private static func join(_ typed: String, _ words: String) -> String {
+        guard !words.isEmpty else { return typed }
+        return typed.isEmpty || typed.last?.isWhitespace == true ? typed + words : typed + " " + words
+    }
+
+    // MARK: Escape, and reading
+
+    /// In a window of ours, before anything else gets it. True if there was something to stop.
+    func escape() -> Bool {
+        if dictation != nil {
+            listener.cancel()
+            return true
+        }
+        guard reader.reading != nil, reader.isSpeaking else { return false }
+        answers.silence()
+        return true
+    }
+
+    /// The button at an answer.
+    func readAloud(turn: UInt64, text: String) {
+        Task { if await !answers.toggle(turn: turn, text: text) { window.showToast(window.copy.action.nothingToRead) } }
+    }
+}
+
+/// For trying it by hand: what came when, without a word of what was said. Only with `HC_VOICE_TRACE=1`.
+private struct VoiceTrace {
+    private let isOn = ProcessInfo.processInfo.environment["HC_VOICE_TRACE"] == "1"
+    private let start = ContinuousClock.now
+
+    func note(_ what: @autoclosure () -> String, at time: ContinuousClock.Instant = .now) {
+        guard isOn else { return }
+        let ms = Int(start.duration(to: time) / .milliseconds(1))
+        FileHandle.standardError.write(Data("voice \(ms) ms: \(what())\n".utf8))
+    }
+
+    func note(_ event: HoldEvent) {
+        guard isOn else { return }
+        switch event.what {
+        case .level: break
+        case .words(let final, let live): note("\(event.id) words, \(final.count) + \(live.count) letters")
+        case .text(let text): note("\(event.id) text, \(text.count) letters")
+        default: note("\(event.id) \(event.what)")
+        }
+    }
+}

@@ -19,6 +19,8 @@ public final class ConversationModel {
         /// Answer the question of a conversation. What it throws is shown beside it.
         public var answer: (_ conversation: UInt64, _ text: String) async throws -> Void = { _, _ in }
         public var copy: (_ text: String) -> Void = { _ in }
+        /// Reads an answer aloud, or stops that.
+        public var readAloud: (_ turn: UInt64, _ text: String) -> Void = { _, _ in }
         /// Asks the reader, runs it, and sends `code_run_started` and `…_finished` with
         /// these numbers.
         public var run: (_ code: CodeBlock, _ turn: UInt64?, _ block: String) -> Void = { _, _, _ in }
@@ -50,6 +52,12 @@ public final class ConversationModel {
             guard let question = turn.turn.pendingQuestion, let conversation = Self.conversation(of: turn) else { continue }
             return (conversation, question)
         }
+        return nil
+    }
+
+    /// The turn that asks it.
+    public var waitingTurn: UInt64? {
+        for case .turn(let turn) in state.items.reversed() where turn.turn.pendingQuestion != nil { return turn.turn.turnId }
         return nil
     }
 
@@ -141,6 +149,7 @@ public final class ConversationModel {
         view.actions.toggleSteps = { [weak self] in self?.toggleSteps($0) }
         view.actions.answer = { [weak self] in await self?.answer($0, $1) }
         view.actions.copyAnswer = { [weak self] in self?.copyAnswer($0) }
+        view.actions.readAloud = { [weak self] in self?.readAloud($0) }
         view.actions.queue = { [weak self] in self?.commands.queue($0, $1) }
         view.actions.part = { [weak self] in self?.perform($1, turn: $0) }
         cards.apply = { [weak self] in self?.apply($0) }
@@ -264,6 +273,10 @@ public final class ConversationModel {
 
     private func copyAnswer(_ key: Int) {
         if let turn = turn(key) { commands.copy(turn.turn.markdown) }
+    }
+
+    private func readAloud(_ key: Int) {
+        if let turn = turn(key)?.turn, let id = turn.turnId { commands.readAloud(id, turn.markdown) }
     }
 
     private func answer(_ key: Int, _ text: String) async -> String? {

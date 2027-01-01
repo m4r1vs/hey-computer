@@ -164,6 +164,19 @@ struct ListenerTests {
         #expect(whats.count == 2)
     }
 
+    /// The text field opens without the permission for the microphone as well.
+    @Test func aTapNeedsNoMicrophone() async throws {
+        let listener = listener("")
+        // It begins in a minute, so that a busy computer does not make it a long one.
+        let began = ContinuousClock.now + .seconds(60)
+        listener.begin(isKey: true, at: began) { log.events.append($0) }
+        source.give(.failed)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        #expect(whats == [.down])
+        listener.end(at: began + .milliseconds(120))
+        #expect(whats == [.down, .up(.tap, heldMs: 120, voiceMs: nil)])
+    }
+
     @Test func aRecogniserThatFailsSaysSoAndTheNextHoldGetsANewOne() async throws {
         let listener = listener(nil)
         listener.begin(isKey: true, at: start) { log.events.append($0) }

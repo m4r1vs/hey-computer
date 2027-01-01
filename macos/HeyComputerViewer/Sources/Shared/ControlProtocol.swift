@@ -618,6 +618,7 @@ public enum ViewerCLIArgs {
         --default <PROMPT>    that sends this if nothing is typed
         --hint <TEXT>         and says so
       --background          Ensure Hey Computer is running in the background without showing a window
+      --hold-key            For the app itself as it starts: hold left Command+A to speak, tap it to type
       --config <PATH>       Path to config.toml
       --socket <PATH>       Daemon Unix socket path
       --state-dir <DIR>     State directory containing history.db
@@ -710,6 +711,9 @@ public enum ViewerCLIArgs {
                     req.dropCap = true
                 case "--background":
                     req.background = true
+                // Only the app that is starting has a use for it, and reads it itself.
+                case "--hold-key":
+                    break
                 case "--ask", "--new":
                     req.ask = true
                 case "--switcher":

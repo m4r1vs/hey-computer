@@ -1,0 +1,294 @@
+import AppKit
+import Foundation
+@testable import HeyComputerViewer
+import os
+@testable import ViewerConversation
+@testable import ViewerShared
+@testable import ViewerVoice
+import XCTest
+
+/// Opens at once and gives one loud moment.
+final class ReadySource: SoundSource {
+    func start(_ take: @escaping @Sendable (SoundEvent) -> Void) { take(.samples([9000, -9000])) }
+    func stop(_ done: @escaping @Sendable () -> Void) { done() }
+}
+
+/// Hears what it is told to, a part of it while the key is still down.
+final class ToldEar: Ear {
+    /// The one for the next hold is made before anybody knows what that says.
+    private let words: OSAllocatedUnfairLock<String>
+    private var text: String { words.withLock { $0 } }
+    init(_ words: OSAllocatedUnfairLock<String>) { self.words = words }
+
+    func prepare() async throws {}
+    func listen(_ words: @escaping @Sendable (LiveWords) -> Void) async throws {
+        if !text.isEmpty { words(LiveWords(final: "", live: text.split(separator: " ").prefix(2).joined(separator: " "))) }
+    }
+    func hear(_ samples: [Int16]) {}
+    func finish() async throws -> String { text }
+    func cancel() async {}
+}
+
+/// From the key to the spoken answer, with the real bridge and a daemon of the test's own. The key, the
+/// microphone, the recogniser and the voice are made up. Nothing is shown or played.
+@MainActor
+final class VoiceControllerTests: XCTestCase {
+    private var daemon: ScratchDaemon!
+    private var window: AppState!
+    private var prompt: AppState!
+    private var voice: SilentVoice!
+    private var controller: VoiceController!
+    private var settings: UserDefaults!
+    private let suite = "hc-voice-\(UUID().uuidString)"
+
+    /// What the next hold hears.
+    private let heard = OSAllocatedUnfairLock(initialState: "")
+    private var words: String {
+        get { heard.withLock { $0 } }
+        set { heard.withLock { $0 = newValue } }
+    }
+    private var places: (prompt: Destination.Place?, window: Destination.Place?) = (nil, nil)
+    private var promptsOpened = 0
+    private var explained: [VoicePermissions.Kind] = []
+
+    override func setUp() async throws {
+        daemon = try ScratchDaemon(script: [
+            "turns": [
+                ["match": "tell me of the ferry", "steps": [
+                    ["chunk": "It leaves at **nine**. It is slow, "], ["sleep_ms": 300], ["chunk": "e.g. in winter. Take a book."],
+                ]],
+                ["match": "only code", "steps": [["chunk": "```sh\nls\n```"]]],
+                ["match": "and back", "steps": [["chunk": "Back at five."]]],
+            ],
+            "default": ["echo"],
+        ])
+        try await daemon.start()
+        settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        settings.set(false, forKey: Sounds.setting)
+        window = makeState(isPrompt: false)
+        prompt = makeState(isPrompt: true)
+        voice = SilentVoice()
+        controller = VoiceController(
+            window: window, prompt: prompt,
+            surroundings: .init(
+                places: { [unowned self] in places },
+                openPrompt: { [unowned self] in
+                    promptsOpened += 1
+                    if prompt.hasThread { prompt.leaveThread() }
+                },
+                hasKeyboard: { true },
+                explain: { [unowned self] in explained.append($0) }
+            ),
+            settings: settings, source: ReadySource(), makeEar: { [heard] in ToldEar(heard) }, voice: voice
+        )
+        await window.boot()
+        await prompt.boot()
+    }
+
+    override func tearDown() async throws {
+        controller?.stop()
+        await window?.bridge.stop()
+        await prompt?.bridge.stop()
+        settings?.removePersistentDomain(forName: suite)
+        if let daemon {
+            await daemon.stop()
+            daemon.remove()
+        }
+    }
+
+    private func makeState(isPrompt: Bool) -> AppState {
+        AppState(bridge: BridgeClient(
+            configPath: daemon.config, socketPath: daemon.socket, stateDir: daemon.state.path, binaryOverride: daemon.binary
+        ), isPrompt: isPrompt)
+    }
+
+    private func until(_ what: String, line: UInt = #line, _ isTrue: () -> Bool) async throws {
+        let end = Date(timeIntervalSinceNow: 20)
+        while Date.now < end {
+            if isTrue() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("not in 20 s: \(what), said \(voice.said), \(controller.hold.phase), \(toasts)", line: line)
+        throw CancellationError()
+    }
+
+    private var toasts: [String] { (window.toasts + prompt.toasts).map(\.message) }
+
+    private func turns(_ state: AppState) -> [ViewerTurn] {
+        state.conversation.state.items.compactMap { if case .turn(let turn) = $0 { turn.turn } else { nil } }
+    }
+
+    private func hold(_ text: String, line: UInt = #line) async throws {
+        words = text
+        let now = ContinuousClock.now
+        controller.pressed(at: now)
+        XCTAssertTrue(controller.hold.isHeld, line: line)
+        try await until("the words are there", line: line) { text.isEmpty || !controller.hold.live.isEmpty }
+        controller.released(at: now + .milliseconds(700))
+    }
+
+    private func untilAnswered(_ state: AppState, _ count: Int, line: UInt = #line) async throws {
+        try await until("\(count) answers", line: line) {
+            turns(state).count == count && turns(state).allSatisfy { $0.status == "completed" } && !state.isStreaming
+        }
+    }
+
+    func testARequestIsSpokenFromTheKeyToTheAnswer() async throws {
+        try await hold("tell me of the ferry")
+        try await untilAnswered(prompt, 1)
+        XCTAssertEqual(promptsOpened, 1)
+        XCTAssertEqual(turns(prompt)[0].prompt, "tell me of the ferry")
+        XCTAssertEqual(controller.hold.phase, .text("tell me of the ferry"))
+        try await until("all of it is read") { voice.said.count == 3 }
+        XCTAssertEqual(voice.said, ["It leaves at nine.", "It is slow, for example in winter.", "Take a book."])
+        XCTAssertEqual(controller.reader.reading, "turn-1")
+        voice.endAll()
+        XCTAssertNil(controller.reader.reading)
+
+        // Another one with the prompt still open is another conversation.
+        try await hold("only code")
+        try await until("the second") { turns(prompt).first?.prompt == "only code" && !prompt.isStreaming }
+        XCTAssertEqual(turns(prompt).count, 1)
+        // There is nothing in it to say, and the button says so.
+        XCTAssertEqual(voice.said.count, 3)
+        controller.readAloud(turn: 2, text: turns(prompt)[0].markdown)
+        try await until("it says so") { toasts.contains(window.copy.action.nothingToRead) }
+    }
+
+    func testAnOpenConversationIsGoneOnWith() async throws {
+        window.composerText = "tell me of the ferry"
+        await window.sendPrompt()
+        try await untilAnswered(window, 1)
+        // It was typed.
+        XCTAssertEqual(voice.said, [])
+        places.window = .init(turn: window.lastTurnId, hasFocus: true)
+        try await hold("and back")
+        try await untilAnswered(window, 2)
+        XCTAssertEqual(turns(window)[1].prompt, "and back")
+        XCTAssertEqual(promptsOpened, 0)
+        try await until("it is read") { voice.said == ["Back at five."] }
+        // By hand, and a second time to stop it.
+        voice.endAll()
+        controller.readAloud(turn: 1, text: turns(window)[0].markdown)
+        try await until("it is read") { voice.said.count == 4 }
+        XCTAssertEqual(controller.reader.reading, "turn-1")
+        XCTAssertTrue(controller.escape())
+        XCTAssertNil(controller.reader.reading)
+        XCTAssertFalse(controller.escape())
+    }
+
+    func testATapOpensTheFieldAndEscapeThrowsTheWordsAway() async throws {
+        words = "and back"
+        let now = ContinuousClock.now
+        controller.pressed(at: now)
+        controller.released(at: now + .milliseconds(120))
+        XCTAssertEqual(controller.hold.phase, .tap)
+        XCTAssertEqual(promptsOpened, 1)
+
+        controller.pressed(at: now)
+        try await until("words") { !controller.hold.live.isEmpty }
+        controller.cancelled()
+        XCTAssertEqual(controller.hold.phase, .cancelled)
+        controller.released()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(promptsOpened, 1)
+        XCTAssertTrue(turns(prompt).isEmpty && turns(window).isEmpty)
+    }
+
+    func testANewHoldStopsTheReading() async throws {
+        try await hold("tell me of the ferry")
+        try await until("it is read") { controller.reader.isSpeaking }
+        controller.pressed()
+        XCTAssertFalse(controller.reader.isSpeaking)
+        let said = voice.said
+        try await untilAnswered(prompt, 1)
+        controller.cancelled()
+        XCTAssertEqual(voice.said, said)
+    }
+
+    func testDictationGoesIntoTheField() async throws {
+        window.composerText = "Please"
+        words = "tell me of the ferry"
+        controller.toggleDictation(into: window)
+        XCTAssertTrue(controller.isDictating(into: window) && !controller.isDictating(into: prompt))
+        try await until("live words") { window.composerText == "Please tell me" }
+        // It is no hold of the key.
+        XCTAssertEqual(controller.hold.phase, .idle)
+        controller.toggleDictation(into: window)
+        try await until("all words") { window.composerText == "Please tell me of the ferry" }
+        XCTAssertFalse(controller.isDictating(into: window))
+
+        // Escape takes them back.
+        window.composerText = ""
+        controller.toggleDictation(into: window)
+        try await until("live words") { window.composerText == "tell me" }
+        XCTAssertTrue(controller.escape())
+        XCTAssertEqual(window.composerText, "")
+        XCTAssertFalse(controller.isDictating(into: window))
+
+        // Typing ends it, and the field is as it was typed.
+        controller.toggleDictation(into: window)
+        window.composerText = "No, typed"
+        try await until("it ends") { !controller.isDictating(into: window) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(window.composerText, "No, typed")
+    }
+
+    func testReturnSendsTheLastWordsToo() async throws {
+        words = "and back"
+        controller.toggleDictation(into: window)
+        await window.submit()
+        try await untilAnswered(window, 1)
+        XCTAssertEqual(turns(window)[0].prompt, "and back")
+        XCTAssertEqual(window.composerText, "")
+        // It was sent by hand, as any text in the field.
+        XCTAssertEqual(voice.said, [])
+    }
+
+    func testAQuestionOnTheScreenIsAnswered() async throws {
+        // Answered elsewhere meanwhile, so the words are a message to that conversation.
+        window.composerText = "tell me of the ferry"
+        await window.sendPrompt()
+        try await untilAnswered(window, 1)
+        places.window = .init(question: 1, turn: 1)
+        try await hold("and back")
+        try await untilAnswered(window, 2)
+        XCTAssertEqual(promptsOpened, 0)
+        try await until("it is read") { voice.said == ["Back at five."] }
+    }
+
+    /// The daemon of this test knows of no question, as one that somebody has answered just now.
+    func testAnAnswerThatIsNotTakenIsNotLost() async throws {
+        window.composerText = "tell me of the ferry"
+        await window.sendPrompt()
+        try await untilAnswered(window, 1)
+        var turn = try XCTUnwrap(turns(window).first)
+        (turn.status, turn.pendingQuestion) = ("needs_attention", PendingQuestion(question: "Which one?"))
+        window.conversation.receive(.threadLoaded(ViewerThread(id: "thread-1", title: "T", turns: [turn])), stream: nil)
+        XCTAssertEqual(window.conversation.waitingTurn, 1)
+        places.window = .init(question: 1, turn: 1)
+        try await hold("the early one")
+        try await until("it is in the field") { window.composerText == "the early one" }
+        XCTAssertTrue(toasts.contains { $0.hasPrefix(window.copy.composer.answerNotSent) })
+        XCTAssertEqual(voice.said, [])
+        XCTAssertEqual(promptsOpened, 0)
+    }
+
+    func testTheStartOption() async throws {
+        // Nobody is asked for a permission while tests run: there is none here, or this is no place to try.
+        try XCTSkipIf(AXIsProcessTrusted(), "the tests may see the keys")
+        controller.start(holdsKey: false)
+        XCTAssertEqual(explained, [])
+        controller.stop()
+        controller.start(holdsKey: true)
+        try await until("it says so") { explained == [.key] }
+        controller.stop()
+        controller.start(holdsKey: true)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(explained, [.key])
+        guard case .success(let request) = ViewerCLIArgs.parse(["--background", "--hold-key"]) else {
+            return XCTFail("the app would open its window")
+        }
+        XCTAssertTrue(request.background && !request.hasExplicitDestination)
+    }
+}

@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import SwiftUI
 import ViewerShared
+import ViewerVoice
 
 @main
 struct HeyComputerViewerApp: App {
@@ -319,9 +320,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { await self?.appState.handleOpenRequest(request) }
     }
 
+    private lazy var voice = VoiceController(window: appState, prompt: prompt.appState, surroundings: .init(
+        places: { [weak self] in (self?.promptPlace, self?.windowPlace) },
+        openPrompt: { [weak self] in self?.prompt.open() },
+        hasKeyboard: { NSApp.keyWindow != nil },
+        explain: { [weak self] in VoicePermissions.explain($0, copy: self?.appState.copy ?? .fallback) }
+    ))
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
-
         let launchRequest = parseLaunchArguments()
         let startInBackground = launchRequest.ask || launchRequest.switcher
             || launchRequest.background && !launchRequest.hasExplicitDestination
@@ -354,11 +361,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         server.start()
 
         dispatchLaunchRequest(launchRequest, startInBackground: startInBackground)
+        voice.start(holdsKey: CommandLine.arguments.contains("--hold-key"))
+    }
+
+    private var promptPlace: Destination.Place? {
+        guard prompt.isOpen else { return nil }
+        return place(prompt.appState, hasFocus: prompt.hasFocus)
+    }
+
+    /// Nothing of a window that is behind others, or on another space.
+    private var windowPlace: Destination.Place? {
+        guard let window = mainWindow, window.isVisible, window.occlusionState.contains(.visible) else { return nil }
+        return place(appState, hasFocus: window.isKeyWindow)
+    }
+
+    private func place(_ state: AppState, hasFocus: Bool) -> Destination.Place {
+        .init(
+            question: state.conversation.openQuestion?.conversation, turn: state.hasThread ? state.lastTurnId : nil,
+            hasFocus: hasFocus
+        )
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         controlServer?.stop()
         controlServer = nil
+        voice.stop()
         appState.themeManager.stopObserving()
         Task {
             await appState.shutdown()
@@ -610,6 +637,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return .success
 
         case .presentNotification(let req):
+            voice.answers.take(req)
             if let problem = await appState.notifications.present(req) {
                 return .failure(problem)
             }
