@@ -80,7 +80,7 @@ ELEMENTS = {
     "T9": ("Widget pill", f"{T}:MetaPill", "same, on secondaryContainer", lambda t: t("1 widget*").up()),
     "T10": ("Copy button", f"{T}:AnswerFooter", "18 dp icon in a 40 dp button, below the answer", lambda t: t.last("@Copy answer").up()),
     "T11": ("Steps pill", f"{Q}:TurnSteps", "labelMedium in a pill on surfaceContainerHighest: the current step in primary, later their number; grows into T12",
-            lambda t: t.first("Checking the weather", "Waiting for your input", "Thinking…", "3 steps").up(2)),
+            lambda t: t.first("Checking the weather", "Needs your input", "Thinking…", "3 steps").up(2)),
     "T12": ("Steps card", f"{Q}:TurnSteps", "T11 opened, 20 dp corners; bodySmall with dots, in the assistant 200 dp high at most",
             lambda t: t("Reading the calendar").up(3)),
     "T13": ("Answer text", f"{M}:AssistantMarkdown", "Reforma 1969, full width, no card; its parts are M1 to M18", lambda t: t.span("Leave by*", "The bike garage*")),

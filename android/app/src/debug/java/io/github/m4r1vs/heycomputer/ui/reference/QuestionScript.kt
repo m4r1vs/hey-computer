@@ -71,7 +71,7 @@ internal class QuestionScript(
     }
 
     private fun ask(question: String, kind: QuestionKind) =
-        update { copy(progressStatus = "Waiting for your input", pendingQuestion = PendingQuestion(question, kind, 1L)) }
+        update { copy(progressStatus = "Needs your input", pendingQuestion = PendingQuestion(question, kind, 1L)) }
 
     private suspend fun finish() {
         delay(2600)

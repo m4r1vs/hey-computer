@@ -9,9 +9,8 @@ https://creativecommons.org/licenses/by-nd/4.0/
 
 Source: https://pampatype.com/reforma
 
-Hey Computer has these six files in android/app/src/main/res/font. They are as PampaType
-published them, and only the names of the files were changed, because Android allows no capital
-letters there. They must stay whole: a part of a font, or one in another format, would be a
+Hey Computer has these six files in android/app/src/main/res/font. Only the names of the files
+were changed, because Android allows no capital letters there, and nothing in the fonts. They must stay whole: a part of a font, or one in another format, would be a
 derivative, which this license does not allow to share.
 
   reforma_1969_blanca.otf          Reforma1969-Blanca.otf

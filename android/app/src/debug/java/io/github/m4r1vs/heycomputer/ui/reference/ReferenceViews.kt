@@ -561,14 +561,14 @@ internal fun mainViews(): Map<String, MainReference> {
         "thread-thinking" to live(ActiveTurnSnapshot(turnId = THREAD + 1, conversationId = THREAD, promptText = PROMPT)),
         "thread-question" to live(
             RUNNING.copy(
-                progressStatus = "Waiting for your input",
+                progressStatus = "Needs your input",
                 streamedMarkdown = "",
                 pendingQuestion = question(QuestionKind.YES_NO),
             ),
         ),
         "thread-question-open" to live(
             RUNNING.copy(
-                progressStatus = "Waiting for your input",
+                progressStatus = "Needs your input",
                 streamedMarkdown = "",
                 pendingQuestion = question(QuestionKind.OPEN),
             ),
