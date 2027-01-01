@@ -17,7 +17,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use subtle::ConstantTimeEq;
 
 use crate::config::Config;
 use crate::protocol::{ActiveThreadSummary, StatusNote, ThreadRunState, WidgetSpec};
@@ -53,10 +52,6 @@ pub fn generate_random_hex_token(num_bytes: usize) -> String {
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
-}
-
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.ct_eq(b).into()
 }
 
 pub fn format_window_title(subtitle: &str) -> String {

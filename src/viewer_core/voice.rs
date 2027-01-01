@@ -1,16 +1,15 @@
-//! Speaking to Computer on Linux: what a hold of the key looks like to somebody who listens to the
-//! live feed of `npu-dictate`, and where the words go. What Computer says to them is read aloud by
+//! Speaking to Computer on Linux: what the live feed of `npu-dictate` says of a hold of the key, and
+//! where the words go. `overlay::flow` shows the hold. What Computer says to the words is read aloud by
 //! [`crate::viewer_core::speaker`].
 //!
-//! The feed has one [`HoldEvent`] per line, as JSON. The Mac has the same rules in
+//! The feed has one [`HoldEvent`] per line, as JSON. The Mac has the same in
 //! `Sources/Voice/{Hold,Destination}.swift`, and `tests/fixtures/voice.json` checks both.
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HoldEvent {
-    /// Counts up with every hold, and from the beginning when `npu-dictate` starts again: who
-    /// connects to it again begins with a new [`Hold`].
+    /// Counts up with every hold, and from the beginning when `npu-dictate` starts again.
     #[serde(default)]
     pub id: u64,
     #[serde(flatten)]
@@ -64,81 +63,6 @@ pub enum Failure {
     Microphone,
     Transcription,
     Busy,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum Phase {
-    #[default]
-    Idle,
-    /// The key is down, and the microphone does not run yet.
-    Down,
-    Open,
-    Tap,
-    /// Words were heard, and the last of them are being worked out.
-    Speech,
-    Text(String),
-    Cancelled,
-    Failed(Failure),
-}
-
-/// The newest hold, for whatever shows it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Hold {
-    id: u64,
-    pub phase: Phase,
-    pub level: f64,
-    pub finished: String,
-    pub live: String,
-}
-
-impl Hold {
-    pub fn is_held(&self) -> bool {
-        matches!(self.phase, Phase::Down | Phase::Open)
-    }
-
-    /// Both parts, as they are read.
-    pub fn words(&self) -> String {
-        let words = format!("{} {}", self.finished.trim(), self.live.trim());
-        words.trim().to_string()
-    }
-
-    pub fn take(&mut self, event: HoldEvent) {
-        // The text of a hold can come when the next one has begun.
-        if event.id < self.id {
-            return;
-        }
-        if event.id > self.id {
-            *self = Self {
-                id: event.id,
-                ..Self::default()
-            };
-        }
-        self.phase = match event.what {
-            What::Down => Phase::Down,
-            What::Open => Phase::Open,
-            What::Level { level } => {
-                self.level = level;
-                return;
-            }
-            What::Words { finished, live } => {
-                (self.finished, self.live) = (finished, live);
-                return;
-            }
-            What::Up {
-                verdict: Verdict::Tap,
-            } => Phase::Tap,
-            What::Up {
-                verdict: Verdict::Speech,
-            } => Phase::Speech,
-            What::Text { text } => Phase::Text(text),
-            What::Cancelled => Phase::Cancelled,
-            What::Failed { reason } => Phase::Failed(reason),
-            What::Unknown => return,
-        };
-        if !self.is_held() {
-            self.level = 0.0;
-        }
-    }
 }
 
 /// What one of the two places for conversations shows: the overlay, or the window of the app.
@@ -207,18 +131,11 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_is_what_the_feed_says() {
-        let mut hold = Hold::default();
+    fn every_line_of_the_feed_is_understood() {
         for step in fixture()["feed"].as_array().unwrap() {
-            hold.take(serde_json::from_value(step["event"].clone()).unwrap());
-            let phase = match &hold.phase {
-                Phase::Text(text) => json!({ "text": text }),
-                Phase::Failed(reason) => json!({ "failed": format!("{reason:?}").to_lowercase() }),
-                other => json!(format!("{other:?}").to_lowercase()),
-            };
-            assert_eq!(phase, step["phase"], "after {}", step["event"]);
-            assert_eq!(hold.words(), step["words"], "after {}", step["event"]);
-            assert_eq!(hold.level, step["level"].as_f64().unwrap_or(0.0));
+            let event: HoldEvent = serde_json::from_value(step["event"].clone()).unwrap();
+            let is_new = step["event"]["event"] == "something new";
+            assert_eq!(event.what == What::Unknown, is_new, "{}", step["event"]);
         }
     }
 

@@ -4,7 +4,6 @@
 //! in the service of the shell, whose environment has neither the user's `PATH` nor its other
 //! variables. Everything is optional; without a program, what needs it is not offered.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -26,9 +25,6 @@ pub struct Settings {
     pub hyprctl: Option<PathBuf>,
     pub tmux: Option<PathBuf>,
     pub ya: Option<PathBuf>,
-    /// Keys that nothing above reads.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Settings {
@@ -52,20 +48,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn everything_is_optional_and_nothing_is_lost() {
+    fn everything_is_optional() {
         let empty: Settings = serde_json::from_str("{}").unwrap();
         assert!(empty.program().ends_with("hey-computer"));
-        assert!(empty.wake.is_empty() && empty.extra.is_empty());
+        assert!(empty.wake.is_empty());
 
         let settings: Settings = serde_json::from_str(
             r#"{
                 "config": "/etc/hc.toml", "program": "/bin/hc", "hyprctl": null, "tmux": "/bin/tmux",
-                "wake": ["/bin/true", "now"], "greeting": {"loud": true}
+                "wake": ["/bin/true", "now"]
             }"#,
         )
         .unwrap();
         assert_eq!(settings.program(), Path::new("/bin/hc"));
         assert_eq!(settings.hyprctl, None);
-        assert_eq!(settings.extra["greeting"]["loud"], true);
     }
 }

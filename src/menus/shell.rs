@@ -314,10 +314,6 @@ impl Sender {
         self.send(ToShell::View(Box::new(view)));
     }
 
-    pub fn row(&self, row: Row) {
-        self.send(ToShell::Row(Box::new(row)));
-    }
-
     pub fn set(&self, rows: Vec<Row>) {
         self.send(ToShell::Set(rows));
     }
@@ -538,7 +534,7 @@ mod tests {
         // The other end keeps its input open, as the shell does.
         let shell = Shell::new(tokio::io::BufReader::new(tokio::io::empty()), ours);
         let sender = shell.sender();
-        shell.row(Row::new("a", "A"));
+        shell.send(ToShell::Row(Box::new(Row::new("a", "A"))));
         shell.close();
         sender.note("too late");
         let reading = tokio::spawn(async move {
