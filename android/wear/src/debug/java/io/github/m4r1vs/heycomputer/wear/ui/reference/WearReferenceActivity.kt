@@ -50,6 +50,7 @@ private val ENROLLED = EnrollmentState(
     deviceId = "reference",
     deviceName = "Watch",
     activeKeyAlias = "reference",
+    certPem = "reference",
 )
 
 private val RUNNING = WearTurnSnapshot(
@@ -63,7 +64,6 @@ private val WEAR_VIEWS: Map<String, @Composable () -> Unit> = mapOf(
     "home" to { Home(CONNECTED) },
     "home-offline" to { Home(WsConnectionState.Connecting, hasNotificationPermission = false) },
     "listening" to { Listening("") },
-    "listening-reply" to { Listening("", isFollowUp = true) },
     "hearing" to { Listening("When does the next train to the office") },
     "thinking" to { Turn(RUNNING.copy(progressStatus = null)) },
     "running" to { Turn(RUNNING) },
@@ -110,10 +110,9 @@ private fun Home(connection: WsConnectionState, hasNotificationPermission: Boole
 )
 
 @Composable
-private fun Listening(heard: String, isFollowUp: Boolean = false) = ListeningScreen(
+private fun Listening(heard: String) = ListeningScreen(
     partialText = heard,
     rmsDb = 4f,
-    isFollowUp = isFollowUp,
     onBeat = {},
     onSendNow = {},
     onCancel = {},
