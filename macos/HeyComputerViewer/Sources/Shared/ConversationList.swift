@@ -99,12 +99,13 @@ public struct ConversationSection: Equatable, Identifiable, Sendable {
     }
 
     /// Those that ask, run and wait, as the daemon has them, then what nobody has seen, then the days.
-    public static func sections(of feed: ViewerHistoryFeed, _ copy: SharedCopy, now: Date) -> [ConversationSection] {
-        var known = Set<UInt64>()
-        let active = feed.activeThreads.map(ConversationRow.active).filter { known.insert($0.id).inserted }
-        // The last turn of a conversation that runs again is on the list as well.
-        let ended = feed.items.map(ConversationRow.ended).filter { known.insert($0.id).inserted }
-
+    /// What was looked for stays in the order of the search, and can be active and on the list at once.
+    public static func sections(of feed: ViewerHistoryFeed, _ copy: SharedCopy, now: Date, isSearch: Bool) -> [ConversationSection] {
+        let active = feed.activeThreads.map(ConversationRow.active), ended = feed.items.map(ConversationRow.ended)
+        if isSearch {
+            var known = Set<UInt64>()
+            return [.init(title: nil, rows: (active + ended).filter { known.insert($0.id).inserted })]
+        }
         var sections: [ConversationSection] = []
         if !active.isEmpty { sections.append(.init(title: nil, rows: active)) }
         let unseen = ended.filter(\.isUnseen)
