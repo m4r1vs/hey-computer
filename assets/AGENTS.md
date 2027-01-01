@@ -9,9 +9,6 @@
   reads them any more.
 - `face.json`: Computer's face: moods, outlines, springs, and the way into the wave and out of it.
   Numbers only, each host has its own colors. Linux reads both files in `src/look/`.
-- `face-check.json`: what the prototype does at chosen moments. A test on each platform compares
-  with it. Never edit it: `scripts/look/make.mjs check SITE` writes it, from the folder of the
-  prototypes, which is not in this repository.
 - `sounds/`: when the microphone runs and when the words are sent. `scripts/look/sounds.mjs` makes
   them.
 - `code.json`: how code looks on every host, by the token of `markdown-reformed`'s `highlight` module.

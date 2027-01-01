@@ -14,10 +14,6 @@
 //! picture can be repeated, and nothing runs while nothing moves. The face never
 //! fades and never appears or vanishes: it is seen, or behind an edge, or under
 //! the surface.
-//!
-//! The prototype that this was made from is the truth for the feel.
-//! `assets/face-check.json` holds what it does at chosen moments
-//! (`scripts/look/make.mjs` writes it), and the tests compare.
 
 pub mod bar;
 pub mod data;

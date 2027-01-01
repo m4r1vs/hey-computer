@@ -228,43 +228,6 @@ impl Pose<'_> {
             eyes_shown: (self.lid * 6.0).clamp(0.0, 1.0),
         }
     }
-
-    /// Places that `assets/face-check.json` has as well: eight points of the
-    /// body, and for each eye two of the brow, and the middle and both radii of
-    /// the ring and of the pupil.
-    #[cfg(test)]
-    pub(super) fn marks(&self, m: Affine) -> (Vec<Point>, [[f64; 12]; 2]) {
-        let glyph = &data::face().glyph;
-        let body = match self.draw(m).body.0.get(1..=STEPS) {
-            Some(pieces) => pieces
-                .iter()
-                .step_by(STEPS / 8)
-                .map(|piece| match piece {
-                    Piece::Quad(point, _) => *point,
-                    _ => unreachable!("a body is made of curves"),
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let round = |m: Affine, radius: f64| {
-            let [a, b, c, d, x, y] = m.0;
-            [x, y, a.hypot(b) * radius, c.hypot(d) * radius]
-        };
-        let mut at = 0;
-        let eyes = self.eyes(m).map(|eye| {
-            let x = glyph.eyes[at][0];
-            at += 1;
-            let from = eye.brow.at([x, glyph.brow_height]);
-            let to = eye.brow.at([x + 300.0, glyph.brow_height]);
-            let ring = round(eye.ring, glyph.ring_radius);
-            let pupil = round(eye.pupil, glyph.pupil_radius);
-            [
-                from[0], from[1], to[0], to[1], ring[0], ring[1], ring[2], ring[3], pupil[0],
-                pupil[1], pupil[2], pupil[3],
-            ]
-        });
-        (body, eyes)
-    }
 }
 
 /// From one outline to another, over a round one. `progress` goes a little

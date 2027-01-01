@@ -1007,21 +1007,6 @@ impl Bar {
 
     // ---- Pictures ------------------------------------------------------------
 
-    /// The middle of the face, and where its own x and y axes point to.
-    #[cfg(test)]
-    pub(super) fn face_place(&self) -> [f64; 6] {
-        let (sin, cos) = self.place.angle.to_radians().sin_cos();
-        let [wide, high] = self.place.scale;
-        [
-            self.place.x,
-            self.place.y,
-            cos * wide,
-            sin * wide,
-            -sin * high,
-            cos * high,
-        ]
-    }
-
     /// Everything to paint now, or nothing before [`Bar::set_tones`].
     pub fn picture(&self) -> Option<Picture> {
         let tones = self.tones?;
