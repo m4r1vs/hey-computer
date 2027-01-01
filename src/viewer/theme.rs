@@ -10,10 +10,12 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use gtk4::gdk;
+use hey_computer::look::turn;
 use hey_computer::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
 use markdown_reformed_gtk4::Palette as MarkdownPalette;
 
 use super::nav::SwitcherColors;
+use super::paint::rgba;
 
 /// Build a [`MarkdownPalette`] matching the active mode and wallpaper palette.
 pub fn markdown_palette(palette: Option<&WallpaperPalette>, dark: bool) -> MarkdownPalette {
@@ -145,9 +147,19 @@ pub fn build_css(app: &Roles, palette: Option<&WallpaperPalette>, dark: bool) ->
     for (name, color) in app {
         let _ = writeln!(css, "  --{name}: {color};");
     }
-    // What waits for the reader, in every place that says so
-    css.push_str("  --needs-you: var(--primary-container);\n");
-    css.push_str("  --on-needs-you: var(--on-primary-container);\n");
+    // What waits for the reader, in every place that says so: a card, what stands
+    // on it, and a sign on any other surface
+    let violet = turn().needs_you.colors(dark);
+    for (name, color) in [
+        ("needs-you", violet.fill),
+        ("on-needs-you", violet.ink),
+        ("needs-you-mark", violet.mark),
+        ("on-needs-you-mark", violet.mark_ink),
+        ("needs-you-sign", violet.sign),
+        ("on-needs-you-sign", violet.sign_ink),
+    ] {
+        let _ = writeln!(css, "  --{name}: {};", rgba(color));
+    }
 
     let paper: HashMap<&'static str, String> =
         resolved_material_roles(palette, dark).into_iter().collect();
@@ -207,8 +219,8 @@ window.hc-window {
   padding: 0 7px;
   margin-left: -4px;
   border-radius: 12px;
-  background: var(--needs-you);
-  color: var(--on-needs-you);
+  background: var(--needs-you-sign);
+  color: var(--on-needs-you-sign);
   font-size: 13px;
   font-weight: 700;
   font-feature-settings: "tnum";
@@ -349,11 +361,11 @@ window.hc-window {
 }
 .hc-answer:hover { background: alpha(var(--on-needs-you), 0.2); }
 .hc-answer:active, .hc-answer.hc-chosen { border-radius: 12px; }
-.hc-answer.hc-yes { background: var(--on-needs-you); color: var(--needs-you); }
+.hc-answer.hc-yes { background: var(--needs-you-mark); color: var(--on-needs-you-mark); }
 .hc-answer.hc-chosen { outline: 2px solid var(--on-needs-you); outline-offset: 2px; }
 .hc-unseen-dot { min-width: 10px; min-height: 10px; border-radius: 5px; background: var(--primary); }
-.hc-mark-question { color: var(--on-needs-you); }
-.hc-mark-question .hc-mark-sign { color: var(--needs-you); font-size: 17px; font-weight: 800; }
+.hc-mark-question { color: var(--needs-you-mark); }
+.hc-mark-question .hc-mark-sign { color: var(--on-needs-you-mark); font-size: 17px; font-weight: 800; }
 .hc-mark-running { color: var(--primary); }
 .hc-mark-failed { color: var(--error); }
 .hc-mark-failed .hc-mark-sign { color: var(--on-error); font-size: 13px; font-weight: 800; }
