@@ -184,6 +184,14 @@ impl Blob {
         self.queue_draw();
     }
 
+    /// Goes on turning, by so much at once.
+    pub fn turn_by(&self, angle: f64) {
+        let mut turn = self.imp().turn.get();
+        turn.shift(angle);
+        self.imp().turn.set(turn);
+        self.queue_draw();
+    }
+
     /// Becomes this shape and comes to rest at this angle.
     pub fn become_form(&self, form: Form, angle: f64) {
         let imp = self.imp();

@@ -40,9 +40,12 @@ const FITTING: Fitting = Fitting {
 /// bar: in the column above it.
 const ABOVE: Look = Look::At(300.0, -104.0);
 
-/// How far the button turns with each step, and with each new job.
-const STEP_TURN: f64 = 0.36;
-const JOB_TURN: f64 = std::f64::consts::FRAC_PI_4;
+/// How far the button turns with each new job.
+const JOB_TURN: f64 = std::f64::consts::FRAC_PI_2;
+
+/// It turns on while Computer works, once in nine seconds.
+const TURN_EVERY: Duration = Duration::from_millis(40);
+const TURN: f64 = std::f64::consts::TAU / 9.0 * 0.04;
 
 /// What the button does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,6 +132,7 @@ struct ActButton {
     words: gtk4::Label,
     job: Rc<Cell<Option<Job>>>,
     angle: Rc<Cell<f64>>,
+    turns: Rc<Cell<bool>>,
     motion: Rc<Motion>,
 }
 
@@ -158,6 +162,7 @@ impl ActButton {
             words,
             job: Rc::default(),
             angle: Rc::default(),
+            turns: Rc::default(),
             motion: Rc::new(Motion {
                 wide: Cell::new(Spring::new(48.0, motion::FAST)),
                 clear: Cell::new(Spring::new(1.0, motion::EFFECTS)),
@@ -166,11 +171,23 @@ impl ActButton {
         }
     }
 
-    fn turn(&self, by: f64) {
-        self.angle.set(self.angle.get() + by);
-        if let Some(job) = self.job.get() {
-            self.blob.become_form(job.look().0, self.angle.get());
+    /// Until it has another job.
+    fn turn_on(&self) {
+        if self.turns.replace(true) {
+            return;
         }
+        let button = self.clone();
+        glib::timeout_add_local(TURN_EVERY, move || {
+            if button.job.get() != Some(Job::Stop) {
+                button.turns.set(false);
+                return glib::ControlFlow::Break;
+            }
+            if button.blob.is_mapped() && motion::animated() {
+                button.angle.set(button.angle.get() + TURN);
+                button.blob.turn_by(TURN);
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     fn show(&self, job: Job, enabled: bool) {
@@ -179,12 +196,16 @@ impl ActButton {
         if before == Some(job) {
             return;
         }
-        let (_, wide, sign) = job.look();
+        let (form, wide, sign) = job.look();
         set_css_flag(&self.root, "hc-dictates", job == Job::Dictate);
         self.root.set_tooltip_text(Some(job.says()));
         self.root
             .update_property(&[gtk4::accessible::Property::Label(job.says())]);
-        self.turn(JOB_TURN);
+        self.angle.set(self.angle.get() + JOB_TURN);
+        self.blob.become_form(form, self.angle.get());
+        if job == Job::Stop {
+            self.turn_on();
+        }
         let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());
         width.go(f64::from(wide));
         if before.is_some_and(|before| before.look().2 != sign) {
@@ -444,7 +465,6 @@ impl ComposerWidgets {
     /// The work goes on with its next step.
     pub fn step(&self) {
         self.wave.step();
-        self.button.turn(STEP_TURN);
     }
 
     /// How the work ended that was seen here, for the next paint. See [`state`].

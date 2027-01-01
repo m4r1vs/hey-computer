@@ -49,6 +49,12 @@ impl Spring {
         *self = Self::new(to, self.kind);
     }
 
+    /// Moves it and its target alike.
+    pub fn shift(&mut self, by: f64) {
+        self.value += by;
+        self.target += by;
+    }
+
     /// Goes to `to`, at once where the desktop has no animations.
     pub fn go(&mut self, to: f64) {
         if animated() {
