@@ -44,14 +44,9 @@ enum SavedReading {
     }
 }
 
-/// Where a document or an answer is shown beside the conversation.
-enum DetailPage: String {
-    case hub, subpage, schedule
-}
-
 extension AppState {
-    /// That of the window or the prompt, or one of its `DetailPage`s.
-    func makeConversation(of page: DetailPage? = nil) -> ConversationModel {
+    /// That of the window or the prompt.
+    func makeConversation() -> ConversationModel {
         let cards = CardContext(
             images: CardImageLoader(scene: { [weak self] in
                 AssetResolver.resolveAsset(relativePath: "scenes/\($0.rawValue).webp", bootAssetsDir: self?.bootFlags.assetsDir)
@@ -66,49 +61,24 @@ extension AppState {
                 },
                 image: { [weak self] in await self?.localImage(at: $0) }
             ),
-            look: pageLook, cards: cards, copy: copy, name: page.map { "\($0.rawValue):" } ?? ""
+            look: pageLook, cards: cards, copy: copy
         )
-        // Nothing can be asked beside the conversation. It goes on there, from the turn of the page.
-        let target: @MainActor () -> Target? = { [weak self, weak model] in
-            guard let self else { return nil }
-            guard let page else { return .page(self.page.number) }
-            if let turn = model?.lastTurn { return .turn(turn) }
-            return .new(project: page == .schedule ? nil : self.selectedProject?.summary.slug)
-        }
         cards.send = { [weak self] text in
-            guard let self, let target = target() else { return }
-            Task { await self.sendPromptText(text, to: target) }
+            guard let self else { return }
+            Task { await self.sendPromptText(text, to: .page(self.page.number)) }
         }
-        let compose: @MainActor (String, String?) -> Void = { [weak self] text, hint in
-            guard let self, let target = target() else { return }
-            let number = self.open(target)
-            Task {
-                // The composer is that of another conversation otherwise. The card still has the text.
-                guard await self.arrive(at: number) == .there else { return }
-                self.fillComposer(text, hint: hint)
-            }
-        }
+        let compose: @MainActor (String, String?) -> Void = { [weak self] text, hint in self?.fillComposer(text, hint: hint) }
         cards.compose = compose
         cards.open = { NSWorkspace.shared.open($0) }
         cards.command = { [weak self] command, fields in
             // The daemon may have to read a large photo from a slow disk, or the bridge the server's.
             try await self?.bridge.send(command: command, fields: fields, timeout: .seconds(command == "card_picture" ? 120 : 30))
         }
-        cards.started = { [weak self] data in
-            guard let self else { return }
-            self.askStarted(data)
-            // By the number of the new turn: a thread that is loaded by another one can lack it for a moment.
-            guard page != nil, let turn = data["turnId"]?.uint64Value else { return }
-            Task { await self.selectTurn(turn) }
-        }
-        if page == nil {
-            cards.isStarting = { [weak self] in self?.isCardStarting = $0 }
-            model.onAwaitingAnswer = { [weak self] in self?.isAwaitingAnswer = $0 }
-            model.commands.attach = { [weak self] conversation, _ in try await self?.attach(to: conversation) }
-            model.commands.reload = { [weak self] in try await self?.reloadThread(at: $0) }
-        } else {
-            cards.isStarting = { [weak model] in model?.isSending = $0 }
-        }
+        cards.started = { [weak self] in self?.askStarted($0) }
+        cards.isStarting = { [weak self] in self?.isCardStarting = $0 }
+        model.onAwaitingAnswer = { [weak self] in self?.isAwaitingAnswer = $0 }
+        model.commands.attach = { [weak self] conversation, _ in try await self?.attach(to: conversation) }
+        model.commands.reload = { [weak self] in try await self?.reloadThread(at: $0) }
         model.commands.answer = { [weak self] in try await self?.sendAnswer(conversationId: $0, answer: $1) }
         model.commands.copy = { [weak self] in self?.copyText($0) }
         model.commands.run = { [weak self] code, turn, block in
@@ -120,23 +90,12 @@ extension AppState {
             Task { await self.sendToRemarkable(url: url.absoluteString, title: title, requestId: request) }
         }
         model.commands.open = { [weak self] in self?.openLink($0) }
-        model.commands.openProject = { [weak self] slug in
-            var request = OpenRequest()
-            request.project = slug
-            self?.open(request) { await $0.openProject(slug) }
-        }
-        model.commands.openSchedule = { [weak self] name in
-            var request = OpenRequest()
-            request.schedule = name
-            self?.open(request) { await $0.openSchedule(name) }
+        model.commands.queue = { [weak self] action, message in
+            guard let self else { return }
+            Task { await self.act(action, on: message) }
         }
         model.commands.compose = { compose($0, nil) }
         return model
-    }
-
-    /// The prompt shows a thread and nothing else.
-    private func open(_ request: OpenRequest, here: @escaping @MainActor (AppState) async -> Void) {
-        if isPrompt { onOpenInWindow?(request) } else { Task { await here(self) } }
     }
 
     var pageLook: PageLook {
@@ -178,7 +137,7 @@ extension AppState {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        showToast("Copied to clipboard", kind: .success)
+        showToast(copy.action.copied, kind: .success)
     }
 }
 

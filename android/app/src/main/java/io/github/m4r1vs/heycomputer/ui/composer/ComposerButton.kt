@@ -17,8 +17,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -46,14 +47,38 @@ import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
 import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
+import io.github.m4r1vs.heycomputer.ui.theme.question
 
-enum class ComposerAction { DICTATE, STOP, SEND, CANCEL }
+enum class ComposerAction {
+    DICTATE,
 
-/** Text to send comes first, so that a follow-up can be sent while a turn runs. */
-internal fun composerAction(isListening: Boolean, hasText: Boolean, canCancel: Boolean): ComposerAction = when {
-    isListening -> ComposerAction.STOP
-    hasText -> ComposerAction.SEND
-    canCancel -> ComposerAction.CANCEL
+    /** Ends the dictation. */
+    HEARD,
+    SEND,
+
+    /** What is sent waits for the end of the running turn. */
+    QUEUE,
+
+    /** What is sent answers the open question. */
+    ANSWER,
+
+    /** Ends the running turn. */
+    STOP,
+}
+
+/**
+ * Text to send comes first, so that a follow-up can be sent while a turn runs. A turn that asks waits to be answered
+ * and not to be stopped, which its card offers.
+ */
+internal fun composerAction(
+    isListening: Boolean,
+    hasText: Boolean,
+    sendAs: ComposerAction = ComposerAction.SEND,
+    canStop: Boolean = false,
+): ComposerAction = when {
+    isListening -> ComposerAction.HEARD
+    hasText -> sendAs
+    canStop && sendAs != ComposerAction.ANSWER -> ComposerAction.STOP
     else -> ComposerAction.DICTATE
 }
 
@@ -64,10 +89,8 @@ internal fun ComposerButton(
     action: ComposerAction,
     enabled: Boolean,
     label: String,
-    /** Whether it stands still where it would turn. */
-    isStill: Boolean,
     loudness: () -> Float,
-    /** The burst of [ComposerAction.STOP] turned by one of its points. */
+    /** The burst of [ComposerAction.HEARD] turned by one of its points. */
     onStopBeat: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -88,8 +111,7 @@ internal fun ComposerButton(
     val container by animateColorAsState(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.1f)
-            action == ComposerAction.DICTATE -> colors.primaryContainer
-            action == ComposerAction.CANCEL -> colors.secondaryContainer
+            action == ComposerAction.DICTATE || action == ComposerAction.STOP -> colors.primaryContainer
             else -> colors.primary
         },
         motion.defaultEffectsSpec(),
@@ -98,8 +120,7 @@ internal fun ComposerButton(
     val content by animateColorAsState(
         when {
             !enabled -> colors.onSurface.copy(alpha = 0.38f)
-            action == ComposerAction.DICTATE -> colors.onPrimaryContainer
-            action == ComposerAction.CANCEL -> colors.onSecondaryContainer
+            action == ComposerAction.DICTATE || action == ComposerAction.STOP -> colors.onPrimaryContainer
             else -> colors.onPrimary
         },
         motion.defaultEffectsSpec(),
@@ -110,9 +131,9 @@ internal fun ComposerButton(
     val isPressed by interactions.collectIsPressedAsState()
     val press by animateFloatAsState(if (isPressed) 0.86f else 1f, motion.fastSpatialSpec(), label = "composerPress")
     // It turns while something is going on: a dictation, or a turn that can be cancelled.
-    val turn = if (action == ComposerAction.STOP || action == ComposerAction.CANCEL) {
-        rememberBeatClock(TURN_MS / BURST_POINTS, isRunning = !isStill) {
-            if (action == ComposerAction.STOP) onStopBeat()
+    val turn = if (action == ComposerAction.HEARD || action == ComposerAction.STOP) {
+        rememberBeatClock(TURN_MS / BURST_POINTS) {
+            if (action == ComposerAction.HEARD) onStopBeat()
         }
     } else {
         null
@@ -162,17 +183,18 @@ internal fun ComposerButton(
 private val ComposerAction.shape: RoundedPolygon
     get() = when (this) {
         ComposerAction.DICTATE -> MaterialShapes.Circle
-        ComposerAction.STOP -> MaterialShapes.SoftBurst
-        ComposerAction.SEND -> MaterialShapes.Cookie4Sided
-        ComposerAction.CANCEL -> MaterialShapes.Cookie9Sided
+        ComposerAction.HEARD, ComposerAction.STOP -> MaterialShapes.SoftBurst
+        ComposerAction.SEND, ComposerAction.ANSWER -> MaterialShapes.Cookie4Sided
+        ComposerAction.QUEUE -> MaterialShapes.Pill
     }
 
 private val ComposerAction.icon: ImageVector
     get() = when (this) {
         ComposerAction.DICTATE -> Icons.Rounded.Mic
-        ComposerAction.STOP -> Icons.Rounded.Stop
+        ComposerAction.HEARD, ComposerAction.STOP -> Icons.Rounded.Stop
         ComposerAction.SEND -> Icons.Rounded.ArrowUpward
-        ComposerAction.CANCEL -> Icons.Rounded.Close
+        ComposerAction.QUEUE -> Icons.Rounded.Schedule
+        ComposerAction.ANSWER -> Icons.Rounded.Check
     }
 
 internal val BUTTON_SIZE = 48.dp

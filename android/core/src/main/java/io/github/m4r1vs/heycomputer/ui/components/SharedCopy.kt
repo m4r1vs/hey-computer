@@ -16,7 +16,6 @@ data class SharedCopy(
     val ask: Ask,
     val sections: Sections,
     val list: List,
-    val schedules: Schedules,
     val thinking: Thinking,
     val turn: Turn,
     val composer: Composer,
@@ -25,7 +24,6 @@ data class SharedCopy(
     val fail: Fail,
     val status: Status,
     val empty: Empty,
-    val coding: Coding,
     val card: Card,
 ) {
     @Serializable
@@ -40,29 +38,12 @@ data class SharedCopy(
         val action: String,
         val placeholder: String,
         val queuePlaceholder: String,
-        val emptySubtitle: String,
     )
 
     @Serializable
     data class Sections(
         val conversations: String,
-        val activeConversations: String,
-        val projects: String,
-        val schedules: String,
         val memory: String,
-        val coding: String,
-        val codingSessions: String,
-    )
-
-    @Serializable
-    data class Schedules(
-        val pause: String,
-        val paused: String,
-        val resume: String,
-        val resumed: String,
-        val delete: String,
-        val deleted: String,
-        val managedPauseHint: String,
     )
 
     @Serializable
@@ -87,11 +68,9 @@ data class SharedCopy(
         val hideSteps: String,
         val needsInput: String,
         val needsInputShort: String,
-        val question: String,
         val yes: String,
         val no: String,
         val answerHint: String,
-        val otherAnswerHint: String,
         val sendAnswer: String,
         val copyAnswer: String,
         val cancelled: String,
@@ -119,7 +98,6 @@ data class SharedCopy(
         val unseen: String,
         val needsInput: String,
         val needInput: String,
-        val spoken: String,
         val oneTurn: String,
         val turns: String,
         val open: String,
@@ -152,7 +130,6 @@ data class SharedCopy(
         val nudgeNow: String,
         val nudgeHint: String,
         val remove: String,
-        val edit: String,
         val attach: String,
         val removeAttachment: String,
         val notAttached: String,
@@ -183,14 +160,10 @@ data class SharedCopy(
         val open: String,
         val openInApp: String,
         val more: String,
-        val less: String,
-        val expanded: String,
-        val collapsed: String,
         val back: String,
         val close: String,
         val cancel: String,
         val done: String,
-        val save: String,
         val find: String,
         val shortcuts: String,
         val notOpened: String,
@@ -304,12 +277,6 @@ data class SharedCopy(
         val projects: String,
         val schedules: String,
         val codingSessions: String,
-    )
-
-    @Serializable
-    data class Coding(
-        val takeover: String,
-        val handback: String,
     )
 
     @Serializable

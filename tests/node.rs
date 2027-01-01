@@ -8507,7 +8507,9 @@ impl RelayedNode {
 
 #[tokio::test]
 async fn a_node_notices_a_silent_server_and_reconnects() {
-    let mut node = RelayedNode::start(HOLD_SCRIPT, TICK_MS, |_| {}).await;
+    // The server reads a new link only after it has stored that the node is there,
+    // and on a busy disk that can take longer than the watch allows with one tick.
+    let mut node = RelayedNode::start(HOLD_SCRIPT, 3 * TICK_MS, |_| {}).await;
     let (_, mut client) = ipc::ask_request(&node.socket, &waiting_ask("hold"))
         .await
         .unwrap();

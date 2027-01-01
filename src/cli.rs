@@ -303,32 +303,20 @@ enum Command {
         #[arg(value_name = "TARGET")]
         target: Option<String>,
         /// Conversation turn ID to load from `history.db`.
-        #[arg(long, value_name = "ID", conflicts_with_all = ["schedule", "schedules", "project", "projects"])]
+        #[arg(long, value_name = "ID", conflicts_with = "schedule")]
         turn_id: Option<u64>,
-        /// Open the Schedule Inspector for one scheduled job (numeric ID or name).
-        #[arg(long, value_name = "TARGET", conflicts_with_all = ["schedules", "turn_id", "history", "recall", "project", "projects"])]
+        /// Open the latest conversation of a scheduled job (numeric ID or name).
+        #[arg(long, value_name = "TARGET", conflicts_with_all = ["turn_id", "history", "recall"])]
         schedule: Option<String>,
-        /// Open the Schedules overview in Hey Computer.
-        #[arg(long, conflicts_with_all = ["schedule", "turn_id", "history", "recall", "project", "projects"])]
-        schedules: bool,
-        /// Open the Project Workspace for one project slug in Hey Computer.
-        #[arg(long, value_name = "SLUG", conflicts_with_all = ["projects", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
-        project: Option<String>,
-        /// Open the Projects overview in Hey Computer.
-        #[arg(long, conflicts_with_all = ["project", "schedule", "schedules", "turn_id", "history", "recall", "resume", "memory"])]
-        projects: bool,
-        /// Open Hey Computer with the Conversations drawer expanded.
-        #[arg(long, conflicts_with_all = ["schedule", "schedules", "recall", "project", "projects"])]
+        /// Open all conversations.
+        #[arg(long, conflicts_with_all = ["schedule", "recall"])]
         history: bool,
-        /// Open Hey Computer with the Conversations drawer pre-filtered by this recall query.
-        #[arg(long, value_name = "QUERY", conflicts_with_all = ["schedule", "schedules", "history", "project", "projects"])]
+        /// Open all conversations with this in the search field.
+        #[arg(long, value_name = "QUERY", conflicts_with_all = ["schedule", "history"])]
         recall: Option<String>,
-        /// Reopen the last viewed conversation or schedule at its saved scroll position.
-        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "project", "projects"])]
+        /// Reopen the last viewed conversation at its saved scroll position.
+        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "history", "recall"])]
         resume: bool,
-        /// Open the Memory Editor tab in Hey Computer.
-        #[arg(long, conflicts_with_all = ["turn_id", "schedule", "schedules", "history", "recall", "resume", "project", "projects"])]
-        memory: bool,
         /// Focus the bottom follow-up composer on startup.
         #[arg(long)]
         focus_composer: bool,
@@ -1512,13 +1500,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             target,
             turn_id,
             schedule,
-            schedules,
-            project,
-            projects,
             history,
             recall,
             resume,
-            memory,
             focus_composer,
             detach,
             foreground,
@@ -1530,13 +1514,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 target.as_deref(),
                 *turn_id,
                 schedule.as_deref(),
-                *schedules,
-                project.as_deref(),
-                *projects,
                 *history,
                 recall.as_deref(),
                 *resume,
-                *memory,
                 *focus_composer,
                 *detach,
                 *foreground,
@@ -2073,13 +2053,9 @@ struct ViewerLaunchArgs<'a> {
     file: Option<&'a Path>,
     turn_id: Option<u64>,
     schedule: Option<&'a str>,
-    schedules: bool,
-    project: Option<&'a str>,
-    projects: bool,
     history: bool,
     recall: Option<&'a str>,
     resume: bool,
-    memory: bool,
     focus_composer: bool,
 }
 
@@ -2101,16 +2077,6 @@ fn build_viewer_args(opts: &ViewerLaunchArgs<'_>) -> Vec<OsString> {
         args.push(OsString::from("--schedule"));
         args.push(OsString::from(target));
     }
-    if opts.schedules {
-        args.push(OsString::from("--schedules"));
-    }
-    if let Some(slug) = opts.project {
-        args.push(OsString::from("--project"));
-        args.push(OsString::from(slug));
-    }
-    if opts.projects {
-        args.push(OsString::from("--projects"));
-    }
     if opts.history {
         args.push(OsString::from("--history"));
     }
@@ -2120,9 +2086,6 @@ fn build_viewer_args(opts: &ViewerLaunchArgs<'_>) -> Vec<OsString> {
     }
     if opts.resume {
         args.push(OsString::from("--resume"));
-    }
-    if opts.memory {
-        args.push(OsString::from("--memory"));
     }
     if opts.focus_composer {
         args.push(OsString::from("--focus-composer"));
@@ -2299,13 +2262,9 @@ async fn view_cmd(
     target: Option<&str>,
     turn_id: Option<u64>,
     schedule: Option<&str>,
-    schedules: bool,
-    project: Option<&str>,
-    projects: bool,
     history: bool,
     recall: Option<&str>,
     resume: bool,
-    memory: bool,
     focus_composer: bool,
     detach: bool,
     foreground: bool,
@@ -2315,14 +2274,7 @@ async fn view_cmd(
         None => Config::load(None).unwrap_or_default(),
     };
 
-    let has_other_mode = schedule.is_some()
-        || schedules
-        || project.is_some()
-        || projects
-        || history
-        || recall.is_some()
-        || resume
-        || memory;
+    let has_other_mode = schedule.is_some() || history || recall.is_some() || resume;
     let (file, resolved_turn_id) = resolve_view_target(target, turn_id, has_other_mode);
     let launch_args = ViewerLaunchArgs {
         config_path,
@@ -2330,13 +2282,9 @@ async fn view_cmd(
         file: file.as_deref(),
         turn_id: resolved_turn_id,
         schedule,
-        schedules,
-        project,
-        projects,
         history,
         recall,
         resume,
-        memory,
         focus_composer,
     };
 
@@ -2431,16 +2379,8 @@ async fn view_cmd(
         println!("opened conversation #{id} in Hey Computer");
     } else if let Some(sched) = schedule {
         println!("opened schedule `{sched}` in Hey Computer");
-    } else if schedules {
-        println!("opened schedules in Hey Computer");
-    } else if let Some(slug) = project {
-        println!("opened project `{slug}` in Hey Computer");
-    } else if projects {
-        println!("opened projects in Hey Computer");
     } else if resume {
         println!("resumed Hey Computer");
-    } else if memory {
-        println!("opened memory in Hey Computer");
     } else if let Some(path) = file.as_deref() {
         println!("opened {} in Hey Computer", path.display());
     } else {
@@ -2573,13 +2513,11 @@ async fn history_cmd(
                 now_ms,
                 items,
                 active_threads,
-                older_unseen,
             } => store::HistoryFeed {
                 now_ms,
                 query,
                 items,
                 active_threads,
-                older_unseen,
             },
             other => return unexpected(other),
         }
@@ -2589,13 +2527,11 @@ async fn history_cmd(
                 now_ms,
                 items,
                 active_threads,
-                older_unseen,
             }) => store::HistoryFeed {
                 now_ms,
                 query,
                 items,
                 active_threads,
-                older_unseen,
             },
             Ok(other) => return unexpected(other),
             Err(e) if e.downcast_ref::<NotRunning>().is_some() => {
@@ -4547,10 +4483,6 @@ async fn schedule_cmd(
                 target.as_deref(),
                 target.is_none(),
                 None,
-                false,
-                false,
-                None,
-                false,
                 false,
                 false,
                 detach,
@@ -6666,8 +6598,6 @@ mod tests {
                 "--json",
                 "status",
             ],
-            vec!["hey-computer", "view", "--project", "alpha"],
-            vec!["hey-computer", "view", "--projects"],
             vec![
                 "hey-computer",
                 "history",
@@ -6925,10 +6855,8 @@ mod tests {
             vec!["hey-computer", "view", "42", "--detach"],
             vec!["hey-computer", "view", "#42", "--foreground"],
             vec!["hey-computer", "view", "--schedule", "morning-digest"],
-            vec!["hey-computer", "view", "--schedules"],
             vec!["hey-computer", "view", "--history"],
             vec!["hey-computer", "view", "--recall", "nixos"],
-            vec!["hey-computer", "view", "--memory"],
             vec!["hey-computer", "memory"],
             vec!["hey-computer", "memory", "--json"],
             vec!["hey-computer", "memory", "show", "--json"],
@@ -7590,7 +7518,6 @@ mod tests {
                 error_preview: None,
                 project_slug: Some("demo".to_string()),
                 unseen: false,
-                failed: false,
             },
             store::HistoryItem {
                 id: 20,
@@ -7615,7 +7542,6 @@ mod tests {
                 error_preview: None,
                 project_slug: None,
                 unseen: false,
-                failed: false,
             },
         ];
 
@@ -7762,10 +7688,8 @@ mod tests {
                             error_preview: None,
                             project_slug: None,
                             unseen: false,
-                            failed: false,
                         }],
                         active_threads: Vec::new(),
-                        older_unseen: Vec::new(),
                     },
                     Request::TurnGet { id: 42 } => Reply::Turn {
                         turn: Some(Box::new(turn_for_server.clone())),
@@ -7818,10 +7742,6 @@ mod tests {
                 None,
                 false,
                 false,
-                None,
-                false,
-                false,
-                false,
                 true,
                 false,
             )
@@ -7840,10 +7760,6 @@ mod tests {
                 None,
                 false,
                 None,
-                false,
-                false,
-                None,
-                false,
                 false,
                 false,
                 true,

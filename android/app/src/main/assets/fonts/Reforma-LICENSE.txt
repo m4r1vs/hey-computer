@@ -20,4 +20,6 @@ derivative, which this license does not allow to share.
   reforma_1969_negra.otf           Reforma1969-Negra.otf
   reforma_1969_negra_italica.otf   Reforma1969-NegraItalica.otf
 
+The watch app has the Gris and the Negra.
+
 The first two paragraphs are the notices in the files themselves.

@@ -1085,6 +1085,15 @@ impl LiveTurnBuffer {
         }
         self.broadcast_stream(make);
     }
+
+    /// The message of turn `turn_id` does not wait any more.
+    fn remove_waiting(&mut self, conversation_id: u64, turn_id: u64) {
+        self.queued_messages.retain(|m| m.turn_id != Some(turn_id));
+        self.broadcast_all_streams(|_| Reply::InboxRemoved {
+            conversation_id,
+            turn_id,
+        });
+    }
 }
 
 /// Tells the stream of a follow-up that a running turn took it in. Has to be
@@ -5811,6 +5820,19 @@ impl Conductor {
                     }
                 }
                 thread.inbox = kept;
+                for snapshot in [
+                    thread.running.as_ref().map(|r| &r.handles.snapshot),
+                    thread.suspended.as_ref().map(|s| &s.snapshot),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(mut snap) = snapshot.lock() {
+                        for (ask, _) in &evicted {
+                            snap.remove_waiting(cid, ask.id);
+                        }
+                    }
+                }
             }
             for (ask, reason) in evicted {
                 let profile = self.effective_display_profile(&ask);
@@ -9164,7 +9186,7 @@ impl Conductor {
                         if let Some(running) = &thread.running
                             && let Ok(mut snap) = running.handles.snapshot.lock()
                         {
-                            snap.queued_messages.clear();
+                            snap.remove_waiting(conv_id, follow.id);
                             match follow.sink {
                                 Sink::Stream { tx, .. } => {
                                     send_taken(
@@ -11949,16 +11971,18 @@ impl Conductor {
             store.flush().await;
         }
         let mut turns = tokio::task::spawn_blocking(move || {
-            store::conversation_turns_for_replay(
+            store::conversation_page(
                 &state_dir,
                 target_id,
                 include_later,
+                None,
                 MAX_SEEDED_HISTORY_TURNS,
             )
         })
         .await
         .ok()
         .and_then(Result::ok)
+        .map(|page| page.turns)
         .unwrap_or_default();
         if let Some(excl) = exclude_turn_id {
             turns.retain(|t| t.id != excl);

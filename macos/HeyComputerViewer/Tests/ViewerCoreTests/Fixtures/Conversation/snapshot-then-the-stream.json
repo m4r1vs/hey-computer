@@ -6,7 +6,7 @@
     ]}, "activatedDayPlanDates": [], "activeTurnId": 58},
     {"type": "stream_snapshot", "conversationId": 12, "turnId": 58, "id": 58, "status": "running", "prompt": "And on Sunday?", "hidePrompt": false, "profile": null, "projectSlug": null, "markdown": "One at", "html": "<p>One at</p>", "progress": null, "statusNotes": [], "widgets": [], "pendingQuestion": null, "queuedMessages": []},
     {"type": "stream_chunk", "id": 58, "turnId": 58, "chunk": " 10:04.", "delta": " 10:04.", "html": "<p>One at 10:04.</p>"},
-    {"type": "stream_inbox_queued", "conversationId": 12, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices."}},
+    {"type": "stream_inbox_queued", "conversationId": 12, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices.", "turn_id": 60}},
     {"type": "stream_done", "id": 58, "turnId": 58, "conversationId": 12, "prompt": "And on Sunday?", "hidePrompt": false, "markdown": "One at 10:04.", "html": "<p>One at 10:04.</p>", "widgets": [], "denied": [], "profile": null, "projectSlug": null, "statusNotes": [], "badge": "default", "durationMs": 2400, "createdAt": "2026-03-02 09:32", "activatedDayPlanDates": []}
   ],
   "expect": {

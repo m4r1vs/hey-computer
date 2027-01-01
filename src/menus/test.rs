@@ -92,7 +92,7 @@ impl Bench {
         let dir = std::env::temp_dir().join(format!("hc-menus-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
-        for program in ["hey-computer", "wake", "notify", "clipboard", "open"] {
+        for program in ["hey-computer", "wake", "notify", "clipboard"] {
             let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/menus/testdata/program.sh");
             std::os::unix::fs::symlink(script, dir.join(program)).unwrap();
         }
@@ -139,8 +139,6 @@ impl Bench {
         Settings {
             program: Some(self.dir.join("hey-computer")),
             wake: vec![self.dir.join("wake").display().to_string(), "now".into()],
-            open: Some(self.dir.join("open")),
-            vault: Some("/home/me/Vault".into()),
             ..Settings::default()
         }
     }
@@ -293,9 +291,6 @@ fn reply(json: &str) -> Reply {
 
 /// What the fake daemon says to a request.
 pub fn made_up(request: &Request) -> Reply {
-    let ok = |message: &str| Reply::Ok {
-        message: message.to_string(),
-    };
     match request {
         Request::Status => reply(include_str!("testdata/status.json")),
         Request::Ask { .. } => Reply::Accepted { id: 46 },
@@ -303,39 +298,6 @@ pub fn made_up(request: &Request) -> Reply {
         Request::TurnGet { id: 40 } => reply(include_str!("testdata/turn.json")),
         Request::TurnGet { .. } => Reply::Turn { turn: None },
         Request::Cancel { id, .. } => Reply::Cancelled { id: *id },
-        Request::ScheduleList { .. } => reply(include_str!("testdata/schedules.json")),
-        Request::ScheduleGet { target, .. } if target == "morning-digest" => {
-            reply(include_str!("testdata/schedule.json"))
-        }
-        Request::ScheduleGet { .. } => Reply::ScheduleDetail {
-            schedule: None,
-            recent_turns: vec![],
-        },
-        Request::ScheduleRun { .. } => ok("started"),
-        Request::ScheduleSetEnabled { target, enabled } => {
-            let Reply::ScheduleList { schedules } = reply(include_str!("testdata/schedules.json"))
-            else {
-                unreachable!()
-            };
-            match schedules.into_iter().find(|s| s.name == *target) {
-                Some(mut schedule) => {
-                    schedule.enabled = *enabled;
-                    Reply::Schedule { schedule }
-                }
-                None => Reply::Error {
-                    message: format!("schedule `{target}` not found"),
-                },
-            }
-        }
-        Request::ScheduleRemove { .. } => ok("deleted"),
-        Request::ProjectsList { .. } => reply(include_str!("testdata/projects.json")),
-        Request::ProjectsReload => ok("projects reloaded"),
-        Request::CodingList { .. } => reply(include_str!("testdata/coding.json")),
-        Request::CodingTakeover { id }
-        | Request::CodingHandback { id, .. }
-        | Request::CodingStop { id } => Reply::CodingResult {
-            payload: serde_json::json!({ "id": id }),
-        },
         other => Reply::Error {
             message: format!("the fake daemon does not know {}", other.kind_name()),
         },
@@ -600,18 +562,7 @@ mod tests {
     #[test]
     fn the_made_up_replies_are_replies() {
         // `include_str!` of each is parsed here, also those that no other test asks for.
-        for request in [
-            Request::Status,
-            Request::TurnGet { id: 40 },
-            Request::ScheduleGet {
-                target: "morning-digest".to_string(),
-                recent_turns_limit: None,
-            },
-            Request::ScheduleList {
-                include_disabled: true,
-            },
-            Request::ProjectsList { include_all: true },
-        ] {
+        for request in [Request::Status, Request::TurnGet { id: 40 }] {
             assert!(!matches!(made_up(&request), Reply::Error { .. }));
         }
     }

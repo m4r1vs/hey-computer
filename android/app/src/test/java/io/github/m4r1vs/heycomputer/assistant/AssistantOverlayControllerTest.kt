@@ -159,6 +159,7 @@ class AssistantOverlayControllerTest {
             assertEquals(7L, completed.conversationId)
             assertEquals("**Sunny**, 22°C", completed.answerMarkdown)
             assertEquals(listOf(note), completed.statusNotes)
+            assertEquals("read here, so seen everywhere", listOf(42L), backend.seenTurns)
         }
     }
 
@@ -276,6 +277,27 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun aQuestionIsAnsweredByVoice() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
+        val speech = FakeSpeechController()
+        val open = asking("Which address?", askedAtMs = 1L)
+        backend.activeTurnFlow.value = open
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown(showActiveTurn = true)
+            advanceUntilIdle()
+            controller.onStartFollowUpVoice(requireNotNull(open.turnId), open.conversationId)
+            advanceUntilIdle()
+            speech.lastListeningCallback?.invoke(SpeechEvent.FinalResult("From home"))
+            advanceUntilIdle()
+
+            assertEquals(listOf(open.conversationId to "From home"), backend.answerCalls)
+            assertEquals(0, backend.askCalls.size)
+            assertEquals(open.promptText, (controller.uiState.value as OverlayUiState.Streaming).promptText)
+        }
+    }
+
+    @Test
     fun failedAnswerKeepsTheQuestionAndTheStep() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         backend.connectionFlow.value = CONNECTED
@@ -292,7 +314,7 @@ class AssistantOverlayControllerTest {
             advanceUntilIdle()
 
             val failed = controller.uiState.value as OverlayUiState.Streaming
-            assertEquals("Cannot reach the server", failed.answerError)
+            assertEquals("yes" to "Cannot reach the server", failed.lostAnswer?.run { text to problem })
             assertEquals("Still waiting", failed.progressStatus)
             assertEquals(asking.pendingQuestion, failed.pendingQuestion)
             assertFalse(failed.isSubmittingAnswer)
@@ -301,7 +323,7 @@ class AssistantOverlayControllerTest {
             controller.onAnswerQuestion("yes")
             advanceUntilIdle()
             val answered = controller.uiState.value as OverlayUiState.Streaming
-            assertNull(answered.answerError)
+            assertNull(answered.lostAnswer)
             assertNull(answered.pendingQuestion)
         }
     }
@@ -326,7 +348,7 @@ class AssistantOverlayControllerTest {
 
                 val streaming = controller.uiState.value as OverlayUiState.Streaming
                 assertEquals(next.pendingQuestion, streaming.pendingQuestion)
-                assertNull(streaming.answerError)
+                assertNull(streaming.lostAnswer)
                 assertFalse(streaming.isSubmittingAnswer)
             }
         }
@@ -347,7 +369,7 @@ class AssistantOverlayControllerTest {
             assertEquals(0, backend.answerCalls.size)
             val streaming = controller.uiState.value as OverlayUiState.Streaming
             assertFalse(streaming.isSubmittingAnswer)
-            assertTrue(streaming.answerError != null)
+            assertEquals("yes", streaming.lostAnswer?.text)
         }
     }
 
@@ -1365,7 +1387,6 @@ class AssistantOverlayControllerTest {
                         conversationId = 7L,
                         title = "Next train",
                         answerPreview = "Leaves at 08:52.",
-                        relativeTime = "12 minutes ago",
                     ),
                 ),
             ),
@@ -1378,7 +1399,6 @@ class AssistantOverlayControllerTest {
             assertEquals(listOf(20L), backend.historyFeedLimits)
             assertFalse(controller.isPickerLoading.value)
             assertEquals(listOf(202L, 7L), controller.pickerConversations.value.map { it.conversationId })
-            assertEquals("12m", controller.pickerConversations.value[1].ageOrElapsed)
         }
     }
 
@@ -2137,6 +2157,11 @@ class AssistantOverlayControllerTest {
         val askCalls = mutableListOf<AskCall>()
         val answerCalls = mutableListOf<Pair<Long, String>>()
         val cancelCalls = mutableListOf<Long>()
+        val seenTurns = mutableListOf<Long>()
+
+        override fun markSeen(conversationId: Long?, turnId: Long) {
+            seenTurns += turnId
+        }
 
         override val enrollmentState: StateFlow<EnrollmentState> = enrollmentFlow
         override val connectionState: StateFlow<WsConnectionState> = connectionFlow

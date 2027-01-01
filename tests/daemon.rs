@@ -7401,6 +7401,78 @@ const CANCELLED_CONVERSATION_SCRIPT: &str = r##"{
   "default": ["echo"]
 }"##;
 
+/// "Remove" in the app: a follow-up that waits is taken back by its own id, and
+/// neither the running answer nor the other follow-up notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_follow_up_is_taken_back_alone() {
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |_| {}).await;
+    let (thread, mut running) = ipc::ask_request(&h.socket, &ask_request("HELD_BACK"))
+        .await
+        .unwrap();
+    h.wait_log("prompt mock-1 HELD_BACK").await;
+    let (first, mut first_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("ORDINARY one", thread, false))
+            .await
+            .unwrap();
+    let (_, mut second_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("ORDINARY two", thread, false))
+            .await
+            .unwrap();
+    wait_for_follow_ups_behind(&h, thread, 2).await;
+    let (_, mut phone) = ipc::attach_request(&h.socket, thread).await.unwrap();
+    let (_, mut laptop) = ipc::attach_request(&h.socket, thread).await.unwrap();
+
+    h.cancel_turn(first).await;
+    for stream in [&mut phone, &mut laptop] {
+        match stream.next(Some(Duration::from_secs(10))).await.unwrap() {
+            Reply::InboxRemoved { turn_id, .. } => assert_eq!(turn_id, first),
+            other => panic!("expected InboxRemoved, got {other:?}"),
+        }
+    }
+    let reply = first_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    wait_for_follow_ups_behind(&h, thread, 1).await;
+    let (late, _watching) = ipc::attach_request(&h.socket, thread).await.unwrap();
+    match late {
+        Reply::ThreadSnapshot {
+            queued_messages, ..
+        } => {
+            let texts: Vec<_> = queued_messages.iter().map(|m| m.text.as_str()).collect();
+            assert_eq!(texts, ["ORDINARY two"]);
+        }
+        other => panic!("expected ThreadSnapshot, got {other:?}"),
+    }
+
+    h.ask("LET_IT_GO", true).await;
+    let reply = running.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(answer(&reply), "held back no more");
+    let reply = second_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(answer(&reply), "Hello from the mock.");
+    assert_eq!(h.log_count("ORDINARY one"), 0);
+
+    // No trace of it in the conversation: it was never asked.
+    let get = Request::ConversationGet {
+        id: thread,
+        include_later: true,
+        limit: None,
+        before: None,
+    };
+    match ipc::request(&h.socket, &get).await.unwrap() {
+        Reply::Conversation { turns, .. } => {
+            let asked: Vec<_> = turns.iter().map(|t| t.request.as_str()).collect();
+            assert_eq!(asked, ["HELD_BACK", "ORDINARY two"]);
+        }
+        other => panic!("expected Conversation, got {other:?}"),
+    }
+    h.stop().await;
+}
+
 async fn wait_for_follow_ups_behind(h: &Harness, turn: u64, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -8730,111 +8802,6 @@ async fn warm_start_discards_model_less_session_and_restarts_cleanly() {
 
     let reply = h.ask("recovered", false).await;
     assert_eq!(answer(&reply), "model-ok");
-
-    h.stop().await;
-}
-
-/// The viewer asks the daemon and reads the store itself only without one. Both
-/// ways lead to the same page.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_project_page_lists_coding_sessions_with_and_without_the_daemon() {
-    use hey_computer::store::{CodingSessionOwner, CodingSessionRecord, CodingSessionStatus};
-    use hey_computer::transport::Transport;
-    use hey_computer::viewer_core::loader;
-
-    let mut config = None;
-    let h = Harness::start(SCRIPT, |c| {
-        let vault = c.state_dir.with_file_name("vault");
-        std::fs::create_dir_all(vault.join("Projects/Demo")).unwrap();
-        std::fs::write(
-            vault.join("Projects/Demo/Demo.md"),
-            "---\ntype: project\nslug: demo\nstatus: active\n---\n\n# Demo\n",
-        )
-        .unwrap();
-        c.instructions.vault = vault;
-        c.projects.enabled = true;
-        config = Some(c.clone());
-    })
-    .await;
-    // A daemon that opens the store after the rows are written takes them for
-    // orphans of the last run.
-    h.wait_log("new mock-1").await;
-    let state_dir = h.dir.join("state");
-    for (id, project, status, updated_at_ms, last_error) in [
-        ("cs-running", "demo", CodingSessionStatus::Running, 10, None),
-        (
-            "cs-asks",
-            "demo",
-            CodingSessionStatus::NeedsAttention,
-            20,
-            None,
-        ),
-        (
-            "cs-failed",
-            "demo",
-            CodingSessionStatus::Failed,
-            30,
-            Some("no space left"),
-        ),
-        ("cs-other", "other", CodingSessionStatus::Running, 40, None),
-    ] {
-        let rec = CodingSessionRecord {
-            id: id.to_string(),
-            cli: "claude".to_string(),
-            conv_id: None,
-            project_slug: Some(project.to_string()),
-            cwd: "/tmp".to_string(),
-            title: format!("Work of {id}"),
-            model: String::new(),
-            owner: CodingSessionOwner::Orchestrator,
-            status,
-            tmux_pane: None,
-            tmux_window: None,
-            handback_requested: false,
-            created_at_ms: 1,
-            updated_at_ms,
-            handed_off_at_ms: None,
-            last_summary: String::new(),
-            last_error: last_error.map(str::to_string),
-            parent_turn_id: None,
-            pending_question: None,
-            last_output_path: None,
-            target_host: String::new(),
-            sandbox_id: None,
-        };
-        hey_computer::store::upsert_coding_session(&state_dir, &rec).unwrap();
-    }
-
-    let config = config.unwrap();
-    let socket = h.socket.clone();
-    tokio::task::spawn_blocking(move || {
-        let offline = loader::load_project_detail(&config, Some(&state_dir), "demo")
-            .unwrap()
-            .expect("the project");
-        for transport in [
-            Transport::LocalSocket(socket.clone()),
-            Transport::NodeProxySocket(socket.clone()),
-        ] {
-            // Without the state directory nothing can come from the store.
-            let page =
-                loader::load_project_detail_with_transport(&config, None, Some(&transport), "demo")
-                    .unwrap()
-                    .expect("the project");
-            let ids: Vec<&str> = page.coding_sessions.iter().map(|s| s.id.as_str()).collect();
-            assert_eq!(ids, ["cs-asks", "cs-running", "cs-failed"]);
-            assert_eq!(page.coding_sessions, offline.coding_sessions);
-
-            let projects =
-                loader::load_project_summaries_with_transport(&config, None, Some(&transport));
-            let demo = projects
-                .iter()
-                .find(|p| p.summary.slug == "demo")
-                .expect("the project");
-            assert_eq!(demo.active_coding_count, 2);
-        }
-    })
-    .await
-    .unwrap();
 
     h.stop().await;
 }

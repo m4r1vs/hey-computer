@@ -57,7 +57,6 @@ private struct SplitMix64: RandomNumberGenerator {
 private final class InterleavedRun {
     static let places = [
         "answer with the id of the turn that asked", "answer with an id of its own", "answer came too late",
-        "older daemon: the text of the turn on the stream of its answer", "older daemon: follow-up with the text of another turn",
         "follow-up taken in", "queued behind a running turn", "cancelled by the next ask", "refused before its card",
         "refused after its card", "own start after the daemon's", "own start after the end", "reset", "text sent again",
         "waits for coding", "connection lost", "attach lost", "nothing to attach to", "second stream of a turn",
@@ -79,17 +78,16 @@ private final class InterleavedRun {
         var tries = [Answer()]
         var notes: [StatusNote] = []
         var question: PendingQuestion?
-        /// What the live buffer has of the queue. A new turn begins with none.
+        /// What the live buffer has of the queue. The next turn gets what is left.
         var inbox: [InboxMessage] = []
         /// The turn that took this one in.
         var takenBy: UInt64?
         var answer: Answer { tries[tries.count - 1] }
     }
 
-    /// A stream of the bridge: the turn it hears, under which id, and what it has seen itself.
+    /// A stream of the bridge: the turn it hears, and what it has seen itself.
     private struct Listener {
         let turn: UInt64
-        let id: UInt64
         let prompt: String?
         var seen = Answer()
     }
@@ -121,12 +119,10 @@ private final class InterleavedRun {
     ]
     private var waiting: [UInt64] = []
     private var answers: Set<String> = []
-    /// The app cannot know of them: it let go of the ask, or an older daemon says nothing.
+    /// The app cannot know of them: it let go of the ask, or an answer looks like an ask.
     private var unknown: Set<UInt64> = []
     private var nextTurn: UInt64 = 58
     private var clock: Int64 = 0
-    /// Says nothing of what it takes in, and goes on with the text of the turn that took it.
-    private let isOldDaemon: Bool
 
     // The bridge.
     private var nextStream: UInt64 = 1
@@ -151,7 +147,6 @@ private final class InterleavedRun {
 
     init(seed: UInt64) {
         random = SplitMix64(state: seed)
-        isOldDaemon = seed % 3 == 0
     }
 
     func play() {
@@ -219,7 +214,7 @@ private final class InterleavedRun {
         prompts += 1
         let prompt = "Follow-up \(prompts)?"
         take(prompt, in: theirs.conversation, interrupts: false, stream: nil)
-        own(.queued(conversationId: live, message: InboxMessage(atMs: 1, text: prompt)))
+        own(.queued(conversationId: live, message: InboxMessage(text: prompt)))
     }
 
     /// The app lets go of the streams of the page that it leaves.
@@ -325,7 +320,7 @@ private final class InterleavedRun {
             lanes[.bridge(stream), default: []].append(.attachEnded(conversationId: conversation))
         } else {
             lanes[.bridge(stream), default: []].append(
-                .failed(localId: nil, turnId: listener.id, message: "Connection lost", connectionLost: true)
+                .failed(localId: nil, turnId: listener.turn, message: "Connection lost", connectionLost: true)
             )
         }
     }
@@ -403,7 +398,7 @@ private final class InterleavedRun {
         turns.append(Turn(id: id, conversation: conversation ?? id, prompt: prompt, status: "running"))
         if let ask {
             start(ask, id)
-            listeners[ask.stream] = Listener(turn: id, id: id, prompt: prompt)
+            listeners[ask.stream] = Listener(turn: id, prompt: prompt)
         }
         guard let conversation, let index = running(conversation), turns[index].id != id else { return }
         turns[turns.count - 1].status = "queued"
@@ -415,9 +410,9 @@ private final class InterleavedRun {
             note("queued behind a running turn")
             waiting.append(id)
             clock += 1
-            let message = InboxMessage(atMs: clock, text: prompt)
+            let message = InboxMessage(atMs: clock, text: prompt, turnId: id)
             turns[index].inbox.append(message)
-            send(to: turns[index].id) { _, _ in .queued(conversationId: conversation, message: message) }
+            send(to: turns[index].id) { _ in .queued(conversationId: conversation, message: message) }
         }
     }
 
@@ -436,7 +431,6 @@ private final class InterleavedRun {
         }
         start(ask, id)
         let isLate = chance(15)
-        if isOldDaemon, id == asked, !shownTurns.contains(where: { $0.turn.turnId == id }) { unknown.insert(id) }
         if isLate {
             // Somebody else has answered. The daemon lets go of the stream.
             note("answer came too late")
@@ -444,19 +438,15 @@ private final class InterleavedRun {
                 .failed(localId: nil, turnId: id, message: "The agent has gone away.")
             )
         } else {
-            takenIn(ask.stream, id: id, by: asked, prompt: ask.prompt, listensAs: asked)
+            takenIn(ask.stream, id: id, by: asked)
         }
         clear(index, answer: ask.prompt)
     }
 
     /// `send_taken`. After it the bridge says no more on this stream.
-    private func takenIn(_ stream: UInt64, id: UInt64, by: UInt64, prompt: String, listensAs: UInt64) {
-        if isOldDaemon {
-            listeners[stream] = Listener(turn: by, id: listensAs, prompt: prompt)
-        } else {
-            lanes[.bridge(stream), default: []].append(.taken(localId: "stream-\(stream)", turnId: id, by: by))
-            listeners[stream] = nil
-        }
+    private func takenIn(_ stream: UInt64, id: UInt64, by: UInt64) {
+        lanes[.bridge(stream), default: []].append(.taken(localId: "stream-\(stream)", turnId: id, by: by))
+        listeners[stream] = nil
     }
 
     private func clear(_ index: Int, answer: String) {
@@ -466,10 +456,10 @@ private final class InterleavedRun {
         turns[index].status = "running"
         turns[index].notes.append(StatusNote(atMs: clock, kind: "question", text: question.question, answer: answer))
         let conversation = turns[index].conversation
-        send(to: turns[index].id) { _, listener in .questionCleared(turnId: listener.id, conversationId: conversation, answer: answer) }
+        send(to: turns[index].id) { _ in .questionCleared(turnId: turns[index].id, conversationId: conversation, answer: answer) }
     }
 
-    /// `drain_thread_inbox`: the running turn reads its follow-ups. Nothing says that the queue is empty.
+    /// `drain_thread_inbox`: the running turn reads its follow-ups.
     private func drain(_ index: Int) {
         let by = turns[index].id
         turns[index].inbox = []
@@ -479,8 +469,9 @@ private final class InterleavedRun {
             note("follow-up taken in")
             turns[follow].status = "completed"
             turns[follow].takenBy = by
+            send(to: by) { _ in .unqueued(turnId: id) }
             for (stream, listener) in listeners.sorted(by: { $0.key < $1.key }) where listener.turn == id {
-                takenIn(stream, id: id, by: by, prompt: turns[follow].prompt, listensAs: id)
+                takenIn(stream, id: id, by: by)
             }
         }
         waiting.removeAll { id in turns.contains { $0.id == id && $0.takenBy != nil } }
@@ -496,7 +487,7 @@ private final class InterleavedRun {
         }
         let turn = turns[index]
         if listeners.values.contains(where: { $0.turn == turn.id }) { note("second stream of a turn") }
-        listeners[stream] = Listener(turn: turn.id, id: turn.id, prompt: nil, seen: turn.answer)
+        listeners[stream] = Listener(turn: turn.id, prompt: nil, seen: turn.answer)
         lanes[.bridge(stream)] = [.snapshot(StreamSnapshot(
             turnId: turn.id, conversationId: conversation, status: turn.status, prompt: turn.prompt,
             markdown: turn.answer.text, html: turn.answer.text, segments: Self.segments(turn.answer), statusNotes: turn.notes,
@@ -508,35 +499,35 @@ private final class InterleavedRun {
         [.card(id: answer.text, widgetID: "text")] + answer.cards.map { .card(id: "c:\($0.id)", widgetID: $0.id) }
     }
 
-    private func send(to turn: UInt64, _ event: (inout Answer, Listener) -> ConversationEvent) {
+    private func send(to turn: UInt64, _ event: (inout Answer) -> ConversationEvent) {
         for stream in listeners.keys.sorted() {
             guard var listener = listeners[stream], listener.turn == turn else { continue }
-            lanes[.bridge(stream), default: []].append(event(&listener.seen, listener))
+            lanes[.bridge(stream), default: []].append(event(&listener.seen))
             listeners[stream] = listener
         }
     }
 
     private func write(_ index: Int, _ delta: String) {
         turns[index].tries[turns[index].tries.count - 1].text += delta
-        send(to: turns[index].id) { seen, listener in
+        send(to: turns[index].id) { seen in
             seen.text += delta
-            return .chunk(turnId: listener.id, delta: delta, html: seen.text, segments: Self.segments(seen))
+            return .chunk(turnId: turns[index].id, delta: delta, html: seen.text, segments: Self.segments(seen))
         }
     }
 
     private func show(_ index: Int, _ card: WidgetSpec) {
         turns[index].tries[turns[index].tries.count - 1].cards.append(card)
-        send(to: turns[index].id) { seen, listener in
+        send(to: turns[index].id) { seen in
             seen.cards.append(card)
-            return .widgets(turnId: listener.id, widgets: seen.cards, segments: Self.segments(seen))
+            return .widgets(turnId: turns[index].id, widgets: seen.cards, segments: Self.segments(seen))
         }
     }
 
     private func reset(_ index: Int) {
         turns[index].tries.append(Answer())
-        send(to: turns[index].id) { seen, listener in
+        send(to: turns[index].id) { seen in
             seen = Answer()
-            return .reset(turnId: listener.id)
+            return .reset(turnId: turns[index].id)
         }
     }
 
@@ -554,11 +545,11 @@ private final class InterleavedRun {
         if turns[index].status == "waiting_coding" { turns[index].status = "running" }
         switch Int.random(in: ending ? 78 ..< 100 : 0 ..< 100, using: &random) {
         case 0 ..< 36: write(index, "t\(id) w\(clock) ")
-        case 36 ..< 40: send(to: id) { _, listener in .progress(turnId: listener.id, status: "t\(id) step") }
+        case 36 ..< 40: send(to: id) { _ in .progress(turnId: id, status: "t\(id) step") }
         case 40 ..< 45:
             let note = StatusNote(atMs: clock, kind: "status", text: "t\(id) note")
             turns[index].notes.append(note)
-            send(to: id) { _, listener in .statusNote(turnId: listener.id, note: note) }
+            send(to: id) { _ in .statusNote(turnId: id, note: note) }
         case 45 ..< 52: show(index, WidgetSpec(id: "t\(id) card\(clock)", kind: "table", title: "Trains"))
         case 52 ..< 55:
             note("reset")
@@ -573,13 +564,13 @@ private final class InterleavedRun {
         case 58 ..< 62:
             note("waits for coding")
             turns[index].status = "waiting_coding"
-            send(to: id) { _, listener in .progress(turnId: listener.id, status: "Waiting for 2 coding sessions") }
+            send(to: id) { _ in .progress(turnId: id, status: "Waiting for 2 coding sessions") }
         case 62 ..< 68: drain(index)
         case 68 ..< 80:
             let question = PendingQuestion(question: "t\(id) sure \(clock)?")
             turns[index].question = question
             turns[index].status = "needs_attention"
-            send(to: id) { _, listener in .question(turnId: listener.id, conversationId: conversation, question: question) }
+            send(to: id) { _ in .question(turnId: id, conversationId: conversation, question: question) }
         case 80 ..< 95: end(index, with: "completed")
         default: end(index, with: "failed")
         }
@@ -588,18 +579,18 @@ private final class InterleavedRun {
     private func end(_ index: Int, with status: String) {
         turns[index].status = status
         turns[index].question = nil
-        turns[index].inbox = []
         let turn = turns[index]
-        send(to: turn.id) { _, listener in
+        turns[index].inbox = []
+        send(to: turn.id) { _ in
             switch status {
             case "completed":
                 .done(StreamDone(
-                    turnId: listener.id, conversationId: turn.conversation, prompt: listener.prompt ?? turn.prompt,
+                    turnId: turn.id, conversationId: turn.conversation, prompt: turn.prompt,
                     markdown: turn.answer.text, html: turn.answer.text, segments: Self.segments(turn.answer),
-                    widgets: turn.answer.cards, statusNotes: turn.notes, createdAt: "done for \(listener.prompt ?? turn.prompt)"
+                    widgets: turn.answer.cards, statusNotes: turn.notes, createdAt: "done for \(turn.prompt)"
                 ))
-            case "cancelled": .failed(localId: nil, turnId: listener.id, message: "Request cancelled")
-            default: .failed(localId: nil, turnId: listener.id, message: "No answer")
+            case "cancelled": .failed(localId: nil, turnId: turn.id, message: "Request cancelled")
+            default: .failed(localId: nil, turnId: turn.id, message: "No answer")
             }
         }
         listeners = listeners.filter { $0.value.turn != turn.id }
@@ -609,6 +600,7 @@ private final class InterleavedRun {
         else { return }
         waiting.remove(at: next)
         turns[begins].status = "running"
+        turns[begins].inbox = turn.inbox.filter { $0.turnId != turns[begins].id }
     }
 
     // MARK: - Delivery
@@ -654,13 +646,6 @@ private final class InterleavedRun {
             if shownTurns.contains(where: { $0.stream?.owner != nil }) { note("loaded while a stream goes on") }
         case .chunk(let turnId, _, _, _):
             if !shownTurns.contains(where: { $0.turn.turnId == turnId }) { note("text of a turn that is not shown") }
-            guard let stream, let listener = listeners[stream] else { return }
-            if listener.prompt != nil, listener.turn == listener.id,
-               turns.first(where: { $0.id == listener.turn })?.prompt != listener.prompt
-            {
-                note("older daemon: the text of the turn on the stream of its answer")
-            }
-            if listener.turn != listener.id { note("older daemon: follow-up with the text of another turn") }
         default: break
         }
     }
@@ -726,7 +711,7 @@ private final class InterleavedRun {
                 continue
             }
             // The daemon's start names the turn that asked, and what follows says that it is an answer.
-            // Until then, and from an older daemon, it looks like the ask of a turn that is not shown.
+            // Until then it looks like the ask of a turn that is not shown.
             if answers.contains(turn.prompt), turn.prompt != theirs.prompt {
                 var isNext = false
                 if let owner = item.stream?.owner, case .taken? = lanes[.bridge(owner)]?.first { isNext = true }
@@ -742,13 +727,9 @@ private final class InterleavedRun {
                     || unknown.contains(theirs.id),
                 "turn \(theirs.id) began \(turn.createdAt)"
             )
-            // An older daemon sends a follow-up the rest of the text of the turn that took it in.
-            let source = theirs.takenBy.flatMap { by in turns.first { $0.id == by } }
             let isPart = theirs.tries.contains { answer in
                 answer.text.hasPrefix(turn.markdown) && answer.cards.map(\.id).starts(with: cards)
-            } || source.map { source in
-                source.tries.contains { turn.markdown.isEmpty || $0.text.contains(turn.markdown) } && Set(cards).isSubset(of: source.tries.flatMap(\.cards).map(\.id))
-            } ?? false
+            }
             require(isPart, "turn \(theirs.id) shows \(turn.markdown)\(cards), and is \(theirs.tries)")
             for message in item.queued {
                 require(
@@ -757,7 +738,7 @@ private final class InterleavedRun {
                 )
             }
             if let question = turn.pendingQuestion {
-                require(question.question.hasPrefix("t\(source?.id ?? theirs.id) "), "turn \(theirs.id) asks \(question.question)")
+                require(question.question.hasPrefix("t\(theirs.id) "), "turn \(theirs.id) asks \(question.question)")
             }
         }
     }
@@ -769,8 +750,7 @@ private final class InterleavedRun {
             if item.stream != nil || Self.isActive(turn.status) { problems.append("\(turn.id) is \(turn.status) for good") }
             if !item.queued.isEmpty { problems.append("\(turn.id) has \(item.queued.map(\.text)) in its queue for good") }
             guard let theirs = turns.first(where: { $0.id == turn.turnId }) else { continue }
-            // An older daemon tells an ask that was taken in how the other turn ended.
-            if turn.status != theirs.status, !(isOldDaemon && theirs.takenBy != nil) { problems.append("turn \(theirs.id) is \(turn.status), not \(theirs.status)") }
+            if turn.status != theirs.status { problems.append("turn \(theirs.id) is \(turn.status), not \(theirs.status)") }
             if theirs.status == "completed", theirs.takenBy == nil,
                turn.markdown != theirs.answer.text || turn.widgets != theirs.answer.cards
             {
@@ -784,7 +764,6 @@ private final class InterleavedRun {
             let all = Set(turns.filter { $0.conversation == conversation }.map(\.id))
             let missing = all.subtracting(shownTurns.compactMap(\.turn.turnId)).filter { id in
                 turns.first { $0.id == id }?.status == "completed" &&
-                // An app that is not told of an answer cannot know that it was stored as a turn.
                 turns.first { $0.id == id }?.takenBy == nil && !unknown.contains(id)
             }
             if !missing.isEmpty { problems.append("not shown: \(missing.sorted())") }

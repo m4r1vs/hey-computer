@@ -186,21 +186,20 @@ public struct AskContext: Codable, Equatable, Sendable {
 public struct OpenRequest: Codable, Equatable, Sendable {
     public var turnId: UInt64?
     public var file: String?
+    /// The conversation of its last run.
     public var schedule: String?
-    public var schedules: Bool
-    public var project: String?
-    public var projects: Bool
+    /// The page of all conversations, and with `recall` those with these words in them.
     public var history: Bool
     public var recall: String?
     public var resume: Bool
-    public var memory: Bool
-    public var newThread: Bool
     public var focusComposer: Bool
     public var toggle: Bool
     public var dropCap: Bool
     public var background: Bool
     /// Show the floating prompt instead of the window.
     public var ask: Bool
+    /// Show the floating list of conversations instead of the window, or put it away.
+    public var switcher: Bool
     /// Like the paths below, never from a URL: it can name files and send a prompt with one key.
     public var askContext: AskContext?
     public var config: String?
@@ -211,19 +210,15 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         turnId: UInt64? = nil,
         file: String? = nil,
         schedule: String? = nil,
-        schedules: Bool = false,
-        project: String? = nil,
-        projects: Bool = false,
         history: Bool = false,
         recall: String? = nil,
         resume: Bool = false,
-        memory: Bool = false,
-        newThread: Bool = false,
         focusComposer: Bool = false,
         toggle: Bool = false,
         dropCap: Bool = false,
         background: Bool = false,
         ask: Bool = false,
+        switcher: Bool = false,
         askContext: AskContext? = nil,
         config: String? = nil,
         socket: String? = nil,
@@ -232,19 +227,15 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         self.turnId = turnId
         self.file = file
         self.schedule = schedule
-        self.schedules = schedules
-        self.project = project
-        self.projects = projects
         self.history = history
         self.recall = recall
         self.resume = resume
-        self.memory = memory
-        self.newThread = newThread
         self.focusComposer = focusComposer
         self.toggle = toggle
         self.dropCap = dropCap
         self.background = background
         self.ask = ask
+        self.switcher = switcher
         self.askContext = askContext
         self.config = config
         self.socket = socket
@@ -255,19 +246,15 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         case turnId = "turn_id"
         case file
         case schedule
-        case schedules
-        case project
-        case projects
         case history
         case recall
         case resume
-        case memory
-        case newThread = "new_thread"
         case focusComposer = "focus_composer"
         case toggle
         case dropCap = "drop_cap"
         case background
         case ask
+        case switcher
         case askContext = "ask_context"
         case config
         case socket
@@ -279,19 +266,15 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         self.turnId = try c.decodeIfPresent(UInt64.self, forKey: .turnId)
         self.file = try c.decodeIfPresent(String.self, forKey: .file)
         self.schedule = try c.decodeIfPresent(String.self, forKey: .schedule)
-        self.schedules = try c.decodeIfPresent(Bool.self, forKey: .schedules) ?? false
-        self.project = try c.decodeIfPresent(String.self, forKey: .project)
-        self.projects = try c.decodeIfPresent(Bool.self, forKey: .projects) ?? false
         self.history = try c.decodeIfPresent(Bool.self, forKey: .history) ?? false
         self.recall = try c.decodeIfPresent(String.self, forKey: .recall)
         self.resume = try c.decodeIfPresent(Bool.self, forKey: .resume) ?? false
-        self.memory = try c.decodeIfPresent(Bool.self, forKey: .memory) ?? false
-        self.newThread = try c.decodeIfPresent(Bool.self, forKey: .newThread) ?? false
         self.focusComposer = try c.decodeIfPresent(Bool.self, forKey: .focusComposer) ?? false
         self.toggle = try c.decodeIfPresent(Bool.self, forKey: .toggle) ?? false
         self.dropCap = try c.decodeIfPresent(Bool.self, forKey: .dropCap) ?? false
         self.background = try c.decodeIfPresent(Bool.self, forKey: .background) ?? false
         self.ask = try c.decodeIfPresent(Bool.self, forKey: .ask) ?? false
+        self.switcher = try c.decodeIfPresent(Bool.self, forKey: .switcher) ?? false
         self.askContext = try c.decodeIfPresent(AskContext.self, forKey: .askContext)
         self.config = try c.decodeIfPresent(String.self, forKey: .config)
         self.socket = try c.decodeIfPresent(String.self, forKey: .socket)
@@ -303,14 +286,9 @@ public struct OpenRequest: Codable, Equatable, Sendable {
         turnId != nil
             || (file?.isEmpty == false)
             || (schedule?.isEmpty == false)
-            || schedules
-            || (project?.isEmpty == false)
-            || projects
             || history
             || (recall?.isEmpty == false)
             || resume
-            || memory
-            || newThread
     }
 
     /// Parse a `hey-computer://...` deep link URL into an `OpenRequest`.
@@ -364,14 +342,9 @@ public struct OpenRequest: Codable, Equatable, Sendable {
                 req.turnId = parsed
             }
             req.schedule = queryValue("schedule")
-            req.schedules = queryBool("schedules")
-            req.project = queryValue("project", "slug")
-            req.projects = queryBool("projects")
             req.history = queryBool("history")
             req.recall = queryValue("recall", "q", "query")
             req.resume = queryBool("resume")
-            req.memory = queryBool("memory")
-            req.newThread = queryBool("new_thread", "newThread", "new")
             req.focusComposer = queryBool("focus_composer", "focusComposer")
             req.toggle = queryBool("toggle")
             req.dropCap = queryBool("drop_cap", "dropCap")
@@ -391,31 +364,14 @@ public struct OpenRequest: Codable, Equatable, Sendable {
                 req.recall = queryValue("q", "query", "recall")
             }
 
-        case "project", "projects":
-            if let slug = pathParts.first, !slug.isEmpty {
-                req.project = slug
-            } else if let slug = queryValue("slug", "project") {
-                req.project = slug
-            } else {
-                req.projects = true
-            }
-
-        case "schedule", "schedules":
+        case "schedule":
             if let target = pathParts.first, !target.isEmpty {
                 req.schedule = target
             } else if let target = queryValue("name", "target", "schedule") {
                 req.schedule = target
             } else {
-                req.schedules = true
+                req.history = true
             }
-
-        case "memory":
-            req.memory = true
-
-        case "new":
-            req.newThread = true
-            req.focusComposer = true
-            req.project = queryValue("project", "slug")
 
         case "resume":
             req.resume = true
@@ -640,18 +596,14 @@ public enum ViewerCLIArgs {
 
     Options:
       --turn-id <ID>        Open the conversation for turn ID
-      --schedule <NAME>     Open Schedule Inspector for a schedule ID or name
-      --schedules           Open the Schedules overview
-      --project <SLUG>      Open the Project Detail view for a project slug
-      --projects            Open the Projects overview
-      --history             Open the Conversations sidebar
-      --recall <QUERY>      Open Conversations pre-filtered with a search query
-      --resume              Reopen the last viewed conversation or schedule at saved scroll
-      --memory              Open the Memory editor
-      --new                 Start a new conversation
-      --focus-composer      Focus the bottom prompt composer on open
+      --schedule <NAME>     Open the conversation of the last run of a schedule
+      --history             Open all conversations
+      --recall <QUERY>      Open the conversations with these words in them
+      --resume              Go on reading where you were last
+      --focus-composer      Focus the composer on open
       --toggle              Toggle window visibility (scratchpad mode)
       --drop-cap            Enable editorial drop caps
+      --switcher            Show the floating list of conversations, or put it away
       --ask                 Show the floating prompt, for a new conversation
         --attach <PATH>       with a file, more than once for several
         --reply-to <ID>       to go on with the conversation of a turn
@@ -727,15 +679,6 @@ public enum ViewerCLIArgs {
                     case .failure(let err): return .failure(err)
                     case .success(let val): req.schedule = val
                     }
-                case "--schedules":
-                    req.schedules = true
-                case "--project":
-                    switch consumeValue(flag: flag, inlineValue: inlineValue) {
-                    case .failure(let err): return .failure(err)
-                    case .success(let val): req.project = val
-                    }
-                case "--projects":
-                    req.projects = true
                 case "--history":
                     req.history = true
                 case "--recall":
@@ -747,10 +690,6 @@ public enum ViewerCLIArgs {
                     }
                 case "--resume":
                     req.resume = true
-                case "--memory":
-                    req.memory = true
-                case "--new":
-                    req.newThread = true
                 case "--focus-composer":
                     req.focusComposer = true
                 case "--toggle":
@@ -761,6 +700,8 @@ public enum ViewerCLIArgs {
                     req.background = true
                 case "--ask":
                     req.ask = true
+                case "--switcher":
+                    req.switcher = true
                 case "--steer":
                     ask.steer = true
                 case "--attach", "--reply-to", "--placeholder", "--default", "--hint":

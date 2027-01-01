@@ -9,7 +9,6 @@ pub mod cover;
 pub mod nodes;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -17,12 +16,13 @@ use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
 use hey_computer::protocol::WidgetSpec;
-use hey_computer::viewer_core::palette::{load_wallpaper_palette, resolved_material_roles};
+use hey_computer::viewer_core::palette::load_wallpaper_palette;
 use hey_computer::widget::tree::{
     Action, Card, CardState, Cover, Icon, Node, Scene, Token, Tone, Values,
 };
 
 use super::state::CardRuntimeState;
+use super::theme::{DesktopTheme, app_roles};
 
 pub type HostActionCallback = Rc<dyn Fn(u64, String, String, String, bool, Values)>;
 pub type DaySelectedCallback = Rc<dyn Fn(Option<(String, String)>)>;
@@ -87,9 +87,7 @@ pub(crate) struct ChartPalette {
 impl ChartPalette {
     pub fn resolve(dark: bool) -> Self {
         let wp = load_wallpaper_palette();
-        let roles: HashMap<&'static str, String> = resolved_material_roles(wp.as_ref(), dark)
-            .into_iter()
-            .collect();
+        let roles = app_roles(DesktopTheme::load().as_ref(), wp.as_ref(), dark);
         let get = |key: &str, fallback: &str| {
             roles
                 .get(key)
@@ -98,62 +96,32 @@ impl ChartPalette {
                 .unwrap_or_else(|| parse_hex_rgb_f64(fallback).unwrap_or((0.5, 0.5, 0.5)))
         };
         Self {
-            primary: get(
-                "--md-sys-color-primary",
-                if dark { "#9CCE99" } else { "#66800B" },
-            ),
-            on_primary: get(
-                "--md-sys-color-on-primary",
-                if dark { "#100F0F" } else { "#FFFCF0" },
-            ),
+            primary: get("primary", if dark { "#9CCE99" } else { "#66800B" }),
+            on_primary: get("on-primary", if dark { "#100F0F" } else { "#FFFCF0" }),
             primary_container: get(
-                "--md-sys-color-primary-container",
+                "primary-container",
                 if dark { "#2B3A26" } else { "#E4EBD0" },
             ),
             on_primary_container: get(
-                "--md-sys-color-on-primary-container",
+                "on-primary-container",
                 if dark { "#E6F4E2" } else { "#1F2B04" },
             ),
-            secondary: get(
-                "--md-sys-color-secondary",
-                if dark { "#D0A215" } else { "#AD8301" },
-            ),
+            secondary: get("secondary", if dark { "#D0A215" } else { "#AD8301" }),
             secondary_container: get(
-                "--md-sys-color-secondary-container",
+                "secondary-container",
                 if dark { "#3F3D36" } else { "#E6DFC5" },
             ),
-            surface: get(
-                "--md-sys-color-surface",
-                if dark { "#100F0F" } else { "#F2F0E5" },
-            ),
-            on_surface: get(
-                "--md-sys-color-on-surface",
-                if dark { "#CECDC3" } else { "#100F0F" },
-            ),
+            surface: get("surface", if dark { "#100F0F" } else { "#F2F0E5" }),
+            on_surface: get("on-surface", if dark { "#CECDC3" } else { "#100F0F" }),
             on_surface_variant: get(
-                "--md-sys-color-on-surface-variant",
+                "on-surface-variant",
                 if dark { "#878580" } else { "#575653" },
             ),
-            outline: get(
-                "--md-sys-color-outline",
-                if dark { "#6F6E69" } else { "#878580" },
-            ),
-            error: get(
-                "--md-sys-color-error",
-                if dark { "#D14D41" } else { "#AF3029" },
-            ),
-            on_error: get(
-                "--md-sys-color-on-error",
-                if dark { "#100F0F" } else { "#FFFCF0" },
-            ),
-            success: get(
-                "--md-sys-color-success",
-                if dark { "#879A39" } else { "#66800B" },
-            ),
-            on_success: get(
-                "--md-sys-color-on-success",
-                if dark { "#100F0F" } else { "#FFFCF0" },
-            ),
+            outline: get("outline", if dark { "#6F6E69" } else { "#878580" }),
+            error: get("error", if dark { "#D14D41" } else { "#AF3029" }),
+            on_error: get("on-error", if dark { "#100F0F" } else { "#FFFCF0" }),
+            success: get("success", if dark { "#879A39" } else { "#66800B" }),
+            on_success: get("on-success", if dark { "#100F0F" } else { "#FFFCF0" }),
             dark,
         }
     }
@@ -427,7 +395,18 @@ pub fn build_card(ctx: CardRenderCtx<'_>) -> gtk4::Widget {
             .wrap_mode(pango::WrapMode::WordChar)
             .selectable(true)
             .build();
-        head.append(&title_lbl);
+        title_lbl.set_hexpand(true);
+        let line = gtk4::Box::builder().spacing(12).build();
+        line.append(&title_lbl);
+        head.append(&line);
+        // How many are on belongs to the title, not below it
+        let counted = match env.card.children.first() {
+            Some(count @ Node::Count { .. }) => {
+                line.append(&nodes::build_node(&env, count));
+                1
+            }
+            _ => 0,
+        };
         if let Some(sub) = env.card.subtitle.as_deref().filter(|s| !s.is_empty()) {
             let sub_lbl = gtk4::Label::builder()
                 .label(sub)
@@ -440,19 +419,17 @@ pub fn build_card(ctx: CardRenderCtx<'_>) -> gtk4::Widget {
             head.append(&sub_lbl);
         }
         root.append(&head);
-        0
+        counted
     };
 
     let body_children = &env.card.children[body_start..];
     if !body_children.is_empty() || card_note.is_some() {
         let body = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
-            .spacing(10)
+            .spacing(16)
             .css_classes(["hc-card-body"])
             .build();
-        for child in body_children {
-            body.append(&nodes::build_node(&env, child));
-        }
+        nodes::append_nodes(&env, &body, body_children);
         if let Some((msg, is_error)) = card_note {
             let banner = gtk4::Label::builder()
                 .label(&msg)
@@ -542,7 +519,7 @@ pub fn icon_glyph(icon: Icon) -> &'static str {
         Icon::Chat => "\u{f0b79}",     // nf-md-chat
         Icon::Mail => "\u{f01ee}",     // nf-md-email
         Icon::Video => "\u{f0567}",    // nf-md-video
-        Icon::Train => "\u{f0518}",    // nf-md-train
+        Icon::Train => "\u{f052c}",    // nf-md-train
         Icon::Bus => "\u{f00e7}",      // nf-md-bus
         Icon::Task => "\u{f0134}",     // nf-md-checkbox_marked_circle_outline
         Icon::Check => "\u{2713}",     // ✓
@@ -678,6 +655,8 @@ pub(crate) fn make_icon_label(icon: Icon, tone: Tone, size_px: f32) -> gtk4::Lab
         .label(glyph)
         .valign(gtk4::Align::Center)
         .halign(gtk4::Align::Center)
+        // The glyphs are wider than the font says
+        .width_request((size_px * 1.2).ceil() as i32)
         .build();
     let attrs = pango::AttrList::new();
     insert_pango_attr(

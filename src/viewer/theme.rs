@@ -1,15 +1,19 @@
 //! Material Design 3 Expressive GTK4 theme engine for `hey-computer-viewer`.
 //!
-//! Translates [`hey_computer::viewer_core::palette::resolved_material_roles`]
-//! (dynamic `~/.theme/palette.json` OKLCH tonal roles + Flexoki warm paper / dark
-//! ink reading surface) into live GTK4 CSS matching Marius's `marius-wayland-shell`
-//! / Waybar / swaync desktop setup and the `hey-computer` Android app.
+//! The app has the colors of the desktop ([`DesktopTheme`]) and its font, so that
+//! it looks like the shell around it. Answers, rendered by
+//! `markdown-reformed-gtk4`, have the warm paper and the ink of
+//! [`hey_computer::viewer_core::palette`], which is also what the app falls back
+//! to without a theme of the desktop.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use gtk4::gdk;
 use hey_computer::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
 use markdown_reformed_gtk4::Palette as MarkdownPalette;
+
+use super::nav::SwitcherColors;
 
 /// Build a [`MarkdownPalette`] matching the active mode and wallpaper palette.
 pub fn markdown_palette(palette: Option<&WallpaperPalette>, dark: bool) -> MarkdownPalette {
@@ -58,71 +62,110 @@ pub fn markdown_palette(palette: Option<&WallpaperPalette>, dark: bool) -> Markd
     }
 }
 
-/// Build the complete Material Design 3 Expressive GTK4 stylesheet for the viewer.
-pub fn build_css(palette: Option<&WallpaperPalette>, dark: bool, glass: bool) -> String {
-    let roles = resolved_material_roles(palette, dark);
-    let role_map: HashMap<&'static str, &str> =
-        roles.iter().map(|(k, v)| (*k, v.as_str())).collect();
+/// The colors of the desktop, by their role and without a prefix.
+type Roles = HashMap<String, String>;
 
-    let paper = if dark { "#100F0F" } else { "#F2F0E5" };
-    let paper_card = if dark { "#1C1B1A" } else { "#FFFCF0" };
-    let window_bg = if glass {
-        if dark {
-            "rgba(16, 15, 15, 0.86)"
-        } else {
-            "rgba(242, 240, 229, 0.88)"
+/// `~/.theme/theme.json`: the colors that the shell and every app of the desktop
+/// take. The app takes them too, while answers keep the paper and the ink of
+/// `palette.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DesktopTheme {
+    #[serde(default)]
+    light: Roles,
+    #[serde(default)]
+    dark: Roles,
+}
+
+impl DesktopTheme {
+    /// `None` if it is no theme. What is no color is left out, as it would go
+    /// into the style sheet.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut theme: Self = serde_json::from_str(raw).ok()?;
+        for roles in [&mut theme.light, &mut theme.dark] {
+            roles.retain(|role, color| {
+                role.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    && color.strip_prefix('#').is_some_and(|hex| {
+                        hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())
+                    })
+            });
         }
-    } else {
-        paper
-    };
-
-    let mut css = String::with_capacity(16_384);
-    css.push_str(":root {\n");
-    for (name, hex) in &roles {
-        let short = name.strip_prefix("--md-sys-color-").unwrap_or(name);
-        let _ = writeln!(css, "  --{short}: {hex};");
-        let _ = writeln!(css, "  {name}: {hex};");
+        let known = |roles: &Roles| roles.contains_key("surface") && roles.contains_key("primary");
+        (known(&theme.light) && known(&theme.dark)).then_some(theme)
     }
-    let _ = writeln!(css, "  --paper: {paper};");
-    let _ = writeln!(css, "  --paper-card: {paper_card};");
-    let _ = writeln!(css, "  --window-bg: {window_bg};");
-    // Feed `markdown-reformed-gtk4` tokens directly from our M3 roles.
-    let on_surface = role_map
-        .get("--md-sys-color-on-surface")
-        .copied()
-        .unwrap_or("#100F0F");
-    let on_surface_v = role_map
-        .get("--md-sys-color-on-surface-variant")
-        .copied()
-        .unwrap_or("#575653");
-    let primary = role_map
-        .get("--md-sys-color-primary")
-        .copied()
-        .unwrap_or("#66800B");
-    let on_primary = role_map
-        .get("--md-sys-color-on-primary")
-        .copied()
-        .unwrap_or("#FFFCF0");
-    let error = role_map
-        .get("--md-sys-color-error")
-        .copied()
-        .unwrap_or("#AF3029");
-    let surf_high = role_map
-        .get("--md-sys-color-surface-container-high")
-        .copied()
-        .unwrap_or("#E6E4D9");
-    let outline = role_map
-        .get("--md-sys-color-outline-variant")
-        .copied()
-        .unwrap_or("#DAD8CE");
-    let _ = writeln!(css, "  --md-on-surface: {on_surface};");
-    let _ = writeln!(css, "  --md-on-surface-variant: {on_surface_v};");
-    let _ = writeln!(css, "  --md-primary: {primary};");
-    let _ = writeln!(css, "  --md-on-primary: {on_primary};");
-    let _ = writeln!(css, "  --md-error: {error};");
-    let _ = writeln!(css, "  --md-card: {paper_card};");
-    let _ = writeln!(css, "  --md-surface-high: {surf_high};");
-    let _ = writeln!(css, "  --md-outline: {outline};");
+
+    pub fn load() -> Option<Self> {
+        let path = dirs::home_dir()?.join(".theme/theme.json");
+        Self::parse(&std::fs::read_to_string(path).ok()?)
+    }
+}
+
+/// The colors of the app: those of the desktop, and what it does not name from
+/// the wallpaper.
+pub fn app_roles(
+    desktop: Option<&DesktopTheme>,
+    palette: Option<&WallpaperPalette>,
+    dark: bool,
+) -> Roles {
+    let mut roles: Roles = resolved_material_roles(palette, dark)
+        .into_iter()
+        .map(|(name, color)| {
+            let short = name.strip_prefix("--md-sys-color-").unwrap_or(name);
+            (short.to_string(), color)
+        })
+        .collect();
+    if let Some(desktop) = desktop {
+        let own = if dark { &desktop.dark } else { &desktop.light };
+        roles.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    roles
+}
+
+/// The colors that the switcher mixes itself on its way.
+pub fn switcher_colors(roles: &Roles) -> SwitcherColors {
+    let role = |name: &str| {
+        roles
+            .get(name)
+            .and_then(|hex| gdk::RGBA::parse(hex.as_str()).ok())
+            .unwrap_or(gdk::RGBA::BLACK)
+    };
+    SwitcherColors {
+        pill: role("surface-container-high"),
+        field: role("primary-container"),
+        panel: role("surface-container-low"),
+    }
+}
+
+/// The whole style sheet: the app in the colors of the desktop, answers in those
+/// of the wallpaper.
+pub fn build_css(app: &Roles, palette: Option<&WallpaperPalette>, dark: bool) -> String {
+    let mut css = String::with_capacity(32_768);
+    css.push_str(":root {\n");
+    let mut app: Vec<_> = app.iter().collect();
+    app.sort();
+    for (name, color) in app {
+        let _ = writeln!(css, "  --{name}: {color};");
+    }
+    // What waits for the reader, in every place that says so
+    css.push_str("  --needs-you: var(--primary-container);\n");
+    css.push_str("  --on-needs-you: var(--on-primary-container);\n");
+
+    let paper: HashMap<&'static str, String> =
+        resolved_material_roles(palette, dark).into_iter().collect();
+    for (token, role) in [
+        ("on-surface", "on-surface"),
+        ("on-surface-variant", "on-surface-variant"),
+        ("primary", "primary"),
+        ("on-primary", "on-primary"),
+        ("error", "error"),
+        ("surface-high", "surface-container-high"),
+        ("outline", "outline-variant"),
+    ] {
+        if let Some(color) = paper.get(format!("--md-sys-color-{role}").as_str()) {
+            let _ = writeln!(css, "  --md-{token}: {color};");
+        }
+    }
+    let card = if dark { "#1C1B1A" } else { "#FFFCF0" };
+    let _ = writeln!(css, "  --md-card: {card};");
     css.push_str("}\n\n");
 
     css.push_str(VIEWER_M3E_CSS);
@@ -133,36 +176,192 @@ pub fn build_css(palette: Option<&WallpaperPalette>, dark: bool, glass: bool) ->
 
 const VIEWER_M3E_CSS: &str = r#"
 window.hc-window {
-  background: var(--window-bg);
+  background: var(--surface);
   color: var(--on-surface);
-  font-family: "Roboto", "Inter", "Cantarell", sans-serif;
-}
-window.hc-glass {
-  background: none;
-}
-.hc-root {
-  background: var(--window-bg);
-  color: var(--on-surface);
+  /* The font of the desktop: a name such as "sans-serif" may be anything */
+  font-family: initial;
 }
 
-/* ---- Expressive Floating Topbar ---- */
-.hc-topbar-wrap {
-  padding: 12px 18px 8px 18px;
+/* ---- The pill, the tools and the lists ---- */
+.hc-title-pill, .hc-round, .hc-row, .hc-button, .hc-answer, .hc-menu-row {
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  text-shadow: none;
 }
-.hc-topbar {
-  background: var(--surface-container);
-  border: 1px solid var(--outline-variant);
-  border-radius: 28px;
-  padding: 6px 12px 6px 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.10);
-}
-.hc-topbar-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 20px;
-  font-weight: 500;
+.hc-title-pill {
+  min-height: 48px;
+  padding: 0 10px 0 20px;
+  border-radius: 24px;
+  background: var(--surface-container-high);
   color: var(--on-surface);
-  margin-left: 6px;
+  transition: background-color 150ms linear;
 }
+.hc-title-pill:hover { background: var(--surface-container-highest); }
+.hc-ghost { padding: 0 10px 0 20px; min-height: 48px; color: var(--on-surface); }
+.hc-pill-content sign { opacity: 0.7; margin-left: -4px; }
+.hc-pill-title { font-size: 15px; font-weight: 600; margin-right: 10px; }
+.hc-count {
+  min-width: 10px;
+  min-height: 24px;
+  padding: 0 7px;
+  margin-left: -4px;
+  border-radius: 12px;
+  background: var(--needs-you);
+  color: var(--on-needs-you);
+  font-size: 13px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+.hc-round {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: 20px;
+  background: var(--surface);
+  color: var(--on-surface-variant);
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-round:hover { background: var(--surface-container-high); color: var(--on-surface); }
+.hc-round:active { border-radius: 12px; }
+.hc-round.hc-on { background: var(--secondary-container); color: var(--on-secondary-container); }
+.hc-menu > contents {
+  padding: 8px;
+  border-radius: 20px;
+  border: none;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
+  font-family: initial;
+}
+.hc-menu-row {
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--on-surface);
+  font-size: 14px;
+  font-weight: 500;
+}
+.hc-menu-row:hover { background: var(--surface-container-highest); }
+.hc-key {
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: var(--surface-container-highest);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+}
+.hc-switcher-field { padding: 0 28px 0 24px; color: var(--on-primary-container); }
+.hc-switcher-field text { font-size: 20px; font-weight: 600; caret-color: var(--primary); }
+.hc-switcher-field text > placeholder { color: alpha(var(--on-primary-container), 0.7); }
+.hc-switcher-panel { padding: 12px; color: var(--on-surface); }
+/* As round as the rows, or it cuts the outline of the first one */
+.hc-switcher-rows { border-radius: 20px; }
+.hc-search-field {
+  min-height: 56px;
+  padding: 0 24px 0 20px;
+  margin-bottom: 12px;
+  border-radius: 28px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+}
+.hc-search-field sign { opacity: 0.7; }
+.hc-search-field text { font-size: 16px; font-weight: 500; caret-color: var(--primary); }
+.hc-search-field text > placeholder { color: var(--on-surface-variant); }
+.hc-list-page { padding: 88px 24px 40px 24px; }
+.hc-list-head {
+  min-height: 40px;
+  margin-top: 8px;
+  padding: 0 20px;
+  color: var(--on-surface-variant);
+  font-size: 14px;
+  font-weight: 600;
+}
+.hc-list-problem { margin: 4px 20px 12px 20px; color: var(--error); font-size: 14px; font-weight: 600; }
+.hc-list-empty { padding: 48px 20px; color: var(--on-surface-variant); }
+.hc-button {
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 20px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-button:hover { background: var(--surface-container-highest); }
+.hc-button:active { border-radius: 12px; }
+.hc-row {
+  min-height: 64px;
+  padding: 0 20px;
+  border-radius: 6px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  transition: background-color 150ms linear, border-radius 200ms, box-shadow 120ms linear;
+}
+.hc-row:hover { background: var(--surface-container-highest); }
+.hc-row:active { border-radius: 20px; }
+.hc-row.hc-row-first { border-top-left-radius: 20px; border-top-right-radius: 20px; }
+.hc-row.hc-row-last { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
+.hc-row.hc-row-selected { border-radius: 20px; box-shadow: inset 0 0 0 2px var(--primary); }
+/* Of a question the outline, as its color says more */
+.hc-row.hc-row-asks.hc-row-selected { box-shadow: inset 0 0 0 2px var(--on-needs-you); }
+/* The switcher is there to choose, so the choice is as plain as it can be */
+.hc-switcher-rows .hc-row.hc-row-selected:not(.hc-row-asks) {
+  background: var(--primary);
+  color: var(--on-primary);
+  box-shadow: none;
+}
+.hc-switcher-rows .hc-row.hc-row-selected:not(.hc-row-asks) .hc-row-line,
+.hc-switcher-rows .hc-row.hc-row-selected:not(.hc-row-asks) .hc-row-time { color: var(--on-primary); }
+.hc-switcher-rows .hc-row.hc-row-selected .hc-mark-running { color: var(--on-primary); }
+.hc-switcher-rows .hc-row.hc-row-selected .hc-mark-queued,
+.hc-switcher-rows .hc-row.hc-row-selected .hc-unseen-dot { background: var(--on-primary); }
+.hc-row-title { font-size: 15px; font-weight: 600; }
+.hc-row-unseen .hc-row-title { font-weight: 800; }
+.hc-row-line { font-size: 13px; font-weight: 400; color: var(--on-surface-variant); }
+.hc-row-time {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--on-surface-variant);
+  font-feature-settings: "tnum";
+}
+.hc-row.hc-row-asks {
+  padding: 14px 20px 18px 20px;
+  background: var(--needs-you);
+  color: var(--on-needs-you);
+}
+.hc-row.hc-row-asks .hc-row-line, .hc-row.hc-row-asks .hc-row-time { color: var(--on-needs-you); opacity: 0.8; }
+.hc-row-question { font-family: "Reforma 1969", "Reforma 2018", Georgia, serif; font-size: 21px; font-weight: 700; line-height: 1; margin-top: 12px; }
+.hc-row-answers { margin-top: 14px; }
+.hc-row-answers:disabled { opacity: 0.5; }
+.hc-answer {
+  min-height: 40px;
+  min-width: 72px;
+  padding: 0 20px;
+  border-radius: 20px;
+  background: alpha(var(--on-needs-you), 0.12);
+  color: var(--on-needs-you);
+  font-size: 14px;
+  font-weight: 600;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-answer:hover { background: alpha(var(--on-needs-you), 0.2); }
+.hc-answer:active, .hc-answer.hc-chosen { border-radius: 12px; }
+.hc-answer.hc-yes { background: var(--on-needs-you); color: var(--needs-you); }
+.hc-answer.hc-chosen { outline: 2px solid var(--on-needs-you); outline-offset: 2px; }
+.hc-unseen-dot { min-width: 10px; min-height: 10px; border-radius: 5px; background: var(--primary); }
+.hc-mark-question { color: var(--on-needs-you); }
+.hc-mark-question .hc-mark-sign { color: var(--needs-you); font-size: 17px; font-weight: 800; }
+.hc-mark-running { color: var(--primary); }
+.hc-mark-failed { color: var(--error); }
+.hc-mark-failed .hc-mark-sign { color: var(--on-error); font-size: 13px; font-weight: 800; }
+.hc-mark-queued { min-width: 10px; min-height: 10px; border-radius: 5px; background: var(--outline); }
+.hc-row-failed { color: var(--error); }
+.hc-row-failed > label:first-child { font-weight: 800; }
+
+/* ---- Small buttons ---- */
 .hc-pill-btn {
   border-radius: 999px;
   padding: 6px 14px;
@@ -200,425 +399,276 @@ window.hc-glass {
   color: var(--on-success-container);
   font-weight: 600;
 }
-.hc-id-chip {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 3px 10px;
-  min-height: 24px;
-  border-radius: 999px;
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-  border: none;
-  box-shadow: none;
-}
-.hc-id-chip:hover {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-keycap {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 7px;
-  background: alpha(var(--on-surface), 0.08);
-  color: var(--on-surface-variant);
-}
-
-/* ---- Main Reading Column ---- */
-.hc-column {
-  padding: 12px 28px 28px 28px;
-}
-.hc-empty-state {
-  padding: 72px 24px;
-}
-.hc-empty-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 44px;
-  font-weight: 400;
-  letter-spacing: -0.015em;
-  color: var(--on-surface);
-  margin-bottom: 10px;
-}
-.hc-empty-sub {
-  font-size: 15px;
-  color: var(--on-surface-variant);
-}
-
-/* ---- Turn Cards ---- */
-.hc-turn-card {
-  margin-bottom: 24px;
-}
-.hc-turn-meta {
-  margin-bottom: 8px;
-}
+/* ---- A conversation ---- */
+/* 36 pixels from line to line. The factor is of the font's own height, which is tall */
+.hc-column .md-p { line-height: 1.33; }
+.hc-column .md-p-callout { line-height: 1.28; }
+.hc-column { padding: 92px 24px 56px 24px; }
+.hc-turn-card { margin-bottom: 36px; }
 .hc-meta-text {
-  font-size: 12px;
-  font-weight: 500;
-  font-feature-settings: "tnum", "lnum";
+  font-size: 13px;
+  font-weight: 400;
+  font-feature-settings: "tnum";
   color: var(--on-surface-variant);
 }
-.hc-turn-prompt {
-  padding: 14px 20px;
+.hc-bubble {
+  padding: 11px 18px;
+  margin: 0 0 20px 80px;
+  border-radius: 22px 22px 6px 22px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  font-size: 16px;
+  line-height: 1.2;
+}
+.hc-waiting { margin-bottom: 16px; }
+.hc-bubble.hc-waits {
+  padding: 11px 18px 11px 14px;
+  margin-bottom: 6px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--outline-variant);
+  color: var(--on-surface-variant);
+}
+.hc-bubble.hc-waits > sign { margin: 1px 8px 0 0; }
+.hc-small-button {
+  min-height: 34px;
+  min-width: 0;
+  padding: 0 14px;
+  border: none;
+  border-radius: 17px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 600;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-small-button:hover { background: alpha(var(--on-surface), 0.08); }
+.hc-small-button:active { border-radius: 10px; }
+.hc-small-button.hc-tonal { background: var(--secondary-container); color: var(--on-secondary-container); }
+.hc-small-button.hc-tonal:hover { background: color-mix(in srgb, var(--secondary-container) 90%, var(--on-secondary-container)); }
+.hc-turn-info {
+  margin: 0 4px 12px 4px;
+  font-size: 13px;
+  font-feature-settings: "tnum";
+  color: var(--on-surface-variant);
+}
+.hc-steps { margin-bottom: 14px; }
+.hc-steps-pill {
+  min-height: 32px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 16px;
+  background: var(--surface-container-high);
+  color: var(--on-surface-variant);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-steps-pill:hover { background: var(--surface-container-highest); }
+.hc-steps-pill:active { border-radius: 10px; }
+.hc-steps-clock { font-feature-settings: "tnum"; }
+.hc-steps-arrow { margin-right: -4px; transition: transform 200ms; }
+.hc-open .hc-steps-arrow { transform: rotate(180deg); }
+.hc-steps-list { padding: 12px 14px 4px 14px; font-size: 14px; color: var(--on-surface-variant); }
+.hc-answered {
+  min-height: 48px;
   margin-bottom: 14px;
-  border-radius: 22px;
-  background: var(--surface-container-low);
-  border: 1px solid var(--outline-variant);
+  padding: 0 20px 0 12px;
+  border-radius: 24px;
+  background: var(--surface-container-high);
   color: var(--on-surface);
   font-size: 15px;
-  line-height: 1.5;
-}
-.hc-turn-info-strip {
-  padding: 10px 14px;
-  margin-bottom: 12px;
-  border-radius: 16px;
-  background: var(--surface-container);
-  border: 1px solid var(--outline-variant);
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11.5px;
-  color: var(--on-surface-variant);
-}
-.hc-activity-log {
-  margin-bottom: 14px;
-  padding: 10px 16px;
-  border-radius: 18px;
-  background: var(--surface-container-low);
-  border: 1px solid var(--outline-variant);
-}
-.hc-activity-head {
-  font-size: 12.5px;
   font-weight: 600;
-  color: var(--on-surface-variant);
 }
-.hc-activity-item {
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-  padding: 2px 0;
+.hc-answered-tick {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 14px;
+  background: var(--primary);
+  color: var(--on-primary);
 }
 .hc-question-card {
   margin-bottom: 16px;
-  padding: 16px 20px;
-  border-radius: 24px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  border: 1px solid alpha(var(--primary), 0.35);
+  padding: 24px;
+  border-radius: 40px;
+  background: var(--needs-you);
+  color: var(--on-needs-you);
 }
-.hc-question-kicker {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--on-primary-container);
-  opacity: 0.8;
-}
+.hc-question-label { margin: 0 4px 8px 4px; font-size: 13px; font-weight: 600; opacity: 0.8; }
 .hc-question-text {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 22px;
-  font-weight: 500;
-  color: var(--on-primary-container);
-  margin-top: 4px;
+  margin: 0 4px;
+  font-family: "Reforma 1969", "Reforma 2018", Georgia, serif;
+  font-size: 25px;
+  font-weight: 700;
+  line-height: 1;
 }
+.hc-question-answers { margin-top: 20px; }
+.hc-answer.hc-answer-wide { min-height: 56px; border-radius: 28px; font-size: 16px; }
+.hc-answer.hc-answer-wide:active { border-radius: 16px; }
+.hc-answer-key {
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: alpha(currentColor, 0.16);
+  font-size: 12px;
+  font-weight: 500;
+}
+.hc-turn-foot { margin: 6px 0 0 4px; }
+.hc-turn-foot .hc-round { background: transparent; }
+.hc-turn-foot .hc-round:hover { background: var(--surface-container-high); }
 .hc-status-banner {
-  margin-top: 12px;
-  padding: 12px 16px;
-  border-radius: 16px;
-  background: var(--surface-container);
-  border: 1px solid var(--outline-variant);
-  font-size: 13.5px;
+  margin-top: 8px;
+  padding: 14px 20px;
+  border-radius: 20px;
+  background: var(--surface-container-high);
   color: var(--on-surface);
 }
-.hc-status-banner.hc-error {
-  background: var(--error-container);
-  color: var(--on-error-container);
-  border-color: alpha(var(--error), 0.35);
-}
-.hc-queued-box {
-  margin-top: 12px;
-  padding: 10px 16px;
-  border-radius: 16px;
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-}
-.hc-stream-dot {
-  color: var(--primary);
-  font-size: 14px;
-}
-.hc-project-banner {
-  padding: 10px 16px;
-  margin-bottom: 14px;
-  border-radius: 20px;
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-}
+.hc-status-banner.hc-error { background: var(--error-container); color: var(--on-error-container); }
+.hc-banner-title { font-size: 15px; font-weight: 600; }
+.hc-banner-detail { font-size: 14px; }
+
+/* What scrolls out goes below the pill and the composer, and ends softly */
+.hc-fade-top { min-height: 96px; background: linear-gradient(to bottom, var(--surface) 30%, alpha(var(--surface), 0)); }
+.hc-fade-bottom { min-height: 40px; background: linear-gradient(to top, var(--surface), alpha(var(--surface), 0)); }
+
 .hc-remarkable-btn {
-  padding: 3px 10px;
+  padding: 3px 12px;
   min-height: 24px;
   border-radius: 999px;
-  background: var(--surface-container-high);
-  color: var(--primary);
-  border: 1px solid alpha(var(--primary), 0.3);
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  border: none;
+  font-family: initial;
+  font-size: 13px;
   font-weight: 600;
   box-shadow: none;
 }
-.hc-remarkable-btn:hover {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-remarkable-btn.hc-sent {
-  background: var(--success-container);
-  color: var(--on-success-container);
-  border-color: transparent;
-}
-.hc-remarkable-btn.hc-err {
-  background: var(--error-container);
-  color: var(--on-error-container);
-  border-color: transparent;
-}
+.hc-remarkable-btn:hover { background: color-mix(in srgb, var(--secondary-container) 90%, var(--on-secondary-container)); }
+.hc-remarkable-btn.hc-sent { background: var(--success-container); color: var(--on-success-container); }
+.hc-remarkable-btn.hc-err { background: var(--error-container); color: var(--on-error-container); }
 
-/* ---- Material 3 Expressive Widget Cards (always opaque for WCAG contrast) ---- */
+/* ---- Cards ----
+   A card has no box around it. Its rows are blocks of one tone, and one thing in
+   it is large */
 .hc-card {
-  margin: 16px 0;
-  border-radius: 24px;
-  background: var(--surface-container-low);
+  margin: 20px 0;
   color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+  font-family: initial;
+  font-size: 15px;
 }
-.hc-card.hc-card-done {
-  opacity: 0.92;
-}
-.hc-card-head {
-  padding: 18px 20px 10px 20px;
-}
-.hc-card-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 24px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.hc-card-subtitle {
-  font-size: 13px;
-  color: var(--on-surface-variant);
-  margin-top: 2px;
-}
-.hc-card-body {
-  padding: 10px 20px 18px 20px;
-}
-.hc-card-section-title {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--on-surface-variant);
-  margin-top: 10px;
-  margin-bottom: 6px;
-}
+/* They go as far as the blocks above them */
+.hc-card flowboxchild { padding: 0; }
+.hc-card.hc-card-done { opacity: 0.85; }
+.hc-card-head { padding: 0 4px; }
+.hc-card-body { margin-top: 20px; }
+.hc-card-title { font-size: 22px; font-weight: 600; color: var(--on-surface); }
+.hc-card-subtitle { font-size: 14px; color: var(--on-surface-variant); }
+.hc-card-section-head { padding: 0 4px; margin-top: 8px; }
+.hc-card-section-title { font-size: 15px; font-weight: 600; color: var(--on-surface); }
 .hc-card-item {
-  padding: 10px 14px;
-  border-radius: 14px;
+  padding: 14px 20px;
+  border-radius: 20px;
   background: var(--surface-container);
   color: var(--on-surface);
 }
-.hc-card-item-title {
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.hc-card-item-sub {
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-}
+.hc-card-rows > .hc-card-item { border-radius: 4px; }
+.hc-card-rows > .hc-card-item:first-child { border-top-left-radius: 20px; border-top-right-radius: 20px; }
+.hc-card-rows > .hc-card-item:last-child { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
+.hc-card-item .hc-card-item { padding: 0; background: none; border-radius: 0; }
+.hc-card-icon { min-width: 24px; color: var(--on-surface-variant); }
+.hc-card-item-title { font-size: 16px; font-weight: 400; }
+.hc-card-step .hc-card-item-title { font-weight: 600; }
+.hc-card-item-sub { font-size: 14px; color: var(--on-surface-variant); }
 .hc-card-item-meta {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 500;
   font-feature-settings: "tnum", "lnum";
   color: var(--on-surface-variant);
 }
-.hc-card-portion {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12.5px;
-  font-weight: 700;
-  font-feature-settings: "tnum", "lnum";
-  color: var(--primary);
-  min-width: 64px;
-}
-.hc-card-step-num {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12px;
-  font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-card-badge {
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-feature-settings: "tnum", "lnum";
-  background: var(--surface-container-high);
-  color: var(--on-surface-variant);
-}
-.hc-card-badge.hc-tone-accent {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-card-badge.hc-tone-good {
-  background: var(--success-container);
-  color: var(--on-success-container);
-}
-.hc-card-badge.hc-tone-warn {
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-}
-.hc-card-badge.hc-tone-bad {
-  background: var(--error-container);
-  color: var(--on-error-container);
-}
-.hc-tone-accent-fg { color: var(--primary); }
-.hc-tone-good-fg { color: var(--success); }
-.hc-tone-warn-fg { color: var(--secondary); }
-.hc-tone-bad-fg { color: var(--error); }
+.hc-card-portion { font-size: 16px; font-feature-settings: "tnum", "lnum"; min-width: 64px; }
+.hc-card-step-num { min-width: 20px; font-size: 16px; font-weight: 600; font-feature-settings: "tnum"; color: var(--primary); }
+.hc-card-more { min-height: 40px; }
+.hc-card-badge { font-size: 14px; font-weight: 600; font-feature-settings: "tnum", "lnum"; color: var(--on-surface-variant); }
+.hc-card-badge.hc-tone-accent, .hc-tone-accent-fg { color: var(--primary); }
+.hc-card-badge.hc-tone-good, .hc-tone-good-fg { color: var(--success); }
+.hc-card-badge.hc-tone-warn, .hc-tone-warn-fg { color: var(--secondary); }
+.hc-card-badge.hc-tone-bad, .hc-tone-bad-fg { color: var(--error); }
 
-.hc-card-text-lead {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 20px;
-  font-weight: 500;
-  line-height: 1.4;
-}
-.hc-card-text-body {
-  font-size: 14.5px;
-  line-height: 1.5;
-}
-.hc-card-text-note {
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-}
-.hc-card-text-quote {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-style: italic;
-  font-size: 16px;
-  padding: 8px 14px;
-  border-left: 3px solid var(--primary);
-  background: var(--surface-container);
-  border-radius: 0 12px 12px 0;
-}
+.hc-card-text-lead { font-size: 18px; font-weight: 600; }
+.hc-card-text-body { font-size: 15px; }
+.hc-card-text-note { font-size: 14px; color: var(--on-surface-variant); }
+.hc-card-text-quote { font-size: 16px; padding: 2px 0 2px 16px; border-left: 3px solid var(--primary); }
 .hc-card-code {
-  padding: 10px 14px;
-  border-radius: 14px;
-  background: var(--paper-card);
-  border: 1px solid var(--outline-variant);
+  padding: 14px 20px;
+  border-radius: 20px;
+  background: var(--surface-container);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 13px;
 }
-.hc-card-divider {
-  background: var(--outline-variant);
-  min-height: 1px;
-  margin: 8px 0;
-}
-.hc-card-cover-hero {
-  border-radius: 23px 23px 0 0;
-  background: var(--primary-container);
-  min-height: 0;
-}
-.hc-card-cover-hero.hc-cover-has-photo {
-  min-height: 196px;
-}
+.hc-card-divider { background: var(--outline-variant); min-height: 1px; margin: 4px; }
+
+.hc-card-cover-hero { border-radius: 28px; background: var(--primary-container); min-height: 0; }
+.hc-card-cover-hero.hc-cover-has-photo { min-height: 220px; }
+.hc-card-cover-hero.hc-cover-bare { border-radius: 0; background: none; }
 .hc-card-cover-scrim {
-  padding: 20px 22px 20px 22px;
+  padding: 22px 24px;
   background: linear-gradient(180deg, rgba(16, 15, 15, 0.42) 0%, rgba(16, 15, 15, 0.56) 55%, rgba(16, 15, 15, 0.78) 100%);
 }
-.hc-card-cover-plain {
-  padding: 18px 22px 18px 22px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-card-cover-plain .hc-card-text-note {
-  color: var(--on-primary-container);
-  opacity: 0.82;
-}
-.hc-card-cover-on-photo,
-.hc-card-cover-on-photo label {
+.hc-card-cover-plain { padding: 22px 24px; color: var(--on-primary-container); }
+.hc-cover-bare .hc-card-cover-plain { padding: 0 4px; color: var(--on-surface); }
+.hc-card-cover-plain .hc-card-text-note { color: inherit; opacity: 0.82; }
+.hc-card-cover-on-photo, .hc-card-cover-on-photo label {
   color: #FFFCF0;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
-.hc-card-cover-over {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  opacity: 0.85;
-}
-.hc-card-cover-figure {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 48px;
-  font-weight: 400;
-  line-height: 1.05;
-  font-feature-settings: "tnum", "lnum";
-}
-.hc-card-cover-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 24px;
-  font-weight: 500;
-}
-.hc-card-cover-figures {
-  padding: 12px 20px;
-  background: var(--surface-container);
-  border-bottom: 1px solid var(--outline-variant);
-}
-.hc-card-fig-val {
-  font-size: 16px;
-  font-weight: 700;
-  font-feature-settings: "tnum", "lnum";
-  color: var(--on-surface);
-}
-.hc-card-fig-lbl {
-  font-size: 11px;
-  color: var(--on-surface-variant);
-}
-.hc-card-stepper {
-  padding: 6px 10px;
-  border-radius: 999px;
-  background: var(--surface-container-high);
-}
-.hc-card-stepper-btn {
-  min-width: 30px;
-  min-height: 30px;
-  padding: 0;
-  border-radius: 999px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-weight: 700;
-  border: none;
-  box-shadow: none;
-}
-.hc-card-choice-btn {
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: var(--surface-container-high);
-  color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
-  font-size: 12.5px;
-  box-shadow: none;
-}
-.hc-card-choice-btn.hc-chosen {
-  background: var(--primary);
-  color: var(--on-primary);
-  border-color: var(--primary);
+.hc-card-cover-over { font-size: 15px; font-weight: 600; }
+.hc-card-cover-figure, .hc-card-cover-name { font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif; }
+.hc-card-cover-figure { font-size: 80px; font-weight: 400; line-height: 0.8; font-feature-settings: "tnum", "lnum"; }
+.hc-card-cover-name { font-size: 48px; font-weight: 700; line-height: 0.85; }
+.hc-cover-bare .hc-card-cover-name { color: var(--primary); }
+.hc-card-cover-title { font-size: 20px; font-weight: 600; }
+.hc-card-cover-figures { padding: 16px 4px 4px 4px; }
+.hc-card-fig-val { font-size: 16px; font-weight: 600; font-feature-settings: "tnum", "lnum"; }
+.hc-card-fig-lbl { font-size: 14px; color: var(--on-surface-variant); }
+
+.hc-pill-btn.hc-card-button {
+  min-height: 40px;
+  padding: 0 18px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font-size: 14px;
   font-weight: 600;
 }
+.hc-card-button:hover { background: color-mix(in srgb, var(--secondary-container) 90%, var(--on-secondary-container)); }
+.hc-pill-btn.hc-card-button:active { border-radius: 12px; }
+.hc-pill-btn.hc-card-button.hc-primary-filled { background: var(--primary); color: var(--on-primary); }
+.hc-pill-btn.hc-card-button.hc-danger { background: var(--error-container); color: var(--on-error-container); }
+.hc-pill-btn.hc-card-button.hc-success { background: var(--success-container); color: var(--on-success-container); }
+.hc-card-choice-btn, .hc-card-stepper-btn, .hc-card-stepper-value {
+  min-height: 40px;
+  min-width: 0;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  box-shadow: none;
+  font-size: 14px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-card-stepper-btn { min-width: 20px; font-size: 18px; }
+.hc-card-stepper-value { padding: 0 14px; }
+.hc-card-choice-btn:first-child, .hc-card-stepper-btn:first-child { border-top-left-radius: 20px; border-bottom-left-radius: 20px; }
+.hc-card-choice-btn:last-child, .hc-card-stepper-btn:last-child { border-top-right-radius: 20px; border-bottom-right-radius: 20px; }
+.hc-card-choice-btn.hc-chosen { border-radius: 20px; background: var(--primary); color: var(--on-primary); }
 .hc-card-avatar {
-  min-width: 26px;
-  min-height: 26px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 16px;
+  font-size: 13px;
+  font-weight: 600;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
 }
@@ -626,202 +676,128 @@ window.hc-glass {
 .hc-card-avatar.hc-ans-no { background: var(--error-container); color: var(--on-error-container); }
 .hc-card-avatar.hc-ans-maybe { background: var(--primary-container); color: var(--on-primary-container); }
 
-/* ---- Floating Composer Dock ---- */
-.hc-composer-wrap {
-  padding: 6px 18px 12px 18px;
-}
-.hc-composer-dock {
-  background: var(--surface-container-high);
-  border: 1.5px solid var(--outline-variant);
-  border-radius: 26px;
-  padding: 8px 12px;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
-}
-.hc-composer-dock .hc-pill-btn {
+/* ---- The composer ---- */
+.hc-composer-wrap { padding: 0 24px 24px 24px; }
+.hc-composer {
+  min-height: 48px;
+  padding: 16px 16px 16px 28px;
+  border-radius: 40px;
   background: var(--surface-container-highest);
   color: var(--on-surface);
-  min-height: 30px;
-  padding: 4px 12px;
 }
-.hc-composer-dock .hc-pill-btn:hover {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-composer-dock .hc-pill-btn.hc-primary-filled {
-  background: var(--primary);
-  color: var(--on-primary);
-}
-.hc-composer-dock .hc-pill-btn.hc-accent {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-composer-dock:focus-within {
-  border-color: var(--primary);
-}
-.hc-composer-input {
+.hc-composer-text { margin-right: 16px; }
+.hc-composer-input, .hc-composer-input text {
   background: transparent;
   color: var(--on-surface);
-  font-size: 15px;
+  caret-color: var(--primary);
+  font-size: 18px;
 }
-.hc-composer-input text {
-  background: transparent;
-  color: var(--on-surface);
-}
-.hc-changes-chip {
-  padding: 5px 12px;
-  margin-bottom: 8px;
-  border-radius: 14px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-/* ---- Slide-Over 4-Tab M3 Expressive Drawer ---- */
-.hc-scrim {
-  background: rgba(16, 15, 15, 0.42);
-}
-.hc-drawer {
-  background: var(--surface-container);
-  color: var(--on-surface);
-  border-right: 1px solid var(--outline-variant);
-  border-radius: 0 28px 28px 0;
-  padding: 14px;
-  box-shadow: 8px 0 32px rgba(0, 0, 0, 0.28);
-}
-.hc-drawer-tab {
-  padding: 7px 12px;
-  border-radius: 999px;
-  font-size: 12.5px;
-  font-weight: 500;
-  background: transparent;
-  color: var(--on-surface-variant);
+.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); }
+.hc-profile {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 0 14px;
+  margin: 8px 12px 8px -12px;
   border: none;
-  box-shadow: none;
-}
-.hc-drawer-tab.hc-tab-active {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-weight: 700;
-}
-.hc-drawer-search {
-  border-radius: 999px;
-  padding: 6px 14px;
-  background: var(--surface-container-highest);
-  color: var(--on-surface);
-  border: 1px solid transparent;
-}
-.hc-drawer-search:focus-within {
-  border-color: var(--primary);
-}
-.hc-drawer-group-lbl {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
+  border-radius: 16px;
+  background: alpha(var(--on-surface), 0.09);
   color: var(--on-surface-variant);
-  margin: 10px 0 4px 8px;
+  box-shadow: none;
+  font-size: 14px;
+  font-weight: 500;
+  transition: background-color 150ms linear, color 150ms linear;
 }
-.hc-drawer-row {
-  padding: 10px 14px;
-  border-radius: 10px;
-  background: var(--surface-container-low);
-  color: var(--on-surface);
-  margin-bottom: 3px;
-  transition: border-radius 140ms, background-color 140ms;
+.hc-profile:hover { color: var(--on-surface); }
+.hc-profile.hc-chosen { background: var(--secondary-container); color: var(--on-secondary-container); }
+.hc-act {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  transition: opacity 150ms linear;
 }
-.hc-drawer-row.hc-row-first { border-top-left-radius: 18px; border-top-right-radius: 18px; }
-.hc-drawer-row.hc-row-last { border-bottom-left-radius: 18px; border-bottom-right-radius: 18px; }
-.hc-drawer-row:hover { background: var(--surface-container-high); }
-.hc-drawer-row.hc-row-selected {
-  border-radius: 22px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
+.hc-act blob { color: var(--primary); transition: color 150ms linear; }
+.hc-act sign, .hc-act label { color: var(--on-primary); }
+.hc-act label { font-size: 14px; font-weight: 600; }
+.hc-act.hc-hears blob { color: var(--tertiary-container); }
+.hc-act.hc-hears sign { color: var(--on-tertiary-container); }
+.hc-act > overlay { transition: transform 200ms cubic-bezier(0.3, 1.5, 0.6, 1); }
+.hc-act:active > overlay { transform: scale(0.92); }
+.hc-act:disabled { opacity: 0.38; }
+.hc-changes-chip {
+  margin: 0 0 8px 12px;
+  border-radius: 18px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
 }
-.hc-drawer-row-title {
+.hc-changes-text, .hc-changes-clear {
+  min-height: 36px;
+  min-width: 0;
+  padding: 0 8px 0 16px;
+  border: none;
+  border-radius: 18px;
+  background: none;
+  color: inherit;
+  box-shadow: none;
   font-size: 14px;
   font-weight: 600;
 }
-.hc-drawer-row-sub {
-  font-size: 12px;
-  color: var(--on-surface-variant);
-}
+.hc-changes-clear { padding: 0 12px 0 8px; }
+.hc-changes-lines { padding: 0 16px 12px 16px; font-size: 14px; }
 
-/* ---- Schedules & Projects Overview / Detail Cards ---- */
-.hc-overview-card {
-  padding: 18px 20px;
-  margin-bottom: 12px;
-  border-radius: 22px;
-  background: var(--surface-container-low);
-  border: 1px solid var(--outline-variant);
-}
-.hc-overview-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 23px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.hc-meta-cell {
-  padding: 8px 12px;
-  border-radius: 14px;
-  background: var(--surface-container);
-}
-.hc-meta-cell-lbl {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--on-surface-variant);
-}
-.hc-meta-cell-val {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--on-surface);
+/* ---- Behind a dialog ---- */
+.hc-scrim {
+  background: rgba(16, 15, 15, 0.42);
 }
 
 /* ---- Floating Find Pill, Popovers, Modals, Snackbars ---- */
 .hc-find-pill {
-  padding: 6px 12px;
-  margin: 12px 18px;
-  border-radius: 999px;
-  background: var(--surface-container-high);
+  min-height: 40px;
+  padding: 4px 4px 4px 18px;
+  margin: 76px 24px 12px 24px;
+  border-radius: 24px;
+  background: var(--surface-container-highest);
   color: var(--on-surface);
-  border: 1.5px solid var(--primary);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.20);
+  box-shadow: 0 6px 20px alpha(black, 0.16);
 }
 .hc-find-pill entry,
 .hc-card-item entry {
-  background: var(--surface-container-lowest);
+  background: none;
   color: var(--on-surface);
   caret-color: var(--primary);
-  border-radius: 999px;
-  border: 1px solid var(--outline-variant);
-  padding: 4px 12px;
-  min-height: 30px;
+  border: none;
+  outline: none;
+  padding: 0;
+  min-height: 40px;
   box-shadow: none;
+  font-size: 16px;
 }
-.hc-find-pill entry:focus-within,
-.hc-card-item entry:focus-within {
-  border-color: var(--primary);
+.hc-find-pill .hc-round { background: transparent; margin-left: -8px; }
+.hc-find-pill .hc-round:hover { background: alpha(var(--on-surface), 0.08); }
+.hc-prev { transform: rotate(180deg); }
+.hc-card-item entry {
+  padding: 0 16px;
+  border-radius: 20px;
+  background: var(--surface-container-highest);
 }
 .hc-find-pill entry selection,
 .hc-card-item entry selection,
-.hc-drawer-search selection,
 .hc-composer-input selection,
 label selection {
   background: var(--primary-container);
   color: var(--on-primary-container);
 }
-.hc-drawer-search {
-  caret-color: var(--primary);
-  box-shadow: none;
-}
+.hc-modal-card .hc-round { background: transparent; margin: -8px -8px 0 0; }
+.hc-modal-card .hc-round:hover { background: alpha(var(--on-surface), 0.08); }
+.hc-keycap { font-size: 14px; font-weight: 600; }
 .hc-modal-card {
   padding: 20px 24px;
   border-radius: 28px;
   background: var(--surface-container-high);
   color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.24);
 }
 .hc-toast {
   padding: 10px 16px;
@@ -844,11 +820,10 @@ label selection {
   border: none;
   box-shadow: none;
 }
-.hc-memory-editor {
+.hc-plain-text {
   padding: 10px;
   border-radius: 16px;
-  background: var(--paper-card);
-  border: 1px solid var(--outline-variant);
+  background: var(--surface-container-lowest);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 12.5px;
 }
@@ -891,6 +866,16 @@ scale > trough > slider {
   border-color: var(--primary);
   box-shadow: none;
 }
+/* In a card: a thick bar with a gap around its handle */
+.hc-card scale > trough { min-height: 14px; border-radius: 7px; background: var(--secondary-container); border: none; }
+.hc-card scale > trough > highlight { min-height: 14px; border-radius: 7px; }
+.hc-card scale > trough > slider {
+  min-width: 4px;
+  min-height: 36px;
+  margin: -11px 0;
+  border-radius: 2px;
+  box-shadow: 0 0 0 5px var(--surface-container);
+}
 check, radio {
   background: transparent;
   border-color: var(--on-surface-variant);
@@ -920,7 +905,7 @@ dropdown > popover > contents {
   color: var(--on-surface);
   border: 1px solid var(--outline-variant);
   border-radius: 16px;
-  font-family: "Roboto", "Inter", "Cantarell", sans-serif;
+  font-family: initial;
   font-size: 13px;
 }
 dropdown > popover listview {
@@ -951,12 +936,11 @@ mod tests {
     #[test]
     fn build_css_populates_m3_roles_for_light_dark_and_custom_wallpaper() {
         let wp = parse_palette_json(r##"{"primary_hex":"#3b82f6"}"##).expect("palette");
-        let light = build_css(Some(&wp), false, false);
-        let dark = build_css(Some(&wp), true, true);
-        assert!(light.contains("--md-sys-color-primary: #"));
+        let light = build_css(&app_roles(None, Some(&wp), false), Some(&wp), false);
+        let dark = build_css(&app_roles(None, Some(&wp), true), Some(&wp), true);
+        assert!(light.contains("  --primary: #"));
         assert!(light.contains("--md-on-surface: #"));
         assert!(light.contains(".md-code-block"));
-        assert!(dark.contains("--window-bg: rgba(16, 15, 15, 0.86)"));
         assert!(
             !light.contains("light-dark("),
             "GTK4 CSS must resolve light-dark()"
@@ -965,6 +949,42 @@ mod tests {
             !dark.contains("light-dark("),
             "GTK4 CSS must resolve light-dark()"
         );
+    }
+
+    const DESKTOP: &str = r##"{
+        "light": {"surface": "#f0f0f0", "primary": "#112233"},
+        "dark": {"surface": "#101010", "primary": "#aabbcc", "x": "red; } * {"}
+    }"##;
+
+    #[test]
+    fn the_app_has_the_colors_of_the_desktop_and_answers_keep_theirs() {
+        let wallpaper = parse_palette_json(r##"{"primary_hex":"#3b82f6"}"##).unwrap();
+        let desktop = DesktopTheme::parse(DESKTOP).unwrap();
+        for (dark, primary) in [(false, "#112233"), (true, "#aabbcc")] {
+            let roles = app_roles(Some(&desktop), Some(&wallpaper), dark);
+            assert_eq!(roles["primary"], primary);
+            assert!(
+                roles.contains_key("success"),
+                "the desktop has no such role"
+            );
+            let css = build_css(&roles, Some(&wallpaper), dark);
+            assert!(css.contains(&format!("  --primary: {primary};")));
+            assert!(!css.contains(&format!("--md-primary: {primary};")));
+            assert!(!css.contains("red; }"), "only colors come in");
+        }
+    }
+
+    #[test]
+    fn what_is_no_theme_is_none() {
+        for raw in [
+            "",
+            "[]",
+            "{}",
+            r#"{"light": {}, "dark": {}}"#,
+            r#"{"light": 1}"#,
+        ] {
+            assert_eq!(DesktopTheme::parse(raw), None, "{raw}");
+        }
     }
 
     #[test]
@@ -983,7 +1003,7 @@ mod tests {
     #[test]
     fn gtk_controls_take_their_colors_from_the_palette() {
         for dark in [false, true] {
-            let css = build_css(None, dark, false);
+            let css = build_css(&app_roles(None, None, dark), None, dark);
             let block = |selector: &str| {
                 let start = css
                     .find(&format!("\n{selector} {{"))

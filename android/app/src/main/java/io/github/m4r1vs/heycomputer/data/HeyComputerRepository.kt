@@ -16,6 +16,7 @@ import io.github.m4r1vs.heycomputer.widget.CardKey
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.EnrollRequest
 import io.github.m4r1vs.heycomputer.wire.FailReason
+import io.github.m4r1vs.heycomputer.wire.InboxMessage
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.OriginContext
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
@@ -32,6 +33,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -68,6 +70,8 @@ data class ActiveTurnSnapshot(
     val startedAtMs: Long = System.currentTimeMillis(),
     /** The card whose control has started this turn. The [promptText] then is only the name of that. */
     val startedBy: CardKey? = null,
+    /** Follow-ups from any device that wait for its end, the oldest first. */
+    val waiting: List<InboxMessage> = emptyList(),
 ) {
     /**
      * Whether something of it can still be seen or answered live. A view that broke off keeps its question, but
@@ -90,6 +94,9 @@ private const val CARD_ACTION_LIMIT_MS = 40_000L
 private const val FETCH_LIMIT_MS = 30_000L
 
 private const val TAKE_UP_PAUSE_MS = 1_000L
+
+/** Somebody has opened the app and waits for a screen. */
+private const val LOOK_UP_MS = 3_000L
 
 private val NO_CHANGED_CARDS = MutableSharedFlow<List<TurnWidget>>()
 
@@ -131,6 +138,27 @@ interface HeyComputerBackend {
 
     suspend fun cancelTurn(turnId: Long): Result<Unit>
 
+    /**
+     * Has [text] wait for the end of the turn that runs in the conversation of [replyToTurnId]. The result is the id
+     * of its own turn. The [activeTurn] stays the one that runs.
+     */
+    suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> =
+        Result.failure(IOException(NO_CONNECTION))
+
+    /** False if the turn had begun before it could be taken back, or was taken in by the one that runs. */
+    suspend fun removeQueued(turnId: Long): Result<Boolean> = Result.failure(IOException(NO_CONNECTION))
+
+    /** A person has [turnId] in front of them, and with it all before it in [conversationId]. Nobody waits for it. */
+    fun markSeen(conversationId: Long?, turnId: Long) = Unit
+
+    /** Also of a turn that the server has not named the conversation of yet. Null if that cannot be found out soon. */
+    suspend fun conversationOfActiveTurn(): Long? {
+        val active = activeTurn.value ?: return null
+        active.conversationId?.let { return it }
+        val turnId = active.turnId ?: return null
+        return withTimeoutOrNull(LOOK_UP_MS) { fetchTurn(turnId).getOrNull()?.conversationId }
+    }
+
     fun clearActiveTurn()
 
     suspend fun fetchHistoryFeed(
@@ -138,7 +166,7 @@ interface HeyComputerBackend {
         query: String? = null,
     ): Result<Reply.HistoryFeed>
 
-    /** The newest [limit] completed turns, of those older than the turn [before] if it is given. */
+    /** The newest [limit] turns that are over, of those older than the turn [before] if it is given. */
     suspend fun fetchConversation(
         conversationId: Long,
         before: Long? = null,
@@ -455,6 +483,8 @@ class HeyComputerRepository(
             promptText = "",
             isStreaming = true,
             startedAtMs = nowMs(),
+            // They stay on the screen until the server has told which of them runs now.
+            waiting = _activeTurn.value?.takeIf { it.conversationId == conversationId }?.waiting.orEmpty(),
         )
 
         activeTurnJob = applicationScope.launch {
@@ -511,6 +541,7 @@ class HeyComputerRepository(
                         isStreaming = true,
                         isCompleted = false,
                         startedAtMs = before?.startedAtMs ?: nowMs(),
+                        waiting = reply.queuedMessages,
                     )
                     // Not here: the replies of the turn would wait for it.
                     if (before == null) applicationScope.launch { showRequest(reply) }
@@ -629,6 +660,54 @@ class HeyComputerRepository(
             Result.failure(e)
         }
 
+    override suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> {
+        val request = Request.Ask(
+            text = text.trim(),
+            source = source,
+            replyTo = replyToTurnId,
+            // Left as soon as it is accepted, and the turn goes on without it. An ask without a stream belongs to the
+            // machine that the server runs on, which would read the answer to a dictated one aloud.
+            stream = true,
+            origin = OriginContext(
+                deviceId = store.state.value.deviceId.ifBlank { null },
+                platform = "android",
+            ),
+        )
+        // It goes also when the screen that it was written on does not stay.
+        return applicationScope.async {
+            singleReplyRequest(request) { reply ->
+                when (reply) {
+                    is Reply.Accepted -> Result.success(reply.id)
+                    is Reply.Error -> Result.failure(IOException(reply.message))
+                    is Reply.Failed -> Result.failure(IOException(reply.message))
+                    else -> Result.failure(IOException("Unexpected reply type: $reply"))
+                }
+            }
+        }.await()
+    }
+
+    override suspend fun removeQueued(turnId: Long): Result<Boolean> =
+        singleReplyRequest(Request.Cancel(id = turnId)) { reply ->
+            when (reply) {
+                is Reply.Cancelled -> Result.success(reply.id != null)
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                else -> Result.failure(IOException("Unexpected reply type: $reply"))
+            }
+        }
+
+    override fun markSeen(conversationId: Long?, turnId: Long) {
+        _cachedHistoryFeed.update { feed ->
+            feed?.copy(
+                items = feed.items.map { item ->
+                    val isThis = item.conversationId == conversationId && item.id <= turnId
+                    if (isThis && item.unseen) item.copy(unseen = false) else item
+                },
+            )
+        }
+        applicationScope.launch { singleReplyRequest(Request.TurnSeen(id = turnId)) { Result.success(Unit) } }
+    }
+
     override fun clearActiveTurn() {
         activeTurnJob?.cancel()
         activeTurnJob = null
@@ -640,7 +719,7 @@ class HeyComputerRepository(
         query: String?,
     ): Result<Reply.HistoryFeed> {
         val normalizedQuery = query?.trim()?.takeIf { it.isNotEmpty() }
-        return singleReplyRequest(Request.HistoryFeed(limit = limit, query = normalizedQuery)) { reply ->
+        return singleReplyRequest(Request.HistoryFeed(limit = limit, query = normalizedQuery, includeFailed = true)) { reply ->
             when (reply) {
                 is Reply.HistoryFeed -> {
                     // Filtered searches must never overwrite the unfiltered conversation cache.
@@ -1046,6 +1125,12 @@ class HeyComputerRepository(
                     isStreaming = false,
                     failReason = FailReason.CANCELLED,
                 )
+
+                is Reply.InboxQueued -> current.copy(
+                    waiting = current.waiting.filter { it.turnId != reply.message.turnId } + reply.message,
+                )
+
+                is Reply.InboxRemoved -> current.copy(waiting = current.waiting.filter { it.turnId != reply.turnId })
 
                 // A refused request: no other reply follows.
                 is Reply.Error -> current.copy(

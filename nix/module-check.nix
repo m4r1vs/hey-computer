@@ -575,22 +575,17 @@
     };
     config.programs.wayland-shell.enable = enable;
   };
-  menuNames = ["ask" "history" "projects" "schedules" "coding"];
+  menuNames = ["ask" "history"];
   menusWithoutShell = evaluate {menus.enable = true;};
   menusShellOff = evaluateWith (shellModule false) {};
   menusDefault = evaluateWith (shellModule true) {};
   menusSome = evaluateWith (shellModule true) {menus.names = ["ask"];};
   menusOff = evaluateWith (shellModule true) {menus.enable = false;};
   menusAll = evaluateWith (shellModule true) {
-    vault = "/home/alice/Alice's Notes";
     menus = {
       poses = {
         default = ./menus.nix;
         sleepy = ./menus.nix;
-      };
-      schedules.water-plants = {
-        title = "Water the Plants";
-        icon = "tablet";
       };
       wake = ["/bin/true" "bar"];
       hyprctl = "/bin/hyprctl";
@@ -1000,17 +995,17 @@
     && (menusOf menusDefault).ask.view.icon == {name = "ask";}
     && lib.attrNames (menusOf menusSome) == ["ask"]
   )
-  "with the shell, all five menus must be registered, or those that menus.names has";
+  "with the shell, both menus must be registered, or those that menus.names has";
   assert lib.assertMsg (
     lib.length (lib.attrNames (menusOf menusAll))
-    == 5
-    && lib.length (menusOf menusAll).ask.env == 12
+    == 2
+    && lib.length (menusOf menusAll).ask.env == 11
     && lib.all (name: lib.hasPrefix "HEY_COMPUTER_" name && !(lib.hasInfix "*" name)) (menusOf menusAll).ask.env
     && lib.all (name: (menusOf menusAll).${name}.env == ["HEY_COMPUTER_SOCKET"]) (lib.remove "ask" menuNames)
     && lib.all (name: lib.elemAt (menusOf menusAll).${name}.run 1 == name) menuNames
     && lib.all (name: (menusOf menusAll).${name}.view.id == name) menuNames
   )
-  "every menu must be registered under its name, and ask with its twelve variables by name";
+  "every menu must be registered under its name, and ask with its eleven variables by name";
   # Darwin mode = "node" launchd assertions
   assert lib.assertMsg (failedAssertionsOf darwinNode == [])
   "Darwin mode = node must pass all assertions";
@@ -1191,9 +1186,7 @@ in
       settings=${lib.elemAt (menusOf menusAll).history.run 3}
       ${pkgs.jq}/bin/jq -e '.program == "${lib.getExe package}" and .greeting == "hi" and .tmux == null
         and .hyprctl == "/bin/hyprctl" and .wake == ["/bin/true", "bar"] and (.poses.sleepy | startswith("/nix/store/"))
-        and .schedules["water-plants"].icon == "tablet" and (.vault | endswith("Notes"))
-        and (.open | endswith("/xdg-open")) and (.scope | last == "--")' "$settings" > /dev/null
-      test -x "$(${pkgs.jq}/bin/jq -r .open "$settings")"
+        and (.scope | last == "--")' "$settings" > /dev/null
       test -x "$(${pkgs.jq}/bin/jq -r '.scope[0]' "$settings")"
       $hc --config "$(${pkgs.jq}/bin/jq -r .config "$settings")" debug config > /dev/null
       # `opens MENU VIEW ARGV…`

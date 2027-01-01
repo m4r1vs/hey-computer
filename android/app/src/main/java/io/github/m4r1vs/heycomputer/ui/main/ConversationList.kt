@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -29,7 +30,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -70,13 +75,18 @@ import androidx.compose.ui.util.lerp
 import androidx.compose.ui.zIndex
 import androidx.graphics.shapes.Morph
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.theme.needsYou
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.question
+import java.time.ZoneId
 import kotlin.math.hypot
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * What is going on and what is done, as one list. A conversation keeps its key for as long as it is shown,
+ * What is going on, what nobody has seen, and what is done day by day, as one list. A conversation keeps its key for as long as it is shown,
  * whatever it is doing, so that it travels from group to group and is never swapped for another card.
  *
  * Every row takes its new size at once and only its looks follow, with the same spring that `animateItem` moves
@@ -101,13 +111,13 @@ internal fun ConversationList(
     /** Above the first row, for what went wrong. */
     banner: (@Composable () -> Unit)? = null,
 ) {
-    val (history, active) = remember(conversations) {
-        conversations.partition { it.phase == ConversationPhase.DONE }
-    }
+    val zone = ZoneId.systemDefault()
+    val clock by wallClock(isRunning = isVisible)
+    val today = dateOf(clock, zone)
+    val groups = remember(conversations, today, zone) { groupConversations(conversations, today, zone) }
     // Only one asks at a time. The next one opens when this one is answered.
-    val open = if (words.isEmpty()) active.firstOrNull { it.phase == ConversationPhase.ASKS } else null
-    val group = active.filter { it !== open }
-    val now by elapsedClock(isRunning = isVisible && active.isNotEmpty())
+    val open = if (words.isEmpty()) conversations.firstOrNull { it.phase == ConversationPhase.ASKS } else null
+    val now by elapsedClock(isRunning = isVisible && conversations.any { it.phase != ConversationPhase.DONE })
     KeepPlace(conversations, banner != null, question, listState)
 
     val motion = MaterialTheme.motionScheme
@@ -135,7 +145,10 @@ internal fun ConversationList(
                 isFirst = isOpen || conversation === group.first(),
                 isLast = isOpen || conversation === group.last(),
                 isVisible = isVisible,
-                now = { now },
+                time = {
+                    conversation.startedAtMs?.let { SharedCopy.shared.time.elapsed(((now - it) / 1_000L).coerceAtLeast(0L)) }
+                        ?: conversation.timeText(clock, zone)
+                },
                 onOpen = { onOpen(conversation) },
                 onAnswer = onAnswer,
                 modifier = Modifier
@@ -149,24 +162,25 @@ internal fun ConversationList(
                     .padding(bottom = if (isOpen && group.isNotEmpty()) GAP_BELOW_OPEN else 0.dp),
             )
         }
-        rows(active, group)
-        if (history.isNotEmpty()) {
-            // Another one for a search: it fades there, where it would otherwise cross half of the rows on its way.
-            item(key = if (words.isEmpty()) "history" else "history-found") {
-                Text(
-                    text = "History",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .animateItem(placementSpec = motion.slowSpatialSpec())
-                        // Below everything: what is done passes over it on its way down.
-                        .zIndex(-2f)
-                        .padding(start = EDGE, top = if (active.isEmpty()) 0.dp else 18.dp, bottom = 6.dp)
-                        .semantics { heading() },
-                )
+        groups.forEachIndexed { index, (name, listed) ->
+            if (name != null) {
+                // Another one for a search: it fades there, where it would otherwise cross half of the rows on its way.
+                item(key = if (words.isEmpty()) "group $name" else "found $name", contentType = "heading") {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .animateItem(placementSpec = motion.slowSpatialSpec())
+                            // Below everything: what is done passes over it on its way down.
+                            .zIndex(-2f)
+                            .padding(start = EDGE, top = if (index == 0) 0.dp else 18.dp, bottom = 6.dp)
+                            .semantics { heading() },
+                    )
+                }
             }
+            rows(listed, listed.filter { it !== open })
         }
-        rows(history, history)
     }
 }
 
@@ -213,6 +227,16 @@ private fun elapsedClock(isRunning: Boolean): State<Long> =
         }
     }
 
+/** For the times that are only said to the minute, and for the day to end. */
+@Composable
+private fun wallClock(isRunning: Boolean): State<Long> =
+    produceState(System.currentTimeMillis(), isRunning) {
+        while (isRunning) {
+            value = System.currentTimeMillis()
+            delay(WALL_TICK_MS)
+        }
+    }
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ConversationRow(
@@ -222,7 +246,7 @@ private fun ConversationRow(
     isFirst: Boolean,
     isLast: Boolean,
     isVisible: Boolean,
-    now: () -> Long,
+    time: () -> String?,
     onOpen: () -> Unit,
     onAnswer: (QuestionKey, Boolean) -> Unit,
     modifier: Modifier,
@@ -244,16 +268,16 @@ private fun ConversationRow(
         label = "bottomCorner",
     )
     val calm by animateColorAsState(
-        if (isDone) colors.surfaceContainerLow else colors.surfaceContainerHigh,
+        if (isDone) colors.surfaceContainer else colors.surfaceContainerHigh,
         motion.defaultEffectsSpec(),
         label = "calm",
     )
     // The color grows out of the shape, and goes back into it.
     val bloom by animateFloatAsState(if (isOpen) 1f else 0f, motion.slowSpatialSpec(), label = "bloom")
     val bloomShape = remember { Morph(MaterialShapes.Cookie9Sided, MaterialShapes.Cookie9Sided).toPath(0f) }
-    val bloomColor = colors.tertiaryContainer
+    val bloomColor = colors.needsYouContainer
     val content by animateColorAsState(
-        if (isOpen) colors.onTertiaryContainer else colors.onSurface,
+        if (isOpen) colors.onNeedsYouContainer else colors.onSurface,
         motion.defaultEffectsSpec(),
         label = "content",
     )
@@ -292,7 +316,7 @@ private fun ConversationRow(
                     this@drawWithContent.drawContent()
                 }
             }
-            .clickable(interactions, ripple(), onClickLabel = "Open conversation", onClick = onOpen)
+            .clickable(interactions, ripple(), onClickLabel = SharedCopy.shared.list.open, onClick = onOpen)
             .semantics { conversation.spokenState()?.let { stateDescription = it } },
     ) {
         ConversationMark(
@@ -316,16 +340,17 @@ private fun ConversationRow(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = markedText(conversation.title, words),
-                        style = when (conversation.phase) {
-                            ConversationPhase.ASKS -> MaterialTheme.typography.titleMediumEmphasized
-                            else -> MaterialTheme.typography.titleMedium
+                        style = if (conversation.phase == ConversationPhase.ASKS || conversation.isUnseen) {
+                            MaterialTheme.typography.titleMediumEmphasized
+                        } else {
+                            MaterialTheme.typography.titleMedium
                         },
                         color = content,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).then(glide),
+                        modifier = Modifier.weight(1f).alignByBaseline().then(glide),
                     )
-                    QueuedTurns(conversation, Modifier.align(Alignment.CenterVertically))
+                    RowTime(time, isOpen, Modifier.alignByBaseline())
                 }
                 // Not by their baselines: that of a line that slides moves with it.
                 Row(
@@ -333,7 +358,7 @@ private fun ConversationRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusLine(conversation, words, isOpen, Modifier.weight(1f).then(glide))
-                    Elapsed(conversation, isOpen, now)
+                    if (conversation.isUnseen) UnseenDot()
                 }
             }
             ConversationQuestion(
@@ -349,33 +374,21 @@ private fun ConversationRow(
 /** What the shape and the color say. */
 private fun ListedConversation.spokenState(): String? = when (phase) {
     ConversationPhase.ASKS -> SharedCopy.shared.turn.needsInput
-    ConversationPhase.RUNS -> "Running"
+    ConversationPhase.RUNS -> SharedCopy.shared.list.running
     // The line says so.
     ConversationPhase.WAITS -> null
-    ConversationPhase.DONE -> if (isFailed) "Failed" else null
+    ConversationPhase.DONE -> if (isUnseen) SharedCopy.shared.list.unseen else null
 }
 
-/** The turns that are still to come after this one. */
+/** How long it has been going on, or when it was. */
 @Composable
-private fun QueuedTurns(conversation: ListedConversation, modifier: Modifier) {
-    if (conversation.waitingTurns == 0) return
+private fun RowTime(time: () -> String?, isOpen: Boolean, modifier: Modifier) {
     Text(
-        text = "+${conversation.waitingTurns}",
+        text = time() ?: return,
         style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.semantics { contentDescription = "${conversation.waitingTurns} more queued" },
-    )
-}
-
-/** How long it has been going on. What is over has no number at all. */
-@Composable
-private fun Elapsed(conversation: ListedConversation, isOpen: Boolean, now: () -> Long) {
-    val startedAtMs = conversation.startedAtMs ?: return
-    Text(
-        text = formatElapsed((now() - startedAtMs) / 1_000L),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.run { if (isOpen) onTertiaryContainer else onSurfaceVariant },
+        color = MaterialTheme.colorScheme.run { if (isOpen) onNeedsYouContainer else onSurfaceVariant },
         maxLines = 1,
+        modifier = modifier,
     )
 }
 
@@ -417,25 +430,39 @@ private fun StatusLine(conversation: ListedConversation, words: List<String>, is
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
     Rolling(tone to line, modifier) { (shownTone, shownLine) ->
-        Text(
-            text = markedText(shownLine, words),
-            style = when (shownTone) {
-                Tone.STEP -> type.bodyMedium
-                Tone.ASKS, Tone.ASKS_NEXT -> type.bodyMediumEmphasized
-                Tone.QUIET, Tone.FAILED -> type.bodyMedium
-            },
-            color = when (shownTone) {
-                Tone.STEP, Tone.QUIET -> colors.onSurfaceVariant
-                Tone.ASKS -> colors.onTertiaryContainer
-                Tone.ASKS_NEXT -> colors.tertiary
-                Tone.FAILED -> colors.error
-            },
-            // What is over is read here, and what goes on is only glanced at.
-            maxLines = if (conversation.phase == ConversationPhase.DONE) 2 else 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        val color = when (shownTone) {
+            Tone.STEP, Tone.QUIET -> colors.onSurfaceVariant
+            Tone.ASKS -> colors.onNeedsYouContainer
+            Tone.ASKS_NEXT -> colors.needsYou
+            Tone.FAILED -> colors.error
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (shownTone == Tone.FAILED) FailedMark()
+            Text(
+                text = markedText(shownLine, words),
+                style = when (shownTone) {
+                    Tone.ASKS, Tone.ASKS_NEXT -> type.bodyMediumEmphasized
+                    Tone.STEP, Tone.QUIET, Tone.FAILED -> type.bodyMedium
+                },
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
+}
+
+/** What nobody has opened yet, on any device. */
+@Composable
+internal fun UnseenDot(modifier: Modifier = Modifier) {
+    Box(modifier.size(10.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+}
+
+/** Beside [SharedCopy.Turn.failed], wherever a list has one that failed. */
+@Composable
+internal fun FailedMark(modifier: Modifier = Modifier, tint: Color = MaterialTheme.colorScheme.error) {
+    Icon(Icons.Rounded.PriorityHigh, contentDescription = null, modifier.size(16.dp), tint)
 }
 
 @Composable
@@ -478,7 +505,7 @@ private fun InteractionSource.isFeltPress(): State<Boolean> = produceState(false
 
 private val EDGE = 16.dp
 private val MARK = 40.dp
-private val DONE_TOP = 18.dp
+private val DONE_TOP = 16.dp
 private val MARK_TOP = 16.dp
 private val GAP = 2.dp
 private val GAP_BELOW_OPEN = 6.dp
@@ -492,3 +519,4 @@ private const val PRESS_MS = 120L
 
 /** More often than the seconds change, so that none is skipped. */
 private const val TICK_MS = 500L
+private const val WALL_TICK_MS = 15_000L

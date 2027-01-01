@@ -33,6 +33,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.withStateAtLeast
 import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.TimeText
@@ -530,7 +531,6 @@ private fun WearRoot(
                 WearScreenRoute.Listening -> ListeningScreen(
                     partialText = partialText,
                     rmsDb = rmsDb,
-                    isFollowUp = voicePurpose != VoicePurpose.NEW_ASK,
                     onBeat = { container.haptics.tick() },
                     onSendNow = {
                         val captured = partialText.trim()
@@ -552,6 +552,14 @@ private fun WearRoot(
                     if (snapshot == null) {
                         LaunchedEffect(Unit) { route = WearScreenRoute.Home }
                     } else {
+                        val seen = snapshot.seenTurnId
+                        // Not while the watch is turned away: nobody has read it then.
+                        LaunchedEffect(seen, lifecycleOwner) {
+                            if (seen == null) return@LaunchedEffect
+                            lifecycleOwner.lifecycle.withStateAtLeast(Lifecycle.State.RESUMED) {
+                                container.repository.markSeen(seen)
+                            }
+                        }
                         ActiveTurnScreen(
                             snapshot = snapshot,
                             onThinkingBeat = { container.haptics.tick() },

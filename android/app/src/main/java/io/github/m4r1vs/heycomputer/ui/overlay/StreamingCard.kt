@@ -40,7 +40,10 @@ internal fun StreamingCard(
     state: OverlayUiState.Streaming,
     cards: CardHost,
     maxContentHeight: () -> Dp,
+    /** The answer that was sent from the input bar. */
+    writtenAnswer: String?,
     onAnswerQuestion: (String) -> Unit,
+    onStop: () -> Unit,
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     haptics: HapticsPlayer,
@@ -71,18 +74,22 @@ internal fun StreamingCard(
             waveInset = WIDER,
             question = state.pendingQuestion,
             isSubmitting = state.isSubmittingAnswer,
-            error = state.answerError,
+            error = state.lostAnswer?.problem,
             cleared = state.clearedQuestion,
             swimmer = swimmer,
             onAnswer = onAnswerQuestion,
+            onStop = onStop,
+            writtenAnswer = writtenAnswer,
             onAnswered = { question, answer ->
                 answeredHere += StatusNote(0L, StatusNoteKind.QUESTION, question, answer)
             },
         )
 
-        Column(Modifier.padding(start = SIDE, end = SIDE, top = 6.dp)) {
+        // All that it does during a question is to wait, which the card says.
+        if (state.pendingQuestion == null) {
             TurnSteps(
                 notes = withAnswers(state.statusNotes, answeredHere),
+                modifier = Modifier.padding(start = SIDE, end = SIDE, top = 6.dp),
                 isRunning = true,
                 current = state.progressStatus,
                 maxListHeight = STEPS_HEIGHT,

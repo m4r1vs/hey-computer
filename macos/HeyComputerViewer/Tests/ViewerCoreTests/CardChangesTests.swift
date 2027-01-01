@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class CardChangesTests: XCTestCase {
     private let inputs = CardInputs()
-    private let copy = SharedCopy.fallback.card
+    private let copy = SharedCopy.shared.card
     private var shown: [(key: CardKey, widget: WidgetSpec)] = []
 
     // MARK: Helpers

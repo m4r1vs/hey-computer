@@ -10,6 +10,7 @@ import io.github.m4r1vs.heycomputer.net.EnrollmentApi
 import io.github.m4r1vs.heycomputer.net.HeyComputerWsClient
 import io.github.m4r1vs.heycomputer.net.HttpClientProvider
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
+import io.github.m4r1vs.heycomputer.wear.text.MarkdownDetector
 import io.github.m4r1vs.heycomputer.wire.DeviceRecord
 import io.github.m4r1vs.heycomputer.wire.EnrollRequest
 import io.github.m4r1vs.heycomputer.wire.FailReason
@@ -53,6 +54,19 @@ data class WearTurnSnapshot(
 ) {
     val isLive: Boolean
         get() = isStreaming || pendingQuestion != null
+
+    /** Somebody stopped it, which is no failure. */
+    val isStopped: Boolean
+        get() = failReason == FailReason.CANCELLED
+
+    /**
+     * The turn whose end a person sees on this screen. Not one whose answer is only offered to the phone, which
+     * tells the server itself, and not one that may still run because only the view of it was lost.
+     */
+    val seenTurnId: Long?
+        get() = turnId?.takeIf {
+            !isLive && if (isCompleted) !MarkdownDetector.requiresPhoneHandoff(streamedText) else failReason != null
+        }
 }
 
 class WearRepository(
@@ -315,6 +329,11 @@ class WearRepository(
         } catch (e: Throwable) {
             Result.failure(e)
         }
+
+    /** A person has [turnId] in front of them, and with it all before it in its conversation. Nobody waits for it. */
+    fun markSeen(turnId: Long) {
+        applicationScope.launch { runCatching { wsClient.sendRequest(Request.TurnSeen(id = turnId)).firstOrNull() } }
+    }
 
     fun clearActiveTurn() {
         activeTurnJob?.cancel()

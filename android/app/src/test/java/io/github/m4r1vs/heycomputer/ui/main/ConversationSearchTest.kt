@@ -34,7 +34,7 @@ class ConversationSearchTest {
     }
 
     @Test
-    fun historyItemMatchesSingleWordAcrossAllSearchableFieldsCaseInsensitively() {
+    fun historyItemMatchesSingleWordInWhatItSaysCaseInsensitively() {
         val item = historyItem(
             id = 7L,
             title = "Next Train to the Office",
@@ -50,8 +50,9 @@ class ConversationSearchTest {
         assertTrue(historyItemMatchesQuery(item, "bike"))
         assertTrue(historyItemMatchesQuery(item, "river"))
         assertTrue(historyItemMatchesQuery(item, "timetable"))
-        assertTrue(historyItemMatchesQuery(item, "commute"))
-        assertTrue(historyItemMatchesQuery(item, "city-transit"))
+        // The row would not show why it is there.
+        assertFalse(historyItemMatchesQuery(item, "commute"))
+        assertFalse(historyItemMatchesQuery(item, "city-transit"))
         assertFalse(historyItemMatchesQuery(item, "airplane"))
     }
 
@@ -76,7 +77,7 @@ class ConversationSearchTest {
     }
 
     @Test
-    fun activeThreadMatchesTitleRequestStatusQuestionScheduleAndProject() {
+    fun activeThreadMatchesTitleRequestStatusAndQuestion() {
         val asking = activeThread(
             id = 201L,
             title = "Plan ride to office",
@@ -100,8 +101,8 @@ class ConversationSearchTest {
         assertTrue(activeThreadMatchesQuery(asking, "SHOWER"))
         assertTrue(activeThreadMatchesQuery(asking, "calendar"))
         assertTrue(activeThreadMatchesQuery(asking, "weather"))
-        assertTrue(activeThreadMatchesQuery(asking, "briefing"))
-        assertTrue(activeThreadMatchesQuery(asking, "commute-plan"))
+        assertFalse(activeThreadMatchesQuery(asking, "briefing"))
+        assertFalse(activeThreadMatchesQuery(asking, "commute-plan"))
         assertTrue(activeThreadMatchesQuery(asking, "ride shower"))
         assertFalse(activeThreadMatchesQuery(asking, "ride kitchen"))
 

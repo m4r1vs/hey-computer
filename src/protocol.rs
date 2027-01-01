@@ -12,7 +12,7 @@
 //!   a waiting client keeps its side open until the answer arrives.
 //! - `{"type":"ask","text":"…","wait":true,"stream":true,"reply_to":7}` →
 //!   `accepted`, zero or more `progress` / `chunk` / `widget` / `status_note` /
-//!   `question` / `question_cleared` / `inbox_queued` / `reset` lines,
+//!   `question` / `question_cleared` / `inbox_queued` / `inbox_removed` / `reset` lines,
 //!   and a terminal `answer` or `failed` line. For interactive (non-`caller`)
 //!   streams, closing the connection before completion detaches passively
 //!   without cancelling the turn and transitions progress/completion to normal
@@ -137,10 +137,7 @@ impl std::fmt::Debug for Base64Data {
 }
 
 /// Version advertised in [`WsServerFrame::Hello`].
-pub const WS_PROTOCOL_VERSION: u32 = 3;
-/// The first version whose server knows [`Request::TurnSeen`], and that says which request it could
-/// not read. An older one answers both with an error without a request id.
-pub const WS_TURN_SEEN_VERSION: u32 = 3;
+pub const WS_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -379,7 +376,7 @@ pub struct InboxMessage {
     pub from: String,
     pub text: String,
     /// The turn that the message gets when it is asked. `cancel` with it takes the message back,
-    /// from any device. Missing for what another thread sent, and from an older server.
+    /// from any device. Missing for what another thread sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
 }
@@ -654,7 +651,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_zero_u8")]
         thread_hop: u8,
         /// Stream incremental `progress`, `chunk`, `widget`, `status_note`,
-        /// `question`, `question_cleared`, `inbox_queued`, and `reset` lines
+        /// `question`, `question_cleared`, `inbox_queued`, `inbox_removed` and `reset` lines
         /// before the final `answer` / `failed` line (implies `wait = true`).
         /// For non-`caller` requests, disconnecting detaches passively and
         /// transitions completion to background desktop presentation instead of
@@ -994,7 +991,8 @@ pub enum Request {
     TurnSeen {
         id: u64,
     },
-    /// Fetch the completed turns of the conversation that turn `id` belongs to, oldest first.
+    /// Fetch the turns that are over of the conversation that turn `id` belongs to, oldest first:
+    /// completed, failed and stopped ones, not a message that was taken back while it waited.
     ConversationGet {
         id: u64,
         /// `false` ends the conversation at turn `id`. Until 2026-12 this was called
@@ -1523,6 +1521,12 @@ pub enum Reply {
         conversation_id: u64,
         message: InboxMessage,
     },
+    /// Streamed notification that the message with this `turn_id` does not wait any more: somebody
+    /// took it back, or the running turn took it in.
+    InboxRemoved {
+        conversation_id: u64,
+        turn_id: u64,
+    },
     /// Reply to `ThreadNotify` when `kind == Question` and the user answers.
     QuestionAnswered {
         answer: String,
@@ -1629,10 +1633,6 @@ pub enum Reply {
         /// The newest `limit` conversations.
         items: Vec<crate::store::HistoryItem>,
         active_threads: Vec<crate::store::HistoryActiveThread>,
-        /// Older conversations than `items` with an answer that nobody has opened, the newest
-        /// first. At most 20, and none for a search or with `no_threads`.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        older_unseen: Vec<crate::store::HistoryItem>,
     },
     Turn {
         turn: Option<Box<crate::store::TurnRecord>>,
@@ -1911,6 +1911,7 @@ impl Reply {
             Self::Question { .. } => "Question",
             Self::QuestionCleared { .. } => "QuestionCleared",
             Self::InboxQueued { .. } => "InboxQueued",
+            Self::InboxRemoved { .. } => "InboxRemoved",
             Self::QuestionAnswered { .. } => "QuestionAnswered",
             Self::ThreadNotifyAck { .. } => "ThreadNotifyAck",
             Self::ThreadList { .. } => "ThreadList",
@@ -4127,6 +4128,10 @@ mod tests {
                 conversation_id: 7,
                 message: sample_inbox.clone(),
             },
+            Reply::InboxRemoved {
+                conversation_id: 7,
+                turn_id: 15,
+            },
             Reply::QuestionAnswered {
                 answer: "Yes".to_string(),
                 inbox: vec![sample_inbox.clone()],
@@ -4589,7 +4594,7 @@ mod tests {
 
     #[test]
     fn node_types_and_v2_frames_round_trip() {
-        assert_eq!(WS_PROTOCOL_VERSION, 3);
+        assert_eq!(WS_PROTOCOL_VERSION, 2);
 
         let caps = NodeCapabilities::from_names([
             "gather_context",

@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOn
@@ -684,7 +685,7 @@ private fun CopyButton(modifier: Modifier, onClick: () -> Unit) {
                 )
             }
             .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = "Copy code" },
+            .semantics { contentDescription = SharedCopy.shared.action.copyCode },
         contentAlignment = Alignment.Center,
     ) {
         Image(

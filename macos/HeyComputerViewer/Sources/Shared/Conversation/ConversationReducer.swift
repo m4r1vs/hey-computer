@@ -46,7 +46,7 @@ import Foundation
 public struct ConversationReducer: Sendable {
     public var copy: SharedCopy
 
-    public init(copy: SharedCopy = .fallback) {
+    public init(copy: SharedCopy = .shared) {
         self.copy = copy
     }
 
@@ -94,6 +94,8 @@ public struct ConversationReducer: Sendable {
             change(&state, turnId, stream) { clearQuestion(&$0, answer: answer, nowMs: nowMs) }
         case .queued(_, let message):
             queue(&state, message, stream: stream)
+        case .unqueued(let turnId):
+            leaveQueue(&state, turnId)
         case .chunk(let turnId, let delta, let html, let segments):
             change(&state, turnId, stream) { append(&$0, delta: delta, html: html, segments: segments) }
         case .widgets(let turnId, let widgets, let segments):
@@ -206,20 +208,13 @@ public struct ConversationReducer: Sendable {
         state.follow.heard()
         guard case .turn(let item) = state.items[index], item.stream?.hasSpoken != true else { return }
         state.withTurn(at: index) { $0.stream?.hasSpoken = true }
-        leaveQueue(&state, item)
+        leaveQueue(&state, item.turn.turnId)
     }
 
-    /// A follow-up that is being answered, or was taken in, does not wait any more.
-    private func leaveQueue(_ state: inout ConversationState, _ item: ConversationTurn) {
-        let prompt = item.turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, let root = state.root(of: item) else { return }
-        for index in state.items.indices {
-            guard case .turn(let other) = state.items[index], other.key != item.key, state.root(of: other) == root,
-                  let waiting = other.queued.firstIndex(where: { $0.text == prompt })
-            else { continue }
-            state.withTurn(at: index) { _ = $0.queued.remove(at: waiting) }
-            return
-        }
+    /// A follow-up waits with the number of the turn that it becomes.
+    private func leaveQueue(_ state: inout ConversationState, _ turnId: UInt64?) {
+        guard let turnId else { return }
+        for index in state.items.indices { state.withTurn(at: index) { $0.queued.removeAll { $0.turnId == turnId } } }
     }
 
     private func name(_ item: inout ConversationTurn, _ conversationId: UInt64?) {
@@ -265,13 +260,12 @@ public struct ConversationReducer: Sendable {
 
     /// A running turn took an ask in, so the ask gets no answer of its own.
     private func take(_ state: inout ConversationState, turnId: UInt64?, by: UInt64?, stream: UInt64?) {
-        if let index = owned(state, by: stream), case .turn(let item) = state.items[index] {
-            if item.turn.turnId == by {
+        if let index = owned(state, by: stream) {
+            if index == shown(state, by) {
                 // It has the id of the turn that took it, which is not shown: this is not its prompt.
                 state.items.remove(at: index)
             } else {
-                Self.end(&state, at: index, "completed")
-                leaveQueue(&state, item)
+                state.withTurn(at: index) { Self.end(&$0, "completed") }
             }
         }
         // The store says what became of the ask, and knows the turn that took it.
@@ -583,17 +577,17 @@ public struct ConversationReducer: Sendable {
         item.stream?.isAttached = true
         fill(&item, snapshot)
         item.stream?.hasSpoken = item.turn.status != "queued"
+        // It has all that waits in the conversation, also what waited behind the turn before.
+        for index in state.items.indices { state.withTurn(at: index) { $0.queued = [] } }
         state.items[index] = .turn(item)
-        if item.stream?.hasSpoken == true { leaveQueue(&state, item) }
     }
 
     /// The daemon answers one turn of a conversation at a time. If it answers one that it had not begun
     /// when the page was loaded, the one that ran then is over, also if the app was not attached when
     /// that ended. How it ended is not known here. One that has a stream hears it there.
     ///
-    /// Only a snapshot and a normal end show it. A start can be that of a turn that waits, and text
-    /// can be that of a follow-up which the turn before it took in, and which ends with that one. Nor
-    /// do the ids say it: an ask that interrupts goes before those that wait.
+    /// Only a snapshot and a normal end show it. A start can be that of a turn that waits. Nor do the ids
+    /// say it: an ask that interrupts goes before those that wait.
     private func pass(_ state: inout ConversationState, for answered: Int, in conversationId: UInt64?) {
         guard let conversationId, case .turn(let answered) = state.items[answered], !answered.endedAtLoad,
               let index = state.firstTurn(where: {
@@ -690,10 +684,7 @@ public struct ConversationReducer: Sendable {
         guard let index = owned(state, by: stream), let message = Self.normalized(message) else { return }
         hear(&state, at: index)
         state.withTurn(at: index) { item in
-            let known = item.queued.contains {
-                $0.atMs == message.atMs && $0.from == message.from && $0.text == message.text
-            }
-            if !known { item.queued.append(message) }
+            if !item.queued.contains(message) { item.queued.append(message) }
         }
     }
 
@@ -731,10 +722,6 @@ public struct ConversationReducer: Sendable {
         item.turn.status = status
         item.turn.pendingQuestion = nil
         item.stream = nil
-    }
-
-    private static func end(_ state: inout ConversationState, at index: Int, _ status: String) {
-        state.withTurn(at: index) { end(&$0, status) }
     }
 
     /// The answer goes to its turn, whatever has become of it, also while another turn is live. An
@@ -926,7 +913,7 @@ public struct ConversationReducer: Sendable {
     static func normalized(_ message: InboxMessage) -> InboxMessage? {
         let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        return InboxMessage(atMs: message.atMs, from: message.from.isEmpty ? "user" : message.from, text: text)
+        return InboxMessage(atMs: message.atMs, from: message.from.isEmpty ? "user" : message.from, text: text, turnId: message.turnId)
     }
 }
 

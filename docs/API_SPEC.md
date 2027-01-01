@@ -103,9 +103,8 @@ a `reply` frame on `/v1/ws`.
 
 **Compatibility.** `Request` and nested types with `additionalProperties: false` reject unknown
 fields: an unknown field or `type` is a parse error (`400 invalid request JSON: …`, or an `error`
-frame with the `req_id` of the request). A server with a `protocol_version` below `3` leaves the
-`req_id` out of that frame, so nothing tells which request it means: do not end the others for it.
-The only version on the wire is that `protocol_version` in the WebSocket `hello` (currently `3`),
+frame with the `req_id` of the request).
+The only version on the wire is the `protocol_version` in the WebSocket `hello` (currently `2`),
 and `Reply` and frames have no catch-all variant: to survive a newer server, ignore unknown
 properties and treat unknown `type`/`op` values as opaque.
 
@@ -115,7 +114,7 @@ properties and treat unknown `type`/`op` values as opaque.
 | :--- | :--- |
 | neither `wait` nor `stream` | `accepted {id}`; the answer is delivered by presentation (see Delivery) |
 | `wait: true` | `accepted`, then `answer` or `failed` |
-| `stream: true` (wins over `wait`) | `accepted`, any of `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued`, `reset`, then `answer` or `failed` |
+| `stream: true` (wins over `wait`) | `accepted`, any of `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued`, `inbox_removed`, `reset`, then `answer` or `failed` |
 
 - Refused before it starts: one `error`, no `accepted` (e.g. JSON-encoded `text` over 256 KiB,
   `new` with `reply_to`, `caller` without `wait`/`stream`, unknown profile, bad attachment).
@@ -132,6 +131,8 @@ properties and treat unknown `type`/`op` values as opaque.
   question is open nothing can be nudged, so do not offer it.
 - `inbox_queued` and `thread_snapshot.queued_messages`: a message with a `turn_id` waits for its
   turn, and `cancel {id: turn_id}` takes it back. One from another thread has none.
+- `inbox_removed {turn_id}`: that message does not wait any more, because somebody took it back or the
+  running turn took it in. Every stream of the conversation gets it.
 - A cancelled turn ends with `failed` reason `cancelled`; a server shutdown with `agent_down`.
 
 **Disconnecting** (closing the NDJSON response or the WebSocket, or `cancel_request`) closes the
@@ -148,21 +149,18 @@ without `id` only stops the server's speech output.
 live updates until `answer` or `failed`. The stream can also end without a terminal reply; then look
 the turn up again. Errors: `thread #N is not active`, `… is not currently running`, `… cannot be
 observed` (hidden, restricted or `caller` turns). `history_feed.active_threads` lists up to 20
-running, queued or `needs_attention` turns; finished results come from `turn_get` or
+conversations with a running, queued or `needs_attention` turn; finished results come from `turn_get` or
 `conversation_get`.
 
-**Lists.** `history_feed` answers with `active_threads` (questions, then running, then queued),
-`items`, the newest `limit` conversations that are over, the newest first, and `older_unseen`, up to
-20 older ones with the mark `unseen`. That one is left out when it is empty, and always for a `query`
-and with `no_threads`. Two marks are left out when they are false:
+**Lists.** `history_feed` answers with `active_threads` (one per conversation: questions, then
+running, then queued) and `items`, the newest `limit` conversations that are over, the newest first.
+An item has `unseen: true` if the conversation has an answer that nobody has opened on any device; the
+mark is left out when it is false. Show it after the active ones and before the days; it comes in its
+place by time, so move it yourself. Every run of a schedule is a conversation with a mark of its own.
 
-- `unseen: true`: the conversation has an answer that nobody has opened on any device. Show it after
-  the active ones and before the days, together with `older_unseen`. An item is in its place by time,
-  so move it yourself. A new answer of a schedule takes the mark from that schedule's earlier runs.
-- `failed: true`: the turn that ended last has failed. It stays in its place by time. Without
-  `include_failed` the item is then about the newest turn with an answer, and a conversation that
-  has none is missing. With it the item is about the newest turn, whose `status` can also be
-  `cancelled`.
+With `include_failed` an item is about the newest turn, whose `status` can also be `failed` or
+`cancelled`. Without it, it is about the newest turn with an answer, and a conversation that has none is
+missing.
 
 The apps of this repository show the same state in the same way. Only what is active has a mark in
 front of the title, so the titles of each group begin below each other:
@@ -189,11 +187,11 @@ conversation said before, on all devices; an answer that came later stays unseen
 `turn_get`, `conversation_get` and a notification count for nothing, since nobody may look. Two things
 need no call: a request with `wait: true`, and a person's next message in the conversation. Failed,
 cancelled and suppressed turns are never unseen, nor is what was finished before the server knew this
-call. A server that does not know it answers with an error: leave the mark out then. On a WebSocket
-send it only to a server with `protocol_version` `3` or newer (see Compatibility).
+call.
 
-**Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
-oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
+**Long conversations.** `conversation_get {id, limit}` returns the newest `limit` turns that are over,
+oldest first, and `has_more` if there are older ones. Failed and stopped turns are among them, but not
+a message that was taken back while it waited. For those, ask again with `before` set to the id
 of the first turn received. Without `limit` it returns all. A reply whose turns would be longer than
 16 MiB of JSON has fewer of them and `has_more`, also without `limit`, and always at least one.
 

@@ -9,6 +9,7 @@ public struct SnippetConfirmSheet: View {
     public let denied: Bool
     public let deniedReason: String?
     public let turnId: UInt64?
+    public let copy: SharedCopy
     public let accentColor: Color
     public let onConfirm: () -> Void
     public let onCancel: () -> Void
@@ -20,6 +21,7 @@ public struct SnippetConfirmSheet: View {
         heading: String? = nil,
         denied: Bool = false,
         deniedReason: String? = nil,
+        copy: SharedCopy,
         accentColor: Color,
         onConfirm: @escaping () -> Void,
         onCancel: @escaping () -> Void
@@ -31,6 +33,7 @@ public struct SnippetConfirmSheet: View {
         self.denied = denied
         self.deniedReason = deniedReason
         self.turnId = request.turnId
+        self.copy = copy
         self.accentColor = accentColor
         self.onConfirm = onConfirm
         self.onCancel = onCancel
@@ -38,6 +41,7 @@ public struct SnippetConfirmSheet: View {
 
     public init(
         info: SnippetConfirmInfo,
+        copy: SharedCopy,
         accentColor: Color,
         onConfirm: @escaping () -> Void,
         onCancel: @escaping () -> Void
@@ -48,6 +52,7 @@ public struct SnippetConfirmSheet: View {
         self.denied = info.denied
         self.deniedReason = info.deniedReason
         self.turnId = info.turnId
+        self.copy = copy
         self.accentColor = accentColor
         self.onConfirm = onConfirm
         self.onCancel = onCancel
@@ -73,7 +78,12 @@ public struct SnippetConfirmSheet: View {
                     Text(heading)
                         .font(.system(size: 15.5, weight: .semibold))
                     HStack(spacing: 6) {
-                        Pill(text: lang, monospaced: true, size: 11)
+                        Text(lang)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(.primary.opacity(0.07), in: .capsule)
 
                         if let tid = turnId, tid > 0 {
                             Text("Turn #\(tid)")
@@ -123,7 +133,7 @@ public struct SnippetConfirmSheet: View {
             HStack {
                 Spacer()
 
-                Button("Cancel") {
+                Button(copy.action.cancel) {
                     onCancel()
                 }
                 .quietButton()

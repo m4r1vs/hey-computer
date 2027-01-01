@@ -272,7 +272,7 @@ final class NativeConversationTests: XCTestCase {
         await ask("my morning brief")
         try await until("the first is there") { !self.state.isStreaming && self.state.lastTurnId != nil }
         let first = try XCTUnwrap(state.lastTurnId)
-        state.startNewThread()
+        state.closePage()
         await ask("something else")
         try await until("the second is there") { !self.state.isStreaming && self.state.lastTurnId != nil }
         let second = try XCTUnwrap(state.lastTurnId)
@@ -365,7 +365,7 @@ final class NativeConversationTests: XCTestCase {
         await ask("take your time")
         try await until("it streams") { self.turns.last?.turn.markdown.contains("First") == true }
         let turn = try XCTUnwrap(turns.last?.turn.turnId)
-        state.startNewThread()
+        state.closePage()
         try await until("the page is empty") { self.turns.isEmpty }
         await state.selectTurn(turn)
         try await until("it is over") { self.turns.last?.turn.markdown == "First. " + Self.writing + "Second." && self.turns.last?.stream == nil && !self.state.isStreaming }
@@ -420,7 +420,7 @@ final class NativeConversationTests: XCTestCase {
             let running = try XCTUnwrap(state.runningTurn)
             try killBridge()
             try await Task.sleep(for: .milliseconds(900))
-            state.startNewThread()
+            state.closePage()
             for (index, text) in ["my morning brief", "tell me of the ferry"].enumerated() {
                 await ask(text)
                 try await untilDone(index + 1)
@@ -455,13 +455,6 @@ final class NativeConversationTests: XCTestCase {
         await ask("tell me of the ferry")
         try await untilDone(2)
         XCTAssertGreaterThan(state.pageHeight, own + 500)
-        // What a turn belongs to is opened in the window.
-        var opened: [OpenRequest] = []
-        state.onOpenInWindow = { opened.append($0) }
-        view.actions.openProject("boat")
-        view.actions.openSchedule("morning")
-        XCTAssertEqual(opened.map(\.project), ["boat", nil])
-        XCTAssertEqual(opened.map(\.schedule), [nil, "morning"])
 
         // Closed in the middle of an answer, and opened again.
         await ask("never end")
@@ -521,7 +514,6 @@ final class NativeConversationTests: XCTestCase {
         let file = daemon.folder.appendingPathComponent("knots.md")
         try "# Knots\n\nA bowline holds.\n\n```sh\ntrue\n```\n".write(to: file, atomically: true, encoding: .utf8)
         await state.openMarkdownFile(file.path)
-        XCTAssertEqual(model.state.document?.kind, .markdown)
         XCTAssertEqual(model.state.document?.path.hasSuffix(file.path), true)
         try await until("it has painted") { self.view.blank == 0 }
         let isFound = await view.find("bowline")
@@ -542,10 +534,6 @@ final class NativeConversationTests: XCTestCase {
         host.frame = NSRect(origin: .zero, size: window!.frame.size)
         window?.contentView = host
         host.layoutSubtreeIfNeeded()
-    }
-
-    private func segments(in view: NSView?) -> NSSegmentedControl? {
-        view as? NSSegmentedControl ?? view?.subviews.lazy.compactMap { self.segments(in: $0) }.first
     }
 
     private func untilPainted(_ model: ConversationModel, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -590,126 +578,24 @@ final class NativeConversationTests: XCTestCase {
         try XCTUnwrap(result.representation(using: .png, properties: [:])).write(to: file)
     }
 
-    func testAProjectIsReadBesideTheConversation() async throws {
-        let boat = daemon.folder.appendingPathComponent("vault/Projects/Boat")
-        try FileManager.default.createDirectory(at: boat, withIntermediateDirectories: true)
-        try "---\ntype: project\nslug: boat\ntitle: Boat\nstatus: active\npinned: false\n---\n\n# Boat\n\nShe needs a new **brass heron** before the spring.\n\n- [x] sand the deck\n- [ ] paint it\n\n> [!note] The slip\n> It is ours until May.\n\n```sh\ntrue\n```\n"
-            .write(to: boat.appendingPathComponent("Boat.md"), atomically: true, encoding: .utf8)
-        try "# Sails\n\nThe old jib is good for \(String(repeating: "another year and ", count: 400)) no more. A copper gannet.\n"
-            .write(to: boat.appendingPathComponent("Sails.md"), atomically: true, encoding: .utf8)
-        await launch()
-        await ask("my morning brief")
-        try await untilDone(1)
-
-        await state.openProject("boat")
-        let detail = try XCTUnwrap(state.selectedProject)
-        for isDark in [false, true] {
-            show(ProjectDetailView(appState: state), isDark: isDark)
-            let hub = state.detail(.hub)
-            try await untilPainted(hub)
-            XCTAssertTrue(state.visibleConversation === hub)
-            XCTAssertEqual(hub.state.document?.title, "Boat")
-            try await draw("project", hub)
-        }
-        state.findQuery = "brass heron"
-        await state.find(backwards: false)
-        XCTAssertEqual(state.hasFindMatch, true)
-        state.findQuery = "copper gannet"
-        await state.find(backwards: false)
-        XCTAssertEqual(state.hasFindMatch, false)
-
-        // What code says is for the page with the code. This one has the same keys as the conversation.
-        let hub = state.detail(.hub)
-        let key = hub.state.items[0].key
-        hub.view.actions.part(key, .run(CodeBlock(number: 0, lang: "sh", source: "true")))
-        try await until("it is run, or asked about") { self.state.snippetConfirmRequest != nil || self.runs(hub) == 1 }
-        if state.snippetConfirmRequest != nil { state.cancelSnippetConfirm() }
-        XCTAssertEqual(runs(hub), 1)
-        XCTAssertEqual(runs(model), 0)
-
-        // Its other page.
-        let page = try XCTUnwrap(detail.subpages.first { $0.relPath.hasSuffix("Sails.md") })
-        await state.previewProjectPage(slug: "boat", relPath: page.relPath)
-        for isDark in [false, true] {
-            show(ProjectDetailView(appState: state), isDark: isDark)
-            let tabs = try XCTUnwrap(segments(in: window?.contentView))
-            tabs.selectedSegment = 1
-            tabs.sendAction(tabs.action, to: tabs.target)
-            let sails = state.detail(.subpage)
-            try await untilPainted(sails)
-            XCTAssertTrue(state.visibleConversation === sails)
-            try await draw("subpage", sails)
-        }
-        await state.find(backwards: false)
-        XCTAssertEqual(state.hasFindMatch, true)
-        let sails = state.detail(.subpage).view
-        sails.scroll(by: "bottom")
-        try await until("it is at the end") { sails.scrollView.contentView.bounds.minY > 300 }
-        state.endFind()
-        XCTAssertNil(state.hasFindMatch)
-
-        // The conversation has not noticed.
-        state.selectedTab = .threads
-        XCTAssertTrue(state.visibleConversation === model)
-        XCTAssertEqual(turns.count, 1)
-        XCTAssertNil(model.state.document)
-        await ask("and then")
-        showView()
-        try await untilDone(2)
-    }
-
-    private func runs(_ model: ConversationModel) -> Int {
-        model.view.blocks.reduce(0) { if case .markdown(_, let state) = $1.content { $0 + state.runs.count } else { $0 } }
-    }
-
-    /// A card there goes on in the conversation that it is of, not in the one that is open.
-    func testTheOutputOfAScheduleGoesOnInItsConversation() async throws {
+    /// A schedule has no page. What `--schedule` opens is the conversation of its last run.
+    func testAScheduleOpensTheConversationOfItsLastRun() async throws {
         await daemon.stop()
-        try store(2) { $0 == 2 ? try [Self.fixture("day_plan").merging(["id": "plan"]) { $1 }] : [] }
+        try store(2) { _ in [] }
         let now = Int(Date.now.timeIntervalSince1970 * 1000)
         try daemon.store("""
         INSERT INTO schedules (name, enabled, schedule_spec, prompt, created_at, updated_at)
         VALUES ('harbour-check', 0, 'every 1h', 'Look at the harbour', \(now), \(now));
         UPDATE turns SET schedule_id = (SELECT id FROM schedules WHERE name = 'harbour-check'), origin = 'schedule',
-            conversation_id = 2, project_slug = 'boat' WHERE id = 2;
+            conversation_id = 2 WHERE id = 2;
         """)
         try await daemon.start()
         await launch()
-        await state.selectTurn(1)
-        try await untilDone(1)
-
-        await state.openSchedule("harbour-check")
-        XCTAssertEqual(state.selectedTab, .schedules)
-        let page = state.detail(.schedule)
-        for isDark in [false, true] {
-            show(ScheduleDetailView(appState: state), isDark: isDark)
-            try await untilPainted(page)
-            XCTAssertTrue(state.visibleConversation === page)
-            try await draw("schedule", page)
-        }
-        XCTAssertEqual(page.view.blocks[0].content, .project("boat"))
-        guard case .turn(let shown)? = page.state.items.first else { return XCTFail("no turn") }
-        XCTAssertEqual(shown.turn.turnId, 2)
-        XCTAssertEqual(turns.map(\.turn.turnId), [1])
-
-        let plan = shown.turn.widgets[0]
-        var confirm: CardNode?
-        plan.card?.walk { if $0.name == "confirm" { confirm = $0 } }
-        let outcome = await page.cards.perform(
-            CardRequest(control: "confirm", action: try XCTUnwrap(confirm?.action), values: [:], rev: plan.rev), on: plan, turn: 2
-        )
-        XCTAssertEqual(outcome, .accepted)
-        try await until("its conversation is open") { self.state.selectedTab == .threads && self.turns.first?.turn.turnId == 2 }
-        showView()
-        try await untilDone(2)
-        XCTAssertEqual(turns[1].turn.markdown, Self.writing + "The plan is active.")
-        XCTAssertEqual(state.lastTurnId, turns[1].turn.turnId)
-        await ask("and then")
-        try await untilDone(3)
-
-        // The name in the foot of its turn leads back.
-        model.view.actions.openSchedule("harbour-check")
-        try await until("the schedule is open") { self.state.selectedTab == .schedules }
+        await state.handleOpenRequest(OpenRequest(schedule: "harbour-check"))
+        XCTAssertEqual(turns.last?.turn.turnId, 2)
+        state.showList()
+        await state.handleOpenRequest(OpenRequest(schedule: "nothing of this name"))
+        XCTAssertTrue(state.showsList)
     }
 
     private static let everyBlock = """
@@ -758,17 +644,16 @@ final class NativeConversationTests: XCTestCase {
         await launch()
         func pictures(_ name: String) async throws {
             for isDark in [false, true] {
-                show(ConversationHost(model: model, topInset: 52, bottomInset: 146), isDark: isDark)
+                show(ConversationHost(model: model, topInset: 88, bottomInset: 146), isDark: isDark)
                 try await untilPainted(model)
                 try await draw(name, model)
             }
         }
-        try await pictures("empty")
         await state.openMarkdownFile(file.path)
         try await pictures("document")
         await state.selectTurn(2)
         try await pictures("thread")
-        // As from an older server.
+        // Stored before cards had a tree.
         let widget: AnyCodable = ["id": "map", "kind": "custom_html", "title": "A map of the coves"]
         model.receive("thread_loaded", ["thread": ["id": "old", "title": "Coves", "projectSlug": "boat", "turns": [[
             "id": "1", "turnId": 1, "prompt": "Where are the coves?", "status": "completed", "markdown": "Here.",
@@ -824,30 +709,6 @@ final class NativeConversationTests: XCTestCase {
             XCTAssertEqual(turn.turn.widgets.count, 1, "\(turn.turn.turnId ?? 0)")
             XCTAssertTrue(turn.turn.widgets.allSatisfy { $0.card != nil }, "\(turn.turn.turnId ?? 0)")
         }
-    }
-
-    /// Its cards have no tree. They are not hidden, and the rest is as ever.
-    func testAnOlderServer() async throws {
-        guard let old = ProcessInfo.processInfo.environment["HC_OLD_DAEMON"] else { throw XCTSkip("HC_OLD_DAEMON is not set") }
-        await daemon.stop()
-        daemon.remove()
-        daemon = try ScratchDaemon(script: Self.script(), other: old)
-        try await daemon.start()
-        await launch()
-        await ask("my morning brief")
-        try await untilDone(1)
-        await quit()
-        await launch()
-        await state.selectTurn(1)
-        try await untilDone(1)
-        XCTAssertEqual(turns[0].turn.widgets.count, 2)
-        XCTAssertTrue(turns[0].turn.widgets.allSatisfy { $0.view == nil })
-        let cards = view.blocks.compactMap { view.view(of: $0.id) as? CardSegment }.map(\.host.model.card)
-        XCTAssertEqual(cards.count, 2)
-        XCTAssertTrue(cards.allSatisfy { $0?.children == [.text(state.copy.card.unavailable, role: .note, tone: .neutral)] }, "\(cards)")
-        await ask("tell me of the ferry")
-        try await untilDone(2)
-        XCTAssertTrue(turns[1].turn.markdown.contains("Part 12"))
     }
 
     func testFiftyTurns() async throws {

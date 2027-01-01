@@ -3,11 +3,12 @@ import AppKit
 import SwiftUI
 @testable import ViewerCards
 @testable import ViewerConversation
+@testable import ViewerMarkdown
 @testable import ViewerShared
 import XCTest
 
-/// Pictures of the window beside its conversations, and of the controls of cards, in several theme
-/// colors, to judge them:
+/// Pictures of the window in all its states, of the switcher, and of the controls of cards, in several
+/// theme colors, to judge them:
 ///
 /// ```sh
 /// HC_GALLERY=<folder> swift test --package-path macos/HeyComputerViewer --filter WindowGallery
@@ -24,6 +25,9 @@ final class WindowGallery: XCTestCase {
     }
 
     private final class FarWindow: NSWindow {
+        // Without these its pages have nothing in them.
+        override var screen: NSScreen? { NSScreen.screens.first }
+        override var occlusionState: NSWindow.OcclusionState { .visible }
         override var isKeyWindow: Bool { true }
         override var isMainWindow: Bool { true }
         override var canBecomeKey: Bool { true }
@@ -54,29 +58,59 @@ final class WindowGallery: XCTestCase {
                     let png = try await picture(of: view, size, isDark: isDark)
                     try png.write(to: folder.appendingPathComponent("window-\(what)-\(isDark ? "dark" : "light")-\(name).png"))
                 }
-                for tab in SidebarTab.allCases {
-                    let state = Self.state(file, tab)
-                    try await draw(tab.rawValue, MainSplitView(appState: state))
+                for scene in Scene.allCases {
+                    let state = try await Self.state(file, scene, in: folder)
+                    let window = WindowView(appState: state)
+                    try await draw(scene.rawValue, window)
+                    // Down to the one that failed.
+                    if scene == .list, name == "olive" {
+                        try await draw("list-tall", window, NSSize(width: 1_120, height: 1_250))
+                        for _ in 0..<2 { state.library.move(by: 1) }
+                        try await draw("list-keys", window)
+                    }
+                    if scene == .thread, name == "olive" {
+                        try await draw("thread-small", window, NSSize(width: 760, height: 520))
+                        state.switcher.reset()
+                        state.switcherVisible = true
+                        try await draw("switcher-small", window, NSSize(width: 760, height: 520))
+                    }
+                    await state.bridge.stop()
                 }
+                let presentation = PromptPresentation()
+                presentation.isOpen = true
+                let prompt = try await Self.state(file, .question, in: folder, isPrompt: true)
+                // The system tells it in the app.
+                prompt.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
+                try await draw(
+                    "ask", PromptView(appState: prompt, presentation: presentation).background { OverlayTests.behind(isDark) },
+                    NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
+                )
+                await prompt.bridge.stop()
+                let state = try await Self.state(file, .list, in: folder)
+                let picker = ConversationPicker(appState: state, limit: 9) { _ in }
+                picker.selectFirst()
+                try await draw("alone", SwitcherOverlay(
+                    appState: state, picker: picker, presentation: presentation, showAll: {}, close: {}
+                ).background { OverlayTests.behind(isDark) }, NSSize(width: 1_000, height: 800))
+                await state.bridge.stop()
                 let accent = ThemeManager(paletteFile: file).accent
                 let sheets = VStack(spacing: 24) {
                     HStack(alignment: .top, spacing: 24) {
-                        ExportSheetView(
-                            documentTitle: "The ferry", hasExportableContent: true, accentColor: accent, onSelectFormat: { _ in }, onClose: {}
-                        )
+                        ExportSheetView(title: "The ferry", copy: .shared, onSelectFormat: { _ in }, onClose: {})
                         SnippetConfirmSheet(
-                            request: SnippetConfirmState(code: "true", lang: "sh", preview: "true"), accentColor: accent,
+                            request: SnippetConfirmState(code: "true", lang: "sh", preview: "true"), copy: .shared, accentColor: accent,
                             onConfirm: {}, onCancel: {}
                         )
                     }
-                    ShortcutsSheetView(accentColor: accent) {}
+                    ShortcutsSheetView(copy: .shared) {}
                 }
-                let question = PendingQuestion(question: "Which one do you want to take?", options: ["The early one", "None"])
+                .themeColor(accent)
+                let question = PendingQuestion(question: "Which one do you want to take?", options: ["The early one, at seven from the north quay", "The one at nine", "None"])
                 let lights = try Self.card("expand/hue_rooms"), every = try Self.card("authored/every_element")
                 let cards = HStack(alignment: .top, spacing: 24) {
                     VStack(spacing: 24) {
-                        TurnSteps(notes: [], label: "Thinking…", isOpen: false, toggle: {}, copy: .fallback)
-                        TurnQuestion(question: question, answer: { _ in nil }, copy: .fallback)
+                        TurnSteps(notes: [], label: "Thinking…", isOpen: false, toggle: {}, copy: .shared)
+                        TurnQuestion(question: question, answer: { _ in nil }, copy: .shared)
                         lights
                     }
                     every
@@ -90,76 +124,152 @@ final class WindowGallery: XCTestCase {
         }
     }
 
+    /// The title lies where the title bar of the system is, which must not take its clicks.
+    func testTheTitleTakesAClick() async throws {
+        guard ProcessInfo.processInfo.environment["HC_GALLERY"] != nil else { throw XCTSkip("set HC_GALLERY to a folder") }
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        object_setClass(NSApplication.shared, FrontApp.self)
+        let state = try await Self.state(URL(fileURLWithPath: "/nowhere"), .thread, in: FileManager.default.temporaryDirectory)
+        // As the app makes it, in a window that stays out of sight.
+        let real = AppDelegate.makeWindow(state)
+        let window = FarWindow(contentRect: real.frame, styleMask: real.styleMask, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        (window.titleVisibility, window.titlebarAppearsTransparent) = (real.titleVisibility, real.titlebarAppearsTransparent)
+        window.toolbar = NSToolbar()
+        (window.toolbarStyle, window.titlebarSeparatorStyle) = (real.toolbarStyle, real.titlebarSeparatorStyle)
+        let content = real.contentViewController
+        real.contentViewController = nil
+        window.contentViewController = content
+        Self.window = window
+        let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
+        let frame = NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 1_000, height: 700)
+        window.setFrame(frame, display: false)
+        window.orderBack(nil)
+        defer { window.close() }
+        precondition(!NSScreen.screens.contains { $0.frame.intersects(window.frame) }, "the window could be seen")
+        try await Task.sleep(for: .milliseconds(600))
+        func click(_ x: CGFloat, fromTop y: CGFloat = 26) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: 700 - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                )))
+            }
+            try await Task.sleep(for: .milliseconds(600))
+        }
+        try await click(560)
+        XCTAssertFalse(state.switcherVisible, "there is nothing")
+        try await click(140)
+        XCTAssertTrue(state.switcherVisible)
+        try await click(500, fromTop: 690)
+        XCTAssertFalse(state.switcherVisible, "a click beside it closes it")
+        await state.bridge.stop()
+    }
+
     private static func card(_ fixture: String) throws -> some View {
         let file = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../tests/fixtures/widgets/\(fixture).json")
         let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file.standardizedFileURL))
         return CardView(
             card: try XCTUnwrap(Card(view: raw["view"])), input: CardInput(), isSuperseded: false,
-            abilities: CardAbilities(hasDaemonActions: true), copy: SharedCopy.fallback.card, perform: { _ in .accepted }
+            abilities: CardAbilities(hasDaemonActions: true), copy: SharedCopy.shared.card, perform: { _ in .accepted }
         ).environment(\.codeColors, AssetResolver.codeColors(bootAssetsDir: nil))
     }
 
-    private static func state(_ palette: URL, _ tab: SidebarTab) -> AppState {
-        let state = AppState(bridge: BridgeClient(binaryOverride: "/usr/bin/false"), themeManager: ThemeManager(paletteFile: palette))
-        let coding = [("running", "claude"), ("needs_attention", "agy"), ("idle", "claude"), ("failed", "claude"), ("stopped", "agy")]
-            .enumerated().map { index, kind in
-                CodingSessionItem(
-                    id: "c\(index)", cli: kind.1, projectSlug: "boat", cwd: "/tmp/boat", title: "Mend the \(["sail", "rudder", "deck", "mast", "keel"][index])",
-                    model: "a-model", status: kind.0, lastSummary: "The seams are sewn.",
-                    lastError: kind.0 == "failed" ? "The needle broke." : nil, parentTurnId: 4, targetHost: "quay"
-                )
-            }
-        let projects = [("active", "Boat"), ("paused", "Garden"), ("planning", "Shed")].map { status, title in
-            ViewerProjectSummary(
-                summary: ProjectSummary(slug: title.lowercased(), title: title, status: status, pinned: title == "Boat", repos: ["m/\(title)"]),
-                threadCount: 3, activeCodingCount: title == "Boat" ? 2 : 0
+    private enum Scene: String, CaseIterable { case list, search, none, thread, working, queued, question, switcher, document, notices }
+
+    /// What the bridge would say, of which the app asks for the list and the conversation.
+    private static let bridge = #"""
+    #!/usr/bin/perl
+    use strict; use warnings; use JSON::PP;
+    $| = 1;
+    my $json = JSON::PP->new;
+    local $/; open my $f, "<", "$0.json"; my $data = $json->decode(<$f>); close $f; $/ = "\n";
+    while (<STDIN>) {
+        my $line = $json->decode($_);
+        print $json->encode({id => $line->{id}, ok => JSON::PP::true, data => $data->{$line->{cmd}{type}} // {}}), "\n";
+    }
+    """#
+
+    private static func state(_ palette: URL, _ scene: Scene, in folder: URL, isPrompt: Bool = false) async throws -> AppState {
+        let question = PendingQuestion(question: "Do you want me to book the ferry at nine?", kind: "yes_no", askedAtMs: 1)
+        func words(_ count: Int) -> String {
+            (1...count).map { "<h2>Part \($0)</h2><p>The ferry to the island leaves from the <strong>north quay</strong> at \($0) o'clock. It takes the long way when the wind is from the west, and nobody minds.</p><ul><li>a rope</li><li>a lamp</li></ul>" }.joined()
+        }
+        var turns = [
+            ViewerTurn(id: "3", turnId: 3, conversationId: 3, prompt: "When does the ferry to the island leave, and from where?", status: "completed", markdown: "a", html: words(3)),
+            ViewerTurn(id: "4", turnId: 4, conversationId: 3, prompt: "And on Sunday?", status: "completed", markdown: "a", html: words(2)),
+        ]
+        switch scene {
+        case .working, .queued: turns.append(ViewerTurn(id: "9", turnId: 9, conversationId: 3, prompt: "Then book it.", status: "running", markdown: "a", html: "<p>I look at the timetable of the harbour first.</p>"))
+        case .question: turns.append(ViewerTurn(id: "9", turnId: 9, conversationId: 3, prompt: "Then book it.", status: "needs_attention", pendingQuestion: question))
+        default: break
+        }
+        let day = { (ago: Int) in Calendar.current.date(byAdding: .day, value: -ago, to: .now)! }
+        var items = [
+            ("When does the ferry leave?", "At nine, from the north quay.", 0), ("Paint for the deck", "Two coats, and a day between them.", 0),
+            ("A name for the boat", "Three that nobody else in the harbour has.", 0), ("The wind on Sunday", "", 1),
+            ("Ropes that do not rot", "Polyester, and not nylon where it must not stretch.", 1), ("Mend the sail", "", 3),
+            ("What a brass heron costs", "More than a wooden one.", 3), ("Tides of the week", "High water is at four.", 9),
+            ("Who has the key of the shed", "Nobody has said.", 9), ("Lamps for the mast", "One white, one red and one green.", 9),
+        ].enumerated().map { index, item in
+            HistoryEntry(
+                id: "\(index)", turnId: UInt64(index + 4), conversationId: UInt64(index + 3), title: item.0, answerSnippet: item.1,
+                createdAtMs: Int64(day(item.2).timeIntervalSince1970 * 1_000) - 420_000, createdDate: day(item.2).localDate, status: "completed"
             )
         }
-        let schedules = [
-            ViewerScheduleSummary(id: 1, name: "brief", title: "Morning brief", managed: true, running: true, humanSchedule: "Every day at 7:00", profile: "deep"),
-            ViewerScheduleSummary(id: 2, name: "tide", title: "Tide table", humanSchedule: "Hourly", nextRunLocal: "10:00"),
-            ViewerScheduleSummary(id: 3, name: "leak", title: "Leak check", humanSchedule: "Hourly", profile: "fast", consecutiveFailures: 2, lastError: "No sensor answered."),
-            ViewerScheduleSummary(id: 4, name: "paint", title: "Paint", enabled: false, humanSchedule: "Mondays"),
-        ]
-        let memory = MemorySnapshot(
-            readOnly: [ReadOnlyMemoryFile(path: "/tmp/AGENTS.md", content: "a", chars: 300)], targetFile: "/tmp/memory.md",
-            targetContent: "The boat is blue.", targetMaxChars: 1_000, maxChars: 1_250
-        )
-        state.status = BridgeStatus(daemonConnected: tab != .memory, remoteMode: true)
-        state.historyFeed = ViewerHistoryFeed(
+        items[1].unseen = true
+        (items[3].failed, items[3].status, items[5].status) = (true, "failed", "cancelled")
+        let feed = scene == .none ? ViewerHistoryFeed() : ViewerHistoryFeed(
             activeThreads: [
-                ViewerActiveThread(
-                    id: "9", turnId: 9, conversationId: 9, status: "needs_attention", profile: "deep", title: "Book the ferry",
-                    pendingQuestion: PendingQuestion(question: "Which one do you want to take?")
-                ),
-                ViewerActiveThread(id: "8", turnId: 8, conversationId: 8, profile: "fast", projectSlug: "boat", elapsedSecs: 12, title: "Read the tides", latestStatus: "Reading"),
+                ViewerActiveThread(id: "29", turnId: 29, conversationId: 29, status: "needs_attention", elapsedSecs: 65, title: "Book the ferry", pendingQuestion: question),
+                ViewerActiveThread(id: "28", turnId: 28, conversationId: 28, elapsedSecs: 12, title: "Read the tides", latestStatus: "Reading the table of the harbour"),
+                ViewerActiveThread(id: "27", turnId: 27, conversationId: 27, status: "queued", title: "Sort the photos"),
             ],
-            items: ["fast", "deep", "carbon", "automated", ""].enumerated().map { index, profile in
-                HistoryEntry(
-                    id: "\(index)", turnId: UInt64(index + 1), turnCount: 2, title: "Conversation \(index)", answerSnippet: "The quay is wet.",
-                    profile: profile, createdDate: "2026-03-14", createdAt: "09:41", projectSlug: index % 2 == 0 ? "boat" : nil
-                )
-            }
+            items: items
         )
-        state.codingSessions = coding
-        state.projects = projects
-        state.schedules = schedules
-        state.memorySnapshot = memory
-        state.memoryDraft = String(repeating: "The boat is blue. ", count: 42)
-        state.memoryDirty = true
-        state.sidebarSelectionIndex = 1
-        if tab == .projects {
-            state.selectedProject = ViewerProjectDetail(summary: projects[0].summary, memory: memory, codingSessions: coding)
+        let thread = ViewerThread(id: "3", title: "When does the ferry leave?", turns: turns)
+        func json(_ value: some Encodable) throws -> Any { try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) }
+        let data: [String: Any] = try [
+            "load_history": json(feed), "load_thread": json(thread), "boot": ["assetsDir": "", "profileThinkingLabels": [:], "remarkableAvailable": false, "remarkableDir": ""],
+            "render_markdown_file": ["title": "Knots", "filePath": "/tmp/notes/knots.md", "html": words(6), "markdown": "a"],
+        ]
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("hc-gallery-\(UUID().uuidString)")
+        try bridge.write(to: script, atomically: true, encoding: .utf8)
+        try JSONSerialization.data(withJSONObject: data).write(to: URL(fileURLWithPath: script.path + ".json"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let state = AppState(bridge: BridgeClient(binaryOverride: script.path), themeManager: ThemeManager(paletteFile: palette), isPrompt: isPrompt)
+        state.conversation.view.pool.onCreate = OverlayTests.letItPaint
+        await state.boot()
+        switch scene {
+        case .list, .none: break
+        case .search:
+            state.library.query = "ferry"
+            try await Task.sleep(for: .milliseconds(400))
+        case .document: await state.openMarkdownFile("/tmp/notes/knots.md")
+        default: await state.selectTurn(3)
         }
-        if tab == .schedules {
-            state.selectedSchedule = ViewerScheduleDetail(summary: schedules[2], prompt: "Look for water.")
+        switch scene {
+        case .working, .queued:
+            state.handleBridgeEvent(BridgeEvent(event: "stream_snapshot", streamId: "1", data: [
+                "turnId": 9, "conversationId": 3, "status": "running", "prompt": "Then book it.", "html": .string(turns[2].html), "markdown": "a",
+            ]))
+            guard scene == .queued else { break }
+            state.conversation.receive(.queued(conversationId: 3, message: InboxMessage(text: "And take the bicycles along.", turnId: 31)), stream: nil)
+            state.conversation.receive("stream_inbox_queued", ["conversationId": 3, "message": ["text": "And take the bicycles along.", "from": "user"]], stream: 1)
+            state.composerText = "Window seats, if there are any"
+            state.conversation.view.scroll(to: .end)
+        case .question: state.conversation.view.scroll(to: .end)
+        case .switcher:
+            state.switcher.reset()
+            state.switcherVisible = true
+        case .thread: state.composerText = ""
+        case .notices:
+            state.composerText = "When does the ferry leave?"
+            state.composerHint = "Say what should be different"
+            state.findVisible = true
+            state.toasts = [.init(kind: .success, message: "Saved", path: "/tmp/a"), .init(kind: .warning, message: "Nearly full"), .init(kind: .error, message: "Not sent"), .init(message: "A note")]
+        default: break
         }
-        state.composerText = "When does the ferry leave?"
-        state.composerHint = "Say what should be different"
-        state.selectedProjectSlug = "boat"
-        state.sidebarVisible = true
-        state.selectedTab = tab
-        state.toasts = [.init(kind: .success, message: "Saved", path: "/tmp/a"), .init(kind: .warning, message: "Nearly full"), .init(kind: .error, message: "Not sent"), .init(message: "A note")]
         return state
     }
 

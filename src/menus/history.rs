@@ -1,12 +1,13 @@
 //! The conversations, active ones first.
 
 use super::list::{self, Answer, Board, List, Next, line, offer};
-use super::shell::{Action, Icon, Row, Shell, State, View};
+use super::shell::{Action, Body, Icon, Layout, Other, Row, Shell, State, View};
 use super::subject::Subject;
 use super::text::{ago, clean, fill, trunc};
 use super::tools::Tools;
 use super::{About, End, Page};
 use crate::copy;
+use crate::protocol::QuestionKind;
 use crate::store::{self, HistoryActiveThread, HistoryFeed, HistoryItem, TurnOrigin, TurnStatus};
 
 /// In the field.
@@ -111,16 +112,11 @@ fn activity(thread: &HistoryActiveThread) -> (&'static str, State, &'static str,
 
 impl History {
     fn icon(&self, item: &HistoryItem) -> String {
-        let schedule = item.schedule_name.as_deref().unwrap_or_default();
-        let own = self.board.tools.settings.schedules.get(schedule);
         let icon = match (item.status, item.origin) {
             (TurnStatus::Failed | TurnStatus::Cancelled, _) => "failed",
-            _ if own.is_some_and(|look| look.icon.is_some()) => {
-                return own.and_then(|look| look.icon.clone()).unwrap_or_default();
-            }
             (_, TurnOrigin::Distill) => "distill",
             (_, TurnOrigin::Schedule | TurnOrigin::ScheduleScript) => "schedule",
-            _ if !schedule.is_empty() => "schedule",
+            _ if item.schedule_name.is_some() => "schedule",
             (_, TurnOrigin::Voice) => "voice",
             _ => "typed",
         };
@@ -132,14 +128,26 @@ impl History {
         let words = &copy::shared().menus.row;
         let (icon, state, label, detail) = activity(thread);
         let talk = Talk::Active(thread);
-        let project = thread.project_slug.as_deref().unwrap_or_default();
         let question = thread.pending_question.as_ref();
+        let mut actions = vec![
+            Action::new("open", &words.open),
+            Action::new("reply", &words.reply).key("alt+r"),
+            Action::new("copy-prompt", &words.copy).key("alt+c"),
+            Action::new("cancel", &words.stop)
+                .key("alt+x")
+                .confirm(&copy::shared().menus.history.cancel_confirm),
+            Action::new("more", &words.more).key("alt+m"),
+            Action::new("copy-id", &words.copy_id).key("alt+i"),
+        ];
+        if question.is_some() {
+            actions[0].key = Some("alt+o".to_string());
+            actions.insert(0, Action::new("answer", &copy::shared().action.answer));
+        }
         let keywords = [
             "active conversation thread",
             thread.status.as_str(),
             "needs input",
             &thread.profile,
-            project,
             &format!("#{} #{}", thread.conversation_id, thread.id),
             &thread.request,
             thread.latest_status.as_deref().unwrap_or_default(),
@@ -149,22 +157,13 @@ impl History {
         ]
         .join(" ");
         Row {
-            subtitle: line([project, &detail]),
+            subtitle: line([&detail]),
             keywords: Some(clean(&keywords)),
             state: Some(state)
                 .filter(|s| *s != State::Other)
                 .into_iter()
                 .collect(),
-            actions: vec![
-                Action::new("open", &words.open),
-                Action::new("reply", &words.reply).key("alt+r"),
-                Action::new("copy-prompt", &words.copy).key("alt+c"),
-                Action::new("cancel", &words.stop)
-                    .key("alt+x")
-                    .confirm(&copy::shared().menus.history.cancel_confirm),
-                Action::new("more", &words.more).key("alt+m"),
-                Action::new("copy-id", &words.copy_id).key("alt+i"),
-            ],
+            actions,
             ..Row::new(talk.conversation().to_string(), trunc(&talk.title(), 56))
         }
         .icon(icon)
@@ -175,7 +174,6 @@ impl History {
         let all = copy::shared();
         let (words, row) = (&all.menus.history, &all.menus.row);
         let talk = Talk::Past(item);
-        let project = item.project_slug.as_deref().unwrap_or_default();
         let ended = match item.status {
             TurnStatus::Failed => &all.turn.failed,
             TurnStatus::Cancelled => &all.turn.cancelled,
@@ -197,14 +195,13 @@ impl History {
             &item.profile,
             item.status.as_str(),
             item.schedule_name.as_deref().unwrap_or_default(),
-            project,
             date.get(..10).unwrap_or_default(),
             &item.title,
             &item.answer_preview,
         ]
         .join(" ");
         Row {
-            subtitle: line([ended, project, &turns, &preview]),
+            subtitle: line([ended, &turns, &preview]),
             keywords: Some(clean(&keywords)),
             icon: Some(Icon::named(self.icon(item))),
             actions: vec![
@@ -235,6 +232,56 @@ impl History {
         })
     }
 
+    /// What a conversation asks, with its answers. Every other one is typed.
+    fn question(&self, row: &str) -> Option<(View, Vec<Row>)> {
+        let talk = self.find(row)?;
+        let Talk::Active(thread) = &talk else {
+            return None;
+        };
+        let asked = thread.pending_question.as_ref()?;
+        let words = &copy::shared().turn;
+        let rows = match asked.kind {
+            QuestionKind::YesNo => vec![Row::new("yes", &words.yes), Row::new("no", &words.no)],
+            QuestionKind::Open => Vec::new(),
+        };
+        let view = View {
+            id: format!("question:{row}"),
+            parent: Some(HOME.to_string()),
+            layout: match asked.kind {
+                QuestionKind::YesNo => Layout::Buttons,
+                QuestionKind::Open => Layout::List,
+            },
+            body: Some(Body {
+                icon: Some(Icon::named("question")),
+                state: State::Urgent,
+                caption: Some(talk.title()),
+                text: Some(asked.question.clone()),
+                markdown: true,
+                ..Body::default()
+            }),
+            other: Some(Other {
+                id: "answer".to_string(),
+                label: words.send_answer.clone(),
+                ..Other::default()
+            }),
+            ..View::list("", &words.answer_hint)
+        };
+        Some((list::actions(view, ICON), rows))
+    }
+
+    fn answer(&mut self, row: &str, action: &str, answer: &str) {
+        let Some(talk) = self.find(row) else {
+            return;
+        };
+        let (conversation, answer) = (talk.conversation(), answer.to_string());
+        let daemon = self.board.tools.daemon.clone();
+        // The row says by itself that the conversation goes on
+        self.board.act(row, action, async move {
+            daemon.answer(conversation, answer).await?;
+            Ok(String::new())
+        });
+    }
+
     fn actions(&self, row: &str) -> Option<(View, Vec<Row>)> {
         let talk = self.find(row)?;
         let words = &copy::shared().menus.history;
@@ -260,7 +307,7 @@ impl History {
                     },
                 };
                 let cancel = Action::new("cancel", &words.cancel).confirm(&words.cancel_confirm);
-                let rows = vec![
+                let mut rows = vec![
                     offer("open", "window", &words.open_live, ""),
                     offer(
                         "reply",
@@ -268,12 +315,19 @@ impl History {
                         &copy::shared().menus.row.reply,
                         &words.reply_hint,
                     ),
-                    offer("nudge", "steer", &composer.nudge_now, &composer.nudge_hint),
                     Row {
                         actions: vec![cancel],
                         ..offer("cancel", "stop", &words.cancel, "")
                     },
                 ];
+                if thread.pending_question.is_some() {
+                    let answer = &copy::shared().action.answer;
+                    rows.insert(0, offer("answer", "question", answer, ""));
+                } else {
+                    // A question would take it as its answer
+                    let (nudge, hint) = (&composer.nudge_now, &composer.nudge_hint);
+                    rows.insert(2, offer("nudge", "steer", nudge, hint));
+                }
                 (subject, rows)
             }
             Talk::Past(item) => {
@@ -330,7 +384,6 @@ impl History {
 
 const HOME: &str = "history";
 const NEW: &str = "ask";
-const SCHEDULES: &str = "schedules";
 
 impl List for History {
     type Found = HistoryFeed;
@@ -346,8 +399,8 @@ impl List for History {
     }
 
     fn take(&mut self, mut feed: HistoryFeed) {
-        feed.items.append(&mut feed.older_unseen);
-        store::unseen_first(&mut feed.items);
+        // What was not seen first, and both by time.
+        feed.items.sort_by_key(|item| !item.unseen);
         self.feed = Some(feed);
     }
 
@@ -379,25 +432,25 @@ impl List for History {
                 &words.ask.placeholder,
                 &words.empty.conversations,
             ));
-            rows.push(offer(
-                SCHEDULES,
-                "clock",
-                &words.menus.history.schedules,
-                "",
-            ));
         }
         (view, rows)
     }
 
-    fn submenu(&self, row: &str) -> Option<(View, Vec<Row>)> {
-        self.actions(row)
+    fn submenu(&self, row: &str, page: &str) -> Option<(View, Vec<Row>)> {
+        match page {
+            "more" => self.actions(row),
+            "answer" => self.question(row),
+            _ => None,
+        }
+    }
+
+    fn typed(&mut self, row: &str, text: &str) {
+        self.answer(row, "answer", text);
     }
 
     fn act(&mut self, row: &str, action: &str) -> Next {
-        match row {
-            NEW => return self.ask(About::default()),
-            SCHEDULES => return Next::Open(Page::Schedules),
-            _ => {}
+        if row == NEW {
+            return self.ask(About::default());
         }
         let Some(talk) = self.find(row) else {
             return Next::Stay;
@@ -416,6 +469,9 @@ impl List for History {
         let view = ["view", "--turn-id", &turn_id, "--focus-composer"];
         match action {
             "follow-up" => self.board.open(&view),
+            // What the button says, as the apps do it
+            "yes" => self.answer(row, action, &copy::shared().turn.yes),
+            "no" => self.answer(row, action, &copy::shared().turn.no),
             "reply" => return self.ask(about),
             "nudge" => {
                 return self.ask(About {
@@ -468,10 +524,9 @@ impl List for History {
 #[cfg(test)]
 mod tests {
     use super::super::daemon::Failure;
-    use super::super::settings::{ScheduleLook, Settings};
     use super::super::test::{Bench, FakeDaemon, Shown, Window};
     use super::*;
-    use crate::protocol::{Reply, Request};
+    use crate::protocol::{QuestionKind, Reply, Request};
 
     fn action<'a>(row: &'a Row, id: &str) -> &'a Action {
         let mut actions = row.actions.iter();
@@ -489,15 +544,7 @@ mod tests {
     }
 
     async fn opened(bench: &Bench, daemon: &FakeDaemon) -> (Window, Tools) {
-        let looks = [("morning-digest", "morning-digest")].map(|(name, icon)| {
-            let icon = Some(icon.to_string());
-            (name.to_string(), ScheduleLook { title: None, icon })
-        });
-        let settings = Settings {
-            schedules: looks.into(),
-            ..bench.settings()
-        };
-        let tools = bench.tools_with(daemon, settings, vec![], []);
+        let tools = bench.tools(daemon);
         let mut window = bench.open(Page::History, &tools);
         window
             .until(|page| !page.rows.is_empty() && !page.view.busy)
@@ -552,7 +599,7 @@ mod tests {
             [
                 (
                     "Plan the garden",
-                    "garden · Raised beds or pots?",
+                    "Raised beds or pots?",
                     "Needs your input",
                     "question",
                     State::Urgent
@@ -569,7 +616,7 @@ mod tests {
                     "Good morning",
                     "2 widgets",
                     "Not seen yet",
-                    "morning-digest",
+                    "schedule",
                     none
                 ),
                 (
@@ -589,7 +636,7 @@ mod tests {
             ]
         );
         let words = page.row("41").keywords.as_deref().unwrap();
-        for word in ["needs input", "active", "deep", "garden", "#41 #43", "pots"] {
+        for word in ["needs input", "active", "deep", "#41 #43", "pots"] {
             assert!(words.contains(word), "{word}: {words}");
         }
         let words = page.row("36").keywords.as_deref().unwrap();
@@ -601,7 +648,8 @@ mod tests {
         }
         assert_eq!(
             keys(page.row("41")),
-            "enter:open alt+r:reply alt+c:copy-prompt alt+x:cancel alt+m:more alt+i:copy-id"
+            "enter:answer alt+o:open alt+r:reply alt+c:copy-prompt alt+x:cancel alt+m:more \
+             alt+i:copy-id"
         );
         assert_eq!(action(page.row("41"), "cancel").label, "Stop");
         assert_eq!(
@@ -709,7 +757,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_conversations_it_leads_to_others() {
+    async fn without_conversations_it_leads_to_the_question() {
         let bench = Bench::new("history-empty");
         let daemon = FakeDaemon::start(&bench);
         daemon.answer(|request| {
@@ -717,7 +765,6 @@ mod tests {
                 now_ms: 1,
                 items: vec![],
                 active_threads: vec![],
-                older_unseen: vec![],
             })
         });
         let (mut window, _tools) = opened(&bench, &daemon).await;
@@ -726,11 +773,7 @@ mod tests {
             (ask.title.as_str(), ask.hint.as_deref()),
             ("Ask Computer…", Some("No conversations yet"))
         );
-        window.pick("schedules", "open").await;
-        window.until(on("schedules")).await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("history"));
-        window.back().await;
-        window.until(on("history")).await;
+        assert_eq!(window.page.rows.len(), 1);
         window.pick("ask", "open").await;
         window.until(|page| page.view.id == "ask").await;
         assert_eq!(window.page.view.parent.as_deref(), Some("history"));
@@ -754,7 +797,14 @@ mod tests {
         assert_eq!(body.caption.as_deref(), Some("Needs your input"));
         assert_eq!(body.detail.as_deref(), Some("Raised beds or pots?"));
         assert_eq!(body.state, State::Urgent);
-        let order = ["open", "reply", "nudge", "cancel", "copy-prompt", "copy-id"];
+        let order = [
+            "answer",
+            "open",
+            "reply",
+            "cancel",
+            "copy-prompt",
+            "copy-id",
+        ];
         assert_eq!(page.ids(), order);
         assert_eq!(page.row("copy-id").hint.as_deref(), Some("#41"));
         assert!(page.row("cancel").actions[0].confirm.is_some());
@@ -764,16 +814,99 @@ mod tests {
         window.until(|page| page.note.is_some()).await;
         assert_eq!(window.page.view.id, "history");
 
-        window.pick("41", "more").await;
-        window.until(on("conversation:41")).await;
+        window.pick("44", "more").await;
+        window.until(on("conversation:44")).await;
         window.pick("nudge", "open").await;
         window.until(|page| page.view.id == "ask").await;
-        assert_eq!(window.page.view.parent.as_deref(), Some("conversation:41"));
+        assert_eq!(window.page.view.parent.as_deref(), Some("conversation:44"));
         window.back().await;
-        window.until(on("conversation:41")).await;
+        window.until(on("conversation:44")).await;
         window.back().await;
         window.until(on("history")).await;
-        assert_eq!(window.page.view.select.as_deref(), Some("41"));
+        assert_eq!(window.page.view.select.as_deref(), Some("44"));
+        window.cancel().await;
+    }
+
+    fn asks(kind: QuestionKind) -> impl Fn(&Request) -> Option<Reply> {
+        move |request| match request {
+            Request::HistoryFeed { .. } => {
+                let mut feed = super::super::test::made_up(request);
+                let Reply::HistoryFeed { active_threads, .. } = &mut feed else {
+                    unreachable!("the feed is one");
+                };
+                active_threads[0].pending_question.as_mut().unwrap().kind = kind;
+                Some(feed)
+            }
+            Request::AnswerQuestion { .. } => Some(Reply::Ok {
+                message: String::new(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn answered(daemon: &FakeDaemon) -> Vec<(u64, String)> {
+        let asked = daemon.asked().into_iter();
+        let answers = asked.filter_map(|request| match request {
+            Request::AnswerQuestion {
+                conversation_id,
+                answer,
+            } => Some((conversation_id, answer)),
+            _ => None,
+        });
+        answers.collect()
+    }
+
+    #[tokio::test]
+    async fn a_question_is_answered_with_a_button_or_with_words() {
+        for (kind, ids, pick, query, sent) in [
+            (QuestionKind::YesNo, vec!["yes", "no"], "no", "", "No"),
+            (
+                QuestionKind::YesNo,
+                vec!["yes", "no"],
+                "",
+                "Later ",
+                "Later",
+            ),
+            (QuestionKind::Open, vec![], "", "Pots", "Pots"),
+        ] {
+            let bench = Bench::new(&format!("history-question-{sent}"));
+            let daemon = FakeDaemon::start(&bench);
+            daemon.answer(asks(kind));
+            let (mut window, _tools) = opened(&bench, &daemon).await;
+            window.pick("41", "answer").await;
+            let there = ids.len();
+            let page = window
+                .until(|page| page.view.id == "question:41" && page.rows.len() == there)
+                .await;
+            assert_eq!(page.ids(), ids);
+            assert_eq!(page.view.parent.as_deref(), Some("history"));
+            assert_eq!(page.view.placeholder.as_deref(), Some("Type your answer…"));
+            assert_eq!(page.view.other.as_ref().unwrap().label, "Send answer");
+            let body = page.view.body.as_ref().unwrap();
+            assert_eq!(body.text.as_deref(), Some("Raised beds or pots?"));
+            assert_eq!(body.caption.as_deref(), Some("Plan the garden"));
+            window.act(pick, "", query).await;
+            window.until(on("history")).await;
+            assert_eq!(window.page.view.select.as_deref(), Some("41"));
+            assert_eq!(answered(&daemon), [(41, sent.to_string())]);
+            window.cancel().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_was_refused_leaves_the_question() {
+        let bench = Bench::new("history-question-refused");
+        let daemon = FakeDaemon::start(&bench);
+        daemon.answer(asks(QuestionKind::YesNo));
+        let (mut window, _tools) = opened(&bench, &daemon).await;
+        window.pick("41", "answer").await;
+        window.until(on("question:41")).await;
+        daemon.refuse(crate::node::NOT_CONNECTED);
+        window.pick("yes", "").await;
+        assert_eq!(window.error().await, Failure::Offline.to_string());
+        assert_eq!(window.page.view.id, "question:41");
+        window.back().await;
+        window.until(on("history")).await;
         window.cancel().await;
     }
 

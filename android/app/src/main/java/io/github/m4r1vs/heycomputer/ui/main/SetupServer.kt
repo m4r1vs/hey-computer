@@ -235,7 +235,7 @@ internal fun LookaheadScope.SetupServer(
                 ) { Text("Unenroll") }
             },
             dismissButton = {
-                TextButton(onClick = { asksToUnenroll = false }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
+                TextButton(onClick = { asksToUnenroll = false }, shapes = ButtonDefaults.shapes()) { Text(SharedCopy.shared.action.cancel) }
             },
         )
     }

@@ -1,13 +1,12 @@
 //! Centralized GTK4 keyboard dispatcher for `hey-computer-viewer`.
 //!
-//! Implements the complete Linux keymap documented in `docs/VIEWER_SHORTCUTS.md`:
-//! - Strict 5-step `Escape` chain via [`super::state::resolve_escape`] (never cancels running turns)
-//! - Global `Ctrl+q` window close
-//! - Input Mode shortcuts (Composer `Enter`/`Shift+Enter`/`Ctrl+Enter`/`Ctrl+Shift+Enter`/`Ctrl+g`,
-//!   Memory `Ctrl+s`, `Ctrl+w` word-delete backward, Find `Enter`/`Shift+Enter`, Drawer search nav)
-//! - Drawer Mode shortcuts (`p`, `s`, `m`, `i`, `/`, `j`/`k`/`Up`/`Down`/`Ctrl+n`/`Ctrl+p`, `Enter`, `q`)
-//! - Normal Mode Vim navigation (`j`/`k`, `Ctrl+y`, `Ctrl+d`/`Ctrl+u`, `gg`/`G`, `Ctrl+o`/`Ctrl+i`,
-//!   `/`/`Ctrl+f`, `n`/`N`, `i`/`c`, `y`/`Y`, `#`, `v`, `Ctrl+e`, `s`, `I`, `D`, `?`, `q`/`Ctrl+w`, `h`, `M`)
+//! Implements the Linux column of `docs/VIEWER_SHORTCUTS.md`:
+//! - `Escape` takes one layer after the other away ([`super::state::resolve_escape`]) and never
+//!   stops a running answer
+//! - `Ctrl+q` closes the window and `Ctrl+k` opens the switcher, wherever the focus is
+//! - keys of the focused input: the composer, the search of a list, Find, and `Ctrl+w` in all
+//! - keys of the lists: the switcher, and the page with all conversations
+//! - everything else: the Vim keys of a conversation
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -16,7 +15,7 @@ use std::time::{Duration, Instant};
 use gtk4::{gdk, glib, prelude::*};
 
 use super::overlays::ModalKind;
-use super::state::{DrawerTab, EscapeAction, EscapeContext, resolve_escape};
+use super::state::{EscapeAction, EscapeContext, resolve_escape};
 
 const GG_CHORD_TIMEOUT: Duration = Duration::from_millis(380);
 
@@ -24,12 +23,14 @@ const GG_CHORD_TIMEOUT: Duration = Duration::from_millis(380);
 pub struct KeyDispatcher {
     pub window: gtk4::ApplicationWindow,
     pub find_entry: gtk4::Entry,
-    pub drawer_search_entry: gtk4::Entry,
-    pub drawer_memory_view: gtk4::TextView,
+    pub switcher_entry: gtk4::Text,
+    pub list_entry: gtk4::Text,
     pub composer_view: gtk4::TextView,
-    pub get_project_memory_view: Rc<dyn Fn() -> Option<(String, gtk4::TextView)>>,
-    pub is_drawer_open: Rc<dyn Fn() -> bool>,
-    pub drawer_tab: Rc<dyn Fn() -> DrawerTab>,
+    pub is_switcher_open: Rc<dyn Fn() -> bool>,
+    /// The page with all conversations is shown.
+    pub is_on_list: Rc<dyn Fn() -> bool>,
+    pub has_way_back: Rc<dyn Fn() -> bool>,
+    pub is_menu_open: Rc<dyn Fn() -> bool>,
     pub is_find_open: Rc<dyn Fn() -> bool>,
     pub modal_kind: Rc<dyn Fn() -> ModalKind>,
     pub has_card_day_selected: Rc<dyn Fn() -> bool>,
@@ -37,7 +38,9 @@ pub struct KeyDispatcher {
     // Escape / window / overlays
     pub on_reset_card_day: Rc<dyn Fn()>,
     pub on_close_modal: Rc<dyn Fn()>,
-    pub on_close_drawer: Rc<dyn Fn()>,
+    pub on_close_menu: Rc<dyn Fn()>,
+    pub on_close_switcher: Rc<dyn Fn()>,
+    pub on_clear_list_search: Rc<dyn Fn()>,
     pub on_close_find: Rc<dyn Fn()>,
     pub on_close_window: Rc<dyn Fn()>,
 
@@ -65,28 +68,28 @@ pub struct KeyDispatcher {
     pub on_toggle_info: Rc<dyn Fn()>,
     pub on_toggle_drop_cap: Rc<dyn Fn()>,
     pub on_toggle_shortcuts: Rc<dyn Fn()>,
-    pub on_toggle_drawer: Rc<dyn Fn()>,
-    pub on_open_drawer_tab: Rc<dyn Fn(DrawerTab)>,
 
-    // Drawer open navigation
-    pub on_open_projects_overview: Rc<dyn Fn()>,
-    pub on_open_schedules_overview: Rc<dyn Fn()>,
-    pub on_drawer_move: Rc<dyn Fn(isize)>,
-    pub on_drawer_activate: Rc<dyn Fn()>,
+    // The switcher, and the list that is shown
+    pub on_toggle_switcher: Rc<dyn Fn()>,
+    pub on_open_list: Rc<dyn Fn()>,
+    pub on_list_move: Rc<dyn Fn(isize)>,
+    /// To another answer of a question. False if there is none to choose.
+    pub on_list_answer: Rc<dyn Fn(isize) -> bool>,
+    pub on_list_activate: Rc<dyn Fn()>,
 
-    // Composer & Memory input actions
+    // Composer
     pub on_composer_send: Rc<dyn Fn()>,
-    pub on_composer_steer: Rc<dyn Fn()>,
+    pub on_composer_nudge: Rc<dyn Fn()>,
     pub on_composer_external_edit: Rc<dyn Fn()>,
-    pub on_save_memory: Rc<dyn Fn()>,
-    pub on_save_project_memory: Rc<dyn Fn(String, String)>,
+    /// Presses a button of the question that is open, yes or no. False if there is none.
+    pub on_answer: Rc<dyn Fn(bool) -> bool>,
 }
 
 /// Attach the Capture-phase `EventControllerKey` onto `dispatcher.window`.
 pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
     let controller = gtk4::EventControllerKey::new();
     controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    let last_g: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+    let last_g = Cell::new(None::<Instant>);
 
     let window = dispatcher.window.clone();
     controller.connect_key_pressed(move |_ctrl, key, _keycode, mods| {
@@ -94,57 +97,83 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         let super_mod = mods.contains(gdk::ModifierType::SUPER_MASK);
+        let last = last_g.take();
         let ctrl_only = ctrl && !alt && !super_mod && !shift;
         let no_mods = !ctrl && !alt && !super_mod;
 
         // 1. Ctrl+q ALWAYS closes the window.
         if ctrl && !alt && !super_mod && matches!(key, gdk::Key::q | gdk::Key::Q) {
-            last_g.set(None);
             (dispatcher.on_close_window)();
+            return glib::Propagation::Stop;
+        }
+
+        let modal_open = (dispatcher.modal_kind)() != ModalKind::None;
+        if ctrl_only && !modal_open && matches!(key, gdk::Key::k | gdk::Key::K) {
+            if (dispatcher.is_on_list)() && !(dispatcher.is_switcher_open)() {
+                dispatcher.list_entry.grab_focus();
+            } else {
+                (dispatcher.on_toggle_switcher)();
+            }
             return glib::Propagation::Stop;
         }
 
         let focus = gtk4::prelude::GtkWindowExt::focus(&dispatcher.window);
         let find_focused = is_within_widget(focus.as_ref(), &dispatcher.find_entry);
-        let drawer_search_focused =
-            is_within_widget(focus.as_ref(), &dispatcher.drawer_search_entry);
-        let drawer_memory_focused =
-            is_within_widget(focus.as_ref(), &dispatcher.drawer_memory_view);
+        let switcher_open = (dispatcher.is_switcher_open)();
+        let list_focused = is_within_widget(focus.as_ref(), &dispatcher.list_entry);
         let composer_focused = is_within_widget(focus.as_ref(), &dispatcher.composer_view);
-        let project_mem_info = (dispatcher.get_project_memory_view)();
-        let project_memory_focused = project_mem_info
-            .as_ref()
-            .is_some_and(|(_, tv)| is_within_widget(focus.as_ref(), tv));
         let input_focused = focus.as_ref().is_some_and(is_text_input_widget);
 
-        // 2. Exact 5-step Escape chain (NEVER cancels active streams).
+        // 2. Escape (never stops a running answer).
         if key == gdk::Key::Escape {
-            last_g.set(None);
             let action = resolve_escape(EscapeContext {
                 has_card_day_selected: (dispatcher.has_card_day_selected)(),
                 input_focused,
                 find_input_focused: find_focused,
-                modal_or_popover_open: (dispatcher.modal_kind)() != ModalKind::None,
-                drawer_open: (dispatcher.is_drawer_open)(),
+                list_search_focused: list_focused,
+                modal_or_popover_open: modal_open || (dispatcher.is_menu_open)(),
+                switcher_open,
                 find_open: (dispatcher.is_find_open)(),
+                way_back: (dispatcher.is_on_list)() && (dispatcher.has_way_back)(),
             });
             match action {
                 EscapeAction::ResetCardDay => (dispatcher.on_reset_card_day)(),
                 EscapeAction::BlurInput => {
                     gtk4::prelude::GtkWindowExt::set_focus(&dispatcher.window, gtk4::Widget::NONE);
                 }
-                EscapeAction::CloseModalOrPopover => (dispatcher.on_close_modal)(),
-                EscapeAction::CloseDrawer => (dispatcher.on_close_drawer)(),
+                EscapeAction::ClearListSearch => (dispatcher.on_clear_list_search)(),
+                EscapeAction::CloseModalOrPopover => {
+                    (dispatcher.on_close_menu)();
+                    (dispatcher.on_close_modal)();
+                }
+                EscapeAction::CloseSwitcher => (dispatcher.on_close_switcher)(),
+                EscapeAction::BackToConversation => (dispatcher.on_jump_back)(),
                 EscapeAction::CloseFind => (dispatcher.on_close_find)(),
                 EscapeAction::CloseWindow => (dispatcher.on_close_window)(),
             }
             return glib::Propagation::Stop;
         }
 
+        // The buttons of a question: with Alt also while something is typed
+        let answer = match key.to_unicode() {
+            Some('1') => Some(true),
+            Some('2') => Some(false),
+            _ => None,
+        };
+        if let Some(yes) = answer
+            && !ctrl
+            && !super_mod
+            && (alt || !input_focused)
+            && !modal_open
+            && !switcher_open
+            && !(dispatcher.is_on_list)()
+            && (dispatcher.on_answer)(yes)
+        {
+            return glib::Propagation::Stop;
+        }
+
         // 3. Input Mode (any Entry / TextView / card Field has focus).
         if input_focused {
-            last_g.set(None);
-
             // Ctrl+w deletes a word backward inside text inputs (matches docs/VIEWER_SHORTCUTS.md).
             if ctrl_only && matches!(key, gdk::Key::w | gdk::Key::W) {
                 if let Some(ref w) = focus
@@ -165,41 +194,38 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
                 return glib::Propagation::Stop;
             }
 
-            // Drawer search input navigation
-            if drawer_search_focused {
-                if key == gdk::Key::Down || (ctrl_only && matches!(key, gdk::Key::n | gdk::Key::N))
-                {
-                    (dispatcher.on_drawer_move)(1);
+            // The search of the switcher and of the page with all conversations
+            if switcher_open || list_focused {
+                let next = key == gdk::Key::Down
+                    || (ctrl_only && matches!(key, gdk::Key::n | gdk::Key::N | gdk::Key::j));
+                let back =
+                    key == gdk::Key::Up || (ctrl_only && matches!(key, gdk::Key::p | gdk::Key::P));
+                if next || back {
+                    (dispatcher.on_list_move)(if next { 1 } else { -1 });
                     return glib::Propagation::Stop;
                 }
-                if key == gdk::Key::Up || (ctrl_only && matches!(key, gdk::Key::p | gdk::Key::P)) {
-                    (dispatcher.on_drawer_move)(-1);
+                let entry = if switcher_open {
+                    &dispatcher.switcher_entry
+                } else {
+                    &dispatcher.list_entry
+                };
+                let side = match key {
+                    gdk::Key::Right => 1,
+                    gdk::Key::Left => -1,
+                    _ => 0,
+                };
+                // In text these move the cursor
+                if side != 0
+                    && no_mods
+                    && entry.text().is_empty()
+                    && (dispatcher.on_list_answer)(side)
+                {
                     return glib::Propagation::Stop;
                 }
                 if is_return_key(key) {
-                    (dispatcher.on_drawer_activate)();
+                    (dispatcher.on_list_activate)();
                     return glib::Propagation::Stop;
                 }
-            }
-
-            // Memory editor Ctrl+S
-            if drawer_memory_focused && ctrl_only && matches!(key, gdk::Key::s | gdk::Key::S) {
-                (dispatcher.on_save_memory)();
-                return glib::Propagation::Stop;
-            }
-
-            // Project Memory editor Ctrl+S
-            if project_memory_focused
-                && ctrl_only
-                && matches!(key, gdk::Key::s | gdk::Key::S)
-                && let Some((slug, tv)) = project_mem_info
-            {
-                let buf = tv.buffer();
-                let content = buf
-                    .text(&buf.start_iter(), &buf.end_iter(), false)
-                    .to_string();
-                (dispatcher.on_save_project_memory)(slug, content);
-                return glib::Propagation::Stop;
             }
 
             // Composer shortcuts
@@ -210,7 +236,7 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
                 }
                 if is_return_key(key) {
                     if ctrl && shift && !alt && !super_mod {
-                        (dispatcher.on_composer_steer)();
+                        (dispatcher.on_composer_nudge)();
                         return glib::Propagation::Stop;
                     }
                     if (shift || ctrl) && !alt && !super_mod {
@@ -230,7 +256,6 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
         // 4. Modal overlay open (non-input focus)
         let active_modal = (dispatcher.modal_kind)();
         if active_modal != ModalKind::None {
-            last_g.set(None);
             let is_shortcuts_toggle = active_modal == ModalKind::Shortcuts
                 && (key == gdk::Key::question || key.to_unicode() == Some('?'));
             let is_quit_modal = !shift && matches!(key, gdk::Key::q);
@@ -241,249 +266,96 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
             return glib::Propagation::Proceed;
         }
 
-        // 5. Slide-Over Drawer open (not typing)
-        if (dispatcher.is_drawer_open)() {
-            last_g.set(None);
-            if ctrl_only && matches!(key, gdk::Key::w | gdk::Key::W) {
-                (dispatcher.on_close_window)();
-                return glib::Propagation::Stop;
-            }
-            if ctrl_only && matches!(key, gdk::Key::f | gdk::Key::F) {
-                if (dispatcher.drawer_tab)() != DrawerTab::Memory {
-                    dispatcher.drawer_search_entry.grab_focus();
-                }
-                return glib::Propagation::Stop;
-            }
-            if ctrl_only && matches!(key, gdk::Key::n | gdk::Key::N) {
-                (dispatcher.on_drawer_move)(1);
-                return glib::Propagation::Stop;
-            }
-            if ctrl_only && matches!(key, gdk::Key::p | gdk::Key::P) {
-                (dispatcher.on_drawer_move)(-1);
-                return glib::Propagation::Stop;
-            }
-            if no_mods {
-                let ch = key.to_unicode();
-                match key {
-                    gdk::Key::Down => {
-                        (dispatcher.on_drawer_move)(1);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Up => {
-                        (dispatcher.on_drawer_move)(-1);
-                        return glib::Propagation::Stop;
-                    }
-                    k if is_return_key(k) => {
-                        (dispatcher.on_drawer_activate)();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-                match ch {
-                    Some('h') => {
-                        (dispatcher.on_close_drawer)();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('q') => {
-                        (dispatcher.on_close_drawer)();
-                        return glib::Propagation::Stop;
-                    }
-                    Some('p') => {
-                        if (dispatcher.drawer_tab)() == DrawerTab::Projects {
-                            (dispatcher.on_close_drawer)();
-                            (dispatcher.on_open_projects_overview)();
-                        } else {
-                            (dispatcher.on_open_drawer_tab)(DrawerTab::Projects);
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('s') => {
-                        if (dispatcher.drawer_tab)() == DrawerTab::Schedules {
-                            (dispatcher.on_close_drawer)();
-                            (dispatcher.on_open_schedules_overview)();
-                        } else {
-                            (dispatcher.on_open_drawer_tab)(DrawerTab::Schedules);
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('m') => {
-                        if (dispatcher.drawer_tab)() == DrawerTab::Memory {
-                            dispatcher.drawer_memory_view.grab_focus();
-                        } else {
-                            (dispatcher.on_open_drawer_tab)(DrawerTab::Memory);
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('i') => {
-                        if (dispatcher.drawer_tab)() == DrawerTab::Memory {
-                            dispatcher.drawer_memory_view.grab_focus();
-                        } else {
-                            (dispatcher.on_close_drawer)();
-                            (dispatcher.on_focus_composer)();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('/') => {
-                        if (dispatcher.drawer_tab)() != DrawerTab::Memory {
-                            dispatcher.drawer_search_entry.grab_focus();
-                        }
-                        return glib::Propagation::Stop;
-                    }
-                    Some('j') => {
-                        (dispatcher.on_drawer_move)(1);
-                        return glib::Propagation::Stop;
-                    }
-                    Some('k') => {
-                        (dispatcher.on_drawer_move)(-1);
-                        return glib::Propagation::Stop;
-                    }
-                    Some('?') => {
-                        (dispatcher.on_toggle_shortcuts)();
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
+        // 5. The switcher without the focus in its field, as after a click
+        if switcher_open {
+            dispatcher.switcher_entry.grab_focus_without_selecting();
             return glib::Propagation::Proceed;
         }
 
-        // 6. Normal Mode (no input focused, modal closed, drawer closed)
-        if ctrl_only {
-            last_g.set(None);
-            match key {
-                gdk::Key::y | gdk::Key::Y => {
-                    (dispatcher.on_scroll_step)(-36.0);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::d | gdk::Key::D => {
-                    (dispatcher.on_scroll_half_page)(true);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::u | gdk::Key::U => {
-                    (dispatcher.on_scroll_half_page)(false);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::o | gdk::Key::O => {
-                    (dispatcher.on_jump_back)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::i | gdk::Key::I => {
-                    (dispatcher.on_jump_forward)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::f | gdk::Key::F => {
-                    (dispatcher.on_open_find)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::e | gdk::Key::E => {
-                    (dispatcher.on_open_export)();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::w | gdk::Key::W => {
-                    (dispatcher.on_close_window)();
-                    return glib::Propagation::Stop;
-                }
-                _ => return glib::Propagation::Proceed,
-            }
-        }
-
-        if no_mods {
-            let ch = key.to_unicode();
-            if ch == Some('g') {
-                let now = Instant::now();
-                if last_g
-                    .get()
-                    .is_some_and(|prev| now.duration_since(prev) <= GG_CHORD_TIMEOUT)
-                {
-                    last_g.set(None);
-                    (dispatcher.on_jump_top)();
-                } else {
-                    last_g.set(Some(now));
-                }
+        // 6. All conversations
+        if (dispatcher.is_on_list)() {
+            let ch = key.to_unicode().filter(|_| no_mods);
+            let next = key == gdk::Key::Down
+                || ch == Some('j')
+                || (ctrl_only && matches!(key, gdk::Key::n | gdk::Key::j));
+            let back = key == gdk::Key::Up || ch == Some('k') || (ctrl_only && key == gdk::Key::p);
+            if next || back {
+                (dispatcher.on_list_move)(if next { 1 } else { -1 });
                 return glib::Propagation::Stop;
             }
-            last_g.set(None);
-
-            match ch {
-                Some('G') => {
-                    (dispatcher.on_jump_bottom)();
-                    return glib::Propagation::Stop;
-                }
-                Some('j') => {
-                    (dispatcher.on_scroll_step)(64.0);
-                    return glib::Propagation::Stop;
-                }
-                Some('k') => {
-                    (dispatcher.on_scroll_step)(-64.0);
-                    return glib::Propagation::Stop;
-                }
-                Some('/') => {
-                    (dispatcher.on_open_find)();
-                    return glib::Propagation::Stop;
-                }
-                Some('n') => {
-                    (dispatcher.on_find_next)();
-                    return glib::Propagation::Stop;
-                }
-                Some('N') => {
-                    (dispatcher.on_find_prev)();
-                    return glib::Propagation::Stop;
-                }
-                Some('i') | Some('c') => {
-                    (dispatcher.on_focus_composer)();
-                    return glib::Propagation::Stop;
-                }
-                Some('y') => {
-                    (dispatcher.on_copy_selection_or_md)();
-                    return glib::Propagation::Stop;
-                }
-                Some('Y') => {
-                    (dispatcher.on_copy_full_md)();
-                    return glib::Propagation::Stop;
-                }
-                Some('#') => {
-                    (dispatcher.on_copy_id)();
-                    return glib::Propagation::Stop;
-                }
-                Some('v') => {
-                    (dispatcher.on_save_vault)();
-                    return glib::Propagation::Stop;
-                }
-                Some('s') => {
-                    (dispatcher.on_toggle_speak)();
-                    return glib::Propagation::Stop;
-                }
-                Some('I') => {
-                    (dispatcher.on_toggle_info)();
-                    return glib::Propagation::Stop;
-                }
-                Some('D') => {
-                    (dispatcher.on_toggle_drop_cap)();
-                    return glib::Propagation::Stop;
-                }
-                Some('?') => {
-                    (dispatcher.on_toggle_shortcuts)();
-                    return glib::Propagation::Stop;
-                }
-                Some('q') => {
-                    (dispatcher.on_close_window)();
-                    return glib::Propagation::Stop;
-                }
-                Some('h') => {
-                    (dispatcher.on_toggle_drawer)();
-                    return glib::Propagation::Stop;
-                }
-                Some('M') => {
-                    (dispatcher.on_open_drawer_tab)(DrawerTab::Memory);
-                    return glib::Propagation::Stop;
-                }
-                _ => {}
+            if no_mods && is_return_key(key) {
+                (dispatcher.on_list_activate)();
+                return glib::Propagation::Stop;
             }
-        } else {
-            last_g.set(None);
+            let side = match key {
+                gdk::Key::Right => 1,
+                gdk::Key::Left => -1,
+                _ => 0,
+            };
+            if side != 0 && no_mods && (dispatcher.on_list_answer)(side) {
+                return glib::Propagation::Stop;
+            }
+            match ch {
+                Some('/' | 'i') => {
+                    dispatcher.list_entry.grab_focus();
+                }
+                Some('h') => (dispatcher.on_toggle_switcher)(),
+                Some('?') => (dispatcher.on_toggle_shortcuts)(),
+                Some('q') => (dispatcher.on_close_window)(),
+                _ if ctrl_only && matches!(key, gdk::Key::f) => {
+                    dispatcher.list_entry.grab_focus();
+                }
+                _ if ctrl_only && matches!(key, gdk::Key::w) => (dispatcher.on_close_window)(),
+                _ if ctrl_only && matches!(key, gdk::Key::o) => (dispatcher.on_jump_back)(),
+                _ if ctrl_only && matches!(key, gdk::Key::i) => (dispatcher.on_jump_forward)(),
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
         }
 
-        glib::Propagation::Proceed
+        // 7. A conversation, without the focus in an input
+        if ctrl_only {
+            match key {
+                gdk::Key::y | gdk::Key::Y => (dispatcher.on_scroll_step)(-36.0),
+                gdk::Key::d | gdk::Key::D => (dispatcher.on_scroll_half_page)(true),
+                gdk::Key::u | gdk::Key::U => (dispatcher.on_scroll_half_page)(false),
+                gdk::Key::o | gdk::Key::O => (dispatcher.on_jump_back)(),
+                gdk::Key::i | gdk::Key::I => (dispatcher.on_jump_forward)(),
+                gdk::Key::f | gdk::Key::F => (dispatcher.on_open_find)(),
+                gdk::Key::e | gdk::Key::E => (dispatcher.on_open_export)(),
+                gdk::Key::w | gdk::Key::W => (dispatcher.on_close_window)(),
+                _ => return glib::Propagation::Proceed,
+            }
+        } else if no_mods {
+            match key.to_unicode() {
+                Some('g') if last.is_some_and(|last| last.elapsed() <= GG_CHORD_TIMEOUT) => {
+                    (dispatcher.on_jump_top)();
+                }
+                Some('g') => last_g.set(Some(Instant::now())),
+                Some('G') => (dispatcher.on_jump_bottom)(),
+                Some('j') => (dispatcher.on_scroll_step)(64.0),
+                Some('k') => (dispatcher.on_scroll_step)(-64.0),
+                Some('/') => (dispatcher.on_open_find)(),
+                Some('n') => (dispatcher.on_find_next)(),
+                Some('N') => (dispatcher.on_find_prev)(),
+                Some('i') | Some('c') => (dispatcher.on_focus_composer)(),
+                Some('y') => (dispatcher.on_copy_selection_or_md)(),
+                Some('Y') => (dispatcher.on_copy_full_md)(),
+                Some('#') => (dispatcher.on_copy_id)(),
+                Some('v') => (dispatcher.on_save_vault)(),
+                Some('s') => (dispatcher.on_toggle_speak)(),
+                Some('I') => (dispatcher.on_toggle_info)(),
+                Some('D') => (dispatcher.on_toggle_drop_cap)(),
+                Some('?') => (dispatcher.on_toggle_shortcuts)(),
+                Some('q') => (dispatcher.on_close_window)(),
+                Some('h') => (dispatcher.on_toggle_switcher)(),
+                Some('H') => (dispatcher.on_open_list)(),
+                _ => return glib::Propagation::Proceed,
+            }
+        } else {
+            return glib::Propagation::Proceed;
+        }
+        glib::Propagation::Stop
     });
 
     window.add_controller(controller);

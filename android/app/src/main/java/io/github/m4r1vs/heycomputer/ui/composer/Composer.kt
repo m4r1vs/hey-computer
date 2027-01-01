@@ -49,24 +49,15 @@ class ComposerListening(
     val transcript: String,
     val level: () -> Float,
     val onStop: () -> Unit,
-    val stopLabel: String = "Stop dictation",
+    val stopLabel: String = SharedCopy.shared.composer.stopDictating,
     /** A tap on the transcript. */
     val onEdit: () -> Unit = onStop,
     /** The turning button got as far as from one of its points to the next. */
     val onBeat: () -> Unit = {},
 )
 
-/**
- * A running turn that can be cancelled, as soon as it [isReady]. The button turns along with it, but not while it
- * [isWaiting] for an answer: nothing goes on then.
- */
-class ComposerCancel(val isReady: Boolean, val isWaiting: Boolean = false, val onCancel: () -> Unit)
-
-/** While Computer works: what is sent then steers it at once. */
-internal val NUDGE_PLACEHOLDER get() = "Nudge ${SharedCopy.shared.brand.ai}…"
-
-/** Why a nudge that is written already cannot go. It is never the answer to a question that came meanwhile. */
-internal const val ANSWER_FIRST = "Answer above first"
+/** A running turn that can be cancelled, as soon as it [isReady]. */
+class ComposerCancel(val isReady: Boolean, val onCancel: () -> Unit)
 
 /**
  * The input bar of the whole app: a floating pill, and one button that turns into what can be done next.
@@ -88,6 +79,8 @@ fun Composer(
     enabled: Boolean = true,
     /** Whether text can go now. Unlike [enabled], it leaves the keyboard open. */
     canSend: Boolean = true,
+    /** What becomes of text that goes: [ComposerAction.SEND], [ComposerAction.QUEUE] or [ComposerAction.ANSWER]. */
+    sendAs: ComposerAction = ComposerAction.SEND,
     listening: ComposerListening? = null,
     cancel: ComposerCancel? = null,
     notice: ComposerNotice? = null,
@@ -103,7 +96,12 @@ fun Composer(
     speaker: Dp? = null,
 ) {
     val isListening = listening != null
-    val action = composerAction(isListening, hasText = text.isNotBlank(), canCancel = cancel != null)
+    val action = composerAction(
+        isListening = isListening,
+        hasText = text.isNotBlank(),
+        sendAs = sendAs,
+        canStop = cancel != null,
+    )
     val motion = MaterialTheme.motionScheme
     val colors = MaterialTheme.colorScheme
 
@@ -218,29 +216,30 @@ fun Composer(
                     ComposerButton(
                         action = action,
                         enabled = when (action) {
-                            ComposerAction.CANCEL -> cancel?.isReady == true
-                            ComposerAction.STOP -> true
-                            ComposerAction.SEND -> enabled && canSend
+                            ComposerAction.STOP -> cancel?.isReady == true
+                            ComposerAction.HEARD -> true
+                            ComposerAction.SEND, ComposerAction.QUEUE, ComposerAction.ANSWER -> enabled && canSend
                             ComposerAction.DICTATE -> enabled
                         },
                         label = when (action) {
-                            ComposerAction.DICTATE -> "Start dictation"
-                            ComposerAction.STOP -> listening?.stopLabel.orEmpty()
-                            ComposerAction.SEND -> "Send"
-                            ComposerAction.CANCEL -> "Cancel request"
+                            ComposerAction.DICTATE -> SharedCopy.shared.composer.dictate
+                            ComposerAction.HEARD -> listening?.stopLabel.orEmpty()
+                            ComposerAction.SEND -> SharedCopy.shared.composer.send
+                            ComposerAction.QUEUE -> SharedCopy.shared.composer.queue
+                            ComposerAction.ANSWER -> SharedCopy.shared.turn.sendAnswer
+                            ComposerAction.STOP -> SharedCopy.shared.composer.stop
                         },
-                        isStill = action == ComposerAction.CANCEL && cancel?.isWaiting == true,
                         loudness = { voice.loudness },
                         onStopBeat = listening?.onBeat ?: {},
                         onClick = {
                             when (action) {
                                 ComposerAction.DICTATE -> onDictate()
-                                ComposerAction.STOP -> listening?.onStop?.invoke()
-                                ComposerAction.SEND -> {
+                                ComposerAction.HEARD -> listening?.onStop?.invoke()
+                                ComposerAction.SEND, ComposerAction.QUEUE, ComposerAction.ANSWER -> {
                                     bar.holdText(written)
                                     onSend()
                                 }
-                                ComposerAction.CANCEL -> cancel?.onCancel?.invoke()
+                                ComposerAction.STOP -> cancel?.onCancel?.invoke()
                             }
                         },
                     )

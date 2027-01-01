@@ -48,16 +48,16 @@ final class ConversationViewTests: XCTestCase {
 
     private var parts: [ConversationBlock.Part] { stage.view.blocks.map(\.id.part) }
 
-    /// From an older bridge there is only the whole HTML, and from an older server no tree.
-    func testWhatIsOlderIsShownToo() async throws {
+    /// What did not come in parts, and a card that was stored before there were trees.
+    func testAWholeTextIsShown() async throws {
         let card: AnyCodable = ["id": "w", "kind": "custom_html", "title": "A map of the coves"]
-        var old = Made.turn(1, segments: [], widgets: [card])
-        if case .object(var turn) = old {
+        var stored = Made.turn(1, segments: [], widgets: [card])
+        if case .object(var turn) = stored {
             turn["segments"] = nil
             turn["html"] = "<h2>Coves</h2><p>There are <em>three</em> &amp; a <a href=\"https://example.org\">fourth</a>.</p>"
-            old = .object(turn)
+            stored = .object(turn)
         }
-        stage.load([old])
+        stage.load([stored])
         XCTAssertEqual(parts, [.prompt, .segment("m0"), .segment("c:w"), .footer])
         XCTAssertEqual(stage.view.blocks[1].text, "Coves\nThere are three & a fourth.\n")
         await stage.settle()
@@ -72,35 +72,18 @@ final class ConversationViewTests: XCTestCase {
 
     // MARK: Above the first turn
 
-    func testAnEmptyPageSaysWhatToDo() {
-        XCTAssertEqual(parts, [.empty])
+    /// The window has the list of conversations then.
+    func testAPageWithoutTurnsIsEmpty() {
+        XCTAssertEqual(parts, [])
         stage.load([])
-        XCTAssertEqual(stage.view.blocks.map(\.content), [.empty(title: "A")])
+        XCTAssertEqual(parts, [])
         // What was sent is about to come.
         stage.model.isSending = true
         XCTAssertEqual(parts, [])
         stage.load(Made.thread(1))
-        XCTAssertFalse(parts.contains(.empty))
         stage.model.receive(.cleared, stream: nil)
         stage.model.isSending = false
-        XCTAssertEqual(stage.view.blocks.map(\.content), [.empty(title: "")])
-    }
-
-    func testAThreadOfAProjectNamesItAboveTheFirstTurn() async {
-        func load(_ turns: Int, id: String) {
-            stage.model.receive(
-                "thread_loaded", ["thread": ["id": .string(id), "title": "A", "projectSlug": "boat", "turns": .array(Made.thread(turns))]],
-                stream: nil
-            )
-        }
-        load(1, id: "one")
-        XCTAssertEqual(stage.view.blocks[0].content, .project("boat"))
-        await stage.settle()
-        // It is in sight where the first turn is the last one, too.
-        XCTAssertEqual(stage.y, 0)
-        load(9, id: "nine")
-        await stage.settle()
-        XCTAssertGreaterThan(stage.y, 100)
+        XCTAssertEqual(stage.view.blocks.count, 0)
     }
 
     // MARK: Documents
@@ -109,7 +92,7 @@ final class ConversationViewTests: XCTestCase {
         let html = "<p>\(Made.prose(40))</p><div class=\"code-block\" data-code-index=\"0\" data-lang=\"sh\" data-raw=\"true\" data-runnable=\"true\"><div class=\"code-body\"><pre><code>true</code></pre></div></div><p>A brass heron.</p>"
         stage.load(Made.thread(9))
         await stage.settle()
-        let document = ConversationDocument(kind: .markdown, title: "Knots", path: "/tmp/knots.md")
+        let document = ConversationDocument(title: "Knots", path: "/tmp/knots.md")
         stage.model.receive(.documentLoaded(document, html: html), stream: nil)
         XCTAssertEqual(parts, [.document, .segment("m0")])
         XCTAssertEqual(stage.view.blocks[0].content, .document(document))
@@ -136,37 +119,13 @@ final class ConversationViewTests: XCTestCase {
         guard case .markdown(let part, let kept) = stage.view.blocks[1].content else { return XCTFail() }
         XCTAssertTrue(part.html.hasSuffix("<p>More.</p>"))
         XCTAssertEqual(kept.runs.count, 1)
-        stage.model.receive(.documentLoaded(ConversationDocument(kind: .markdown, title: "Bends", path: "b"), html: html), stream: nil)
+        stage.model.receive(.documentLoaded(ConversationDocument(title: "Bends", path: "b"), html: html), stream: nil)
         XCTAssertEqual(stage.y, 0)
 
         // What is asked here begins a conversation.
         stage.model.receive("stream_start", ["localId": "stream-1", "prompt": "And now?"], stream: 1)
         XCTAssertNil(stage.model.state.document)
         XCTAssertEqual(parts, [.prompt, .steps])
-    }
-
-    /// Two pages can show the same turn, and a result is only for the one that asked.
-    func testAResultIsForThePageThatAskedForIt() {
-        let other = ConversationModel(
-            assets: MarkdownAssets(file: { _ in nil }, image: { _ in nil }), look: stage.view.pool.look,
-            cards: CardContext(copy: SharedCopy.fallback.card, code: CodeColors(), accent: .blue), copy: .fallback, name: "detail:"
-        )
-        var block = ""
-        other.commands.run = { block = $2 }
-        for model in [stage.model, other] {
-            model.receive(.documentLoaded(ConversationDocument(kind: .project, title: "a", path: "a"), html: "<p>a</p>"), stream: nil)
-        }
-        XCTAssertEqual(stage.model.state.items[0].key, other.state.items[0].key)
-        other.view.actions.part(other.state.items[0].key, .run(CodeBlock(number: 0, lang: "sh", source: "true")))
-        for model in [stage.model, other] {
-            model.receive("code_run_started", ["blockId": .string(block)], stream: nil)
-        }
-        func runs(_ model: ConversationModel) -> Int {
-            guard case .markdown(_, let state)? = model.view.blocks.last?.content else { return -1 }
-            return state.runs.count
-        }
-        XCTAssertEqual(runs(stage.model), 0)
-        XCTAssertEqual(runs(other), 1)
     }
 
     /// Unless the reader has switched them off.

@@ -594,6 +594,11 @@ class OpenApiContractTest {
                 put("conversation_id", 7L)
                 put("message", sampleInbox)
             },
+            "inbox_removed" to buildJsonObject {
+                put("type", "inbox_removed")
+                put("conversation_id", 7L)
+                put("turn_id", 15L)
+            },
             "reset" to buildJsonObject {
                 put("type", "reset")
                 put("id", 1L)
@@ -1460,6 +1465,7 @@ class OpenApiContractTest {
             "question",
             "question_cleared",
             "inbox_queued",
+            "inbox_removed",
             "reset",
             "answer",
             "failed",

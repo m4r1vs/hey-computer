@@ -21,7 +21,7 @@ final class ConversationSequenceTests: XCTestCase {
     func testAnAskOverADocument() throws {
         var state = ConversationState()
         let reducer = ConversationReducer()
-        let notes = ConversationDocument(kind: .markdown, title: "Notes", path: "/tmp/notes.md")
+        let notes = ConversationDocument(title: "Notes", path: "/tmp/notes.md")
         reducer.reduce(&state, .documentLoaded(notes, html: "<p>Notes</p>"), stream: nil, nowMs: 1000)
         XCTAssertEqual(state.document, notes)
         let start = try XCTUnwrap(ConversationEvent(type: "stream_start", payload: [
@@ -84,9 +84,7 @@ final class ConversationSequenceTests: XCTestCase {
 
     /// Wrong: writes both.
     func testATurnIsWrittenByItsFirstStream() throws {
-        for name in [
-            "answer-has-the-id-of-the-turn-that-asked", "answer-on-a-second-stream-from-an-older-daemon", "a-second-stream-breaks-off",
-        ] {
+        for name in ["answer-has-the-id-of-the-turn-that-asked", "a-second-stream-breaks-off"] {
             let state = try ended(name)
             XCTAssertEqual(turns(state).map(\.turn.turnId), [12, 57, 58], name)
             let turn = try XCTUnwrap(turns(state).last)
@@ -177,8 +175,7 @@ final class ConversationSequenceTests: XCTestCase {
         XCTAssertEqual(after(["completed", "queued", "running"]), [60])
         XCTAssertEqual(after(["completed", "queued", "running"], snapshot(59)), [59])
 
-        // The end of a later turn says the same, but its text does not: a follow-up that the running
-        // turn took in has the same text from an older daemon, and its own id.
+        // The end of a later turn says the same, and no word before it.
         let later = ConversationEvent.start(StreamStart(localId: "stream-1", turnId: 60, conversationId: 58))
         let text = ConversationEvent.chunk(turnId: 60, delta: "Two", html: "Two")
         XCTAssertEqual(after(["running"], later, text), [58, 60])

@@ -12,7 +12,7 @@
 //! binary is refused, and read-only openers refuse an older one until the
 //! daemon has migrated it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -310,7 +310,8 @@ pub fn answer_of_taken(how: TakenAs, by: u64) -> String {
     format!("({words} turn #{by})")
 }
 
-fn taken_by(answer: &str) -> Option<u64> {
+/// Of an answer, what [`TurnRecord::taken_by`] says.
+pub fn taken_by(answer: &str) -> Option<u64> {
     let by = answer.strip_suffix(')')?.rsplit_once('#')?.1.parse().ok()?;
     [TakenAs::Absorbed, TakenAs::Answer]
         .into_iter()
@@ -903,9 +904,6 @@ impl Store {
                             ) {
                                 tracing::warn!("cannot finish turn {id}: {e}");
                             } else {
-                                if let Err(e) = see_older_runs_conn(&conn, id) {
-                                    tracing::warn!("{e:#}");
-                                }
                                 maybe_prune(&conn, &mut turns_since_prune);
                             }
                         }
@@ -2283,22 +2281,11 @@ fn migrate_to_v14(tx: &Connection) -> Result<()> {
 /// Which answers nobody has opened yet ([`Store::mark_seen`]). Every older
 /// answer counts as seen: a mark on all of them would say nothing.
 fn migrate_to_v15(tx: &Connection) -> Result<()> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name = 'unseen')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        tx.execute_batch(
-            "ALTER TABLE turns ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0 CHECK (unseen IN (0, 1));",
-        )
-        .context("adding unseen column to turns for schema v15")?;
-    }
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_turns_unseen ON turns(conversation_id) WHERE unseen = 1;",
+        "ALTER TABLE turns ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0 CHECK (unseen IN (0, 1));
+         CREATE INDEX idx_turns_unseen ON turns(conversation_id) WHERE unseen = 1;",
     )
-    .context("creating the index of unseen turns for schema v15")?;
-    Ok(())
+    .context("adding the unseen answers for schema v15")
 }
 
 /// Optimize the FTS5 index, run SQLite's query-planner optimizer, and reclaim
@@ -2695,19 +2682,6 @@ fn mark_seen_conn(conn: &Connection, id: u64) -> Result<usize> {
     .with_context(|| format!("marking turn {id} as seen"))
 }
 
-/// A schedule tells its news with its newest run. Every run is a conversation
-/// of its own, so without this a schedule that nobody reads would fill the front
-/// of each list with one mark a day.
-fn see_older_runs_conn(conn: &Connection, id: u64) -> Result<usize> {
-    conn.execute(
-        "UPDATE turns SET unseen = 0
-         WHERE unseen = 1 AND id < ?1
-           AND schedule_id = (SELECT schedule_id FROM turns WHERE id = ?1 AND unseen = 1)",
-        params![id as i64],
-    )
-    .with_context(|| format!("marking the runs before turn {id} as seen"))
-}
-
 fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> Result<usize> {
     let mut deleted = 0usize;
     // Hidden caller turns expire after `suppressed_days` (or 7 days when
@@ -3019,102 +2993,6 @@ pub fn is_turn_hidden(state_dir: &Path, id: u64) -> Result<bool> {
     Ok(hidden.unwrap_or(0) != 0)
 }
 
-/// Batch-resolve the latest displayable turn ID for each schedule in `jobs`
-/// using a single SQLite reader connection (eliminating N+1 connection opens).
-///
-/// Mirrors [`list_turns_for_schedule_job`]: prefers the newest completed turn
-/// with non-empty `answer` or `widgets` among the latest 5 turns for each
-/// schedule, falling back to the newest turn for that schedule, and falling
-/// back to `origin = 'distill'` for distill jobs with zero linked turns.
-pub fn latest_turn_ids_for_schedules(
-    state_dir: &Path,
-    jobs: &[ScheduleRecord],
-) -> Result<std::collections::HashMap<u64, u64>> {
-    let mut out = std::collections::HashMap::new();
-    if jobs.is_empty() {
-        return Ok(out);
-    }
-    let Some(conn) = open_reader_connection(state_dir)? else {
-        return Ok(out);
-    };
-
-    let mut per_sched = conn.prepare(
-        "SELECT id, status, trim(answer) != '', widgets_json != '' AND widgets_json != '[]'
-         FROM turns
-         WHERE schedule_id = ?1
-           AND hidden = 0
-         ORDER BY id DESC
-         LIMIT 5",
-    )?;
-
-    let pick_latest = |rows: &[(u64, String, bool, bool)]| -> Option<u64> {
-        rows.iter()
-            .find(|(_, st, has_ans, has_widgets)| st == "completed" && (*has_ans || *has_widgets))
-            .or_else(|| rows.first())
-            .map(|(id, _, _, _)| *id)
-    };
-
-    let mut distill_latest: Option<Option<u64>> = None;
-
-    for job in jobs {
-        let mut candidates: Vec<(u64, String, bool, bool)> = Vec::new();
-        let mapped = per_sched.query_map(params![job.id as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? != 0,
-                r.get::<_, i64>(3)? != 0,
-            ))
-        })?;
-        for row in mapped {
-            candidates.push(row?);
-        }
-
-        if let Some(id) = pick_latest(&candidates) {
-            out.insert(job.id, id);
-            continue;
-        }
-
-        let looks_distill = job.name.to_ascii_lowercase().contains("distill")
-            || job.script.to_ascii_lowercase().contains("distill");
-        if looks_distill {
-            let cached = match distill_latest {
-                Some(v) => v,
-                None => {
-                    let mut fb = conn.prepare(
-                        "SELECT id, status, trim(answer) != '', widgets_json != '' AND widgets_json != '[]'
-                         FROM turns
-                         WHERE origin = 'distill'
-                           AND hidden = 0
-                         ORDER BY id DESC
-                         LIMIT 5",
-                    )?;
-                    let mut fb_rows = Vec::new();
-                    let mapped_fb = fb.query_map([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)? != 0,
-                            r.get::<_, i64>(3)? != 0,
-                        ))
-                    })?;
-                    for row in mapped_fb {
-                        fb_rows.push(row?);
-                    }
-                    let resolved = pick_latest(&fb_rows);
-                    distill_latest = Some(resolved);
-                    resolved
-                }
-            };
-            if let Some(id) = cached {
-                out.insert(job.id, id);
-            }
-        }
-    }
-
-    Ok(out)
-}
-
 /// List recent turns linked to `schedule_id`, newest first (`ORDER BY id DESC`).
 ///
 /// When `schedule_id` has zero directly linked turns and the schedule row in
@@ -3218,7 +3096,16 @@ pub fn conversation_turns(
     include_later: bool,
     max_turns: usize,
 ) -> Result<Vec<TurnRecord>> {
-    conversation_page(state_dir, target_id, include_later, None, max_turns).map(|page| page.turns)
+    let completed = "t.status = 'completed'";
+    conversation_page_with(
+        state_dir,
+        target_id,
+        include_later,
+        None,
+        max_turns,
+        completed,
+    )
+    .map(|page| page.turns)
 }
 
 /// Whether a card started a turn with `action` in the conversation after turn
@@ -3289,8 +3176,10 @@ impl ConversationPage {
     }
 }
 
-/// [`conversation_turns`], of which only the newest `max_turns` (`0` = all) with an id below
-/// `before`. The rest is not read.
+/// A conversation as it is shown and replayed: the turns of [`conversation_turns`] and those that
+/// failed or were stopped, since such a request still says what the user wants and its steps may have
+/// had an effect. Only the newest `max_turns` (`0` = all) with an id below `before`; the rest is not
+/// read.
 pub fn conversation_page(
     state_dir: &Path,
     target_id: u64,
@@ -3304,38 +3193,18 @@ pub fn conversation_page(
         include_later,
         before,
         max_turns,
-        "'completed'",
+        &format!("t.status IN ('completed', 'failed') OR {WAS_STOPPED}"),
     )
 }
 
-/// [`conversation_turns`] with the failed and cancelled ones, for a session that
-/// has to know the whole conversation: a request that failed halfway still says
-/// what the user wants, and its steps may have had an effect.
-pub fn conversation_turns_for_replay(
-    state_dir: &Path,
-    target_id: u64,
-    include_later: bool,
-    max_turns: usize,
-) -> Result<Vec<TurnRecord>> {
-    conversation_page_with(
-        state_dir,
-        target_id,
-        include_later,
-        None,
-        max_turns,
-        "'completed', 'failed', 'cancelled'",
-    )
-    .map(|page| page.turns)
-}
-
-/// `statuses` goes into the SQL text: constants only.
+/// `which` goes into the SQL text: constants only.
 fn conversation_page_with(
     state_dir: &Path,
     target_id: u64,
     include_later: bool,
     before: Option<u64>,
     max_turns: usize,
-    statuses: &'static str,
+    which: &str,
 ) -> Result<ConversationPage> {
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(ConversationPage::default());
@@ -3365,10 +3234,10 @@ fn conversation_page_with(
     };
     let mut stmt = conn.prepare(&format!(
         "SELECT {TURN_COLUMNS}
-         FROM turns
+         FROM turns t
          WHERE conversation_id = ?1
            AND id <= ?2
-           AND status IN ({statuses})
+           AND ({which})
            AND hidden = ?3
          ORDER BY id DESC
          LIMIT ?4"
@@ -4481,26 +4350,6 @@ pub struct HistoryItem {
     /// `turn_seen` takes the mark away. With `no_threads` it is about this turn alone.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unseen: bool,
-    /// The turn of the conversation that ended last has failed. `status` does not say so without
-    /// `include_failed`: then the item is about the newest turn with an answer.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub failed: bool,
-}
-
-/// The most of [`HistoryFeed::older_unseen`].
-pub const MAX_OLDER_UNSEEN: usize = 20;
-
-/// In place of the condition of the query for `HistoryFeed::items`, whose last one is `(?6, ?7)`.
-const OLDER_UNSEEN: &str = "WHERE rn = 1
-                   AND (created_at, id) < (?6, ?7)
-                   AND EXISTS(SELECT 1 FROM turns u
-                              WHERE u.unseen = 1 AND u.conversation_id = conv_id)";
-
-/// Puts what was finished and not seen in front of the rest, and leaves the
-/// order of both by time. The feed itself stays in the order of time, because
-/// its clients make a heading for each day on the way.
-pub fn unseen_first(items: &mut [HistoryItem]) {
-    items.sort_by_key(|item| !item.unseen);
 }
 
 /// Single-shot read-only SQLite feed returned by `hey-computer history --json`.
@@ -4513,11 +4362,6 @@ pub struct HistoryFeed {
     pub active_threads: Vec<HistoryActiveThread>,
     /// The newest `limit` conversations.
     pub items: Vec<HistoryItem>,
-    /// Older ones than `items` that have an answer nobody has opened, the newest first and no more
-    /// than [`MAX_OLDER_UNSEEN`]. They are not in `items`, because a run of a schedule that nobody
-    /// opens stays unseen, and enough of them would leave no room for what somebody just read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub older_unseen: Vec<HistoryItem>,
 }
 
 /// Collapse whitespace, strip control/bidi chars, and truncate to `max` chars
@@ -4618,6 +4462,9 @@ fn derive_answer_preview(
     fail_reason: Option<&str>,
     suppressed_token: Option<&str>,
 ) -> String {
+    if taken_by(answer).is_some() {
+        return String::new();
+    }
     if !answer.trim().is_empty() {
         // Before cutting: half of a `**bold**` could not be read as Markdown any more.
         return compact_single_line(&markdown_reformed::plain_text(answer), 180);
@@ -4641,6 +4488,11 @@ fn derive_answer_preview(
     }
 }
 
+/// Of a turn `t`: it ran and was cancelled. A message that was taken back while
+/// it waited never was part of its conversation, and must not make it look
+/// stopped.
+const WAS_STOPPED: &str = "(t.status = 'cancelled' AND t.started_at IS NOT NULL)";
+
 /// Fast single-shot read-only SQLite feed of active/queued threads plus
 /// chronological (thread-collapsed) or FTS5-matched past history items.
 pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<HistoryFeed> {
@@ -4654,7 +4506,6 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
 
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(HistoryFeed {
-            older_unseen: Vec::new(),
             now_ms,
             query: raw_query,
             active_threads: Vec::new(),
@@ -4665,7 +4516,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
     let show_hidden = i64::from(opts.include_hidden);
     let project_param = opts.project.as_deref();
 
-    // 1. Active & queued threads (`needs_attention` -> `running` -> `queued`).
+    // 1. Active & queued conversations (`needs_attention` -> `running` -> `queued`).
     let mut active_threads = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -4690,8 +4541,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                           WHEN 'running' THEN 1
                           ELSE 2
                       END ASC,
-                      t.id ASC
-             LIMIT 20",
+                      t.id ASC",
         )?;
         let rows = stmt.query_map(params![show_hidden, project_param], |row| {
             let id: i64 = row.get(0)?;
@@ -4761,9 +4611,15 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                 pending_question,
             })
         })?;
+        // A follow-up that waits is part of its conversation, and no second one.
+        let mut listed = HashSet::new();
         for row in rows {
-            active_threads.push(row?);
+            let thread = row?;
+            if listed.insert(thread.conversation_id) {
+                active_threads.push(thread);
+            }
         }
+        active_threads.truncate(20);
     }
 
     let limit = opts.limit.clamp(1, 200) as i64;
@@ -4771,7 +4627,6 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
 
     // 2. History items: FTS5 search when query is provided, else chronological (optionally thread-collapsed).
     let mut items = Vec::new();
-    let mut older_unseen = Vec::new();
     if let Some(ref q) = raw_query {
         if let Some(fts_query) = build_fts_query(q, false) {
             let sql = if opts.no_threads {
@@ -4787,6 +4642,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                              ORDER BY root.id ASC LIMIT 1),
                             t.origin
                         ) AS root_origin,
+                        t.unseen,
                         bm25(turns_fts, 1.5, 1.0)
                           / (1.0 + (MAX(0, ?1 - t.created_at) / (86400000.0 * 30.0))) AS score
                  FROM turns_fts
@@ -4856,7 +4712,9 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                                AND root.hidden = 0
                              ORDER BY root.id ASC LIMIT 1),
                             r.origin
-                        ) AS root_origin
+                        ) AS root_origin,
+                        EXISTS(SELECT 1 FROM turns u
+                               WHERE u.conversation_id = r.conv_id AND u.unseen = 1) AS unseen
                  FROM ranked r
                  WHERE r.rn = 1
                  ORDER BY r.score ASC, r.created_at DESC, r.id DESC
@@ -4881,15 +4739,21 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
             }
         }
     } else {
-        let status_clause = if opts.include_suppressed {
-            "((t.status = 'completed' AND (length(trim(t.answer)) > 0 OR t.widgets_json != '[]')) \
-              OR t.status IN ('failed', 'cancelled', 'suppressed'))"
+        let also = if opts.include_suppressed {
+            format!("OR t.status IN ('failed', 'suppressed') OR {WAS_STOPPED}")
         } else if opts.include_failed {
-            "((t.status = 'completed' AND (length(trim(t.answer)) > 0 OR t.widgets_json != '[]')) \
-              OR t.status IN ('failed', 'cancelled'))"
+            format!("OR t.status = 'failed' OR {WAS_STOPPED}")
         } else {
-            "(t.status = 'completed' AND (length(trim(t.answer)) > 0 OR t.widgets_json != '[]'))"
+            String::new()
         };
+        // A message that another turn took in would stand for its conversation
+        // with words that are only for programs.
+        let [absorbed, answer] = [TakenAs::Absorbed, TakenAs::Answer]
+            .map(|how| answer_of_taken(how, 0).replace('0', "*"));
+        let status_clause = format!(
+            "((t.status = 'completed' AND (length(trim(t.answer)) > 0 OR t.widgets_json != '[]')
+               AND t.answer NOT GLOB '{absorbed}' AND t.answer NOT GLOB '{answer}') {also})"
+        );
 
         let sql = if opts.no_threads {
             format!(
@@ -4897,7 +4761,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                         t.lane, t.status, t.origin, t.profile, t.schedule_id, s.name,
                         t.created_at, t.request, t.request AS root_request, t.answer,
                         t.widgets_json, t.error_message, t.fail_reason, t.suppressed_token,
-                        t.project_slug, t.origin AS root_origin
+                        t.project_slug, t.origin AS root_origin, t.unseen
                  FROM turns t
                  LEFT JOIN schedules s ON s.id = t.schedule_id
                  WHERE {status_clause}
@@ -4953,7 +4817,9 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                  SELECT id, conv_id, turn_count, lane, status, origin, profile,
                         schedule_id, schedule_name, created_at, request, root_request,
                         answer, widgets_json, error_message, fail_reason, suppressed_token,
-                        project_slug, root_origin
+                        project_slug, root_origin,
+                        EXISTS(SELECT 1 FROM turns u
+                               WHERE u.conversation_id = conv_id AND u.unseen = 1) AS unseen
                  FROM filtered
                  WHERE rn = 1
                  ORDER BY created_at DESC, id DESC
@@ -4968,36 +4834,13 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         for row in rows {
             items.push(row?);
         }
-        if !opts.no_threads
-            && items.len() as i64 == limit
-            && let Some(last) = items.last()
-        {
-            let sql = sql.replace("WHERE rn = 1", OLDER_UNSEEN);
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                params![
-                    lane_param,
-                    opts.since_ms,
-                    show_hidden,
-                    project_param,
-                    MAX_OLDER_UNSEEN as i64,
-                    last.created_at_ms,
-                    last.id as i64
-                ],
-                |row| row_to_history_item(row, now_ms),
-            )?;
-            older_unseen = rows.collect::<rusqlite::Result<_>>()?;
-        }
     }
-    mark_history_items(&conn, &mut items, opts.no_threads)?;
-    mark_history_items(&conn, &mut older_unseen, opts.no_threads)?;
 
     Ok(HistoryFeed {
         now_ms,
         query: raw_query,
         active_threads,
         items,
-        older_unseen,
     })
 }
 
@@ -5183,45 +5026,8 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
         has_answer,
         error_preview,
         project_slug,
-        unseen: false,
-        failed: status == TurnStatus::Failed,
+        unseen: row.get("unseen")?,
     })
-}
-
-/// `HistoryItem::unseen` and `failed` of conversations, for which one look at
-/// the row that stands for a conversation is not enough.
-fn mark_history_items(
-    conn: &Connection,
-    items: &mut [HistoryItem],
-    no_threads: bool,
-) -> Result<()> {
-    let mut unseen = conn.prepare(if no_threads {
-        "SELECT EXISTS(SELECT 1 FROM turns WHERE id = ?1 AND unseen = 1)"
-    } else {
-        "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation_id = ?1 AND unseen = 1)"
-    })?;
-    let mut last_status = conn.prepare(
-        "SELECT status FROM turns
-         WHERE conversation_id = ?1
-           AND status IN ('completed', 'failed', 'cancelled')
-         ORDER BY finished_at DESC, id DESC
-         LIMIT 1",
-    )?;
-    for item in items {
-        let about = if no_threads {
-            item.id
-        } else {
-            item.conversation_id
-        };
-        item.unseen = unseen.query_row([about as i64], |r| r.get(0))?;
-        if !no_threads {
-            let last: Option<String> = last_status
-                .query_row([item.conversation_id as i64], |r| r.get(0))
-                .optional()?;
-            item.failed = last.as_deref() == Some(TurnStatus::Failed.as_str());
-        }
-    }
-    Ok(())
 }
 
 /// How scheduled job failures are delivered.
@@ -8610,23 +8416,6 @@ mod tests {
         assert_eq!(t2.status_notes[1].text, "Include personal calendars?");
         assert_eq!(t2.status_notes[1].answer.as_deref(), Some("yes"));
 
-        // Only a replay also has a turn that was cancelled.
-        store.create_turn(turn(
-            40,
-            Lane::Thread,
-            TurnStatus::Running,
-            1,
-            now - 100,
-            "never touch the archive",
-        ));
-        store.finish_failed(40, FailReason::Cancelled, "cancelled".to_string(), now - 50);
-        store.flush().await;
-        let ids = |turns: Vec<TurnRecord>| turns.iter().map(|t| t.id).collect::<Vec<_>>();
-        let replay = ids(conversation_turns_for_replay(&dir, 1, true, 50).unwrap());
-        let shown = ids(conversation_turns(&dir, 1, true, 50).unwrap());
-        assert!(replay.contains(&40) && !shown.contains(&40));
-        assert!(shown.iter().all(|id| replay.contains(id)));
-
         let prefix = conversation_turns(&dir, 2, false, 10).unwrap();
         assert_eq!(prefix.len(), 2);
         let thread = conversation_turns(&dir, 2, true, 10).unwrap();
@@ -8666,6 +8455,21 @@ mod tests {
         let mut empty = ConversationPage::default();
         empty.cut_to(0).unwrap();
         assert!(empty.turns.is_empty() && !empty.has_more);
+
+        // What is shown and replayed also has the turn that was stopped, what
+        // memory is made from has not.
+        store.create_turn(turn(
+            40,
+            Lane::Thread,
+            TurnStatus::Running,
+            1,
+            now - 100,
+            "never touch the archive",
+        ));
+        store.finish_failed(40, FailReason::Cancelled, "cancelled".to_string(), now - 50);
+        store.flush().await;
+        assert_eq!(page(true, None, 0), (vec![1, 2, 20, 40], false));
+        assert_eq!(conversation_turns(&dir, 1, true, 50).unwrap().len(), 3);
 
         let cands =
             query_distill_candidates(&dir, Some(now - 10_000), 50, &DistillScope::All).unwrap();
@@ -10430,120 +10234,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn is_turn_hidden_and_batched_schedule_latest_turns() {
-        let dir = scratch("viewer-batch-helpers");
-        let (store, _) = Store::open(&dir, &HistoryConfig::default()).unwrap();
-        let now = unix_timestamp_ms();
-
-        let s1 = create_schedule(
-            &dir,
-            &NewSchedule {
-                name: "morning-brief".to_string(),
-                schedule_spec: "0 8 * * *".to_string(),
-                prompt: "brief".to_string(),
-                profile: "deep".to_string(),
-                script: String::new(),
-                no_agent: false,
-                suppress_token: None,
-                failure_deliver: FailureDeliver::Notify,
-                max_runs: None,
-                expires_at: None,
-                next_run_at: now + 60_000,
-            },
-            10,
-        )
-        .unwrap();
-
-        let s2 = create_schedule(
-            &dir,
-            &NewSchedule {
-                name: "weekly-distill".to_string(),
-                schedule_spec: "0 18 * * 0".to_string(),
-                prompt: String::new(),
-                profile: String::new(),
-                script: "hey-computer distill --since 7d".to_string(),
-                no_agent: true,
-                suppress_token: None,
-                failure_deliver: FailureDeliver::Notify,
-                max_runs: None,
-                expires_at: None,
-                next_run_at: now + 120_000,
-            },
-            10,
-        )
-        .unwrap();
-
-        store.create_turn(NewTurn {
-            profile: "deep".to_string(),
-            origin: TurnOrigin::Schedule,
-            schedule_id: Some(s1.id),
-            ..turn(10, Lane::Automated, TurnStatus::Running, 10, now, "brief")
-        });
-        store.finish_completed(10, "Today's brief".to_string(), vec![], now + 500);
-
-        store.create_turn(NewTurn {
-            profile: "deep".to_string(),
-            origin: TurnOrigin::Schedule,
-            schedule_id: Some(s1.id),
-            ..turn(
-                11,
-                Lane::Automated,
-                TurnStatus::Running,
-                11,
-                now + 1_000,
-                "brief",
-            )
-        });
-        store.finish_failed(
-            11,
-            FailReason::Timeout,
-            "timed out".to_string(),
-            now + 1_500,
-        );
-
-        store.create_turn(NewTurn {
-            origin: TurnOrigin::Distill,
-            ..turn(
-                12,
-                Lane::Automated,
-                TurnStatus::Running,
-                12,
-                now + 2_000,
-                "distill",
-            )
-        });
-        store.finish_completed(12, "Distilled".to_string(), vec![], now + 2_500);
-
-        store.create_turn(NewTurn {
-            hidden: true,
-            caller: Some("agy".to_string()),
-            ..turn(
-                13,
-                Lane::Caller,
-                TurnStatus::Running,
-                13,
-                now + 3_000,
-                "hidden caller",
-            )
-        });
-        store.finish_completed(13, "secret".to_string(), vec![], now + 3_500);
-
-        store.flush().await;
-
-        assert!(!is_turn_hidden(&dir, 10).unwrap());
-        assert!(is_turn_hidden(&dir, 13).unwrap());
-        assert!(!is_turn_hidden(&dir, 9999).unwrap());
-
-        let jobs = list_schedules(&dir, true).unwrap();
-        let batched = latest_turn_ids_for_schedules(&dir, &jobs).unwrap();
-        assert_eq!(batched.get(&s1.id), Some(&10));
-        assert_eq!(batched.get(&s2.id), Some(&12));
-
-        store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
     async fn v7_to_v8_additive_migration_preserves_turns_and_adds_parent_turn_id() {
         let dir = scratch("v7-to-v8-migration");
         std::fs::create_dir_all(&dir).unwrap();
@@ -11190,6 +10880,10 @@ mod tests {
                     .unwrap();
                     assert!(has_web_push_table(&conn));
                 }
+                conn.execute_batch(
+                    "DROP INDEX idx_turns_unseen; ALTER TABLE turns DROP COLUMN unseen;",
+                )
+                .unwrap();
                 conn.pragma_update(None, "user_version", from_version)
                     .unwrap();
             }
@@ -11590,34 +11284,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A v14 database as the daemon before this one left it, with one of the
-    /// two parts of the step to v15 done or none.
     #[tokio::test]
     async fn a_v14_database_becomes_v15_and_its_old_answers_count_as_seen() {
-        for half_done in [false, true] {
-            let dir = database_v13(&format!("v14-to-v15-{half_done}"));
-            {
-                let conn = open_writer_connection(&dir).unwrap();
-                migrate_to_v14(&conn).unwrap();
-                if half_done {
-                    migrate_to_v15(&conn).unwrap();
-                    conn.execute_batch("DROP INDEX idx_turns_unseen;").unwrap();
-                }
-                conn.pragma_update(None, "user_version", 14).unwrap();
-            }
-            let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
-            let conn = open_reader_connection(&dir).unwrap().unwrap();
-            assert_eq!(schema_version(&conn), 15);
-            let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
-            assert!(!feed.items.is_empty() && feed.items.iter().all(|i| !i.unseen));
-            // A new one is not.
-            store.create_turn(turn(5, Lane::Thread, TurnStatus::Running, 5, 9_000, "Go"));
-            store.finish_completed(5, "Gone.".to_string(), vec![], 9_500);
-            store.flush().await;
-            assert_eq!(unseen(&dir), [5]);
-            store.shutdown().await;
-            std::fs::remove_dir_all(&dir).unwrap();
+        let dir = database_v13("v14-to-v15");
+        {
+            let conn = open_writer_connection(&dir).unwrap();
+            migrate_to_v14(&conn).unwrap();
+            conn.pragma_update(None, "user_version", 14).unwrap();
         }
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        let conn = open_reader_connection(&dir).unwrap().unwrap();
+        assert_eq!(schema_version(&conn), 15);
+        let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
+        assert!(!feed.items.is_empty() && feed.items.iter().all(|i| !i.unseen));
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The conversations with a mark, as the lists of the apps get them.
@@ -11697,6 +11378,15 @@ mod tests {
             },
             turn(6, Lane::Thread, TurnStatus::Running, 6, 1_000, "q"),
             turn(7, Lane::Thread, TurnStatus::Running, 7, 1_000, "q"),
+            // Two runs of a schedule: the second takes no mark from the first.
+            NewTurn {
+                schedule_id: Some(1),
+                ..turn(8, Lane::Automated, TurnStatus::Running, 8, 1_000, "q")
+            },
+            NewTurn {
+                schedule_id: Some(1),
+                ..turn(9, Lane::Automated, TurnStatus::Running, 9, 1_000, "q")
+            },
         ];
         for row in rows {
             let id = row.id;
@@ -11716,155 +11406,68 @@ mod tests {
             .unwrap()
             .map(|id| id.unwrap() as u64)
             .collect();
-        assert_eq!(marked, [1, 2]);
+        assert_eq!(marked, [1, 2, 8, 9]);
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// More marks than the limit once hid every conversation that had been read.
+    /// Of all that was sent to a conversation the list shows what it came to.
     #[tokio::test]
-    async fn many_unseen_answers_leave_the_newest_conversations_in_the_feed() {
-        let dir = scratch("unseen-many");
+    async fn a_conversation_is_listed_once_by_what_it_came_to() {
+        let dir = scratch("feed-of-conversations");
         let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
-        for id in 1..=40 {
-            let at = id as i64 * 1_000;
-            store.create_turn(turn(id, Lane::Automated, TurnStatus::Running, id, at, "q"));
-            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
-        }
-        for id in 41..=43 {
-            let at = id as i64 * 1_000;
-            store.create_turn(turn(id, Lane::Thread, TurnStatus::Running, id, at, "q"));
-            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
-            store.mark_seen(id).await.unwrap();
-        }
+        let begin = |id: u64, talk: u64, status| {
+            store.create_turn(turn(id, Lane::Thread, status, talk, id as i64, "bread"));
+        };
+        // 1 is answered, 2 answered its question, 3 was taken back while it waited.
+        begin(1, 1, TurnStatus::Running);
+        store.finish_completed(1, "It is **planned**.".to_string(), vec![], 10);
+        begin(2, 1, TurnStatus::Running);
+        store.finish_completed(2, answer_of_taken(TakenAs::Answer, 1), vec![], 9);
+        begin(3, 1, TurnStatus::Queued);
+        store.finish_cancelled(3, FailReason::Cancelled, "cancelled".to_string(), 8);
+        // 5 failed after an answer.
+        begin(4, 4, TurnStatus::Running);
+        store.finish_completed(4, "Yes.".to_string(), vec![], 11);
+        begin(5, 4, TurnStatus::Running);
+        store.finish_failed(5, FailReason::Timeout, "timed out".to_string(), 12);
+        // 7 waits for 6.
+        begin(6, 6, TurnStatus::Running);
+        begin(7, 6, TurnStatus::Queued);
         store.flush().await;
+
         let opts = HistoryFeedOptions {
-            limit: 5,
+            include_failed: true,
             ..HistoryFeedOptions::default()
         };
         let feed = history_feed(&dir, &opts).unwrap();
-        let ids = |items: &[HistoryItem]| items.iter().map(|i| i.id).collect::<Vec<_>>();
-        assert_eq!(ids(&feed.items), [43, 42, 41, 40, 39]);
-        let older: Vec<u64> = (39 - MAX_OLDER_UNSEEN as u64..39).rev().collect();
-        assert_eq!(ids(&feed.older_unseen), older);
-        assert!(feed.older_unseen.iter().all(|i| i.unseen));
-        store.shutdown().await;
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn only_the_newest_run_of_a_schedule_is_unseen() {
-        let dir = scratch("unseen-runs");
-        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
-        for (id, schedule_id) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(1))] {
-            store.create_turn(NewTurn {
-                schedule_id,
-                ..turn(id, Lane::Automated, TurnStatus::Running, id, 1_000, "q")
-            });
-            store.finish_completed(id, format!("Answer {id}"), vec![], 2_000);
-        }
-        // A run with nothing to say takes no news away.
-        store.create_turn(NewTurn {
-            schedule_id: Some(2),
-            ..turn(5, Lane::Automated, TurnStatus::Running, 5, 3_000, "q")
-        });
-        store.finish_suppressed(5, "OK".to_string(), 3_100);
-        store.flush().await;
-        let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
-        let mut unseen: Vec<u64> = feed
+        let listed: Vec<_> = feed
             .items
             .iter()
-            .filter(|i| i.unseen)
-            .map(|i| i.id)
+            .map(|i| (i.id, i.status, i.answer_preview.as_str(), i.unseen))
             .collect();
-        unseen.sort_unstable();
-        assert_eq!(unseen, [1, 3, 4]);
-        store.shutdown().await;
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn the_feed_keeps_what_was_not_seen_and_says_what_failed() {
-        let dir = scratch("unseen-feed");
-        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
-        for id in 1..=5 {
-            let at = id as i64 * 1_000;
-            store.create_turn(turn(id, Lane::Thread, TurnStatus::Running, id, at, "bread"));
-            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
-            if id > 1 {
-                store.mark_seen(id).await.unwrap();
-            }
-        }
-        // The second turn of conversation 4 failed, the one of 7 as well, and
-        // 5 was stopped after a failure.
-        for (id, talk) in [(6, 4), (7, 7), (8, 5)] {
-            store.create_turn(turn(
-                id,
-                Lane::Thread,
-                TurnStatus::Running,
-                talk,
-                6_000,
-                "q",
-            ));
-            store.finish_failed(id, FailReason::Timeout, "timed out".to_string(), 6_100);
-        }
-        store.create_turn(turn(9, Lane::Thread, TurnStatus::Running, 5, 7_000, "q"));
-        store.finish_cancelled(9, FailReason::Cancelled, "stopped".to_string(), 7_100);
-        store.flush().await;
-
-        let older = std::cell::RefCell::new(Vec::new());
-        let feed = |query: Option<&str>, limit, no_threads, include_failed| {
-            let opts = HistoryFeedOptions {
-                query: query.map(str::to_string),
-                limit,
-                no_threads,
-                include_failed,
-                ..HistoryFeedOptions::default()
-            };
-            let feed = history_feed(&dir, &opts).unwrap();
-            older.replace(feed.older_unseen.iter().map(|i| (i.id, i.unseen)).collect());
-            let row = |i: HistoryItem| (i.id, i.unseen, i.failed);
-            feed.items.into_iter().map(row).collect::<Vec<_>>()
-        };
-        // In the order of time, and the old one in spite of the limit.
         assert_eq!(
-            feed(None, 3, false, false),
-            [(5, false, false), (4, false, true), (3, false, false)]
-        );
-        assert_eq!(older.take(), [(1, true)]);
-        assert_eq!(
-            feed(None, 9, false, true),
+            listed,
             [
-                (9, false, false),
-                (7, false, true),
-                (6, false, true),
-                (3, false, false),
-                (2, false, false),
-                (1, true, false)
+                (5, TurnStatus::Failed, "timed out", true),
+                (1, TurnStatus::Completed, "It is planned.", true)
             ]
         );
-        assert_eq!(
-            feed(None, 3, true, true),
-            [(9, false, false), (8, false, true), (7, false, true)]
-        );
-        // Within the limit it is no second time in the other list, nor is it for the command line.
-        assert_eq!(older.take(), []);
-        let mut found = feed(Some("bread"), 9, false, false);
-        found.sort_unstable();
-        assert_eq!(found.len(), 5);
-        assert_eq!(found[0], (1, true, false));
-        assert_eq!(found[3], (4, false, true));
+        let active: Vec<_> = feed.active_threads.iter().map(|t| t.id).collect();
+        assert_eq!(active, [6]);
 
-        let mut items = history_feed(&dir, &HistoryFeedOptions::default())
-            .unwrap()
-            .items;
-        unseen_first(&mut items);
-        let order: Vec<_> = items.iter().map(|i| i.id).collect();
-        assert_eq!(order, [1, 5, 4, 3, 2]);
-        // An older client sees no new key unless there is something to say.
-        let wire = serde_json::to_value(&items[1]).unwrap();
-        assert!(wire.get("unseen").is_none() && wire.get("failed").is_none());
-        assert_eq!(serde_json::to_value(&items[0]).unwrap()["unseen"], true);
+        let ids = |of| {
+            let page = conversation_page(&dir, of, true, None, 0).unwrap();
+            page.turns.iter().map(|t| t.id).collect::<Vec<_>>()
+        };
+        assert_eq!((ids(1), ids(4)), (vec![1, 2], vec![4, 5]));
+
+        let search = HistoryFeedOptions {
+            query: Some("bread".to_string()),
+            ..opts
+        };
+        let found = history_feed(&dir, &search).unwrap().items;
+        assert!(found.len() == 2 && found.iter().all(|i| i.unseen));
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }

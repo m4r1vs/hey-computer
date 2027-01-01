@@ -1580,10 +1580,6 @@
               "null"
             ]
           },
-          "failed": {
-            "description": "The turn of the conversation that ended last has failed. `status` does not say so without\n`include_failed`: then the item is about the newest turn with an answer.",
-            "type": "boolean"
-          },
           "has_answer": {
             "type": "boolean"
           },
@@ -2013,7 +2009,7 @@
             "type": "string"
           },
           "turn_id": {
-            "description": "The turn that the message gets when it is asked. `cancel` with it takes the message back,\nfrom any device. Missing for what another thread sent, and from an older server.",
+            "description": "The turn that the message gets when it is asked. `cancel` with it takes the message back,\nfrom any device. Missing for what another thread sent.",
             "format": "int64",
             "minimum": 0,
             "type": [
@@ -8600,6 +8596,7 @@
             "host_file_written": "#/components/schemas/ReplyHostFileWritten",
             "host_list": "#/components/schemas/ReplyHostList",
             "inbox_queued": "#/components/schemas/ReplyInboxQueued",
+            "inbox_removed": "#/components/schemas/ReplyInboxRemoved",
             "last_answer": "#/components/schemas/ReplyLastAnswer",
             "memory_snapshot": "#/components/schemas/ReplyMemorySnapshot",
             "memory_written": "#/components/schemas/ReplyMemoryWritten",
@@ -8672,6 +8669,9 @@
           },
           {
             "$ref": "#/components/schemas/ReplyInboxQueued"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyInboxRemoved"
           },
           {
             "$ref": "#/components/schemas/ReplyQuestionAnswered"
@@ -9292,13 +9292,6 @@
             "format": "int64",
             "type": "integer"
           },
-          "older_unseen": {
-            "description": "Older conversations than `items` with an answer that nobody has opened, the newest\nfirst. At most 20, and none for a search or with `no_threads`.",
-            "items": {
-              "$ref": "#/components/schemas/HistoryItem"
-            },
-            "type": "array"
-          },
           "type": {
             "const": "history_feed",
             "type": "string"
@@ -9528,6 +9521,31 @@
           "type",
           "conversation_id",
           "message"
+        ],
+        "type": "object"
+      },
+      "ReplyInboxRemoved": {
+        "description": "Streamed notification that the message with this `turn_id` does not wait any more: somebody\ntook it back, or the running turn took it in.",
+        "properties": {
+          "conversation_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "inbox_removed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "turn_id"
         ],
         "type": "object"
       },
@@ -10977,7 +10995,7 @@
             "description": "Origin of the request (`cli`, `voice`, or `typed`)."
           },
           "stream": {
-            "description": "Stream incremental `progress`, `chunk`, `widget`, `status_note`,\n`question`, `question_cleared`, `inbox_queued`, and `reset` lines\nbefore the final `answer` / `failed` line (implies `wait = true`).\nFor non-`caller` requests, disconnecting detaches passively and\ntransitions completion to background desktop presentation instead of\ncancelling the turn.",
+            "description": "Stream incremental `progress`, `chunk`, `widget`, `status_note`,\n`question`, `question_cleared`, `inbox_queued`, `inbox_removed` and `reset` lines\nbefore the final `answer` / `failed` line (implies `wait = true`).\nFor non-`caller` requests, disconnecting detaches passively and\ntransitions completion to background desktop presentation instead of\ncancelling the turn.",
             "type": "boolean"
           },
           "suppress_token": {
@@ -11388,7 +11406,7 @@
       },
       "RequestConversationGet": {
         "additionalProperties": false,
-        "description": "Fetch the completed turns of the conversation that turn `id` belongs to, oldest first.",
+        "description": "Fetch the turns that are over of the conversation that turn `id` belongs to, oldest first:\ncompleted, failed and stopped ones, not a message that was taken back while it waited.",
         "properties": {
           "before": {
             "description": "Only turns older than this one: the first turn of the reply before, to go back through a\nlong conversation.",
@@ -14964,7 +14982,7 @@
                 }
               }
             },
-            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `widget_action` produces one `widget_action_result`; if it starts a turn, it produces `accepted` and the lines of an `ask` with `stream: true`, with a `widget_action_result` before the `answer` if the card changed. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`."
+            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued`, `inbox_removed` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `widget_action` produces one `widget_action_result`; if it starts a turn, it produces `accepted` and the lines of an `ask` with `stream: true`, with a `widget_action_result` before the `answer` if the card changed. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`."
           },
           "400": {
             "content": {
@@ -15081,7 +15099,7 @@
     },
     "/v1/ws": {
       "get": {
-        "description": "Upgrades to a WebSocket that carries JSON text frames: `WsClientFrame` from the client, `WsServerFrame` from the server, both discriminated by `op`.\n\n- The server first sends `hello` with `protocol_version` 3 and the device's id and role.\n- `request` runs a `Request` under the client-chosen `req_id` (1 to 128 bytes, unique among the connection's in-flight requests, at most 32 in flight). Each reply arrives as a `reply` frame with that `req_id`, followed by one `done` frame when the request has finished.\n- `cancel_request` stops delivering replies for an in-flight request and answers `done`. On the server this acts like a closed `/v1/rpc/ndjson` connection: an `ask` with `stream: true` keeps running in the background (unless it sets `caller`), an `ask` with `wait: true` is cancelled. Unknown ids are ignored.\n- `ping` is answered by `pong` with the same `ts_ms`. The server sends WebSocket ping frames to host nodes only, every 15 seconds, and ends a host node's connection when nothing at all arrived from it for 45 to 60 seconds. Connections of other roles have no idle timeout.\n- `dismiss_event` and `coding_event` are accepted only from host nodes (device role `host_node`); `node_presence` and `node_rpc_response` are accepted from host nodes and mobile devices (device role `mobile`). The server sends host nodes `node_rpc_request` and `push_event` frames, and sends mobile devices typed phone/device `node_rpc_request` frames, plus `push_event` frames for their own detached turns and scheduled notifications when advertising `phone_notify` (never desktop `push_event`, `exec`, `present`, `gather_context`, or `coding` frames).\n- Problems with a frame are reported as `error` frames (with `req_id` when the problem concerns one request), and the connection stays open: invalid JSON or an unknown `op`, binary frames, a bad or duplicate `req_id`, too many requests in flight, a host-node frame from another role.\n- When the device is revoked the server closes the connection with code 4403. When the connection closes, every in-flight request is stopped as by `cancel_request`.\n\nMessages over 24 MiB are refused by the WebSocket layer, which ends the connection.",
+        "description": "Upgrades to a WebSocket that carries JSON text frames: `WsClientFrame` from the client, `WsServerFrame` from the server, both discriminated by `op`.\n\n- The server first sends `hello` with `protocol_version` 2 and the device's id and role.\n- `request` runs a `Request` under the client-chosen `req_id` (1 to 128 bytes, unique among the connection's in-flight requests, at most 32 in flight). Each reply arrives as a `reply` frame with that `req_id`, followed by one `done` frame when the request has finished.\n- `cancel_request` stops delivering replies for an in-flight request and answers `done`. On the server this acts like a closed `/v1/rpc/ndjson` connection: an `ask` with `stream: true` keeps running in the background (unless it sets `caller`), an `ask` with `wait: true` is cancelled. Unknown ids are ignored.\n- `ping` is answered by `pong` with the same `ts_ms`. The server sends WebSocket ping frames to host nodes only, every 15 seconds, and ends a host node's connection when nothing at all arrived from it for 45 to 60 seconds. Connections of other roles have no idle timeout.\n- `dismiss_event` and `coding_event` are accepted only from host nodes (device role `host_node`); `node_presence` and `node_rpc_response` are accepted from host nodes and mobile devices (device role `mobile`). The server sends host nodes `node_rpc_request` and `push_event` frames, and sends mobile devices typed phone/device `node_rpc_request` frames, plus `push_event` frames for their own detached turns and scheduled notifications when advertising `phone_notify` (never desktop `push_event`, `exec`, `present`, `gather_context`, or `coding` frames).\n- Problems with a frame are reported as `error` frames (with `req_id` when the problem concerns one request), and the connection stays open: invalid JSON or an unknown `op`, binary frames, a bad or duplicate `req_id`, too many requests in flight, a host-node frame from another role.\n- When the device is revoked the server closes the connection with code 4403. When the connection closes, every in-flight request is stopped as by `cancel_request`.\n\nMessages over 24 MiB are refused by the WebSocket layer, which ends the connection.",
         "operationId": "websocket",
         "responses": {
           "101": {

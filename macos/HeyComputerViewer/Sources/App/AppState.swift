@@ -9,42 +9,12 @@ import ViewerShared
 
 // MARK: - Navigation & UI Models
 
-public enum SidebarTab: String, CaseIterable, Identifiable, Sendable {
-    case threads
-    case projects
-    case schedules
-    case memory
-    case coding
-
-    public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .threads: return SharedCopy.fallback.sections.conversations
-        case .projects: return SharedCopy.fallback.sections.projects
-        case .schedules: return SharedCopy.fallback.sections.schedules
-        case .memory: return SharedCopy.fallback.sections.memory
-        case .coding: return SharedCopy.fallback.sections.coding
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .threads: return "bubble.left.and.text.bubble.right"
-        case .projects: return "folder"
-        case .schedules: return "clock.arrow.circlepath"
-        case .memory: return "brain"
-        case .coding: return "terminal"
-        }
-    }
-}
-
 /// What is on the screen of the window or the prompt: where a message goes, and which events are about it.
 /// Another page is another value, so that nothing of the one before is left.
 struct Page {
     enum Content {
-        /// What is asked begins a conversation.
-        case new
+        /// The window has the list of all conversations then. What is asked in the prompt begins one.
+        case nothing
         /// Its thread is not known before it has been loaded.
         case thread(ViewerThread?)
         case document(StandaloneMarkdownDocument)
@@ -52,9 +22,7 @@ struct Page {
 
     /// Tells what was asked for on another page that it comes too late.
     let number: Int
-    var content = Content.new
-    /// Of what is asked here.
-    var project: String?
+    var content = Content.nothing
     var conversation: UInt64?
     /// The one that it was opened with, or that has begun or ended last.
     var turn: UInt64?
@@ -178,25 +146,19 @@ public struct BootFlags: Equatable, Sendable {
     public var assetsDir: String?
     public var dropCap: Bool
     public var showTurnInfo: Bool
-    public var vaultDir: String?
-    public var stateDir: String?
 
     public init(
         remarkableAvailable: Bool = false,
         remarkableDir: String = "/Reading/Morning Brief",
         assetsDir: String? = nil,
         dropCap: Bool = false,
-        showTurnInfo: Bool = false,
-        vaultDir: String? = nil,
-        stateDir: String? = nil
+        showTurnInfo: Bool = false
     ) {
         self.remarkableAvailable = remarkableAvailable
         self.remarkableDir = remarkableDir
         self.assetsDir = assetsDir
         self.dropCap = dropCap
         self.showTurnInfo = showTurnInfo
-        self.vaultDir = vaultDir
-        self.stateDir = stateDir
     }
 }
 
@@ -209,7 +171,7 @@ public final class AppState {
     public let bridge: BridgeClient
     public let themeManager: ThemeManager
     public let notifications: NotificationService
-    public var copy: SharedCopy = .fallback
+    public let copy = SharedCopy.shared
 
     /// Whether it belongs to the floating prompt instead of the window.
     public let isPrompt: Bool
@@ -257,30 +219,26 @@ public final class AppState {
     private var bridgeNumber: UInt64 = 0
 
     // Navigation & primary view state
-    public var selectedTab: SidebarTab = .threads
-    public var sidebarVisible: Bool = false
-    public var sidebarSelectionIndex: Int = 0
     public var selectedTurnId: UInt64? { opening?.turn ?? page.turn }
     public var activeThread: ViewerThread? { if case .thread(let thread) = page.content { thread } else { nil } }
     public var standaloneMarkdown: StandaloneMarkdownDocument? {
         if case .document(let document) = page.content { document } else { nil }
     }
     public var historyFeed: ViewerHistoryFeed = ViewerHistoryFeed()
-    public var recallQuery: String = ""
-    public var projects: [ViewerProjectSummary] = []
-    public var selectedProject: ViewerProjectDetail?
-    public var selectedProjectPage: ProjectPagePreview?
-    public var projectMemoryDraft: String = ""
-    public var projectMemoryDirty: Bool = false
-    public var saveActiveMemoryTrigger: Int = 0
-    public var schedules: [ViewerScheduleSummary] = []
-    public var selectedSchedule: ViewerScheduleDetail?
-    public var memorySnapshot: MemorySnapshot?
-    public var memoryDraft: String = ""
-    public var memoryDirty: Bool = false
-    public var codingSessions: [CodingSessionItem] = []
+    /// When its running turns were at the seconds that it has.
+    private(set) var historyTime = Date.now
+    /// Nothing is open, or about to be.
+    var showsList: Bool { if case .nothing = page.content { true } else { false } }
+    /// For the page of all conversations.
+    @ObservationIgnored private(set) lazy var library = ConversationPicker(appState: self, startsAtFirst: false) { [weak self] in self?.openConversation($0) }
+    /// For the switcher of the window. The one that opens alone has its own.
+    @ObservationIgnored private(set) lazy var switcher = ConversationPicker(appState: self, limit: 9) { [weak self] in self?.openConversation($0) }
+    /// Whether a person has its page before them, and not only open. Set by the owner of the window.
+    @ObservationIgnored var isInFront: () -> Bool = { false }
+    /// The switcher is open in the window.
+    public var switcherVisible: Bool = false
     public var status: BridgeStatus = BridgeStatus()
-    public var windowTitle: String = SharedCopy.fallback.brand.app
+    public var windowTitle: String = SharedCopy.shared.list.all
     public var isLoading: Bool { opening != nil }
     public var isBooted: Bool = false
     public var isWindowVisible: Bool = false
@@ -309,11 +267,7 @@ public final class AppState {
 
     // Composer state
     public var composerText: String = ""
-    public var profileThinkingLabels: [String: String] = SharedCopy.fallback.defaultThinkingLabels
-    public var selectedProjectSlug: String? {
-        get { page.project }
-        set { page.project = newValue }
-    }
+    public var profileThinkingLabels: [String: String] = SharedCopy.shared.defaultThinkingLabels
     public var attachments: [ComposerAttachment] = []
     public var composerFocusTrigger: Int = 0
     public var composerHint: String?
@@ -344,7 +298,6 @@ public final class AppState {
 
     /// The thread or the document of the window, or the thread of the prompt.
     @ObservationIgnored private(set) lazy var conversation = makeConversation()
-    @ObservationIgnored private var details: [DetailPage: ConversationModel] = [:]
     public init(
         bridge: BridgeClient = BridgeClient(),
         themeManager: ThemeManager = ThemeManager(),
@@ -355,12 +308,6 @@ public final class AppState {
         self.bridge = bridge
         self.themeManager = themeManager
         self.notifications = notifications
-        let loadedCopy = AssetResolver.sharedCopyData(bootAssetsDir: nil)
-            .flatMap { try? SharedCopy(data: $0) } ?? .fallback
-        self.copy = loadedCopy
-        self.windowTitle = loadedCopy.brand.app
-        self.profileThinkingLabels = loadedCopy.defaultThinkingLabels
-
         self.themeManager.onThemeChanged = { [weak self] in self?.syncLook() }
         if isPrompt {
             conversation.view.onContentHeight = { [weak self] in self?.pageHeight = $0 }
@@ -378,38 +325,11 @@ public final class AppState {
         syncLook()
     }
 
-    /// What the projects and schedules show stays as it was left while another tab is open.
-    func detail(_ page: DetailPage) -> ConversationModel {
-        if let model = details[page] { return model }
-        let model = makeConversation(of: page)
-        details[page] = model
-        syncLook(of: model)
-        return model
-    }
-
-    private var conversations: [ConversationModel] { [conversation] + details.values }
-
-    /// What the keys of the reader and the find bar are for.
-    var visibleConversation: ConversationModel? {
-        let pages: [DetailPage]
-        switch selectedTab {
-        case .threads: return conversation
-        case .projects: pages = [.hub, .subpage]
-        case .schedules: pages = [.schedule]
-        default: return nil
-        }
-        return pages.lazy.compactMap { self.details[$0] }.first { $0.view.window != nil }
-    }
-
     private func syncLook() {
-        for model in conversations { syncLook(of: model) }
-    }
-
-    private func syncLook(of model: ConversationModel) {
-        model.setLook(pageLook, accent: themeManager.accent)
-        model.thinkingLabels = profileThinkingLabels
-        model.showsInfo = bootFlags.showTurnInfo
-        model.keepsDropCaps = keepsDropCaps
+        conversation.setLook(pageLook, accent: themeManager.accent, needsYou: themeManager.needsYou)
+        conversation.thinkingLabels = profileThinkingLabels
+        conversation.showsInfo = bootFlags.showTurnInfo
+        conversation.keepsDropCaps = keepsDropCaps
     }
 
     private func noteScroll(to y: CGFloat) {
@@ -433,10 +353,10 @@ public final class AppState {
                 self.isBooted = true
             } catch {
                 self.isBooted = false
-                self.showToast("Could not connect to Hey Computer: \(error.localizedDescription)", kind: .error)
+                self.showToast("\(copy.fail.agentDown): \(error.localizedDescription)", kind: .error)
             }
             await self.refreshStatus()
-            await self.loadHistory(query: self.recallQuery)
+            await self.loadHistory()
         }
         bootTask = task
         await task.value
@@ -444,40 +364,17 @@ public final class AppState {
     }
 
     private func applyBootPayload(_ payload: BootPayload) {
-        if let copyData = AssetResolver.sharedCopyData(bootAssetsDir: payload.assetsDir),
-           let loaded = try? SharedCopy(data: copyData)
-        {
-            copy = loaded
-        }
-        if !payload.profileThinkingLabels.isEmpty {
-            profileThinkingLabels = payload.profileThinkingLabels
-        } else {
-            profileThinkingLabels = copy.defaultThinkingLabels
-        }
+        profileThinkingLabels = payload.profileThinkingLabels
         if let history = payload.history {
-            historyFeed = history
-        }
-        if !payload.projects.isEmpty {
-            projects = payload.projects
-        }
-        if !payload.schedules.isEmpty {
-            schedules = payload.schedules
-        }
-        if let mem = payload.memory {
-            memorySnapshot = mem
-            memoryDraft = mem.targetContent
-            memoryDirty = false
+            setHistory(history)
         }
         bootFlags = BootFlags(
             remarkableAvailable: payload.remarkableAvailable,
-            remarkableDir: payload.remarkableDir.isEmpty ? "/Reading/Morning Brief" : payload.remarkableDir,
+            remarkableDir: payload.remarkableDir,
             assetsDir: payload.assetsDir,
-            dropCap: payload.dropCap,
-            showTurnInfo: bootFlags.showTurnInfo,
-            vaultDir: payload.vaultDir,
-            stateDir: payload.stateDir
+            dropCap: bootFlags.dropCap,
+            showTurnInfo: bootFlags.showTurnInfo
         )
-        themeManager.applyBootPalette(payload.palette, systemDarkOverride: payload.systemDark)
         syncLook()
     }
 
@@ -496,9 +393,12 @@ public final class AppState {
         guard statusPollingTask == nil else { return }
         statusPollingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
+                // Nothing says when a conversation was read on another device, or what runs beside the open one.
+                let isListed = self?.showsList == true || self?.switcherVisible == true
+                try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled, let self, self.isWindowVisible else { break }
                 await self.refreshStatus()
+                if isListed { await self.loadHistory(quietly: true) }
             }
         }
     }
@@ -549,58 +449,21 @@ public final class AppState {
             await boot()
         }
 
-        if req.newThread {
-            startNewThread(projectSlug: req.project, focusComposer: true)
+        if let name = req.schedule {
+            await openLastRun(ofSchedule: name)
         } else if let turnId = req.turnId {
-            selectedTab = .threads
             await selectTurn(turnId)
             if activeThread == nil, let fallbackFile = req.file, !fallbackFile.isEmpty {
                 await openMarkdownFile(fallbackFile)
             }
         } else if let filePath = req.file, !filePath.isEmpty {
-            selectedTab = .threads
             await openMarkdownFile(filePath)
-        } else if let projectSlug = req.project, !projectSlug.isEmpty {
-            selectedTab = .projects
-            sidebarVisible = true
-            await loadProjects()
-            await openProject(projectSlug)
-        } else if req.projects {
-            selectedTab = .projects
-            sidebarVisible = true
-            await loadProjects()
-        } else if let scheduleTarget = req.schedule, !scheduleTarget.isEmpty {
-            selectedTab = .schedules
-            sidebarVisible = true
-            await loadSchedules()
-            await openSchedule(scheduleTarget)
-        } else if req.schedules {
-            selectedTab = .schedules
-            sidebarVisible = true
-            await loadSchedules()
-        } else if req.memory {
-            selectedTab = .memory
-            sidebarVisible = true
-            await loadMemory()
         } else if let recall = req.recall {
-            selectedTab = .threads
-            sidebarVisible = true
-            recallQuery = recall
-            await loadHistory(query: recall)
+            showList(looksFor: recall)
         } else if req.history {
-            selectedTab = .threads
-            sidebarVisible = true
-            await loadHistory(query: recallQuery)
+            showList()
         } else if req.resume {
             await resumeLastView()
-        } else if !hasThread && standaloneMarkdown == nil {
-            // Default open with no prior view: open most recent history item if available
-            await loadHistory(query: "")
-            if let firstActive = historyFeed.activeThreads.first {
-                await selectTurn(firstActive.turnId)
-            } else if let first = historyFeed.items.first {
-                await selectTurn(first.turnId)
-            }
         }
 
         if req.focusComposer {
@@ -609,93 +472,51 @@ public final class AppState {
         await refreshStatus()
     }
 
-    private func resumeLastView() async {
-        do {
-            let bootRes = try await bridge.send(
-                command: "boot",
-                fields: ["resume": .bool(true)],
-                as: BootPayload.self
-            )
-            applyBootPayload(bootRes)
-            guard let resume = bootRes.resumeState else {
-                await openLatestThreadFallback(bootThread: bootRes.thread)
-                return
-            }
-            switch resume.viewMode {
-            case "project_detail":
-                selectedTab = .projects
-                await loadProjects()
-                if let slug = resume.projectSlug, !slug.isEmpty {
-                    await openProject(slug)
-                }
-            case "projects_overview":
-                selectedTab = .projects
-                await loadProjects()
-            case "schedule_inspector":
-                selectedTab = .schedules
-                await loadSchedules()
-                if let target = resume.scheduleTarget, !target.isEmpty {
-                    await openSchedule(target)
-                }
-            case "schedules_overview":
-                selectedTab = .schedules
-                await loadSchedules()
-            default:
-                selectedTab = .threads
-                if let tid = resume.turnId, tid > 0 {
-                    await open(tid, at: SavedReading.place(openedBy: tid) ?? (resume.scrollY > 0 ? .y(resume.scrollY) : nil)).task.value
-                } else if let file = resume.file, !file.isEmpty {
-                    let expanded = (file as NSString).expandingTildeInPath
-                    if FileManager.default.fileExists(atPath: expanded) {
-                        await openMarkdownFile(expanded)
-                    } else {
-                        await openLatestThreadFallback(bootThread: bootRes.thread)
-                    }
-                } else {
-                    await openLatestThreadFallback(bootThread: bootRes.thread)
-                }
-            }
-        } catch {
-            await openLatestThreadFallback(bootThread: nil)
-        }
+    /// A schedule has no page here. What it did last is a conversation.
+    private func openLastRun(ofSchedule name: String) async {
+        let run = try? await bridge.send(command: "schedule_run", fields: ["name": .string(name)])
+        if let turn = run?["turnId"]?.uint64Value { await selectTurn(turn) } else { showList(looksFor: name) }
     }
 
-    private func openLatestThreadFallback(bootThread: ViewerThread?) async {
-        selectedTab = .threads
-        if let tid = bootThread?.latestTurnId, tid > 0 {
-            await selectTurn(tid)
-            return
-        }
-        if historyFeed.activeThreads.isEmpty && historyFeed.items.isEmpty {
-            await loadHistory(query: "")
-        }
-        if let firstActive = historyFeed.activeThreads.first {
-            await selectTurn(firstActive.turnId)
-        } else if let first = historyFeed.items.first {
-            await selectTurn(first.turnId)
+    /// The list, if there is nothing to go on with.
+    private func resumeLastView() async {
+        guard let resume = try? await bridge.send(command: "boot", as: BootPayload.self).resumeState else { return }
+        if let tid = resume.turnId, tid > 0 {
+            await open(tid, at: SavedReading.place(openedBy: tid) ?? (resume.scrollY > 0 ? .y(resume.scrollY) : nil)).task.value
+        } else if let file = resume.file, !file.isEmpty {
+            let expanded = (file as NSString).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: expanded) { await openMarkdownFile(expanded) }
         }
     }
 
     // MARK: - History & Threads
 
-    public func loadHistory(query: String? = nil, limit: Int = 50) async {
-        let effectiveQuery = query ?? recallQuery
-        if let query {
-            recallQuery = query
-        }
+    /// `quietly` is for what the reader has not asked for.
+    public func loadHistory(quietly: Bool = false) async {
         do {
-            let feed = try await bridge.send(
-                command: "load_history",
-                fields: [
-                    "query": .string(effectiveQuery),
-                    "limit": .int(Int64(limit)),
-                ],
-                as: ViewerHistoryFeed.self
-            )
-            historyFeed = feed
+            setHistory(try await conversations(with: ""))
         } catch {
-            showToast("Failed to load conversations: \(error.localizedDescription)", kind: .error)
+            if quietly { return }
+            showToast("\(copy.list.notLoaded): \(error.localizedDescription)", kind: .error)
         }
+    }
+
+    /// All, or those with these words in them.
+    func conversations(with words: String) async throws -> ViewerHistoryFeed {
+        try await bridge.send(
+            command: "load_history", fields: ["query": .string(words), "limit": .int(50)], as: ViewerHistoryFeed.self
+        )
+    }
+
+    private func setHistory(_ feed: ViewerHistoryFeed) {
+        historyFeed = feed
+        historyTime = .now
+    }
+
+    /// From the list, by one of its turns.
+    func openConversation(_ turnId: UInt64) {
+        switcherVisible = false
+        Task { await selectTurn(turnId) }
     }
 
     /// Whether the thread of this turn is on the screen now. Not so if it cannot be loaded, or if
@@ -708,7 +529,6 @@ public final class AppState {
     }
 
     private func open(_ turnId: UInt64, at place: ConversationView.Place? = nil) -> Opening {
-        selectedTab = .threads
         return open(turn: turnId) { await self.load(turnId, page: $0, place: place ?? .turn(turnId)) }
     }
 
@@ -742,7 +562,7 @@ public final class AppState {
             // The turn that runs can be of this thread too.
             let before = page.number
             show(Page(
-                number: number, content: .thread(thread), project: thread.projectSlug,
+                number: number, content: .thread(thread),
                 conversation: thread.primaryConversationId, turn: turnId, stream: page.stream
             ))
             updateWindowTitle(thread.title)
@@ -756,11 +576,21 @@ public final class AppState {
             // composer would keep acting on the thread that was open before.
             if !conversation.follows(page.stream.flatMap(UInt64.init)) { await detachActiveStream() }
             leaveStreams(of: before)
+            noteSeen()
             await notifications.dismiss(DismissNotificationRequest(conversationId: thread.primaryConversationId, turnId: turnId))
         } catch {
             guard opening?.number == number else { return }
-            showToast("Failed to load turn #\(turnId): \(error.localizedDescription)", kind: .error)
+            showToast("\(copy.action.notOpened): \(error.localizedDescription)", kind: .error)
         }
+    }
+
+    /// The daemon keeps which answers nobody has opened, for all devices.
+    func noteSeen() {
+        guard isInFront(), opening == nil, let turn = conversation.newestTurn else { return }
+        for index in historyFeed.items.indices where conversation.shows(turn: historyFeed.items[index].turnId) {
+            historyFeed.items[index].unseen = false
+        }
+        Task { _ = try? await bridge.send(command: "turn_seen", fields: ["turn_id": .uint(turn)]) }
     }
 
     /// For the conversation, which knows when something is missing.
@@ -800,7 +630,7 @@ public final class AppState {
             updateWindowTitle(title)
 
             conversation.receive(
-                .documentLoaded(ConversationDocument(kind: .markdown, title: title, path: resolvedPath), html: html), stream: nil
+                .documentLoaded(ConversationDocument(title: title, path: resolvedPath), html: html), stream: nil
             )
         } catch {
             guard opening?.number == number else { return }
@@ -808,16 +638,24 @@ public final class AppState {
         }
     }
 
-    /// The thread on screen goes on without the composer.
-    public func startNewThread(projectSlug: String? = nil, focusComposer: Bool = true) {
+    /// What runs goes on without it.
+    public func closePage() {
         lastPageNumber += 1
-        show(Page(number: lastPageNumber, project: projectSlug))
-        selectedTab = .threads
+        show(Page(number: lastPageNumber))
         updateWindowTitle("")
         conversation.receive(.cleared, stream: nil)
-        if focusComposer {
-            triggerComposerFocus()
+    }
+
+    /// The page of all conversations.
+    public func showList(looksFor words: String? = nil) {
+        switcherVisible = false
+        library.reset()
+        if let words { library.query = words }
+        if showsList { opening = nil } else {
+            leaveStreams(of: page.number)
+            closePage()
         }
+        Task { await loadHistory() }
     }
 
     public func triggerComposerFocus(hint: String? = nil) {
@@ -853,7 +691,6 @@ public final class AppState {
         case page(Int)
         /// On with the conversation of this turn, at its end.
         case turn(UInt64)
-        case new(project: String?)
     }
 
     enum Arrival {
@@ -876,13 +713,9 @@ public final class AppState {
         case .page(let shown):
             return shown
         case .turn(let turn) where opening == nil && conversation.shows(turn: turn):
-            selectedTab = .threads
             return page.number
         case .turn(let turn):
             return (opening.flatMap { $0.turn == turn ? $0 : nil } ?? open(turn)).number
-        case .new(let project):
-            startNewThread(projectSlug: project, focusComposer: false)
-            return page.number
         }
     }
 
@@ -909,6 +742,48 @@ public final class AppState {
     private static func streamId(in data: AnyCodable?) -> String? {
         let id = data?["streamId"] ?? data?["stream_id"]
         return id?.uint64Value.map(String.init) ?? id?.stringValue
+    }
+
+    /// What Return does in the composer, and its one button. With `nudge`, Computer leaves what it does.
+    public func submit(nudge: Bool = false) async {
+        if isAwaitingAnswer, attachments.isEmpty, opening == nil, let question = conversation.openQuestion {
+            await answer(question.conversation)
+        } else if isStreaming, !nudge, attachments.isEmpty {
+            await queuePrompt()
+        } else {
+            await sendPrompt(interrupt: nudge)
+        }
+    }
+
+    /// The digits press the answers of an open question, with Option also while something is typed.
+    func answers(with event: NSEvent, isTyping: Bool) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        guard flags == .option || flags.isEmpty && !isTyping, !event.isARepeat, let open = conversation.openQuestion,
+              let digit = event.charactersIgnoringModifiers?.first?.wholeNumberValue
+        else { return false }
+        let choices = open.question.choices(copy)
+        guard choices.indices.contains(digit - 1) else { return false }
+        Task {
+            do {
+                try await sendAnswer(conversationId: open.conversation, answer: choices[digit - 1])
+            } catch {
+                showToast("\(copy.composer.answerNotSent): \(error.localizedDescription)", kind: .error)
+            }
+        }
+        return true
+    }
+
+    private func answer(_ conversation: UInt64) async {
+        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let draft = Draft(text: composerText)
+        composerText = ""
+        do {
+            try await sendAnswer(conversationId: conversation, answer: text)
+        } catch {
+            keep(draft, after: .failed)
+            showToast("\(copy.composer.answerNotSent): \(error.localizedDescription)", kind: .error)
+        }
     }
 
     public func sendPrompt(interrupt: Bool = false) async {
@@ -973,7 +848,7 @@ public final class AppState {
         if arrival == .left {
             // What the prompt was opened for is over.
             files.removeAll { draft.context?.attachments.contains($0.path) == true }
-            if says { showToast("Your message was not sent. It is in the composer.", kind: .warning) }
+            if says { showToast(copy.composer.notSent, kind: .warning) }
         } else if askContext == nil {
             askContext = draft.context
             composerHint = composerHint ?? draft.hint
@@ -1017,9 +892,6 @@ public final class AppState {
         if let replyTo {
             fields["reply_to"] = .uint(replyTo)
         }
-        if let slug = selectedProjectSlug, !slug.isEmpty {
-            fields["project_slug"] = .string(slug)
-        }
         if !attachments.isEmpty {
             let encodedAttachments: [AnyCodable] = attachments.map { path in
                 let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
@@ -1048,18 +920,6 @@ public final class AppState {
             // stream_start / stream_chunk / stream_done events bind onto this card seamlessly.
             if let optimistic = data?["optimisticTurn"]?.objectValue {
                 showOptimistic(optimistic)
-            } else {
-                var optimisticPayload: [String: AnyCodable] = [
-                    "optimistic": .bool(true),
-                    "localId": .string(fallbackLocalId),
-                    "prompt": .string(trimmed),
-                    "profile": "default",
-                    "createdAt": .string("Just now"),
-                ]
-                if let slug = selectedProjectSlug, !slug.isEmpty {
-                    optimisticPayload["projectSlug"] = .string(slug)
-                }
-                tell("stream_start", optimisticPayload)
             }
         } catch {
             lastArrival?.cancel()
@@ -1179,21 +1039,29 @@ public final class AppState {
                 "conversation_id": .uint(convId),
                 "prompt": .string(trimmed),
             ])
-            let msg = InboxMessage(atMs: Int64(Date().timeIntervalSince1970 * 1000), from: "user", text: trimmed)
-            tell("stream_inbox_queued", [
-                "conversationId": .uint(convId),
-                "message": .object([
-                    "at_ms": .int(msg.atMs),
-                    "from": .string(msg.from),
-                    "text": .string(msg.text),
-                ]),
-            ])
-            showToast("Queued follow-up prompt", kind: .info)
+            conversation.receive(.queued(conversationId: convId, message: InboxMessage(text: trimmed)), stream: nil)
             return .there
         } catch {
-            showToast("Failed to queue prompt: \(error.localizedDescription)", kind: .error)
+            showToast("\(copy.composer.notQueued): \(error.localizedDescription)", kind: .error)
             return .failed
         }
+    }
+
+    /// Takes a message back that waits, and for a nudge sends it ahead of what Computer does now.
+    func act(_ action: QueueAction, on message: InboxMessage) async {
+        guard let turn = message.turnId else { return }
+        let page = page.number
+        let problem = action == .nudge ? copy.composer.notNudged : copy.composer.notRemoved
+        do {
+            // By its own number this stops it alone, and only while it waits.
+            let reply = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(turn)])
+            guard reply?["cancelledId"]?.uint64Value == turn else { return showToast(problem, kind: .warning) }
+        } catch {
+            return showToast("\(problem): \(error.localizedDescription)", kind: .error)
+        }
+        guard action == .nudge else { return }
+        let draft = Draft(text: message.text)
+        await inOrder(draft) { await self.deliver(message.text, draft, on: page, interrupt: true) }
     }
 
     func attach(to conversationId: UInt64) async throws {
@@ -1223,7 +1091,7 @@ public final class AppState {
         toasts = []
         pageHeight = 0
         setAskContext(nil)
-        startNewThread(focusComposer: false)
+        closePage()
     }
 
     /// Replaces that of the last time. What the user has attached stays, like what they have typed.
@@ -1284,9 +1152,9 @@ public final class AppState {
                 _ = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(target)])
             }
             // The turn on screen says so itself.
-            if says { showToast("Cancellation requested", kind: .info) }
+            if says { showToast(copy.turn.cancelled, kind: .info) }
         } catch {
-            showToast("Cancel failed: \(error.localizedDescription)", kind: .error)
+            showToast("\(copy.composer.notStopped): \(error.localizedDescription)", kind: .error)
         }
     }
 
@@ -1297,11 +1165,7 @@ public final class AppState {
         do {
             try await sendAnswer(conversationId: conversationId, answer: trimmed)
         } catch {
-            tell("question_answer_error", [
-                "conversationId": .uint(conversationId),
-                "message": .string(error.localizedDescription),
-            ])
-            showToast("Failed to send answer: \(error.localizedDescription)", kind: .error)
+            showToast("\(copy.composer.answerNotSent): \(error.localizedDescription)", kind: .error)
         }
     }
 
@@ -1426,251 +1290,6 @@ public final class AppState {
         tell("code_run_finished", evPayload)
     }
 
-    // MARK: - Projects
-
-    public func loadProjects(includeAll: Bool = false) async {
-        _ = includeAll
-        do {
-            let raw = try await bridge.send(command: "load_projects")
-            if let wrapped = raw?["projects"] {
-                projects = try wrapped.decode([ViewerProjectSummary].self)
-            } else if let raw {
-                projects = try raw.decode([ViewerProjectSummary].self)
-            }
-        } catch {
-            showToast("Failed to load projects: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func openProject(_ slug: String) async {
-        selectedTab = .projects
-        selectedProjectPage = nil
-
-        do {
-            let detail = try await bridge.send(
-                command: "open_project",
-                fields: ["slug": .string(slug)],
-                as: ViewerProjectDetail.self
-            )
-            selectedProject = detail
-            projectMemoryDraft = detail.memory.targetContent
-            projectMemoryDirty = false
-            updateWindowTitle(detail.summary.title)
-
-            show(detail.hubHtml, title: detail.summary.title, path: detail.summary.hubRelPath, on: .hub)
-        } catch {
-            showToast("Failed to open project `\(slug)`: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    private func show(_ html: String, title: String, path: String, on page: DetailPage) {
-        detail(page).receive(.documentLoaded(ConversationDocument(kind: .project, title: title, path: path), html: html), stream: nil)
-    }
-
-    public func previewProjectPage(slug: String, relPath: String) async {
-        do {
-            let preview = try await bridge.send(
-                command: "preview_project_page",
-                fields: [
-                    "slug": .string(slug),
-                    "rel_path": .string(relPath),
-                ],
-                as: ProjectPagePreview.self
-            )
-            selectedProjectPage = preview
-            show(preview.html, title: preview.title, path: preview.relPath, on: .subpage)
-        } catch {
-            showToast("Failed to preview page: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func saveProjectMemory(slug: String, content: String) async {
-        do {
-            let raw = try await bridge.send(
-                command: "save_project_memory",
-                fields: [
-                    "slug": .string(slug),
-                    "content": .string(content),
-                ]
-            )
-            let snapshot: MemorySnapshot
-            if let wrapped = raw?["memory"] {
-                snapshot = try wrapped.decode(MemorySnapshot.self)
-            } else if let raw {
-                snapshot = try raw.decode(MemorySnapshot.self)
-            } else {
-                throw BridgeError.decodingFailed("Missing memory snapshot in save_project_memory reply")
-            }
-            if var detail = selectedProject, detail.summary.slug == slug {
-                detail.memory = snapshot
-                selectedProject = detail
-                projectMemoryDraft = snapshot.targetContent
-                projectMemoryDirty = false
-            }
-            showToast("Saved project memory for \(slug)", kind: .success)
-        } catch {
-            showToast("Failed to save project memory: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    // MARK: - Schedules
-
-    public func loadSchedules() async {
-        do {
-            let raw = try await bridge.send(command: "load_schedules")
-            if let wrapped = raw?["schedules"] {
-                schedules = try wrapped.decode([ViewerScheduleSummary].self)
-            } else if let raw {
-                schedules = try raw.decode([ViewerScheduleSummary].self)
-            }
-        } catch {
-            showToast("Failed to load schedules: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func openSchedule(_ target: String) async {
-        selectedTab = .schedules
-
-        do {
-            let detail = try await bridge.send(
-                command: "open_schedule",
-                fields: ["target": .string(target)],
-                as: ViewerScheduleDetail.self
-            )
-            selectedSchedule = detail
-            updateWindowTitle(detail.summary.title)
-
-            if let latest = detail.latestTurn {
-                let synthThread = ViewerThread(
-                    id: "schedule-\(detail.summary.id)-\(latest.turnId ?? 0)",
-                    title: detail.summary.title,
-                    badge: detail.summary.profile,
-                    createdAt: latest.createdAt,
-                    projectSlug: latest.projectSlug,
-                    activeConversationId: nil,
-                    dropCapHint: latest.dropCapHint,
-                    turns: [latest]
-                )
-                self.detail(.schedule).receive(.threadLoaded(synthThread), stream: nil)
-            }
-        } catch {
-            showToast("Failed to load schedule `\(target)`: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func runScheduleAction(target: String, action: String) async {
-        do {
-            let res = try await bridge.send(command: "schedule_action", fields: [
-                "target": .string(target),
-                "action": .string(action),
-            ])
-            let fallbackMsg: String
-            switch action.lowercased() {
-            case "pause": fallbackMsg = "Schedule \(target) \(copy.schedules.paused.lowercased())"
-            case "resume": fallbackMsg = "Schedule \(target) \(copy.schedules.resumed.lowercased())"
-            case "delete": fallbackMsg = "Schedule \(target) \(copy.schedules.deleted.lowercased())"
-            case "run": fallbackMsg = "Schedule \(target) started"
-            default: fallbackMsg = "Schedule \(target) updated"
-            }
-            let msg = res?["message"]?.stringValue ?? fallbackMsg
-            showToast(msg, kind: .success)
-            await loadSchedules()
-            if selectedSchedule?.summary.name == target || selectedSchedule.map({ String($0.summary.id) }) == target {
-                await openSchedule(target)
-            }
-        } catch {
-            showToast("Schedule action failed: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    // MARK: - Durable Memory
-
-    public func loadMemory() async {
-        do {
-            let snap = try await bridge.send(command: "load_memory", as: MemorySnapshot.self)
-            memorySnapshot = snap
-            memoryDraft = snap.targetContent
-            memoryDirty = false
-        } catch {
-            showToast("Failed to load memory: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func saveMemory(_ content: String? = nil) async {
-        let toSave = content ?? memoryDraft
-        do {
-            let snap = try await bridge.send(
-                command: "save_memory",
-                fields: ["content": .string(toSave)],
-                as: MemorySnapshot.self
-            )
-            memorySnapshot = snap
-            memoryDraft = snap.targetContent
-            memoryDirty = false
-            showToast("Memory saved", kind: .success)
-        } catch {
-            showToast("Failed to save memory: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    // MARK: - Coding Sessions
-
-    public func loadCodingSessions() async {
-        do {
-            let raw = try await bridge.send(command: "list_coding")
-            if let wrapped = raw?["sessions"] {
-                codingSessions = try wrapped.decode([CodingSessionItem].self)
-            } else if let raw {
-                codingSessions = try raw.decode([CodingSessionItem].self)
-            }
-        } catch {
-            showToast("Failed to load coding sessions: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func attachCodingInGhostty(sessionId: String) async {
-        do {
-            _ = try await bridge.send(command: "coding_action", fields: [
-                "action": .string("takeover"),
-                "id": .string(sessionId),
-            ])
-            showToast("Opened coding session \(sessionId) in terminal", kind: .success)
-            await loadCodingSessions()
-        } catch {
-            showToast("Failed to attach coding session: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func handbackCodingSession(sessionId: String, prompt: String? = nil) async {
-        var fields: [String: AnyCodable] = [
-            "action": .string("handback"),
-            "id": .string(sessionId),
-        ]
-        if let prompt, !prompt.isEmpty {
-            fields["prompt"] = .string(prompt)
-        }
-        do {
-            _ = try await bridge.send(command: "coding_action", fields: fields)
-            showToast("Handed coding session \(sessionId) back to \(copy.brand.ai)", kind: .success)
-            await loadCodingSessions()
-        } catch {
-            showToast("Handback failed: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
-    public func stopCodingSession(sessionId: String) async {
-        do {
-            _ = try await bridge.send(command: "coding_action", fields: [
-                "action": .string("stop"),
-                "id": .string(sessionId),
-            ])
-            showToast("Stopped coding session \(sessionId)", kind: .info)
-            await loadCodingSessions()
-        } catch {
-            showToast("Stop failed: \(error.localizedDescription)", kind: .error)
-        }
-    }
-
     // MARK: - reMarkable, Local Images & Status
 
     public func sendToRemarkable(url: String, title: String, requestId: String) async {
@@ -1715,10 +1334,19 @@ public final class AppState {
     public func refreshStatus() async {
         do {
             let live = try await bridge.send(command: "status", as: BridgeStatus.self)
-            // A turn that no stream here follows ends unnoticed, and stays in the list of the running ones.
-            let isTurnOver = !Set(status.activeThreads.map(\.turnId)).isSubset(of: live.activeThreads.map(\.turnId))
+            // What no stream here follows begins, asks and ends unnoticed, also in the conversation on the screen.
+            let states = { (threads: [ViewerActiveThread]) in threads.map { "\($0.turnId) \($0.status) \($0.pendingQuestion?.question ?? "")" } }
+            let hasChanged = status.handled != live.handled || Set(states(status.activeThreads)) != Set(states(live.activeThreads))
             status = live
-            if isTurnOver { await loadHistory() }
+            guard hasChanged else { return }
+            await loadHistory(quietly: true)
+            let rows = historyFeed.activeThreads.map(ConversationRow.active) + historyFeed.items.map(ConversationRow.ended)
+            if !isStreaming, opening == nil, let shown = conversation.newestTurn,
+               rows.contains(where: { conversation.shows(turn: $0.id) && $0.turnId > shown })
+            {
+                try? await reloadThread(at: shown)
+                noteSeen()
+            }
         } catch {
             status.daemonConnected = false
         }
@@ -1726,31 +1354,24 @@ public final class AppState {
 
     // MARK: - Conversations
 
-    /// What the app itself has to say to its conversations.
+    /// What the app itself has to say to its conversation.
     private func tell(_ type: String, _ payload: [String: AnyCodable]) {
         conversation.receive(type, payload, stream: nil)
-        tellDetails(type, payload)
-    }
-
-    /// What code has said, what became of a paper, and cards that have changed. Each page knows its own.
-    private func tellDetails(_ type: String, _ payload: [String: AnyCodable]) {
-        guard ["code_run_started", "code_run_finished", "remarkable_result", "card_action"].contains(type) else { return }
-        for model in details.values { model.receive(type, payload, stream: nil) }
     }
 
     // MARK: - Find
 
     func find(backwards: Bool) async {
         guard !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return endFind() }
-        hasFindMatch = await visibleConversation?.view.find(findQuery, backwards: backwards)
+        hasFindMatch = await conversation.view.find(findQuery, backwards: backwards)
     }
 
     func endFind() {
         hasFindMatch = nil
-        for model in conversations { model.view.endFind() }
+        conversation.view.endFind()
     }
 
-    // MARK: - Keyboard Shortcut Actions (Vim Normal Mode & Sidebar Navigation)
+    // MARK: - Keyboard Shortcut Actions (Vim Normal Mode)
 
     /// Copy active thread / turn reference (`#<id>`) to the system clipboard (`#` shortcut).
     public func copyActiveThreadId() {
@@ -1760,7 +1381,7 @@ public final class AppState {
             ?? page.conversation
 
         guard let targetId else {
-            showToast("No active conversation ID", kind: .info)
+            showToast(copy.action.nothingToCopy, kind: .info)
             return
         }
 
@@ -1768,20 +1389,20 @@ public final class AppState {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(formatted, forType: .string)
-        showToast("Copied \(formatted)", kind: .success)
+        showToast(copy.action.copied, kind: .success)
     }
 
     /// Copy the latest rendered answer (or standalone markdown) as Markdown (`y`) or plain text (`Y`).
     public func copyLatestAnswer(plain: Bool) {
         guard let (markdown, _) = latestAnswerMarkdownAndTitle() else {
-            showToast("Nothing to copy", kind: .info)
+            showToast(copy.action.nothingToCopy, kind: .info)
             return
         }
         let textToCopy = plain ? Self.markdownToPlainText(markdown) : markdown
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(textToCopy, forType: .string)
-        showToast(plain ? "Copied answer as plain text" : "Copied answer as Markdown", kind: .success)
+        showToast(copy.action.copied, kind: .success)
     }
 
     /// Save the latest rendered answer to the configured Obsidian vault (`v` shortcut).
@@ -1820,97 +1441,7 @@ public final class AppState {
         showToast(bootFlags.dropCap ? "Drop caps enabled" : "Drop caps disabled", kind: .info)
     }
 
-    /// Total selectable rows in the given sidebar tab (defaults to `selectedTab`).
-    public func sidebarItemCount(for tab: SidebarTab? = nil) -> Int {
-        switch tab ?? selectedTab {
-        case .threads:
-            return historyFeed.activeThreads.count + historyFeed.items.count
-        case .projects:
-            return projects.count
-        case .schedules:
-            return schedules.count
-        case .coding:
-            return codingSessions.count
-        case .memory:
-            return 0
-        }
-    }
-
-    /// Move keyboard highlight inside the open sidebar list (`j`/`k`/`↓`/`↑`/`Ctrl+n`/`Ctrl+p`).
-    public func moveSidebarSelection(delta: Int) {
-        let count = sidebarItemCount()
-        guard count > 0 else {
-            sidebarSelectionIndex = 0
-            return
-        }
-        let clamped = max(0, min(count - 1, sidebarSelectionIndex + delta))
-        sidebarSelectionIndex = clamped
-    }
-
-    /// Open the item currently highlighted by `sidebarSelectionIndex` (`Enter` in sidebar).
-    public func activateSidebarSelection() async {
-        let count = sidebarItemCount()
-        guard count > 0 else {
-            if selectedTab == .memory {
-                await loadMemory()
-            }
-            return
-        }
-        let idx = max(0, min(count - 1, sidebarSelectionIndex))
-        sidebarSelectionIndex = idx
-
-        switch selectedTab {
-        case .threads:
-            let activeCount = historyFeed.activeThreads.count
-            if idx < activeCount {
-                await selectTurn(historyFeed.activeThreads[idx].turnId)
-            } else {
-                let itemIdx = idx - activeCount
-                if itemIdx >= 0 && itemIdx < historyFeed.items.count {
-                    await selectTurn(historyFeed.items[itemIdx].turnId)
-                }
-            }
-
-        case .projects:
-            let project = projects[idx]
-            await openProject(project.summary.slug)
-
-        case .schedules:
-            let schedule = schedules[idx]
-            await openSchedule(schedule.name)
-
-        case .coding:
-            let session = codingSessions[idx]
-            await attachCodingInGhostty(sessionId: session.id)
-
-        case .memory:
-            await loadMemory()
-        }
-    }
-
-    /// Save durable Memory or active Project Memory (`⌘S` / `Ctrl+s`).
-    public func triggerSaveActiveMemory() async {
-        switch selectedTab {
-        case .memory:
-            await saveMemory()
-
-        case .projects:
-            if let slug = selectedProject?.summary.slug, projectMemoryDirty {
-                await saveProjectMemory(slug: slug, content: projectMemoryDraft)
-            }
-            saveActiveMemoryTrigger += 1
-
-        default:
-            break
-        }
-    }
-
     private func latestAnswerMarkdownAndTitle() -> (markdown: String, title: String)? {
-        if selectedTab == .schedules, let schedule = selectedSchedule, let markdown = schedule.latestTurn?.markdown,
-           !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return (markdown, schedule.summary.title)
-        }
         // The loaded thread does not know of what was asked since.
         if let markdown = conversation.lastAnswer {
             let title = conversation.state.thread?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2033,13 +1564,12 @@ public final class AppState {
                 guard ends else { return }
                 Task {
                     await self.refreshStatus()
-                    await self.loadHistory(query: self.recallQuery)
+                    await self.loadHistory()
                 }
                 return
             }
         }
         conversation.receive(ev.event, payloadDict, stream: ev.streamId.flatMap(UInt64.init))
-        tellDetails(ev.event, payloadDict)
         if let sid = ev.streamId, ["stream_start", "stream_snapshot", "stream_done"].contains(ev.event),
            let turn = payloadDict["turnId"]?.uint64Value ?? payloadDict["turn_id"]?.uint64Value ?? payloadDict["id"]?.uint64Value,
            !conversation.shows(turn: turn)
@@ -2049,7 +1579,7 @@ public final class AppState {
             if page.stream == sid { page.stream = conversation.liveStream.map(String.init) }
             Task {
                 await self.refreshStatus()
-                await self.loadHistory(query: self.recallQuery)
+                await self.loadHistory()
             }
             return
         }
@@ -2097,9 +1627,10 @@ public final class AppState {
                 page.turn = payloadDict["turnId"]?.uint64Value ?? payloadDict["turn_id"]?.uint64Value
                     ?? payloadDict["id"]?.uint64Value ?? page.turn
             }
+            noteSeen()
             Task {
                 await self.refreshStatus()
-                await self.loadHistory(query: self.recallQuery)
+                await self.loadHistory()
             }
 
         case "stream_error":
@@ -2124,7 +1655,7 @@ public final class AppState {
             if !isOther { page.stream = conversation.liveStream.map(String.init) }
             Task {
                 await self.refreshStatus()
-                await self.loadHistory(query: self.recallQuery)
+                await self.loadHistory()
             }
 
         case "bridge_disconnected":
@@ -2164,8 +1695,8 @@ public final class AppState {
         toasts.removeAll { $0.id == id }
     }
 
-    private func updateWindowTitle(_ subtitle: String) {
-        let title = copy.windowTitle(subtitle)
+    private func updateWindowTitle(_ name: String) {
+        let title = !name.isEmpty ? name : showsList ? copy.list.all : copy.brand.app
         windowTitle = title
         onWindowCommand?(.setTitle(title))
     }
@@ -2176,17 +1707,10 @@ public final class AppState {
             try? await Task.sleep(for: .milliseconds(800))
             guard !Task.isCancelled, let self else { return }
 
-            let mode: String
-            switch self.selectedTab {
-            case .projects: mode = "project_detail"
-            case .schedules: mode = "schedule_inspector"
-            default: mode = "thread"
-            }
-
-            let place = mode == "thread" ? self.conversation.view.readingPlace : nil
+            let place = self.conversation.view.readingPlace
             SavedReading.save(place, openedBy: self.selectedTurnId)
             var fields: [String: AnyCodable] = [
-                "view_mode": .string(mode),
+                "view_mode": "thread",
                 // For a document. A turn has a place.
                 "scroll_y": .double(place == nil ? self.lastScrollY : 0),
             ]
@@ -2195,12 +1719,6 @@ public final class AppState {
             }
             if let file = self.standaloneMarkdown?.filePath {
                 fields["file"] = .string(file)
-            }
-            if let slug = self.selectedProject?.summary.slug {
-                fields["project_slug"] = .string(slug)
-            }
-            if let sched = self.selectedSchedule?.summary.name {
-                fields["schedule_target"] = .string(sched)
             }
             _ = try? await self.bridge.send(command: "save_view_state", fields: fields)
         }

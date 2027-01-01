@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class TurnPartsTests: XCTestCase {
-    private let copy = SharedCopy.fallback
+    private let copy = SharedCopy.shared
 
     private func banners(_ status: String, _ error: String? = nil, reason: String? = nil, denied: [String] = []) -> [TurnBanners.Banner] {
         TurnBanners.banners(of: ViewerTurn(id: "1", status: status, errorMessage: error, failReason: reason, denied: denied), copy)
@@ -28,9 +28,9 @@ final class TurnPartsTests: XCTestCase {
     }
 
     func testWhatAQuestionOffers() {
-        XCTAssertEqual(TurnQuestion.options(of: PendingQuestion(question: "a", kind: "YES_NO"), copy), ["Yes", "No"])
-        XCTAssertEqual(TurnQuestion.options(of: PendingQuestion(question: "a", kind: "yes_no", options: ["b"]), copy), ["b"])
-        XCTAssertEqual(TurnQuestion.options(of: PendingQuestion(question: "a"), copy), [])
+        XCTAssertEqual(PendingQuestion(question: "a", kind: "YES_NO").choices(copy), ["Yes", "No"])
+        XCTAssertEqual(PendingQuestion(question: "a", kind: "yes_no", options: ["b"]).choices(copy), ["b"])
+        XCTAssertEqual(PendingQuestion(question: "a").choices(copy), [])
     }
 
     func testStepsAndTimes() {

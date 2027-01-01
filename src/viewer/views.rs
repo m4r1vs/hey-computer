@@ -1,13 +1,8 @@
 //! Centered M3 Expressive views for `hey-computer-viewer`:
 //!
 //! - [`ClampBin`]: responsive centered container (`max-width: 760px`)
-//! - Thread View (empty state, project breadcrumb, turn cards, live streaming,
-//!   auto-collapsing activity log, pending question card, status banners, queued inbox)
-//! - Schedules Overview & Schedule Inspector (6-cell meta grid, collapsible
-//!   prompt/script expanders, recent runs, latest output turn card)
-//! - Projects Overview & Project Detail (status dropdown, pin, Obsidian link,
-//!   Hub Note Markdown, expandable Linked Page Previews, Project Memory editor,
-//!   Agent Config strip, Coding Sessions with Takeover/Handback, Project Conversations)
+//! - The conversation: what was asked on the right, the steps, a question with
+//!   its answers, the answer, and the messages that still wait
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -15,24 +10,22 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::{glib, pango, prelude::*, subclass::prelude::*};
-use hey_computer::copy;
-use hey_computer::projects::ProjectStatus;
 use hey_computer::protocol::{
     InboxMessage, PendingQuestion, QuestionKind, StatusNote, StatusNoteKind, WidgetSpec,
 };
-use hey_computer::store::{CodingSessionOwner, CodingSessionStatus};
+use hey_computer::{copy, store};
 use markdown_reformed_gtk4::{FindMatch, RenderSession};
 
 use super::cards::CardCallbacks;
-use super::loader::{
-    ViewerProjectDetail, ViewerProjectSummary, ViewerScheduleDetail, ViewerScheduleSummary,
-    ViewerTurn,
-};
+use super::icons::{Sign, SignIcon};
+use super::loader::ViewerTurn;
 use super::markdown_view::{
-    CardStateMap, MarkdownTurnContext, MarkdownViewCallbacks, PlainMarkdownContext,
-    RemarkableButtonRegistry, clear_box, render_plain_markdown, render_turn_markdown_and_cards,
+    CardStateMap, MarkdownTurnContext, MarkdownViewCallbacks, RemarkableButtonRegistry, clear_box,
+    render_turn_markdown_and_cards,
 };
+use super::motion::{self, Spring, lerp};
 use super::palette::WallpaperPalette;
+use super::shape::{failed_mark, running_mark};
 use super::state::ViewerUiState;
 
 /* --------------------------------------------------------------------------
@@ -46,6 +39,9 @@ mod clamp_imp {
     pub struct ClampBin {
         pub(super) max_width: Cell<i32>,
         pub(super) child: RefCell<Option<gtk4::Widget>>,
+        /// How far the content has come in.
+        pub(super) slide: Cell<Option<Spring>>,
+        pub(super) running: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -100,6 +96,18 @@ mod clamp_imp {
             let x = ((width - cw) / 2).max(0);
             child.size_allocate(&gtk4::Allocation::new(x, 0, cw, height), baseline);
         }
+
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let Some(child) = self.child.borrow().clone() else {
+                return;
+            };
+            let way = self.slide.get().map_or(1.0, |spring| spring.value);
+            if way != 1.0 {
+                let off = lerp(SLIDE, 0.0, way) as f32;
+                snapshot.translate(&gtk4::graphene::Point::new(0.0, off));
+            }
+            self.obj().snapshot_child(&child, snapshot);
+        }
     }
 }
 
@@ -108,7 +116,31 @@ glib::wrapper! {
         @extends gtk4::Widget, @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
 }
 
+/// How far new content is from its place when it starts.
+const SLIDE: f64 = 24.0;
+
 impl ClampBin {
+    /// Lets new content slide into its place. That it also fades in is up to
+    /// the stack the pages are in.
+    pub fn enter(&self) {
+        let imp = self.imp();
+        let mut spring = Spring::new(0.0, motion::DEFAULT);
+        spring.go(1.0);
+        imp.slide.set(Some(spring));
+        self.queue_draw();
+        motion::animate(self, &imp.running, |bin, dt| {
+            let imp = bin.imp();
+            let moving = imp.slide.get().is_some_and(|mut spring| {
+                let moving = spring.step(dt);
+                imp.slide.set(Some(spring));
+                moving
+            });
+            imp.running.set(moving);
+            bin.queue_draw();
+            moving
+        });
+    }
+
     pub fn new(max_width: i32) -> Self {
         let bin: Self = glib::Object::new();
         bin.imp().max_width.set(max_width);
@@ -149,17 +181,18 @@ pub struct LiveTurnView {
     pub pending_question: Option<PendingQuestion>,
     pub queued_messages: Vec<InboxMessage>,
     pub created_at: String,
+    /// When the work began, if that is known.
+    pub started_ms: Option<i64>,
 }
 
 /// Widgets and metadata collected across a rendered view for Find, Footnotes,
-/// text selection copy (`y`), jump-to-turn, and Project Memory `Ctrl+S`.
+/// text selection copy (`y`) and jump-to-turn.
 #[derive(Default)]
 pub struct ViewRenderResult {
     pub find_matches: Vec<FindMatch>,
     pub footnote_targets: HashMap<String, gtk4::Widget>,
     pub selectable_labels: Vec<gtk4::Label>,
     pub turn_widgets: Vec<(Option<u64>, gtk4::Widget)>,
-    pub project_memory_editor: Option<(String, gtk4::TextView)>,
 }
 
 impl ViewRenderResult {
@@ -193,32 +226,13 @@ impl ViewRenderResult {
     }
 }
 
-pub type ProjectMetaCallback = Rc<dyn Fn(String, Option<ProjectStatus>, Option<bool>)>;
-
 #[derive(Clone)]
 pub struct ViewCallbacks {
-    pub on_open_project: Rc<dyn Fn(String)>,
-    pub on_untag_project: Rc<dyn Fn()>,
-    pub on_open_projects_overview: Rc<dyn Fn()>,
-    pub on_toggle_projects_scope: Rc<dyn Fn()>,
-    pub on_refresh_projects: Rc<dyn Fn()>,
-    pub on_update_project_meta: ProjectMetaCallback,
-    pub on_open_obsidian: Rc<dyn Fn(String)>,
-    pub on_toggle_subpage_preview: Rc<dyn Fn(String, String)>,
-    pub on_save_project_memory: Rc<dyn Fn(String, String)>,
-    pub on_ask_in_project: Rc<dyn Fn(String)>,
-    pub on_coding_takeover: Rc<dyn Fn(String)>,
-    pub on_coding_handback: Rc<dyn Fn(String)>,
-    pub on_open_schedules_overview: Rc<dyn Fn()>,
-    pub on_open_schedule: Rc<dyn Fn(String)>,
-    pub on_refresh_schedules: Rc<dyn Fn()>,
-    pub on_schedule_action: Rc<dyn Fn(String, String)>,
-    pub on_back_to_chat: Rc<dyn Fn()>,
-    pub on_open_turn: Rc<dyn Fn(u64)>,
-    pub on_copy_turn_id: Rc<dyn Fn(Option<u64>, Option<u64>)>,
-    pub on_cancel_thread: Rc<dyn Fn(u64)>,
+    pub on_copy_answer: Rc<dyn Fn(String)>,
     pub on_answer_question: Rc<dyn Fn(u64, String)>,
-    pub on_focus_composer: Rc<dyn Fn()>,
+    /// What waits is asked at once, or not at all.
+    pub on_nudge_waiting: Rc<dyn Fn(u64)>,
+    pub on_remove_waiting: Rc<dyn Fn(u64)>,
     pub on_activity_toggled: Rc<dyn Fn(String, bool, bool)>,
     pub card_callbacks: CardCallbacks,
     pub md_callbacks: MarkdownViewCallbacks,
@@ -227,6 +241,8 @@ pub struct ViewCallbacks {
 pub struct ViewRenderEnv<'a> {
     pub ui: &'a ViewerUiState,
     pub live_turn: Option<&'a LiveTurnView>,
+    /// Nothing is asked that the next message would answer.
+    pub can_nudge: bool,
     pub palette: Option<&'a WallpaperPalette>,
     pub assets_dir: &'a Path,
     pub vault_dir: Option<&'a Path>,
@@ -245,45 +261,8 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
     let mut result = ViewRenderResult::default();
     let thread = &env.ui.thread;
 
-    // Project breadcrumb banner
-    if let Some(slug) = thread
-        .project_slug
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let banner = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Horizontal)
-            .spacing(8)
-            .css_classes(["hc-project-banner"])
-            .build();
-        let proj_btn = gtk4::Button::builder()
-            .label(format!("← Project: {slug}"))
-            .css_classes(["hc-pill-btn"])
-            .focusable(false)
-            .build();
-        {
-            let cb = Rc::clone(&env.callbacks.on_open_project);
-            let s = slug.to_string();
-            proj_btn.connect_clicked(move |_| cb(s.clone()));
-        }
-        let spacer = gtk4::Box::builder().hexpand(true).build();
-        let untag_btn = gtk4::Button::builder()
-            .label("Untag")
-            .css_classes(["hc-pill-btn"])
-            .focusable(false)
-            .build();
-        {
-            let cb = Rc::clone(&env.callbacks.on_untag_project);
-            untag_btn.connect_clicked(move |_| cb());
-        }
-        banner.append(&proj_btn);
-        banner.append(&spacer);
-        banner.append(&untag_btn);
-        container.append(&banner);
-    }
-
     // Build effective turns list, replacing a stale in-progress turn with live stream state.
-    let mut display_turns: Vec<(ViewerTurn, bool, Option<String>, Vec<InboxMessage>)> = Vec::new();
+    let mut display_turns: Vec<(ViewerTurn, bool, Option<&LiveTurnView>)> = Vec::new();
     let mut live_consumed = false;
     for turn in &thread.turns {
         if let Some(live) = env.live_turn
@@ -294,15 +273,10 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
             display_turns.push((
                 live_turn_to_viewer_turn(live, Some(turn), env.ui.drop_cap_enabled),
                 true,
-                live.progress.clone(),
-                live.queued_messages.clone(),
+                Some(live),
             ));
         } else {
-            let is_active = matches!(
-                turn.status.as_str(),
-                "running" | "queued" | "needs_attention" | "waiting_coding"
-            );
-            display_turns.push((turn.clone(), is_active, None, Vec::new()));
+            display_turns.push((turn.clone(), turn.is_active(), None));
         }
     }
     if let Some(live) = env.live_turn
@@ -311,45 +285,20 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
         display_turns.push((
             live_turn_to_viewer_turn(live, None, env.ui.drop_cap_enabled),
             true,
-            live.progress.clone(),
-            live.queued_messages.clone(),
+            Some(live),
         ));
     }
 
-    if display_turns.is_empty() {
-        let empty = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .halign(gtk4::Align::Center)
-            .css_classes(["hc-empty-state"])
-            .build();
-        let c = copy::shared();
-        empty.append(
-            &gtk4::Label::builder()
-                .label(&c.brand.app)
-                .css_classes(["hc-empty-title"])
-                .build(),
-        );
-        empty.append(
-            &gtk4::Label::builder()
-                .label(&c.ask.empty_subtitle)
-                .css_classes(["hc-empty-sub"])
-                .build(),
-        );
-        container.append(&empty);
-        return result;
-    }
-
-    let plain_turns: Vec<ViewerTurn> = display_turns.iter().map(|(t, _, _, _)| t.clone()).collect();
+    let plain_turns: Vec<ViewerTurn> = display_turns.iter().map(|(t, _, _)| t.clone()).collect();
     let superseded = super::state::superseded_card_keys(&plain_turns);
     let mut find_offset = 0usize;
 
-    for (idx, (turn, is_live, progress, queued_inbox)) in display_turns.iter().enumerate() {
+    for (idx, (turn, is_live, live)) in display_turns.iter().enumerate() {
         let drop_cap = idx == 0 && (turn.is_morning_brief || env.ui.drop_cap_enabled);
         let (card, session) = render_turn_card(
             turn,
             *is_live,
-            progress.as_deref(),
-            queued_inbox,
+            *live,
             drop_cap,
             &superseded,
             find_offset,
@@ -362,6 +311,9 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
             .push((turn.turn_id, card.clone().upcast()));
         container.append(&card);
     }
+    for message in env.live_turn.iter().flat_map(|live| &live.queued_messages) {
+        container.append(&build_waiting(message, env.can_nudge, env.callbacks));
+    }
 
     result
 }
@@ -370,8 +322,7 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
 fn render_turn_card(
     turn: &ViewerTurn,
     is_live: bool,
-    progress_text: Option<&str>,
-    queued_inbox: &[InboxMessage],
+    live: Option<&LiveTurnView>,
     drop_cap: bool,
     superseded: &HashSet<(String, String)>,
     find_offset: usize,
@@ -389,266 +340,64 @@ fn render_turn_card(
         .unwrap_or_else(|| Rc::new(RefCell::new(HashMap::new())));
     let empty_outputs = HashMap::new();
     let code_outputs = runtime.map(|rt| &rt.code_outputs).unwrap_or(&empty_outputs);
-    let queued_opt: &[String] = runtime
-        .map(|rt| rt.queued_optimistic.as_slice())
-        .unwrap_or(&[]);
 
-    // 1. Meta header
-    let meta = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .css_classes(["hc-turn-meta"])
-        .build();
-
-    if !turn.created_at.trim().is_empty() {
-        meta.append(
-            &gtk4::Label::builder()
-                .label(&turn.created_at)
-                .css_classes(["hc-meta-text"])
-                .build(),
-        );
-    }
-
-    if let Some(tid) = turn.turn_id {
-        let cid = turn.conversation_id;
-        let id_btn = gtk4::Button::builder()
-            .label(format!("#{tid}"))
-            .css_classes(["hc-id-chip"])
-            .focusable(false)
-            .tooltip_text("Copy turn reference")
-            .build();
-        let cb = Rc::clone(&env.callbacks.on_copy_turn_id);
-        id_btn.connect_clicked(move |_| cb(cid, Some(tid)));
-        meta.append(&id_btn);
-    }
-
-    if let Some(ref sname) = turn.schedule_name
-        && !sname.trim().is_empty()
-    {
-        let sched_btn = gtk4::Button::builder()
-            .label(format!("⟳ {sname}"))
-            .css_classes(["hc-id-chip"])
-            .focusable(false)
-            .tooltip_text("Open Schedule Inspector")
-            .build();
-        let cb = Rc::clone(&env.callbacks.on_open_schedule);
-        let target = sname.clone();
-        sched_btn.connect_clicked(move |_| cb(target.clone()));
-        meta.append(&sched_btn);
-    }
-
-    if let Some(ref pslug) = turn.project_slug
-        && !pslug.trim().is_empty()
-    {
-        let proj_btn = gtk4::Button::builder()
-            .label(format!("[{pslug}]"))
-            .css_classes(["hc-id-chip"])
-            .focusable(false)
-            .tooltip_text("Open Project")
-            .build();
-        let cb = Rc::clone(&env.callbacks.on_open_project);
-        let slug = pslug.clone();
-        proj_btn.connect_clicked(move |_| cb(slug.clone()));
-        meta.append(&proj_btn);
-    }
-
-    let meta_spacer = gtk4::Box::builder().hexpand(true).build();
-    meta.append(&meta_spacer);
-
-    if is_live {
-        meta.append(
-            &gtk4::Label::builder()
-                .label("●")
-                .css_classes(["hc-stream-dot"])
-                .build(),
-        );
-        let status_lbl = progress_text
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| live_status_copy(&turn.status));
-        meta.append(
-            &gtk4::Label::builder()
-                .label(&status_lbl)
-                .ellipsize(pango::EllipsizeMode::End)
-                .max_width_chars(34)
-                .css_classes(["hc-meta-text"])
-                .build(),
-        );
-        if let Some(conv_id) = turn
-            .conversation_id
-            .or(turn.turn_id)
-            .or(env.ui.thread.active_conversation_id)
-        {
-            let cancel_btn = gtk4::Button::builder()
-                .label("Cancel")
-                .css_classes(["hc-pill-btn", "hc-danger"])
-                .focusable(false)
-                .tooltip_text("Cancel running request (Esc never cancels)")
-                .build();
-            let cb = Rc::clone(&env.callbacks.on_cancel_thread);
-            cancel_btn.connect_clicked(move |_| cb(conv_id));
-            meta.append(&cancel_btn);
-        }
-    }
-
-    card.append(&meta);
-
-    // 2. Prompt pill
     if !turn.hide_prompt && !turn.prompt.trim().is_empty() {
-        let prompt_box = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .css_classes(["hc-turn-prompt"])
-            .build();
-        prompt_box.append(
+        card.append(&build_bubble(turn.prompt.trim()));
+    }
+    if env.ui.show_turn_info {
+        card.append(
             &gtk4::Label::builder()
-                .label(turn.prompt.trim())
+                .label(turn_info(turn))
                 .xalign(0.0)
                 .wrap(true)
-                .wrap_mode(pango::WrapMode::WordChar)
                 .selectable(true)
+                .css_classes(["hc-turn-info"])
                 .build(),
         );
-        card.append(&prompt_box);
     }
 
-    // 3. Toggleable Turn Info strip (`I`)
-    if env.ui.show_turn_info {
-        let mut parts = Vec::new();
-        if !turn.profile.trim().is_empty() {
-            parts.push(format!("profile={}", turn.profile));
-        }
-        if !turn.lane.trim().is_empty() {
-            parts.push(format!("lane={}", turn.lane));
-        }
-        if !turn.origin.trim().is_empty() {
-            parts.push(format!("origin={}", turn.origin));
-        }
-        parts.push(format!("status={}", turn.status));
-        if let Some(ms) = turn.duration_ms {
-            parts.push(format!("duration={}", format_duration_ms(ms)));
-        }
-        if turn.word_count > 0 {
-            if !turn.reading_time.is_empty() {
-                parts.push(format!("{} ({} words)", turn.reading_time, turn.word_count));
-            } else {
-                parts.push(format!("{} words", turn.word_count));
-            }
-        }
-        if !turn.denied.is_empty() {
-            parts.push(format!("denied=[{}]", turn.denied.join(", ")));
-        }
-        if let Some(pal) = env.palette {
-            parts.push(format!("wallpaper={}", pal.primary_hex));
-        }
-        let strip = gtk4::Label::builder()
-            .label(parts.join(" · "))
-            .xalign(0.0)
-            .wrap(true)
-            .selectable(true)
-            .css_classes(["hc-turn-info-strip"])
-            .build();
-        card.append(&strip);
+    let asked = turn
+        .pending_question
+        .as_ref()
+        .filter(|_| is_live || turn.status == "needs_attention");
+    if let Some(steps) = build_steps(turn, is_live && asked.is_none(), live, env) {
+        card.append(&steps);
     }
-
-    // 4. Auto-collapsing Activity Log (`turn-activity-log`)
-    let has_activity = !turn.status_notes.is_empty()
-        || (is_live && progress_text.is_some_and(|p| !p.trim().is_empty()));
-    if has_activity {
-        let has_prose = !turn.markdown.trim().is_empty();
-        let default_open = is_live && !has_prose;
-        let expanded = runtime
-            .and_then(|rt| rt.activity_override)
-            .and_then(|(phase, user_open)| (phase == has_prose).then_some(user_open))
-            .unwrap_or(default_open);
-
-        let step_count = turn.status_notes.len();
-        let c = &copy::shared().turn;
-        let count_lbl = if step_count == 1 {
-            c.one_step.clone()
-        } else if step_count > 1 {
-            c.steps.replace("{n}", &step_count.to_string())
-        } else {
-            c.thinking.clone()
-        };
-        let latest_text = turn
-            .status_notes
-            .last()
-            .map(|n| n.text.as_str())
-            .or(progress_text)
-            .unwrap_or("");
-        let header_text = if latest_text.trim().is_empty() {
-            count_lbl
-        } else {
-            format!("{count_lbl} · {}", latest_text.trim())
-        };
-
-        let log_body = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(3)
-            .margin_top(6)
-            .build();
-        for note in &turn.status_notes {
-            log_body.append(&build_activity_note_row(note));
-        }
-        if turn.status_notes.is_empty()
-            && let Some(prog) = progress_text.filter(|s| !s.trim().is_empty())
+    for note in &turn.status_notes {
+        if let Some(answer) = note.answer.as_deref().filter(|a| !a.trim().is_empty())
+            && note.kind == StatusNoteKind::Question
         {
-            log_body.append(
-                &gtk4::Label::builder()
-                    .label(format!("• {prog}"))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .css_classes(["hc-activity-item"])
-                    .build(),
-            );
+            card.append(&build_answered(&note.text, answer.trim()));
         }
-
-        let head_lbl = gtk4::Label::builder()
-            .label(&header_text)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["hc-activity-head"])
-            .build();
-        let expander = gtk4::Expander::builder()
-            .label_widget(&head_lbl)
-            .child(&log_body)
-            .expanded(expanded)
-            .css_classes(["hc-activity-log"])
-            .build();
-
-        let turn_key = turn.id.clone();
-        let on_toggled = Rc::clone(&env.callbacks.on_activity_toggled);
-        expander.connect_expanded_notify(move |exp| {
-            on_toggled(turn_key.clone(), has_prose, exp.is_expanded());
-        });
-        card.append(&expander);
     }
-
-    // 5. Pending Question Card
-    if let Some(ref pq) = turn.pending_question
-        && (is_live || turn.status == "needs_attention")
-    {
-        let conv_id = turn
+    if let Some(asked) = asked {
+        let conversation = turn
             .conversation_id
             .or(turn.turn_id)
             .or(env.ui.thread.active_conversation_id)
             .unwrap_or(0);
-        card.append(&build_pending_question_card(pq, conv_id, env.callbacks));
+        card.append(&build_pending_question_card(
+            asked,
+            conversation,
+            env.callbacks,
+        ));
     }
 
-    // 6. Markdown + Inline Cards
     let body_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(0)
         .css_classes(["md"])
         .build();
 
+    // Another turn has answered it, and these words are only for programs
+    let taken = !is_live && store::taken_by(turn.markdown.trim()).is_some();
+    let markdown = if taken { "" } else { &turn.markdown };
     let session = render_turn_markdown_and_cards(
         &body_box,
         MarkdownTurnContext {
             turn_key: &turn.id,
             turn_id: turn.turn_id,
-            markdown: &turn.markdown,
+            markdown,
             streaming: is_live,
             widgets: &turn.widgets,
             superseded_cards: superseded,
@@ -675,207 +424,455 @@ fn render_turn_card(
         card.append(&body_box);
     }
 
-    // 7. Status callout banners
     append_turn_status_banners(&card, turn);
 
-    // 8. Queued follow-up inbox
-    if !queued_inbox.is_empty() || !queued_opt.is_empty() {
-        let qbox = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(4)
-            .css_classes(["hc-queued-box"])
-            .build();
-        qbox.append(
-            &gtk4::Label::builder()
-                .label("QUEUED FOLLOW-UPS")
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        for msg in queued_inbox {
-            qbox.append(
-                &gtk4::Label::builder()
-                    .label(format!("• [{}] {}", msg.from, msg.text))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .build(),
-            );
-        }
-        for text in queued_opt {
-            qbox.append(
-                &gtk4::Label::builder()
-                    .label(format!("• {text}"))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .build(),
-            );
-        }
-        card.append(&qbox);
+    if !is_live && !markdown.trim().is_empty() {
+        card.append(&build_turn_foot(turn, env.callbacks));
     }
 
     (card, session)
 }
 
-fn build_activity_note_row(note: &StatusNote) -> gtk4::Box {
-    let row = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(2)
-        .css_classes(["hc-activity-item"])
+/// What the reader wrote, on the right.
+fn build_bubble(text: &str) -> gtk4::Box {
+    let bubble = gtk4::Box::builder()
+        .halign(gtk4::Align::End)
+        .css_classes(["hc-bubble"])
         .build();
-    let prefix = match note.kind {
-        StatusNoteKind::Status => "•",
-        StatusNoteKind::Narration => "›",
-        StatusNoteKind::Question => "?",
-    };
-    row.append(
+    bubble.append(
         &gtk4::Label::builder()
-            .label(format!("{prefix} {}", note.text))
+            .label(text)
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .max_width_chars(BUBBLE_CHARS)
             .selectable(true)
             .build(),
     );
-    if let Some(ref ans) = note.answer
-        && !ans.trim().is_empty()
-    {
-        row.append(
+    bubble
+}
+
+/// About 560 pixels.
+const BUBBLE_CHARS: i32 = 62;
+
+/// A follow-up that is asked after the running answer, and below it what can be
+/// done with it until then.
+fn build_waiting(message: &InboxMessage, can_nudge: bool, callbacks: &ViewCallbacks) -> gtk4::Box {
+    let words = &copy::shared().composer;
+    let queued = &copy::shared().list.queued;
+    let waiting = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .css_classes(["hc-waiting"])
+        .build();
+    let bubble = build_bubble(&message.text);
+    bubble.add_css_class("hc-waits");
+    bubble.set_tooltip_text(Some(queued));
+    let clock = SignIcon::new(Sign::Clock, 18);
+    clock.set_valign(gtk4::Align::Start);
+    clock.update_property(&[gtk4::accessible::Property::Label(queued)]);
+    bubble.prepend(&clock);
+    waiting.append(&bubble);
+    // Without one it came from another conversation, and stays
+    let Some(turn) = message.turn_id else {
+        return waiting;
+    };
+    let buttons = gtk4::Box::builder()
+        .spacing(4)
+        .halign(gtk4::Align::End)
+        .build();
+    let button = |label: &str, class: &str, act: &Rc<dyn Fn(u64)>| {
+        let button = gtk4::Button::builder()
+            .label(label)
+            .focusable(false)
+            .css_classes(["hc-small-button", class])
+            .build();
+        let act = Rc::clone(act);
+        button.connect_clicked(move |_| act(turn));
+        button
+    };
+    buttons.append(&button(
+        &words.remove,
+        "hc-quiet",
+        &callbacks.on_remove_waiting,
+    ));
+    if can_nudge {
+        let nudge = button(&words.nudge_now, "hc-tonal", &callbacks.on_nudge_waiting);
+        nudge.set_tooltip_text(Some(&words.nudge_hint));
+        buttons.append(&nudge);
+    }
+    waiting.append(&buttons);
+    waiting
+}
+
+/// What Computer does now, or how many steps it took. Opens to all of them.
+fn build_steps(
+    turn: &ViewerTurn,
+    is_working: bool,
+    live: Option<&LiveTurnView>,
+    env: &ViewRenderEnv<'_>,
+) -> Option<gtk4::Box> {
+    let words = &copy::shared().turn;
+    let notes = &turn.status_notes;
+    if !is_working && notes.is_empty() {
+        return None;
+    }
+    let what = if is_working {
+        let doing = live.and_then(|live| live.progress.as_deref());
+        match turn.status.as_str() {
+            "queued" => words.queued.clone(),
+            "waiting_coding" => words.waiting_for_coding.clone(),
+            _ => doing
+                .or(notes.last().map(|note| note.text.as_str()))
+                .map(str::trim)
+                .filter(|doing| !doing.is_empty())
+                .unwrap_or(&words.thinking)
+                .to_string(),
+        }
+    } else if notes.len() == 1 {
+        words.one_step.clone()
+    } else {
+        words.steps.replace("{n}", &notes.len().to_string())
+    };
+
+    let pill = gtk4::Box::builder().spacing(8).build();
+    if is_working {
+        pill.append(&running_mark(16));
+    }
+    pill.append(
+        &gtk4::Label::builder()
+            .label(&what)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(60)
+            .build(),
+    );
+    if is_working && let Some(since) = live.and_then(|live| live.started_ms) {
+        pill.append(&build_clock(since));
+    }
+
+    // All of them while there is nothing else to read
+    let has_prose = !turn.markdown.trim().is_empty();
+    let chosen = env.ui.turns_runtime.get(&turn.id);
+    let chosen = chosen.and_then(|runtime| runtime.activity_override);
+    let open = chosen
+        .filter(|(phase, _)| *phase == has_prose)
+        .is_some_and(|(_, open)| open);
+
+    let root = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .css_classes(["hc-steps"])
+        .build();
+    let head = gtk4::Button::builder()
+        .child(&pill)
+        .focusable(false)
+        .halign(gtk4::Align::Start)
+        .css_classes(["hc-steps-pill"])
+        .build();
+    root.append(&head);
+    if notes.is_empty() {
+        head.set_can_target(false);
+        return Some(root);
+    }
+    let arrow = SignIcon::new(Sign::Down, 16);
+    arrow.add_css_class("hc-steps-arrow");
+    pill.append(&arrow);
+    let list = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(6)
+        .css_classes(["hc-steps-list"])
+        .build();
+    for note in notes {
+        list.append(
             &gtk4::Label::builder()
-                .label(format!("  ↳ {ans}"))
+                .label(&note.text)
                 .xalign(0.0)
                 .wrap(true)
-                .css_classes(["hc-meta-text"])
+                .selectable(true)
                 .build(),
         );
     }
+    let body = gtk4::Revealer::builder()
+        .child(&list)
+        .transition_type(gtk4::RevealerTransitionType::SlideDown)
+        .transition_duration(200)
+        .reveal_child(open)
+        .build();
+    root.append(&body);
+    let show = move |head: &gtk4::Button, open: bool| {
+        head.set_tooltip_text(Some(if open {
+            &words.hide_steps
+        } else {
+            &words.show_steps
+        }));
+        if open {
+            head.add_css_class("hc-open");
+        } else {
+            head.remove_css_class("hc-open");
+        }
+    };
+    show(&head, open);
+    let turn_key = turn.id.clone();
+    let on_toggled = Rc::clone(&env.callbacks.on_activity_toggled);
+    head.connect_clicked(move |head| {
+        let open = !body.reveals_child();
+        body.set_reveal_child(open);
+        show(head, open);
+        on_toggled(turn_key.clone(), has_prose, open);
+    });
+    Some(root)
+}
+
+/// How long the work has gone on, which goes on counting.
+fn build_clock(since_ms: i64) -> gtk4::Label {
+    let text = move || {
+        let secs = (store::unix_timestamp_ms() - since_ms).max(0) / 1000;
+        copy::shared().time.elapsed(secs as u64)
+    };
+    let clock = gtk4::Label::builder()
+        .label(text())
+        .css_classes(["hc-steps-clock"])
+        .build();
+    let weak = clock.downgrade();
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(clock) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        clock.set_label(&text());
+        glib::ControlFlow::Continue
+    });
+    clock
+}
+
+/// A question that has its answer.
+fn build_answered(question: &str, answer: &str) -> gtk4::Box {
+    let row = gtk4::Box::builder()
+        .spacing(12)
+        .halign(gtk4::Align::Start)
+        .tooltip_text(question)
+        .css_classes(["hc-answered"])
+        .build();
+    let tick = gtk4::Box::builder()
+        .valign(gtk4::Align::Center)
+        .css_classes(["hc-answered-tick"])
+        .build();
+    let sign = SignIcon::new(Sign::Check, 16);
+    sign.set_hexpand(true);
+    tick.append(&sign);
+    row.append(&tick);
+    row.append(
+        &gtk4::Label::builder()
+            .label(answer)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(60)
+            .build(),
+    );
     row
 }
 
 fn build_pending_question_card(
-    pq: &PendingQuestion,
-    conv_id: u64,
+    asked: &PendingQuestion,
+    conversation: u64,
     callbacks: &ViewCallbacks,
 ) -> gtk4::Box {
-    let c = &copy::shared().turn;
-    let qcard = gtk4::Box::builder()
+    let words = &copy::shared().turn;
+    let card = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(8)
         .css_classes(["hc-question-card"])
         .build();
-    qcard.append(
+    card.append(
         &gtk4::Label::builder()
-            .label(&c.needs_input)
+            .label(&words.needs_input)
             .xalign(0.0)
-            .css_classes(["hc-question-kicker"])
+            .css_classes(["hc-question-label"])
             .build(),
     );
-    qcard.append(
+    card.append(
         &gtk4::Label::builder()
-            .label(&pq.question)
+            .label(&asked.question)
             .xalign(0.0)
             .wrap(true)
             .selectable(true)
             .css_classes(["hc-question-text"])
             .build(),
     );
+    // Any other answer is typed below, where the composer says so
+    if asked.kind == QuestionKind::YesNo {
+        let on_answer = Rc::clone(&callbacks.on_answer_question);
+        let (both, _) = build_yes_no(true, move |answer| on_answer(conversation, answer));
+        both.add_css_class("hc-question-answers");
+        card.append(&both);
+    }
+    card
+}
 
-    let actions = gtk4::Box::builder().spacing(8).margin_top(4).build();
-    match pq.kind {
-        QuestionKind::YesNo => {
-            let yes_btn = gtk4::Button::builder()
-                .label(&c.yes)
-                .css_classes(["hc-pill-btn", "hc-primary-filled"])
-                .focusable(false)
-                .build();
-            {
-                let cb = Rc::clone(&callbacks.on_answer_question);
-                let ans = c.yes.clone();
-                yes_btn.connect_clicked(move |_| cb(conv_id, ans.clone()));
-            }
-            let no_btn = gtk4::Button::builder()
-                .label(&c.no)
-                .css_classes(["hc-pill-btn"])
-                .focusable(false)
-                .build();
-            {
-                let cb = Rc::clone(&callbacks.on_answer_question);
-                let ans = c.no.clone();
-                no_btn.connect_clicked(move |_| cb(conv_id, ans.clone()));
-            }
-            actions.append(&yes_btn);
-            actions.append(&no_btn);
-            actions.append(
+/// Yes with two parts of the room and no with one. `large` also has the keys on
+/// them, which answer the conversation that is open.
+pub fn build_yes_no(
+    large: bool,
+    on_answer: impl Fn(String) + 'static,
+) -> (gtk4::Grid, Vec<gtk4::Button>) {
+    let words = &copy::shared().turn;
+    let on_answer = Rc::new(on_answer);
+    let both = gtk4::Grid::builder()
+        .column_spacing(8)
+        .column_homogeneous(true)
+        .build();
+    let mut buttons = Vec::new();
+    for (column, wide, answer, key, class) in [
+        (0, 2, &words.yes, "Alt+1", "hc-yes"),
+        (2, 1, &words.no, "Alt+2", "hc-no"),
+    ] {
+        let line = gtk4::Box::builder()
+            .spacing(10)
+            .halign(gtk4::Align::Center)
+            .build();
+        line.append(&gtk4::Label::new(Some(answer)));
+        if large {
+            line.append(
                 &gtk4::Label::builder()
-                    .label(&c.other_answer_hint)
-                    .css_classes(["hc-meta-text"])
+                    .label(key)
+                    .valign(gtk4::Align::Center)
+                    .css_classes(["hc-answer-key"])
                     .build(),
             );
         }
-        QuestionKind::Open => {
-            let reply_btn = gtk4::Button::builder()
-                .label(&c.answer_hint)
-                .css_classes(["hc-pill-btn", "hc-primary-filled"])
-                .focusable(false)
-                .build();
-            let cb = Rc::clone(&callbacks.on_focus_composer);
-            reply_btn.connect_clicked(move |_| cb());
-            actions.append(&reply_btn);
+        let button = gtk4::Button::builder()
+            .child(&line)
+            .focusable(false)
+            .hexpand(true)
+            .css_classes(["hc-answer", class])
+            .build();
+        if large {
+            button.add_css_class("hc-answer-wide");
         }
+        let (on_answer, answer) = (Rc::clone(&on_answer), answer.clone());
+        button.connect_clicked(move |_| on_answer(answer.clone()));
+        both.attach(&button, column, 0, wide, 1);
+        buttons.push(button);
     }
-    qcard.append(&actions);
-    qcard
+    (both, buttons)
 }
 
+/// When it was asked, and a way to take the answer along.
+fn build_turn_foot(turn: &ViewerTurn, callbacks: &ViewCallbacks) -> gtk4::Box {
+    let words = &copy::shared().action;
+    let foot = gtk4::Box::builder().css_classes(["hc-turn-foot"]).build();
+    let now = store::format_local_timestamp(store::unix_timestamp_ms());
+    foot.append(
+        &gtk4::Label::builder()
+            .label(short_time(
+                &turn.created_at,
+                now.get(..10).unwrap_or_default(),
+            ))
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["hc-meta-text"])
+            .build(),
+    );
+    let copy = gtk4::Button::builder()
+        .child(&SignIcon::new(Sign::Copy, 18))
+        .focusable(false)
+        .tooltip_text(&words.copy)
+        .css_classes(["hc-round"])
+        .build();
+    copy.update_property(&[gtk4::accessible::Property::Label(&words.copy)]);
+    let (on_copy, answer) = (Rc::clone(&callbacks.on_copy_answer), turn.markdown.clone());
+    copy.connect_clicked(move |_| on_copy(answer.clone()));
+    foot.append(&copy);
+    foot
+}
+
+/// `14:05` for today, and the day before it for any other.
+fn short_time(at: &str, today: &str) -> String {
+    let at = at.trim();
+    let Some((date, time)) = at.split_once(' ') else {
+        return at.to_string();
+    };
+    let time = time.get(..5).unwrap_or(time);
+    if date == today {
+        return time.to_string();
+    }
+    format!("{} · {time}", copy::shared().time.day(date, today))
+}
+
+/// Of a turn, for the curious.
+fn turn_info(turn: &ViewerTurn) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(turn.turn_id.map(|id| format!("#{id}")));
+    for part in [&turn.profile, &turn.lane, &turn.origin, &turn.status] {
+        parts.push(part.trim().replace('_', " "));
+    }
+    parts.extend(turn.duration_ms.map(format_duration_ms));
+    if turn.word_count > 0 {
+        parts.push(format!("{} words", turn.word_count));
+    }
+    parts.retain(|part| !part.is_empty());
+    parts.join(" · ")
+}
+
+/// How a turn ended, if not with an answer.
 fn append_turn_status_banners(card: &gtk4::Box, turn: &ViewerTurn) {
-    let c = &copy::shared().turn;
+    let words = &copy::shared().turn;
     match turn.status.as_str() {
         "failed" => {
-            let detail = turn
+            let why = turn
                 .error_message
                 .as_deref()
                 .or(turn.fail_reason.as_deref())
-                .unwrap_or(&c.failed_detail);
-            card.append(&status_banner(&format!("{}: {detail}", c.failed), true));
+                .unwrap_or(&words.failed_detail);
+            card.append(&status_banner(&words.failed, why, true));
         }
-        "cancelled" => {
-            card.append(&status_banner(&c.cancelled, false));
-        }
+        "cancelled" => card.append(&status_banner(&words.cancelled, "", false)),
         "suppressed" => {
-            let tok = turn.suppressed_token.as_deref().unwrap_or("suppressed");
-            card.append(&status_banner(&format!("Suppressed ({tok})"), false));
-        }
-        "waiting_coding" => {
-            card.append(&status_banner(&c.waiting_for_coding, false));
-        }
-        "queued" => {
-            card.append(&status_banner(&c.queued, false));
+            let token = turn.suppressed_token.as_deref().unwrap_or_default();
+            card.append(&status_banner("Suppressed", token, false));
         }
         _ => {}
     }
-
     if !turn.denied.is_empty() {
-        card.append(&status_banner(
-            &format!("{}: {}", c.refused, turn.denied.join(", ")),
-            true,
-        ));
+        let denied = turn.denied.join("\n");
+        card.append(&status_banner(&words.refused, &denied, true));
     }
 }
 
-fn status_banner(text: &str, is_error: bool) -> gtk4::Label {
-    let classes: &[&str] = if is_error {
-        &["hc-status-banner", "hc-error"]
-    } else {
-        &["hc-status-banner"]
-    };
-    gtk4::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .wrap(true)
-        .selectable(true)
-        .css_classes(classes)
-        .build()
+fn status_banner(title: &str, detail: &str, is_error: bool) -> gtk4::Box {
+    let banner = gtk4::Box::builder()
+        .spacing(12)
+        .css_classes(["hc-status-banner"])
+        .build();
+    if !is_error {
+        banner.set_halign(gtk4::Align::Start);
+    }
+    if is_error {
+        banner.add_css_class("hc-error");
+        let mark = failed_mark(24);
+        mark.set_valign(gtk4::Align::Start);
+        banner.append(&mark);
+    }
+    let text = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk4::Align::Center)
+        .build();
+    for (line, class) in [(title, "hc-banner-title"), (detail, "hc-banner-detail")] {
+        if !line.trim().is_empty() {
+            text.append(
+                &gtk4::Label::builder()
+                    .label(line.trim())
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .css_classes([class])
+                    .build(),
+            );
+        }
+    }
+    banner.append(&text);
+    banner
 }
 
-fn live_turn_to_viewer_turn(
+pub fn live_turn_to_viewer_turn(
     live: &LiveTurnView,
     base: Option<&ViewerTurn>,
     drop_cap: bool,
@@ -946,16 +943,6 @@ fn live_turn_to_viewer_turn(
     }
 }
 
-fn live_status_copy(status: &str) -> String {
-    let c = &copy::shared().turn;
-    match status {
-        "needs_attention" => c.waiting_for_input.clone(),
-        "waiting_coding" => c.waiting_for_coding.clone(),
-        "queued" => c.queued.clone(),
-        _ => c.streaming.clone(),
-    }
-}
-
 fn format_duration_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -964,1543 +951,5 @@ fn format_duration_ms(ms: u64) -> String {
     } else {
         let secs = ms / 1000;
         format!("{}m {}s", secs / 60, secs % 60)
-    }
-}
-
-/* --------------------------------------------------------------------------
-Schedules Overview & Schedule Inspector
--------------------------------------------------------------------------- */
-
-pub fn render_schedules_overview(
-    container: &gtk4::Box,
-    schedules: &[ViewerScheduleSummary],
-    callbacks: &ViewCallbacks,
-) -> ViewRenderResult {
-    clear_box(container);
-    let total = schedules.len();
-    let active = schedules.iter().filter(|s| s.enabled).count();
-    let running = schedules.iter().filter(|s| s.running).count();
-
-    let head = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .margin_bottom(14)
-        .build();
-    head.append(
-        &gtk4::Label::builder()
-            .label(&copy::shared().sections.schedules)
-            .css_classes(["hc-overview-title"])
-            .build(),
-    );
-    head.append(
-        &gtk4::Label::builder()
-            .label(format!(
-                "{total} total · {active} active · {running} running"
-            ))
-            .css_classes(["hc-meta-text"])
-            .hexpand(true)
-            .xalign(0.0)
-            .build(),
-    );
-    let refresh_btn = gtk4::Button::builder()
-        .label("↻ Refresh")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_refresh_schedules);
-        refresh_btn.connect_clicked(move |_| cb());
-    }
-    let back_btn = gtk4::Button::builder()
-        .label("Back to Chat")
-        .css_classes(["hc-pill-btn", "hc-accent"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_back_to_chat);
-        back_btn.connect_clicked(move |_| cb());
-    }
-    head.append(&refresh_btn);
-    head.append(&back_btn);
-    container.append(&head);
-
-    if schedules.is_empty() {
-        container.append(
-            &gtk4::Label::builder()
-                .label(&copy::shared().empty.schedules)
-                .margin_top(36)
-                .css_classes(["hc-empty-sub"])
-                .build(),
-        );
-        return ViewRenderResult::default();
-    }
-
-    for sched in schedules {
-        container.append(&build_schedule_overview_card(sched, callbacks));
-    }
-    ViewRenderResult::default()
-}
-
-fn build_schedule_overview_card(
-    sched: &ViewerScheduleSummary,
-    callbacks: &ViewCallbacks,
-) -> gtk4::Box {
-    let card = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(10)
-        .css_classes(["hc-overview-card"])
-        .build();
-
-    let top = gtk4::Box::builder().spacing(8).build();
-    top.append(
-        &gtk4::Label::builder()
-            .label(&sched.title)
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["hc-overview-title"])
-            .build(),
-    );
-    top.append(
-        &gtk4::Label::builder()
-            .label(&sched.name)
-            .css_classes(["hc-id-chip"])
-            .build(),
-    );
-    top.append(
-        &gtk4::Label::builder()
-            .label(&sched.status)
-            .css_classes(["hc-card-badge", schedule_tone(&sched.status)])
-            .build(),
-    );
-    if sched.managed {
-        top.append(
-            &gtk4::Label::builder()
-                .label("managed")
-                .css_classes(["hc-card-badge"])
-                .build(),
-        );
-    }
-    card.append(&top);
-
-    // 4-cell meta grid
-    let grid = gtk4::Grid::builder()
-        .column_spacing(8)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .build();
-    grid.attach(
-        &meta_cell(
-            "SCHEDULE",
-            &format!("{} ({})", sched.human_schedule, sched.schedule_spec),
-        ),
-        0,
-        0,
-        1,
-        1,
-    );
-    grid.attach(
-        &meta_cell("NEXT RUN", sched.next_run_local.as_deref().unwrap_or("—")),
-        1,
-        0,
-        1,
-        1,
-    );
-    let last_run_str = match (&sched.last_run_local, &sched.last_status) {
-        (Some(ts), Some(st)) => format!("{ts} ({st})"),
-        (Some(ts), None) => ts.clone(),
-        _ => "Never".to_string(),
-    };
-    grid.attach(&meta_cell("LAST RUN", &last_run_str), 0, 1, 1, 1);
-    let prof = if sched.profile.trim().is_empty() {
-        "default"
-    } else {
-        sched.profile.as_str()
-    };
-    grid.attach(
-        &meta_cell(
-            "MODE & RUNS",
-            &format!("{} · {} · {} runs", sched.mode, prof, sched.run_count),
-        ),
-        1,
-        1,
-        1,
-        1,
-    );
-    card.append(&grid);
-
-    if let Some(ref err) = sched.last_error
-        && !err.trim().is_empty()
-    {
-        card.append(&status_banner(err, true));
-    }
-
-    // Actions row
-    let actions = gtk4::Box::builder().spacing(8).build();
-    let inspect_btn = gtk4::Button::builder()
-        .label("Inspect")
-        .css_classes(["hc-pill-btn", "hc-primary-filled"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_open_schedule);
-        let name = sched.name.clone();
-        inspect_btn.connect_clicked(move |_| cb(name.clone()));
-    }
-    let run_btn = gtk4::Button::builder()
-        .label("▶ Run Now")
-        .css_classes(["hc-pill-btn", "hc-accent"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_schedule_action);
-        let name = sched.name.clone();
-        run_btn.connect_clicked(move |_| cb("run".to_string(), name.clone()));
-    }
-    let toggle_label = if sched.enabled {
-        "⏸ Pause"
-    } else {
-        "▶ Resume"
-    };
-    let toggle_action = if sched.enabled { "pause" } else { "resume" };
-    let toggle_btn = gtk4::Button::builder()
-        .label(toggle_label)
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_schedule_action);
-        let name = sched.name.clone();
-        let act = toggle_action.to_string();
-        toggle_btn.connect_clicked(move |_| cb(act.clone(), name.clone()));
-    }
-    actions.append(&inspect_btn);
-    actions.append(&run_btn);
-    actions.append(&toggle_btn);
-
-    if !sched.managed {
-        let spacer = gtk4::Box::builder().hexpand(true).build();
-        actions.append(&spacer);
-        let del_btn = gtk4::Button::builder()
-            .label(&copy::shared().schedules.delete)
-            .css_classes(["hc-pill-btn", "hc-danger"])
-            .focusable(false)
-            .build();
-        let cb = Rc::clone(&callbacks.on_schedule_action);
-        let name = sched.name.clone();
-        del_btn.connect_clicked(move |_| cb("delete".to_string(), name.clone()));
-        actions.append(&del_btn);
-    }
-
-    card.append(&actions);
-    card
-}
-
-pub fn render_schedule_inspector(
-    container: &gtk4::Box,
-    detail: &ViewerScheduleDetail,
-    env: &ViewRenderEnv<'_>,
-) -> ViewRenderResult {
-    clear_box(container);
-    let mut result = ViewRenderResult::default();
-    let sched = &detail.summary;
-
-    // Navigation bar
-    let nav = gtk4::Box::builder().spacing(8).margin_bottom(12).build();
-    let all_btn = gtk4::Button::builder()
-        .label("← All Schedules")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_open_schedules_overview);
-        all_btn.connect_clicked(move |_| cb());
-    }
-    let chat_btn = gtk4::Button::builder()
-        .label("Back to Chat")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_back_to_chat);
-        chat_btn.connect_clicked(move |_| cb());
-    }
-    let spacer = gtk4::Box::builder().hexpand(true).build();
-    let refresh_btn = gtk4::Button::builder()
-        .label("↻ Refresh")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_open_schedule);
-        let target = sched.name.clone();
-        refresh_btn.connect_clicked(move |_| cb(target.clone()));
-    }
-    nav.append(&all_btn);
-    nav.append(&chat_btn);
-    nav.append(&spacer);
-    nav.append(&refresh_btn);
-    container.append(&nav);
-
-    // Header & 6-cell meta card
-    let header_card = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(12)
-        .css_classes(["hc-overview-card"])
-        .build();
-
-    let top = gtk4::Box::builder().spacing(8).build();
-    top.append(
-        &gtk4::Label::builder()
-            .label(&sched.title)
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["hc-overview-title"])
-            .build(),
-    );
-    top.append(
-        &gtk4::Label::builder()
-            .label(&sched.name)
-            .css_classes(["hc-id-chip"])
-            .build(),
-    );
-    top.append(
-        &gtk4::Label::builder()
-            .label(&sched.status)
-            .css_classes(["hc-card-badge", schedule_tone(&sched.status)])
-            .build(),
-    );
-    if sched.managed {
-        top.append(
-            &gtk4::Label::builder()
-                .label("managed")
-                .css_classes(["hc-card-badge"])
-                .build(),
-        );
-    }
-    header_card.append(&top);
-
-    let grid = gtk4::Grid::builder()
-        .column_spacing(8)
-        .row_spacing(8)
-        .column_homogeneous(true)
-        .build();
-    grid.attach(
-        &meta_cell(
-            "SCHEDULE",
-            &format!("{} ({})", sched.human_schedule, sched.schedule_spec),
-        ),
-        0,
-        0,
-        1,
-        1,
-    );
-    grid.attach(&meta_cell("MODE", &sched.mode), 1, 0, 1, 1);
-    grid.attach(
-        &meta_cell(
-            "PROFILE",
-            if sched.profile.trim().is_empty() {
-                "default"
-            } else {
-                &sched.profile
-            },
-        ),
-        2,
-        0,
-        1,
-        1,
-    );
-    grid.attach(
-        &meta_cell("NEXT RUN", sched.next_run_local.as_deref().unwrap_or("—")),
-        0,
-        1,
-        1,
-        1,
-    );
-    grid.attach(
-        &meta_cell(
-            "LAST RUN",
-            sched.last_run_local.as_deref().unwrap_or("Never"),
-        ),
-        1,
-        1,
-        1,
-        1,
-    );
-    let runs_str = format!(
-        "{} runs · {} fails{}",
-        sched.run_count,
-        sched.consecutive_failures,
-        detail
-            .max_runs
-            .map(|m| format!(" (max {m})"))
-            .unwrap_or_default()
-    );
-    grid.attach(&meta_cell("RUNS", &runs_str), 2, 1, 1, 1);
-    header_card.append(&grid);
-
-    if let Some(ref err) = sched.last_error
-        && !err.trim().is_empty()
-    {
-        header_card.append(&status_banner(err, true));
-    }
-
-    // Actions
-    let actions = gtk4::Box::builder().spacing(8).build();
-    let run_btn = gtk4::Button::builder()
-        .label("▶ Run Now")
-        .css_classes(["hc-pill-btn", "hc-primary-filled"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_schedule_action);
-        let name = sched.name.clone();
-        run_btn.connect_clicked(move |_| cb("run".to_string(), name.clone()));
-    }
-    let toggle_btn = gtk4::Button::builder()
-        .label(if sched.enabled {
-            "⏸ Pause"
-        } else {
-            "▶ Resume"
-        })
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_schedule_action);
-        let name = sched.name.clone();
-        let act = if sched.enabled { "pause" } else { "resume" }.to_string();
-        toggle_btn.connect_clicked(move |_| cb(act.clone(), name.clone()));
-    }
-    actions.append(&run_btn);
-    actions.append(&toggle_btn);
-    if !sched.managed {
-        let sp = gtk4::Box::builder().hexpand(true).build();
-        actions.append(&sp);
-        let del_btn = gtk4::Button::builder()
-            .label(&copy::shared().schedules.delete)
-            .css_classes(["hc-pill-btn", "hc-danger"])
-            .focusable(false)
-            .build();
-        let cb = Rc::clone(&env.callbacks.on_schedule_action);
-        let name = sched.name.clone();
-        del_btn.connect_clicked(move |_| cb("delete".to_string(), name.clone()));
-        actions.append(&del_btn);
-    }
-    header_card.append(&actions);
-
-    if !detail.prompt.trim().is_empty() {
-        header_card.append(&collapsible_code_expander("Prompt", &detail.prompt));
-    }
-    if !detail.script.trim().is_empty() {
-        header_card.append(&collapsible_code_expander(
-            "Pre-collector Script",
-            &detail.script,
-        ));
-    }
-
-    container.append(&header_card);
-
-    // Recent runs list
-    if !detail.recent_runs.is_empty() {
-        let runs_card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(6)
-            .css_classes(["hc-overview-card"])
-            .build();
-        runs_card.append(
-            &gtk4::Label::builder()
-                .label("RECENT RUNS")
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        let len = detail.recent_runs.len();
-        for (idx, run) in detail.recent_runs.iter().enumerate() {
-            let row = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(8)
-                .css_classes(["hc-drawer-row"])
-                .build();
-            if idx == 0 {
-                row.add_css_class("hc-row-first");
-            }
-            if idx + 1 == len {
-                row.add_css_class("hc-row-last");
-            }
-            row.set_cursor_from_name(Some("pointer"));
-            row.append(
-                &gtk4::Label::builder()
-                    .label(format!("#{}", run.turn_id))
-                    .css_classes(["hc-id-chip"])
-                    .build(),
-            );
-            row.append(
-                &gtk4::Label::builder()
-                    .label(&run.status)
-                    .css_classes(["hc-card-badge", run_status_tone(&run.status)])
-                    .build(),
-            );
-            row.append(
-                &gtk4::Label::builder()
-                    .label(&run.headline)
-                    .xalign(0.0)
-                    .hexpand(true)
-                    .ellipsize(pango::EllipsizeMode::End)
-                    .css_classes(["hc-card-item-title"])
-                    .build(),
-            );
-            if let Some(ms) = run.duration_ms {
-                row.append(
-                    &gtk4::Label::builder()
-                        .label(format_duration_ms(ms))
-                        .css_classes(["hc-meta-text"])
-                        .build(),
-                );
-            }
-            row.append(
-                &gtk4::Label::builder()
-                    .label(&run.created_at)
-                    .css_classes(["hc-meta-text"])
-                    .build(),
-            );
-            let click = gtk4::GestureClick::new();
-            let cb = Rc::clone(&env.callbacks.on_open_turn);
-            let tid = run.turn_id;
-            click.connect_released(move |_, _, _, _| cb(tid));
-            row.add_controller(click);
-            runs_card.append(&row);
-        }
-        container.append(&runs_card);
-    }
-
-    // Latest output rendered as a full turn card
-    if let Some(ref latest) = detail.latest_turn {
-        container.append(
-            &gtk4::Label::builder()
-                .label("LATEST OUTPUT")
-                .xalign(0.0)
-                .margin_top(12)
-                .margin_bottom(6)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        let drop_cap = latest.is_morning_brief || env.ui.drop_cap_enabled;
-        let superseded = HashSet::new();
-        let (turn_card, session) =
-            render_turn_card(latest, false, None, &[], drop_cap, &superseded, 0, env);
-        result.absorb_session(session);
-        result
-            .turn_widgets
-            .push((latest.turn_id, turn_card.clone().upcast()));
-        container.append(&turn_card);
-    }
-
-    result
-}
-
-/* --------------------------------------------------------------------------
-Projects Overview & Project Detail
--------------------------------------------------------------------------- */
-
-pub fn render_projects_overview(
-    container: &gtk4::Box,
-    projects: &[ViewerProjectSummary],
-    show_all: bool,
-    callbacks: &ViewCallbacks,
-) -> ViewRenderResult {
-    clear_box(container);
-
-    let head = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .margin_bottom(14)
-        .build();
-    head.append(
-        &gtk4::Label::builder()
-            .label(&copy::shared().sections.projects)
-            .css_classes(["hc-overview-title"])
-            .hexpand(true)
-            .xalign(0.0)
-            .build(),
-    );
-    let scope_btn = gtk4::Button::builder()
-        .label(if show_all {
-            "Showing all"
-        } else {
-            "Active & planning"
-        })
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_toggle_projects_scope);
-        scope_btn.connect_clicked(move |_| cb());
-    }
-    let refresh_btn = gtk4::Button::builder()
-        .label("↻ Refresh")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_refresh_projects);
-        refresh_btn.connect_clicked(move |_| cb());
-    }
-    let back_btn = gtk4::Button::builder()
-        .label("Back to Chat")
-        .css_classes(["hc-pill-btn", "hc-accent"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_back_to_chat);
-        back_btn.connect_clicked(move |_| cb());
-    }
-    head.append(&scope_btn);
-    head.append(&refresh_btn);
-    head.append(&back_btn);
-    container.append(&head);
-
-    let visible: Vec<&ViewerProjectSummary> = projects
-        .iter()
-        .filter(|p| {
-            show_all
-                || matches!(
-                    p.summary.status,
-                    ProjectStatus::Active | ProjectStatus::Planning
-                )
-        })
-        .collect();
-
-    if visible.is_empty() {
-        container.append(
-            &gtk4::Label::builder()
-                .label(&copy::shared().empty.projects)
-                .margin_top(36)
-                .css_classes(["hc-empty-sub"])
-                .build(),
-        );
-        return ViewRenderResult::default();
-    }
-
-    for proj in visible {
-        container.append(&build_project_overview_card(proj, callbacks));
-    }
-    ViewRenderResult::default()
-}
-
-fn build_project_overview_card(
-    proj: &ViewerProjectSummary,
-    callbacks: &ViewCallbacks,
-) -> gtk4::Box {
-    let s = &proj.summary;
-    let card = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(10)
-        .css_classes(["hc-overview-card"])
-        .build();
-
-    let top = gtk4::Box::builder().spacing(8).build();
-    let title = if s.pinned {
-        format!("★ {}", s.title)
-    } else {
-        s.title.clone()
-    };
-    top.append(
-        &gtk4::Label::builder()
-            .label(&title)
-            .xalign(0.0)
-            .hexpand(true)
-            .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["hc-overview-title"])
-            .build(),
-    );
-    top.append(
-        &gtk4::Label::builder()
-            .label(s.status.as_str())
-            .css_classes(["hc-card-badge", project_tone(s.status)])
-            .build(),
-    );
-    card.append(&top);
-
-    // Metadata chips
-    let chips = build_project_meta_chips(s);
-    if chips.first_child().is_some() {
-        card.append(&chips);
-    }
-
-    let bottom = gtk4::Box::builder().spacing(8).build();
-    let counts = format!(
-        "{} threads{}",
-        proj.thread_count,
-        if proj.active_coding_count > 0 {
-            format!(" · {} active coding", proj.active_coding_count)
-        } else {
-            String::new()
-        }
-    );
-    bottom.append(
-        &gtk4::Label::builder()
-            .label(&counts)
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["hc-meta-text"])
-            .build(),
-    );
-
-    let open_btn = gtk4::Button::builder()
-        .label("Open")
-        .css_classes(["hc-pill-btn", "hc-primary-filled"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_open_project);
-        let slug = s.slug.clone();
-        open_btn.connect_clicked(move |_| cb(slug.clone()));
-    }
-    let pin_btn = gtk4::Button::builder()
-        .label(if s.pinned { "Unpin" } else { "Pin" })
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_update_project_meta);
-        let slug = s.slug.clone();
-        let next_pin = !s.pinned;
-        pin_btn.connect_clicked(move |_| cb(slug.clone(), None, Some(next_pin)));
-    }
-    let obs_btn = gtk4::Button::builder()
-        .label("Obsidian ↗")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&callbacks.on_open_obsidian);
-        let rel = s.hub_rel_path.clone();
-        obs_btn.connect_clicked(move |_| cb(rel.clone()));
-    }
-    bottom.append(&open_btn);
-    bottom.append(&pin_btn);
-    bottom.append(&obs_btn);
-    card.append(&bottom);
-    card
-}
-
-pub fn render_project_detail(
-    container: &gtk4::Box,
-    detail: &ViewerProjectDetail,
-    env: &ViewRenderEnv<'_>,
-) -> ViewRenderResult {
-    clear_box(container);
-    let mut result = ViewRenderResult::default();
-    let s = &detail.summary;
-    let mut find_offset = 0usize;
-
-    // 1. Navigation bar
-    let nav = gtk4::Box::builder().spacing(8).margin_bottom(12).build();
-    let all_btn = gtk4::Button::builder()
-        .label("← All Projects")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_open_projects_overview);
-        all_btn.connect_clicked(move |_| cb());
-    }
-    let chat_btn = gtk4::Button::builder()
-        .label("Back to Chat")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_back_to_chat);
-        chat_btn.connect_clicked(move |_| cb());
-    }
-    let spacer = gtk4::Box::builder().hexpand(true).build();
-    let ask_btn = gtk4::Button::builder()
-        .label("Ask in Project")
-        .css_classes(["hc-pill-btn", "hc-primary-filled"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_ask_in_project);
-        let slug = s.slug.clone();
-        ask_btn.connect_clicked(move |_| cb(slug.clone()));
-    }
-    let refresh_btn = gtk4::Button::builder()
-        .label("↻ Refresh")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_open_project);
-        let slug = s.slug.clone();
-        refresh_btn.connect_clicked(move |_| cb(slug.clone()));
-    }
-    nav.append(&all_btn);
-    nav.append(&chat_btn);
-    nav.append(&spacer);
-    nav.append(&ask_btn);
-    nav.append(&refresh_btn);
-    container.append(&nav);
-
-    // 2. Header Card
-    let head_card = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(10)
-        .css_classes(["hc-overview-card"])
-        .build();
-    let top = gtk4::Box::builder().spacing(8).build();
-    let title = if s.pinned {
-        format!("★ {}", s.title)
-    } else {
-        s.title.clone()
-    };
-    top.append(
-        &gtk4::Label::builder()
-            .label(&title)
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["hc-overview-title"])
-            .build(),
-    );
-    top.append(
-        &gtk4::Label::builder()
-            .label(&s.slug)
-            .css_classes(["hc-id-chip"])
-            .build(),
-    );
-    head_card.append(&top);
-
-    let controls = gtk4::Box::builder().spacing(8).build();
-    let statuses = ["planning", "active", "done", "archived"];
-    let status_dd = gtk4::DropDown::from_strings(&statuses);
-    let selected_idx = match s.status {
-        ProjectStatus::Planning => 0,
-        ProjectStatus::Active => 1,
-        ProjectStatus::Done => 2,
-        ProjectStatus::Archived => 3,
-    };
-    status_dd.set_selected(selected_idx);
-    {
-        let cb = Rc::clone(&env.callbacks.on_update_project_meta);
-        let slug = s.slug.clone();
-        let initial = selected_idx;
-        let last_seen = Cell::new(initial);
-        status_dd.connect_selected_notify(move |dd| {
-            let sel = dd.selected();
-            if sel == last_seen.get() {
-                return;
-            }
-            last_seen.set(sel);
-            let next_status = match sel {
-                0 => ProjectStatus::Planning,
-                1 => ProjectStatus::Active,
-                2 => ProjectStatus::Done,
-                _ => ProjectStatus::Archived,
-            };
-            cb(slug.clone(), Some(next_status), None);
-        });
-    }
-    let pin_btn = gtk4::Button::builder()
-        .label(if s.pinned { "Unpin" } else { "Pin" })
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_update_project_meta);
-        let slug = s.slug.clone();
-        let next_pin = !s.pinned;
-        pin_btn.connect_clicked(move |_| cb(slug.clone(), None, Some(next_pin)));
-    }
-    let obs_btn = gtk4::Button::builder()
-        .label("Open in Obsidian ↗")
-        .css_classes(["hc-pill-btn"])
-        .focusable(false)
-        .build();
-    {
-        let cb = Rc::clone(&env.callbacks.on_open_obsidian);
-        let rel = s.hub_rel_path.clone();
-        obs_btn.connect_clicked(move |_| cb(rel.clone()));
-    }
-    controls.append(&status_dd);
-    controls.append(&pin_btn);
-    controls.append(&obs_btn);
-    head_card.append(&controls);
-
-    let chips = build_project_meta_chips(s);
-    if chips.first_child().is_some() {
-        head_card.append(&chips);
-    }
-    container.append(&head_card);
-
-    // 3. Hub Note Markdown
-    if !detail.hub_markdown.trim().is_empty() {
-        let hub_card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(8)
-            .css_classes(["hc-overview-card"])
-            .build();
-        hub_card.append(
-            &gtk4::Label::builder()
-                .label("HUB NOTE")
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        let md_box = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .css_classes(["md"])
-            .build();
-        let scope_key = format!("project-hub:{}", s.slug);
-        let empty_outputs = HashMap::new();
-        let rt_outputs = env
-            .ui
-            .turns_runtime
-            .get(&scope_key)
-            .map(|r| &r.code_outputs)
-            .unwrap_or(&empty_outputs);
-        let details_st = env
-            .ui
-            .turns_runtime
-            .get(&scope_key)
-            .map(|r| Rc::clone(&r.details_state))
-            .unwrap_or_else(|| Rc::new(RefCell::new(HashMap::new())));
-
-        let session = render_plain_markdown(
-            &md_box,
-            &detail.hub_markdown,
-            PlainMarkdownContext {
-                scope_key: &scope_key,
-                dark: env.ui.dark_mode,
-                palette: env.palette,
-                vault_dir: env.vault_dir,
-                find_query: env.ui.find.active_query(),
-                active_find_match: env.ui.find.active_query().map(|_| env.ui.find.active_index),
-                find_offset,
-                remarkable_available: env.remarkable_available,
-                remarkable_states: &env.ui.remarkable_states,
-                remarkable_buttons: Rc::clone(&env.remarkable_buttons),
-                details_state: details_st,
-                code_outputs: rt_outputs,
-                md_callbacks: env.callbacks.md_callbacks.clone(),
-            },
-        );
-        find_offset = session.find_count;
-        result.absorb_session(session);
-        hub_card.append(&md_box);
-        container.append(&hub_card);
-    }
-
-    // 4. Linked Pages with inline expandable previews
-    if !detail.subpages.is_empty() {
-        let pages_card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(6)
-            .css_classes(["hc-overview-card"])
-            .build();
-        pages_card.append(
-            &gtk4::Label::builder()
-                .label(format!("LINKED PAGES ({})", detail.subpages.len()))
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        for sub in &detail.subpages {
-            let expanded_md = env.ui.expanded_subpages.get(&sub.rel_path);
-            let row = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(6)
-                .css_classes(["hc-card-item"])
-                .build();
-            let top_row = gtk4::Box::builder().spacing(8).build();
-            let toggle_btn = gtk4::Button::builder()
-                .label(format!(
-                    "{} {}",
-                    if expanded_md.is_some() { "▾" } else { "▸" },
-                    sub.title
-                ))
-                .css_classes(["hc-drawer-tab"])
-                .focusable(false)
-                .hexpand(true)
-                .halign(gtk4::Align::Start)
-                .build();
-            {
-                let cb = Rc::clone(&env.callbacks.on_toggle_subpage_preview);
-                let slug = s.slug.clone();
-                let rel = sub.rel_path.clone();
-                toggle_btn.connect_clicked(move |_| cb(slug.clone(), rel.clone()));
-            }
-            let obs_btn = gtk4::Button::builder()
-                .label("Obsidian ↗")
-                .css_classes(["hc-pill-btn"])
-                .focusable(false)
-                .build();
-            {
-                let cb = Rc::clone(&env.callbacks.on_open_obsidian);
-                let rel = sub.rel_path.clone();
-                obs_btn.connect_clicked(move |_| cb(rel.clone()));
-            }
-            top_row.append(&toggle_btn);
-            top_row.append(&obs_btn);
-            row.append(&top_row);
-
-            if let Some(md) = expanded_md {
-                let preview_box = gtk4::Box::builder()
-                    .orientation(gtk4::Orientation::Vertical)
-                    .margin_top(6)
-                    .css_classes(["md"])
-                    .build();
-                let scope_key = format!("subpage:{}:{}", s.slug, sub.rel_path);
-                let empty_outputs = HashMap::new();
-                let rt_outputs = env
-                    .ui
-                    .turns_runtime
-                    .get(&scope_key)
-                    .map(|r| &r.code_outputs)
-                    .unwrap_or(&empty_outputs);
-                let details_st = env
-                    .ui
-                    .turns_runtime
-                    .get(&scope_key)
-                    .map(|r| Rc::clone(&r.details_state))
-                    .unwrap_or_else(|| Rc::new(RefCell::new(HashMap::new())));
-
-                let session = render_plain_markdown(
-                    &preview_box,
-                    md,
-                    PlainMarkdownContext {
-                        scope_key: &scope_key,
-                        dark: env.ui.dark_mode,
-                        palette: env.palette,
-                        vault_dir: env.vault_dir,
-                        find_query: env.ui.find.active_query(),
-                        active_find_match: env
-                            .ui
-                            .find
-                            .active_query()
-                            .map(|_| env.ui.find.active_index),
-                        find_offset,
-                        remarkable_available: env.remarkable_available,
-                        remarkable_states: &env.ui.remarkable_states,
-                        remarkable_buttons: Rc::clone(&env.remarkable_buttons),
-                        details_state: details_st,
-                        code_outputs: rt_outputs,
-                        md_callbacks: env.callbacks.md_callbacks.clone(),
-                    },
-                );
-                find_offset = session.find_count;
-                result.absorb_session(session);
-                row.append(&preview_box);
-            }
-            pages_card.append(&row);
-        }
-        container.append(&pages_card);
-    }
-
-    // 5. Project Memory Editor
-    {
-        let mem_card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(8)
-            .css_classes(["hc-overview-card"])
-            .build();
-        mem_card.append(
-            &gtk4::Label::builder()
-                .label("PROJECT MEMORY")
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        mem_card.append(
-            &gtk4::Label::builder()
-                .label(detail.memory.target_file.display().to_string())
-                .xalign(0.0)
-                .ellipsize(pango::EllipsizeMode::Middle)
-                .css_classes(["hc-meta-text"])
-                .build(),
-        );
-
-        let bar = gtk4::ProgressBar::new();
-        let max_chars = detail.memory.target_max_chars.max(1);
-        bar.set_fraction(
-            (detail.memory.target_used_chars as f64 / max_chars as f64).clamp(0.0, 1.0),
-        );
-        let budget_lbl = gtk4::Label::builder()
-            .label(format!(
-                "{} / {} chars",
-                detail.memory.target_used_chars, detail.memory.target_max_chars
-            ))
-            .xalign(0.0)
-            .css_classes(["hc-meta-text"])
-            .build();
-        mem_card.append(&bar);
-        mem_card.append(&budget_lbl);
-
-        let tv = gtk4::TextView::builder()
-            .wrap_mode(gtk4::WrapMode::WordChar)
-            .monospace(true)
-            .top_margin(8)
-            .bottom_margin(8)
-            .left_margin(8)
-            .right_margin(8)
-            .css_classes(["hc-memory-editor"])
-            .build();
-        tv.buffer().set_text(&detail.memory.target_content);
-        {
-            let bar_c = bar.clone();
-            let lbl_c = budget_lbl.clone();
-            let max_c = detail.memory.target_max_chars;
-            tv.buffer().connect_changed(move |buf| {
-                let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
-                let used = text.trim().chars().count();
-                if max_c > 0 {
-                    bar_c.set_fraction((used as f64 / max_c as f64).clamp(0.0, 1.0));
-                    lbl_c.set_label(&format!("{used} / {max_c} chars"));
-                    if used > max_c {
-                        lbl_c.add_css_class("hc-tone-bad-fg");
-                    } else {
-                        lbl_c.remove_css_class("hc-tone-bad-fg");
-                    }
-                }
-            });
-        }
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(130)
-            .max_content_height(260)
-            .propagate_natural_height(true)
-            .child(&tv)
-            .build();
-        mem_card.append(&scroll);
-
-        let save_row = gtk4::Box::builder().halign(gtk4::Align::End).build();
-        let save_btn = gtk4::Button::builder()
-            .label("Save [^S]")
-            .css_classes(["hc-pill-btn", "hc-primary-filled"])
-            .focusable(false)
-            .build();
-        {
-            let cb = Rc::clone(&env.callbacks.on_save_project_memory);
-            let slug = s.slug.clone();
-            let tv_c = tv.clone();
-            save_btn.connect_clicked(move |_| {
-                let buf = tv_c.buffer();
-                let content = buf
-                    .text(&buf.start_iter(), &buf.end_iter(), false)
-                    .to_string();
-                cb(slug.clone(), content);
-            });
-        }
-        save_row.append(&save_btn);
-        mem_card.append(&save_row);
-        container.append(&mem_card);
-
-        result.project_memory_editor = Some((s.slug.clone(), tv));
-    }
-
-    // 6. Agent Config Strip
-    {
-        let ag = &detail.agent;
-        let has_agent_info = ag.preferred_cli.is_some()
-            || ag.default_cwd.is_some()
-            || !ag.routing_tags.is_empty()
-            || !detail.docs.is_empty()
-            || !ag.workflow_instructions.trim().is_empty();
-        if has_agent_info {
-            let ag_card = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(8)
-                .css_classes(["hc-overview-card"])
-                .build();
-            ag_card.append(
-                &gtk4::Label::builder()
-                    .label("AGENT CONFIG")
-                    .xalign(0.0)
-                    .css_classes(["hc-card-section-title"])
-                    .build(),
-            );
-            let badges = gtk4::FlowBox::builder()
-                .selection_mode(gtk4::SelectionMode::None)
-                .row_spacing(6)
-                .column_spacing(6)
-                .build();
-            if let Some(ref cli) = ag.preferred_cli {
-                badges.insert(
-                    &gtk4::Label::builder()
-                        .label(format!("CLI: {cli}"))
-                        .css_classes(["hc-card-badge", "hc-tone-accent"])
-                        .build(),
-                    -1,
-                );
-            }
-            if let Some(ref cwd) = ag.default_cwd {
-                badges.insert(
-                    &gtk4::Label::builder()
-                        .label(format!("cwd: {cwd}"))
-                        .css_classes(["hc-card-badge"])
-                        .build(),
-                    -1,
-                );
-            }
-            for tag in &ag.routing_tags {
-                badges.insert(
-                    &gtk4::Label::builder()
-                        .label(format!("#{tag}"))
-                        .css_classes(["hc-card-badge"])
-                        .build(),
-                    -1,
-                );
-            }
-            for doc in &detail.docs {
-                badges.insert(
-                    &gtk4::Label::builder()
-                        .label(format!("doc: {doc}"))
-                        .css_classes(["hc-card-badge"])
-                        .build(),
-                    -1,
-                );
-            }
-            ag_card.append(&badges);
-
-            if !ag.workflow_instructions.trim().is_empty() {
-                ag_card.append(&collapsible_code_expander(
-                    "Workflow Instructions",
-                    &ag.workflow_instructions,
-                ));
-            }
-            container.append(&ag_card);
-        }
-    }
-
-    // 7. Linked Coding Sessions
-    if !detail.coding_sessions.is_empty() {
-        let cs_card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(6)
-            .css_classes(["hc-overview-card"])
-            .build();
-        cs_card.append(
-            &gtk4::Label::builder()
-                .label(format!(
-                    "CODING SESSIONS ({})",
-                    detail.coding_sessions.len()
-                ))
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        for sess in &detail.coding_sessions {
-            let item = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(4)
-                .css_classes(["hc-card-item"])
-                .build();
-            let top = gtk4::Box::builder().spacing(8).build();
-            let heading = if sess.title.trim().is_empty() {
-                sess.id.as_str()
-            } else {
-                sess.title.as_str()
-            };
-            top.append(
-                &gtk4::Label::builder()
-                    .label(heading)
-                    .xalign(0.0)
-                    .hexpand(true)
-                    .ellipsize(pango::EllipsizeMode::End)
-                    .css_classes(["hc-card-item-title"])
-                    .build(),
-            );
-            top.append(
-                &gtk4::Label::builder()
-                    .label(&sess.cli)
-                    .css_classes(["hc-card-badge", "hc-tone-accent"])
-                    .build(),
-            );
-            top.append(
-                &gtk4::Label::builder()
-                    .label(sess.status.as_str())
-                    .css_classes(["hc-card-badge"])
-                    .build(),
-            );
-            top.append(
-                &gtk4::Label::builder()
-                    .label(sess.owner.as_str())
-                    .css_classes(["hc-card-badge"])
-                    .build(),
-            );
-            item.append(&top);
-
-            if !sess.cwd.trim().is_empty() {
-                item.append(
-                    &gtk4::Label::builder()
-                        .label(&sess.cwd)
-                        .xalign(0.0)
-                        .ellipsize(pango::EllipsizeMode::Middle)
-                        .css_classes(["hc-meta-text"])
-                        .build(),
-                );
-            }
-            if !sess.last_summary.trim().is_empty() {
-                item.append(
-                    &gtk4::Label::builder()
-                        .label(&sess.last_summary)
-                        .xalign(0.0)
-                        .wrap(true)
-                        .css_classes(["hc-card-item-sub"])
-                        .build(),
-                );
-            }
-            if let Some(ref err) = sess.last_error
-                && !err.trim().is_empty()
-            {
-                item.append(
-                    &gtk4::Label::builder()
-                        .label(err)
-                        .xalign(0.0)
-                        .wrap(true)
-                        .css_classes(["hc-card-item-sub", "hc-tone-bad-fg"])
-                        .build(),
-                );
-            }
-
-            let is_terminal = matches!(
-                sess.status,
-                CodingSessionStatus::Exited | CodingSessionStatus::Failed
-            );
-            if !is_terminal {
-                let btns = gtk4::Box::builder().spacing(8).margin_top(4).build();
-                if sess.owner == CodingSessionOwner::Orchestrator {
-                    let take_btn = gtk4::Button::builder()
-                        .label(&copy::shared().coding.takeover)
-                        .css_classes(["hc-pill-btn", "hc-accent"])
-                        .focusable(false)
-                        .build();
-                    let cb = Rc::clone(&env.callbacks.on_coding_takeover);
-                    let id = sess.id.clone();
-                    take_btn.connect_clicked(move |_| cb(id.clone()));
-                    btns.append(&take_btn);
-                } else if sess.owner == CodingSessionOwner::User
-                    || sess.status == CodingSessionStatus::HandedOff
-                {
-                    let back_btn = gtk4::Button::builder()
-                        .label(&copy::shared().coding.handback)
-                        .css_classes(["hc-pill-btn", "hc-primary-filled"])
-                        .focusable(false)
-                        .build();
-                    let cb = Rc::clone(&env.callbacks.on_coding_handback);
-                    let id = sess.id.clone();
-                    back_btn.connect_clicked(move |_| cb(id.clone()));
-                    btns.append(&back_btn);
-                }
-                if btns.first_child().is_some() {
-                    item.append(&btns);
-                }
-            }
-            cs_card.append(&item);
-        }
-        container.append(&cs_card);
-    }
-
-    // 8. Project Conversations
-    if !detail.threads.is_empty() {
-        let th_card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(6)
-            .css_classes(["hc-overview-card"])
-            .build();
-        th_card.append(
-            &gtk4::Label::builder()
-                .label(format!("CONVERSATIONS ({})", detail.threads.len()))
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        let len = detail.threads.len();
-        for (idx, entry) in detail.threads.iter().enumerate() {
-            let row = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(2)
-                .css_classes(["hc-drawer-row"])
-                .build();
-            if idx == 0 {
-                row.add_css_class("hc-row-first");
-            }
-            if idx + 1 == len {
-                row.add_css_class("hc-row-last");
-            }
-            row.set_cursor_from_name(Some("pointer"));
-            let top = gtk4::Box::builder().spacing(8).build();
-            top.append(
-                &gtk4::Label::builder()
-                    .label(&entry.title)
-                    .xalign(0.0)
-                    .hexpand(true)
-                    .ellipsize(pango::EllipsizeMode::End)
-                    .css_classes(["hc-drawer-row-title"])
-                    .build(),
-            );
-            top.append(
-                &gtk4::Label::builder()
-                    .label(&entry.created_at)
-                    .css_classes(["hc-meta-text"])
-                    .build(),
-            );
-            row.append(&top);
-            if !entry.snippet.trim().is_empty() {
-                row.append(
-                    &gtk4::Label::builder()
-                        .label(&entry.snippet)
-                        .xalign(0.0)
-                        .ellipsize(pango::EllipsizeMode::End)
-                        .css_classes(["hc-drawer-row-sub"])
-                        .build(),
-                );
-            }
-            let click = gtk4::GestureClick::new();
-            let cb = Rc::clone(&env.callbacks.on_open_turn);
-            let tid = entry.turn_id;
-            click.connect_released(move |_, _, _, _| cb(tid));
-            row.add_controller(click);
-            th_card.append(&row);
-        }
-        container.append(&th_card);
-    }
-
-    result
-}
-
-/* --------------------------------------------------------------------------
-Small Shared UI Helpers
--------------------------------------------------------------------------- */
-
-fn meta_cell(label: &str, value: &str) -> gtk4::Box {
-    let cell = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(2)
-        .css_classes(["hc-meta-cell"])
-        .build();
-    cell.append(
-        &gtk4::Label::builder()
-            .label(label)
-            .xalign(0.0)
-            .css_classes(["hc-meta-cell-lbl"])
-            .build(),
-    );
-    cell.append(
-        &gtk4::Label::builder()
-            .label(value)
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["hc-meta-cell-val"])
-            .build(),
-    );
-    cell
-}
-
-fn collapsible_code_expander(title: &str, text: &str) -> gtk4::Expander {
-    let body = gtk4::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(pango::WrapMode::WordChar)
-        .selectable(true)
-        .css_classes(["hc-card-code"])
-        .margin_top(6)
-        .build();
-    gtk4::Expander::builder()
-        .label(title)
-        .child(&body)
-        .expanded(false)
-        .build()
-}
-
-fn build_project_meta_chips(s: &hey_computer::projects::ProjectSummary) -> gtk4::FlowBox {
-    let flow = gtk4::FlowBox::builder()
-        .selection_mode(gtk4::SelectionMode::None)
-        .row_spacing(6)
-        .column_spacing(6)
-        .build();
-    if s.work == Some(true) {
-        flow.insert(
-            &gtk4::Label::builder()
-                .label("work")
-                .css_classes(["hc-card-badge", "hc-tone-accent"])
-                .build(),
-            -1,
-        );
-    }
-    for repo in &s.repos {
-        flow.insert(
-            &gtk4::Label::builder()
-                .label(format!("repo:{repo}"))
-                .css_classes(["hc-card-badge"])
-                .build(),
-            -1,
-        );
-    }
-    for lp in &s.linear_project {
-        flow.insert(
-            &gtk4::Label::builder()
-                .label(format!("linear:{lp}"))
-                .css_classes(["hc-card-badge"])
-                .build(),
-            -1,
-        );
-    }
-    for li in &s.linear_issues {
-        flow.insert(
-            &gtk4::Label::builder()
-                .label(li)
-                .css_classes(["hc-card-badge"])
-                .build(),
-            -1,
-        );
-    }
-    for tag in &s.tags {
-        flow.insert(
-            &gtk4::Label::builder()
-                .label(format!("#{tag}"))
-                .css_classes(["hc-card-badge"])
-                .build(),
-            -1,
-        );
-    }
-    for p in &s.paths {
-        flow.insert(
-            &gtk4::Label::builder()
-                .label(p)
-                .css_classes(["hc-card-badge"])
-                .build(),
-            -1,
-        );
-    }
-    flow
-}
-
-fn schedule_tone(status: &str) -> &'static str {
-    match status {
-        "running" => "hc-tone-accent",
-        "active" => "hc-tone-good",
-        "failing" => "hc-tone-bad",
-        _ => "hc-tone-neutral",
-    }
-}
-
-fn run_status_tone(status: &str) -> &'static str {
-    match status {
-        "completed" => "hc-tone-good",
-        "running" | "queued" => "hc-tone-accent",
-        "failed" | "cancelled" => "hc-tone-bad",
-        _ => "hc-tone-neutral",
-    }
-}
-
-fn project_tone(status: ProjectStatus) -> &'static str {
-    match status {
-        ProjectStatus::Active => "hc-tone-good",
-        ProjectStatus::Planning => "hc-tone-accent",
-        ProjectStatus::Done => "hc-tone-warn",
-        ProjectStatus::Archived => "hc-tone-neutral",
     }
 }

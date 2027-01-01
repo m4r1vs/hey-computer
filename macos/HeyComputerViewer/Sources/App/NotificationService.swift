@@ -80,7 +80,7 @@ public final class NotificationService: NSObject, UNUserNotificationCenterDelega
                 identifier: button.id,
                 title: button.label,
                 options: [],
-                textInputButtonTitle: "Send",
+                textInputButtonTitle: SharedCopy.shared.composer.send,
                 textInputPlaceholder: "Reply…"
             )
         case "open", "details", "edit", "reveal":

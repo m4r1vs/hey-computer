@@ -1,8 +1,11 @@
 package io.github.m4r1vs.heycomputer.assistant
 
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.Reply
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
 
 const val MAX_PICKER_CONVERSATIONS = 6
 
@@ -15,30 +18,23 @@ data class PickerConversation(
     val status: TurnStatus,
     val isActive: Boolean,
     val hasPendingQuestion: Boolean = false,
+    val isFailed: Boolean = false,
+    val isUnseen: Boolean = false,
     val requestPreview: String = "",
     val answerPreview: String = "",
     val errorPreview: String? = null,
 )
 
-private val COMPACT_AGE_REGEX = Regex(
-    """^(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w|months?|mos?|years?|yrs?|y)(?:\s+ago)?$""",
-    RegexOption.IGNORE_CASE,
-)
-
 fun buildPickerConversations(
     feed: Reply.HistoryFeed,
     limit: Int = MAX_PICKER_CONVERSATIONS,
+    nowMs: Long = System.currentTimeMillis(),
+    zone: ZoneId = ZoneId.systemDefault(),
 ): List<PickerConversation> {
-    val maxItems = limit.coerceAtLeast(0)
-    if (maxItems == 0) return emptyList()
-
-    val seen = HashSet<Long>(maxItems)
-    val result = ArrayList<PickerConversation>(maxItems)
-
-    for (thread in feed.activeThreads) {
-        if (result.size >= maxItems) break
-        if (!seen.add(thread.conversationId)) continue
-        result += PickerConversation(
+    val copy = SharedCopy.shared
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate().toString()
+    val active = feed.activeThreads.map { thread ->
+        PickerConversation(
             conversationId = thread.conversationId,
             latestTurnId = thread.id,
             title = thread.title.ifBlank {
@@ -46,8 +42,8 @@ fun buildPickerConversations(
             },
             subtitle = thread.pendingQuestion?.question?.takeIf { it.isNotBlank() }
                 ?: thread.latestStatus?.takeIf { it.isNotBlank() }
-                ?: if (thread.status == TurnStatus.QUEUED) "Queued" else "Working…",
-            ageOrElapsed = formatElapsed(thread.elapsedSecs),
+                ?: if (thread.status == TurnStatus.QUEUED) copy.list.queued else copy.turn.thinking,
+            ageOrElapsed = copy.time.elapsed(thread.elapsedSecs.coerceAtLeast(0L)),
             status = thread.status,
             isActive = true,
             hasPendingQuestion = thread.pendingQuestion != null,
@@ -55,61 +51,34 @@ fun buildPickerConversations(
         )
     }
 
-    for (item in feed.items) {
-        if (result.size >= maxItems) break
-        if (!seen.add(item.conversationId)) continue
-        result += PickerConversation(
+    // What is going on is asked for more often, so that a conversation can also be in the older rest of the feed.
+    val over = feed.items.filter { item -> active.none { it.conversationId == item.conversationId } }
+    // In the order of the list in the app.
+    val rest = over.sortedBy { !it.unseen }.map { item ->
+        val isFailed = item.status == TurnStatus.FAILED
+        val date = Instant.ofEpochMilli(item.createdAtMs).atZone(zone).toLocalDate().toString()
+        PickerConversation(
             conversationId = item.conversationId,
             latestTurnId = item.id,
             title = item.title.ifBlank {
                 item.requestPreview.ifBlank { "Conversation #${item.conversationId}" }
             },
-            subtitle = item.errorPreview?.takeIf { it.isNotBlank() }
-                ?: item.answerPreview.takeIf { it.isNotBlank() }
-                ?: item.requestPreview,
-            ageOrElapsed = formatCompactAge(item.relativeTime.ifBlank { item.createdLocal }),
+            subtitle = when {
+                isFailed -> copy.turn.failed
+                item.status == TurnStatus.CANCELLED -> copy.turn.cancelled
+                else -> item.answerPreview.ifBlank { item.requestPreview }
+            },
+            ageOrElapsed = copy.time.ago(item.createdAtMs, nowMs, date, today),
             status = item.status,
             isActive = false,
-            hasPendingQuestion = false,
+            isFailed = isFailed,
+            isUnseen = item.unseen,
             requestPreview = item.requestPreview,
             answerPreview = item.answerPreview,
             errorPreview = item.errorPreview?.takeIf { it.isNotBlank() },
         )
     }
 
-    return result
+    return (active + rest).take(limit.coerceAtLeast(0))
 }
 
-fun formatCompactAge(raw: String): String {
-    val trimmed = raw.trim()
-    if (trimmed.isEmpty()) return ""
-    val lower = trimmed.lowercase(Locale.ROOT)
-    if (lower == "just now" || lower == "now") return "now"
-    if (lower == "yesterday") return "1d"
-
-    val match = COMPACT_AGE_REGEX.matchEntire(lower) ?: return trimmed
-    val value = match.groupValues[1]
-    val unitToken = match.groupValues[2]
-    val unit = when {
-        unitToken.startsWith("mo") -> "mo"
-        unitToken.startsWith("s") -> "s"
-        unitToken.startsWith("m") -> "m"
-        unitToken.startsWith("h") -> "h"
-        unitToken.startsWith("d") -> "d"
-        unitToken.startsWith("w") -> "w"
-        unitToken.startsWith("y") -> "y"
-        else -> return trimmed
-    }
-    return "$value$unit"
-}
-
-private fun formatElapsed(elapsedSecs: Long): String {
-    val clamped = elapsedSecs.coerceAtLeast(0L)
-    val mins = clamped / 60L
-    val rem = clamped % 60L
-    return if (mins > 0L) {
-        "${mins}m ${rem.toString().padStart(2, '0')}s"
-    } else {
-        "${rem}s"
-    }
-}

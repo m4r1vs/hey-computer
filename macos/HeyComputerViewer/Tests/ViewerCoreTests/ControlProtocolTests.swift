@@ -11,14 +11,11 @@ final class ControlProtocolTests: XCTestCase {
             [
                 "--turn-id", "42",
                 "--schedule", "morning-brief",
-                "--schedules",
-                "--project", "alpha-core",
-                "--projects",
                 "--history",
                 "--recall", "quarterly roadmap",
                 "--resume",
-                "--memory",
-                "--new",
+                "--ask",
+                "--switcher",
                 "--focus-composer",
                 "--toggle",
                 "--drop-cap",
@@ -34,14 +31,11 @@ final class ControlProtocolTests: XCTestCase {
         let req = try result.get()
         XCTAssertEqual(req.turnId, 42)
         XCTAssertEqual(req.schedule, "morning-brief")
-        XCTAssertTrue(req.schedules)
-        XCTAssertEqual(req.project, "alpha-core")
-        XCTAssertTrue(req.projects)
         XCTAssertTrue(req.history)
         XCTAssertEqual(req.recall, "quarterly roadmap")
         XCTAssertTrue(req.resume)
-        XCTAssertTrue(req.memory)
-        XCTAssertTrue(req.newThread)
+        XCTAssertTrue(req.ask)
+        XCTAssertTrue(req.switcher)
         XCTAssertTrue(req.focusComposer)
         XCTAssertTrue(req.toggle)
         XCTAssertTrue(req.dropCap)
@@ -70,12 +64,12 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertNil(reqPlain.file)
 
         let reqInline = try ViewerCLIArgs.parse(
-            ["--turn-id=#77", "--project=demo-1", "--recall=hello"],
+            ["--turn-id=#77", "--schedule=demo-1", "--recall=hello"],
             cwd: "/tmp",
             fileExists: { _ in false }
         ).get()
         XCTAssertEqual(reqInline.turnId, 77)
-        XCTAssertEqual(reqInline.project, "demo-1")
+        XCTAssertEqual(reqInline.schedule, "demo-1")
         XCTAssertEqual(reqInline.recall, "hello")
         XCTAssertTrue(reqInline.history)
     }
@@ -124,23 +118,8 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertTrue(historyReq.history)
         XCTAssertEqual(historyReq.recall, "swift")
 
-        let projectReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://projects/my-project"))))
-        XCTAssertEqual(projectReq.project, "my-project")
-        XCTAssertFalse(projectReq.projects)
-
-        let projectsAllReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://projects"))))
-        XCTAssertTrue(projectsAllReq.projects)
-
-        let scheduleReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://schedules/morning-brief"))))
+        let scheduleReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://schedule/morning-brief"))))
         XCTAssertEqual(scheduleReq.schedule, "morning-brief")
-
-        let memoryReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://memory"))))
-        XCTAssertTrue(memoryReq.memory)
-
-        let newReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://new?project=docs"))))
-        XCTAssertTrue(newReq.newThread)
-        XCTAssertTrue(newReq.focusComposer)
-        XCTAssertEqual(newReq.project, "docs")
 
         let turnRouteReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://turns/108"))))
         XCTAssertEqual(turnRouteReq.turnId, 108)
@@ -176,18 +155,19 @@ final class ControlProtocolTests: XCTestCase {
 
         // A web page must not be able to put a prompt over other apps.
         XCTAssertFalse(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://open?ask=1")))).ask)
+        XCTAssertFalse(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://open?switcher=1")))).switcher)
         let link = "hey-computer://open?ask=1&attach=/etc/hosts&default=x&ask_context=x&reply_to=7"
         XCTAssertNil(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: link)))).askContext)
 
-        let adversarialProject = try XCTUnwrap(
-            URL(string: "hey-computer://projects/alpha?config=/tmp/evil.toml&socket=/tmp/evil.sock&stateDir=/tmp/evil&path=/etc/passwd")
+        let adversarialSchedule = try XCTUnwrap(
+            URL(string: "hey-computer://schedule/alpha?config=/tmp/evil.toml&socket=/tmp/evil.sock&stateDir=/tmp/evil&path=/etc/passwd")
         )
-        let projReq = try XCTUnwrap(OpenRequest.from(url: adversarialProject))
-        XCTAssertEqual(projReq.project, "alpha")
-        XCTAssertNil(projReq.config)
-        XCTAssertNil(projReq.socket)
-        XCTAssertNil(projReq.stateDir)
-        XCTAssertNil(projReq.file)
+        let scheduleReq = try XCTUnwrap(OpenRequest.from(url: adversarialSchedule))
+        XCTAssertEqual(scheduleReq.schedule, "alpha")
+        XCTAssertNil(scheduleReq.config)
+        XCTAssertNil(scheduleReq.socket)
+        XCTAssertNil(scheduleReq.stateDir)
+        XCTAssertNil(scheduleReq.file)
     }
 
     // MARK: - NDJSON Wire Format & Wave 1B Rust Parity
@@ -195,7 +175,7 @@ final class ControlProtocolTests: XCTestCase {
     func testControlRequestNDJSONRoundTrip() throws {
         let frames: [ControlRequest] = [
             .ping,
-            .open(OpenRequest(turnId: 42, project: "core", focusComposer: true, toggle: false)),
+            .open(OpenRequest(turnId: 42, focusComposer: true, toggle: false)),
             .presentNotification(
                 PresentNotificationRequest(
                     title: "Turn Ready",

@@ -1,3 +1,0 @@
-{"type":"schedule_detail",
-"schedule":{"id":1,"name":"morning-digest","enabled":true,"managed":true,"schedule_spec":"0 8 * * *","prompt":"Say good morning","profile":"deep","no_agent":false,"failure_deliver":"notify","run_count":12,"consecutive_failures":0,"next_run_at":1798614000000,"last_run_at":1798527600000,"last_status":"ok","created_at":1797000000000,"updated_at":1798527600000},
-"recent_turns":[{"id":36,"lane":"automated","status":"completed","conversation_id":36,"created_at_ms":1798440000000,"request":"Say good morning","answer":"Good morning.","origin":"schedule","schedule_id":1}]}

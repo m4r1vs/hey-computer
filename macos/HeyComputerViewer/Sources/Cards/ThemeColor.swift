@@ -9,13 +9,34 @@ import SwiftUI
 
 public extension View {
     /// At the root of every window, panel, sheet and popover. Words in it are `.accentText`.
-    func themeColor(_ color: Color) -> some View { cardAccent(color) }
+    /// `needsYou` is for what waits for the reader, and the same color while nobody gives another.
+    func themeColor(_ color: Color, needsYou: Color? = nil) -> some View {
+        cardAccent(color).environment(\.needsYou, needsYou ?? color)
+    }
 
     /// For a button beside others. With the theme color, each would ask for attention.
     func quietButton() -> some View { buttonStyle(.bordered).tint(nil) }
 
     /// The system's field, whose focus ring has the accent of the system and no other.
     func themeField() -> some View { modifier(ThemeField()) }
+}
+
+public extension EnvironmentValues {
+    /// Of a question of Computer and the count of those that wait, and of nothing else.
+    @Entry var needsYou = Color.accentColor
+}
+
+/// Words beside others, and those of an empty field. On glass the secondary color of the system is too near to
+/// what is behind it to be read.
+public struct QuietText: ShapeStyle {
+    public func resolve(in environment: EnvironmentValues) -> Color {
+        environment.colorScheme == .dark ? Color(red: 159 / 255, green: 157 / 255, blue: 150 / 255)
+            : Color(red: 100 / 255, green: 99 / 255, blue: 94 / 255)
+    }
+}
+
+public extension ShapeStyle where Self == QuietText {
+    static var quiet: QuietText { QuietText() }
 }
 
 public extension Color {

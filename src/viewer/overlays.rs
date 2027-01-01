@@ -13,8 +13,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::{glib, pango, prelude::*};
+use hey_computer::copy;
 use hey_computer::render::{ExportFormat, ExportScope};
 
+use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 
 /* --------------------------------------------------------------------------
@@ -41,20 +43,16 @@ impl FindPillWidgets {
     pub fn build(callbacks: FindCallbacks) -> Self {
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(10)
             .halign(gtk4::Align::End)
             .valign(gtk4::Align::Start)
             .visible(false)
             .css_classes(["hc-find-pill"])
             .build();
 
-        let slash = gtk4::Label::builder()
-            .label("/")
-            .css_classes(["hc-keycap"])
-            .build();
         let entry = gtk4::Entry::builder()
-            .placeholder_text("Find in page…")
-            .width_chars(22)
+            .placeholder_text(&copy::shared().action.find)
+            .width_chars(20)
             .build();
         let status_label = gtk4::Label::builder()
             .label("")
@@ -62,20 +60,21 @@ impl FindPillWidgets {
             .build();
 
         let prev_btn = gtk4::Button::builder()
-            .label("‹")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Down, 20))
+            .css_classes(["hc-round", "hc-prev"])
             .focusable(false)
             .tooltip_text("Previous match (N)")
             .build();
         let next_btn = gtk4::Button::builder()
-            .label("›")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Down, 20))
+            .css_classes(["hc-round"])
             .focusable(false)
             .tooltip_text("Next match (n)")
             .build();
         let close_btn = gtk4::Button::builder()
-            .label("×")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Close, 20))
+            .valign(gtk4::Align::Start)
+            .css_classes(["hc-round"])
             .focusable(false)
             .tooltip_text("Close Find (Esc)")
             .build();
@@ -104,7 +103,7 @@ impl FindPillWidgets {
             close_btn.connect_clicked(move |_| cb());
         }
 
-        root.append(&slash);
+        root.append(&SignIcon::new(Sign::Search, 20));
         root.append(&entry);
         root.append(&status_label);
         root.append(&prev_btn);
@@ -206,19 +205,13 @@ impl ModalOverlayWidgets {
         self.kind.set(ModalKind::None);
     }
 
-    /// Show the `Ctrl+E` Export modal offering `.md`, `.html`, and `.txt` (no PDF).
-    pub fn show_export(
-        &self,
-        initial_scope: ExportScope,
-        turn_count: usize,
-        on_export: Rc<dyn Fn(ExportFormat, ExportScope)>,
-    ) {
+    /// An empty one, with its name and a button to close it.
+    fn sheet(&self, width: i32, title: &str, hint: &str) -> gtk4::Box {
         clear_box(&self.card_holder);
-
         let card = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(14)
-            .width_request(440)
+            .width_request(width)
             .css_classes(["hc-modal-card"])
             .build();
 
@@ -230,21 +223,23 @@ impl ModalOverlayWidgets {
             .build();
         title_col.append(
             &gtk4::Label::builder()
-                .label("Export Answer")
+                .label(title)
                 .xalign(0.0)
                 .css_classes(["hc-card-title"])
                 .build(),
         );
         title_col.append(
             &gtk4::Label::builder()
-                .label("Saves collision-safe files to ~/Downloads")
+                .label(hint)
                 .xalign(0.0)
+                .wrap(true)
                 .css_classes(["hc-card-subtitle"])
                 .build(),
         );
         let close_btn = gtk4::Button::builder()
-            .label("×")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Close, 20))
+            .valign(gtk4::Align::Start)
+            .css_classes(["hc-round"])
             .focusable(false)
             .build();
         {
@@ -254,8 +249,20 @@ impl ModalOverlayWidgets {
         head.append(&title_col);
         head.append(&close_btn);
         card.append(&head);
+        card
+    }
 
-        // Scope toggle: Current turn vs Full thread (N)
+    /// Show the `Ctrl+E` Export modal offering `.md`, `.html`, and `.txt` (no PDF).
+    pub fn show_export(
+        &self,
+        initial_scope: ExportScope,
+        turn_count: usize,
+        on_export: Rc<dyn Fn(ExportFormat, ExportScope)>,
+    ) {
+        let words = &copy::shared().export_sheet;
+        let card = self.sheet(440, &copy::shared().action.export, &words.hint);
+
+        // Scope toggle: this answer or the whole conversation
         let scope_cell = Rc::new(Cell::new(if turn_count <= 1 {
             ExportScope::Current
         } else {
@@ -263,13 +270,13 @@ impl ModalOverlayWidgets {
         }));
         let scope_row = gtk4::Box::builder().spacing(8).build();
         let current_btn = gtk4::Button::builder()
-            .label("Current turn")
+            .label(&words.this_answer)
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .hexpand(true)
             .build();
         let thread_btn = gtk4::Button::builder()
-            .label(format!("Full thread ({turn_count})"))
+            .label(format!("{} ({turn_count})", words.whole_conversation))
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .hexpand(true)
@@ -313,9 +320,9 @@ impl ModalOverlayWidgets {
         // Strictly 3 format buttons: .md, .html, .txt (NO PDF)
         let fmt_row = gtk4::Box::builder().spacing(8).build();
         for (fmt, label) in [
-            (ExportFormat::Markdown, ".md · Markdown"),
-            (ExportFormat::Html, ".html · Standalone"),
-            (ExportFormat::Text, ".txt · Plain Text"),
+            (ExportFormat::Markdown, &words.markdown),
+            (ExportFormat::Html, &words.web_page),
+            (ExportFormat::Text, &words.plain_text),
         ] {
             let btn = gtk4::Button::builder()
                 .label(label)
@@ -382,7 +389,7 @@ impl ModalOverlayWidgets {
             .bottom_margin(10)
             .left_margin(12)
             .right_margin(12)
-            .css_classes(["hc-memory-editor"])
+            .css_classes(["hc-plain-text"])
             .build();
         tv.buffer().set_text(preview_text);
         let scroll = gtk4::ScrolledWindow::builder()
@@ -400,7 +407,7 @@ impl ModalOverlayWidgets {
             .halign(gtk4::Align::End)
             .build();
         let copy_btn = gtk4::Button::builder()
-            .label("Copy")
+            .label(&copy::shared().action.copy)
             .css_classes(["hc-pill-btn", "hc-primary-filled"])
             .focusable(false)
             .build();
@@ -409,7 +416,7 @@ impl ModalOverlayWidgets {
             copy_btn.connect_clicked(move |_| on_copy(text.clone()));
         }
         let close_btn = gtk4::Button::builder()
-            .label("Close")
+            .label(&copy::shared().action.close)
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .build();
@@ -426,48 +433,8 @@ impl ModalOverlayWidgets {
 
     /// Show the 2-column Linux Keyboard Shortcuts cheatsheet (`?`).
     pub fn show_shortcuts(&self) {
-        clear_box(&self.card_holder);
-
-        let card = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(14)
-            .width_request(760)
-            .css_classes(["hc-modal-card"])
-            .build();
-
-        let head = gtk4::Box::builder().spacing(8).build();
-        let title_col = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(2)
-            .hexpand(true)
-            .build();
-        title_col.append(
-            &gtk4::Label::builder()
-                .label("Keyboard Shortcuts")
-                .xalign(0.0)
-                .css_classes(["hc-card-title"])
-                .build(),
-        );
-        title_col.append(
-            &gtk4::Label::builder()
-                .label("Single-letter keys apply in Normal Mode · Esc peels back one layer at a time and never cancels running turns")
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["hc-card-subtitle"])
-                .build(),
-        );
-        let close_btn = gtk4::Button::builder()
-            .label("×")
-            .css_classes(["hc-pill-btn"])
-            .focusable(false)
-            .build();
-        {
-            let this = self.clone();
-            close_btn.connect_clicked(move |_| this.close());
-        }
-        head.append(&title_col);
-        head.append(&close_btn);
-        card.append(&head);
+        let words = &copy::shared().shortcuts;
+        let card = self.sheet(820, &copy::shared().action.shortcuts, &words.hint);
 
         let grid = gtk4::Grid::builder()
             .column_spacing(28)
@@ -480,62 +447,52 @@ impl ModalOverlayWidgets {
             .spacing(12)
             .build();
         left_col.append(&shortcut_section(
-            "NAVIGATION & SCROLLING",
+            &words.scrolling,
             &[
-                ("j / k", "Scroll down / up smoothly"),
-                ("Ctrl+d / Ctrl+u", "Scroll half-page down / up"),
-                ("Ctrl+y", "Scroll one line up"),
-                ("gg / G", "Jump to top / bottom"),
-                ("Ctrl+o / Ctrl+i", "Jump back / forward in history"),
+                ("j / k", &words.scroll),
+                ("Ctrl+d / Ctrl+u", &words.half_page),
+                ("Ctrl+y", &words.line_up),
+                ("gg / G", &words.ends),
+                ("Ctrl+o / Ctrl+i", &words.history),
             ],
         ));
         left_col.append(&shortcut_section(
-            "SEARCH & FIND",
+            &copy::shared().sections.conversations,
             &[
-                ("/  or  Ctrl+f", "Find in page (or focus drawer search)"),
-                ("n / N", "Next / previous find match"),
-                ("h  then  /", "Open drawer and search conversations"),
+                ("h  or  Ctrl+k", &words.go_to),
+                ("H", &copy::shared().list.all),
+                ("↑ / ↓ / Enter", &words.choose),
+                ("← / →", &words.choose_answer),
+                ("/  or  Ctrl+f", &words.find),
+                ("n / N", &words.next_match),
             ],
         ));
-        left_col.append(&shortcut_section(
-            "ESCAPE PRECEDENCE",
-            &[
-                ("1 · Esc", "Blur active input (or close Find if focused)"),
-                ("2 · Esc", "Close modal overlay or export sheet"),
-                ("3 · Esc", "Close slide-over drawer"),
-                ("4 · Esc", "Close Find bar & clear highlights"),
-                ("5 · Esc", "Reset selected card day, then close window"),
-            ],
-        ));
-
         let right_col = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(12)
             .build();
         right_col.append(&shortcut_section(
-            "COMPOSER & ACTIONS",
+            &words.this_conversation,
             &[
-                ("i  or  c", "Focus the Ask Computer composer"),
-                ("y / Y", "Copy selection or full thread / always full MD"),
-                ("#", "Copy active thread / turn reference"),
-                ("v", "Save conversation to Obsidian vault"),
-                ("Ctrl+e", "Open Export sheet (.md, .html, .txt)"),
-                ("s", "Read aloud, or stop reading"),
-                ("I / D", "Toggle Turn Info strip / editorial drop caps"),
-                ("?", "Toggle this shortcuts cheatsheet"),
-                ("q / Ctrl+w / Ctrl+q", "Close window"),
+                ("y / Y", &words.copy),
+                ("#", &words.copy_number),
+                ("v", &words.save_to_vault),
+                ("Ctrl+e", &words.export),
+                ("s", &words.read_aloud),
+                ("I", &words.info),
+                ("D", &words.drop_caps),
+                ("q / Ctrl+w / Ctrl+q", &words.close_window),
             ],
         ));
         right_col.append(&shortcut_section(
-            "DRAWER & INPUT MODE",
+            &words.composer,
             &[
-                ("h / M", "Toggle Conversations drawer / open Memory"),
-                ("p / s / m", "Projects / Schedules / Memory (drawer open)"),
-                ("j / k / ↑ / ↓ / ⏎", "Navigate & open drawer items"),
-                ("Enter", "Send prompt (or queue follow-up)"),
-                ("Shift+⏎ / Ctrl+⏎", "Insert newline in composer"),
-                ("Ctrl+Shift+⏎", "Interrupt and steer active stream"),
-                ("Ctrl+g / Ctrl+s", "External $EDITOR / Save durable memory"),
+                ("i  or  c", &words.write),
+                ("1 / 2, Alt+1 / 2", &words.answer),
+                ("Enter", &words.send),
+                ("Shift+Enter", &words.new_line),
+                ("Ctrl+Shift+Enter", &words.nudge),
+                ("Ctrl+g", &words.editor),
             ],
         ));
 
@@ -590,6 +547,7 @@ fn shortcut_section(title: &str, rows: &[(&str, &str)]) -> gtk4::Box {
             &gtk4::Label::builder()
                 .label(*keys)
                 .xalign(0.0)
+                .width_chars(15)
                 .css_classes(["hc-keycap"])
                 .build(),
         );

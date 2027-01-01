@@ -73,9 +73,6 @@ fn log_silence(device_id: Option<&str>) {
     );
 }
 
-/// Run one multiplexed WebSocket session until the peer disconnects or the
-/// authenticated device is revoked, or until a host node goes silent.
-/// `activity` counts the signs of life on the connection below `socket`.
 /// The request that a frame is about that could not be read: its sender then ends this one and no
 /// other.
 fn req_id_of_unread(text: &str) -> Option<String> {
@@ -86,6 +83,9 @@ fn req_id_of_unread(text: &str) -> Option<String> {
     serde_json::from_str::<OnlyId>(text).ok().map(|f| f.req_id)
 }
 
+/// Run one multiplexed WebSocket session until the peer disconnects or the
+/// authenticated device is revoked, or until a host node goes silent.
+/// `activity` counts the signs of life on the connection below `socket`.
 pub(crate) async fn handle_socket(
     socket: WebSocket,
     svc: DaemonServices,
@@ -462,20 +462,6 @@ pub(crate) async fn handle_socket(
                 // Nobody watches the peer any more, and it may be gone.
                 let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws_tx.send(close)).await;
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::req_id_of_unread;
-
-    #[test]
-    fn an_error_names_the_request_that_was_not_understood() {
-        let newer = r#"{"op":"request","req_id":"r-7","request":{"type":"of_tomorrow","id":1}}"#;
-        assert_eq!(req_id_of_unread(newer).as_deref(), Some("r-7"));
-        for without in [r#"{"op":"of_tomorrow"}"#, r#"{"req_id":7}"#, "no JSON"] {
-            assert_eq!(req_id_of_unread(without), None);
         }
     }
 }

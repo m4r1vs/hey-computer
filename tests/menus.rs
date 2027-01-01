@@ -27,7 +27,7 @@ impl Menu {
         let settings = settings.replace("DIR", dir.to_str().unwrap());
         std::fs::write(dir.join("settings.json"), settings).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_hey-computer-menus"))
-            .args(["schedules", "--settings"])
+            .args(["history", "--settings"])
             .arg(dir.join("settings.json"))
             .env("HOME", &dir)
             .env("XDG_RUNTIME_DIR", &dir)
@@ -79,7 +79,7 @@ const SETTINGS: &str = r#"{"config": "DIR/config.toml"}"#;
 #[test]
 fn a_menu_ends_with_its_window() {
     let mut menu = Menu::open("closed", SETTINGS);
-    assert_eq!(menu.message()["view"]["id"], "schedules");
+    assert_eq!(menu.message()["view"]["id"], "history");
     menu.send(r#"{"opened":{"v":1,"features":["list"]}}"#);
     // Its input stays open, which must not keep it.
     menu.send(r#"{"closed":{"reason":"cancelled"}}"#);
@@ -97,7 +97,7 @@ fn a_menu_ends_with_the_shell() {
 #[test]
 fn a_broken_configuration_is_said_in_the_window() {
     let mut menu = Menu::open("broken", r#"{"config": "DIR/missing.toml"}"#);
-    assert_eq!(menu.message()["view"]["id"], "schedules");
+    assert_eq!(menu.message()["view"]["id"], "history");
     assert!(menu.message()["done"].is_object());
     let error = menu.message()["error"]["text"].to_string();
     assert!(error.contains("missing.toml"), "{error}");

@@ -47,8 +47,7 @@ use crate::node::coding::NodeCodingPool;
 use crate::node::handlers::{NodePlatform, SystemNodePlatform, dispatch_node_rpc_with_pools};
 use crate::policy::Policy;
 use crate::protocol::{
-    MAX_REQUEST_LINE, NodeCapabilities, Reply, Request, WS_TURN_SEEN_VERSION, WsClientFrame,
-    WsServerFrame,
+    MAX_REQUEST_LINE, NodeCapabilities, Reply, Request, WsClientFrame, WsServerFrame,
 };
 use crate::store;
 use crate::transport::{self, EnrolledCredentials, RemoteClient};
@@ -102,8 +101,6 @@ impl Default for NodeTiming {
 #[derive(Default)]
 struct ActiveLink {
     ws_out_tx: Option<mpsc::Sender<String>>,
-    /// What the server said in its `hello`.
-    server_version: u32,
     proxies: HashMap<String, ProxyEntry>,
 }
 
@@ -574,19 +571,14 @@ async fn run_ws_session(
         _ = wait_shutdown(shutdown) => return Ok(SessionExit::Shutdown),
     };
 
-    let (device_id, server_version) = match tokio::select! {
+    let device_id = match tokio::select! {
         res = tokio::time::timeout(CONNECT_TIMEOUT, ws.next()) => res,
         _ = wait_shutdown(shutdown) => return Ok(SessionExit::Shutdown),
     } {
         Ok(Some(Ok(WsMessage::Text(text)))) => match serde_json::from_str::<WsServerFrame>(&text) {
-            Ok(WsServerFrame::Hello {
-                device_id,
-                protocol_version,
-                ..
-            }) => (
-                device_id.unwrap_or_else(|| creds.device_id.clone()),
-                protocol_version,
-            ),
+            Ok(WsServerFrame::Hello { device_id, .. }) => {
+                device_id.unwrap_or_else(|| creds.device_id.clone())
+            }
             Ok(other) => {
                 tracing::warn!(
                     frame = ws_server_frame_kind(&other),
@@ -617,7 +609,6 @@ async fn run_ws_session(
     {
         let mut guard = link.lock().expect("node link mutex poisoned");
         guard.ws_out_tx = Some(ws_out_tx.clone());
-        guard.server_version = server_version;
     }
     let _ = connected_tx.send(true);
     tracing::info!(device_id = %device_id, "host node connected to server");
@@ -903,9 +894,9 @@ async fn handle_local_client(
         }
     };
 
-    let (ws_out_tx, server_version) = {
+    let ws_out_tx = {
         let guard = link.lock().expect("node link mutex poisoned");
-        (guard.ws_out_tx.clone(), guard.server_version)
+        guard.ws_out_tx.clone()
     };
     let Some(ws_out_tx) = ws_out_tx else {
         return write_reply(
@@ -916,19 +907,6 @@ async fn handle_local_client(
         )
         .await;
     };
-
-    // Every client sends this by itself, whenever an answer is looked at. A server that cannot
-    // read it does not say which request it means, and then each request that it has not answered
-    // yet ends with its error.
-    if matches!(request, Request::TurnSeen { .. }) && server_version < WS_TURN_SEEN_VERSION {
-        return write_reply(
-            &mut write,
-            &Reply::Error {
-                message: "the server is too old to know what was seen".to_string(),
-            },
-        )
-        .await;
-    }
 
     if let Request::Ask {
         ref mut origin,
@@ -1170,42 +1148,6 @@ mod tests {
             }),
             "error"
         );
-    }
-
-    #[tokio::test]
-    async fn an_old_server_is_not_told_what_was_seen() {
-        let config = Arc::new(Config::default());
-        let platform = Arc::new(SystemNodePlatform::from_config(&config));
-        for (server_version, told) in [(2, false), (WS_TURN_SEEN_VERSION, true)] {
-            let (ws_out_tx, mut ws_out_rx) = mpsc::channel(4);
-            let link = Arc::new(Mutex::new(ActiveLink {
-                ws_out_tx: Some(ws_out_tx),
-                server_version,
-                ..ActiveLink::default()
-            }));
-            let (mut client, served) = UnixStream::pair().unwrap();
-            let serving = tokio::spawn(handle_local_client(
-                served,
-                Arc::clone(&config),
-                platform.clone(),
-                link,
-            ));
-            let mut line = serde_json::to_vec(&Request::TurnSeen { id: 7 }).unwrap();
-            line.push(b'\n');
-            client.write_all(&line).await.unwrap();
-            if told {
-                let sent = ws_out_rx.recv().await.unwrap();
-                assert!(sent.contains("turn_seen"), "{sent}");
-                serving.abort();
-            } else {
-                serving.await.unwrap().unwrap();
-                let mut answer = String::new();
-                client.read_to_string(&mut answer).await.unwrap();
-                let answer: Reply = serde_json::from_str(&answer).unwrap();
-                assert!(matches!(answer, Reply::Error { .. }), "{answer:?}");
-                assert!(ws_out_rx.try_recv().is_err());
-            }
-        }
     }
 
     #[test]

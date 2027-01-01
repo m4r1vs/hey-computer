@@ -121,7 +121,7 @@ internal class LiveFeedBackend(
     private fun finish(id: Long, answer: String) {
         val done = active.firstOrNull { it.id == id } ?: return
         active = active - done
-        history = listOf(historyItem(id, done.title, 1L, "now", done.title, answer)) + history
+        history = listOf(historyItem(id, done.title, 1L, 0L, done.title, answer)) + history
     }
 
     private fun change(id: Long, to: (HistoryActiveThread) -> HistoryActiveThread) {
@@ -134,6 +134,7 @@ internal class LiveFeedBackend(
         const val PHOTOS = 203L
         const val NETWORK_MS = 120L
         const val SEARCH_MS = 700L
+        const val DAY = 24L * 60L
         const val ANSWER_MS = 700L
         const val STEP_MS = 5_000L
         const val QUOTES_QUESTION = "Quote 2 leaves out taking the old kitchen away. Shall I ask?"
@@ -144,20 +145,20 @@ internal class LiveFeedBackend(
 
         /** Only a search finds these: they are too old for the feed. */
         val ARCHIVE: List<HistoryItem> = listOf(
-            Triple("Which oven fits a 60 cm niche?", "Any built-in one. The kitchen plan says 59.8 cm.", "3mo"),
-            Triple("Compare the train passes", "The monthly one pays off from 12 rides.", "3mo"),
-        ).mapIndexed { index, (title, answer, age) -> historyItem(500L + index, title, 1L, age, title, answer) }
+            Triple("Which oven fits a 60 cm niche?", "Any built-in one. The kitchen plan says 59.8 cm.", 90L * DAY),
+            Triple("Compare the train passes", "The monthly one pays off from 12 rides.", 90L * DAY),
+        ).mapIndexed { index, (title, answer, minutesAgo) -> historyItem(500L + index, title, 1L, minutesAgo, title, answer) }
 
         /** Enough for the list to scroll. */
         val OLDER: List<HistoryItem> = listOf(
-            Triple("Which bin goes out this week?", "The paper one, on Thursday before 7.", "4d"),
-            Triple("Book the usual court for Saturday", "Court 3 is booked from 10:00 to 11:30.", "5d"),
-            Triple("Why is the bathroom fan so loud?", "Most likely dust on the blades.", "6d"),
-            Triple("Find the warranty of the dishwasher", "It is in Documents/Kitchen and ends in March.", "8d"),
-            Triple("Rename the scans by date", "38 files are renamed.", "2w"),
-            Triple("What was the name of that Lisbon café?", "You wrote down Café Janis in May.", "3w"),
-        ).mapIndexed { index, (title, answer, age) ->
-            historyItem(400L + index, title, 1L + index % 3, age, title, answer)
+            Triple("Which bin goes out this week?", "The paper one, on Thursday before 7.", 4L * DAY),
+            Triple("Book the usual court for Saturday", "Court 3 is booked from 10:00 to 11:30.", 5L * DAY),
+            Triple("Why is the bathroom fan so loud?", "Most likely dust on the blades.", 6L * DAY),
+            Triple("Find the warranty of the dishwasher", "It is in Documents/Kitchen and ends in March.", 8L * DAY),
+            Triple("Rename the scans by date", "38 files are renamed.", 14L * DAY),
+            Triple("What was the name of that Lisbon café?", "You wrote down Café Janis in May.", 21L * DAY),
+        ).mapIndexed { index, (title, answer, minutesAgo) ->
+            historyItem(400L + index, title, 1L + index % 3, minutesAgo, title, answer)
         }
     }
 }

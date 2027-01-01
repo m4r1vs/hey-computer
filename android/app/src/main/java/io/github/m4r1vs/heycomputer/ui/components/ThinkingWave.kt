@@ -41,6 +41,8 @@ import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import kotlin.math.PI
 import kotlin.math.cos
@@ -72,7 +74,11 @@ fun ThinkingWave(
     error: String? = null,
     cleared: ClearedQuestion? = null,
     onAnswer: (String) -> Unit = {},
+    /** Ends the turn instead of answering. */
+    onStop: () -> Unit,
     onAnswered: (question: String, answer: String) -> Unit = { _, _ -> },
+    /** What was sent as the answer from elsewhere, with [onAnswer] or not. */
+    writtenAnswer: String? = null,
     cardCorner: Dp = 40.dp,
     /** How much further in than the card the wave starts and ends. */
     waveInset: Dp = 0.dp,
@@ -88,7 +94,11 @@ fun ThinkingWave(
         stage.play = haptics::play
         stage.error = error
     }
-    LaunchedEffect(stage, question, isSubmitting, cleared) { stage.see(question, isSubmitting, cleared) }
+    LaunchedEffect(stage, question, isSubmitting, cleared) {
+        // Else the question would go without a word.
+        writtenAnswer?.let(stage::answered)
+        stage.see(question, isSubmitting, cleared)
+    }
 
     val clock = remember { WaveClock() }
     val onBeat by rememberUpdatedState { if (isThinking) haptics.play(HapticCue.THINKING_BEAT) }
@@ -185,7 +195,7 @@ fun ThinkingWave(
                     // As far as a wheel turns on that way.
                     turn = x / radius,
                 )
-                drawPath(outline, lerp(colors.primary, colors.tertiaryContainer, tint))
+                drawPath(outline, lerp(colors.primary, colors.needsYouContainer, tint))
                 if (stage.card != null) clipPath(outline) { this@drawWithContent.drawContent() }
             }
             .layout { measurable, constraints ->
@@ -202,12 +212,12 @@ fun ThinkingWave(
             },
     ) {
         if (card != null) {
-            // What was typed is kept under this key, also by an activity that is created anew.
             key(card.question.askedAtMs, card.question.question) {
                 QuestionContent(
                     card = card,
                     isEnabled = card.takesAnswer && !stage.isSubmitting,
                     onAnswer = stage::answer,
+                    onStop = onStop,
                 )
             }
         }

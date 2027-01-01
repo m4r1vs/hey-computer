@@ -19,7 +19,7 @@ import Foundation
 //   on to it.
 
 public struct ConversationState: Equatable, Sendable {
-    /// `nil` while no conversation is shown: the empty page, a document, a project.
+    /// `nil` while no conversation is shown: a document, or nothing.
     public internal(set) var thread: ConversationThread?
     /// What is read in place of a conversation. Its text is the one turn of the page.
     public internal(set) var document: ConversationDocument?
@@ -62,16 +62,12 @@ struct BridgeAsk: Equatable, Sendable {
     var error: String?
 }
 
-/// A file of the vault, or a page of a project.
+/// A file of the vault.
 public struct ConversationDocument: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case markdown, project }
-
-    public var kind: Kind
     public var title: String
     public var path: String
 
-    public init(kind: Kind, title: String, path: String) {
-        self.kind = kind
+    public init(title: String, path: String) {
         self.title = title
         self.path = path
     }
@@ -255,7 +251,7 @@ public enum StepLabel: Equatable, Sendable {
 
     /// The words for the label. `thinkingLabels` are those of the profiles, from the boot payload.
     public func text(
-        copy: SharedCopy = .fallback,
+        copy: SharedCopy = .shared,
         profile: String = "",
         thinkingLabels: [String: String] = [:]
     ) -> String {

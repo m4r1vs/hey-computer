@@ -28,7 +28,7 @@ public struct FloatingFindBar: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("Find in page…", text: $appState.findQuery)
+                TextField(appState.copy.action.find, text: $appState.findQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .frame(width: 190)
@@ -65,7 +65,7 @@ public struct FloatingFindBar: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("Clear search")
+                    .help(appState.copy.list.clearSearch)
                 }
 
                 Divider()
@@ -105,11 +105,11 @@ public struct FloatingFindBar: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Close Find (Esc)")
+                .help("\(appState.copy.action.close) (Esc)")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .glassEffect(.regular, in: .capsule)
+            .modifier(PaperGlass(shape: .capsule, isDark: colorScheme == .dark))
             .overlay(
                 Capsule()
                     .stroke(borderColor, lineWidth: 1)

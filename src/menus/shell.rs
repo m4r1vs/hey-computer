@@ -48,7 +48,7 @@ macro_rules! words {
 }
 
 words! {
-    Layout { List, Grid, Tiles, Text, Prompt }
+    Layout { List, Grid, Tiles, Buttons, Text, Prompt }
     Input { Filter, Query, Text, Secret, None }
     /// The menus keep the order of the daemon, `None`.
     Sort { Match, None }
@@ -112,6 +112,7 @@ messages! {
         state: State,
         size: Size,
         mono: bool,
+        markdown: bool,
     }
     View {
         id: String,

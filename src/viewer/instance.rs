@@ -2,8 +2,8 @@
 //!
 //! Each running `hey-computer-viewer` process binds a private Unix stream socket
 //! at `$XDG_RUNTIME_DIR/hey-computer-viewers/viewer-<pid>.sock` (`0o600`) and
-//! tracks its live [`ViewerTarget`] (the conversation, project, schedule, or
-//! file currently displayed).
+//! tracks its live [`ViewerTarget`] (the conversation or file currently
+//! displayed).
 //!
 //! Before a newly launched viewer opens a GTK window, it queries live sibling
 //! sockets in the same `state_dir`. If an existing instance already displays
@@ -33,12 +33,13 @@ const SOCKET_SUFFIX: &str = ".sock";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ViewerTarget {
-    Thread { conversation_id: u64 },
-    Project { slug: String },
-    ProjectsOverview,
-    Schedule { target: String },
-    SchedulesOverview,
-    File { path: String },
+    Thread {
+        conversation_id: u64,
+    },
+    File {
+        path: String,
+    },
+    /// All conversations.
     Empty,
 }
 
@@ -54,8 +55,6 @@ pub struct FocusRequest {
     pub focus_composer: bool,
     #[serde(default)]
     pub open_history: bool,
-    #[serde(default)]
-    pub open_memory: bool,
     #[serde(default)]
     pub recall_query: Option<String>,
     #[serde(default)]
@@ -76,7 +75,7 @@ pub fn normalize_state_dir(state_dir: Option<&Path>) -> Option<String> {
     Some(resolved.to_string_lossy().into_owned())
 }
 
-/// Resolve the [`ViewerTarget`] for a loaded thread (or file/empty fallback).
+/// What a window shows that has loaded this thread, or this file, or nothing.
 pub fn resolve_thread_target(thread: &ViewerThread, file: Option<&Path>) -> ViewerTarget {
     if let Some(cid) = thread.active_conversation_id.filter(|&id| id > 0) {
         return ViewerTarget::Thread {
@@ -99,33 +98,6 @@ pub fn resolve_thread_target(thread: &ViewerThread, file: Option<&Path>) -> View
         };
     }
     ViewerTarget::Empty
-}
-
-/// Resolve the [`ViewerTarget`] for the viewer's initial view mode.
-pub fn resolve_initial_target(
-    view_mode: &str,
-    thread: &ViewerThread,
-    file: Option<&Path>,
-    project_slug: Option<&str>,
-    schedule_target: Option<&str>,
-) -> ViewerTarget {
-    match view_mode {
-        "project_detail" => match project_slug.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(slug) => ViewerTarget::Project {
-                slug: slug.to_string(),
-            },
-            None => ViewerTarget::ProjectsOverview,
-        },
-        "projects_overview" => ViewerTarget::ProjectsOverview,
-        "schedule_inspector" => match schedule_target.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(target) => ViewerTarget::Schedule {
-                target: target.to_string(),
-            },
-            None => ViewerTarget::SchedulesOverview,
-        },
-        "schedules_overview" => ViewerTarget::SchedulesOverview,
-        _ => resolve_thread_target(thread, file),
-    }
 }
 
 /// Default directory for per-instance viewer control sockets (`0o700`).
@@ -428,7 +400,6 @@ mod tests {
             turn_id: Some(45),
             focus_composer: false,
             open_history: false,
-            open_memory: false,
             recall_query: None,
             initial_find: None,
         };
@@ -443,7 +414,6 @@ mod tests {
             turn_id: Some(99),
             focus_composer: false,
             open_history: false,
-            open_memory: false,
             recall_query: None,
             initial_find: None,
         };
@@ -458,7 +428,6 @@ mod tests {
             turn_id: Some(45),
             focus_composer: true,
             open_history: false,
-            open_memory: false,
             recall_query: None,
             initial_find: None,
         };
@@ -514,11 +483,10 @@ mod tests {
 
         let req = FocusRequest {
             state_dir: None,
-            target: ViewerTarget::ProjectsOverview,
+            target: ViewerTarget::Empty,
             turn_id: None,
             focus_composer: false,
             open_history: false,
-            open_memory: false,
             recall_query: None,
             initial_find: None,
         };
