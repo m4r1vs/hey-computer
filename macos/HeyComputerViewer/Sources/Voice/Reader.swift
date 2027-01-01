@@ -14,12 +14,11 @@ public protocol Voice: AnyObject {
 @MainActor
 @Observable
 public final class Reader {
-    /// What is read, by the name that `read` got.
+    /// What is read, by the name that `read` got. Also between two sentences, until no more of it comes.
     public private(set) var reading: String?
     @ObservationIgnored private let voice: any Voice
-    /// A sentence is being said, or comes next. Not so while the answer is still being written.
-    public var isSpeaking: Bool { waiting > 0 }
-    private var waiting = 0
+    /// Sentences that are being said or come next.
+    @ObservationIgnored private var waiting = 0
     @ObservationIgnored private var isWhole = true
     @ObservationIgnored private var number = 0
 

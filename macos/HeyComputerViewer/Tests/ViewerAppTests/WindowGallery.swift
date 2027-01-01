@@ -84,11 +84,17 @@ final class WindowGallery: XCTestCase {
                 let prompt = try await Self.state(file, .question, in: folder, isPrompt: true)
                 // The system tells it in the app.
                 prompt.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
-                try await draw(
-                    "ask", PromptView(appState: prompt, presentation: presentation).background { OverlayTests.behind(isDark) },
-                    NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
-                )
+                let ask = PromptView(appState: prompt, presentation: presentation).background { OverlayTests.behind(isDark) }
+                let room = NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
+                try await draw("ask", ask, room)
+                if name == "olive" { try await Self.speak(prompt) { try await draw("ask-\($0)", ask, room) } }
                 await prompt.bridge.stop()
+                if name == "olive" {
+                    for kind in [VoicePermissions.Kind.key, .microphone] {
+                        let note = PermissionNote(kind: kind, copy: SharedCopy.shared.voice, accent: prompt.themeManager.accent) { _ in }
+                        try await draw("permission-\(kind)", note.background { OverlayTests.behind(isDark) }, NSSize(width: 480, height: 260))
+                    }
+                }
                 let state = try await Self.state(file, .list, in: folder)
                 let picker = ConversationPicker(appState: state, limit: 9) { _ in }
                 picker.selectFirst()

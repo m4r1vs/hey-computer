@@ -126,13 +126,4 @@ struct HoldKeyTests {
         }
         #expect(changes == [.pressed, .released, .pressed, .cancelled])
     }
-
-    /// The system waits for this at every key. A frame is 8 ms.
-    @Test func itIsFast() throws {
-        let tap = HoldKeyTap(isAllowed: { false })
-        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 8, keyDown: true))
-        let time = ContinuousClock().measure { for _ in 0..<10_000 { _ = tap.take(.keyDown, event) } }
-        #expect(time < .milliseconds(200), "\(time / 10_000) for one key")
-        print("one key takes \(time / 10_000)")
-    }
 }

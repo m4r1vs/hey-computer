@@ -96,7 +96,7 @@ struct ListenerTests {
         try await wait("words") { whats.count == 3 }
         listener.end(at: start + .milliseconds(640))
         // At once, before the recogniser is done.
-        #expect(whats == [.down, .open, .words(final: "", live: "Do I"), .up(.speech, heldMs: 640, voiceMs: nil)])
+        #expect(whats == [.down, .open, .words(final: "", live: "Do I"), .up(.speech)])
         try await wait("text") { whats.last == .text("Do I need an umbrella?") }
         #expect(!source.isOn && !listener.isListening)
         #expect(log.ears[0].state.withLock { $0.heard } == 4)
@@ -112,7 +112,7 @@ struct ListenerTests {
         log.ears[0].say("And")
         try await wait("words") { whats.count == 2 }
         listener.end(at: start + .milliseconds(299))
-        #expect(whats.last == .up(.tap, heldMs: 299, voiceMs: nil))
+        #expect(whats.last == .up(.tap))
         try await wait("thrown away") { log.ears[0].state.withLock { $0.isCancelled } }
         #expect(!source.isOn)
         #expect(whats.count == 3)
@@ -122,7 +122,7 @@ struct ListenerTests {
         let listener = listener("")
         listener.begin(isKey: true, at: start) { log.events.append($0) }
         listener.end(at: start + .milliseconds(900))
-        try await wait("verdict") { whats.last == .up(.tap, heldMs: 900, voiceMs: nil) }
+        try await wait("verdict") { whats.last == .up(.tap) }
         try await Task.sleep(for: .milliseconds(20))
         #expect(whats.count == 2)
     }
@@ -133,14 +133,14 @@ struct ListenerTests {
         listener.begin(isKey: true, at: start) { log.events.append($0) }
         listener.end(at: start + .milliseconds(400))
         try await wait("text") { whats.last == .text("Stop.") }
-        #expect(whats == [.down, .up(.speech, heldMs: 400, voiceMs: nil), .text("Stop.")])
+        #expect(whats == [.down, .up(.speech), .text("Stop.")])
     }
 
     @Test func dictationIsNeverATap() async throws {
         let listener = listener("")
         listener.begin(isKey: false, at: start) { log.events.append($0) }
         listener.end(at: start + .milliseconds(100))
-        try await wait("text") { whats == [.down, .up(.speech, heldMs: 100, voiceMs: nil), .text("")] }
+        try await wait("text") { whats == [.down, .up(.speech), .text("")] }
     }
 
     @Test func cancelledWordsGoNowhere() async throws {
@@ -174,7 +174,7 @@ struct ListenerTests {
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         #expect(whats == [.down])
         listener.end(at: began + .milliseconds(120))
-        #expect(whats == [.down, .up(.tap, heldMs: 120, voiceMs: nil)])
+        #expect(whats == [.down, .up(.tap)])
     }
 
     @Test func aRecogniserThatFailsSaysSoAndTheNextHoldGetsANewOne() async throws {

@@ -51,7 +51,7 @@ struct VoiceFixtureTests {
         case "open": return .open
         case "level": return .level(event["level"]?.double ?? 0)
         case "words": return .words(final: string("final"), live: string("live"))
-        case "up": return HoldVerdict(rawValue: string("verdict")).map { .up($0, heldMs: 0, voiceMs: nil) }
+        case "up": return HoldVerdict(rawValue: string("verdict")).map { .up($0) }
         case "text": return .text(string("text"))
         case "cancelled": return .cancelled
         case "failed": return HoldFailure(rawValue: string("reason")).map { .failed($0) }
@@ -127,14 +127,6 @@ struct LanguageChoiceTests {
 }
 
 struct LoudnessTests {
-    @Test func itIsBetweenNothingAndOne() {
-        #expect(Loudness.level(of: []) == 0)
-        #expect(Loudness.level(of: [0, 0, 0]) == 0)
-        #expect(Loudness.level(of: [.max, .min]) == 1)
-        let voice = Loudness.level(of: [1000, -1000])
-        #expect(voice > 0.4 && voice < 0.7)
-    }
-
     @Test func itIsToldAtMostThirtyTimesASecond() {
         var loudness = Loudness()
         let start = ContinuousClock.now

@@ -28,7 +28,7 @@ final class OverlayTests: XCTestCase {
         override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
     }
 
-    private static func card(_ id: String, _ fixture: String, without: [String] = []) throws -> [String: Any] {
+    static func card(_ id: String, _ fixture: String, without: [String] = []) throws -> [String: Any] {
         let file = URL(fileURLWithPath: #filePath)
             .appendingPathComponent("../../../../../tests/fixtures/widgets/\(fixture).json").standardizedFileURL
         let all = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])

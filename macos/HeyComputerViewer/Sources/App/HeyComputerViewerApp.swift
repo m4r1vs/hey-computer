@@ -320,11 +320,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { await self?.appState.handleOpenRequest(request) }
     }
 
+    private let permissions = VoicePermissions()
     private lazy var voice = VoiceController(window: appState, prompt: prompt.appState, surroundings: .init(
         places: { [weak self] in (self?.promptPlace, self?.windowPlace) },
         openPrompt: { [weak self] in self?.prompt.open() },
         hasKeyboard: { NSApp.keyWindow != nil },
-        explain: { [weak self] in VoicePermissions.explain($0, copy: self?.appState.copy ?? .shared) }
+        explain: { [weak self] kind in
+            guard let self else { return }
+            permissions.explain(kind, copy: appState.copy, accent: appState.themeManager.accent)
+        }
     ))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -361,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         server.start()
 
         dispatchLaunchRequest(launchRequest, startInBackground: startInBackground)
-        voice.start(holdsKey: CommandLine.arguments.contains("--hold-key"))
+        voice.start()
     }
 
     private var promptPlace: Destination.Place? {

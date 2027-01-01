@@ -34,18 +34,20 @@ final class SpokenAnswersTests: XCTestCase {
     private var voice: SilentVoice!
     private var reader: Reader!
     private var answers: SpokenAnswers!
+    private var turnsWithCards: Set<UInt64> = []
 
     override func setUp() async throws {
         voice = SilentVoice()
         reader = Reader(voice: voice)
         // The real rule is that of the bridge, with tests of its own. This one has the same shape: a
         // sentence that is being written is held back.
-        answers = SpokenAnswers(reader: reader) { text, _, isOver, _ in
+        answers = SpokenAnswers(reader: reader) { text, _, isOver, hasCards in
             await Task.yield()
             var parts = text.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             if !isOver { parts.removeLast() }
+            if hasCards { parts = Array(parts.prefix(2)) }
             return .init(language: .en, sentences: parts.filter { !$0.isEmpty })
-        }
+        } hasCards: { [unowned self] in turnsWithCards.contains($0) }
     }
 
     private func event(
@@ -116,6 +118,14 @@ final class SpokenAnswersTests: XCTestCase {
         await said(["One.", "Two."])
     }
 
+    /// The card came after the prompt was closed, so no stream has told of it.
+    func testTheRestOfAnAnswerWithACardIsOnTheCard() async {
+        turnsWithCards = [7]
+        event("stream_start")
+        notify("One.|Two.|Three.")
+        await said(["One.", "Two."])
+    }
+
     func testAnAnswerThatWasReadIsNotReadAgainFromItsNotification() async {
         event("stream_start")
         event("stream_done", ["markdown": "One."])
@@ -167,6 +177,31 @@ final class SpokenAnswersTests: XCTestCase {
         chunk("|Done.|And")
         event("stream_done", ["markdown": "There are two.|Done.|And more."])
         await said(["There are two.", "Done.", "And more."])
+    }
+
+    /// The daemon stores an answer without the space around it.
+    func testAStoredAnswerThatBeginsInAnotherWayIsReadToItsEnd() async {
+        event("stream_start")
+        chunk(" There are two.")
+        event("stream_question")
+        await said([" There are two."])
+        chunk("|Done.")
+        event("stream_done", ["markdown": "There are two.|Done."])
+        await said([" There are two.", "Done."])
+        voice.endAll()
+        XCTAssertNil(reader.reading)
+    }
+
+    /// Nothing of it is said then, because nobody knows what is new.
+    func testAnEndThatDoesNotFitEndsTheReading() async {
+        event("stream_start")
+        chunk("One.|Tw")
+        await said(["One."])
+        answers.adopt(turn: 7)
+        notify("Something else.")
+        await said(["One."])
+        voice.endAll()
+        XCTAssertNil(reader.reading)
     }
 
     func testATurnThatIsAnsweredByVoiceIsReadFromThereOn() async {
@@ -226,6 +261,8 @@ final class SpokenAnswersTests: XCTestCase {
         event("stream_error", ["message": "no"])
         notify("One.|Two.")
         await said(["One."])
+        voice.endAll()
+        XCTAssertNil(reader.reading)
     }
 
     func testTheButtonReadsAnyAnswerAndStopsIt() async {
