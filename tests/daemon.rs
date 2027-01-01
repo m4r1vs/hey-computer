@@ -7429,6 +7429,55 @@ const CANCELLED_CONVERSATION_SCRIPT: &str = r##"{
   "default": ["echo"]
 }"##;
 
+/// "Remove" in the app: a follow-up that waits is taken back by its own id, and
+/// neither the running answer nor the other follow-up notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_follow_up_is_taken_back_alone() {
+    let h = Harness::start(CANCELLED_CONVERSATION_SCRIPT, |_| {}).await;
+    let (thread, mut running) = ipc::ask_request(&h.socket, &ask_request("HELD_BACK"))
+        .await
+        .unwrap();
+    h.wait_log("prompt mock-1 HELD_BACK").await;
+    let (first, mut first_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("ORDINARY one", thread, false))
+            .await
+            .unwrap();
+    let (_, mut second_client) =
+        ipc::ask_request(&h.socket, &follow_up_request("ORDINARY two", thread, false))
+            .await
+            .unwrap();
+    wait_for_follow_ups_behind(&h, thread, 2).await;
+
+    h.cancel_turn(first).await;
+    let reply = first_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(failure(&reply).0, FailReason::Cancelled);
+    wait_for_follow_ups_behind(&h, thread, 1).await;
+    let (late, _watching) = ipc::attach_request(&h.socket, thread).await.unwrap();
+    match late {
+        Reply::ThreadSnapshot {
+            queued_messages, ..
+        } => {
+            let texts: Vec<_> = queued_messages.iter().map(|m| m.text.as_str()).collect();
+            assert_eq!(texts, ["ORDINARY two"]);
+        }
+        other => panic!("expected ThreadSnapshot, got {other:?}"),
+    }
+
+    h.ask("LET_IT_GO", true).await;
+    let reply = running.next(Some(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(answer(&reply), "held back no more");
+    let reply = second_client
+        .next(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    assert_eq!(answer(&reply), "Hello from the mock.");
+    assert_eq!(h.log_count("ORDINARY one"), 0);
+    h.stop().await;
+}
+
 async fn wait_for_follow_ups_behind(h: &Harness, turn: u64, count: usize) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

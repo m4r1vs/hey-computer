@@ -5809,6 +5809,29 @@ impl Conductor {
                     }
                 }
                 thread.inbox = kept;
+                // Who attaches later must not see a message that was taken back.
+                // A message in the snapshot has no id: one of two that say the
+                // same is as good as the other.
+                for snapshot in [
+                    thread.running.as_ref().map(|r| &r.handles.snapshot),
+                    thread.suspended.as_ref().map(|s| &s.snapshot),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let Ok(mut snap) = snapshot.lock() else {
+                        continue;
+                    };
+                    for (ask, _) in &evicted {
+                        let waited = snap
+                            .queued_messages
+                            .iter()
+                            .rposition(|m| m.from == "user" && m.text == ask.text);
+                        if let Some(at) = waited {
+                            snap.queued_messages.remove(at);
+                        }
+                    }
+                }
             }
             for (ask, reason) in evicted {
                 let profile = self.effective_display_profile(&ask);
