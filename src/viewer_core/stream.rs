@@ -960,6 +960,31 @@ pub fn send_answer_question_with_callback(
     });
 }
 
+/// Tell the daemon that a person has turn `turn_id` on the screen.
+pub async fn turn_seen_async(transport: &Transport, turn_id: u64) -> Result<()> {
+    match transport.request(&Request::TurnSeen { id: turn_id }).await {
+        Ok(Reply::Ok { .. }) => Ok(()),
+        Ok(Reply::Error { message }) => Err(anyhow::anyhow!("{message}")),
+        Ok(other) => Err(anyhow::anyhow!("unexpected daemon reply: {other:?}")),
+        Err(err) => Err(err),
+    }
+}
+
+/// Send `Request::TurnSeen` on the shared Tokio runtime. Nobody waits for it:
+/// a mark that stays is taken away the next time the conversation is opened.
+pub fn send_turn_seen(transport: Transport, turn_id: u64) {
+    match viewer_runtime() {
+        Ok(rt) => {
+            rt.spawn(async move {
+                if let Err(err) = turn_seen_async(&transport, turn_id).await {
+                    tracing::debug!("cannot mark turn {turn_id} as seen: {err:#}");
+                }
+            });
+        }
+        Err(err) => tracing::debug!("cannot mark turn {turn_id} as seen: {err:#}"),
+    }
+}
+
 /// Async helper to queue a follow-up prompt onto an active conversation via `transport`.
 pub async fn queue_prompt_async(
     transport: &Transport,

@@ -249,6 +249,7 @@ class OpenApiContractTest {
             "WidgetPicture minimal" to Request.WidgetPicture(99L, "recipe", "9f2c0000aaaa1111"),
             "WidgetPicture maximal" to Request.WidgetPicture(99L, "recipe", "9f2c0000aaaa1111", etag = "5d41402abc4b2a76"),
             "TurnGet" to Request.TurnGet(id = 99L),
+            "TurnSeen" to Request.TurnSeen(id = 99L),
             "Status" to Request.Status,
         )
 
@@ -1442,6 +1443,7 @@ class OpenApiContractTest {
             "history_feed",
             "conversation_get",
             "turn_get",
+            "turn_seen",
             "widget_action",
             "status",
         )) {

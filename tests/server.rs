@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use hey_computer::config::Config;
@@ -1624,6 +1624,67 @@ impl Phone {
             .await
             .unwrap()
     }
+}
+
+/// An answer that was opened on one device was seen on all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_was_opened_on_one_device_is_seen_everywhere() {
+    let h = ServerHarness::start(|cfg, dir| {
+        Phone::config(cfg);
+        let script = serde_json::json!({"turns": [
+            {"match": "broken", "steps": [{"chunk": "par"}, {"exit": 3}]}
+        ], "default": ["echo"]});
+        std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    })
+    .await;
+    let phone = Phone::enroll(&h).await;
+    let request = |json: serde_json::Value| serde_json::from_value::<Request>(json).unwrap();
+    let feed = request(serde_json::json!({"type": "history_feed", "include_failed": true}));
+    // The conversations with a mark, and those that failed.
+    let marks = |reply: Reply| match reply {
+        Reply::HistoryFeed { items, .. } => {
+            let of = |is: fn(&hey_computer::store::HistoryItem) -> bool| {
+                let found = items.iter().filter(|i| is(i)).map(|i| i.conversation_id);
+                found.collect::<Vec<_>>()
+            };
+            (of(|i| i.unseen), of(|i| i.failed))
+        }
+        other => panic!("{other:?}"),
+    };
+    let local = async || marks(ipc::request(&h.socket, &feed).await.unwrap());
+    let ask = async |json: serde_json::Value| {
+        let (id, mut stream) = ipc::ask_request(&h.socket, &request(json)).await.unwrap();
+        loop {
+            match stream.next(Some(Duration::from_secs(20))).await.unwrap() {
+                Reply::Answer { .. } | Reply::Failed { .. } => return id,
+                _ => {}
+            }
+        }
+    };
+    // A stream says nothing of who looks at it: an app may be in the background.
+    let first = ask(serde_json::json!({"type": "ask", "text": "one", "stream": true})).await;
+    assert_eq!(local().await, (vec![first], vec![]));
+    assert_eq!(marks(phone.asks(&feed).await), (vec![first], vec![]));
+
+    let seen = phone.asks(&Request::TurnSeen { id: first }).await;
+    assert!(matches!(seen, Reply::Ok { .. }), "{seen:?}");
+    assert_eq!(local().await, (vec![], vec![]));
+    let again = ipc::request(&h.socket, &Request::TurnSeen { id: first }).await;
+    assert!(matches!(again.unwrap(), Reply::Ok { .. }));
+
+    // Who waits for the answer has it on the screen.
+    ask(serde_json::json!({"type": "ask", "text": "two", "new": true, "wait": true})).await;
+    let none = Instant::now() + Duration::from_secs(10);
+    while !local().await.0.is_empty() {
+        assert!(Instant::now() < none);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let broken =
+        ask(serde_json::json!({"type": "ask", "text": "broken", "new": true, "stream": true}))
+            .await;
+    assert_eq!(marks(phone.asks(&feed).await), (vec![], vec![broken]));
+    h.stop().await;
 }
 
 /// The picture of a recipe of the vault, from the card to a device, while the

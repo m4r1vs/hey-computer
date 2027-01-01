@@ -145,6 +145,27 @@ observed` (hidden, restricted or `caller` turns). `history_feed.active_threads` 
 running, queued or `needs_attention` turns; finished results come from `turn_get` or
 `conversation_get`.
 
+**Lists.** `history_feed` answers with `active_threads` (questions, then running, then queued) and
+`items`, one for each conversation that is over, the newest first. Two marks are left out when they
+are false:
+
+- `unseen: true`: the conversation has an answer that nobody has opened on any device. Show it after
+  the active ones and before the days. `limit` never leaves such a conversation out. An item is in its
+  place by time, so move it yourself.
+- `failed: true`: the turn that ended last has failed. It stays in its place by time. Without
+  `include_failed` the item is then about the newest turn with an answer, and a conversation that
+  has none is missing. With it the item is about the newest turn, whose `status` can also be
+  `cancelled`.
+
+**Seen.** Send `turn_seen {id}` (on `POST /v1/rpc` too) with the newest turn that a person has on the
+screen: when a conversation is opened, and when an answer ends in the one that is open while the app
+is in front. The reply is `ok`, also if nothing was unseen. It counts for that turn and all that its
+conversation said before, on all devices; an answer that came later stays unseen. An open stream,
+`turn_get`, `conversation_get` and a notification count for nothing, since nobody may look. Two things
+need no call: a request with `wait: true`, and a person's next message in the conversation. Failed,
+cancelled and suppressed turns are never unseen, nor is what was finished before the server knew this
+call. A server that does not know it answers with an error: leave the mark out then.
+
 **Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
 oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
 of the first turn received. Without `limit` it returns all. A reply whose turns would be longer than

@@ -1073,6 +1073,7 @@ mod tests {
                 since_ms: Some(1),
                 query: None,
             },
+            Request::TurnSeen { id: 7 },
             Request::ScheduleAdd {
                 name: "n".into(),
                 schedule_spec: "every day at 9".into(),

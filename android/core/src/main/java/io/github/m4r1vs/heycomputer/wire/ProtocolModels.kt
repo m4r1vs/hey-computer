@@ -384,6 +384,10 @@ data class HistoryItem(
     val errorPreview: String? = null,
     @SerialName("project_slug")
     val projectSlug: String? = null,
+    /** An answer that nobody has opened on any device. [Request.TurnSeen] takes the mark away. */
+    val unseen: Boolean = false,
+    /** The turn that ended last has failed, also if this item is about an older one with an answer. */
+    val failed: Boolean = false,
 )
 
 @Serializable
@@ -498,6 +502,11 @@ sealed interface Request {
     ) : Request
 
     data class TurnGet(
+        val id: Long,
+    ) : Request
+
+    /** The reader has this turn on the screen, so its conversation is not [HistoryItem.unseen] on any device. */
+    data class TurnSeen(
         val id: Long,
     ) : Request
 
@@ -628,6 +637,11 @@ object RequestSerializer : KSerializer<Request> {
 
             is Request.TurnGet -> buildJsonObject {
                 put("type", "turn_get")
+                put("id", value.id)
+            }
+
+            is Request.TurnSeen -> buildJsonObject {
+                put("type", "turn_seen")
                 put("id", value.id)
             }
 

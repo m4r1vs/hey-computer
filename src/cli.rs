@@ -7585,6 +7585,8 @@ mod tests {
                 has_answer: false,
                 error_preview: None,
                 project_slug: Some("demo".to_string()),
+                unseen: false,
+                failed: false,
             },
             store::HistoryItem {
                 id: 20,
@@ -7608,6 +7610,8 @@ mod tests {
                 has_answer: true,
                 error_preview: None,
                 project_slug: None,
+                unseen: false,
+                failed: false,
             },
         ];
 
@@ -7753,6 +7757,8 @@ mod tests {
                             has_answer: true,
                             error_preview: None,
                             project_slug: None,
+                            unseen: false,
+                            failed: false,
                         }],
                         active_threads: Vec::new(),
                     },

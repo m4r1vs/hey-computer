@@ -1144,6 +1144,7 @@ impl HostsCallKey {
             | Request::CodingStop { .. }
             | Request::HistoryFeed { .. }
             | Request::TurnGet { .. }
+            | Request::TurnSeen { .. }
             | Request::ConversationGet { .. }
             | Request::LastGet { .. }
             | Request::RecallSearch { .. }

@@ -697,6 +697,12 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public var createdDate: String
     public var createdAt: String
     public var projectSlug: String?
+    /// How the turn of this entry ended: `completed`, `failed` or `cancelled`.
+    public var status: String
+    /// An answer that nobody has opened on any device. The command `turn_seen` takes the mark away.
+    public var unseen: Bool
+    /// The turn of the conversation that ended last has failed.
+    public var failed: Bool
 
     public init(
         id: String,
@@ -717,7 +723,10 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         createdAtMs: Int64 = 0,
         createdDate: String = "",
         createdAt: String = "",
-        projectSlug: String? = nil
+        projectSlug: String? = nil,
+        status: String = "",
+        unseen: Bool = false,
+        failed: Bool = false
     ) {
         self.id = id
         self.turnId = turnId
@@ -738,6 +747,9 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.createdDate = createdDate
         self.createdAt = createdAt
         self.projectSlug = projectSlug
+        self.status = status
+        self.unseen = unseen
+        self.failed = failed
     }
 
     public init(from decoder: Decoder) throws {
@@ -762,6 +774,9 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.createdDate = try c.decodeFlexIfPresent(String.self, "createdDate", "created_date") ?? ""
         self.createdAt = try c.decodeFlexIfPresent(String.self, "createdAt", "created_at") ?? ""
         self.projectSlug = try c.decodeFlexIfPresent(String.self, "projectSlug", "project_slug")
+        self.status = try c.decodeFlexIfPresent(String.self, "status") ?? ""
+        self.unseen = try c.decodeFlexIfPresent(Bool.self, "unseen") ?? false
+        self.failed = try c.decodeFlexIfPresent(Bool.self, "failed") ?? false
     }
 }
 

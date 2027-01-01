@@ -169,6 +169,15 @@ pub struct HistoryEntry {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
+    /// How the turn of this entry ended: `completed`, `failed` or `cancelled`.
+    #[serde(default)]
+    pub status: String,
+    /// An answer that nobody has opened on any device (`HistoryItem::unseen`).
+    #[serde(default)]
+    pub unseen: bool,
+    /// The last turn of the conversation has failed (`HistoryItem::failed`).
+    #[serde(default)]
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1326,7 +1335,7 @@ pub fn query_history_feed_with_transport(
             limit: Some(limit.clamp(1, 50)),
             lane: None,
             no_threads: false,
-            include_failed: false,
+            include_failed: true,
             include_suppressed: false,
             include_hidden: false,
             project_slug: None,
@@ -1382,7 +1391,7 @@ pub fn query_history_feed(
         since_ms: None,
         limit: limit.clamp(1, 50),
         no_threads: false,
-        include_failed: false,
+        include_failed: true,
         include_suppressed: false,
         include_hidden: false,
         project: None,
@@ -1499,10 +1508,13 @@ fn recall_hit_to_entry(
         created_date,
         created_at: hit.created_local,
         project_slug: hit.project_slug,
+        status: TurnStatus::Completed.as_str().to_string(),
+        unseen: false,
+        failed: false,
     }
 }
 
-fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
+pub(crate) fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
     let badge = if item.profile.trim().is_empty() {
         item.lane.as_str().to_string()
     } else {
@@ -1540,6 +1552,9 @@ fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
         created_date: item.created_date,
         created_at: item.created_local,
         project_slug: item.project_slug,
+        status: item.status.as_str().to_string(),
+        unseen: item.unseen,
+        failed: item.failed,
     }
 }
 

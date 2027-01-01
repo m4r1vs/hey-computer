@@ -1580,6 +1580,10 @@
               "null"
             ]
           },
+          "failed": {
+            "description": "The turn of the conversation that ended last has failed. `status` does not say so without\n`include_failed`: then the item is about the newest turn with an answer.",
+            "type": "boolean"
+          },
           "has_answer": {
             "type": "boolean"
           },
@@ -1643,6 +1647,10 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "unseen": {
+            "description": "The conversation has an answer that nobody has opened on any device.\n`turn_seen` takes the mark away. With `no_threads` it is about this turn alone.",
+            "type": "boolean"
           },
           "widget_count": {
             "format": "int64",
@@ -10590,6 +10598,7 @@
             "thread_send_message": "#/components/schemas/RequestThreadSendMessage",
             "thread_wait_coding": "#/components/schemas/RequestThreadWaitCoding",
             "turn_get": "#/components/schemas/RequestTurnGet",
+            "turn_seen": "#/components/schemas/RequestTurnSeen",
             "widget_action": "#/components/schemas/RequestWidgetAction",
             "widget_picture": "#/components/schemas/RequestWidgetPicture"
           },
@@ -10703,6 +10712,9 @@
           },
           {
             "$ref": "#/components/schemas/RequestTurnGet"
+          },
+          {
+            "$ref": "#/components/schemas/RequestTurnSeen"
           },
           {
             "$ref": "#/components/schemas/RequestConversationGet"
@@ -13038,6 +13050,26 @@
           },
           "type": {
             "const": "turn_get",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "type": "object"
+      },
+      "RequestTurnSeen": {
+        "additionalProperties": false,
+        "description": "A person has turn `id` on the screen: what its conversation said until then is not `unseen`\nin `history_feed` any more. Nothing else says so, because neither an open stream nor a\nturn that was fetched means that somebody looks at it. The reply is `ok`, also if there\nwas nothing to mark.",
+        "properties": {
+          "id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "turn_seen",
             "type": "string"
           }
         },

@@ -352,7 +352,8 @@ impl List for History {
         async move { daemon.history(LIMIT).await }
     }
 
-    fn take(&mut self, feed: HistoryFeed) {
+    fn take(&mut self, mut feed: HistoryFeed) {
+        store::unseen_first(&mut feed.items);
         self.feed = Some(feed);
     }
 

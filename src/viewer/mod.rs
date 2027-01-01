@@ -8684,6 +8684,8 @@ journal: Journal
                             has_answer: true,
                             error_preview: None,
                             project_slug: None,
+                            unseen: false,
+                            failed: false,
                         }],
                         active_threads: Vec::new(),
                     },

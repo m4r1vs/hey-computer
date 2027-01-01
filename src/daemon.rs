@@ -1314,7 +1314,15 @@ async fn dispatch_request_inner(
                 }
             };
             match reply {
-                Ok(reply) => send_reply(&reply_tx, reply.clone()).await,
+                Ok(reply) => {
+                    send_reply(&reply_tx, reply).await?;
+                    // A client that waits prints the answer and ends. It
+                    // would have to ask once more to say so itself.
+                    if asked_by_person && let Err(e) = svc.store.mark_seen(id).await {
+                        tracing::warn!("cannot mark turn {id} as seen: {e:#}");
+                    }
+                    Ok(())
+                }
                 Err(_) => {
                     send_reply(
                         &reply_tx,
@@ -2207,6 +2215,25 @@ async fn dispatch_request_inner(
                 },
             };
             send_reply(&reply_tx, reply.clone()).await
+        }
+        Request::TurnSeen { id } => {
+            // An agent that reads an answer has not shown it to anybody.
+            if !trust.can_be_a_person() {
+                let message = "this caller cannot have seen a turn".to_string();
+                return send_reply(&reply_tx, Reply::Error { message }).await;
+            }
+            let reply = match svc.store.mark_seen(id).await {
+                Ok(0) => Reply::Ok {
+                    message: format!("nothing of turn #{id} was unseen"),
+                },
+                Ok(_) => Reply::Ok {
+                    message: format!("turn #{id} was seen"),
+                },
+                Err(e) => Reply::Error {
+                    message: format!("{e:#}"),
+                },
+            };
+            send_reply(&reply_tx, reply).await
         }
         Request::ConversationGet {
             id,

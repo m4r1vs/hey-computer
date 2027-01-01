@@ -36,7 +36,7 @@ use crate::widget::{CardChange, CardState};
 
 pub const DB_FILE: &str = "history.db";
 pub const SPEAK_STATE_FILE: &str = "speak_enabled";
-pub const DB_SCHEMA_VERSION: i32 = 14;
+pub const DB_SCHEMA_VERSION: i32 = 15;
 
 const LAST_ANSWER_VERSION: u32 = 1;
 const PRUNE_EVERY_TURNS: u64 = 100;
@@ -310,22 +310,20 @@ pub fn answer_of_taken(how: TakenAs, by: u64) -> String {
     format!("({words} turn #{by})")
 }
 
+fn taken_by(answer: &str) -> Option<u64> {
+    let by = answer.strip_suffix(')')?.rsplit_once('#')?.1.parse().ok()?;
+    [TakenAs::Absorbed, TakenAs::Answer]
+        .into_iter()
+        .any(|how| answer == answer_of_taken(how, by))
+        .then_some(by)
+}
+
 impl TurnRecord {
     /// The turn that took this message in, which has the answer and the cards.
     /// An agent could write the same words, so this may lead to what the
     /// reader of this turn may read anyway, and to nothing else.
     pub fn taken_by(&self) -> Option<u64> {
-        let by = self
-            .answer
-            .strip_suffix(')')?
-            .rsplit_once('#')?
-            .1
-            .parse()
-            .ok()?;
-        [TakenAs::Absorbed, TakenAs::Answer]
-            .into_iter()
-            .any(|how| self.answer == answer_of_taken(how, by))
-            .then_some(by)
+        taken_by(&self.answer)
     }
 
     /// Makes the trees of the cards (`WidgetSpec::view`), for a record that
@@ -554,6 +552,10 @@ enum StoreCmd {
     TagConversationProject {
         root_conv_id: u64,
         project_slug: Option<String>,
+        reply: oneshot::Sender<Result<usize>>,
+    },
+    MarkSeen {
+        id: u64,
         reply: oneshot::Sender<Result<usize>>,
     },
     UpsertCodingSession {
@@ -870,6 +872,10 @@ impl Store {
                             let status_notes_json = status_notes.map(|notes| {
                                 serde_json::to_string(&notes).unwrap_or_else(|_| "[]".to_string())
                             });
+                            // A message that another turn took in has nothing
+                            // of its own to be seen.
+                            let to_see = taken_by(&answer).is_none()
+                                && (!answer.trim().is_empty() || widgets_json != "[]");
                             if let Err(e) = conn.execute(
                                 "UPDATE turns
                                  SET status = 'completed',
@@ -879,7 +885,10 @@ impl Store {
                                      tool_icons_json = ?5,
                                      status_notes_json = COALESCE(?6, status_notes_json),
                                      pending_question_json = NULL,
-                                     finished_at = ?7
+                                     finished_at = ?7,
+                                     unseen = ?8 AND hidden = 0
+                                              AND lane IN ('thread', 'automated')
+                                              AND origin != 'distill'
                                  WHERE id = ?1",
                                 params![
                                     id as i64,
@@ -888,7 +897,8 @@ impl Store {
                                     widgets_json,
                                     tool_icons_json,
                                     status_notes_json,
-                                    finished_at_ms
+                                    finished_at_ms,
+                                    to_see
                                 ],
                             ) {
                                 tracing::warn!("cannot finish turn {id}: {e}");
@@ -1021,6 +1031,9 @@ impl Store {
                                 project_slug.as_deref(),
                             );
                             let _ = reply.send(res);
+                        }
+                        StoreCmd::MarkSeen { id, reply } => {
+                            let _ = reply.send(mark_seen_conn(&conn, id));
                         }
                         StoreCmd::UpsertCodingSession { record, reply } => {
                             let res = upsert_coding_session_conn(&conn, &record);
@@ -1412,6 +1425,20 @@ impl Store {
                 project_slug,
                 reply,
             })
+            .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
+    }
+
+    /// Somebody has turn `id` on the screen, and with it all that its
+    /// conversation said until then. An answer that came later stays unseen,
+    /// so a call that is late takes no mark away that it should not. Kept here
+    /// and not on a device, because one that was opened anywhere was seen.
+    /// Returns how many answers that were unseen are not any more.
+    pub async fn mark_seen(&self, id: u64) -> Result<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::MarkSeen { id, reply })
             .map_err(|_| anyhow::anyhow!("history store actor stopped"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("history store actor dropped reply"))?
@@ -2207,6 +2234,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version < 14 {
         migrate_to_v14(&tx)?;
     }
+    if version < 15 {
+        migrate_to_v15(&tx)?;
+    }
     tx.pragma_update(None, "user_version", DB_SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -2244,6 +2274,27 @@ fn migrate_to_v14(tx: &Connection) -> Result<()> {
     }
     tx.execute_batch(SCHEMA_WIDGET_ACTIONS)
         .context("creating the widget_actions table for schema v14")?;
+    Ok(())
+}
+
+/// Which answers nobody has opened yet ([`Store::mark_seen`]). Every older
+/// answer counts as seen: a mark on all of them would say nothing.
+fn migrate_to_v15(tx: &Connection) -> Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name = 'unseen')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        tx.execute_batch(
+            "ALTER TABLE turns ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0 CHECK (unseen IN (0, 1));",
+        )
+        .context("adding unseen column to turns for schema v15")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_turns_unseen ON turns(conversation_id) WHERE unseen = 1;",
+    )
+    .context("creating the index of unseen turns for schema v15")?;
     Ok(())
 }
 
@@ -2618,7 +2669,27 @@ fn insert_turn(conn: &Connection, turn: &NewTurn) -> Result<()> {
             i64::from(turn.asked_by_person),
         ],
     )?;
+    // Who goes on with a conversation has read it.
+    if turn.asked_by_person {
+        conn.execute(
+            "UPDATE turns SET unseen = 0 WHERE unseen = 1 AND conversation_id = ?1",
+            params![turn.conversation_id as i64],
+        )?;
+    }
     Ok(())
+}
+
+/// [`Store::mark_seen`]. The time decides, and the id only besides: a message
+/// that a running turn took in has the higher id of the two and may end first.
+fn mark_seen_conn(conn: &Connection, id: u64) -> Result<usize> {
+    conn.execute(
+        "UPDATE turns SET unseen = 0
+         WHERE unseen = 1
+           AND conversation_id = (SELECT conversation_id FROM turns WHERE id = ?1)
+           AND (id <= ?1 OR finished_at <= (SELECT finished_at FROM turns WHERE id = ?1))",
+        params![id as i64],
+    )
+    .with_context(|| format!("marking turn {id} as seen"))
 }
 
 fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> Result<usize> {
@@ -4390,6 +4461,21 @@ pub struct HistoryItem {
     pub error_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<String>,
+    /// The conversation has an answer that nobody has opened on any device.
+    /// `turn_seen` takes the mark away. With `no_threads` it is about this turn alone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unseen: bool,
+    /// The turn of the conversation that ended last has failed. `status` does not say so without
+    /// `include_failed`: then the item is about the newest turn with an answer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub failed: bool,
+}
+
+/// Puts what was finished and not seen in front of the rest, and leaves the
+/// order of both by time. The feed itself stays in the order of time, because
+/// its clients make a heading for each day on the way.
+pub fn unseen_first(items: &mut [HistoryItem]) {
+    items.sort_by_key(|item| !item.unseen);
 }
 
 /// Single-shot read-only SQLite feed returned by `hey-computer history --json`.
@@ -4837,7 +4923,9 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                         project_slug, root_origin
                  FROM filtered
                  WHERE rn = 1
-                 ORDER BY created_at DESC, id DESC
+                 ORDER BY EXISTS(SELECT 1 FROM turns u
+                                 WHERE u.unseen = 1 AND u.conversation_id = conv_id) DESC,
+                          created_at DESC, id DESC
                  LIMIT ?5"
             )
         };
@@ -4849,7 +4937,11 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         for row in rows {
             items.push(row?);
         }
+        // The limit leaves out nothing that was not seen, however old it is.
+        // What is left is in the order of time all the same.
+        items.sort_by_key(|item: &HistoryItem| std::cmp::Reverse((item.created_at_ms, item.id)));
     }
+    mark_history_items(&conn, &mut items, opts.no_threads)?;
 
     Ok(HistoryFeed {
         now_ms,
@@ -5041,7 +5133,45 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
         has_answer,
         error_preview,
         project_slug,
+        unseen: false,
+        failed: status == TurnStatus::Failed,
     })
+}
+
+/// `HistoryItem::unseen` and `failed` of conversations, for which one look at
+/// the row that stands for a conversation is not enough.
+fn mark_history_items(
+    conn: &Connection,
+    items: &mut [HistoryItem],
+    no_threads: bool,
+) -> Result<()> {
+    let mut unseen = conn.prepare(if no_threads {
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE id = ?1 AND unseen = 1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation_id = ?1 AND unseen = 1)"
+    })?;
+    let mut last_status = conn.prepare(
+        "SELECT status FROM turns
+         WHERE conversation_id = ?1
+           AND status IN ('completed', 'failed', 'cancelled')
+         ORDER BY finished_at DESC, id DESC
+         LIMIT 1",
+    )?;
+    for item in items {
+        let about = if no_threads {
+            item.id
+        } else {
+            item.conversation_id
+        };
+        item.unseen = unseen.query_row([about as i64], |r| r.get(0))?;
+        if !no_threads {
+            let last: Option<String> = last_status
+                .query_row([item.conversation_id as i64], |r| r.get(0))
+                .optional()?;
+            item.failed = last.as_deref() == Some(TurnStatus::Failed.as_str());
+        }
+    }
+    Ok(())
 }
 
 /// How scheduled job failures are delivered.
@@ -11406,6 +11536,218 @@ mod tests {
         turn.drop_views();
         assert_eq!(turn.widgets, read(1).widgets);
 
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A v14 database as the daemon before this one left it, with one of the
+    /// two parts of the step to v15 done or none.
+    #[tokio::test]
+    async fn a_v14_database_becomes_v15_and_its_old_answers_count_as_seen() {
+        for half_done in [false, true] {
+            let dir = database_v13(&format!("v14-to-v15-{half_done}"));
+            {
+                let conn = open_writer_connection(&dir).unwrap();
+                migrate_to_v14(&conn).unwrap();
+                if half_done {
+                    migrate_to_v15(&conn).unwrap();
+                    conn.execute_batch("DROP INDEX idx_turns_unseen;").unwrap();
+                }
+                conn.pragma_update(None, "user_version", 14).unwrap();
+            }
+            let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+            let conn = open_reader_connection(&dir).unwrap().unwrap();
+            assert_eq!(schema_version(&conn), 15);
+            let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
+            assert!(!feed.items.is_empty() && feed.items.iter().all(|i| !i.unseen));
+            // A new one is not.
+            store.create_turn(turn(5, Lane::Thread, TurnStatus::Running, 5, 9_000, "Go"));
+            store.finish_completed(5, "Gone.".to_string(), vec![], 9_500);
+            store.flush().await;
+            assert_eq!(unseen(&dir), [5]);
+            store.shutdown().await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The conversations with a mark, as the lists of the apps get them.
+    fn unseen(dir: &Path) -> Vec<u64> {
+        let feed = history_feed(dir, &HistoryFeedOptions::default()).unwrap();
+        let marked = feed.items.iter().filter(|i| i.unseen);
+        marked.map(|i| i.conversation_id).collect()
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_unseen_until_it_or_a_later_one_was_on_a_screen() {
+        let dir = scratch("unseen");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        let done = |id: u64, talk: u64, at: i64| {
+            store.create_turn(turn(id, Lane::Thread, TurnStatus::Running, talk, at, "q"));
+            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
+        };
+        done(1, 1, 1_000);
+        done(2, 2, 2_000);
+        store.flush().await;
+        assert_eq!(unseen(&dir), [2, 1]);
+
+        // Seen late: what came in between stays unseen.
+        done(3, 1, 3_000);
+        assert_eq!(store.mark_seen(1).await.unwrap(), 1);
+        assert_eq!(unseen(&dir), [1, 2]);
+        assert_eq!(store.mark_seen(3).await.unwrap(), 1);
+        assert_eq!(unseen(&dir), [2]);
+        assert_eq!(store.mark_seen(3).await.unwrap(), 0);
+        assert_eq!(store.mark_seen(99).await.unwrap(), 0);
+
+        // A message that a running turn took in has nothing of its own, and
+        // at the end the same answer as that turn.
+        store.create_turn(turn(4, Lane::Thread, TurnStatus::Running, 4, 4_000, "q"));
+        store.create_turn(turn(5, Lane::Thread, TurnStatus::Queued, 4, 4_001, "also"));
+        store.finish_completed(5, answer_of_taken(TakenAs::Absorbed, 4), vec![], 4_005);
+        store.flush().await;
+        assert_eq!(unseen(&dir), [2]);
+        store.finish_completed(5, "Both.".to_string(), vec![], 4_010);
+        store.finish_completed(4, "Both.".to_string(), vec![], 4_011);
+        store.flush().await;
+        assert_eq!(unseen(&dir), [4, 2]);
+        assert_eq!(store.mark_seen(4).await.unwrap(), 2);
+
+        // A person who goes on has read it, and a program that does has not.
+        store.create_turn(turn(6, Lane::Thread, TurnStatus::Running, 2, 5_000, "q"));
+        store.finish_cancelled(6, FailReason::Cancelled, "stopped".to_string(), 5_001);
+        store.flush().await;
+        assert_eq!(unseen(&dir), [2]);
+        store.create_turn(NewTurn {
+            asked_by_person: true,
+            ..turn(7, Lane::Thread, TurnStatus::Running, 2, 5_100, "q")
+        });
+        store.finish_failed(7, FailReason::Timeout, "timed out".to_string(), 5_101);
+        store.flush().await;
+        assert_eq!(unseen(&dir), [0; 0]);
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A mark on what no list shows could never be taken away.
+    #[tokio::test]
+    async fn only_answers_that_a_list_shows_are_unseen() {
+        let dir = scratch("unseen-lanes");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        let rows = [
+            turn(1, Lane::Thread, TurnStatus::Running, 1, 1_000, "q"),
+            turn(2, Lane::Automated, TurnStatus::Running, 2, 1_000, "q"),
+            turn(3, Lane::Restricted, TurnStatus::Running, 3, 1_000, "q"),
+            NewTurn {
+                hidden: true,
+                ..turn(4, Lane::Caller, TurnStatus::Running, 4, 1_000, "q")
+            },
+            NewTurn {
+                origin: TurnOrigin::Distill,
+                ..turn(5, Lane::Automated, TurnStatus::Running, 5, 1_000, "q")
+            },
+            turn(6, Lane::Thread, TurnStatus::Running, 6, 1_000, "q"),
+            turn(7, Lane::Thread, TurnStatus::Running, 7, 1_000, "q"),
+        ];
+        for row in rows {
+            let id = row.id;
+            store.create_turn(row);
+            match id {
+                6 => store.finish_completed(id, " ".to_string(), vec![], 2_000),
+                7 => store.finish_suppressed(id, "OK".to_string(), 2_000),
+                _ => store.finish_completed(id, "Done.".to_string(), vec![], 2_000),
+            }
+        }
+        store.flush().await;
+        let conn = open_reader_connection(&dir).unwrap().unwrap();
+        let marked: Vec<u64> = conn
+            .prepare("SELECT id FROM turns WHERE unseen = 1 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|id| id.unwrap() as u64)
+            .collect();
+        assert_eq!(marked, [1, 2]);
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_feed_keeps_what_was_not_seen_and_says_what_failed() {
+        let dir = scratch("unseen-feed");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        for id in 1..=5 {
+            let at = id as i64 * 1_000;
+            store.create_turn(turn(id, Lane::Thread, TurnStatus::Running, id, at, "bread"));
+            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
+            if id > 1 {
+                store.mark_seen(id).await.unwrap();
+            }
+        }
+        // The second turn of conversation 4 failed, the one of 7 as well, and
+        // 5 was stopped after a failure.
+        for (id, talk) in [(6, 4), (7, 7), (8, 5)] {
+            store.create_turn(turn(
+                id,
+                Lane::Thread,
+                TurnStatus::Running,
+                talk,
+                6_000,
+                "q",
+            ));
+            store.finish_failed(id, FailReason::Timeout, "timed out".to_string(), 6_100);
+        }
+        store.create_turn(turn(9, Lane::Thread, TurnStatus::Running, 5, 7_000, "q"));
+        store.finish_cancelled(9, FailReason::Cancelled, "stopped".to_string(), 7_100);
+        store.flush().await;
+
+        let feed = |query: Option<&str>, limit, no_threads, include_failed| {
+            let opts = HistoryFeedOptions {
+                query: query.map(str::to_string),
+                limit,
+                no_threads,
+                include_failed,
+                ..HistoryFeedOptions::default()
+            };
+            let items = history_feed(&dir, &opts).unwrap().items;
+            let row = |i: HistoryItem| (i.id, i.unseen, i.failed);
+            items.into_iter().map(row).collect::<Vec<_>>()
+        };
+        // In the order of time, and the old one in spite of the limit.
+        assert_eq!(
+            feed(None, 3, false, false),
+            [(5, false, false), (4, false, true), (1, true, false)]
+        );
+        assert_eq!(
+            feed(None, 9, false, true),
+            [
+                (9, false, false),
+                (7, false, true),
+                (6, false, true),
+                (3, false, false),
+                (2, false, false),
+                (1, true, false)
+            ]
+        );
+        assert_eq!(
+            feed(None, 3, true, true),
+            [(9, false, false), (8, false, true), (7, false, true)]
+        );
+        let mut found = feed(Some("bread"), 9, false, false);
+        found.sort_unstable();
+        assert_eq!(found.len(), 5);
+        assert_eq!(found[0], (1, true, false));
+        assert_eq!(found[3], (4, false, true));
+
+        let mut items = history_feed(&dir, &HistoryFeedOptions::default())
+            .unwrap()
+            .items;
+        unseen_first(&mut items);
+        let order: Vec<_> = items.iter().map(|i| i.id).collect();
+        assert_eq!(order, [1, 5, 4, 3, 2]);
+        // An older client sees no new key unless there is something to say.
+        let wire = serde_json::to_value(&items[1]).unwrap();
+        assert!(wire.get("unseen").is_none() && wire.get("failed").is_none());
+        assert_eq!(serde_json::to_value(&items[0]).unwrap()["unseen"], true);
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -15,6 +15,10 @@
 //! `stream_widget` and `stream_done` have `segments` next to the whole HTML
 //! ([`crate::viewer_core::segments`]).
 //!
+//! A host sends `{"type":"turn_seen","turnId":58}` when that turn is on the
+//! screen: as a conversation is opened, and as an answer ends in the one that
+//! is open. Until then the conversation has `"unseen": true` in the history.
+//!
 //! What a host needs to bring the events of several streams to their turns:
 //! - Every event of the stream of an `ask` has the `localId` that the reply
 //!   to the `ask` gave (`optimisticTurn.localId`), so also the refusal of an
@@ -70,9 +74,7 @@ use crate::scheduler::ScheduleSpec;
 use crate::store::{self, HistoryActiveThread, HistoryFeedOptions, HistoryItem, TurnOrigin};
 use crate::transport::{self, Transport};
 use crate::viewer_core::actions::{self, SnippetOutcome, ViewerResumeState};
-use crate::viewer_core::loader::{
-    self, HistoryEntry, ViewerActiveThread, ViewerHistoryFeed, ViewerThread,
-};
+use crate::viewer_core::loader::{self, ViewerActiveThread, ViewerHistoryFeed, ViewerThread};
 use crate::viewer_core::segments::{self, AnswerRenderer};
 use crate::viewer_core::stream::{
     self, AskStreamParams, AttachStreamParams, CardActionReply, CardPress, StreamUiEvent,
@@ -560,6 +562,11 @@ enum BridgeCommand {
         conversation_id: u64,
         answer: String,
     },
+    /// The person has this turn on the screen.
+    TurnSeen {
+        #[serde(alias = "turnId")]
+        turn_id: u64,
+    },
     RunCode {
         code: String,
         #[serde(default)]
@@ -811,6 +818,7 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             conversation_id,
             answer,
         } => handle_answer_question(state, conversation_id, answer).await,
+        BridgeCommand::TurnSeen { turn_id } => handle_turn_seen(state, turn_id).await,
         BridgeCommand::RunCode {
             code,
             lang,
@@ -1279,7 +1287,7 @@ async fn handle_load_history(
             limit: Some(eff_limit),
             lane: parsed_lane,
             no_threads: false,
-            include_failed: false,
+            include_failed: true,
             include_suppressed: false,
             include_hidden: false,
             project_slug: None,
@@ -1315,7 +1323,7 @@ async fn handle_load_history(
                 since_ms: None,
                 limit: eff_limit,
                 no_threads: false,
-                include_failed: false,
+                include_failed: true,
                 include_suppressed: false,
                 include_hidden: false,
                 project: None,
@@ -1369,7 +1377,10 @@ fn build_history_feed(
         })
         .map(history_active_to_viewer)
         .collect();
-    let items = items.into_iter().map(history_item_to_entry).collect();
+    let items = items
+        .into_iter()
+        .map(loader::history_item_to_entry)
+        .collect();
     ViewerHistoryFeed {
         active_threads,
         items,
@@ -1394,47 +1405,6 @@ fn history_active_to_viewer(t: HistoryActiveThread) -> ViewerActiveThread {
         pending_question: t.pending_question,
         created_at,
         is_stt,
-    }
-}
-
-fn history_item_to_entry(item: HistoryItem) -> HistoryEntry {
-    let badge = if item.profile.trim().is_empty() {
-        item.lane.as_str().to_string()
-    } else {
-        item.profile.clone()
-    };
-    let snippet = if !item.answer_preview.trim().is_empty() {
-        item.answer_preview
-    } else {
-        item.error_preview.unwrap_or_default()
-    };
-    let is_automated = item.lane == store::Lane::Automated
-        || item.schedule_id.is_some()
-        || matches!(
-            item.origin,
-            TurnOrigin::Schedule | TurnOrigin::ScheduleScript | TurnOrigin::Distill
-        );
-    let is_stt = item.root_origin.unwrap_or(item.origin) == TurnOrigin::Voice;
-    HistoryEntry {
-        id: format!("turn-{}", item.id),
-        turn_id: item.id,
-        conversation_id: item.conversation_id,
-        turn_count: item.turn_count.max(1),
-        title: item.title,
-        prompt: item.request_preview.clone(),
-        request: item.request_preview,
-        answer_snippet: snippet.clone(),
-        snippet,
-        badge,
-        profile: item.profile,
-        lane: item.lane.as_str().to_string(),
-        origin: item.origin.as_str().to_string(),
-        is_automated,
-        is_stt,
-        created_at_ms: item.created_at_ms,
-        created_date: item.created_date,
-        created_at: item.created_local,
-        project_slug: item.project_slug,
     }
 }
 
@@ -2456,6 +2426,17 @@ async fn handle_answer_question(
         .ok_or_else(|| anyhow::anyhow!("no daemon transport configured"))?;
     stream::answer_question_async(&transport, conversation_id, answer).await?;
     Ok(json!({ "answered": true }))
+}
+
+async fn handle_turn_seen(state: Arc<BridgeState>, turn_id: u64) -> Result<Value> {
+    if turn_id == 0 {
+        bail!("turn_id must be positive");
+    }
+    let transport = state
+        .effective_transport()
+        .ok_or_else(|| anyhow::anyhow!("no daemon transport configured"))?;
+    stream::turn_seen_async(&transport, turn_id).await?;
+    Ok(json!({ "seen": true }))
 }
 
 /* --------------------------------------------------------------------------
@@ -5097,6 +5078,12 @@ mod tests {
                                 .write_all(write_reply(&Reply::Cancelled { id }).as_bytes())
                                 .await;
                         }
+                        Request::TurnSeen { id: 41 } => {
+                            let reply = write_reply(&Reply::Ok {
+                                message: "turn #41 was seen".to_string(),
+                            });
+                            w.write_all(reply.as_bytes()).await.unwrap();
+                        }
                         Request::AnswerQuestion { .. } => {
                             let _ = w
                                 .write_all(
@@ -5233,6 +5220,12 @@ mod tests {
         let a_res = read_json_line(&mut out).await;
         assert_eq!(a_res["ok"], true);
         assert_eq!(a_res["data"]["answered"], true);
+
+        let seen = json!({ "type": "turn_seen", "turnId": 41 });
+        send_cmd(&mut client_in, 8, seen).await;
+        let s_res = read_json_line(&mut out).await;
+        assert_eq!(s_res["ok"], true, "{s_res}");
+        assert_eq!(s_res["data"]["seen"], true);
 
         // 4. attach receives stream_snapshot then stream_done
         send_cmd(

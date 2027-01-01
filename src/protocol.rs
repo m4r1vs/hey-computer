@@ -22,6 +22,9 @@
 //!   conversation without owning or cancelling it on disconnect.
 //! - `{"type":"answer_question","conversation_id":7,"answer":"yes"}` →
 //!   `ok` (answers an active `needs_attention` runtime question).
+//! - `{"type":"turn_seen","id":7}` → `ok`: a person has turn 7 on the screen.
+//!   It and all that its conversation said before are not `unseen` any more in
+//!   `history_feed`, for every device.
 //! - `{"type":"widget_action","turn_id":7,"widget_id":"…",…}` (a control of a
 //!   card was used) → one `widget_action_result`; or, if it starts a turn, the
 //!   lines of a streaming ask, with a `widget_action_result` just before
@@ -977,6 +980,13 @@ pub enum Request {
     TurnGet {
         id: u64,
     },
+    /// A person has turn `id` on the screen: what its conversation said until then is not `unseen`
+    /// in `history_feed` any more. Nothing else says so, because neither an open stream nor a
+    /// turn that was fetched means that somebody looks at it. The reply is `ok`, also if there
+    /// was nothing to mark.
+    TurnSeen {
+        id: u64,
+    },
     /// Fetch the completed turns of the conversation that turn `id` belongs to, oldest first.
     ConversationGet {
         id: u64,
@@ -1334,6 +1344,7 @@ impl Request {
             Self::CodingStop { .. } => "coding_stop",
             Self::HistoryFeed { .. } => "history_feed",
             Self::TurnGet { .. } => "turn_get",
+            Self::TurnSeen { .. } => "turn_seen",
             Self::ConversationGet { .. } => "conversation_get",
             Self::LastGet { .. } => "last_get",
             Self::RecallSearch { .. } => "recall_search",
