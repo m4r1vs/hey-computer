@@ -1001,7 +1001,7 @@ fn memory_cli_path_add_show_json_and_edit() {
     std::fs::write(&ro_path, "## Base\n- Fixed fact\n").unwrap();
     std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o400)).unwrap();
 
-    // Create a dummy hey-computer-viewer script so `view --memory --detach` logs forwarded flags.
+    // Create a dummy hey-computer-viewer script so `view --history --detach` logs forwarded flags.
     let viewer_bin_dir = dir.join("bin");
     std::fs::create_dir_all(&viewer_bin_dir).unwrap();
     let viewer_script = viewer_bin_dir.join("hey-computer-viewer");
@@ -1145,12 +1145,12 @@ fn memory_cli_path_add_show_json_and_edit() {
         0o600
     );
 
-    // 6. `view --memory --detach` forwards `--memory` to hey-computer-viewer.
+    // 6. `view --history --detach` forwards `--history` to hey-computer-viewer.
     let view_out = hc_command()
         .arg("--config")
         .arg(&config)
         .env("XDG_RUNTIME_DIR", &dir)
-        .args(["view", "--memory", "--detach"])
+        .args(["view", "--history", "--detach"])
         .output()
         .unwrap();
     assert!(
@@ -1159,7 +1159,7 @@ fn memory_cli_path_add_show_json_and_edit() {
         String::from_utf8_lossy(&view_out.stderr)
     );
     let vlog = std::fs::read_to_string(&viewer_log).unwrap();
-    assert!(vlog.contains("--memory"), "{vlog}");
+    assert!(vlog.contains("--history"), "{vlog}");
 
     let _ = std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o600));
     std::fs::remove_dir_all(&dir).unwrap();

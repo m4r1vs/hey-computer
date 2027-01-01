@@ -266,17 +266,6 @@ pub struct Cli {
     #[arg(long, value_name = "QUERY")]
     pub recall: Option<String>,
 
-    /// Had pages of their own. Launchers that still ask for one get all
-    /// conversations.
-    #[arg(long, hide = true)]
-    pub schedules: bool,
-    #[arg(long, hide = true)]
-    pub projects: bool,
-    #[arg(long, hide = true, value_name = "SLUG")]
-    pub project: Option<String>,
-    #[arg(long, hide = true)]
-    pub memory: bool,
-
     /// Enable editorial drop caps initially (`D` toggles interactively).
     #[arg(long)]
     pub drop_cap: bool,
@@ -4652,7 +4641,6 @@ mod tests {
             "/tmp/state",
             "--turn-id",
             "42",
-            "--schedules",
             "--schedule",
             "morning-digest",
             "--history",
@@ -4660,7 +4648,6 @@ mod tests {
             "transit",
             "--drop-cap",
             "--resume",
-            "--memory",
             "--focus-composer",
             "--force-theme",
             "dark",
@@ -4680,13 +4667,11 @@ mod tests {
             Some(Path::new("/tmp/answer-1764060000000-42.md"))
         );
         assert_eq!(cli.turn_id, Some(42));
-        assert!(cli.schedules);
         assert_eq!(cli.schedule.as_deref(), Some("morning-digest"));
         assert!(cli.history);
         assert_eq!(cli.recall.as_deref(), Some("transit"));
         assert!(cli.drop_cap);
         assert!(cli.resume);
-        assert!(cli.memory);
         assert!(cli.focus_composer);
         assert_eq!(cli.force_theme, Some(ForceTheme::Dark));
         assert_eq!(cli.width, 1200);
@@ -4738,16 +4723,12 @@ mod tests {
     }
 
     #[test]
-    fn what_had_a_page_of_its_own_opens_all_conversations() {
+    fn what_names_no_conversation_opens_all_of_them() {
         let root = temp_test_dir("startup-list");
         let cfg = Config::default();
         for flags in [
             &[][..],
-            &["--schedules"],
             &["--schedule", "gone"],
-            &["--projects"],
-            &["--project", "alpha"],
-            &["--memory"],
             &["--history"],
             &["--recall", "harbor"],
             &["--resume"],

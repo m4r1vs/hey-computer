@@ -581,30 +581,6 @@
   menusDefault = evaluateWith (shellModule true) {};
   menusSome = evaluateWith (shellModule true) {menus.names = ["ask"];};
   menusOff = evaluateWith (shellModule true) {menus.enable = false;};
-  # On its own: Home Manager shows nothing of a configuration with a failed assertion
-  menusOld =
-    (lib.evalModules {
-      specialArgs = {inherit pkgs;};
-      modules = [
-        ./menus.nix
-        (shellModule true)
-        {
-          options = {
-            assertions = lib.mkOption {type = lib.types.listOf lib.types.unspecified;};
-            programs.hey-computer.enable = lib.mkEnableOption "it";
-          };
-          config.programs.hey-computer = {
-            enable = true;
-            menus = {
-              names = ["ask" "projects"];
-              schedules.water-plants.title = "Water the Plants";
-              open = "/bin/open";
-              vault = "/home/alice/Notes";
-            };
-          };
-        }
-      ];
-    }).config;
   menusAll = evaluateWith (shellModule true) {
     menus = {
       poses = {
@@ -1020,16 +996,6 @@
     && lib.attrNames (menusOf menusSome) == ["ask"]
   )
   "with the shell, both menus must be registered, or those that menus.names has";
-  assert lib.assertMsg (
-    let
-      said = failedAssertionsOf menusOld;
-    in
-      lib.length said
-      == 4
-      && lib.all (word: lib.any (lib.hasInfix word) said) ["the menus projects are gone" "menus.schedules" "menus.open" "menus.vault"]
-      && lib.attrNames (menusOf menusOld) == ["ask"]
-  )
-  "a configuration from when there were five menus must be told what is gone";
   assert lib.assertMsg (
     lib.length (lib.attrNames (menusOf menusAll))
     == 2
