@@ -328,6 +328,8 @@ final class VoiceControllerTests: XCTestCase {
         try await untilAnswered(window, 1)
         var turn = try XCTUnwrap(turns(window).first)
         (turn.status, turn.pendingQuestion) = ("needs_attention", PendingQuestion(question: "Which one?"))
+        // Else the page looks for the stream of that turn, and learns too early that nothing is asked.
+        window.conversation.commands.attach = { _, _ in try await Task.sleep(for: .seconds(60)) }
         window.conversation.receive(.threadLoaded(ViewerThread(id: "thread-1", title: "T", turns: [turn])), stream: nil)
         XCTAssertEqual(window.conversation.waitingTurn, 1)
         places.window = .init(question: 1, turn: 1)
