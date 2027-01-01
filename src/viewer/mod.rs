@@ -4,7 +4,7 @@
 //! `markdown-reformed-gtk4` and [`self::cards`], enforces the exact 5-step
 //! `Escape` chain and the Vim keys ([`self::keys`]), shows all conversations and
 //! a switcher between them ([`self::nav`]),
-//! syncs `$HOME/.theme/mode`, GTK `prefer-dark-theme`, and
+//! syncs `$HOME/.theme/mode`, the color scheme of GTK, and
 //! `$HOME/.theme/palette.json` live via GIO `FileMonitor` into dynamic M3
 //! Expressive GTK4 CSS ([`self::theme`]), streams live turns and card actions
 //! over `hey-computer.sock` or a remote [`crate::transport::Transport`],
@@ -4377,7 +4377,7 @@ fn setup_live_theme_watcher(ctrl: &Rc<ViewerController>) {
 
     if let Some(gtk_settings) = gtk4::Settings::default() {
         let sync_fn = Rc::clone(&sync_theme_and_palette);
-        gtk_settings.connect_gtk_application_prefer_dark_theme_notify(move |_| {
+        gtk_settings.connect_gtk_interface_color_scheme_notify(move |_| {
             sync_fn();
         });
     }

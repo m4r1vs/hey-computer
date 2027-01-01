@@ -17,6 +17,11 @@ path = "src/bin/hey-computer-viewer.rs"
 required-features = ["viewer"]
 
 [[bin]]
+name = "hey-computer-overlay"
+path = "src/bin/hey-computer-overlay.rs"
+required-features = ["overlay"]
+
+[[bin]]
 name = "hey-computer-menus"
 path = "src/bin/hey-computer-menus.rs"
 required-features = ["menus"]
@@ -35,8 +40,10 @@ path = "src/bin/hc-sandbox-runner.rs"
 exclude = ["android/native"]
 
 [features]
-default = ["viewer", "menus"]
+default = ["viewer", "overlay", "menus"]
 viewer = ["dep:gtk4", "dep:markdown-reformed-gtk4", "markdown-reformed/math"]
+# Where you ask Computer on Linux, which looks like a part of the shell.
+overlay = ["viewer", "dep:gtk4-layer-shell", "dep:wayland-shell-daemon"]
 # The menus of the launcher (`src/menus/`).
 menus = []
 
@@ -47,7 +54,8 @@ base64 = "0.22"
 clap = { version = "4.6.7", features = ["derive"] }
 dirs = "7.0.0"
 futures-util = "0.3"
-gtk4 = { version = "0.11", features = ["v4_14"], optional = true }
+gtk4 = { version = "0.11", features = ["v4_20"], optional = true }
+gtk4-layer-shell = { version = "0.9", optional = true }
 # Without the math layout and its font on headless server/macOS; Linux `viewer` enables `math`.
 markdown-reformed = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "cbe112a1f851ed5fbfaa6111417e6eac051ef35d", default-features = false }
 markdown-reformed-gtk4 = { git = "https://github.com/m4r1vs/markdown-reformed", rev = "cbe112a1f851ed5fbfaa6111417e6eac051ef35d", optional = true }
@@ -84,6 +92,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+# Without its features it is only the look of the shell.
+wayland-shell-daemon = { git = "https://github.com/m4r1vs/marius-wayland-shell", rev = "9833e648b3897d7d33a1c83a7fea1902404a2d54", default-features = false, optional = true }
 webauthn-rs = "0.6"
 webpki-roots = "1"
 x509-parser = { version = "0.17", features = ["verify"] }

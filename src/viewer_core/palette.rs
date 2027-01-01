@@ -1,5 +1,5 @@
 //! Dynamic wallpaper palette (`~/.theme/palette.json`) and system dark-mode
-//! (`~/.theme/mode` + optional GTK `gtk-application-prefer-dark-theme`) resolution.
+//! (`~/.theme/mode` + the color scheme of GTK) resolution.
 //!
 //! # One color
 //!
@@ -136,7 +136,8 @@ pub fn detect_system_dark() -> bool {
     {
         // The viewer asks before the application has started GTK, which panics.
         gtk4::init().is_ok()
-            && gtk4::Settings::default().is_some_and(|s| s.is_gtk_application_prefer_dark_theme())
+            && gtk4::Settings::default()
+                .is_some_and(|s| s.gtk_interface_color_scheme() == gtk4::InterfaceColorScheme::Dark)
     }
     #[cfg(not(feature = "viewer"))]
     {

@@ -125,6 +125,8 @@
       outputHashes = {
         "markdown-reformed-0.1.0" = "sha256-iGamUqu3ktAGnG/hiiDSSmAAwIwSHnmeV036jSZKuk4=";
         "markdown-reformed-gtk4-0.1.0" = "sha256-iGamUqu3ktAGnG/hiiDSSmAAwIwSHnmeV036jSZKuk4=";
+        "wayland-shell-daemon-0.1.0" = "sha256-YhRrMRDtcjdfgMxlml7UuMwIJ90ZyLJIxOfXGE39Fa8=";
+        "wayland-shell-protocol-0.1.0" = "sha256-YhRrMRDtcjdfgMxlml7UuMwIJ90ZyLJIxOfXGE39Fa8=";
       };
     };
 
@@ -208,6 +210,8 @@
               "--bin"
               "hey-computer-viewer"
               "--bin"
+              "hey-computer-overlay"
+              "--bin"
               "hey-computer-menus"
               "--bin"
               "hey-computer-bridge"
@@ -234,6 +238,7 @@
             ++ pkgs.lib.optionals isLinux [
               pkgs.glib-networking
               pkgs.gtk4
+              pkgs.gtk4-layer-shell
               pkgs.webp-pixbuf-loader
             ];
 
@@ -267,7 +272,7 @@
             chmod -R u+w dashboard/dist
           '';
 
-          # Wrap `hey-computer-viewer` with GApps/GTK4 environment variables
+          # Wrap the two programs with windows with GApps/GTK4 environment variables
           # while keeping `hey-computer` (the daemon & CLI) free of GUI wrapper
           # variables that would otherwise leak into `agy acp`.
           dontWrapGApps = true;
@@ -282,10 +287,12 @@
           in ''
             wrapProgram $out/bin/hey-computer \
               --prefix PATH : "${pkgs.lib.makeBinPath (runtimeTools pkgs)}"
-            wrapProgram $out/bin/hey-computer-viewer \
-              "''${gappsWrapperArgs[@]}" \
-              --set GDK_PIXBUF_MODULE_FILE "${gdkPixbufCache}" \
-              --set-default HC_VIEWER_ASSETS_DIR "$out/share/hey-computer/assets"
+            for program in hey-computer-viewer hey-computer-overlay; do
+              wrapProgram $out/bin/$program \
+                "''${gappsWrapperArgs[@]}" \
+                --set GDK_PIXBUF_MODULE_FILE "${gdkPixbufCache}" \
+                --set-default HC_VIEWER_ASSETS_DIR "$out/share/hey-computer/assets"
+            done
           '';
         }
       );
@@ -761,6 +768,7 @@
             ++ pkgs.lib.optionals isLinux [
               pkgs.glib-networking
               pkgs.gtk4
+              pkgs.gtk4-layer-shell
               pkgs.webp-pixbuf-loader
             ];
           packages = with pkgs;

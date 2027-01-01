@@ -1071,6 +1071,7 @@ in
       set -euo pipefail
       hc=${lib.getExe package}
       test -x "${package}/bin/hey-computer-viewer" || { echo "missing hey-computer-viewer binary" >&2; exit 1; }
+      test -x "${package}/bin/hey-computer-overlay" || { echo "missing hey-computer-overlay binary" >&2; exit 1; }
       test -f "${package}/share/hey-computer/assets/viewer.css" || { echo "missing viewer.css asset" >&2; exit 1; }
 
       $hc --config ${configFile} debug config > /dev/null
