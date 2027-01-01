@@ -428,7 +428,6 @@ internal fun historyItem(
     hasAnswer = error == null,
     errorPreview = error,
     unseen = isUnseen,
-    failed = error != null,
 )
 
 internal val HISTORY = listOf(

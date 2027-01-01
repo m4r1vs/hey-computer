@@ -4303,10 +4303,10 @@ mod tests {
             read_json_line(&mut out).await
         };
         assert_eq!(ask(1, "morning-check").await["data"]["turnId"], 22);
-        let never = ask(2, "never-ran").await;
-        assert_eq!(never["ok"], true);
-        assert_eq!(never["data"]["turnId"], Value::Null);
-        assert_eq!(ask(3, "unknown").await["ok"], false);
+        // The app shows all conversations then.
+        for name in ["never-ran", "unknown"] {
+            assert_eq!(ask(2, name).await["data"], json!({ "turnId": null }));
+        }
 
         drop(client_in);
         bridge_task.await.unwrap().unwrap();
