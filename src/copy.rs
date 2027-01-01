@@ -36,7 +36,55 @@ pub struct SharedCopy {
     pub empty: EmptyCopy,
     pub coding: CodingCopy,
     pub menus: MenusCopy,
+    pub export_sheet: ExportSheetCopy,
+    pub shortcuts: ShortcutsCopy,
     pub card: CardCopy,
+}
+
+/// What the desktop apps say where an answer is written to a file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSheetCopy {
+    pub hint: String,
+    pub this_answer: String,
+    pub whole_conversation: String,
+    pub markdown: String,
+    pub web_page: String,
+    pub plain_text: String,
+}
+
+/// The list of keys of the desktop apps. The keys differ, what they do has the same words.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutsCopy {
+    pub hint: String,
+    pub scrolling: String,
+    pub this_conversation: String,
+    pub composer: String,
+    pub scroll: String,
+    pub half_page: String,
+    pub line_up: String,
+    pub ends: String,
+    pub history: String,
+    pub go_to: String,
+    pub choose: String,
+    pub choose_answer: String,
+    pub find: String,
+    pub next_match: String,
+    pub copy: String,
+    pub copy_number: String,
+    pub save_to_vault: String,
+    pub export: String,
+    pub read_aloud: String,
+    pub info: String,
+    pub drop_caps: String,
+    pub close_window: String,
+    pub write: String,
+    pub answer: String,
+    pub send: String,
+    pub new_line: String,
+    pub nudge: String,
+    pub editor: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
