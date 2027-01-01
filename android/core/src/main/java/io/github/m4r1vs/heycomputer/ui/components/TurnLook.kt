@@ -8,7 +8,7 @@ import kotlinx.serialization.json.Json
  * as well (`WaveMotion.swift`). Lengths are in dp.
  */
 @Serializable
-data class TurnLook(val wave: Wave) {
+data class TurnLook(val wave: Wave, val needsYou: NeedsYou) {
     /** See `ThinkingWave` in `:app` and `WearThinkingWave` in `:wear`. */
     @Serializable
     data class Wave(
@@ -37,6 +37,20 @@ data class TurnLook(val wave: Wave) {
     @Serializable
     data class Jump(val height: Float, val velocity: Float, val damping: Float, val stiffness: Float)
 
+    @Serializable
+    class NeedsYou(val light: Violet, val dark: Violet)
+
+    /** [fill] is a card, [mark] what stands out on it, and [sign] what stands on anything else. As `#rrggbb`. */
+    @Serializable
+    class Violet(
+        val fill: String,
+        val ink: String,
+        val mark: String,
+        val markInk: String,
+        val sign: String,
+        val signInk: String,
+    )
+
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -46,3 +60,6 @@ data class TurnLook(val wave: Wave) {
         }
     }
 }
+
+/** A color of the files, as Android writes it. */
+fun argb(hex: String): Int = (0xFF000000 or hex.drop(1).toLong(16)).toInt()

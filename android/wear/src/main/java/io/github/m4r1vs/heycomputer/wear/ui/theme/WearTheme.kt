@@ -17,16 +17,18 @@ import androidx.wear.compose.material3.Typography
 import androidx.wear.compose.material3.dynamicColorScheme
 import io.github.m4r1vs.heycomputer.data.SyncedPhonePalette
 import io.github.m4r1vs.heycomputer.data.WearThemeSyncProtocol
+import io.github.m4r1vs.heycomputer.ui.components.TurnLook
+import io.github.m4r1vs.heycomputer.ui.components.argb
 import io.github.m4r1vs.heycomputer.wear.R
 
 /** Semantic dark-mode green matching `:app`'s `successColor` (Material has no success role). */
 internal val wearSuccessColor = Color(0xFF81C784)
 
-/** What waits for an answer of a person, by the same name as on the phone, so that one change reaches both. */
-internal val ColorScheme.needsYou: Color get() = tertiary
-internal val ColorScheme.onNeedsYou: Color get() = onTertiary
-internal val ColorScheme.needsYouContainer: Color get() = tertiaryContainer
-internal val ColorScheme.onNeedsYouContainer: Color get() = onTertiaryContainer
+/** What waits for the user, as on the phone in the dark: violet with any wallpaper. */
+internal val needsYou = Color(argb(TurnLook.shared.needsYou.dark.sign))
+internal val onNeedsYou = Color(argb(TurnLook.shared.needsYou.dark.signInk))
+internal val needsYouContainer = Color(argb(TurnLook.shared.needsYou.dark.fill))
+internal val onNeedsYouContainer = Color(argb(TurnLook.shared.needsYou.dark.ink))
 
 private val Reforma1969 = FontFamily(
     Font(R.font.reforma_1969_gris, FontWeight.Medium),

@@ -468,9 +468,9 @@ private const val YES_WEIGHT = 1.8f
 
 @Composable
 private fun needsYouButtonColors() = ButtonDefaults.buttonColors(
-    containerColor = MaterialTheme.colorScheme.needsYou,
-    contentColor = MaterialTheme.colorScheme.onNeedsYou,
-    iconColor = MaterialTheme.colorScheme.onNeedsYou,
+    containerColor = needsYou,
+    contentColor = onNeedsYou,
+    iconColor = onNeedsYou,
 )
 
 @Composable
@@ -519,7 +519,7 @@ private fun QuestionScreen(
                     Text(
                         text = copy.turn.needsInput,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.needsYou,
+                        color = needsYou,
                     )
                 }
             }
@@ -529,15 +529,15 @@ private fun QuestionScreen(
                         .fillMaxWidth()
                         .transformedHeight(this, transformationSpec),
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.needsYouContainer,
-                        contentColor = MaterialTheme.colorScheme.onNeedsYouContainer,
+                        containerColor = needsYouContainer,
+                        contentColor = onNeedsYouContainer,
                     ),
                     transformation = SurfaceTransformation(transformationSpec),
                 ) {
                     Text(
                         text = MarkdownDetector.prepareWatchPlainText(questionText),
                         style = MaterialTheme.typography.run { this.question },
-                        color = MaterialTheme.colorScheme.onNeedsYouContainer,
+                        color = onNeedsYouContainer,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

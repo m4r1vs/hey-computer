@@ -307,7 +307,7 @@ private fun MascotEyes(look: Offset, modifier: Modifier) {
 /** The mark of a question on every device: a question mark on a shape with nine sides, which stands still. */
 @Composable
 internal fun WearQuestionMark(size: Dp, modifier: Modifier = Modifier) {
-    val color = MaterialTheme.colorScheme.needsYou
+    val color = needsYou
     val path = remember { Path().also { Morph(WearShapes.Cookie9, WearShapes.Cookie9).writeToComposePath(0f, it) } }
     Box(modifier.size(size), Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
@@ -321,7 +321,7 @@ internal fun WearQuestionMark(size: Dp, modifier: Modifier = Modifier) {
         Icon(
             Icons.Rounded.QuestionMark,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onNeedsYou,
+            tint = onNeedsYou,
             modifier = Modifier.size(size * 0.6f),
         )
     }

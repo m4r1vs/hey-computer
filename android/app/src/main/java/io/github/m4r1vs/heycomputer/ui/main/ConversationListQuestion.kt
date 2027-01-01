@@ -40,8 +40,9 @@ import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.YES_SHARE
 import io.github.m4r1vs.heycomputer.ui.theme.longQuestion
-import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouMark
 import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouMark
 import io.github.m4r1vs.heycomputer.ui.theme.question
 import kotlinx.coroutines.delay
 
@@ -132,7 +133,7 @@ private fun Question(
                 Button(
                     onClick = { if (canAnswer()) onOpen() },
                     shapes = ButtonDefaults.shapes(),
-                    colors = ButtonDefaults.buttonColors(colors.onNeedsYouContainer, colors.needsYouContainer),
+                    colors = ButtonDefaults.buttonColors(colors.needsYouMark, colors.onNeedsYouMark),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) { Text(SharedCopy.shared.action.answer, style = MaterialTheme.typography.titleMediumEmphasized) }
             }
@@ -156,7 +157,7 @@ private fun RowScope.Answer(isYes: Boolean, given: GivenAnswer?, sending: Boolea
         onClick = onClick,
         shapes = ButtonDefaults.shapes(),
         colors = if (isYes) {
-            ButtonDefaults.buttonColors(colors.onNeedsYouContainer, colors.needsYouContainer)
+            ButtonDefaults.buttonColors(colors.needsYouMark, colors.onNeedsYouMark)
         } else {
             ButtonDefaults.buttonColors(colors.onNeedsYouContainer.copy(alpha = 0.12f), colors.onNeedsYouContainer)
         },
