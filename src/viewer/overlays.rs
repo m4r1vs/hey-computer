@@ -212,6 +212,7 @@ impl ModalOverlayWidgets {
         turn_count: usize,
         on_export: Rc<dyn Fn(ExportFormat, ExportScope)>,
     ) {
+        let words = &copy::shared().export_sheet;
         clear_box(&self.card_holder);
 
         let card = gtk4::Box::builder()
@@ -229,14 +230,14 @@ impl ModalOverlayWidgets {
             .build();
         title_col.append(
             &gtk4::Label::builder()
-                .label("Export Answer")
+                .label(&copy::shared().action.export)
                 .xalign(0.0)
                 .css_classes(["hc-card-title"])
                 .build(),
         );
         title_col.append(
             &gtk4::Label::builder()
-                .label("Saves collision-safe files to ~/Downloads")
+                .label(&words.hint)
                 .xalign(0.0)
                 .css_classes(["hc-card-subtitle"])
                 .build(),
@@ -263,13 +264,13 @@ impl ModalOverlayWidgets {
         }));
         let scope_row = gtk4::Box::builder().spacing(8).build();
         let current_btn = gtk4::Button::builder()
-            .label("This answer")
+            .label(&words.this_answer)
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .hexpand(true)
             .build();
         let thread_btn = gtk4::Button::builder()
-            .label(format!("Whole conversation ({turn_count})"))
+            .label(format!("{} ({turn_count})", words.whole_conversation))
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .hexpand(true)
@@ -313,9 +314,9 @@ impl ModalOverlayWidgets {
         // Strictly 3 format buttons: .md, .html, .txt (NO PDF)
         let fmt_row = gtk4::Box::builder().spacing(8).build();
         for (fmt, label) in [
-            (ExportFormat::Markdown, ".md · Markdown"),
-            (ExportFormat::Html, ".html · Standalone"),
-            (ExportFormat::Text, ".txt · Plain Text"),
+            (ExportFormat::Markdown, &words.markdown),
+            (ExportFormat::Html, &words.web_page),
+            (ExportFormat::Text, &words.plain_text),
         ] {
             let btn = gtk4::Button::builder()
                 .label(label)
@@ -426,6 +427,7 @@ impl ModalOverlayWidgets {
 
     /// Show the 2-column Linux Keyboard Shortcuts cheatsheet (`?`).
     pub fn show_shortcuts(&self) {
+        let words = &copy::shared().shortcuts;
         clear_box(&self.card_holder);
 
         let card = gtk4::Box::builder()
@@ -450,7 +452,7 @@ impl ModalOverlayWidgets {
         );
         title_col.append(
             &gtk4::Label::builder()
-                .label("Single letters work while no field has the focus. Esc takes one layer after the other away and never stops an answer.")
+                .label(&words.hint)
                 .xalign(0.0)
                 .wrap(true)
                 .css_classes(["hc-card-subtitle"])
@@ -481,24 +483,24 @@ impl ModalOverlayWidgets {
             .spacing(12)
             .build();
         left_col.append(&shortcut_section(
-            "Scroll",
+            &words.scrolling,
             &[
-                ("j / k", "Scroll down / up smoothly"),
-                ("Ctrl+d / Ctrl+u", "Scroll half-page down / up"),
-                ("Ctrl+y", "Scroll one line up"),
-                ("gg / G", "Jump to top / bottom"),
-                ("Ctrl+o / Ctrl+i", "Jump back / forward in history"),
+                ("j / k", &words.scroll),
+                ("Ctrl+d / Ctrl+u", &words.half_page),
+                ("Ctrl+y", &words.line_up),
+                ("gg / G", &words.ends),
+                ("Ctrl+o / Ctrl+i", &words.history),
             ],
         ));
         left_col.append(&shortcut_section(
-            "Conversations",
+            &copy::shared().sections.conversations,
             &[
-                ("h  or  Ctrl+k", "Go to another conversation"),
-                ("H", "All conversations"),
-                ("↑ / ↓ / Enter", "Choose one and open it"),
-                ("← / →", "Choose an answer to a question"),
-                ("/  or  Ctrl+f", "Find in the conversation, or in the list"),
-                ("n / N", "Next / previous match"),
+                ("h  or  Ctrl+k", &words.go_to),
+                ("H", &copy::shared().list.all),
+                ("↑ / ↓ / Enter", &words.choose),
+                ("← / →", &words.choose_answer),
+                ("/  or  Ctrl+f", &words.find),
+                ("n / N", &words.next_match),
             ],
         ));
         let right_col = gtk4::Box::builder()
@@ -506,26 +508,27 @@ impl ModalOverlayWidgets {
             .spacing(12)
             .build();
         right_col.append(&shortcut_section(
-            "This conversation",
+            &words.this_conversation,
             &[
-                ("y / Y", "Copy the selection, or all of it"),
-                ("#", "Copy its number"),
-                ("v", "Save it to the Obsidian vault"),
-                ("Ctrl+e", "Export it"),
-                ("s", "Read aloud, or stop reading"),
-                ("I / D", "Info / drop caps"),
-                ("q / Ctrl+w / Ctrl+q", "Close the window"),
+                ("y / Y", &words.copy),
+                ("#", &words.copy_number),
+                ("v", &words.save_to_vault),
+                ("Ctrl+e", &words.export),
+                ("s", &words.read_aloud),
+                ("I", &words.info),
+                ("D", &words.drop_caps),
+                ("q / Ctrl+w / Ctrl+q", &words.close_window),
             ],
         ));
         right_col.append(&shortcut_section(
-            "Composer",
+            &words.composer,
             &[
-                ("i  or  c", "Write"),
-                ("1 / 2", "Answer yes / no, Alt+1 / Alt+2 while you write"),
-                ("Enter", "Send, or queue a follow-up"),
-                ("Shift+Enter", "New line"),
-                ("Ctrl+Shift+Enter", "Nudge: interrupt and redirect"),
-                ("Ctrl+g", "Write in $EDITOR"),
+                ("i  or  c", &words.write),
+                ("1 / 2, Alt+1 / Alt+2", &words.answer),
+                ("Enter", &words.send),
+                ("Shift+Enter", &words.new_line),
+                ("Ctrl+Shift+Enter", &words.nudge),
+                ("Ctrl+g", &words.editor),
             ],
         ));
 
