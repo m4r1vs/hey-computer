@@ -6033,6 +6033,7 @@ mod tests {
                                         at_ms: 100,
                                         from: "user".to_string(),
                                         text: "Also check stderr".to_string(),
+                                        turn_id: None,
                                     }],
                                 }
                             }
@@ -6150,6 +6151,7 @@ mod tests {
                                     at_ms: 200,
                                     from: "thread:#7".to_string(),
                                     text: "Done with Journal".to_string(),
+                                    turn_id: None,
                                 }],
                             },
                             Request::ThreadCancel {

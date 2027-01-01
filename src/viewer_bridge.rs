@@ -1296,10 +1296,14 @@ async fn handle_load_history(
         };
         let mut feed = match t.request(&req).await? {
             Reply::HistoryFeed {
-                items,
+                mut items,
                 active_threads,
+                older_unseen,
                 ..
-            } => build_history_feed(items, active_threads, &trimmed),
+            } => {
+                items.extend(older_unseen);
+                build_history_feed(items, active_threads, &trimmed)
+            }
             Reply::Error { message } => bail!("{message}"),
             other => bail!("unexpected remote history feed reply: {other:?}"),
         };
@@ -1329,7 +1333,10 @@ async fn handle_load_history(
                 project: None,
             };
             let mut feed = match store::history_feed(dir, &opts) {
-                Ok(raw) => build_history_feed(raw.items, raw.active_threads, trimmed),
+                Ok(mut raw) => {
+                    raw.items.append(&mut raw.older_unseen);
+                    build_history_feed(raw.items, raw.active_threads, trimmed)
+                }
                 Err(err) => {
                     tracing::warn!("history feed query failed: {err:#}");
                     ViewerHistoryFeed::default()
@@ -1384,6 +1391,7 @@ fn build_history_feed(
     ViewerHistoryFeed {
         active_threads,
         items,
+        problem: None,
     }
 }
 
@@ -4687,6 +4695,7 @@ mod tests {
                         at_ms: 2,
                         from: "user".to_string(),
                         text: "And back".to_string(),
+                        turn_id: None,
                     },
                 },
                 Reply::QuestionCleared {

@@ -137,7 +137,10 @@ impl std::fmt::Debug for Base64Data {
 }
 
 /// Version advertised in [`WsServerFrame::Hello`].
-pub const WS_PROTOCOL_VERSION: u32 = 2;
+pub const WS_PROTOCOL_VERSION: u32 = 3;
+/// The first version whose server knows [`Request::TurnSeen`], and that says which request it could
+/// not read. An older one answers both with an error without a request id.
+pub const WS_TURN_SEEN_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -375,6 +378,10 @@ pub struct InboxMessage {
     /// Sender label (e.g. `"user"` or `"thread:#42"`).
     pub from: String,
     pub text: String,
+    /// The turn that the message gets when it is asked. `cancel` with it takes the message back,
+    /// from any device. Missing for what another thread sent, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
 }
 
 /// Live execution state of an active or queued user thread.
@@ -1619,8 +1626,13 @@ pub enum Reply {
     },
     HistoryFeed {
         now_ms: i64,
+        /// The newest `limit` conversations.
         items: Vec<crate::store::HistoryItem>,
         active_threads: Vec<crate::store::HistoryActiveThread>,
+        /// Older conversations than `items` with an answer that nobody has opened, the newest
+        /// first. At most 20, and none for a search or with `no_threads`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        older_unseen: Vec<crate::store::HistoryItem>,
     },
     Turn {
         turn: Option<Box<crate::store::TurnRecord>>,
@@ -3995,6 +4007,7 @@ mod tests {
             at_ms: 1_700_000_000_200,
             from: "thread:#42".to_string(),
             text: "Tests finished".to_string(),
+            turn_id: None,
         };
         let sample_active = ActiveThreadSummary {
             conversation_id: 7,
@@ -4576,7 +4589,7 @@ mod tests {
 
     #[test]
     fn node_types_and_v2_frames_round_trip() {
-        assert_eq!(WS_PROTOCOL_VERSION, 2);
+        assert_eq!(WS_PROTOCOL_VERSION, 3);
 
         let caps = NodeCapabilities::from_names([
             "gather_context",

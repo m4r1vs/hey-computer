@@ -103,9 +103,11 @@ a `reply` frame on `/v1/ws`.
 
 **Compatibility.** `Request` and nested types with `additionalProperties: false` reject unknown
 fields: an unknown field or `type` is a parse error (`400 invalid request JSON: …`, or an `error`
-frame without `req_id`). The only version on the wire is `protocol_version` in the WebSocket `hello`
-(currently `2`), and `Reply` and frames have no catch-all variant: to survive a newer server, ignore
-unknown properties and treat unknown `type`/`op` values as opaque.
+frame with the `req_id` of the request). A server with a `protocol_version` below `3` leaves the
+`req_id` out of that frame, so nothing tells which request it means: do not end the others for it.
+The only version on the wire is that `protocol_version` in the WebSocket `hello` (currently `3`),
+and `Reply` and frames have no catch-all variant: to survive a newer server, ignore unknown
+properties and treat unknown `type`/`op` values as opaque.
 
 ### Lifecycle of an `ask`
 
@@ -125,7 +127,11 @@ unknown properties and treat unknown `type`/`op` values as opaque.
   It comes once, and before any text: the rest of the stream, to its `answer` or `failed`, repeats
   what the streams of `turn_id` say.
 - `reset {id}`: discard the chunks and widgets streamed so far for that turn.
-- `question`: answer with `answer_question {conversation_id, answer}`; then `question_cleared`.
+- `question`: answer with `answer_question {conversation_id, answer}`; then `question_cleared`. An
+  `ask` with `reply_to` that conversation is its answer too, also with `interrupt: true`: while a
+  question is open nothing can be nudged, so do not offer it.
+- `inbox_queued` and `thread_snapshot.queued_messages`: a message with a `turn_id` waits for its
+  turn, and `cancel {id: turn_id}` takes it back. One from another thread has none.
 - A cancelled turn ends with `failed` reason `cancelled`; a server shutdown with `agent_down`.
 
 **Disconnecting** (closing the NDJSON response or the WebSocket, or `cancel_request`) closes the
@@ -145,17 +151,36 @@ observed` (hidden, restricted or `caller` turns). `history_feed.active_threads` 
 running, queued or `needs_attention` turns; finished results come from `turn_get` or
 `conversation_get`.
 
-**Lists.** `history_feed` answers with `active_threads` (questions, then running, then queued) and
-`items`, one for each conversation that is over, the newest first. Two marks are left out when they
-are false:
+**Lists.** `history_feed` answers with `active_threads` (questions, then running, then queued),
+`items`, the newest `limit` conversations that are over, the newest first, and `older_unseen`, up to
+20 older ones with the mark `unseen`. That one is left out when it is empty, and always for a `query`
+and with `no_threads`. Two marks are left out when they are false:
 
 - `unseen: true`: the conversation has an answer that nobody has opened on any device. Show it after
-  the active ones and before the days. `limit` never leaves such a conversation out. An item is in its
-  place by time, so move it yourself.
+  the active ones and before the days, together with `older_unseen`. An item is in its place by time,
+  so move it yourself. A new answer of a schedule takes the mark from that schedule's earlier runs.
 - `failed: true`: the turn that ended last has failed. It stays in its place by time. Without
   `include_failed` the item is then about the newest turn with an answer, and a conversation that
   has none is missing. With it the item is about the newest turn, whose `status` can also be
   `cancelled`.
+
+The apps of this repository show the same state in the same way. Only what is active has a mark in
+front of the title, so the titles of each group begin below each other:
+
+| State | Mark | Second line |
+| :--- | :--- | :--- |
+| a question is open | `?` in front of the title; the row is filled with the color for what needs somebody | the question, in bold; a yes-or-no question has its two answers below it, as wide as the row |
+| running | a moving shape in front | the newest step |
+| queued | a small gray dot in front | `list.queued` |
+| failed | no shape: a red `!` in front of the second line | `turn.failed`, in the error color |
+| stopped | none | `turn.cancelled` |
+| `unseen` | a dot in the primary color at the end, the title in bold | the beginning of the answer |
+| else | none | the beginning of the answer |
+
+**Composer.** One button, by what is there. While a question is open it is empty: dictate; with text:
+send the text as the answer (`turn.sendAnswer`, in words where there is room). While a turn runs it is
+empty: stop; with text: queue it. Else it is empty: dictate; with text: send. Whenever a turn is open
+and the button does not stop it, stopping is in a second place, such as the menu of the conversation.
 
 **Seen.** Send `turn_seen {id}` (on `POST /v1/rpc` too) with the newest turn that a person has on the
 screen: when a conversation is opened, and when an answer ends in the one that is open while the app
@@ -164,7 +189,8 @@ conversation said before, on all devices; an answer that came later stays unseen
 `turn_get`, `conversation_get` and a notification count for nothing, since nobody may look. Two things
 need no call: a request with `wait: true`, and a person's next message in the conversation. Failed,
 cancelled and suppressed turns are never unseen, nor is what was finished before the server knew this
-call. A server that does not know it answers with an error: leave the mark out then.
+call. A server that does not know it answers with an error: leave the mark out then. On a WebSocket
+send it only to a server with `protocol_version` `3` or newer (see Compatibility).
 
 **Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
 oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id

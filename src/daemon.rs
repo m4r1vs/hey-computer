@@ -2163,6 +2163,7 @@ async fn dispatch_request_inner(
                         now_ms: feed.now_ms,
                         items: feed.items,
                         active_threads: feed.active_threads,
+                        older_unseen: feed.older_unseen,
                     },
                     Ok(Err(e)) => Reply::Error {
                         message: format!("{e:#}"),

@@ -2083,6 +2083,7 @@ mod tests {
                 },
             ],
             items: Vec::new(),
+            problem: None,
         };
         let live = vec![
             ActiveThreadSummary {

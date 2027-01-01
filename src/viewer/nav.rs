@@ -1487,6 +1487,7 @@ mod tests {
     #[test]
     fn what_needs_someone_comes_before_what_nobody_has_seen_and_the_days() {
         let feed = ViewerHistoryFeed {
+            problem: None,
             active_threads: vec![
                 active(9, "needs_attention", Some(QuestionKind::YesNo)),
                 active(8, "running", None),

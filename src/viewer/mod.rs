@@ -7057,6 +7057,7 @@ journal: Journal
                 make_entry(20, 20, "running"),
             ],
             items: Vec::new(),
+            problem: None,
         };
 
         let live = vec![
@@ -7562,6 +7563,7 @@ journal: Journal
                     },
                     Request::HistoryFeed { .. } => Reply::HistoryFeed {
                         now_ms,
+                        older_unseen: Vec::new(),
                         items: vec![HistoryItem {
                             id: 1,
                             conversation_id: 1,

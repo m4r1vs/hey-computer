@@ -201,6 +201,48 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let handback: String
     }
 
+    /// What the desktop apps say where an answer is written to a file.
+    public struct ExportSheet: Decodable, Equatable, Sendable {
+        public let hint: String
+        public let thisAnswer: String
+        public let wholeConversation: String
+        public let markdown: String
+        public let webPage: String
+        public let plainText: String
+    }
+
+    /// The list of keys of the desktop apps. The keys differ, what they do has the same words.
+    public struct Shortcuts: Decodable, Equatable, Sendable {
+        public let hint: String
+        public let scrolling: String
+        public let thisConversation: String
+        public let composer: String
+        public let scroll: String
+        public let halfPage: String
+        public let lineUp: String
+        public let ends: String
+        public let history: String
+        public let goTo: String
+        public let choose: String
+        public let chooseAnswer: String
+        public let find: String
+        public let nextMatch: String
+        public let copy: String
+        public let copyNumber: String
+        public let saveToVault: String
+        public let export: String
+        public let readAloud: String
+        public let info: String
+        public let dropCaps: String
+        public let closeWindow: String
+        public let write: String
+        public let answer: String
+        public let send: String
+        public let newLine: String
+        public let nudge: String
+        public let editor: String
+    }
+
     /// What the app says on a card besides the card's own text.
     public struct Card: Decodable, Equatable, Sendable {
         public let done: String
@@ -236,6 +278,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     public let status: Status
     public let empty: Empty
     public let coding: Coding
+    public let exportSheet: ExportSheet
+    public let shortcuts: Shortcuts
     public let card: Card
 
     public func windowTitle(_ subtitle: String) -> String {
@@ -456,6 +500,44 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         coding: Coding(
             takeover: "Take over from Computer",
             handback: "Hand back to Computer"
+        ),
+        exportSheet: ExportSheet(
+            hint: "Goes to the Downloads folder and replaces no file there.",
+            thisAnswer: "This answer",
+            wholeConversation: "Whole conversation",
+            markdown: "Markdown",
+            webPage: "Web page",
+            plainText: "Plain text"
+        ),
+        shortcuts: Shortcuts(
+            hint: "Single letters work while you do not write. Esc takes one layer after the other away and never stops an answer.",
+            scrolling: "Scrolling",
+            thisConversation: "This conversation",
+            composer: "Composer",
+            scroll: "Scroll down / up",
+            halfPage: "Half a page down / up",
+            lineUp: "One line up",
+            ends: "Go to the start / end",
+            history: "Go back / forward",
+            goTo: "Go to another conversation",
+            choose: "Choose a conversation and open it",
+            chooseAnswer: "Choose an answer to a question",
+            find: "Find in the conversation, or in the list",
+            nextMatch: "Next / previous match",
+            copy: "Copy the selection, or all of it",
+            copyNumber: "Copy its number",
+            saveToVault: "Save it to the Obsidian vault",
+            export: "Export it",
+            readAloud: "Read aloud, or stop reading",
+            info: "Show when and how it was answered",
+            dropCaps: "Large first letters on or off",
+            closeWindow: "Close the window",
+            write: "Write a message",
+            answer: "Answer a question with its first / second choice",
+            send: "Send, or queue a follow-up",
+            newLine: "New line",
+            nudge: "Nudge: interrupt and redirect",
+            editor: "Write in your text editor"
         ),
         card: Card(
             done: "Done",
