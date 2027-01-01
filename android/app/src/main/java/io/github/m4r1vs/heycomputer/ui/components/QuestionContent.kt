@@ -3,6 +3,7 @@ package io.github.m4r1vs.heycomputer.ui.components
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.withInfiniteAnimationFrameMillis
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -75,10 +76,10 @@ import kotlinx.coroutines.currentCoroutineContext
  * the keyboard, the question scrolls and the answer stays whole.
  */
 @Composable
-internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -> Unit) {
+internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -> Unit, onStop: () -> Unit) {
     Layout(
         content = {
-            Headline(card)
+            Headline(card, isEnabled, onStop)
             Box(Modifier.arrives(card.actions)) {
                 when (card.question.kind) {
                     QuestionKind.YES_NO -> YesOrNo(card, isEnabled, onAnswer)
@@ -116,7 +117,7 @@ internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, onAnswer: (
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun Headline(card: QuestionCard) {
+private fun Headline(card: QuestionCard, isEnabled: Boolean, onStop: () -> Unit) {
     val type = MaterialTheme.typography
     val ink = MaterialTheme.colorScheme.onNeedsYouContainer
     val question = card.question.question
@@ -140,7 +141,17 @@ private fun Headline(card: QuestionCard) {
             .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 18.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(text = SharedCopy.shared.turn.needsInput, style = type.labelLarge, color = ink)
+        Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+            Text(text = SharedCopy.shared.turn.needsInput, style = type.labelLarge, color = ink)
+            if (isEnabled) {
+                Text(
+                    text = SharedCopy.shared.composer.stop,
+                    style = type.labelLarge,
+                    color = ink,
+                    modifier = Modifier.clickable(role = Role.Button, onClick = onStop),
+                )
+            }
+        }
         Text(
             text = question,
             style = if (isTooLongForHeadline(question)) type.longQuestion else type.question,

@@ -31,18 +31,10 @@ fun buildPickerConversations(
     nowMs: Long = System.currentTimeMillis(),
     zone: ZoneId = ZoneId.systemDefault(),
 ): List<PickerConversation> {
-    val maxItems = limit.coerceAtLeast(0)
-    if (maxItems == 0) return emptyList()
-
     val copy = SharedCopy.shared
     val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate().toString()
-    val seen = HashSet<Long>(maxItems)
-    val result = ArrayList<PickerConversation>(maxItems)
-
-    for (thread in feed.activeThreads) {
-        if (result.size >= maxItems) break
-        if (!seen.add(thread.conversationId)) continue
-        result += PickerConversation(
+    val active = feed.activeThreads.map { thread ->
+        PickerConversation(
             conversationId = thread.conversationId,
             latestTurnId = thread.id,
             title = thread.title.ifBlank {
@@ -59,13 +51,13 @@ fun buildPickerConversations(
         )
     }
 
+    // What is going on is asked for more often, so that a conversation can also be in the older rest of the feed.
+    val over = feed.items.filter { item -> active.none { it.conversationId == item.conversationId } }
     // In the order of the list in the app.
-    for (item in feed.items.sortedBy { !it.unseen }) {
-        if (result.size >= maxItems) break
-        if (!seen.add(item.conversationId)) continue
+    val rest = over.sortedBy { !it.unseen }.map { item ->
         val isFailed = item.status == TurnStatus.FAILED
         val date = Instant.ofEpochMilli(item.createdAtMs).atZone(zone).toLocalDate().toString()
-        result += PickerConversation(
+        PickerConversation(
             conversationId = item.conversationId,
             latestTurnId = item.id,
             title = item.title.ifBlank {
@@ -87,6 +79,6 @@ fun buildPickerConversations(
         )
     }
 
-    return result
+    return (active + rest).take(limit.coerceAtLeast(0))
 }
 

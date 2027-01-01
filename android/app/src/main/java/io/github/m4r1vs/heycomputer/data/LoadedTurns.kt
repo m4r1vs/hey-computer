@@ -1,5 +1,6 @@
 package io.github.m4r1vs.heycomputer.data
 
+import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.TurnRecord
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
@@ -11,8 +12,8 @@ data class LoadedTurns(
     val turns: List<TurnRecord> = emptyList(),
     val hasMore: Boolean = false,
     /**
-     * What ended without an answer: cut short by a nudge, which makes no sense without it, or failed or stopped as
-     * the last one. The server leaves these out of a conversation.
+     * What ended here without an answer: stopped, failed or cut short by a nudge, which makes no sense without it. The
+     * server does not keep what such a turn had written.
      */
     val interrupted: List<TurnRecord> = emptyList(),
 ) {
@@ -28,23 +29,19 @@ data class LoadedTurns(
         val record = TurnRecord(
             id = id,
             lane = Lane.THREAD,
-            status = TurnStatus.CANCELLED,
+            status = if (turn.failReason in setOf(null, FailReason.CANCELLED)) TurnStatus.CANCELLED else TurnStatus.FAILED,
             // The first turn of a conversation gives it its number.
             conversationId = turn.conversationId ?: id,
             createdAtMs = turn.startedAtMs,
-            request = turn.promptText,
+            // That of a card is only the name of what was pressed.
+            request = if (turn.startedBy == null) turn.promptText else "",
             answer = turn.streamedMarkdown,
             widgets = turn.widgets,
             statusNotes = turn.statusNotes,
+            failReason = turn.failReason?.name,
+            errorMessage = turn.errorMessage,
         )
         return copy(interrupted = interrupted.filterNot { it.id == id } + record)
-    }
-
-    /** [record] as the server has it, if it ended without an answer. */
-    fun withUnanswered(record: TurnRecord): LoadedTurns = when (record.status) {
-        TurnStatus.FAILED, TurnStatus.CANCELLED ->
-            copy(interrupted = interrupted.filterNot { it.id == record.id } + record)
-        else -> this
     }
 
     fun withoutInterrupted(turnId: Long): LoadedTurns =

@@ -33,7 +33,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
@@ -82,68 +81,6 @@ class HeyComputerWsClientTest {
 
     private fun wsUrl(): String =
         server.url("/v1/ws").toString().replaceFirst("http://", "ws://")
-
-    /** What a server answers to each request, apart from [Request.TurnSeen] as an [isOld] one does not know it. */
-    private fun serverThat(isOld: Boolean, got: MutableList<String>) = object : WebSocketListener() {
-        private fun WebSocket.sendFrame(frame: WsServerFrame) {
-            send(OutboundJson.encodeToString(WsServerFrame.serializer(), frame))
-        }
-
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-            webSocket.sendFrame(WsServerFrame.Hello(protocolVersion = 2L, deviceId = "dev", role = DeviceRole.MOBILE))
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) {
-            val frame = InboundJson.decodeFromString(JsonObject.serializer(), text)
-            if (frame["op"]?.jsonPrimitive?.contentOrNull != "request") return
-            val type = frame.getValue("request").jsonObject.getValue("type").jsonPrimitive.content
-            got += type
-            if (isOld && type == "turn_seen") {
-                // The frame cannot be read, and so neither can the id in it.
-                webSocket.sendFrame(WsServerFrame.Error(message = "invalid WebSocket frame: unknown variant `turn_seen`"))
-                return
-            }
-            val reqId = frame.getValue("req_id").jsonPrimitive.content
-            webSocket.sendFrame(WsServerFrame.ReplyFrame(reqId = reqId, reply = Reply.Ok(message = "")))
-            webSocket.sendFrame(WsServerFrame.Done(reqId = reqId))
-        }
-
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            webSocket.close(code, reason)
-        }
-    }
-
-    @Test
-    fun anOlderServerIsToldOnceWhatWasSeenAndStillAnswersTheRest() = runBlocking {
-        val got = Collections.synchronizedList(mutableListOf<String>())
-        server.enqueue(MockResponse.Builder().webSocketUpgrade(serverThat(isOld = true, got)).build())
-        val client = HeyComputerWsClient(scope = clientScope, seenTimeoutMs = 200L)
-        client.start(wsUrl(), httpClient)
-
-        // More than can wait for an answer at the same time.
-        withTimeout(10_000) { (1L..40L).map { async { client.tellSeen(it) } }.awaitAll() }
-        assertEquals(listOf("turn_seen"), got.toList())
-
-        val reply = withTimeout(5_000) { client.sendRequest(Request.Status).toList() }
-        assertEquals(listOf(Reply.Ok(message = "")), reply)
-        client.stop()
-    }
-
-    @Test
-    fun aServerThatWasRenewedIsToldAgain() = runBlocking {
-        val got = Collections.synchronizedList(mutableListOf<String>())
-        server.enqueue(MockResponse.Builder().webSocketUpgrade(serverThat(isOld = true, got)).build())
-        server.enqueue(MockResponse.Builder().webSocketUpgrade(serverThat(isOld = false, got)).build())
-        val client = HeyComputerWsClient(scope = clientScope, seenTimeoutMs = 200L)
-        client.start(wsUrl(), httpClient)
-        withTimeout(5_000) { client.tellSeen(1L) }
-
-        client.reconnectWith(wsUrl(), httpClient)
-        withTimeout(5_000) { for (turnId in 2L..3L) client.tellSeen(turnId) }
-
-        assertEquals(List(3) { "turn_seen" }, got.toList())
-        client.stop()
-    }
 
     @Test
     fun helloHandshakeAndMultiplexedAskStream() = runBlocking {

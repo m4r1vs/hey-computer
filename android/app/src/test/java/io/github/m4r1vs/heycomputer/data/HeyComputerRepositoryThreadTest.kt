@@ -15,6 +15,7 @@ import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.InboundJson
+import io.github.m4r1vs.heycomputer.wire.InboxMessage
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.OutboundJson
@@ -367,6 +368,21 @@ class HeyComputerRepositoryThreadTest {
         assertEquals("true", sent.getValue("stream").jsonPrimitive.content)
         assertEquals(asks.poll(5, TimeUnit.SECONDS), left.poll(5, TimeUnit.SECONDS))
         assertNull(repository.activeTurn.value)
+    }
+
+    /** Two devices show the same: what one of them queues or removes comes to both on the stream. */
+    @Test
+    fun whatWaitsIsWhatTheStreamSays() = runBlocking {
+        fun message(turnId: Long) = InboxMessage(atMs = 0L, from = "user", text = "And back?", turnId = turnId)
+        stream = listOf(
+            Reply.ThreadSnapshot(5L, 9L, ThreadRunState.RUNNING, "Hi", "", queuedMessages = listOf(message(10L), message(11L))),
+            Reply.InboxQueued(5L, message(12L)),
+            Reply.InboxRemoved(5L, turnId = 10L),
+        )
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        repository.attachToConversation(5L)
+        assertEquals(listOf(11L, 12L), repository.ended().waiting.map { it.turnId })
     }
 
     @Test

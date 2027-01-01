@@ -358,7 +358,6 @@ private fun ConversationRow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusLine(conversation, words, isOpen, Modifier.weight(1f).then(glide))
-                    QueuedTurns(conversation)
                     if (conversation.isUnseen) UnseenDot()
                 }
             }
@@ -379,19 +378,6 @@ private fun ListedConversation.spokenState(): String? = when (phase) {
     // The line says so.
     ConversationPhase.WAITS -> null
     ConversationPhase.DONE -> if (isUnseen) SharedCopy.shared.list.unseen else null
-}
-
-/** The turns that are still to come after this one. */
-@Composable
-private fun QueuedTurns(conversation: ListedConversation) {
-    if (conversation.waitingTurns == 0) return
-    val spoken = SharedCopy.shared.list.moreQueued.replace("{n}", conversation.waitingTurns.toString())
-    Text(
-        text = "+${conversation.waitingTurns}",
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.semantics { contentDescription = spoken },
-    )
 }
 
 /** How long it has been going on, or when it was. */

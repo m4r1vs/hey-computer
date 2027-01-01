@@ -89,21 +89,6 @@ class LoadedTurnsTest {
     }
 
     @Test
-    fun theLastTurnIsShownAlsoIfItFailed() {
-        val failed = loaded(7L..7L, hasMore = false).turns.single().copy(status = TurnStatus.FAILED)
-        val shown = loaded(1L..6L, hasMore = false).withUnanswered(failed)
-        assertEquals((1L..7L).toList(), shown.shown.map { it.id })
-        assertEquals("loaded again", shown, shown.withNewest(loaded(1L..6L, hasMore = false)).withUnanswered(failed))
-        assertEquals("nothing else in it", listOf(failed), LoadedTurns().withUnanswered(failed).shown)
-    }
-
-    @Test
-    fun whatStillRunsIsNoTurnWithoutAnAnswer() {
-        val running = loaded(7L..7L, hasMore = false).turns.single().copy(status = TurnStatus.RUNNING)
-        assertEquals(LoadedTurns(), LoadedTurns().withUnanswered(running))
-    }
-
-    @Test
     fun aTurnThatGoesOnAfterAllIsNotInterrupted() {
         val before = loaded(1L..6L, hasMore = false)
         assertEquals(before, before.withInterrupted(cutShort).withoutInterrupted(7L))

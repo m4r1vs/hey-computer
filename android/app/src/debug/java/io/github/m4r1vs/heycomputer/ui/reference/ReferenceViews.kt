@@ -24,6 +24,7 @@ import io.github.m4r1vs.heycomputer.wire.DeviceRole
 import io.github.m4r1vs.heycomputer.wire.FailReason
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
+import io.github.m4r1vs.heycomputer.wire.InboxMessage
 import io.github.m4r1vs.heycomputer.wire.InputSource
 import io.github.m4r1vs.heycomputer.wire.Lane
 import io.github.m4r1vs.heycomputer.wire.NodePresentation
@@ -96,7 +97,7 @@ internal class ReferenceBackend(
     connection: WsConnectionState = WsConnectionState.Connected("reference", DeviceRole.MOBILE),
     live: ActiveTurnSnapshot? = null,
     private val turns: List<TurnRecord> = ANSWERED,
-    active: List<HistoryActiveThread> = ACTIVE,
+    private val active: List<HistoryActiveThread> = ACTIVE,
     private val history: List<HistoryItem> = HISTORY,
     private val feed: Loading = Loading.DONE,
     private val thread: Loading = Loading.DONE,
@@ -112,7 +113,6 @@ internal class ReferenceBackend(
             null
         },
     )
-    private var active = active
     private var feedsFetched = 0
     private val question = script?.let { QuestionScript(activeTurn, MainScope(), it).apply { start(RUNNING) } }
 
@@ -121,19 +121,19 @@ internal class ReferenceBackend(
 
     override suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> {
         delay(300)
-        val id = (active.maxOfOrNull { it.id } ?: 400L) + 1
-        active = active + activeThread(id, TurnStatus.QUEUED, text, elapsedSecs = 0L).copy(conversationId = THREAD)
+        val id = 400L + text.length
+        activeTurn.update { it?.copy(waiting = it.waiting + waiting(id, text)) }
         return Result.success(id)
     }
 
     override suspend fun removeQueued(turnId: Long): Result<Boolean> {
-        active = active.filter { it.id != turnId }
+        activeTurn.update { turn -> turn?.copy(waiting = turn.waiting.filter { it.turnId != turnId }) }
         return Result.success(true)
     }
 
     override fun cachedConversation(conversationId: Long): LoadedTurns? =
         if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
-            LoadedTurns(turns.filter { it.status == TurnStatus.COMPLETED }, hasMore = false)
+            LoadedTurns(turns, hasMore = false)
         } else {
             null
         }
@@ -153,13 +153,8 @@ internal class ReferenceBackend(
     override suspend fun fetchConversation(conversationId: Long, before: Long?, limit: Long): Result<LoadedTurns> {
         if (thread == Loading.NEVER || before != null && thread == Loading.OLDER_NEVER) awaitCancellation()
         if (thread == Loading.FAILS || before != null) return failure()
-        return Result.success(
-            LoadedTurns(
-                // As the server does it.
-                turns.filter { it.status == TurnStatus.COMPLETED },
-                hasMore = thread == Loading.OLDER_NEVER || thread == Loading.OLDER_FAILS,
-            ),
-        )
+        val hasMore = thread == Loading.OLDER_NEVER || thread == Loading.OLDER_FAILS
+        return Result.success(LoadedTurns(turns, hasMore))
     }
 
     override suspend fun fetchTurn(turnId: Long): Result<TurnRecord?> =
@@ -289,6 +284,8 @@ private val NOTES = listOf(
     StatusNote(1L, StatusNoteKind.NARRATION, "The first meeting is at 10:00, so 09:45 is the latest arrival."),
     StatusNote(2L, StatusNoteKind.QUESTION, "Is the usual station fine?", answer = "yes"),
 )
+
+private fun waiting(turnId: Long, text: String) = InboxMessage(atMs = 0L, from = "user", text = text, turnId = turnId)
 
 private fun turn(
     id: Long,
@@ -589,12 +586,14 @@ internal fun mainViews(): Map<String, MainReference> {
         "thread-running" to live(RUNNING),
         "thread-waiting" to thread(
             ReferenceBackend(
-                live = RUNNING,
+                live = RUNNING.copy(
+                    waiting = listOf(
+                        waiting(401L, "And put the way home into the calendar"),
+                        waiting(402L, "Does the garage take the cargo bike too?"),
+                    ),
+                ),
                 turns = ANSWERED.take(1),
-                active = listOf(
-                    activeThread(401L, TurnStatus.QUEUED, "And put the way home into the calendar", elapsedSecs = 9L),
-                    activeThread(402L, TurnStatus.QUEUED, "Does the garage take the cargo bike too?", elapsedSecs = 4L),
-                ).map { it.copy(conversationId = THREAD) },
+                active = emptyList(),
             ),
         ),
         "thread-running-offline" to thread(
