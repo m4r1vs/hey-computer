@@ -237,7 +237,7 @@ private fun Modifier.fadeAtEdges(list: TransformingLazyColumnState): Modifier = 
     drawContent()
     val fade = EDGE_FADE.toPx()
     fun edge(at: Float, inwards: Float) = Brush.verticalGradient(
-        0.6f to Color.Transparent,
+        0.74f to Color.Transparent,
         1f to Color.Black,
         startY = at,
         endY = at + inwards,
@@ -247,7 +247,7 @@ private fun Modifier.fadeAtEdges(list: TransformingLazyColumnState): Modifier = 
 }
 
 /** From here on a line of text is wider than the round screen. */
-private val EDGE_FADE = 36.dp
+private val EDGE_FADE = 38.dp
 
 @Composable
 internal fun ListeningScreen(

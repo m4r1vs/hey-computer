@@ -183,7 +183,8 @@ fun AssistantOverlayRoot(
     val mascot = remember(sessionEpoch) { MascotState(scope) }
     val perchSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     val perch = remember(sessionEpoch) { MascotPerch(scope, perchSpec) }
-    val wave = remember(sessionEpoch) { BarWave(mascot) }
+    // It dives for what was said to the drop too, and the bar is not there yet then.
+    val wave = remember(sessionEpoch) { BarWave(mascot).apply { start(state.waveState(isWriting = false)) } }
     var isWriting by remember(sessionEpoch) { mutableStateOf(false) }
     val current by rememberUpdatedState(state)
     LaunchedEffect(mascot) {

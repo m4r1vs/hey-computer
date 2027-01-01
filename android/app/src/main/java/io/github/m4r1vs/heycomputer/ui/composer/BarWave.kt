@@ -89,6 +89,10 @@ internal class BarWave(val mascot: MascotState) {
         news.trySend(Unit)
     }
 
+    fun start(state: WaveBar.State) {
+        if (!isKnown) become(state)
+    }
+
     fun step() {
         bar.step()
         news.trySend(Unit)
@@ -122,6 +126,7 @@ internal class BarWave(val mascot: MascotState) {
     }
 
     private var nods = 0
+    private val toCaret = { caret }
 
     private fun follow() {
         isSeated = bar.phase == WaveBar.Phase.SEAT
@@ -129,7 +134,7 @@ internal class BarWave(val mascot: MascotState) {
         mascot.mood = mood?.takeIf { isSeated } ?: bar.mood
         val look = bar.gaze
         val isWriting = look == WaveBar.Attention.CARET
-        mascot.attention = if (isWriting && caret != null) ({ caret }) else null
+        mascot.attention = toCaret.takeIf { isWriting && caret != null }
         mascot.heading = if (look == WaveBar.Attention.YOU) null else Offset(look.x, look.y)
         mascot.looksAround = isSeated && mascot.mood == Mood.CALM && mascot.heading == null
         if (bar.nods != nods) mascot.react(Reactions.Nod)
@@ -200,6 +205,8 @@ internal fun composerState(turn: WaveBar.State?, isListening: Boolean, text: Str
 internal fun Waves(wave: BarWave, state: WaveBar.State, step: Any?, haptics: HapticsPlayer) {
     val player by rememberUpdatedState(haptics)
     val isThinking = state == WaveBar.State.THINKING
+    // Before the first picture, and not after it as an effect.
+    remember(wave) { wave.start(state) }
     LaunchedEffect(wave) { wave.run() }
     LaunchedEffect(wave, state) {
         wave.onBeat = { if (isThinking) player.play(HapticCue.THINKING_BEAT) }

@@ -72,6 +72,7 @@ import io.github.m4r1vs.heycomputer.wear.ui.theme.onNeedsYou
 import kotlin.random.Random
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Pure `androidx.graphics.shapes` silhouettes normalized to `[0, 1]` matching the Material 3
@@ -201,9 +202,12 @@ internal fun WearComputerEyes(
     var idleGaze by remember { mutableStateOf(Offset(0f, 0.25f)) }
     LaunchedEffect(look == null) {
         if (look != null) return@LaunchedEffect
-        while (true) {
-            delay(Random.nextLong(2_000, 4_200))
-            idleGaze = IDLE_GAZES[Random.nextInt(IDLE_GAZES.size)]
+        // Then it stands still but for a blink, as on the phone: each glance is a second of pictures.
+        withTimeoutOrNull(FaceLook.shared.life.restAfterMs) {
+            while (true) {
+                delay(Random.nextLong(2_000, 4_200))
+                idleGaze = IDLE_GAZES[Random.nextInt(IDLE_GAZES.size)]
+            }
         }
     }
     val effectiveLook = look ?: idleGaze
