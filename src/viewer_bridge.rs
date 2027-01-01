@@ -34,8 +34,11 @@
 //!   of the ask, which is the same one if the ask was taken at once. `as` is
 //!   `answer` or `absorbed`, and a host reads another word as `absorbed`. The
 //!   answer comes on the streams of the turn `takenBy` only: a host that has
-//!   none has to attach. A daemon that is older than `Reply::Progress::taken`
-//!   says nothing of it, and the stream then goes on with that turn's text.
+//!   none has to attach.
+//! - `stream_inbox_queued` has a `message` that waits behind the running turn,
+//!   with the `turn_id` it gets when it is asked. It is gone with
+//!   `{"type":"stream_inbox_removed","conversationId":57,"turnId":61}`, whoever
+//!   took it back, or when the next turn begins.
 //! - `"connectionLost": true` on the last event of a stream says that the
 //!   stream broke off before the daemon said how the turn ended. The turn may
 //!   go on, and a host has to attach or load it again to know:
@@ -1363,6 +1366,15 @@ async fn run_ask_stream_with_attachments(
                     message,
                 });
             }
+            Ok(Reply::InboxRemoved {
+                conversation_id,
+                turn_id,
+            }) => {
+                on_event(StreamUiEvent::InboxRemoved {
+                    conversation_id,
+                    turn_id,
+                });
+            }
             Ok(Reply::Chunk { id, text }) => {
                 if text.is_empty() {
                     continue;
@@ -1737,6 +1749,19 @@ fn make_stream_event_sink(
                         "type": "stream_inbox_queued",
                         "conversationId": conversation_id,
                         "message": message,
+                    }),
+                );
+            }
+            StreamUiEvent::InboxRemoved {
+                conversation_id,
+                turn_id,
+            } => {
+                emit(
+                    "stream_inbox_removed",
+                    json!({
+                        "type": "stream_inbox_removed",
+                        "conversationId": conversation_id,
+                        "turnId": turn_id,
                     }),
                 );
             }
@@ -3588,8 +3613,12 @@ mod tests {
                         at_ms: 2,
                         from: "user".to_string(),
                         text: "And back".to_string(),
-                        turn_id: None,
+                        turn_id: Some(42),
                     },
+                },
+                Reply::InboxRemoved {
+                    conversation_id: 41,
+                    turn_id: 42,
                 },
                 Reply::QuestionCleared {
                     id: 41,
@@ -3612,6 +3641,7 @@ mod tests {
                 "stream_status_note",
                 "stream_question",
                 "stream_inbox_queued",
+                "stream_inbox_removed",
                 "stream_question_cleared",
                 "stream_chunk",
                 "stream_reset",

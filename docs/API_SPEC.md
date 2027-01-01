@@ -114,7 +114,7 @@ properties and treat unknown `type`/`op` values as opaque.
 | :--- | :--- |
 | neither `wait` nor `stream` | `accepted {id}`; the answer is delivered by presentation (see Delivery) |
 | `wait: true` | `accepted`, then `answer` or `failed` |
-| `stream: true` (wins over `wait`) | `accepted`, any of `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued`, `reset`, then `answer` or `failed` |
+| `stream: true` (wins over `wait`) | `accepted`, any of `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued`, `inbox_removed`, `reset`, then `answer` or `failed` |
 
 - Refused before it starts: one `error`, no `accepted` (e.g. JSON-encoded `text` over 256 KiB,
   `new` with `reply_to`, `caller` without `wait`/`stream`, unknown profile, bad attachment).
@@ -131,6 +131,8 @@ properties and treat unknown `type`/`op` values as opaque.
   question is open nothing can be nudged, so do not offer it.
 - `inbox_queued` and `thread_snapshot.queued_messages`: a message with a `turn_id` waits for its
   turn, and `cancel {id: turn_id}` takes it back. One from another thread has none.
+- `inbox_removed {turn_id}`: that message does not wait any more, because somebody took it back or the
+  running turn took it in. Every stream of the conversation gets it.
 - A cancelled turn ends with `failed` reason `cancelled`; a server shutdown with `agent_down`.
 
 **Disconnecting** (closing the NDJSON response or the WebSocket, or `cancel_request`) closes the

@@ -1085,6 +1085,15 @@ impl LiveTurnBuffer {
         }
         self.broadcast_stream(make);
     }
+
+    /// The message of turn `turn_id` does not wait any more.
+    fn remove_waiting(&mut self, conversation_id: u64, turn_id: u64) {
+        self.queued_messages.retain(|m| m.turn_id != Some(turn_id));
+        self.broadcast_all_streams(|_| Reply::InboxRemoved {
+            conversation_id,
+            turn_id,
+        });
+    }
 }
 
 /// Tells the stream of a follow-up that a running turn took it in. Has to be
@@ -5811,9 +5820,6 @@ impl Conductor {
                     }
                 }
                 thread.inbox = kept;
-                // Who attaches later must not see a message that was taken back.
-                // A message in the snapshot has no id: one of two that say the
-                // same is as good as the other.
                 for snapshot in [
                     thread.running.as_ref().map(|r| &r.handles.snapshot),
                     thread.suspended.as_ref().map(|s| &s.snapshot),
@@ -5821,16 +5827,9 @@ impl Conductor {
                 .into_iter()
                 .flatten()
                 {
-                    let Ok(mut snap) = snapshot.lock() else {
-                        continue;
-                    };
-                    for (ask, _) in &evicted {
-                        let waited = snap
-                            .queued_messages
-                            .iter()
-                            .rposition(|m| m.from == "user" && m.text == ask.text);
-                        if let Some(at) = waited {
-                            snap.queued_messages.remove(at);
+                    if let Ok(mut snap) = snapshot.lock() {
+                        for (ask, _) in &evicted {
+                            snap.remove_waiting(cid, ask.id);
                         }
                     }
                 }
@@ -9187,7 +9186,7 @@ impl Conductor {
                         if let Some(running) = &thread.running
                             && let Ok(mut snap) = running.handles.snapshot.lock()
                         {
-                            snap.queued_messages.clear();
+                            snap.remove_waiting(conv_id, follow.id);
                             match follow.sink {
                                 Sink::Stream { tx, .. } => {
                                     send_taken(

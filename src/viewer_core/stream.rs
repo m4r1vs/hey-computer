@@ -101,6 +101,10 @@ pub enum StreamUiEvent {
         conversation_id: u64,
         message: InboxMessage,
     },
+    InboxRemoved {
+        conversation_id: u64,
+        turn_id: u64,
+    },
     Chunk {
         id: u64,
         delta: String,
@@ -402,6 +406,15 @@ async fn drive_stream_loop(
                 on_event(StreamUiEvent::InboxQueued {
                     conversation_id,
                     message,
+                });
+            }
+            Ok(Reply::InboxRemoved {
+                conversation_id,
+                turn_id,
+            }) => {
+                on_event(StreamUiEvent::InboxRemoved {
+                    conversation_id,
+                    turn_id,
                 });
             }
             Ok(Reply::Chunk { id, text }) => {

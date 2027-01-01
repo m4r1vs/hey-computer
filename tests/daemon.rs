@@ -7419,8 +7419,16 @@ async fn a_waiting_follow_up_is_taken_back_alone() {
             .await
             .unwrap();
     wait_for_follow_ups_behind(&h, thread, 2).await;
+    let (_, mut phone) = ipc::attach_request(&h.socket, thread).await.unwrap();
+    let (_, mut laptop) = ipc::attach_request(&h.socket, thread).await.unwrap();
 
     h.cancel_turn(first).await;
+    for stream in [&mut phone, &mut laptop] {
+        match stream.next(Some(Duration::from_secs(10))).await.unwrap() {
+            Reply::InboxRemoved { turn_id, .. } => assert_eq!(turn_id, first),
+            other => panic!("expected InboxRemoved, got {other:?}"),
+        }
+    }
     let reply = first_client
         .next(Some(Duration::from_secs(10)))
         .await
@@ -7447,6 +7455,21 @@ async fn a_waiting_follow_up_is_taken_back_alone() {
         .unwrap();
     assert_eq!(answer(&reply), "Hello from the mock.");
     assert_eq!(h.log_count("ORDINARY one"), 0);
+
+    // No trace of it in the conversation: it was never asked.
+    let get = Request::ConversationGet {
+        id: thread,
+        include_later: true,
+        limit: None,
+        before: None,
+    };
+    match ipc::request(&h.socket, &get).await.unwrap() {
+        Reply::Conversation { turns, .. } => {
+            let asked: Vec<_> = turns.iter().map(|t| t.request.as_str()).collect();
+            assert_eq!(asked, ["HELD_BACK", "ORDINARY two"]);
+        }
+        other => panic!("expected Conversation, got {other:?}"),
+    }
     h.stop().await;
 }
 

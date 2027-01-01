@@ -8596,6 +8596,7 @@
             "host_file_written": "#/components/schemas/ReplyHostFileWritten",
             "host_list": "#/components/schemas/ReplyHostList",
             "inbox_queued": "#/components/schemas/ReplyInboxQueued",
+            "inbox_removed": "#/components/schemas/ReplyInboxRemoved",
             "last_answer": "#/components/schemas/ReplyLastAnswer",
             "memory_snapshot": "#/components/schemas/ReplyMemorySnapshot",
             "memory_written": "#/components/schemas/ReplyMemoryWritten",
@@ -8668,6 +8669,9 @@
           },
           {
             "$ref": "#/components/schemas/ReplyInboxQueued"
+          },
+          {
+            "$ref": "#/components/schemas/ReplyInboxRemoved"
           },
           {
             "$ref": "#/components/schemas/ReplyQuestionAnswered"
@@ -9517,6 +9521,31 @@
           "type",
           "conversation_id",
           "message"
+        ],
+        "type": "object"
+      },
+      "ReplyInboxRemoved": {
+        "description": "Streamed notification that the message with this `turn_id` does not wait any more: somebody\ntook it back, or the running turn took it in.",
+        "properties": {
+          "conversation_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turn_id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": {
+            "const": "inbox_removed",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "turn_id"
         ],
         "type": "object"
       },
@@ -10966,7 +10995,7 @@
             "description": "Origin of the request (`cli`, `voice`, or `typed`)."
           },
           "stream": {
-            "description": "Stream incremental `progress`, `chunk`, `widget`, `status_note`,\n`question`, `question_cleared`, `inbox_queued`, and `reset` lines\nbefore the final `answer` / `failed` line (implies `wait = true`).\nFor non-`caller` requests, disconnecting detaches passively and\ntransitions completion to background desktop presentation instead of\ncancelling the turn.",
+            "description": "Stream incremental `progress`, `chunk`, `widget`, `status_note`,\n`question`, `question_cleared`, `inbox_queued`, `inbox_removed` and `reset` lines\nbefore the final `answer` / `failed` line (implies `wait = true`).\nFor non-`caller` requests, disconnecting detaches passively and\ntransitions completion to background desktop presentation instead of\ncancelling the turn.",
             "type": "boolean"
           },
           "suppress_token": {
@@ -14953,7 +14982,7 @@
                 }
               }
             },
-            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `widget_action` produces one `widget_action_result`; if it starts a turn, it produces `accepted` and the lines of an `ask` with `stream: true`, with a `widget_action_result` before the `answer` if the card changed. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`."
+            "description": "Newline-delimited JSON: every line is one `Reply` (the schema below describes one line), in the order the daemon produced them. The body ends when the daemon has finished the request. Most requests produce one line. `ask` with `wait` or `stream` produces `accepted` and ends with `answer` or `failed` (or a single `error` line when the daemon refuses it); with `stream: true`, `progress`, `chunk`, `widget`, `status_note`, `question`, `question_cleared`, `inbox_queued`, `inbox_removed` and `reset` lines come in between. `attach` produces `thread_snapshot`, then live updates, and ends with `answer` or `failed` (a cancelled turn ends with `failed`, reason `cancelled`; a `cancelled` line is only the reply to `cancel` and `thread_cancel`); the body can also end without a terminal line when the thread goes away. `widget_action` produces one `widget_action_result`; if it starts a turn, it produces `accepted` and the lines of an `ask` with `stream: true`, with a `widget_action_result` before the `answer` if the card changed. `read_aloud` produces `speak_started`, then `speak_finished`. Closing the connection early leaves an `ask` with `stream: true` running in the background (unless it sets `caller`; then it is cancelled) and cancels an `ask` with `wait: true` but without `stream`."
           },
           "400": {
             "content": {

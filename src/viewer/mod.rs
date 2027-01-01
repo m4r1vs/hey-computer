@@ -3881,6 +3881,12 @@ impl ViewerController {
                 }
                 self.render_current_view();
             }
+            StreamUiEvent::InboxRemoved { turn_id, .. } => {
+                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
+                    lt.queued_messages.retain(|m| m.turn_id != Some(turn_id));
+                }
+                self.render_current_view();
+            }
             StreamUiEvent::Chunk { id, delta, .. } => {
                 if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
                     if lt.turn_id.is_none() {

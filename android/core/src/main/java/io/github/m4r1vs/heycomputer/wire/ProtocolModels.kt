@@ -714,6 +714,15 @@ sealed interface Reply {
         val message: InboxMessage,
     ) : Reply
 
+    /** The message with [turnId] does not wait any more. */
+    @Serializable
+    data class InboxRemoved(
+        @SerialName("conversation_id")
+        val conversationId: Long,
+        @SerialName("turn_id")
+        val turnId: Long,
+    ) : Reply
+
     @Serializable
     data class Reset(val id: Long) : Reply
 
@@ -872,6 +881,7 @@ object ReplySerializer : KSerializer<Reply> {
             "question" -> InboundJson.decodeFromJsonElement(Reply.Question.serializer(), obj)
             "question_cleared" -> InboundJson.decodeFromJsonElement(Reply.QuestionCleared.serializer(), obj)
             "inbox_queued" -> InboundJson.decodeFromJsonElement(Reply.InboxQueued.serializer(), obj)
+            "inbox_removed" -> InboundJson.decodeFromJsonElement(Reply.InboxRemoved.serializer(), obj)
             "reset" -> InboundJson.decodeFromJsonElement(Reply.Reset.serializer(), obj)
             "answer" -> InboundJson.decodeFromJsonElement(Reply.Answer.serializer(), obj)
             "failed" -> InboundJson.decodeFromJsonElement(Reply.Failed.serializer(), obj)
@@ -901,6 +911,7 @@ object ReplySerializer : KSerializer<Reply> {
             is Reply.Question -> withType("question", OutboundJson.encodeToJsonElement(Reply.Question.serializer(), value).jsonObject)
             is Reply.QuestionCleared -> withType("question_cleared", OutboundJson.encodeToJsonElement(Reply.QuestionCleared.serializer(), value).jsonObject)
             is Reply.InboxQueued -> withType("inbox_queued", OutboundJson.encodeToJsonElement(Reply.InboxQueued.serializer(), value).jsonObject)
+            is Reply.InboxRemoved -> withType("inbox_removed", OutboundJson.encodeToJsonElement(Reply.InboxRemoved.serializer(), value).jsonObject)
             is Reply.Reset -> withType("reset", OutboundJson.encodeToJsonElement(Reply.Reset.serializer(), value).jsonObject)
             is Reply.Answer -> withType("answer", OutboundJson.encodeToJsonElement(Reply.Answer.serializer(), value).jsonObject)
             is Reply.Failed -> withType("failed", OutboundJson.encodeToJsonElement(Reply.Failed.serializer(), value).jsonObject)

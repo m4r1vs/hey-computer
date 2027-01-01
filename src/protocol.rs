@@ -12,7 +12,7 @@
 //!   a waiting client keeps its side open until the answer arrives.
 //! - `{"type":"ask","text":"…","wait":true,"stream":true,"reply_to":7}` →
 //!   `accepted`, zero or more `progress` / `chunk` / `widget` / `status_note` /
-//!   `question` / `question_cleared` / `inbox_queued` / `reset` lines,
+//!   `question` / `question_cleared` / `inbox_queued` / `inbox_removed` / `reset` lines,
 //!   and a terminal `answer` or `failed` line. For interactive (non-`caller`)
 //!   streams, closing the connection before completion detaches passively
 //!   without cancelling the turn and transitions progress/completion to normal
@@ -651,7 +651,7 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "is_zero_u8")]
         thread_hop: u8,
         /// Stream incremental `progress`, `chunk`, `widget`, `status_note`,
-        /// `question`, `question_cleared`, `inbox_queued`, and `reset` lines
+        /// `question`, `question_cleared`, `inbox_queued`, `inbox_removed` and `reset` lines
         /// before the final `answer` / `failed` line (implies `wait = true`).
         /// For non-`caller` requests, disconnecting detaches passively and
         /// transitions completion to background desktop presentation instead of
@@ -1521,6 +1521,12 @@ pub enum Reply {
         conversation_id: u64,
         message: InboxMessage,
     },
+    /// Streamed notification that the message with this `turn_id` does not wait any more: somebody
+    /// took it back, or the running turn took it in.
+    InboxRemoved {
+        conversation_id: u64,
+        turn_id: u64,
+    },
     /// Reply to `ThreadNotify` when `kind == Question` and the user answers.
     QuestionAnswered {
         answer: String,
@@ -1905,6 +1911,7 @@ impl Reply {
             Self::Question { .. } => "Question",
             Self::QuestionCleared { .. } => "QuestionCleared",
             Self::InboxQueued { .. } => "InboxQueued",
+            Self::InboxRemoved { .. } => "InboxRemoved",
             Self::QuestionAnswered { .. } => "QuestionAnswered",
             Self::ThreadNotifyAck { .. } => "ThreadNotifyAck",
             Self::ThreadList { .. } => "ThreadList",
@@ -4120,6 +4127,10 @@ mod tests {
             Reply::InboxQueued {
                 conversation_id: 7,
                 message: sample_inbox.clone(),
+            },
+            Reply::InboxRemoved {
+                conversation_id: 7,
+                turn_id: 15,
             },
             Reply::QuestionAnswered {
                 answer: "Yes".to_string(),
