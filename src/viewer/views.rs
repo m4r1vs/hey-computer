@@ -27,6 +27,8 @@ use super::motion::{self, Spring, lerp};
 use super::palette::WallpaperPalette;
 use super::shape::failed_mark;
 use super::state::ViewerUiState;
+use super::stream::StreamUiEvent;
+use crate::viewer_core::{LiveCompletedTurnInput, build_live_completed_turn};
 
 /* --------------------------------------------------------------------------
 Responsive Centered Reading-Column ClampBin (max-width: 760px)
@@ -221,6 +223,136 @@ pub struct LiveTurnView {
     pub created_at: String,
     /// When the work began, if that is known.
     pub started_ms: Option<i64>,
+}
+
+impl LiveTurnView {
+    /// One that begins now.
+    pub fn begin(prompt: String, hide_prompt: bool) -> Self {
+        let now = store::unix_timestamp_ms();
+        Self {
+            prompt,
+            hide_prompt,
+            profile: "default".to_string(),
+            status: "running".to_string(),
+            progress: Some(copy::shared().turn.thinking.clone()),
+            created_at: store::format_local_timestamp(now),
+            started_ms: Some(now),
+            ..Self::default()
+        }
+    }
+
+    /// Takes in what its stream says, and returns whether that was news. What a
+    /// snapshot and the end mean is for who shows the turn.
+    pub fn take(&mut self, event: &StreamUiEvent) -> bool {
+        match event {
+            StreamUiEvent::Started { id } => self.turn_id = Some(*id),
+            StreamUiEvent::Progress { status, .. } => {
+                // The daemon repeats the step that it is at
+                return self.progress.replace(status.clone()).as_ref() != Some(status);
+            }
+            StreamUiEvent::StatusNote { note, .. } => {
+                if self.status_notes.last() == Some(note) {
+                    return false;
+                }
+                // An answered question is no step
+                if note.kind != StatusNoteKind::Question {
+                    self.progress = Some(note.text.clone());
+                }
+                self.status_notes.push(note.clone());
+            }
+            StreamUiEvent::Question {
+                id,
+                conversation_id,
+                question,
+            } => {
+                self.turn_id = Some(*id);
+                self.conversation_id = Some(*conversation_id);
+                self.ask(Some(question.clone()));
+            }
+            StreamUiEvent::QuestionCleared { .. } => {
+                self.ask(None);
+            }
+            StreamUiEvent::InboxQueued { message, .. } => {
+                self.queued_messages.push(message.clone())
+            }
+            StreamUiEvent::InboxRemoved { turn_id, .. } => self.remove_waiting(*turn_id),
+            StreamUiEvent::Chunk { delta, .. } => self.markdown.push_str(delta),
+            StreamUiEvent::Widget { widgets, .. } => self.widgets.clone_from(widgets),
+            StreamUiEvent::Reset { id } => {
+                self.turn_id = Some(*id);
+                self.markdown.clear();
+                self.widgets.clear();
+            }
+            StreamUiEvent::CardAction(_)
+            | StreamUiEvent::Snapshot { .. }
+            | StreamUiEvent::Done { .. }
+            | StreamUiEvent::Error { .. }
+            | StreamUiEvent::AttachUnavailable { .. } => return false,
+        }
+        true
+    }
+
+    /// The turn that its [`StreamUiEvent::Done`] says it has become.
+    pub fn into_done(
+        self,
+        done: &StreamUiEvent,
+        drop_cap: bool,
+        is_morning_brief: bool,
+    ) -> Option<ViewerTurn> {
+        let StreamUiEvent::Done {
+            id,
+            conversation_id,
+            markdown,
+            html,
+            widgets,
+            denied,
+            profile,
+            project_slug,
+            status_notes,
+            duration_ms,
+            activated_day_plan_dates,
+            ..
+        } = done
+        else {
+            return None;
+        };
+        let (turn, _) = build_live_completed_turn(&LiveCompletedTurnInput {
+            id: *id,
+            conversation_id: *conversation_id,
+            prompt_for_ui: &self.prompt,
+            hide_prompt: self.hide_prompt,
+            markdown,
+            html,
+            segments: None,
+            widgets,
+            denied,
+            profile: profile.as_deref(),
+            project_slug: project_slug.as_deref().or(self.project_slug.as_deref()),
+            status_notes: if status_notes.is_empty() {
+                &self.status_notes
+            } else {
+                status_notes
+            },
+            duration_ms: *duration_ms,
+            created_at: &store::format_local_timestamp(store::unix_timestamp_ms()),
+            drop_cap,
+            is_morning_brief,
+            activated_day_plan_dates,
+        });
+        Some(turn)
+    }
+
+    /// It waits for an answer, or goes on. Returns what it asked before.
+    pub fn ask(&mut self, question: Option<PendingQuestion>) -> Option<PendingQuestion> {
+        let asks = question.is_some();
+        self.status = if asks { "needs_attention" } else { "running" }.to_string();
+        std::mem::replace(&mut self.pending_question, question)
+    }
+
+    pub fn remove_waiting(&mut self, turn: u64) {
+        self.queued_messages
+            .retain(|message| message.turn_id != Some(turn));
+    }
 }
 
 /// Widgets and metadata collected across a rendered view for Find, Footnotes,

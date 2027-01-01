@@ -12,7 +12,6 @@
 //! - **Who speaks gets a spoken answer.** It is read from the stream, so the stream stays until the end.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -38,6 +37,7 @@ use crate::menus::context::{self, Context, Places};
 use crate::menus::daemon::Daemon;
 use crate::menus::settings::Settings;
 use crate::protocol::{AttachmentKind, InputSource, QuestionKind, WidgetActionOutcome};
+use crate::transport::Transport;
 use crate::viewer::cards::CardCallbacks;
 use crate::viewer::composer::{Job, Phase, parse_composer_slash_prefix};
 use crate::viewer::instance::{self, OpenWindow};
@@ -45,7 +45,7 @@ use crate::viewer::markdown_view::MarkdownViewCallbacks;
 use crate::viewer::pictures;
 use crate::viewer::stream::{
     self, AskStreamParams, CardActionReply, CardPictureRequest, CardPictures, CardPress,
-    StreamUiEvent,
+    StartedTurn, StreamUiEvent,
 };
 use crate::viewer::theme::{DesktopTheme, app_roles, build_css};
 use crate::viewer::views::ViewCallbacks;
@@ -1097,24 +1097,38 @@ impl Flow {
             }
         };
         let news = self.news.clone();
-        let state_dir = self.config.state_dir().ok();
         let params = AskStreamParams {
-            socket: PathBuf::new(),
-            state_dir: state_dir.filter(|_| !transport.is_remote()),
-            transport: Some(transport),
-            prompt: text,
             profile,
-            reply_to,
             interrupt,
-            new_conversation: reply_to.is_none(),
-            project: None,
             source,
             attachments,
+            ..self.request(transport, text, reply_to)
         };
         let stream = stream::spawn_ask_stream(params, move |event| {
             let _ = news.send(News::Stream(round, event));
         });
         self.stream.replace(stream);
+    }
+
+    fn request(
+        &self,
+        transport: Transport,
+        prompt: String,
+        reply_to: Option<u64>,
+    ) -> AskStreamParams {
+        let state_dir = self.config.state_dir().ok();
+        AskStreamParams {
+            state_dir: state_dir.filter(|_| !transport.is_remote()),
+            transport,
+            prompt,
+            profile: None,
+            reply_to,
+            interrupt: false,
+            new_conversation: reply_to.is_none(),
+            project: None,
+            source: InputSource::Typed,
+            attachments: Vec::new(),
+        }
     }
 
     async fn wait_for_context(self: &Rc<Self>, round: u64) {
@@ -1150,20 +1164,7 @@ impl Flow {
         });
         let flow = Rc::clone(self);
         self.with_transport(move |transport| {
-            let state_dir = flow.config.state_dir().ok();
-            let params = AskStreamParams {
-                socket: PathBuf::new(),
-                state_dir: state_dir.filter(|_| !transport.is_remote()),
-                transport: Some(transport),
-                prompt: text,
-                profile: None,
-                reply_to: turn,
-                interrupt: false,
-                new_conversation: false,
-                project: None,
-                source: InputSource::Typed,
-                attachments: Vec::new(),
-            };
+            let params = flow.request(transport, text, turn);
             let news = flow.news.clone();
             let stream = stream::spawn_ask_stream(params, move |event| {
                 let _ = news.send(News::Waiting(number, event));
@@ -1228,7 +1229,7 @@ impl Flow {
         }
     }
 
-    fn with_transport(self: &Rc<Self>, then: impl FnOnce(crate::transport::Transport) + 'static) {
+    fn with_transport(self: &Rc<Self>, then: impl FnOnce(Transport) + 'static) {
         let daemon = self.daemon.clone();
         glib::spawn_future_local(async move {
             match gio::spawn_blocking(move || daemon.transport()).await {
@@ -1595,8 +1596,7 @@ impl Flow {
                         flow.answer.put(&result.widgets);
                     }
                     CardActionReply::Started(turn) => {
-                        let id = turn.id;
-                        flow.follow(id, move |tell| turn.follow(None, tell));
+                        flow.follow(turn);
                     }
                 }
                 flow.draw();
@@ -1605,13 +1605,7 @@ impl Flow {
     }
 
     /// The button of a card asked something, and the answer to that is next.
-    fn follow(
-        self: &Rc<Self>,
-        turn: u64,
-        follow: impl FnOnce(
-            Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
-        ) -> Option<tokio::task::AbortHandle>,
-    ) {
+    fn follow(self: &Rc<Self>, turn: StartedTurn) {
         self.leave_turn();
         self.at.set(At::Thinking);
         self.began.set(Instant::now());
@@ -1624,10 +1618,10 @@ impl Flow {
         let (round, news) = (self.round.get(), self.news.clone());
         let _ = self
             .news
-            .send(News::Stream(round, StreamUiEvent::Started { id: turn }));
-        let stream = follow(Arc::new(move |event| {
+            .send(News::Stream(round, StreamUiEvent::Started { id: turn.id }));
+        let stream = stream::follow_started_turn(turn, None, move |event| {
             let _ = news.send(News::Stream(round, event));
-        }));
+        });
         self.stream.replace(stream);
     }
 }

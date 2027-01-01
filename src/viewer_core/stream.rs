@@ -163,8 +163,7 @@ pub fn normalize_ask_profile(raw: Option<&str>) -> Option<String> {
 }
 
 pub struct AskStreamParams {
-    pub socket: PathBuf,
-    pub transport: Option<Transport>,
+    pub transport: Transport,
     pub state_dir: Option<PathBuf>,
     pub prompt: String,
     pub profile: Option<String>,
@@ -202,8 +201,7 @@ pub fn for_daemon(
 }
 
 pub struct AttachStreamParams {
-    pub socket: PathBuf,
-    pub transport: Option<Transport>,
+    pub transport: Transport,
     pub state_dir: Option<PathBuf>,
     pub conversation_id: u64,
 }
@@ -604,10 +602,7 @@ pub fn spawn_ask_stream_with_sink(
     };
 
     let handle = rt.spawn(async move {
-        let effective_transport = params
-            .transport
-            .unwrap_or_else(|| Transport::LocalSocket(params.socket.clone()));
-        let origin = if effective_transport.is_direct_remote() {
+        let origin = if params.transport.is_direct_remote() {
             Some(transport::build_origin_context(
                 &crate::config::Config::load(None).unwrap_or_default(),
                 None,
@@ -645,7 +640,7 @@ pub fn spawn_ask_stream_with_sink(
         };
 
         let started = Instant::now();
-        let (accepted_id, client) = match effective_transport.ask_request(&request).await {
+        let (accepted_id, client) = match params.transport.ask_request(&request).await {
             Ok(pair) => pair,
             Err(err) => {
                 on_event(StreamUiEvent::Error {
@@ -696,11 +691,9 @@ pub fn spawn_attach_stream_with_sink(
     };
 
     let handle = rt.spawn(async move {
-        let effective_transport = params
-            .transport
-            .unwrap_or_else(|| Transport::LocalSocket(params.socket.clone()));
         let started = Instant::now();
-        let (snapshot, client) = match effective_transport
+        let (snapshot, client) = match params
+            .transport
             .attach_request(params.conversation_id)
             .await
         {
@@ -1129,8 +1122,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let _abort = spawn_attach_stream_with_sink(
             AttachStreamParams {
-                socket: missing_sock,
-                transport: None,
+                transport: Transport::LocalSocket(missing_sock),
                 state_dir: None,
                 conversation_id: 99,
             },

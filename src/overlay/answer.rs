@@ -9,8 +9,7 @@ use gtk4::prelude::*;
 use wayland_shell_daemon::theme::{self, SCOPE};
 
 use crate::copy;
-use crate::protocol::{PendingQuestion, StatusNote};
-use crate::store;
+use crate::protocol::PendingQuestion;
 use crate::viewer::icons::{Sign, SignIcon};
 use crate::viewer::loader::ViewerThread;
 use crate::viewer::markdown_view::{CardStateMap, clear_box};
@@ -19,9 +18,10 @@ use crate::viewer::state::{
     collect_unsent_card_changes,
 };
 use crate::viewer::stream::StreamUiEvent;
-use crate::viewer::views::{LiveTurnView, ViewCallbacks, ViewRenderEnv, render_thread_view};
+use crate::viewer::views::{
+    LiveTurnView, ViewCallbacks, ViewRenderEnv, live_turn_to_viewer_turn, render_thread_view,
+};
 use crate::viewer_core::palette::{WallpaperPalette, load_wallpaper_palette};
-use crate::viewer_core::{LiveCompletedTurnInput, build_live_completed_turn};
 
 /// A button below the answer, with its key.
 fn chip(words: &str, key: &str) -> gtk4::Button {
@@ -48,7 +48,6 @@ pub struct Answer {
     pub open: gtk4::Button,
     ui: RefCell<ViewerUiState>,
     live: RefCell<Option<LiveTurnView>>,
-    notes: RefCell<Vec<StatusNote>>,
     pub cards: CardStateMap,
     palette: RefCell<Option<WallpaperPalette>>,
     assets: PathBuf,
@@ -128,7 +127,6 @@ impl Answer {
             open,
             ui: RefCell::new(ui),
             live: RefCell::default(),
-            notes: RefCell::default(),
             cards: CardStateMap::default(),
             palette: RefCell::default(),
             assets: assets.to_path_buf(),
@@ -157,26 +155,20 @@ impl Answer {
         if !goes_on {
             self.within.set(None);
         }
-        self.notes.borrow_mut().clear();
         self.cards.borrow_mut().clear();
         let mut ui = self.ui.borrow_mut();
         ui.thread = nothing();
         ui.turns_runtime.clear();
-        self.live.replace(Some(LiveTurnView {
-            // Above the answer already
-            hide_prompt: true,
-            ..running()
-        }));
+        // What was asked is above the answer already
+        self.live
+            .replace(Some(LiveTurnView::begin(String::new(), true)));
         self.scroll.vadjustment().set_value(0.0);
     }
 
     /// The next question of the same conversation, below what is there.
     pub fn go_on(&self, text: &str) {
-        self.notes.borrow_mut().clear();
-        self.live.replace(Some(LiveTurnView {
-            prompt: text.to_string(),
-            ..running()
-        }));
+        self.live
+            .replace(Some(LiveTurnView::begin(text.to_string(), false)));
     }
 
     pub fn turn(&self) -> Option<u64> {
@@ -225,10 +217,7 @@ impl Answer {
     /// What the running turn does, for a line.
     pub fn step(&self) -> String {
         let live = self.live.borrow();
-        let step = live.as_ref().and_then(|live| {
-            let note = live.status_notes.last().map(|note| note.text.as_str());
-            live.progress.as_deref().or(note)
-        });
+        let step = live.as_ref().and_then(|live| live.progress.as_deref());
         let step = step.map(str::trim).filter(|step| !step.is_empty());
         step.unwrap_or(&copy::shared().turn.thinking).to_string()
     }
@@ -266,154 +255,57 @@ impl Answer {
 
     /// The running turn goes on with an answer to its question.
     pub fn answered(&self) -> Option<PendingQuestion> {
-        let mut live = self.live.borrow_mut();
-        let live = live.as_mut()?;
-        live.status = "running".to_string();
-        live.pending_question.take()
+        self.live.borrow_mut().as_mut()?.ask(None)
     }
 
     /// The answer to it did not arrive.
     pub fn ask_again(&self, question: Option<PendingQuestion>) {
         if let Some(live) = self.live.borrow_mut().as_mut() {
-            live.status = "needs_attention".to_string();
-            live.pending_question = question;
+            live.ask(question);
         }
     }
 
     pub fn remove_waiting(&self, turn: u64) {
         if let Some(live) = self.live.borrow_mut().as_mut() {
-            live.queued_messages
-                .retain(|message| message.turn_id != Some(turn));
+            live.remove_waiting(turn);
         }
     }
 
     /// Takes an event of the running turn in.
     pub fn take(&self, event: &StreamUiEvent) {
-        if let StreamUiEvent::StatusNote { note, .. } = event {
-            self.notes.borrow_mut().push(note.clone());
+        if let Some(live) = self.live.borrow_mut().as_mut() {
+            live.take(event);
         }
-        if let StreamUiEvent::Done { .. } = event {
-            self.finish(event);
-            return;
-        }
-        let mut live = self.live.borrow_mut();
-        let Some(live) = live.as_mut() else { return };
         match event {
-            StreamUiEvent::Started { id } => {
-                live.turn_id = Some(*id);
-                self.turn.set(Some(*id));
-            }
-            StreamUiEvent::Progress { status, .. } => live.progress = Some(status.clone()),
-            StreamUiEvent::StatusNote { note, .. } => live.status_notes.push(note.clone()),
+            StreamUiEvent::Started { id } => self.turn.set(Some(*id)),
             StreamUiEvent::Question {
+                conversation_id, ..
+            }
+            | StreamUiEvent::InboxQueued {
+                conversation_id, ..
+            } => self.within.set(Some(*conversation_id)),
+            StreamUiEvent::CardAction(result) => self.put(&result.widgets),
+            StreamUiEvent::Done {
+                id,
                 conversation_id,
-                question,
                 ..
             } => {
-                live.conversation_id = Some(*conversation_id);
+                self.turn.set(Some(*id));
                 self.within.set(Some(*conversation_id));
-                live.status = "needs_attention".to_string();
-                live.pending_question = Some(question.clone());
+                let live = self.live.take().unwrap_or_default();
+                let turn = live.into_done(event, false, false);
+                self.ui.borrow_mut().thread.turns.extend(turn);
             }
-            StreamUiEvent::QuestionCleared { .. } => {
-                live.status = "running".to_string();
-                live.pending_question = None;
-            }
-            StreamUiEvent::InboxQueued {
-                message,
-                conversation_id,
-            } => {
-                self.within.set(Some(*conversation_id));
-                live.queued_messages.push(message.clone());
-            }
-            StreamUiEvent::InboxRemoved { turn_id, .. } => {
-                live.queued_messages
-                    .retain(|message| message.turn_id != Some(*turn_id));
-            }
-            StreamUiEvent::Chunk { delta, .. } => live.markdown.push_str(delta),
-            StreamUiEvent::Widget { widgets, .. } => live.widgets.clone_from(widgets),
-            StreamUiEvent::Reset { .. } => {
-                live.markdown.clear();
-                live.widgets.clear();
-            }
-            StreamUiEvent::CardAction(result) => self.put(&result.widgets),
-            StreamUiEvent::Snapshot { .. }
-            | StreamUiEvent::Done { .. }
-            | StreamUiEvent::Error { .. }
-            | StreamUiEvent::AttachUnavailable { .. } => {}
+            _ => {}
         }
-    }
-
-    fn finish(&self, event: &StreamUiEvent) {
-        let StreamUiEvent::Done {
-            id,
-            conversation_id,
-            markdown,
-            html,
-            widgets,
-            denied,
-            profile,
-            project_slug,
-            status_notes,
-            duration_ms,
-            activated_day_plan_dates,
-            ..
-        } = event
-        else {
-            return;
-        };
-        let notes = self.notes.borrow();
-        let live = self.live.take().unwrap_or_default();
-        let (turn, _) = build_live_completed_turn(&LiveCompletedTurnInput {
-            id: *id,
-            conversation_id: *conversation_id,
-            prompt_for_ui: &live.prompt,
-            hide_prompt: live.hide_prompt,
-            markdown,
-            html,
-            segments: None,
-            widgets,
-            denied,
-            profile: profile.as_deref(),
-            project_slug: project_slug.as_deref(),
-            status_notes: if status_notes.is_empty() {
-                &notes
-            } else {
-                status_notes
-            },
-            duration_ms: *duration_ms,
-            created_at: &store::format_local_timestamp(store::unix_timestamp_ms()),
-            drop_cap: false,
-            is_morning_brief: false,
-            activated_day_plan_dates,
-        });
-        self.turn.set(Some(*id));
-        self.within.set(Some(*conversation_id));
-        self.ui.borrow_mut().thread.turns.push(turn);
     }
 
     /// It ends here, and what there is of it stays.
     pub fn stay(&self) {
         let Some(live) = self.live.take() else { return };
-        let (turn, _) = build_live_completed_turn(&LiveCompletedTurnInput {
-            id: live.turn_id.unwrap_or_default(),
-            conversation_id: live.conversation_id.or(live.turn_id).unwrap_or_default(),
-            prompt_for_ui: &live.prompt,
-            hide_prompt: live.hide_prompt,
-            markdown: &live.markdown,
-            html: "",
-            segments: None,
-            widgets: &live.widgets,
-            denied: &[],
-            profile: None,
-            project_slug: None,
-            status_notes: &live.status_notes,
-            duration_ms: 0,
-            created_at: &live.created_at,
-            drop_cap: false,
-            is_morning_brief: false,
-            activated_day_plan_dates: &[],
-        });
+        let mut turn = live_turn_to_viewer_turn(&live, None, false);
+        turn.status = "completed".to_string();
+        turn.pending_question = None;
         self.ui.borrow_mut().thread.turns.push(turn);
     }
 
@@ -497,15 +389,6 @@ fn hide(widget: &gtk4::Widget, class: &str) {
     while let Some(next) = child {
         hide(&next, class);
         child = next.next_sibling();
-    }
-}
-
-fn running() -> LiveTurnView {
-    LiveTurnView {
-        status: "running".to_string(),
-        created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
-        started_ms: Some(store::unix_timestamp_ms()),
-        ..LiveTurnView::default()
     }
 }
 

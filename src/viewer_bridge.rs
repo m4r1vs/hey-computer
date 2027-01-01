@@ -948,11 +948,6 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
     let eff_transport = state
         .effective_transport()
         .ok_or_else(|| anyhow::anyhow!("no daemon socket or remote transport configured"))?;
-    let socket_path = state
-        .cfg
-        .socket
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("hey-computer.sock"));
 
     let profile = stream::normalize_ask_profile(args.profile.as_deref());
     let reply_to = args.conversation_id.or(args.reply_to).filter(|&id| id > 0);
@@ -993,8 +988,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
 
     let abort_opt = stream::spawn_ask_stream_with_sink(
         AskStreamParams {
-            socket: socket_path,
-            transport: Some(eff_transport),
+            transport: eff_transport,
             state_dir: state.cfg.state_dir.clone(),
             prompt: args.prompt,
             profile: profile.clone(),
@@ -1053,11 +1047,6 @@ async fn handle_attach(state: Arc<BridgeState>, conversation_id: u64) -> Result<
     let eff_transport = state
         .effective_transport()
         .ok_or_else(|| anyhow::anyhow!("no daemon socket or remote transport configured"))?;
-    let socket_path = state
-        .cfg
-        .socket
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("hey-computer.sock"));
 
     let stream_id = state.next_stream_id.fetch_add(1, Ordering::Relaxed);
     let ctx = Arc::new(Mutex::new(StreamContext {
@@ -1077,8 +1066,7 @@ async fn handle_attach(state: Arc<BridgeState>, conversation_id: u64) -> Result<
 
     let abort_opt = stream::spawn_attach_stream_with_sink(
         AttachStreamParams {
-            socket: socket_path,
-            transport: Some(eff_transport),
+            transport: eff_transport,
             state_dir: state.cfg.state_dir.clone(),
             conversation_id,
         },

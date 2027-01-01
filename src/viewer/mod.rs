@@ -48,17 +48,17 @@ use crate::copy;
 use crate::ipc;
 use crate::look::bar::{State, Tones};
 use crate::protocol::{
-    InboxMessage, InputSource, PendingQuestion, QuestionKind, StatusNote, StatusNoteKind,
-    TurnWidget, WidgetSpec,
+    InboxMessage, InputSource, PendingQuestion, QuestionKind, StatusNoteKind, TurnWidget,
+    WidgetSpec,
 };
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use crate::store;
 use crate::viewer_core::speaker::Speaker;
 use crate::viewer_core::voice::Place;
 use crate::viewer_core::{
-    LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
-    format_window_title, generate_random_hex_token, query_history_feed_with_live_status_transport,
-    resolve_assets_dir, resolve_live_prompt_visibility, safe_join_asset, thread_run_state_as_str,
+    build_available_profiles, format_window_title, generate_random_hex_token,
+    query_history_feed_with_live_status_transport, resolve_assets_dir,
+    resolve_live_prompt_visibility, safe_join_asset, thread_run_state_as_str,
 };
 use crate::widget::static_html::render_card_static_html;
 use crate::widget::tree::Values;
@@ -111,9 +111,6 @@ use self::views::{
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
 const DEFAULT_APP_ID: &str = "hey_computer.answer";
-
-/// Maximum size for a remote card picture fetch (15 MiB).
-const MAX_REMOTE_CARD_PICTURE_BYTES: usize = 15 * 1024 * 1024;
 
 /// So much the face and its jumps are above the composer.
 const FACE_ROOM: f64 = 80.0;
@@ -1059,14 +1056,6 @@ struct LiveStreamOptions {
     is_spoken: bool,
 }
 
-struct StreamTurnContext {
-    prompt_for_ui: String,
-    hide_prompt: bool,
-    start_profile: Option<String>,
-    requested_project: Option<String>,
-    status_notes: Vec<StatusNote>,
-}
-
 struct ViewerController {
     app: gtk4::Application,
     state: Rc<AppState>,
@@ -1832,13 +1821,24 @@ impl ViewerController {
             load_stored_picture: {
                 let c = Rc::clone(&c);
                 Rc::new(move |turn_id, widget_id, rev, cb| {
-                    c.load_stored_card_picture(turn_id, widget_id, rev, cb);
+                    let wanted = CardPictureRequest {
+                        turn_id,
+                        widget_id,
+                        rev,
+                        etag: None,
+                    };
+                    let pictures = Arc::clone(&c.card_pictures);
+                    pictures::load_stored(pictures, c.state.effective_transport(), wanted, cb);
                 })
             },
             load_remote_picture: {
                 let c = Rc::clone(&c);
                 Rc::new(move |url, cb| {
-                    c.load_remote_card_picture(url, cb);
+                    if c.state.cli.snapshot.is_some() {
+                        cb(None);
+                    } else {
+                        pictures::load_remote(url, cb);
+                    }
                 })
             },
         };
@@ -3442,7 +3442,7 @@ impl ViewerController {
 
     fn remove_waiting(&self, turn: u64) {
         if let Some(live) = self.live_turn.borrow_mut().as_mut() {
-            live.queued_messages.retain(|m| m.turn_id != Some(turn));
+            live.remove_waiting(turn);
         }
     }
 
@@ -3487,8 +3487,7 @@ impl ViewerController {
         let here = self.asking_conversation() == Some(conv_id);
         let asked = self.open_question().filter(|_| here);
         if let Some(lt) = self.live_turn.borrow_mut().as_mut().filter(|_| here) {
-            lt.pending_question = None;
-            lt.status = "running".to_string();
+            lt.ask(None);
         }
         self.render_current_view();
 
@@ -3505,8 +3504,7 @@ impl ViewerController {
                         && asked.is_some()
                         && lt.conversation_id == Some(conv_id)
                     {
-                        lt.pending_question = asked;
-                        lt.status = "needs_attention".to_string();
+                        lt.ask(asked);
                     }
                     let words = copy::shared();
                     if here && answer != words.turn.yes && answer != words.turn.no {
@@ -3567,28 +3565,16 @@ impl ViewerController {
         } else {
             Vec::new()
         };
-        let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
-
-        *self.live_turn.borrow_mut() = Some(LiveTurnView {
-            turn_id: None,
+        self.live_turn.replace(Some(LiveTurnView {
             conversation_id: self.state.active_conversation_id.get(),
-            prompt: prompt_for_ui.clone(),
-            hide_prompt,
             profile: opts
                 .profile
                 .clone()
                 .unwrap_or_else(|| "default".to_string()),
             project_slug: project.clone(),
-            status: "running".to_string(),
-            progress: Some(copy::shared().turn.thinking.clone()),
-            markdown: String::new(),
-            widgets: Vec::new(),
-            status_notes: Vec::new(),
-            pending_question: None,
             queued_messages,
-            created_at,
-            started_ms: Some(store::unix_timestamp_ms()),
-        });
+            ..LiveTurnView::begin(prompt_for_ui, hide_prompt)
+        }));
         {
             let mut ui = self.ui.borrow_mut();
             ui.view_mode = ViewMode::Thread;
@@ -3597,14 +3583,6 @@ impl ViewerController {
         }
         self.render_current_view();
         self.scroll_to_bottom_if_following();
-
-        let ctx = Rc::new(RefCell::new(StreamTurnContext {
-            prompt_for_ui,
-            hide_prompt,
-            start_profile: opts.profile.clone(),
-            requested_project: project.clone(),
-            status_notes: Vec::new(),
-        }));
 
         let c = Rc::clone(self);
         let seq_cell = Rc::new(Cell::new(0u64));
@@ -3615,16 +3593,14 @@ impl ViewerController {
             {
                 c.state.speaker.start(id, "");
             }
-            c.handle_stream_event(seq_for_cb.get(), ev, &ctx);
+            c.handle_stream_event(seq_for_cb.get(), ev);
         });
         seq_cell.set(seq);
         self.state.active_stream_seq.set(seq);
 
-        let socket_path = self.state.socket.clone().unwrap_or_default();
         let abort_handle = spawn_ask_stream(
             AskStreamParams {
-                socket: socket_path,
-                transport: Some(transport),
+                transport,
                 state_dir: self.state.local_store_dir().map(Path::to_path_buf),
                 prompt,
                 profile: opts.profile,
@@ -3653,44 +3629,12 @@ impl ViewerController {
         };
         detach_active_stream(&self.state);
 
-        let (prompt_for_ui, hide_prompt, start_profile, requested_project, status_notes) = {
-            let th = self.state.active_thread.borrow();
-            let active_turn = th.turns.iter().rev().find(|t| t.is_active());
-            if let Some(turn) = active_turn {
-                (
-                    turn.prompt.clone(),
-                    turn.hide_prompt,
-                    (!turn.profile.trim().is_empty()).then(|| turn.profile.clone()),
-                    turn.project_slug
-                        .clone()
-                        .or_else(|| th.project_slug.clone()),
-                    turn.status_notes.clone(),
-                )
-            } else {
-                (
-                    String::new(),
-                    true,
-                    None,
-                    th.project_slug.clone(),
-                    Vec::new(),
-                )
-            }
-        };
-
-        let ctx = Rc::new(RefCell::new(StreamTurnContext {
-            prompt_for_ui,
-            hide_prompt,
-            start_profile,
-            requested_project,
-            status_notes,
-        }));
-
         let c = Rc::clone(self);
         let seq_cell = Rc::new(Cell::new(0u64));
         let seq_for_cb = Rc::clone(&seq_cell);
         let seq = register_stream_handler(move |ev| {
             let ended = matches!(ev, StreamUiEvent::Done { .. } | StreamUiEvent::Error { .. });
-            c.handle_stream_event(seq_for_cb.get(), ev, &ctx);
+            c.handle_stream_event(seq_for_cb.get(), ev);
             if ended {
                 c.show_cards_as_stored();
             }
@@ -3700,11 +3644,9 @@ impl ViewerController {
         self.state.active_conversation_id.set(Some(conversation_id));
         sync_instance_target(&self.state);
 
-        let socket_path = self.state.socket.clone().unwrap_or_default();
         let abort_handle = spawn_attach_stream(
             AttachStreamParams {
-                socket: socket_path,
-                transport: Some(transport),
+                transport,
                 state_dir: self.state.local_store_dir().map(Path::to_path_buf),
                 conversation_id,
             },
@@ -3716,35 +3658,30 @@ impl ViewerController {
     fn follow_card_turn(self: &Rc<Self>, turn: StartedTurn) {
         self.stop_reading();
         detach_active_stream(&self.state);
-        let ctx = Rc::new(RefCell::new(StreamTurnContext {
-            prompt_for_ui: String::new(),
-            hide_prompt: true,
-            start_profile: None,
-            requested_project: None,
-            status_notes: Vec::new(),
+        self.live_turn.replace(Some(LiveTurnView {
+            conversation_id: self.state.active_conversation_id.get(),
+            ..LiveTurnView::begin(String::new(), true)
         }));
         let c = Rc::clone(self);
-        let ctx_clone = Rc::clone(&ctx);
         let seq_cell = Rc::new(Cell::new(0u64));
         let seq_for_cb = Rc::clone(&seq_cell);
         let seq = register_stream_handler(move |ev| {
-            c.handle_stream_event(seq_for_cb.get(), ev, &ctx_clone);
+            c.handle_stream_event(seq_for_cb.get(), ev);
         });
         seq_cell.set(seq);
         self.state.active_stream_seq.set(seq);
-        self.handle_stream_event(seq, StreamUiEvent::Started { id: turn.id }, &ctx);
+        self.handle_stream_event(seq, StreamUiEvent::Started { id: turn.id });
         let state_dir = self.state.local_store_dir().map(Path::to_path_buf);
         *self.state.active_stream_abort.borrow_mut() =
             stream::follow_started_turn(turn, state_dir, move |ev| deliver_stream_event(seq, ev));
     }
 
-    fn handle_stream_event(
-        self: &Rc<Self>,
-        seq: u64,
-        ev: StreamUiEvent,
-        ctx: &Rc<RefCell<StreamTurnContext>>,
-    ) {
+    fn handle_stream_event(self: &Rc<Self>, seq: u64, ev: StreamUiEvent) {
         self.state.speaker.take(&ev);
+        let is_news = match self.live_turn.borrow_mut().as_mut() {
+            Some(live) => live.take(&ev),
+            None => false,
+        };
         match ev {
             StreamUiEvent::Snapshot {
                 conversation_id,
@@ -3761,28 +3698,14 @@ impl ViewerController {
                 queued_messages,
                 ..
             } => {
-                let (prompt_for_ui, hide_prompt) = resolve_live_prompt_visibility(&request, false);
-                {
-                    let mut c = ctx.borrow_mut();
-                    c.prompt_for_ui = prompt_for_ui.clone();
-                    c.hide_prompt = hide_prompt;
-                    if profile.is_some() {
-                        c.start_profile = profile.clone();
-                    }
-                    if project_slug.is_some() {
-                        c.requested_project = project_slug.clone();
-                    }
-                    c.status_notes = status_notes.clone();
-                }
+                let (prompt, hide_prompt) = resolve_live_prompt_visibility(&request, false);
                 self.state.active_conversation_id.set(Some(conversation_id));
                 self.state.latest_turn_id.set(Some(turn_id));
                 sync_instance_target(&self.state);
                 let started_ms = self.work_began(turn_id);
-                *self.live_turn.borrow_mut() = Some(LiveTurnView {
+                self.live_turn.replace(Some(LiveTurnView {
                     turn_id: Some(turn_id),
                     conversation_id: Some(conversation_id),
-                    prompt: prompt_for_ui,
-                    hide_prompt,
                     profile: profile.unwrap_or_else(|| "default".to_string()),
                     project_slug,
                     status: thread_run_state_as_str(status).to_string(),
@@ -3792,217 +3715,86 @@ impl ViewerController {
                     status_notes,
                     pending_question,
                     queued_messages,
-                    created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
                     started_ms,
-                });
+                    ..LiveTurnView::begin(prompt, hide_prompt)
+                }));
                 self.ui.borrow_mut().is_streaming = true;
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
             }
             StreamUiEvent::Started { id } => {
                 self.state.latest_turn_id.set(Some(id));
-                let c = ctx.borrow();
-                let mut lt_guard = self.live_turn.borrow_mut();
-                if let Some(ref mut lt) = *lt_guard {
-                    lt.turn_id = Some(id);
-                } else {
-                    *lt_guard = Some(LiveTurnView {
-                        turn_id: Some(id),
-                        conversation_id: self.state.active_conversation_id.get(),
-                        prompt: c.prompt_for_ui.clone(),
-                        hide_prompt: c.hide_prompt,
-                        profile: c
-                            .start_profile
-                            .clone()
-                            .unwrap_or_else(|| "default".to_string()),
-                        project_slug: c.requested_project.clone(),
-                        status: "running".to_string(),
-                        progress: Some(copy::shared().turn.thinking.clone()),
-                        created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
-                        started_ms: Some(store::unix_timestamp_ms()),
-                        ..LiveTurnView::default()
-                    });
-                }
-                drop(lt_guard);
-                drop(c);
                 self.ui.borrow_mut().is_streaming = true;
                 self.render_current_view();
             }
-            StreamUiEvent::Progress { id, status, .. } => {
-                // The daemon repeats the step that it is at
-                let mut is_new = false;
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    if lt.turn_id.is_none() {
-                        lt.turn_id = Some(id);
-                    }
-                    is_new = lt.progress.as_ref() != Some(&status);
-                    lt.progress = Some(status);
-                }
-                if is_new {
+            StreamUiEvent::Progress { .. } => {
+                if is_news {
                     self.render_current_view();
                 }
             }
-            StreamUiEvent::StatusNote { id, note } => {
-                {
-                    let mut c = ctx.borrow_mut();
-                    let dup = c.status_notes.last().is_some_and(|prev| {
-                        prev.at_ms == note.at_ms && prev.kind == note.kind && prev.text == note.text
-                    });
-                    if !dup {
-                        c.status_notes.push(note.clone());
-                    }
-                }
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    if lt.turn_id.is_none() {
-                        lt.turn_id = Some(id);
-                    }
-                    let dup = lt.status_notes.last().is_some_and(|prev| {
-                        prev.at_ms == note.at_ms && prev.kind == note.kind && prev.text == note.text
-                    });
-                    if !dup {
-                        // An answered question is none
-                        if note.kind != StatusNoteKind::Question {
-                            lt.progress = Some(note.text.clone());
-                            self.composer.step();
-                        }
-                        lt.status_notes.push(note);
-                    }
+            StreamUiEvent::StatusNote { note, .. } => {
+                if is_news && note.kind != StatusNoteKind::Question {
+                    self.composer.step();
                 }
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
             }
             StreamUiEvent::Question {
-                id,
-                conversation_id,
-                question,
+                conversation_id, ..
             } => {
                 self.state.active_conversation_id.set(Some(conversation_id));
                 sync_instance_target(&self.state);
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    lt.turn_id = Some(id);
-                    lt.conversation_id = Some(conversation_id);
-                    lt.status = "needs_attention".to_string();
-                    lt.pending_question = Some(question);
-                }
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
             }
-            StreamUiEvent::QuestionCleared { .. } => {
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    lt.pending_question = None;
-                    lt.status = "running".to_string();
-                }
-                self.render_current_view();
-            }
-            StreamUiEvent::InboxQueued { message, .. } => {
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    lt.queued_messages.push(message);
-                }
+            StreamUiEvent::QuestionCleared { .. }
+            | StreamUiEvent::InboxRemoved { .. }
+            | StreamUiEvent::Reset { .. } => self.render_current_view(),
+            StreamUiEvent::InboxQueued { .. } | StreamUiEvent::Widget { .. } => {
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
             }
-            StreamUiEvent::InboxRemoved { turn_id, .. } => {
-                self.remove_waiting(turn_id);
-                self.render_current_view();
-            }
-            StreamUiEvent::Chunk { id, delta, .. } => {
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    if lt.turn_id.is_none() {
-                        lt.turn_id = Some(id);
-                    }
-                    lt.markdown.push_str(&delta);
-                }
-                self.grow_live_turn();
-            }
-            StreamUiEvent::Widget { id, widgets, .. } => {
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    if lt.turn_id.is_none() {
-                        lt.turn_id = Some(id);
-                    }
-                    lt.widgets = widgets;
-                }
-                self.render_current_view();
-                self.scroll_to_bottom_if_following();
-            }
+            StreamUiEvent::Chunk { .. } => self.grow_live_turn(),
             StreamUiEvent::CardAction(result) => {
                 self.apply_card_action_result(&result);
-            }
-            StreamUiEvent::Reset { id } => {
-                if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
-                    lt.turn_id = Some(id);
-                    lt.markdown.clear();
-                    lt.widgets.clear();
-                }
-                self.render_current_view();
             }
             StreamUiEvent::Done {
                 id,
                 conversation_id,
-                markdown,
-                html,
-                widgets,
-                denied,
-                profile,
-                project_slug,
-                status_notes,
-                duration_ms,
-                activated_day_plan_dates,
+                ref markdown,
                 ..
             } => {
                 clear_stream_slot_if_current(&self.state, seq);
                 self.state.active_conversation_id.set(None);
                 self.state.latest_turn_id.set(Some(id));
                 self.state.hidden_turn_cache.borrow_mut().insert(id, false);
-                *self.live_turn.borrow_mut() = None;
 
-                let c = ctx.borrow();
-                let resolved_project = project_slug.or_else(|| c.requested_project.clone());
-                let final_notes = if status_notes.is_empty() {
-                    c.status_notes.clone()
-                } else {
-                    status_notes
-                };
-                let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
+                let live = self.live_turn.take().unwrap_or_default();
                 let is_morning_brief = is_live_morning_brief(
                     Some(&self.state.active_thread.borrow()),
                     id,
                     conversation_id,
-                    &c.prompt_for_ui,
-                    &markdown,
+                    &live.prompt,
+                    markdown,
                 );
-                let (viewer_turn, _) = build_live_completed_turn(&LiveCompletedTurnInput {
-                    id,
-                    conversation_id,
-                    prompt_for_ui: &c.prompt_for_ui,
-                    hide_prompt: c.hide_prompt,
-                    markdown: &markdown,
-                    html: &html,
-                    segments: None,
-                    widgets: &widgets,
-                    denied: &denied,
-                    profile: profile.as_deref(),
-                    project_slug: resolved_project.as_deref(),
-                    status_notes: &final_notes,
-                    duration_ms,
-                    created_at: &created_at,
-                    drop_cap: self.ui.borrow().drop_cap_enabled,
-                    is_morning_brief,
-                    activated_day_plan_dates: &activated_day_plan_dates,
-                });
+                let drop_cap = self.ui.borrow().drop_cap_enabled;
+                let Some(turn) = live.into_done(&ev, drop_cap, is_morning_brief) else {
+                    return;
+                };
 
                 {
                     let mut th = self.state.active_thread.borrow_mut();
                     th.active_conversation_id = None;
-                    if let Some(ref slug) = resolved_project {
+                    if let Some(slug) = &turn.project_slug {
                         th.project_slug = Some(slug.clone());
                         for existing in &mut th.turns {
                             existing.project_slug = Some(slug.clone());
                         }
                     }
                     if let Some(pos) = th.turns.iter().position(|t| t.turn_id == Some(id)) {
-                        th.turns[pos] = viewer_turn.clone();
+                        th.turns[pos] = turn;
                     } else {
-                        th.turns.push(viewer_turn.clone());
+                        th.turns.push(turn);
                     }
                 }
                 {
@@ -4161,82 +3953,6 @@ impl ViewerController {
                     c.render_current_view();
                 }
             }
-        });
-    }
-
-    /* ----- Async Card Picture Loaders ----- */
-
-    fn load_stored_card_picture(
-        &self,
-        turn_id: u64,
-        widget_id: String,
-        rev: String,
-        on_loaded: Box<dyn FnOnce(Option<gdk::Texture>)>,
-    ) {
-        let transport = self.state.effective_transport();
-        let pictures = Arc::clone(&self.card_pictures);
-        let wanted = CardPictureRequest {
-            turn_id,
-            widget_id,
-            rev,
-            etag: None,
-        };
-        glib::spawn_future_local(async move {
-            let bytes_opt = match (stream::viewer_runtime(), transport) {
-                (Ok(rt), Some(t)) => rt
-                    .spawn(async move { pictures.get(&t, wanted).await })
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(|(_, bytes)| bytes),
-                _ => None,
-            };
-            let tex = bytes_opt
-                .and_then(|bytes| gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok());
-            on_loaded(tex);
-        });
-    }
-
-    fn load_remote_card_picture(
-        &self,
-        url: String,
-        on_loaded: Box<dyn FnOnce(Option<gdk::Texture>)>,
-    ) {
-        if self.state.cli.snapshot.is_some()
-            || !(url.starts_with("https://") || url.starts_with("http://"))
-        {
-            on_loaded(None);
-            return;
-        }
-        glib::spawn_future_local(async move {
-            let bytes_opt = match stream::viewer_runtime() {
-                Ok(rt) => rt
-                    .spawn(async move {
-                        let client = reqwest::Client::builder()
-                            .timeout(Duration::from_secs(15))
-                            .build()
-                            .ok()?;
-                        let resp = client.get(&url).send().await.ok()?;
-                        if !resp.status().is_success() {
-                            return None;
-                        }
-                        if resp
-                            .content_length()
-                            .is_some_and(|len| len as usize > MAX_REMOTE_CARD_PICTURE_BYTES)
-                        {
-                            return None;
-                        }
-                        let body = resp.bytes().await.ok()?;
-                        (body.len() <= MAX_REMOTE_CARD_PICTURE_BYTES).then(|| body.to_vec())
-                    })
-                    .await
-                    .ok()
-                    .flatten(),
-                Err(_) => None,
-            };
-            let tex = bytes_opt
-                .and_then(|bytes| gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok());
-            on_loaded(tex);
         });
     }
 
