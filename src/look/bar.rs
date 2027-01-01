@@ -1,6 +1,7 @@
 //! The bar of a composer as a vessel: the wave fills its lower quarter, hits
 //! its walls and comes back, and the walls give way a little. Behind its upper
-//! edge sits the face. While Computer works it is under the surface.
+//! edge sits the face. While Computer thinks it is under the surface, until the
+//! first words of the answer.
 //!
 //! The face is always somewhere: on its seat behind the edge, on its way in or
 //! out, or under the surface ([`Phase`]). It finishes the jump it is in before
@@ -46,6 +47,8 @@ pub enum State {
     Listening,
     Thinking,
     Question,
+    /// The first words of the answer are there, and Computer still works.
+    Answering,
     Answer,
     Stopped,
 }
@@ -364,17 +367,19 @@ impl Bar {
             State::Stopped => turn.vessel.stopped,
             _ => turn.vessel.damping,
         };
-        let (worked, ms) = match state {
-            State::Thinking => (1.0, turn.tones.work_ms),
-            _ => (0.0, turn.tones.rest_ms),
+        let (worked, ms) = if self.works() {
+            (1.0, turn.tones.work_ms)
+        } else {
+            (0.0, turn.tones.rest_ms)
         };
         self.tint.go([worked], ms, self.reduced);
         if state != State::Listening {
             self.loudness = 0.0;
         }
         self.stir();
-        if !self.dives() {
-            self.cheers = state == State::Answer && from == State::Thinking;
+        // A short answer is over before the face is on its seat
+        if from == State::Thinking {
+            self.cheers = matches!(state, State::Answering | State::Answer);
         }
         if self.phase == Phase::Seat {
             self.express();
@@ -420,7 +425,7 @@ impl Bar {
     pub fn set_look(&mut self, state: State, look: Option<Look>) {
         let Some(at) = look_index(state) else { return };
         if std::mem::replace(&mut self.looks[at], look) != look
-            && self.state == state
+            && look_index(self.state) == Some(at)
             && self.phase == Phase::Seat
             && (state != State::Answer || self.later.is_some())
         {
@@ -431,13 +436,13 @@ impl Bar {
 
     /// Something happens in this bar, so that it does not come to rest.
     pub fn stir(&mut self) {
-        if self.state == State::Thinking {
+        if self.works() {
             self.clock.run();
         } else {
             self.clock.drift();
         }
         let after = data::turn().flow.still_after_ms / 1000.0;
-        let rests = !matches!(self.state, State::Thinking | State::Listening);
+        let rests = !self.works() && self.state != State::Listening;
         self.still_due = (rests && !self.reduced).then(|| self.clock.now() + after);
     }
 
@@ -473,6 +478,10 @@ impl Bar {
     /// How far each wall has given way now. What stands at a wall goes along.
     pub fn given(&self) -> [f64; 2] {
         self.give.all()
+    }
+
+    fn works(&self) -> bool {
+        matches!(self.state, State::Thinking | State::Answering)
     }
 
     // ---- The face ------------------------------------------------------------
@@ -514,7 +523,7 @@ impl Bar {
                 face.set_mood(Mood::Asking);
                 face.look_at(look);
             }
-            State::Answer => {
+            State::Answering | State::Answer => {
                 face.set_mood(Mood::Calm);
                 face.look_at(look);
                 self.later = Some((now + life.answer_ms / 1000.0, Later::LookUp));
@@ -996,10 +1005,10 @@ impl Bar {
             right,
         };
         let wet = self.flood.now();
-        let worked = match self.state {
-            State::Thinking => self.clock.moment().energy.max(self.tint.now()),
-            _ => self.tint.now(),
-        };
+        let mut worked = self.tint.now();
+        if self.works() {
+            worked = worked.max(self.clock.moment().energy);
+        }
         let tone = tones.rest.mix(tones.work, worked);
         let button = self.button();
         let mut drops = Path::default();
@@ -1086,7 +1095,7 @@ fn look_index(state: State) -> Option<usize> {
     match state {
         State::Typing => Some(0),
         State::Question => Some(1),
-        State::Answer => Some(2),
+        State::Answering | State::Answer => Some(2),
         State::Rest | State::Listening | State::Thinking | State::Stopped => None,
     }
 }

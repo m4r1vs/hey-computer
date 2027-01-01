@@ -68,6 +68,8 @@ pub enum Job {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Phase {
     pub working: bool,
+    /// The first words of the answer are there.
+    pub answering: bool,
     pub asked: bool,
 }
 
@@ -89,6 +91,7 @@ fn state(phase: Phase, has_text: bool, hearing: bool, ended: State) -> State {
     match (phase.asked, phase.working, has_text) {
         _ if hearing => State::Listening,
         (true, _, false) => State::Question,
+        (false, true, _) if phase.answering => State::Answering,
         (false, true, _) => State::Thinking,
         (_, _, true) => State::Typing,
         (false, false, false) => ended,
@@ -548,7 +551,7 @@ impl ComposerWidgets {
         let state = state(phase, !blank, self.hearing.get(), self.ended.get());
         self.wave.set_state(state);
         // The grey of a hint is too weak on the darker wave
-        let is_dark = matches!(state, State::Thinking | State::Listening);
+        let is_dark = matches!(state, State::Thinking | State::Answering | State::Listening);
         set_css_flag(&self.placeholder, "hc-on-wave", is_dark);
     }
 
@@ -591,6 +594,13 @@ impl ComposerWidgets {
                 c.paint();
             }
         });
+    }
+
+    /// For what changes while an answer grows.
+    pub fn set_phase(&self, phase: Phase) {
+        if self.phase.replace(phase) != phase {
+            self.paint();
+        }
     }
 
     pub fn update_state(&self, profile: &str, phase: Phase, unsent_changes: &[(String, String)]) {
@@ -707,15 +717,20 @@ mod tests {
 
     const REST: Phase = Phase {
         working: false,
+        answering: false,
         asked: false,
     };
     const WORK: Phase = Phase {
         working: true,
-        asked: false,
+        ..REST
+    };
+    const WORDS: Phase = Phase {
+        answering: true,
+        ..WORK
     };
     const ASKED: Phase = Phase {
-        working: true,
         asked: true,
+        ..WORDS
     };
 
     #[test]
@@ -723,6 +738,7 @@ mod tests {
         for (phase, empty, typed) in [
             (REST, Job::Dictate, Job::Send),
             (WORK, Job::Stop, Job::Queue),
+            (WORDS, Job::Stop, Job::Queue),
             (ASKED, Job::Dictate, Job::Answer),
         ] {
             assert_eq!(job(phase, false, true, false), empty, "{phase:?}");
@@ -737,6 +753,7 @@ mod tests {
             (REST, State::Rest, State::Rest, State::Typing),
             (REST, State::Answer, State::Answer, State::Typing),
             (WORK, State::Rest, State::Thinking, State::Thinking),
+            (WORDS, State::Rest, State::Answering, State::Answering),
             (ASKED, State::Rest, State::Question, State::Typing),
         ] {
             assert_eq!(state(phase, false, false, ended), empty, "{phase:?}");

@@ -778,7 +778,17 @@ impl Flow {
     fn phase(&self) -> Phase {
         Phase {
             working: self.answer.is_working() && self.at.get() != At::Open,
+            answering: self.answer.has_words(),
             asked: self.answer.question().is_some(),
+        }
+    }
+
+    /// What the running turn is at: once the answer has begun, more work does not take that back.
+    fn turn_at(&self) -> At {
+        if self.answer.has_words() || self.answer.question().is_some() {
+            At::Reading
+        } else {
+            At::Thinking
         }
     }
 
@@ -788,6 +798,7 @@ impl Flow {
         let state = match self.at.get() {
             _ if phase.asked => State::Question,
             At::Thinking => State::Thinking,
+            At::Reading if phase.working => State::Answering,
             At::Reading => State::Answer,
             _ => State::Typing,
         };
@@ -1248,7 +1259,7 @@ impl Flow {
         }
         self.stage.show_words("", "");
         self.field.set_text("");
-        self.at.set(At::Thinking);
+        self.at.set(self.turn_at());
         self.began.set(Instant::now());
         self.step.replace(copy::shared().turn.thinking.clone());
         self.settle();
@@ -1372,14 +1383,15 @@ impl Flow {
             }
             StreamUiEvent::Progress { .. } | StreamUiEvent::StatusNote { .. } => {
                 let step = self.answer.step();
-                if self.step.replace(step.clone()) != step && self.at.get() == At::Thinking {
+                if self.step.replace(step.clone()) != step {
                     self.field.bar.step();
                 }
             }
-            StreamUiEvent::Reset { .. } => self.at.set(At::Thinking),
-            StreamUiEvent::Chunk { .. }
+            StreamUiEvent::Reset { .. }
+            | StreamUiEvent::Chunk { .. }
             | StreamUiEvent::Widget { .. }
-            | StreamUiEvent::Question { .. } => self.at.set(At::Reading),
+            | StreamUiEvent::Question { .. }
+            | StreamUiEvent::QuestionCleared { .. } => self.at.set(self.turn_at()),
             StreamUiEvent::Done { id, .. } => {
                 self.at.set(At::Reading);
                 self.sent.take();

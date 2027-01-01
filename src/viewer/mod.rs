@@ -2058,8 +2058,10 @@ impl ViewerController {
     }
 
     fn phase(&self) -> Phase {
+        let live = self.live_turn.borrow();
         Phase {
             working: self.ui.borrow().is_streaming,
+            answering: live.as_ref().is_some_and(LiveTurnView::has_words),
             asked: self.open_question().is_some(),
         }
     }
@@ -3751,7 +3753,10 @@ impl ViewerController {
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
             }
-            StreamUiEvent::Chunk { .. } => self.grow_live_turn(),
+            StreamUiEvent::Chunk { .. } => {
+                self.grow_live_turn();
+                self.composer.set_phase(self.phase());
+            }
             StreamUiEvent::CardAction(result) => {
                 self.apply_card_action_result(&result);
             }

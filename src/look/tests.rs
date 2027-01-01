@@ -143,6 +143,24 @@ fn it_ends_the_jump_it_is_in_before_it_turns_round() {
 }
 
 #[test]
+fn it_comes_up_with_the_first_words_and_stays_up() {
+    let mut bar = bar();
+    bar.set_state(State::Thinking);
+    bar.advance(3.0);
+    assert_eq!(bar.phase(), Phase::Under);
+    bar.set_state(State::Answering);
+    bar.advance(3.0);
+    for _ in 0..50 {
+        bar.step();
+        bar.advance(0.2);
+        assert_eq!(bar.phase(), Phase::Seat);
+    }
+    // The wave still works
+    let count = pictures(&mut bar, 10.0);
+    assert!(count >= 300, "{count} pictures in 10 s");
+}
+
+#[test]
 fn any_width_and_height_gives_a_picture() {
     for (width, height) in [(160.0, 44.0), (388.0, 80.0), (760.0, 88.0), (1600.0, 320.0)] {
         let mut bar = bar();
