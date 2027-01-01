@@ -118,20 +118,21 @@ private struct ConversationLine: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if row.state == .running { RunningDot().foregroundStyle(ink(.accentText)) }
+            switch row.state {
+            case .running: RunningMark().foregroundStyle(ink(.accentText))
+            case .queued: Circle().frame(width: 8, height: 8).frame(width: 22).foregroundStyle(ink(.quiet)).accessibilityHidden(true)
+            default: EmptyView()
+            }
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(row.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                    if row.state == .failed {
-                        Image(systemName: "exclamationmark")
-                            .font(.system(size: 11, weight: .heavy))
-                            .foregroundStyle(ink(Color.failure))
-                            .accessibilityHidden(true)
-                    }
-                }
+                Text(row.title).font(.system(size: 15, weight: row.isUnseen ? .bold : .medium)).lineLimit(1)
                 let detail = row.detail(copy)
                 if !detail.isEmpty {
-                    Text(detail).font(.system(size: 13)).foregroundStyle(ink(.quiet)).lineLimit(1)
+                    HStack(spacing: 5) {
+                        if row.state == .failed { Text("!").fontWeight(.heavy).accessibilityHidden(true) }
+                        Text(detail).lineLimit(1)
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(row.state == .failed ? ink(Color.failure.forWords) : ink(.quiet))
                 }
             }
             Spacer(minLength: 10)
@@ -171,18 +172,17 @@ private struct SelectedFill: View {
     }
 }
 
-/// Breathes while Computer works.
-private struct RunningDot: View {
+/// Turns while Computer works.
+private struct RunningMark: View {
     @Environment(\.accessibilityReduceMotion) private var isStill
-    @State private var isOut = false
+    @State private var isTurned = false
 
     var body: some View {
-        Circle()
-            .frame(width: 10, height: 10)
-            .scaleEffect(isOut ? 0.7 : 1)
-            .opacity(isOut ? 0.45 : 1)
-            .animation(isStill ? nil : .easeInOut(duration: 0.95).repeatForever(autoreverses: true), value: isOut)
-            .onAppear { isOut = !isStill }
+        Cookie(lobes: 7)
+            .frame(width: 22, height: 22)
+            .rotationEffect(.degrees(isTurned ? 360 : 0))
+            .animation(isStill ? nil : .linear(duration: 8).repeatForever(autoreverses: false), value: isTurned)
+            .onAppear { isTurned = !isStill }
             .accessibilityHidden(true)
     }
 }

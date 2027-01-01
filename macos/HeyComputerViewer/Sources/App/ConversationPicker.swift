@@ -46,7 +46,7 @@ public final class ConversationPicker {
 
     var sections: [ConversationSection] {
         let feed = words.isEmpty ? appState.historyFeed : found ?? ViewerHistoryFeed()
-        let all = ConversationSection.sections(of: feed, appState.copy, now: .now)
+        let all = ConversationSection.sections(of: feed, appState.copy, now: .now, isSearch: !words.isEmpty)
         guard let limit, words.isEmpty else { return all }
         var left = limit
         return all.compactMap { section in

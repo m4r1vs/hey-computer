@@ -653,7 +653,7 @@ final class NativeConversationTests: XCTestCase {
         try await pictures("document")
         await state.selectTurn(2)
         try await pictures("thread")
-        // As from an older server.
+        // Stored before cards had a tree.
         let widget: AnyCodable = ["id": "map", "kind": "custom_html", "title": "A map of the coves"]
         model.receive("thread_loaded", ["thread": ["id": "old", "title": "Coves", "projectSlug": "boat", "turns": [[
             "id": "1", "turnId": 1, "prompt": "Where are the coves?", "status": "completed", "markdown": "Here.",
@@ -709,30 +709,6 @@ final class NativeConversationTests: XCTestCase {
             XCTAssertEqual(turn.turn.widgets.count, 1, "\(turn.turn.turnId ?? 0)")
             XCTAssertTrue(turn.turn.widgets.allSatisfy { $0.card != nil }, "\(turn.turn.turnId ?? 0)")
         }
-    }
-
-    /// Its cards have no tree. They are not hidden, and the rest is as ever.
-    func testAnOlderServer() async throws {
-        guard let old = ProcessInfo.processInfo.environment["HC_OLD_DAEMON"] else { throw XCTSkip("HC_OLD_DAEMON is not set") }
-        await daemon.stop()
-        daemon.remove()
-        daemon = try ScratchDaemon(script: Self.script(), other: old)
-        try await daemon.start()
-        await launch()
-        await ask("my morning brief")
-        try await untilDone(1)
-        await quit()
-        await launch()
-        await state.selectTurn(1)
-        try await untilDone(1)
-        XCTAssertEqual(turns[0].turn.widgets.count, 2)
-        XCTAssertTrue(turns[0].turn.widgets.allSatisfy { $0.view == nil })
-        let cards = view.blocks.compactMap { view.view(of: $0.id) as? CardSegment }.map(\.host.model.card)
-        XCTAssertEqual(cards.count, 2)
-        XCTAssertTrue(cards.allSatisfy { $0?.children == [.text(state.copy.card.unavailable, role: .note, tone: .neutral)] }, "\(cards)")
-        await ask("tell me of the ferry")
-        try await untilDone(2)
-        XCTAssertTrue(turns[1].turn.markdown.contains("Part 12"))
     }
 
     func testFiftyTurns() async throws {

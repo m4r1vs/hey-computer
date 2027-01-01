@@ -97,9 +97,4 @@ enum AssetResolver {
         resolveAsset(relativePath: "code.json", bootAssetsDir: bootAssetsDir)
             .flatMap { try? CodeColors(data: Data(contentsOf: $0)) } ?? CodeColors()
     }
-
-    /// Canonical shared copy from `assets/copy.json`.
-    static func sharedCopyData(bootAssetsDir: String?) -> Data? {
-        resolveAsset(relativePath: "copy.json", bootAssetsDir: bootAssetsDir).flatMap { try? Data(contentsOf: $0) }
-    }
 }

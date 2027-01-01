@@ -46,7 +46,7 @@ import Foundation
 public struct ConversationReducer: Sendable {
     public var copy: SharedCopy
 
-    public init(copy: SharedCopy = .fallback) {
+    public init(copy: SharedCopy = .shared) {
         self.copy = copy
     }
 
@@ -92,13 +92,10 @@ public struct ConversationReducer: Sendable {
             change(&state, turnId, stream) { ask(&$0, question, conversationId: conversationId) }
         case .questionCleared(let turnId, _, let answer):
             change(&state, turnId, stream) { clearQuestion(&$0, answer: answer, nowMs: nowMs) }
-        case .queued(let conversation, let message):
-            if let turnId = message.turnId { remember(&state, message, as: turnId, in: conversation) }
+        case .queued(_, let message):
             queue(&state, message, stream: stream)
-        case .withdrawn(let turnId):
-            guard let index = state.waiting.firstIndex(where: { $0.turnId == turnId }) else { return }
-            state.waiting[index].isGone = true
-            for index in state.items.indices { state.withTurn(at: index) { $0.queued.removeAll { $0.turnId == turnId } } }
+        case .unqueued(let turnId):
+            leaveQueue(&state, turnId)
         case .chunk(let turnId, let delta, let html, let segments):
             change(&state, turnId, stream) { append(&$0, delta: delta, html: html, segments: segments) }
         case .widgets(let turnId, let widgets, let segments):
@@ -211,23 +208,13 @@ public struct ConversationReducer: Sendable {
         state.follow.heard()
         guard case .turn(let item) = state.items[index], item.stream?.hasSpoken != true else { return }
         state.withTurn(at: index) { $0.stream?.hasSpoken = true }
-        leaveQueue(&state, item)
+        leaveQueue(&state, item.turn.turnId)
     }
 
-    /// A follow-up that is being answered, or was taken in, does not wait any more.
-    private func leaveQueue(_ state: inout ConversationState, _ item: ConversationTurn) {
-        let prompt = item.turn.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, let root = state.root(of: item) else { return }
-        if let known = state.waiting.firstIndex(where: { !$0.isGone && $0.text == prompt && ($0.root == nil || $0.root == root) }) {
-            state.waiting.remove(at: known)
-        }
-        for index in state.items.indices {
-            guard case .turn(let other) = state.items[index], other.key != item.key, state.root(of: other) == root,
-                  let waiting = other.queued.firstIndex(where: { $0.text == prompt })
-            else { continue }
-            state.withTurn(at: index) { _ = $0.queued.remove(at: waiting) }
-            return
-        }
+    /// A follow-up waits with the number of the turn that it becomes.
+    private func leaveQueue(_ state: inout ConversationState, _ turnId: UInt64?) {
+        guard let turnId else { return }
+        for index in state.items.indices { state.withTurn(at: index) { $0.queued.removeAll { $0.turnId == turnId } } }
     }
 
     private func name(_ item: inout ConversationTurn, _ conversationId: UInt64?) {
@@ -273,13 +260,12 @@ public struct ConversationReducer: Sendable {
 
     /// A running turn took an ask in, so the ask gets no answer of its own.
     private func take(_ state: inout ConversationState, turnId: UInt64?, by: UInt64?, stream: UInt64?) {
-        if let index = owned(state, by: stream), case .turn(let item) = state.items[index] {
-            if item.turn.turnId == by {
+        if let index = owned(state, by: stream) {
+            if index == shown(state, by) {
                 // It has the id of the turn that took it, which is not shown: this is not its prompt.
                 state.items.remove(at: index)
             } else {
-                Self.end(&state, at: index, "completed")
-                leaveQueue(&state, item)
+                state.withTurn(at: index) { Self.end(&$0, "completed") }
             }
         }
         // The store says what became of the ask, and knows the turn that took it.
@@ -590,19 +576,18 @@ public struct ConversationReducer: Sendable {
         item.stream = TurnStream(owner: stream)
         item.stream?.isAttached = true
         fill(&item, snapshot)
-        item.queued = Self.named(item.queued, by: state.waiting, in: state.root(of: item))
         item.stream?.hasSpoken = item.turn.status != "queued"
+        // It has all that waits in the conversation, also what waited behind the turn before.
+        for index in state.items.indices { state.withTurn(at: index) { $0.queued = [] } }
         state.items[index] = .turn(item)
-        if item.stream?.hasSpoken == true { leaveQueue(&state, item) }
     }
 
     /// The daemon answers one turn of a conversation at a time. If it answers one that it had not begun
     /// when the page was loaded, the one that ran then is over, also if the app was not attached when
     /// that ended. How it ended is not known here. One that has a stream hears it there.
     ///
-    /// Only a snapshot and a normal end show it. A start can be that of a turn that waits, and text
-    /// can be that of a follow-up which the turn before it took in, and which ends with that one. Nor
-    /// do the ids say it: an ask that interrupts goes before those that wait.
+    /// Only a snapshot and a normal end show it. A start can be that of a turn that waits. Nor do the ids
+    /// say it: an ask that interrupts goes before those that wait.
     private func pass(_ state: inout ConversationState, for answered: Int, in conversationId: UInt64?) {
         guard let conversationId, case .turn(let answered) = state.items[answered], !answered.endedAtLoad,
               let index = state.firstTurn(where: {
@@ -699,47 +684,7 @@ public struct ConversationReducer: Sendable {
         guard let index = owned(state, by: stream), let message = Self.normalized(message) else { return }
         hear(&state, at: index)
         state.withTurn(at: index) { item in
-            let known = item.queued.contains {
-                $0.atMs == message.atMs && $0.from == message.from && $0.text == message.text
-            }
-            if !known { item.queued.append(message) }
-        }
-        nameQueued(&state)
-    }
-
-    private func remember(_ state: inout ConversationState, _ message: InboxMessage, as turnId: UInt64, in conversation: UInt64?) {
-        guard let message = Self.normalized(message), !state.waiting.contains(where: { $0.turnId == turnId }) else { return }
-        let asked = state.items.lazy.compactMap { if case .turn(let turn) = $0, turn.turn.turnId == conversation { turn } else { nil } }.first
-        state.waiting.append(WaitingMessage(root: asked.flatMap(state.root) ?? conversation, text: message.text, turnId: turnId))
-        nameQueued(&state)
-    }
-
-    private func nameQueued(_ state: inout ConversationState) {
-        for index in state.items.indices {
-            guard case .turn(let item) = state.items[index], !item.queued.isEmpty else { continue }
-            let queued = Self.named(item.queued, by: state.waiting, in: state.root(of: item))
-            state.withTurn(at: index) { $0.queued = queued }
-        }
-    }
-
-    /// The same words can wait twice. What is listed once more than it waits was taken back.
-    private static func named(_ queued: [InboxMessage], by waiting: [WaitingMessage], in root: UInt64?) -> [InboxMessage] {
-        let own = waiting.filter { $0.root == nil || root == nil || $0.root == root }
-        var left = Dictionary(grouping: own, by: \.text)
-        var listed = Dictionary(grouping: queued, by: \.text).mapValues(\.count)
-        return queued.compactMap { message in
-            let text = message.text, known = left[text] ?? []
-            let there = known.filter { !$0.isGone }
-            defer { listed[text, default: 1] -= 1 }
-            if let gone = known.firstIndex(where: \.isGone), listed[text, default: 0] > there.count {
-                left[text]?.remove(at: gone)
-                return nil
-            }
-            guard let next = known.firstIndex(where: { !$0.isGone }) else { return message }
-            left[text]?.remove(at: next)
-            var message = message
-            message.turnId = known[next].turnId
-            return message
+            if !item.queued.contains(message) { item.queued.append(message) }
         }
     }
 
@@ -777,10 +722,6 @@ public struct ConversationReducer: Sendable {
         item.turn.status = status
         item.turn.pendingQuestion = nil
         item.stream = nil
-    }
-
-    private static func end(_ state: inout ConversationState, at index: Int, _ status: String) {
-        state.withTurn(at: index) { end(&$0, status) }
     }
 
     /// The answer goes to its turn, whatever has become of it, also while another turn is live. An

@@ -113,7 +113,7 @@ struct ConversationPage {
 
         fileprivate enum Source: Equatable {
             case segments([AnswerSegment])
-            /// A document, or an answer from a bridge that is older than segments: its cards come last.
+            /// A document.
             case html(String, cards: [String])
         }
 

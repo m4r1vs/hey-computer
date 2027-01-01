@@ -562,7 +562,7 @@ final class OverlayTests: XCTestCase {
             let prompt = PromptController(appState: state) { _ in }
             let others = NSApp.windows
             await prompt.prepare(OpenRequest())
-            let panel = try XCTUnwrap(NSApp.windows.first { $0.title == SharedCopy.fallback.ask.action && !others.contains($0) })
+            let panel = try XCTUnwrap(NSApp.windows.first { $0.title == SharedCopy.shared.ask.action && !others.contains($0) })
             panel.ignoresMouseEvents = true
             panel.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
             window = panel

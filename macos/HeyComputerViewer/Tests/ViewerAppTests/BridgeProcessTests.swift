@@ -80,7 +80,9 @@ final class BridgeProcessTests: XCTestCase {
             note("queued $cmd->{prompt}");
             return say_({id => $id, ok => JSON::PP::false, error => "refused"}) if $cmd->{prompt} =~ /refused/;
             my $turn = number();
-            { open my $f, ">>", "$dir/waiting"; print $f "$turn\n"; close $f }
+            say_({event => "stream_inbox_queued", stream_id => $stream, data => {
+                conversationId => 1, message => {text => $cmd->{prompt}, from => "user", at_ms => 5, turn_id => $turn},
+            }});
             $reply->({queued => JSON::PP::true, turnId => $turn});
         } elsif ($type eq "detach") {
             my $lost = delete $waits{$cmd->{stream_id}};
@@ -89,21 +91,17 @@ final class BridgeProcessTests: XCTestCase {
         } elsif ($type eq "cancel_thread") {
             my $id_ = $cmd->{conversation_id};
             note("stopped $id_");
-            my $waits_ = 0;
-            if (open my $f, "<", "$dir/waiting") { $waits_ = grep { $_ == $id_ } <$f>; close $f }
             # One that was taken in already is not there any more.
-            my $answer; $answer = sub {
-                return later(0.01, $answer) if -e "$dir/held";
-                $reply->({cancelled => JSON::PP::true, cancelledId => $waits_ && !-e "$dir/taken" ? $id_ : undef});
-            };
-            $answer->();
+            return $reply->({cancelled => JSON::PP::true, cancelledId => undef}) if -e "$dir/taken";
+            say_({event => "stream_inbox_removed", stream_id => $stream, data => {conversationId => 1, turnId => $id_}});
+            $reply->({cancelled => JSON::PP::true, cancelledId => $id_});
         } elsif ($type eq "answer_question") {
             note("answered $cmd->{conversation_id} $cmd->{answer}");
             return say_({id => $id, ok => JSON::PP::false, error => "too late"}) if $cmd->{answer} eq "late";
             $reply->({});
         } elsif ($type eq "turn_seen") {
             note("seen $cmd->{turn_id}");
-            say_({id => $id, ok => JSON::PP::false, error => "unknown variant"});
+            $reply->({});
         } elsif ($type eq "load_thread") {
             my $turn = $cmd->{turn_id};
             return say_({id => $id, ok => JSON::PP::false, error => "no such turn"}) if $turn == 404;
@@ -133,6 +131,8 @@ final class BridgeProcessTests: XCTestCase {
                     %turn, markdown => "Yes.", html => "<p>Yes.</p>", widgets => [], statusNotes => [],
                 }});
             });
+        } elsif ($type eq "boot") {
+            $reply->({profileThinkingLabels => {}, remarkableAvailable => JSON::PP::false, remarkableDir => "/"});
         } else { $reply->({}) }
     }
     my $input = IO::Select->new(\*STDIN);
@@ -166,7 +166,7 @@ final class BridgeProcessTests: XCTestCase {
 
     private func launch(isPrompt: Bool = false) async {
         await quit()
-        for file in ["turns", "log", "card", "waiting", "taken", "held"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
+        for file in ["turns", "log", "card", "taken"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
         state = AppState(bridge: BridgeClient(binaryOverride: folder.appendingPathComponent("bridge").path), isPrompt: isPrompt)
         await state.boot()
     }
@@ -646,11 +646,6 @@ final class BridgeProcessTests: XCTestCase {
         try await until("it streams") { self.state.runningTurn != nil }
         state.composerText = "Later"
         await state.submit()
-        let running = try XCTUnwrap(state.page.stream)
-        // The daemon says it on the stream of the turn, without the number that it waits as.
-        state.handleBridgeEvent(BridgeEvent(event: "stream_inbox_queued", streamId: running, data: [
-            "conversationId": .uint(1), "message": ["text": "Later", "from": "user", "at_ms": 5],
-        ]))
         let message = try XCTUnwrap(turns.first?.queued.first)
         XCTAssertEqual(turns.first?.queued.count, 1)
         XCTAssertNotNil(message.turnId)
@@ -666,11 +661,6 @@ final class BridgeProcessTests: XCTestCase {
         XCTAssertEqual(state.composerText, "")
         XCTAssertTrue(state.isStreaming, "the answer goes on")
         XCTAssertEqual(state.toasts, [])
-        // The daemon may still list it when it is attached to again.
-        state.handleBridgeEvent(BridgeEvent(event: "stream_inbox_queued", streamId: state.page.stream, data: [
-            "conversationId": .uint(1), "message": ["text": "Later", "from": "user", "at_ms": 6],
-        ]))
-        XCTAssertEqual(turns.first?.queued, [])
     }
 
     func testANudgeSendsWhatWaitsAtOnce() async throws {
@@ -680,35 +670,6 @@ final class BridgeProcessTests: XCTestCase {
         try await until("it is asked") { self.sent.count == 2 }
         XCTAssertTrue(log.contains("asked Later"))
         XCTAssertTrue(try XCTUnwrap(sent.last).hasSuffix(" at once"), "\(sent)")
-    }
-
-    /// The daemon takes all that is sent then as the answer.
-    func testANudgeIsNotTheAnswerToAQuestion() async throws {
-        func ask() {
-            state.handleBridgeEvent(BridgeEvent(event: "stream_question", streamId: state.page.stream, data: [
-                "turnId": .uint(turns[0].turn.turnId ?? 0), "question": ["question": "Which one?", "kind": "text", "asked_at_ms": 1],
-            ]))
-        }
-        var message = try await queueOne()
-        ask()
-        XCTAssertTrue(state.isAwaitingAnswer)
-        await state.act(.nudge, on: message)
-        XCTAssertEqual(turns.first?.queued.count, 1, "it goes on waiting")
-        XCTAssertEqual(log.filter { $0.hasPrefix("stopped") }, [])
-        try await until("it says so") { self.state.toasts.map(\.message) == [self.state.copy.composer.notNudged] }
-
-        // It comes while the message is taken back.
-        message = try await queueOne()
-        let held = folder.appendingPathComponent("held")
-        try Data().write(to: held)
-        let nudge = Task { await state.act(.nudge, on: message) }
-        try await until("it is taken back") { self.log.contains { $0.hasPrefix("stopped") } }
-        ask()
-        try FileManager.default.removeItem(at: held)
-        await nudge.value
-        XCTAssertEqual(sent.count, 1)
-        XCTAssertEqual(state.composerText, "Later", "it is there to be sent again")
-        try await until("it says so") { self.state.toasts.map(\.message) == [self.state.copy.composer.notNudged] }
     }
 
     func testWhatWasTakenInAlreadyIsNotSentTwice() async throws {
@@ -769,8 +730,6 @@ final class BridgeProcessTests: XCTestCase {
         try await until("it is seen") { seen().last == "seen \(turn)" }
         await state.selectTurn(8)
         try await until("the other one too") { seen().last == "seen 8" }
-        // An older daemon does not know of it, which is not the reader's to hear.
-        XCTAssertEqual(state.toasts, [])
     }
 
     // MARK: Changes on a card
@@ -934,7 +893,7 @@ final class BridgeProcessTests: XCTestCase {
     }
 
     func testAMessageThatMayHaveArrivedComesBackWithAWord() async throws {
-        let sentence = state?.copy.fail.mayHaveArrived ?? SharedCopy.fallback.fail.mayHaveArrived
+        let sentence = state?.copy.fail.mayHaveArrived ?? SharedCopy.shared.fail.mayHaveArrived
         for (text, isUnsure) in [("unheard", true), ("lost send 3000", true), ("not taken", false)] {
             for isLeft in [false, true] {
                 await launch()

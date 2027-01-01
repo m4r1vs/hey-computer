@@ -146,25 +146,19 @@ public struct BootFlags: Equatable, Sendable {
     public var assetsDir: String?
     public var dropCap: Bool
     public var showTurnInfo: Bool
-    public var vaultDir: String?
-    public var stateDir: String?
 
     public init(
         remarkableAvailable: Bool = false,
         remarkableDir: String = "/Reading/Morning Brief",
         assetsDir: String? = nil,
         dropCap: Bool = false,
-        showTurnInfo: Bool = false,
-        vaultDir: String? = nil,
-        stateDir: String? = nil
+        showTurnInfo: Bool = false
     ) {
         self.remarkableAvailable = remarkableAvailable
         self.remarkableDir = remarkableDir
         self.assetsDir = assetsDir
         self.dropCap = dropCap
         self.showTurnInfo = showTurnInfo
-        self.vaultDir = vaultDir
-        self.stateDir = stateDir
     }
 }
 
@@ -177,7 +171,7 @@ public final class AppState {
     public let bridge: BridgeClient
     public let themeManager: ThemeManager
     public let notifications: NotificationService
-    public var copy: SharedCopy = .fallback
+    public let copy = SharedCopy.shared
 
     /// Whether it belongs to the floating prompt instead of the window.
     public let isPrompt: Bool
@@ -244,7 +238,7 @@ public final class AppState {
     /// The switcher is open in the window.
     public var switcherVisible: Bool = false
     public var status: BridgeStatus = BridgeStatus()
-    public var windowTitle: String = SharedCopy.fallback.list.all
+    public var windowTitle: String = SharedCopy.shared.list.all
     public var isLoading: Bool { opening != nil }
     public var isBooted: Bool = false
     public var isWindowVisible: Bool = false
@@ -273,7 +267,7 @@ public final class AppState {
 
     // Composer state
     public var composerText: String = ""
-    public var profileThinkingLabels: [String: String] = SharedCopy.fallback.defaultThinkingLabels
+    public var profileThinkingLabels: [String: String] = SharedCopy.shared.defaultThinkingLabels
     public var attachments: [ComposerAttachment] = []
     public var composerFocusTrigger: Int = 0
     public var composerHint: String?
@@ -314,12 +308,6 @@ public final class AppState {
         self.bridge = bridge
         self.themeManager = themeManager
         self.notifications = notifications
-        let loadedCopy = AssetResolver.sharedCopyData(bootAssetsDir: nil)
-            .flatMap { try? SharedCopy(data: $0) } ?? .fallback
-        self.copy = loadedCopy
-        self.windowTitle = loadedCopy.list.all
-        self.profileThinkingLabels = loadedCopy.defaultThinkingLabels
-
         self.themeManager.onThemeChanged = { [weak self] in self?.syncLook() }
         if isPrompt {
             conversation.view.onContentHeight = { [weak self] in self?.pageHeight = $0 }
@@ -376,29 +364,17 @@ public final class AppState {
     }
 
     private func applyBootPayload(_ payload: BootPayload) {
-        if let copyData = AssetResolver.sharedCopyData(bootAssetsDir: payload.assetsDir),
-           let loaded = try? SharedCopy(data: copyData)
-        {
-            copy = loaded
-        }
-        if !payload.profileThinkingLabels.isEmpty {
-            profileThinkingLabels = payload.profileThinkingLabels
-        } else {
-            profileThinkingLabels = copy.defaultThinkingLabels
-        }
+        profileThinkingLabels = payload.profileThinkingLabels
         if let history = payload.history {
             setHistory(history)
         }
         bootFlags = BootFlags(
             remarkableAvailable: payload.remarkableAvailable,
-            remarkableDir: payload.remarkableDir.isEmpty ? "/Reading/Morning Brief" : payload.remarkableDir,
+            remarkableDir: payload.remarkableDir,
             assetsDir: payload.assetsDir,
-            dropCap: payload.dropCap,
-            showTurnInfo: bootFlags.showTurnInfo,
-            vaultDir: payload.vaultDir,
-            stateDir: payload.stateDir
+            dropCap: bootFlags.dropCap,
+            showTurnInfo: bootFlags.showTurnInfo
         )
-        themeManager.applyBootPalette(payload.palette, systemDarkOverride: payload.systemDark)
         syncLook()
     }
 
@@ -419,7 +395,7 @@ public final class AppState {
             while !Task.isCancelled {
                 // Nothing says when a conversation was read on another device, or what runs beside the open one.
                 let isListed = self?.showsList == true || self?.switcherVisible == true
-                try? await Task.sleep(for: .seconds(isListed ? 3 : 10))
+                try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled, let self, self.isWindowVisible else { break }
                 await self.refreshStatus()
                 if isListed { await self.loadHistory(quietly: true) }
@@ -504,9 +480,7 @@ public final class AppState {
 
     /// The list, if there is nothing to go on with.
     private func resumeLastView() async {
-        guard let boot = try? await bridge.send(command: "boot", fields: ["resume": .bool(true)], as: BootPayload.self) else { return }
-        applyBootPayload(boot)
-        guard let resume = boot.resumeState else { return }
+        guard let resume = try? await bridge.send(command: "boot", as: BootPayload.self).resumeState else { return }
         if let tid = resume.turnId, tid > 0 {
             await open(tid, at: SavedReading.place(openedBy: tid) ?? (resume.scrollY > 0 ? .y(resume.scrollY) : nil)).task.value
         } else if let file = resume.file, !file.isEmpty {
@@ -610,7 +584,7 @@ public final class AppState {
         }
     }
 
-    /// The daemon keeps which answers nobody has opened, for all devices. An older one does not, and says so.
+    /// The daemon keeps which answers nobody has opened, for all devices.
     func noteSeen() {
         guard isInFront(), opening == nil, let turn = conversation.newestTurn else { return }
         for index in historyFeed.items.indices where conversation.shows(turn: historyFeed.items[index].turnId) {
@@ -946,15 +920,6 @@ public final class AppState {
             // stream_start / stream_chunk / stream_done events bind onto this card seamlessly.
             if let optimistic = data?["optimisticTurn"]?.objectValue {
                 showOptimistic(optimistic)
-            } else {
-                let optimisticPayload: [String: AnyCodable] = [
-                    "optimistic": .bool(true),
-                    "localId": .string(fallbackLocalId),
-                    "prompt": .string(trimmed),
-                    "profile": "default",
-                    "createdAt": .string("Just now"),
-                ]
-                tell("stream_start", optimisticPayload)
             }
         } catch {
             lastArrival?.cancel()
@@ -1070,14 +1035,11 @@ public final class AppState {
 
     private func queue(_ trimmed: String, for convId: UInt64) async -> Arrival {
         do {
-            let reply = try await bridge.send(command: "queue_prompt", fields: [
+            _ = try await bridge.send(command: "queue_prompt", fields: [
                 "conversation_id": .uint(convId),
                 "prompt": .string(trimmed),
             ])
-            let message = InboxMessage(
-                atMs: Int64(Date().timeIntervalSince1970 * 1000), text: trimmed, turnId: reply?["turnId"]?.uint64Value
-            )
-            conversation.receive(.queued(conversationId: convId, message: message), stream: nil)
+            conversation.receive(.queued(conversationId: convId, message: InboxMessage(text: trimmed)), stream: nil)
             return .there
         } catch {
             showToast("\(copy.composer.notQueued): \(error.localizedDescription)", kind: .error)
@@ -1090,7 +1052,6 @@ public final class AppState {
         guard let turn = message.turnId else { return }
         let page = page.number
         let problem = action == .nudge ? copy.composer.notNudged : copy.composer.notRemoved
-        if action == .nudge, isAwaitingAnswer { return showToast(problem, kind: .warning) }
         do {
             // By its own number this stops it alone, and only while it waits.
             let reply = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(turn)])
@@ -1098,21 +1059,9 @@ public final class AppState {
         } catch {
             return showToast("\(problem): \(error.localizedDescription)", kind: .error)
         }
-        conversation.receive(.withdrawn(turnId: turn), stream: nil)
-        if action == .nudge { await nudge(message.text, on: page) }
-    }
-
-    private func nudge(_ text: String, on page: Int) async {
-        let draft = Draft(text: text)
-        await inOrder(draft) {
-            // While a question is open, the daemon takes whatever is sent as the answer to it. One can have come
-            // since the button was pressed.
-            guard self.page.number != page || !self.isAwaitingAnswer else {
-                self.showToast(self.copy.composer.notNudged, kind: .warning)
-                return .failed
-            }
-            return await self.deliver(text, draft, on: page, interrupt: true)
-        }
+        guard action == .nudge else { return }
+        let draft = Draft(text: message.text)
+        await inOrder(draft) { await self.deliver(message.text, draft, on: page, interrupt: true) }
     }
 
     func attach(to conversationId: UInt64) async throws {
@@ -1385,11 +1334,19 @@ public final class AppState {
     public func refreshStatus() async {
         do {
             let live = try await bridge.send(command: "status", as: BridgeStatus.self)
-            // What no stream here follows begins, asks and ends unnoticed.
+            // What no stream here follows begins, asks and ends unnoticed, also in the conversation on the screen.
             let states = { (threads: [ViewerActiveThread]) in threads.map { "\($0.turnId) \($0.status) \($0.pendingQuestion?.question ?? "")" } }
-            let hasChanged = Set(states(status.activeThreads)) != Set(states(live.activeThreads))
+            let hasChanged = status.handled != live.handled || Set(states(status.activeThreads)) != Set(states(live.activeThreads))
             status = live
-            if hasChanged { await loadHistory(quietly: true) }
+            guard hasChanged else { return }
+            await loadHistory(quietly: true)
+            let rows = historyFeed.activeThreads.map(ConversationRow.active) + historyFeed.items.map(ConversationRow.ended)
+            if !isStreaming, opening == nil, let shown = conversation.newestTurn,
+               rows.contains(where: { conversation.shows(turn: $0.id) && $0.turnId > shown })
+            {
+                try? await reloadThread(at: shown)
+                noteSeen()
+            }
         } catch {
             status.daemonConnected = false
         }

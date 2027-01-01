@@ -143,21 +143,6 @@ public final class ThemeManager {
         notifyThemeChanged()
     }
 
-    public func applyBootPalette(_ bootPalette: WallpaperPalette?, systemDarkOverride: Bool? = nil) {
-        var changed = false
-        if let bootPalette, bootPalette != customPalette {
-            customPalette = bootPalette
-            changed = true
-        }
-        if let override = systemDarkOverride, override != systemDark {
-            systemDark = override
-            changed = true
-        }
-        if changed {
-            notifyThemeChanged()
-        }
-    }
-
     public func startObservingSystemAppearance() {
         stopObserving()
 

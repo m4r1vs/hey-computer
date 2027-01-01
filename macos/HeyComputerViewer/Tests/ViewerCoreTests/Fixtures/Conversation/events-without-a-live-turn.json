@@ -8,7 +8,7 @@
     {"type": "stream_status_note", "id": 57, "turnId": 57, "note": {"at_ms": 1700000001000, "kind": "status", "text": "Searching"}},
     {"type": "stream_question", "id": 57, "turnId": 57, "conversationId": 12, "question": {"question": "Morning or evening?", "kind": "open", "asked_at_ms": 1700000002000}},
     {"type": "stream_question_cleared", "id": 57, "turnId": 57, "conversationId": 12, "answer": "Morning"},
-    {"type": "stream_inbox_queued", "conversationId": 12, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices."}},
+    {"type": "stream_inbox_queued", "conversationId": 12, "message": {"at_ms": 1700000003000, "from": "user", "text": "Also show the prices.", "turn_id": 60}},
     {"type": "stream_widget", "id": 57, "turnId": 57, "widget": {"id": "departures", "kind": "transit_board", "title": "Departures", "data": {"rows": 2}}, "widgets": [{"id": "departures", "kind": "transit_board", "title": "Departures", "data": {"rows": 2}}]},
     {"type": "stream_reset", "id": 57, "turnId": 57},
     {"type": "stream_attach_ended", "conversationId": 12, "message": "thread #12 is not running"}

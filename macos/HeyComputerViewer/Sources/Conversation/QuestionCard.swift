@@ -82,7 +82,13 @@ public struct QuestionCard: View {
     private var asked: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let heading {
-                HStack(alignment: .lastTextBaseline, spacing: 12) {
+                HStack(spacing: 12) {
+                    Text("?")
+                        .font(.system(size: 15, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background { Cookie(lobes: 9).fill(.tint).prominentTint(needsYou) }
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(heading.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
                         label
@@ -141,6 +147,24 @@ public struct QuestionCard: View {
         }
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+    }
+}
+
+/// A circle with waves around it: in front of a conversation that asks, and turning, of one that runs.
+public struct Cookie: Shape {
+    let lobes: Int
+
+    public init(lobes: Int) { self.lobes = lobes }
+
+    public func path(in box: CGRect) -> Path {
+        Path { path in
+            path.addLines((0..<144).map { step in
+                let angle = CGFloat(step) / 72 * .pi
+                let radius = min(box.width, box.height) / 2 * (0.92 + 0.08 * cos(CGFloat(lobes) * angle))
+                return CGPoint(x: box.midX + radius * sin(angle), y: box.midY - radius * cos(angle))
+            })
+            path.closeSubpath()
+        }
     }
 }
 

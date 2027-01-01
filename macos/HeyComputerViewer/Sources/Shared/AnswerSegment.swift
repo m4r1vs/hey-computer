@@ -31,7 +31,7 @@ public enum AnswerSegment: Equatable, Sendable {
     }
 
     /// Those of a message whose answer has the widgets `widgets`. `nil` if it has
-    /// none, as from an older bridge: then only the whole HTML is there.
+    /// none, as a document: then only the whole HTML is there.
     ///
     /// A segment that cannot be read is left out, and a card that no segment names
     /// comes last, so that nothing newer than this app costs a card.

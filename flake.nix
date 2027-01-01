@@ -503,7 +503,7 @@
 
           cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
-          for asset in viewer.css markdown.css markdown.js turn.json copy.json code.json; do
+          for asset in viewer.css markdown.css markdown.js turn.json code.json; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
           cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"

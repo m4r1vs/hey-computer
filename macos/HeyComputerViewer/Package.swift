@@ -24,7 +24,9 @@ let package = Package(
     targets: [
         .target(
             name: "ViewerShared",
-            path: "Sources/Shared"
+            path: "Sources/Shared",
+            // In the code, because `flake.nix` copies the program alone into the app.
+            resources: [.embedInCode("copy.json")]
         ),
         // One part of an answer in a web view. It knows neither the app's state nor
         // its socket, so that its tests can run it alone.

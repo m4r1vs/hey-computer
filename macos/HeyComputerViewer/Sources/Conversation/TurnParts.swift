@@ -208,7 +208,7 @@ private struct PendingCard: View {
 public struct TurnQueue: View {
     let messages: [InboxMessage]
     let canNudge: Bool
-    /// Only one that was sent from here can be taken back: it has the number of its turn.
+    /// Not for one from another conversation, which has no number of a turn.
     let act: (QueueAction, InboxMessage) -> Void
     let copy: SharedCopy
 
@@ -274,7 +274,7 @@ public struct TurnBanners: View {
         self.copy = copy
     }
 
-    public static func isEmpty(_ turn: ViewerTurn) -> Bool { banners(of: turn, .fallback).isEmpty }
+    public static func isEmpty(_ turn: ViewerTurn) -> Bool { banners(of: turn, .shared).isEmpty }
 
     public var body: some View {
         let banners = Self.banners(of: turn, copy)
@@ -350,7 +350,7 @@ public struct TurnFooter: View {
     public var body: some View {
         HStack(spacing: 12) {
             Flow(spacing: 12) {
-                if !turn.createdAt.isEmpty { Text(turn.createdAt) }
+                if !turn.createdAt.isEmpty { Text(Self.time(turn.createdAt, today: Date.now.localDate, copy.time)) }
                 if let profile = Self.profile(of: turn) { Text(profile) }
                 if let schedule = turn.scheduleName, !schedule.isEmpty { Label(schedule, systemImage: "calendar.badge.clock") }
                 if showsInfo {
@@ -376,6 +376,15 @@ public struct TurnFooter: View {
         .padding(.top, hasLine ? 11 : 0)
         .overlay(alignment: .top) { if hasLine { Rectangle().fill(.primary.opacity(0.14)).frame(height: 0.5) } }
         .turnColumn()
+    }
+
+    /// The day, which today does not need, and the time of day.
+    static func time(_ at: String, today: String, _ words: SharedCopy.Time) -> String {
+        let parts = at.split(separator: " ", maxSplits: 1)
+        // Until the daemon has said when, it is a word.
+        guard parts.count == 2, at.first?.isNumber == true else { return at }
+        let time = String(parts[1].prefix(5))
+        return parts[0] == today ? time : "\(words.day(String(parts[0]), today: today)) · \(time)"
     }
 
     static func profile(of turn: ViewerTurn) -> String? {

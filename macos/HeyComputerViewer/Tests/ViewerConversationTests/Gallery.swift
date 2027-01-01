@@ -81,7 +81,7 @@ final class Gallery: XCTestCase {
                 CardView(
                     card: card, input: CardInput(), isSuperseded: shot.isSuperseded,
                     abilities: CardAbilities(isAnswering: shot.isAnswering, hasDaemonActions: true),
-                    copy: SharedCopy.fallback.card, image: { _ in Self.picture }, perform: { _ in .accepted }
+                    copy: SharedCopy.shared.card, image: { _ in Self.picture }, perform: { _ in .accepted }
                 )
             }
         }
@@ -158,7 +158,7 @@ final class Gallery: XCTestCase {
         try await draw(name, widths: [720, 560, 360], accents: ProcessInfo.processInfo.environment["HC_LOOKS_ACCENTS"].flatMap(Int.init) ?? 1) {
             CardView(
                 card: card, input: input, isSuperseded: isSuperseded, abilities: CardAbilities(hasDaemonActions: true),
-                copy: SharedCopy.fallback.card, image: { url in
+                copy: SharedCopy.shared.card, image: { url in
                     if url.scheme == "scene" { return await scenes.image(at: url) }
                     return Self.photo(url)
                 }, perform: { _ in .accepted }
@@ -174,7 +174,7 @@ final class Gallery: XCTestCase {
     }
 
     func testDrawTheTurns() async throws {
-        let copy = SharedCopy.fallback
+        let copy = SharedCopy.shared
         let notes = [
             StatusNote(atMs: 1_773_500_000_000, kind: "status", text: "Reading the calendar"),
             StatusNote(atMs: 1_773_500_004_000, kind: "question", text: "Which train do you want to take?", answer: "The early one"),

@@ -74,16 +74,15 @@ use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn, rende
 use crate::store;
 use crate::transport::{self, Transport};
 use crate::viewer_core::actions::{self, SnippetOutcome, ViewerResumeState};
-use crate::viewer_core::loader::{self, ViewerHistoryFeed, ViewerThread};
+use crate::viewer_core::loader::{self, ViewerThread};
 use crate::viewer_core::segments::{self, AnswerRenderer};
 use crate::viewer_core::stream::{
     self, AskStreamParams, AttachStreamParams, CardActionReply, CardPress, StreamUiEvent,
 };
 use crate::viewer_core::{
-    self, LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
-    build_live_stream_start_payload, build_profile_thinking_labels, parse_hc_local_image_uri,
-    resolve_assets_dir, resolve_live_prompt_visibility, resolve_local_image_path, safe_join_asset,
-    thread_run_state_as_str,
+    self, LiveCompletedTurnInput, build_live_completed_turn, build_live_stream_start_payload,
+    build_profile_thinking_labels, parse_hc_local_image_uri, resolve_assets_dir,
+    resolve_live_prompt_visibility, resolve_local_image_path, thread_run_state_as_str,
 };
 
 /// Maximum incoming NDJSON request line accepted from stdin (16 MiB).
@@ -299,10 +298,6 @@ impl BridgeState {
         }
     }
 
-    fn clone_last_thread(&self) -> Option<ViewerThread> {
-        self.last_thread.lock().ok().and_then(|g| g.clone())
-    }
-
     fn resolve_export_dir(&self) -> Result<PathBuf> {
         #[cfg(test)]
         if let Some(ref dir) = self.cfg.export_dir_override {
@@ -474,20 +469,7 @@ struct BridgeAttachmentInput {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgeCommand {
-    Boot {
-        #[serde(default, alias = "turnId")]
-        turn_id: Option<u64>,
-        #[serde(default)]
-        file: Option<String>,
-        #[serde(default)]
-        history: bool,
-        #[serde(default)]
-        recall: Option<String>,
-        #[serde(default)]
-        resume: bool,
-        #[serde(default, alias = "focusComposer")]
-        focus_composer: bool,
-    },
+    Boot {},
     LoadHistory {
         #[serde(default)]
         query: Option<String>,
@@ -572,18 +554,12 @@ enum BridgeCommand {
         scope: Option<String>,
         #[serde(default, alias = "turnId")]
         turn_id: Option<u64>,
-        #[serde(default, alias = "turnIndex")]
-        turn_index: Option<usize>,
         #[serde(default, alias = "filePath")]
         file_path: Option<String>,
         #[serde(default)]
         markdown: Option<String>,
         #[serde(default)]
         title: Option<String>,
-        #[serde(default, alias = "widgetHtmlByTurn")]
-        widget_html_by_turn: Option<Vec<Option<String>>>,
-        #[serde(default)]
-        turns: Option<Vec<Value>>,
     },
     SendToRemarkable {
         url: String,
@@ -595,16 +571,8 @@ enum BridgeCommand {
     SaveToVault {
         #[serde(alias = "markdown", alias = "text")]
         content: String,
-        #[serde(default, alias = "title")]
-        heading: Option<String>,
-        #[serde(default)]
-        date: Option<String>,
-        #[serde(default, alias = "taskMode")]
-        task_mode: bool,
-        #[serde(default)]
-        mode: Option<String>,
-        #[serde(default)]
-        section: Option<String>,
+        title: String,
+        mode: String,
     },
     ResolveLocalImage {
         uri: String,
@@ -648,27 +616,7 @@ Command Dispatcher
 
 async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result<Value> {
     match cmd {
-        BridgeCommand::Boot {
-            turn_id,
-            file,
-            history,
-            recall,
-            resume,
-            focus_composer,
-        } => {
-            handle_boot(
-                state,
-                BootArgs {
-                    turn_id,
-                    file,
-                    history,
-                    recall,
-                    resume,
-                    focus_composer,
-                },
-            )
-            .await
-        }
+        BridgeCommand::Boot {} => handle_boot(state).await,
         BridgeCommand::LoadHistory { query, limit } => {
             handle_load_history(state, query, limit).await
         }
@@ -731,12 +679,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
             format,
             scope,
             turn_id,
-            turn_index,
             file_path,
             markdown,
             title,
-            widget_html_by_turn,
-            turns,
         } => {
             handle_export_answer(
                 state,
@@ -744,12 +689,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
                     format,
                     scope,
                     turn_id,
-                    turn_index,
                     file_path,
                     markdown,
                     title,
-                    widget_html_by_turn,
-                    turns,
                 },
             )
             .await
@@ -761,12 +703,9 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
         } => handle_send_to_remarkable(state, url, title, request_id),
         BridgeCommand::SaveToVault {
             content,
-            heading,
-            date,
-            task_mode,
+            title,
             mode,
-            section,
-        } => handle_save_to_vault(state, content, heading, date, task_mode, mode, section).await,
+        } => handle_save_to_vault(state, content, title, mode).await,
         BridgeCommand::ResolveLocalImage { uri } => handle_resolve_local_image(state, uri).await,
         BridgeCommand::CardPicture(wanted) => handle_card_picture(state, wanted).await,
         BridgeCommand::SaveViewState {
@@ -782,174 +721,34 @@ async fn dispatch_command(state: Arc<BridgeState>, cmd: BridgeCommand) -> Result
 1. Boot
 -------------------------------------------------------------------------- */
 
-struct BootArgs {
-    turn_id: Option<u64>,
-    file: Option<String>,
-    history: bool,
-    recall: Option<String>,
-    resume: bool,
-    focus_composer: bool,
-}
-
-async fn handle_boot(state: Arc<BridgeState>, args: BootArgs) -> Result<Value> {
+async fn handle_boot(state: Arc<BridgeState>) -> Result<Value> {
     let config = state.effective_config();
     let state_dir = state.cfg.state_dir.clone();
     let local_store_dir = state.local_store_dir();
     let transport = state.effective_transport();
-    let vault_configured = state.cfg.vault.is_some();
-    let skills_dir_configured = state.cfg.skills_dir.is_some();
-    let state_dir_configured = state_dir.is_some();
-    let assets_dir = state.cfg.assets_dir.display().to_string();
-
-    let resume_state = run_off_runtime({
-        let sd = state_dir.clone();
-        move || actions::load_viewer_resume_state(sd.as_deref())
+    let present = config.present.clone();
+    let (resume_state, history, remarkable_available) = run_off_runtime(move || {
+        (
+            actions::load_viewer_resume_state(state_dir.as_deref()),
+            viewer_core::query_history_feed_with_live_status_transport(
+                local_store_dir.as_deref(),
+                transport.as_ref(),
+                "",
+                30,
+            ),
+            actions::is_remarkable_available(&present),
+        )
     })
     .await?;
 
-    let explicit_target =
-        args.turn_id.is_some() || args.file.is_some() || args.history || args.recall.is_some();
-
-    let mut eff_turn_id = args.turn_id.filter(|&id| id > 0);
-    let mut eff_file = args
-        .file
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    if args.resume
-        && !explicit_target
-        && let Some(ref saved) = resume_state
-    {
-        eff_turn_id = saved.turn_id;
-        eff_file = saved
-            .file
-            .as_ref()
-            .filter(|p| p.exists())
-            .map(|p| p.display().to_string());
-    }
-
-    let recall_query = args.recall.clone().unwrap_or_default();
-    let cfg_for_io = config.clone();
-    let transport_for_io = transport.clone();
-    let recall_for_io = recall_query.clone();
-
-    let loaded = run_off_runtime(move || -> Result<BootLoadedData> {
-        let history_feed = viewer_core::query_history_feed_with_live_status_transport(
-            local_store_dir.as_deref(),
-            transport_for_io.as_ref(),
-            &recall_for_io,
-            30,
-        );
-
-        let mut initial_view: &'static str = "history";
-        let mut thread: Option<ViewerThread> = None;
-        let mut markdown_doc: Option<Value> = None;
-
-        if args.history || args.recall.is_some() {
-            initial_view = "history";
-            if let Some(tid) = eff_turn_id
-                && let Ok(Some((th, _))) = loader::load_thread_for_turn_with_transport(
-                    local_store_dir.as_deref(),
-                    transport_for_io.as_ref(),
-                    tid,
-                    false,
-                )
-            {
-                thread = Some(th);
-            }
-        } else if let Some(ref raw_file) = eff_file {
-            let expanded = expand_user_path(raw_file);
-            if let Some(tid) = loader::parse_numeric_turn_arg(&expanded) {
-                if let Ok(Some((th, _))) = loader::load_thread_for_turn_with_transport(
-                    local_store_dir.as_deref(),
-                    transport_for_io.as_ref(),
-                    tid,
-                    false,
-                ) {
-                    thread = Some(th);
-                    initial_view = "thread";
-                }
-            } else if let Some(tid) = loader::parse_answer_filename_turn_id(&expanded)
-                && let Ok(Some((th, _))) = loader::load_thread_for_turn_with_transport(
-                    local_store_dir.as_deref(),
-                    transport_for_io.as_ref(),
-                    tid,
-                    false,
-                )
-            {
-                thread = Some(th);
-                initial_view = "thread";
-            } else {
-                let doc = render_markdown_file_sync(&expanded)?;
-                markdown_doc = Some(doc);
-                initial_view = "markdown";
-            }
-        } else if let Some(tid) = eff_turn_id {
-            if let Ok(Some((th, _))) = loader::load_thread_for_turn_with_transport(
-                local_store_dir.as_deref(),
-                transport_for_io.as_ref(),
-                tid,
-                false,
-            ) {
-                thread = Some(th);
-                initial_view = "thread";
-            }
-        } else if let Ok((th, _)) = loader::resolve_initial_thread_with_transport(
-            local_store_dir.as_deref(),
-            transport_for_io.as_ref(),
-            None,
-            None,
-            false,
-        ) && !th.turns.is_empty()
-        {
-            thread = Some(th);
-            initial_view = "thread";
-        }
-
-        let remarkable_available = actions::is_remarkable_available(&cfg_for_io.present);
-
-        Ok(BootLoadedData {
-            initial_view,
-            thread,
-            markdown_doc,
-            history: history_feed,
-            remarkable_available,
-        })
-    })
-    .await??;
-
-    if let Some(ref th) = loaded.thread {
-        state.set_last_thread(th.clone());
-    }
-
-    let available_profiles = build_available_profiles(&config);
-    let profile_thinking_labels = build_profile_thinking_labels(&config);
-
     Ok(json!({
-        "availableProfiles": available_profiles,
-        "profileThinkingLabels": profile_thinking_labels,
-        "vaultConfigured": vault_configured,
-        "skillsDirConfigured": skills_dir_configured,
-        "stateDirConfigured": state_dir_configured,
-        "remarkableAvailable": loaded.remarkable_available,
+        "profileThinkingLabels": build_profile_thinking_labels(&config),
+        "remarkableAvailable": remarkable_available,
         "remarkableDir": config.present.remarkable_dir,
-        "assetsDir": assets_dir,
+        "assetsDir": state.cfg.assets_dir.display().to_string(),
         "resumeState": resume_state,
-        "focusComposer": args.focus_composer,
-        "initialView": loaded.initial_view,
-        "thread": loaded.thread,
-        "markdownDoc": loaded.markdown_doc,
-        "history": loaded.history,
+        "history": history,
     }))
-}
-
-struct BootLoadedData {
-    initial_view: &'static str,
-    thread: Option<ViewerThread>,
-    markdown_doc: Option<Value>,
-    history: ViewerHistoryFeed,
-    remarkable_available: bool,
 }
 
 /* --------------------------------------------------------------------------
@@ -2222,12 +2021,9 @@ struct ExportArgs {
     format: String,
     scope: Option<String>,
     turn_id: Option<u64>,
-    turn_index: Option<usize>,
     file_path: Option<String>,
     markdown: Option<String>,
     title: Option<String>,
-    widget_html_by_turn: Option<Vec<Option<String>>>,
-    turns: Option<Vec<Value>>,
 }
 
 async fn handle_export_answer(state: Arc<BridgeState>, args: ExportArgs) -> Result<Value> {
@@ -2236,9 +2032,7 @@ async fn handle_export_answer(state: Arc<BridgeState>, args: ExportArgs) -> Resu
     };
     let scope = ExportScope::parse(args.scope.as_deref().unwrap_or("current"));
 
-    let loaded_thread = if args.turns.is_none()
-        && let Some(tid) = args.turn_id.filter(|&id| id > 0)
-    {
+    let loaded_thread = if let Some(tid) = args.turn_id.filter(|&id| id > 0) {
         let local_store_dir = state.local_store_dir();
         let transport = state.effective_transport();
         run_off_runtime(move || {
@@ -2255,26 +2049,16 @@ async fn handle_export_answer(state: Arc<BridgeState>, args: ExportArgs) -> Resu
         None
     };
 
-    let doc = build_export_document(&state, &args, loaded_thread.as_ref(), scope).await?;
+    let doc = build_export_document(&args, loaded_thread.as_ref(), scope).await?;
     if doc.is_empty() {
         bail!("Nothing to export yet");
     }
 
     let today = store::local_today_ymd();
     let dir = state.resolve_export_dir()?;
-    let assets_dir = state.cfg.assets_dir.clone();
 
     tokio::task::spawn_blocking(move || -> Result<Value> {
-        let extra_css = if format == ExportFormat::Html
-            && doc.turns.iter().any(|t| t.widget_html.is_some())
-        {
-            safe_join_asset(&assets_dir, "viewer.css").and_then(|p| std::fs::read_to_string(p).ok())
-        } else {
-            None
-        };
-
-        let outcome =
-            actions::export_text_document_to_dir(&dir, &today, &doc, format, extra_css.as_deref())?;
+        let outcome = actions::export_text_document_to_dir(&dir, &today, &doc, format, None)?;
         Ok(json!({
             "format": outcome.format.extension(),
             "formatLabel": outcome.format.label(),
@@ -2288,86 +2072,10 @@ async fn handle_export_answer(state: Arc<BridgeState>, args: ExportArgs) -> Resu
 }
 
 async fn build_export_document(
-    state: &Arc<BridgeState>,
     args: &ExportArgs,
     loaded_thread: Option<&ViewerThread>,
     scope: ExportScope,
 ) -> Result<ExportDocument> {
-    let cached_thread = if loaded_thread.is_none() {
-        state.clone_last_thread()
-    } else {
-        None
-    };
-    let thread_ref = loaded_thread.or(cached_thread.as_ref());
-
-    if let Some(ref arr) = args.turns {
-        let all_turns: Vec<ExportTurn> = arr
-            .iter()
-            .filter_map(|item| {
-                let obj = item.as_object()?;
-                let markdown = obj
-                    .get("markdown")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let widget_html = obj
-                    .get("widgetHtml")
-                    .or_else(|| obj.get("widget_html"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                Some(ExportTurn {
-                    prompt: obj
-                        .get("prompt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    hide_prompt: obj
-                        .get("hidePrompt")
-                        .or_else(|| obj.get("hide_prompt"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    created_at: obj
-                        .get("createdAt")
-                        .or_else(|| obj.get("created_at"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    profile: obj
-                        .get("profile")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    lane: obj
-                        .get("lane")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    markdown,
-                    widget_html,
-                })
-            })
-            .collect();
-        let title = args
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| thread_ref.map(|t| t.title.as_str()))
-            .unwrap_or(crate::copy::shared().brand.app.as_str());
-        let created_at = thread_ref.map(|t| t.created_at.as_str()).unwrap_or("");
-        let project_slug = thread_ref.and_then(|t| t.project_slug.clone());
-        return Ok(ExportDocument::from_turns(
-            title,
-            created_at,
-            project_slug,
-            &all_turns,
-            scope,
-            args.turn_index,
-        ));
-    }
-
     if let Some(ref raw_md) = args.markdown
         && !raw_md.trim().is_empty()
         && args.turn_id.is_none()
@@ -2444,34 +2152,23 @@ async fn build_export_document(
         ));
     }
 
-    if let Some(th) = thread_ref {
-        let widget_by_turn = args.widget_html_by_turn.as_deref().unwrap_or(&[]);
+    if let Some(th) = loaded_thread {
         let all_turns: Vec<ExportTurn> = th
             .turns
             .iter()
-            .enumerate()
-            .map(|(idx, turn)| {
-                let widget_html = widget_by_turn
-                    .get(idx)
-                    .and_then(|opt| opt.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                ExportTurn {
-                    prompt: turn.prompt.clone(),
-                    hide_prompt: turn.hide_prompt,
-                    created_at: turn.created_at.clone(),
-                    profile: turn.profile.clone(),
-                    lane: turn.lane.clone(),
-                    markdown: turn.markdown.clone(),
-                    widget_html,
-                }
+            .map(|turn| ExportTurn {
+                prompt: turn.prompt.clone(),
+                hide_prompt: turn.hide_prompt,
+                created_at: turn.created_at.clone(),
+                profile: turn.profile.clone(),
+                lane: turn.lane.clone(),
+                markdown: turn.markdown.clone(),
+                widget_html: None,
             })
             .collect();
-        let current_idx = args.turn_index.or_else(|| {
-            args.turn_id
-                .and_then(|tid| th.turns.iter().position(|t| t.turn_id == Some(tid)))
-        });
+        let current_idx = args
+            .turn_id
+            .and_then(|tid| th.turns.iter().position(|t| t.turn_id == Some(tid)));
         let title = args
             .title
             .as_deref()
@@ -2601,43 +2298,12 @@ fn handle_send_to_remarkable(
 async fn handle_save_to_vault(
     state: Arc<BridgeState>,
     content: String,
-    heading: Option<String>,
-    _date: Option<String>,
-    task_mode: bool,
-    mode: Option<String>,
-    section: Option<String>,
+    title: String,
+    mode: String,
 ) -> Result<Value> {
-    let eff_mode = if task_mode {
-        "prepend_task".to_string()
-    } else {
-        mode.unwrap_or_else(|| "append".to_string())
-    };
-    let eff_title = heading
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(crate::copy::shared().brand.app.as_str())
-        .to_string();
-    let eff_section = section.or_else(|| {
-        if task_mode {
-            heading
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        } else {
-            None
-        }
-    });
     let vault = state.cfg.vault.clone();
     let out = tokio::task::spawn_blocking(move || {
-        actions::save_to_vault(
-            vault.as_deref(),
-            &eff_mode,
-            &eff_title,
-            &content,
-            eff_section.as_deref(),
-        )
+        actions::save_to_vault(vault.as_deref(), &mode, &title, &content, None)
     })
     .await
     .context("vault save worker panicked")??;
@@ -3372,11 +3038,7 @@ mod tests {
         let boot = read_json_line(&mut out).await;
         assert_eq!(boot["id"], 1);
         assert_eq!(boot["ok"], true);
-        assert_eq!(boot["data"]["initialView"], "thread");
-        assert_eq!(boot["data"]["vaultConfigured"], true);
-        assert_eq!(boot["data"]["skillsDirConfigured"], true);
-        assert_eq!(boot["data"]["stateDirConfigured"], true);
-        assert_eq!(boot["data"]["thread"]["turns"][0]["turnId"], 7);
+        assert_eq!(boot["data"]["history"]["items"][0]["turnId"], 7);
 
         // 2. load_history with FTS5 recall query
         send_cmd(
@@ -3408,7 +3070,8 @@ mod tests {
             json!({
                 "type": "save_to_vault",
                 "content": "Buy milk",
-                "task_mode": true
+                "title": "Shopping",
+                "mode": "append"
             }),
         )
         .await;
@@ -3417,7 +3080,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&journal_file)
                 .unwrap()
-                .contains("- [ ] Buy milk")
+                .contains("Shopping\n\nBuy milk")
         );
 
         // 5. save_view_state persists mode 0600 viewer_last.json

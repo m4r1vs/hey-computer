@@ -224,14 +224,10 @@ final class BridgeModelsTests: XCTestCase {
     func testDecodesWave2ABridgeBootStatusAndRunCodeFixtures() throws {
         let bootJSON = #"""
         {
-          "availableProfiles": ["fast", "deep", "carbon"],
           "profileThinkingLabels": {
             "deep": "Pondering Hard…",
             "carbon": "Diving deep into this rabbit hole..."
           },
-          "vaultConfigured": true,
-          "skillsDirConfigured": true,
-          "stateDirConfigured": true,
           "remarkableAvailable": true,
           "remarkableDir": "/Reading/Morning Brief",
           "assetsDir": "/opt/hey-computer/assets",
@@ -239,16 +235,11 @@ final class BridgeModelsTests: XCTestCase {
             "view_mode": "thread",
             "turn_id": 42,
             "scroll_y": 320.0
-          },
-          "initialView": "thread",
-          "projects": [],
-          "schedules": []
+          }
         }
         """#
 
         let boot = try JSONDecoder().decode(BootPayload.self, from: Data(bootJSON.utf8))
-        XCTAssertEqual(boot.availableProfiles, ["fast", "deep", "carbon"])
-        XCTAssertTrue(boot.vaultConfigured)
         XCTAssertTrue(boot.remarkableAvailable)
         XCTAssertEqual(boot.resumeState?.turnId, 42)
         XCTAssertEqual(boot.resumeState?.scrollY, 320.0)

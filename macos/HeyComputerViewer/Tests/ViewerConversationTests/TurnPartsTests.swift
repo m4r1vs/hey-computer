@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class TurnPartsTests: XCTestCase {
-    private let copy = SharedCopy.fallback
+    private let copy = SharedCopy.shared
 
     private func banners(_ status: String, _ error: String? = nil, reason: String? = nil, denied: [String] = []) -> [TurnBanners.Banner] {
         TurnBanners.banners(of: ViewerTurn(id: "1", status: status, errorMessage: error, failReason: reason, denied: denied), copy)

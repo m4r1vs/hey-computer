@@ -11,14 +11,10 @@ final class ControlProtocolTests: XCTestCase {
             [
                 "--turn-id", "42",
                 "--schedule", "morning-brief",
-                "--schedules",
-                "--project", "alpha-core",
-                "--projects",
                 "--history",
                 "--recall", "quarterly roadmap",
                 "--resume",
-                "--memory",
-                "--new",
+                "--ask",
                 "--switcher",
                 "--focus-composer",
                 "--toggle",
@@ -47,22 +43,6 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertEqual(req.config, "/etc/hc/config.toml")
         XCTAssertEqual(req.socket, "/tmp/hc.sock")
         XCTAssertEqual(req.stateDir, "/tmp/hc-state")
-    }
-
-    /// Programs still pass them. Their pages are gone, and a new conversation begins in the prompt.
-    func testOldFlagsAndLinksLeadSomewhere() throws {
-        for flags in [["--projects"], ["--project", "boat"], ["--schedules"], ["--memory"]] {
-            XCTAssertEqual(try ViewerCLIArgs.parse(flags).get(), OpenRequest(history: true), "\(flags)")
-        }
-        XCTAssertEqual(try ViewerCLIArgs.parse(["--new"]).get(), OpenRequest(ask: true))
-        XCTAssertTrue(try ViewerCLIArgs.parse(["--ask", "--project", "boat"]).get().ask, "the prompt goes before the list")
-        for link in ["projects", "projects/boat", "schedules", "memory", "new", "open?memory=1", "open?project=boat", "open?new=1"] {
-            let url = try XCTUnwrap(URL(string: "hey-computer://\(link)"))
-            XCTAssertEqual(OpenRequest.from(url: url), OpenRequest(history: true), link)
-        }
-        // Lines of programs that know the old fields are read.
-        let old = Data(#"{"type":"open","turn_id":7,"projects":true,"new_thread":true}"#.utf8)
-        if case .open(let request) = try ControlProtocol.decodeRequest(from: old) { XCTAssertEqual(request.turnId, 7) } else { XCTFail() }
     }
 
     func testParseCLIEqualsSyntaxAndNumericPositionalHash() throws {
@@ -138,7 +118,7 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertTrue(historyReq.history)
         XCTAssertEqual(historyReq.recall, "swift")
 
-        let scheduleReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://schedules/morning-brief"))))
+        let scheduleReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://schedule/morning-brief"))))
         XCTAssertEqual(scheduleReq.schedule, "morning-brief")
 
         let turnRouteReq = try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: "hey-computer://turns/108"))))
@@ -180,7 +160,7 @@ final class ControlProtocolTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(OpenRequest.from(url: XCTUnwrap(URL(string: link)))).askContext)
 
         let adversarialSchedule = try XCTUnwrap(
-            URL(string: "hey-computer://schedules/alpha?config=/tmp/evil.toml&socket=/tmp/evil.sock&stateDir=/tmp/evil&path=/etc/passwd")
+            URL(string: "hey-computer://schedule/alpha?config=/tmp/evil.toml&socket=/tmp/evil.sock&stateDir=/tmp/evil&path=/etc/passwd")
         )
         let scheduleReq = try XCTUnwrap(OpenRequest.from(url: adversarialSchedule))
         XCTAssertEqual(scheduleReq.schedule, "alpha")
