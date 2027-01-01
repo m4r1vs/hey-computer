@@ -44,7 +44,9 @@ use gtk4::{gdk, gio, glib, graphene, prelude::*};
 use hey_computer::config::Config;
 use hey_computer::copy;
 use hey_computer::ipc;
-use hey_computer::protocol::{PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec};
+use hey_computer::protocol::{
+    InboxMessage, PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec,
+};
 use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
 use hey_computer::viewer_core::{
@@ -96,7 +98,8 @@ use self::stream::{
 };
 use self::theme::{DesktopTheme, app_roles, build_css, switcher_colors};
 use self::views::{
-    ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult, render_thread_view,
+    ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult,
+    live_turn_to_viewer_turn, render_thread_view,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -3436,6 +3439,26 @@ impl ViewerController {
         );
     }
 
+    /// The running answer ends here and stays as far as it came. Returns what
+    /// waits behind it, which still gets its turn after the one that interrupts.
+    fn end_interrupted(&self) -> Vec<InboxMessage> {
+        let Some(live) = self.live_turn.borrow_mut().take() else {
+            return Vec::new();
+        };
+        let mut thread = self.state.active_thread.borrow_mut();
+        let known = thread.turns.iter().position(|t| t.turn_id == live.turn_id);
+        let drop_cap = self.ui.borrow().drop_cap_enabled;
+        let mut turn = live_turn_to_viewer_turn(&live, known.map(|at| &thread.turns[at]), drop_cap);
+        turn.status = "cancelled".to_string();
+        turn.pending_question = None;
+        match known {
+            Some(at) => thread.turns[at] = turn,
+            None => thread.turns.push(turn),
+        }
+        self.ui.borrow_mut().thread = thread.clone();
+        live.queued_messages
+    }
+
     /// Goes on with the open conversation. Without one there is nothing to go on
     /// with: a new conversation starts in the overlays of the desktop.
     fn start_live_stream(self: &Rc<Self>, prompt: String, opts: LiveStreamOptions) {
@@ -3450,14 +3473,18 @@ impl ViewerController {
         let (prompt_for_ui, hide_prompt) =
             resolve_live_prompt_visibility(&prompt, opts.hide_prompt);
         let Some(transport) = self.state.effective_transport() else {
-            self.toasts.show(
-                "No daemon transport available (configure [client].api_url or set --socket)",
-                ToastKind::Error,
-            );
+            self.composer.give_back(&prompt);
+            self.toasts
+                .show(&copy::shared().composer.not_sent, ToastKind::Error);
             return;
         };
 
         detach_active_stream(&self.state);
+        let queued_messages = if opts.interrupt {
+            self.end_interrupted()
+        } else {
+            Vec::new()
+        };
         let created_at = store::format_local_timestamp(store::unix_timestamp_ms());
 
         *self.live_turn.borrow_mut() = Some(LiveTurnView {
@@ -3476,7 +3503,7 @@ impl ViewerController {
             widgets: Vec::new(),
             status_notes: Vec::new(),
             pending_question: None,
-            queued_messages: Vec::new(),
+            queued_messages,
             created_at,
             started_ms: Some(store::unix_timestamp_ms()),
         });
@@ -3926,7 +3953,7 @@ impl ViewerController {
                 self.state.active_conversation_id.set(None);
                 self.waiting.ended(conversation_id);
                 let target_tid = self.state.latest_turn_id.get().unwrap_or(conversation_id);
-                self.open_turn(target_tid);
+                self.open_turn_at_scroll(target_tid, self.main_scroll.vadjustment().value());
             }
         }
     }

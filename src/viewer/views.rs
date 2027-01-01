@@ -804,6 +804,9 @@ fn status_banner(title: &str, detail: &str, is_error: bool) -> gtk4::Box {
         .spacing(12)
         .css_classes(["hc-status-banner"])
         .build();
+    if !is_error {
+        banner.set_halign(gtk4::Align::Start);
+    }
     if is_error {
         banner.add_css_class("hc-error");
         let mark = failed_mark(24);
@@ -833,7 +836,7 @@ fn status_banner(title: &str, detail: &str, is_error: bool) -> gtk4::Box {
     banner
 }
 
-fn live_turn_to_viewer_turn(
+pub fn live_turn_to_viewer_turn(
     live: &LiveTurnView,
     base: Option<&ViewerTurn>,
     drop_cap: bool,
