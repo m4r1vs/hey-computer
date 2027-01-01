@@ -708,7 +708,6 @@ private fun OverlayComposer(
             if (completed != null) {
                 onStartFollowUpVoice(completed.turnId, completed.conversationId)
             } else if (streaming?.turnId != null) {
-                // The daemon takes it as the answer to the question.
                 onStartFollowUpVoice(streaming.turnId, streaming.conversationId)
             } else {
                 onStartVoiceFromEditing()

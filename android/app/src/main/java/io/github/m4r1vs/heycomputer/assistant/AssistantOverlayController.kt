@@ -741,6 +741,7 @@ class AssistantOverlayController(
         cancelPickerJobs()
         cancelSpeechAndDownload()
         cancelAutoDismiss()
+        if (answers(trimmed, replyToTurnId)) return
         if (replyToTurnId == null && tryHandleLocalAction(trimmed)) {
             return
         }
@@ -1013,6 +1014,15 @@ class AssistantOverlayController(
         }
     }
 
+    /** What is said or written in reply to a turn that asks is its answer, and the card comes back to show it. */
+    private fun answers(text: String, turnId: Long?): Boolean {
+        val asking = backend.activeTurn.value
+            ?.takeIf { turnId != null && it.turnId == turnId && it.isLive && it.pendingQuestion != null } ?: return false
+        applyActiveTurnSnapshot(asking)
+        onAnswerQuestion(text)
+        return true
+    }
+
     fun onCancelTurn() {
         val current = _uiState.value as? OverlayUiState.Streaming ?: return
         val turnId = current.turnId ?: return
@@ -1240,6 +1250,7 @@ class AssistantOverlayController(
                         _uiState.value = OverlayUiState.Editing(trimmed, current.conversationId, current.replyToTurnId)
                         return@startListening
                     }
+                    if (answers(trimmed, current.replyToTurnId)) return@startListening
                     // What goes along was seen above the words while they were said.
                     val message = cardChanges().messageOf(trimmed)
                     setFollowingActiveTurn(true)

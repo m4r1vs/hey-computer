@@ -75,7 +75,7 @@ fun ThinkingWave(
     cleared: ClearedQuestion? = null,
     onAnswer: (String) -> Unit = {},
     /** Ends the turn instead of answering. */
-    onStop: () -> Unit = {},
+    onStop: () -> Unit,
     onAnswered: (question: String, answer: String) -> Unit = { _, _ -> },
     /** What was sent as the answer from elsewhere, with [onAnswer] or not. */
     writtenAnswer: String? = null,

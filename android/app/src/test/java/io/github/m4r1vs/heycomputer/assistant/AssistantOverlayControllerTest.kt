@@ -277,6 +277,27 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
+    fun aQuestionIsAnsweredByVoice() = runTest {
+        val backend = FakeBackend(initialEnrollment = enrolledState())
+        backend.connectionFlow.value = CONNECTED
+        val speech = FakeSpeechController()
+        val open = asking("Which address?", askedAtMs = 1L)
+        backend.activeTurnFlow.value = open
+        withController(this, backend, speech, hasPermission = true) { controller ->
+            controller.onSessionShown(showActiveTurn = true)
+            advanceUntilIdle()
+            controller.onStartFollowUpVoice(requireNotNull(open.turnId), open.conversationId)
+            advanceUntilIdle()
+            speech.lastListeningCallback?.invoke(SpeechEvent.FinalResult("From home"))
+            advanceUntilIdle()
+
+            assertEquals(listOf(open.conversationId to "From home"), backend.answerCalls)
+            assertEquals(0, backend.askCalls.size)
+            assertEquals(open.promptText, (controller.uiState.value as OverlayUiState.Streaming).promptText)
+        }
+    }
+
+    @Test
     fun failedAnswerKeepsTheQuestionAndTheStep() = runTest {
         val backend = FakeBackend(initialEnrollment = enrolledState())
         backend.connectionFlow.value = CONNECTED
