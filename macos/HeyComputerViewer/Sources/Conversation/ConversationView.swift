@@ -834,8 +834,10 @@ public final class ConversationView: NSView {
             ))
         case .banners(let turn):
             host(view, TurnBanners(turn: turn, copy: copy))
-        case .queue(let messages):
-            host(view, TurnQueue(messages: messages, act: { [weak self] in self?.actions.queue($0, $1) }, copy: copy))
+        case .queue(let messages, let canNudge):
+            host(view, TurnQueue(
+                messages: messages, canNudge: canNudge, act: { [weak self] in self?.actions.queue($0, $1) }, copy: copy
+            ))
         case .footer(let turn, let showsInfo):
             host(view, TurnFooter(
                 turn: turn, showsInfo: showsInfo, copyAnswer: { [weak self] in self?.actions.copyAnswer(key) },

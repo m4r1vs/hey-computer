@@ -830,10 +830,10 @@ public final class AppState {
     }
 
     /// Text that does not come from the composer. It is there afterwards if it could not be sent.
-    func sendPromptText(_ text: String, to target: Target, interrupt: Bool = false) async {
+    func sendPromptText(_ text: String, to target: Target) async {
         let draft = Draft(text: text)
         let number = open(target)
-        await inOrder(draft) { await self.deliver(text, draft, on: number, interrupt: interrupt) }
+        await inOrder(draft) { await self.deliver(text, draft, on: number) }
     }
 
     private struct Draft {
@@ -1089,6 +1089,7 @@ public final class AppState {
         guard let turn = message.turnId else { return }
         let page = page.number
         let problem = action == .nudge ? copy.composer.notNudged : copy.composer.notRemoved
+        if action == .nudge, isAwaitingAnswer { return showToast(problem, kind: .warning) }
         do {
             // By its own number this stops it alone, and only while it waits.
             let reply = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(turn)])
@@ -1097,7 +1098,20 @@ public final class AppState {
             return showToast("\(problem): \(error.localizedDescription)", kind: .error)
         }
         conversation.receive(.withdrawn(turnId: turn), stream: nil)
-        if action == .nudge { await sendPromptText(message.text, to: .page(page), interrupt: true) }
+        if action == .nudge { await nudge(message.text, on: page) }
+    }
+
+    private func nudge(_ text: String, on page: Int) async {
+        let draft = Draft(text: text)
+        await inOrder(draft) {
+            // While a question is open, the daemon takes whatever is sent as the answer to it. One can have come
+            // since the button was pressed.
+            guard self.page.number != page || !self.isAwaitingAnswer else {
+                self.showToast(self.copy.composer.notNudged, kind: .warning)
+                return .failed
+            }
+            return await self.deliver(text, draft, on: page, interrupt: true)
+        }
     }
 
     func attach(to conversationId: UInt64) async throws {

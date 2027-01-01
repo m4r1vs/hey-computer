@@ -92,7 +92,11 @@ final class BridgeProcessTests: XCTestCase {
             my $waits_ = 0;
             if (open my $f, "<", "$dir/waiting") { $waits_ = grep { $_ == $id_ } <$f>; close $f }
             # One that was taken in already is not there any more.
-            $reply->({cancelled => JSON::PP::true, cancelledId => $waits_ && !-e "$dir/taken" ? $id_ : undef});
+            my $answer; $answer = sub {
+                return later(0.01, $answer) if -e "$dir/held";
+                $reply->({cancelled => JSON::PP::true, cancelledId => $waits_ && !-e "$dir/taken" ? $id_ : undef});
+            };
+            $answer->();
         } elsif ($type eq "answer_question") {
             note("answered $cmd->{conversation_id} $cmd->{answer}");
             return say_({id => $id, ok => JSON::PP::false, error => "too late"}) if $cmd->{answer} eq "late";
@@ -162,7 +166,7 @@ final class BridgeProcessTests: XCTestCase {
 
     private func launch(isPrompt: Bool = false) async {
         await quit()
-        for file in ["turns", "log", "card", "waiting", "taken"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
+        for file in ["turns", "log", "card", "waiting", "taken", "held"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
         state = AppState(bridge: BridgeClient(binaryOverride: folder.appendingPathComponent("bridge").path), isPrompt: isPrompt)
         await state.boot()
     }
@@ -676,6 +680,35 @@ final class BridgeProcessTests: XCTestCase {
         try await until("it is asked") { self.sent.count == 2 }
         XCTAssertTrue(log.contains("asked Later"))
         XCTAssertTrue(try XCTUnwrap(sent.last).hasSuffix(" at once"), "\(sent)")
+    }
+
+    /// The daemon takes all that is sent then as the answer.
+    func testANudgeIsNotTheAnswerToAQuestion() async throws {
+        func ask() {
+            state.handleBridgeEvent(BridgeEvent(event: "stream_question", streamId: state.page.stream, data: [
+                "turnId": .uint(turns[0].turn.turnId ?? 0), "question": ["question": "Which one?", "kind": "text", "asked_at_ms": 1],
+            ]))
+        }
+        var message = try await queueOne()
+        ask()
+        XCTAssertTrue(state.isAwaitingAnswer)
+        await state.act(.nudge, on: message)
+        XCTAssertEqual(turns.first?.queued.count, 1, "it goes on waiting")
+        XCTAssertEqual(log.filter { $0.hasPrefix("stopped") }, [])
+        try await until("it says so") { self.state.toasts.map(\.message) == [self.state.copy.composer.notNudged] }
+
+        // It comes while the message is taken back.
+        message = try await queueOne()
+        let held = folder.appendingPathComponent("held")
+        try Data().write(to: held)
+        let nudge = Task { await state.act(.nudge, on: message) }
+        try await until("it is taken back") { self.log.contains { $0.hasPrefix("stopped") } }
+        ask()
+        try FileManager.default.removeItem(at: held)
+        await nudge.value
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(state.composerText, "Later", "it is there to be sent again")
+        try await until("it says so") { self.state.toasts.map(\.message) == [self.state.copy.composer.notNudged] }
     }
 
     func testWhatWasTakenInAlreadyIsNotSentTwice() async throws {
