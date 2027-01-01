@@ -1,0 +1,52 @@
+/* What the overlay adds to the sheet of the app. Inside .wayland-shell the shell rules, so its names
+   of the colors are used everywhere. */
+window.hc-ask-window { background: transparent; }
+
+.hc-ask, .hc-ask textview, .hc-ask textview text { background: transparent; color: var(--on-primary-container); }
+.hc-ask-text { caret-color: var(--on-primary-container); font-weight: 600; }
+.hc-ask-text.hc-size-0 { font-size: 28px; }
+.hc-ask-text.hc-size-1 { font-size: 22px; }
+.hc-ask-text.hc-size-2 { font-size: 18px; }
+.hc-ask .hc-quiet { font-size: 28px; font-weight: 600; color: alpha(var(--on-primary-container), 0.6); }
+.hc-ask .hc-step { font-size: 20px; font-weight: 500; color: var(--on-primary-container); font-feature-settings: "tnum"; }
+.hc-ask-hint { font-size: 15px; font-weight: 500; color: alpha(var(--on-primary-container), 0.75); }
+
+button.hc-ask-act {
+  min-width: 64px;
+  min-height: 64px;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: var(--primary);
+  -gtk-icon-size: 30px;
+}
+button.hc-ask-act sign { color: var(--on-primary); }
+button.hc-ask-act:disabled { opacity: 0.5; }
+
+/* Of the whole window in the app, of a panel here */
+.hc-column.hc-ask-answer { padding: 20px 28px; }
+.hc-ask-answer .hc-turn-card { margin-bottom: 0; }
+.hc-ask-answer .hc-question-card { margin: 0 -28px -20px -28px; }
+.hc-ask-answer .hc-question-card:first-child { margin-top: -20px; }
+.hc-ask-foot .chip { min-height: 0; border: none; box-shadow: none; transition: border-radius 200ms; }
+.hc-ask-foot .chip:hover { background: var(--surface-container-highest); }
+.hc-ask-foot .chip:active { border-radius: 6px; }
+
+.hc-ask-failure { min-height: 56px; }
+.hc-ask-mark { min-width: 48px; min-height: 48px; border-radius: 24px; background: var(--error-container); color: var(--on-error-container); }
+.hc-ask-mark > sign { margin: 10px; }
+.hc-ask-title { font-size: 17px; font-weight: 600; }
+.hc-ask-detail { font-size: 14px; color: var(--on-surface-variant); }
+button.hc-ask-again {
+  min-height: 40px;
+  padding: 0 18px;
+  border: none;
+  border-radius: 20px;
+  background: var(--primary);
+  color: var(--on-primary);
+  box-shadow: none;
+  font-size: 15px;
+  font-weight: 600;
+}
+button.hc-ask-again:active { border-radius: 12px; }

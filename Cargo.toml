@@ -43,7 +43,7 @@ exclude = ["android/native"]
 default = ["viewer", "overlay", "menus"]
 viewer = ["dep:gtk4", "dep:markdown-reformed-gtk4", "markdown-reformed/math"]
 # Where you ask Computer on Linux, which looks like a part of the shell.
-overlay = ["viewer", "dep:gtk4-layer-shell", "dep:wayland-shell-daemon"]
+overlay = ["viewer", "menus", "dep:gtk4-layer-shell", "dep:wayland-shell-daemon"]
 # The menus of the launcher (`src/menus/`).
 menus = []
 

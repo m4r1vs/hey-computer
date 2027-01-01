@@ -11,7 +11,8 @@
 //! private directory, `mcp` its MCP configuration and the internal stdio MCP
 //! servers, `context` opt-in ambient time/desktop headers, `store` persistent
 //! SQLite state (`history.db`), `present` TTS and opening Hey Computer,
-//! `viewer` the Linux app (feature `viewer`), `viewer_core` what it shares with
+//! `viewer` the Linux app (feature `viewer`), `overlay` where you ask on Linux
+//! (feature `overlay`), `viewer_core` what it shares with
 //! `viewer_bridge` (the macOS app's stdio sidecar) and needs no toolkit, `render` answer
 //! exports (Markdown itself is read by `markdown-reformed`, which the
 //! Android app shares), `policy` the deny list and lane policies,
@@ -70,6 +71,8 @@ pub mod mock;
 pub mod node;
 pub mod notify;
 pub mod notify_filter;
+#[cfg(feature = "overlay")]
+pub mod overlay;
 pub mod policy;
 pub mod present;
 pub mod projects;

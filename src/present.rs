@@ -6149,6 +6149,7 @@ mod tests {
         config.speak = SpeakConfig {
             enabled: true,
             voice_only: true,
+            sounds: true,
             command: sh(format!(
                 "text=$(cat); n=0; \
                  while read -r line; do case $line in begin:*) n=$((n+1));; esac; done \
@@ -6500,6 +6501,7 @@ mod tests {
         config.speak = SpeakConfig {
             enabled: true,
             voice_only: true,
+            sounds: true,
             command: vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
