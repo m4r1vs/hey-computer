@@ -256,7 +256,8 @@ window.hc-window {
 .hc-switcher-field text { font-size: 20px; font-weight: 600; caret-color: var(--primary); }
 .hc-switcher-field text > placeholder { color: alpha(var(--on-primary-container), 0.7); }
 .hc-switcher-panel { padding: 12px; color: var(--on-surface); }
-.hc-switcher-rows { border-radius: 26px; }
+/* As round as the rows, or it cuts the outline of the first one */
+.hc-switcher-rows { border-radius: 20px; }
 .hc-search-field {
   min-height: 56px;
   padding: 0 24px 0 20px;
@@ -348,7 +349,7 @@ window.hc-window {
 .hc-answer:hover { background: alpha(var(--on-needs-you), 0.2); }
 .hc-answer:active, .hc-answer.hc-chosen { border-radius: 12px; }
 .hc-answer.hc-yes { background: var(--on-needs-you); color: var(--needs-you); }
-.hc-answer.hc-chosen { box-shadow: 0 0 0 2px var(--needs-you), 0 0 0 4px var(--on-needs-you); }
+.hc-answer.hc-chosen { outline: 2px solid var(--on-needs-you); outline-offset: 2px; }
 .hc-unseen-dot { min-width: 10px; min-height: 10px; border-radius: 5px; background: var(--primary); }
 .hc-mark-question { color: var(--on-needs-you); }
 .hc-mark-question .hc-mark-sign { color: var(--needs-you); font-size: 17px; font-weight: 800; }
