@@ -1101,8 +1101,24 @@ impl Stage {
             snapshot.push_clip(&clip);
             let case = (past.asked.words.high * past.asked.scale + 26.0).max(48.0);
             let down = (case + 2.0 * GAP) * motion.past.now();
-            self.request(snapshot, &past.asked, [past.at[0], past.at[1] + down], 1.0);
+            let at = [past.at[0], past.at[1] + down];
+            shadow(
+                snapshot,
+                &case_of(&past.asked, at, 1.0).outline([0.0; 2]),
+                1.0,
+            );
+            self.request(snapshot, &past.asked, at, 1.0);
             snapshot.pop();
+        }
+        // The answer stands as near as the request, so the shadow goes below it
+        let asked = imp.asked.borrow();
+        let asked = asked.as_ref().map(|asked| {
+            let t = motion.sent.now();
+            (asked, self.request_place(motion, asked, t), t)
+        });
+        if let Some((asked, at, t)) = asked {
+            let outline = case_of(asked, at, t).outline([0.0; 2]);
+            shadow(snapshot, &outline, smooth(0.3, 1.0, t.clamp(0.0, 1.0)));
         }
         if motion.open.now() > 0.5 {
             let seen = Body {
@@ -1171,58 +1187,48 @@ impl Stage {
         if part > 0.0 {
             self.snapshot_child(&parts.button, snapshot);
         }
-        if let Some(asked) = &*imp.asked.borrow() {
-            let t = motion.sent.now();
-            let at = self.request_place(motion, asked, t);
+        if let Some((asked, at, t)) = asked {
             self.request(snapshot, asked, at, t);
         }
     }
 
     /// The request, `t` of its way from the field to its place above the answer.
-    fn request(&self, snapshot: &gtk4::Snapshot, asked: &Asked, [x, y]: [f64; 2], t: f64) {
+    fn request(&self, snapshot: &gtk4::Snapshot, asked: &Asked, at: [f64; 2], t: f64) {
         let part = t.clamp(0.0, 1.0);
-        let scale = lerp(1.0, asked.scale, t);
-        let (wide, high) = (asked.words.wide * scale, asked.words.high * scale);
-        let small = asked.words.high * asked.scale;
-        let case = (small + 26.0).max(48.0);
-        let (side, above) = (
-            lerp(18.0, 2.0 * GAP, part),
-            lerp(10.0, (case - small) / 2.0, part),
-        );
-        let high = high + 2.0 * above;
-        let body = Body {
-            x: x - side,
-            y: y - above,
-            wide: wide + 2.0 * side,
-            high,
-            round: (2.0 * GAP).min(high / 2.0),
-        };
-        let outline = body.outline([0.0; 2]);
+        let outline = case_of(asked, at, t).outline([0.0; 2]);
         // In the field it has no body of its own yet, or the wave would show its outline
         let tone = smooth(0.1, 0.8, part);
         let mut fill = role("primary-container").mix(role("surface"), tone);
         fill.0[3] = smooth(0.0, 0.14, part);
-        // The answer stands as near, so no shadow falls on it
-        let around = outline.bounds().inset_r(-60.0, -60.0);
-        let lit = body.high + 60.0 + GAP;
-        snapshot.push_clip(&graphene::Rect::new(
-            around.x(),
-            around.y(),
-            around.width(),
-            lit as f32,
-        ));
-        shadow(snapshot, &outline, smooth(0.3, 1.0, part));
-        snapshot.pop();
         snapshot.push_rounded_clip(&outline);
         snapshot.append_color(&rgba(fill), outline.bounds());
         snapshot.pop();
         let ink = role("on-primary-container").mix(role("on-surface"), tone);
-        write(snapshot, &asked.words.layout, [x, y], scale, ink);
+        let scale = lerp(1.0, asked.scale, t);
+        write(snapshot, &asked.words.layout, at, scale, ink);
     }
 
     /// The state of the wave changes, and the face with it.
     pub fn set_state(&self, state: State) {
         self.parts().bar.set_state(state);
+    }
+}
+
+/// The body around the words of a request at `x`, `y`.
+fn case_of(asked: &Asked, [x, y]: [f64; 2], t: f64) -> Body {
+    let part = t.clamp(0.0, 1.0);
+    let scale = lerp(1.0, asked.scale, t);
+    let small = asked.words.high * asked.scale;
+    let case = (small + 26.0).max(48.0);
+    let side = lerp(18.0, 2.0 * GAP, part);
+    let above = lerp(10.0, (case - small) / 2.0, part);
+    let high = asked.words.high * scale + 2.0 * above;
+    Body {
+        x: x - side,
+        y: y - above,
+        wide: asked.words.wide * scale + 2.0 * side,
+        high,
+        round: (2.0 * GAP).min(high / 2.0),
     }
 }
 
