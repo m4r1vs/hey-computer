@@ -10180,7 +10180,7 @@ async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
     let (snap2, mut att2) = ipc::attach_request(&h.socket, cid_a).await.unwrap();
     assert!(matches!(snap2, Reply::ThreadSnapshot { .. }));
 
-    let (_q2_id, mut q2_client) = ipc::ask_request(
+    let (q2_id, mut q2_client) = ipc::ask_request(
         &h.socket,
         &Request::Ask {
             text: "queued_turn2".to_string(),
@@ -10214,6 +10214,7 @@ async fn e2e_ongoing_thread_queue_next_steer_now_and_live_attach() {
         } => {
             assert_eq!(conversation_id, cid_a);
             assert_eq!(message.text, "queued_turn2");
+            assert_eq!(message.turn_id, Some(q2_id));
         }
         other => panic!("expected InboxQueued on attached stream, got {other:?}"),
     }

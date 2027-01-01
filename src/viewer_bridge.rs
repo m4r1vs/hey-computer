@@ -4687,6 +4687,7 @@ mod tests {
                         at_ms: 2,
                         from: "user".to_string(),
                         text: "And back".to_string(),
+                        turn_id: None,
                     },
                 },
                 Reply::QuestionCleared {

@@ -378,6 +378,10 @@ pub struct InboxMessage {
     /// Sender label (e.g. `"user"` or `"thread:#42"`).
     pub from: String,
     pub text: String,
+    /// The turn that the message gets when it is asked. `cancel` with it takes the message back,
+    /// from any device. Missing for what another thread sent, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
 }
 
 /// Live execution state of an active or queued user thread.
@@ -3998,6 +4002,7 @@ mod tests {
             at_ms: 1_700_000_000_200,
             from: "thread:#42".to_string(),
             text: "Tests finished".to_string(),
+            turn_id: None,
         };
         let sample_active = ActiveThreadSummary {
             conversation_id: 7,

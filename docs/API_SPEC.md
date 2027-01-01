@@ -127,7 +127,11 @@ properties and treat unknown `type`/`op` values as opaque.
   It comes once, and before any text: the rest of the stream, to its `answer` or `failed`, repeats
   what the streams of `turn_id` say.
 - `reset {id}`: discard the chunks and widgets streamed so far for that turn.
-- `question`: answer with `answer_question {conversation_id, answer}`; then `question_cleared`.
+- `question`: answer with `answer_question {conversation_id, answer}`; then `question_cleared`. An
+  `ask` with `reply_to` that conversation is its answer too, also with `interrupt: true`: while a
+  question is open nothing can be nudged, so do not offer it.
+- `inbox_queued` and `thread_snapshot.queued_messages`: a message with a `turn_id` waits for its
+  turn, and `cancel {id: turn_id}` takes it back. One from another thread has none.
 - A cancelled turn ends with `failed` reason `cancelled`; a server shutdown with `agent_down`.
 
 **Disconnecting** (closing the NDJSON response or the WebSocket, or `cancel_request`) closes the

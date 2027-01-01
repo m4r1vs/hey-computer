@@ -276,6 +276,9 @@ data class InboxMessage(
     val atMs: Long,
     val from: String,
     val text: String,
+    /** The turn that the message gets when it is asked: cancel it to take the message back. */
+    @SerialName("turn_id")
+    val turnId: Long? = null,
 )
 
 @Serializable

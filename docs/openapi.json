@@ -2011,6 +2011,15 @@
           },
           "text": {
             "type": "string"
+          },
+          "turn_id": {
+            "description": "The turn that the message gets when it is asked. `cancel` with it takes the message back,\nfrom any device. Missing for what another thread sent, and from an older server.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
