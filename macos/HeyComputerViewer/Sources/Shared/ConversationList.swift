@@ -104,7 +104,8 @@ public struct ConversationSection: Equatable, Identifiable, Sendable {
         let active = feed.activeThreads.map(ConversationRow.active), ended = feed.items.map(ConversationRow.ended)
         if isSearch {
             var known = Set<UInt64>()
-            return [.init(title: nil, rows: (active + ended).filter { known.insert($0.id).inserted })]
+            let rows = (active + ended).filter { known.insert($0.id).inserted }
+            return rows.isEmpty ? [] : [.init(title: nil, rows: rows)]
         }
         var sections: [ConversationSection] = []
         if !active.isEmpty { sections.append(.init(title: nil, rows: active)) }
