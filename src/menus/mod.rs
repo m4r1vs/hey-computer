@@ -327,6 +327,7 @@ mod tests {
                 now_ms: 0,
                 items: vec![],
                 active_threads: vec![],
+                older_unseen: vec![],
             })
         });
         let mut window = bench.open(Page::History, &bench.tools(&daemon));

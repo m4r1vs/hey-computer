@@ -133,6 +133,28 @@ pub struct ViewerActiveThread {
 pub struct ViewerHistoryFeed {
     pub active_threads: Vec<ViewerActiveThread>,
     pub items: Vec<HistoryEntry>,
+    /// Why this is not what the daemon has now. The rest is then what this device has stored, or
+    /// nothing, so an app must not say "no conversations" and nothing can be answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<FeedProblem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedProblem {
+    /// There is no way to the daemon, or from it to the server.
+    Offline,
+    /// It was asked and had no list.
+    Failed,
+}
+
+impl FeedProblem {
+    fn feed(self) -> ViewerHistoryFeed {
+        ViewerHistoryFeed {
+            problem: Some(self),
+            ..ViewerHistoryFeed::default()
+        }
+    }
 }
 
 fn default_turn_count() -> usize {
@@ -1344,10 +1366,12 @@ pub fn query_history_feed_with_transport(
         };
         match crate::viewer_core::stream::send_rpc_blocking(t, &req) {
             Ok(crate::protocol::Reply::HistoryFeed {
-                items,
+                mut items,
                 active_threads,
+                older_unseen,
                 ..
             }) => {
+                items.extend(older_unseen);
                 let lower_q = trimmed.to_ascii_lowercase();
                 let active_threads = active_threads
                     .into_iter()
@@ -1358,17 +1382,29 @@ pub fn query_history_feed_with_transport(
                 return ViewerHistoryFeed {
                     active_threads,
                     items,
+                    problem: None,
                 };
+            }
+            // Of a host node: it runs, and its server is not to be reached
+            Ok(crate::protocol::Reply::Error { message })
+                if message == crate::node::NOT_CONNECTED
+                    || message == crate::node::LOST_IN_FLIGHT =>
+            {
+                return FeedProblem::Offline.feed();
             }
             Ok(other) => {
                 tracing::warn!("unexpected history feed reply: {other:?}");
-                return ViewerHistoryFeed::default();
+                return FeedProblem::Failed.feed();
             }
             Err(err) => {
                 if t.is_remote() || !is_local_daemon_not_running(&err) {
                     tracing::warn!("history feed RPC failed: {err:#}");
-                    return ViewerHistoryFeed::default();
+                    return FeedProblem::Offline.feed();
                 }
+                return ViewerHistoryFeed {
+                    problem: Some(FeedProblem::Offline),
+                    ..query_history_feed(state_dir, query, limit)
+                };
             }
         }
     }
@@ -1397,7 +1433,8 @@ pub fn query_history_feed(
         project: None,
     };
     match store::history_feed(dir, &opts) {
-        Ok(feed) => {
+        Ok(mut feed) => {
+            feed.items.append(&mut feed.older_unseen);
             let lower_q = trimmed.to_ascii_lowercase();
             let active_threads = feed
                 .active_threads
@@ -1409,11 +1446,12 @@ pub fn query_history_feed(
             ViewerHistoryFeed {
                 active_threads,
                 items,
+                problem: None,
             }
         }
         Err(err) => {
             tracing::warn!("history feed query failed: {err:#}");
-            ViewerHistoryFeed::default()
+            FeedProblem::Failed.feed()
         }
     }
 }

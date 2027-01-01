@@ -346,6 +346,7 @@ impl List for History {
     }
 
     fn take(&mut self, mut feed: HistoryFeed) {
+        feed.items.append(&mut feed.older_unseen);
         store::unseen_first(&mut feed.items);
         self.feed = Some(feed);
     }
@@ -716,6 +717,7 @@ mod tests {
                 now_ms: 1,
                 items: vec![],
                 active_threads: vec![],
+                older_unseen: vec![],
             })
         });
         let (mut window, _tools) = opened(&bench, &daemon).await;

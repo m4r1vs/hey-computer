@@ -9282,6 +9282,7 @@
             "type": "array"
           },
           "items": {
+            "description": "The newest `limit` conversations.",
             "items": {
               "$ref": "#/components/schemas/HistoryItem"
             },
@@ -9290,6 +9291,13 @@
           "now_ms": {
             "format": "int64",
             "type": "integer"
+          },
+          "older_unseen": {
+            "description": "Older conversations than `items` with an answer that nobody has opened, the newest\nfirst. At most 20, and none for a search or with `no_threads`.",
+            "items": {
+              "$ref": "#/components/schemas/HistoryItem"
+            },
+            "type": "array"
           },
           "type": {
             "const": "history_feed",

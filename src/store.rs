@@ -903,6 +903,9 @@ impl Store {
                             ) {
                                 tracing::warn!("cannot finish turn {id}: {e}");
                             } else {
+                                if let Err(e) = see_older_runs_conn(&conn, id) {
+                                    tracing::warn!("{e:#}");
+                                }
                                 maybe_prune(&conn, &mut turns_since_prune);
                             }
                         }
@@ -2692,6 +2695,19 @@ fn mark_seen_conn(conn: &Connection, id: u64) -> Result<usize> {
     .with_context(|| format!("marking turn {id} as seen"))
 }
 
+/// A schedule tells its news with its newest run. Every run is a conversation
+/// of its own, so without this a schedule that nobody reads would fill the front
+/// of each list with one mark a day.
+fn see_older_runs_conn(conn: &Connection, id: u64) -> Result<usize> {
+    conn.execute(
+        "UPDATE turns SET unseen = 0
+         WHERE unseen = 1 AND id < ?1
+           AND schedule_id = (SELECT schedule_id FROM turns WHERE id = ?1 AND unseen = 1)",
+        params![id as i64],
+    )
+    .with_context(|| format!("marking the runs before turn {id} as seen"))
+}
+
 fn prune_connection(conn: &Connection, history: &HistoryConfig, now_ms: i64) -> Result<usize> {
     let mut deleted = 0usize;
     // Hidden caller turns expire after `suppressed_days` (or 7 days when
@@ -4471,6 +4487,15 @@ pub struct HistoryItem {
     pub failed: bool,
 }
 
+/// The most of [`HistoryFeed::older_unseen`].
+pub const MAX_OLDER_UNSEEN: usize = 20;
+
+/// In place of the condition of the query for `HistoryFeed::items`, whose last one is `(?6, ?7)`.
+const OLDER_UNSEEN: &str = "WHERE rn = 1
+                   AND (created_at, id) < (?6, ?7)
+                   AND EXISTS(SELECT 1 FROM turns u
+                              WHERE u.unseen = 1 AND u.conversation_id = conv_id)";
+
 /// Puts what was finished and not seen in front of the rest, and leaves the
 /// order of both by time. The feed itself stays in the order of time, because
 /// its clients make a heading for each day on the way.
@@ -4486,7 +4511,13 @@ pub struct HistoryFeed {
     pub query: Option<String>,
     #[serde(alias = "active_tasks")]
     pub active_threads: Vec<HistoryActiveThread>,
+    /// The newest `limit` conversations.
     pub items: Vec<HistoryItem>,
+    /// Older ones than `items` that have an answer nobody has opened, the newest first and no more
+    /// than [`MAX_OLDER_UNSEEN`]. They are not in `items`, because a run of a schedule that nobody
+    /// opens stays unseen, and enough of them would leave no room for what somebody just read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub older_unseen: Vec<HistoryItem>,
 }
 
 /// Collapse whitespace, strip control/bidi chars, and truncate to `max` chars
@@ -4623,6 +4654,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
 
     let Some(conn) = open_reader_connection(state_dir)? else {
         return Ok(HistoryFeed {
+            older_unseen: Vec::new(),
             now_ms,
             query: raw_query,
             active_threads: Vec::new(),
@@ -4739,6 +4771,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
 
     // 2. History items: FTS5 search when query is provided, else chronological (optionally thread-collapsed).
     let mut items = Vec::new();
+    let mut older_unseen = Vec::new();
     if let Some(ref q) = raw_query {
         if let Some(fts_query) = build_fts_query(q, false) {
             let sql = if opts.no_threads {
@@ -4923,9 +4956,7 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
                         project_slug, root_origin
                  FROM filtered
                  WHERE rn = 1
-                 ORDER BY EXISTS(SELECT 1 FROM turns u
-                                 WHERE u.unseen = 1 AND u.conversation_id = conv_id) DESC,
-                          created_at DESC, id DESC
+                 ORDER BY created_at DESC, id DESC
                  LIMIT ?5"
             )
         };
@@ -4937,17 +4968,36 @@ pub fn history_feed(state_dir: &Path, opts: &HistoryFeedOptions) -> Result<Histo
         for row in rows {
             items.push(row?);
         }
-        // The limit leaves out nothing that was not seen, however old it is.
-        // What is left is in the order of time all the same.
-        items.sort_by_key(|item: &HistoryItem| std::cmp::Reverse((item.created_at_ms, item.id)));
+        if !opts.no_threads
+            && items.len() as i64 == limit
+            && let Some(last) = items.last()
+        {
+            let sql = sql.replace("WHERE rn = 1", OLDER_UNSEEN);
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![
+                    lane_param,
+                    opts.since_ms,
+                    show_hidden,
+                    project_param,
+                    MAX_OLDER_UNSEEN as i64,
+                    last.created_at_ms,
+                    last.id as i64
+                ],
+                |row| row_to_history_item(row, now_ms),
+            )?;
+            older_unseen = rows.collect::<rusqlite::Result<_>>()?;
+        }
     }
     mark_history_items(&conn, &mut items, opts.no_threads)?;
+    mark_history_items(&conn, &mut older_unseen, opts.no_threads)?;
 
     Ok(HistoryFeed {
         now_ms,
         query: raw_query,
         active_threads,
         items,
+        older_unseen,
     })
 }
 
@@ -11671,6 +11721,68 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// More marks than the limit once hid every conversation that had been read.
+    #[tokio::test]
+    async fn many_unseen_answers_leave_the_newest_conversations_in_the_feed() {
+        let dir = scratch("unseen-many");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        for id in 1..=40 {
+            let at = id as i64 * 1_000;
+            store.create_turn(turn(id, Lane::Automated, TurnStatus::Running, id, at, "q"));
+            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
+        }
+        for id in 41..=43 {
+            let at = id as i64 * 1_000;
+            store.create_turn(turn(id, Lane::Thread, TurnStatus::Running, id, at, "q"));
+            store.finish_completed(id, format!("Answer {id}"), vec![], at + 10);
+            store.mark_seen(id).await.unwrap();
+        }
+        store.flush().await;
+        let opts = HistoryFeedOptions {
+            limit: 5,
+            ..HistoryFeedOptions::default()
+        };
+        let feed = history_feed(&dir, &opts).unwrap();
+        let ids = |items: &[HistoryItem]| items.iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(&feed.items), [43, 42, 41, 40, 39]);
+        let older: Vec<u64> = (39 - MAX_OLDER_UNSEEN as u64..39).rev().collect();
+        assert_eq!(ids(&feed.older_unseen), older);
+        assert!(feed.older_unseen.iter().all(|i| i.unseen));
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_run_of_a_schedule_is_unseen() {
+        let dir = scratch("unseen-runs");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        for (id, schedule_id) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(1))] {
+            store.create_turn(NewTurn {
+                schedule_id,
+                ..turn(id, Lane::Automated, TurnStatus::Running, id, 1_000, "q")
+            });
+            store.finish_completed(id, format!("Answer {id}"), vec![], 2_000);
+        }
+        // A run with nothing to say takes no news away.
+        store.create_turn(NewTurn {
+            schedule_id: Some(2),
+            ..turn(5, Lane::Automated, TurnStatus::Running, 5, 3_000, "q")
+        });
+        store.finish_suppressed(5, "OK".to_string(), 3_100);
+        store.flush().await;
+        let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
+        let mut unseen: Vec<u64> = feed
+            .items
+            .iter()
+            .filter(|i| i.unseen)
+            .map(|i| i.id)
+            .collect();
+        unseen.sort_unstable();
+        assert_eq!(unseen, [1, 3, 4]);
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn the_feed_keeps_what_was_not_seen_and_says_what_failed() {
         let dir = scratch("unseen-feed");
@@ -11700,6 +11812,7 @@ mod tests {
         store.finish_cancelled(9, FailReason::Cancelled, "stopped".to_string(), 7_100);
         store.flush().await;
 
+        let older = std::cell::RefCell::new(Vec::new());
         let feed = |query: Option<&str>, limit, no_threads, include_failed| {
             let opts = HistoryFeedOptions {
                 query: query.map(str::to_string),
@@ -11708,15 +11821,17 @@ mod tests {
                 include_failed,
                 ..HistoryFeedOptions::default()
             };
-            let items = history_feed(&dir, &opts).unwrap().items;
+            let feed = history_feed(&dir, &opts).unwrap();
+            older.replace(feed.older_unseen.iter().map(|i| (i.id, i.unseen)).collect());
             let row = |i: HistoryItem| (i.id, i.unseen, i.failed);
-            items.into_iter().map(row).collect::<Vec<_>>()
+            feed.items.into_iter().map(row).collect::<Vec<_>>()
         };
         // In the order of time, and the old one in spite of the limit.
         assert_eq!(
             feed(None, 3, false, false),
-            [(5, false, false), (4, false, true), (1, true, false)]
+            [(5, false, false), (4, false, true), (3, false, false)]
         );
+        assert_eq!(older.take(), [(1, true)]);
         assert_eq!(
             feed(None, 9, false, true),
             [
@@ -11732,6 +11847,8 @@ mod tests {
             feed(None, 3, true, true),
             [(9, false, false), (8, false, true), (7, false, true)]
         );
+        // Within the limit it is no second time in the other list, nor is it for the command line.
+        assert_eq!(older.take(), []);
         let mut found = feed(Some("bread"), 9, false, false);
         found.sort_unstable();
         assert_eq!(found.len(), 5);

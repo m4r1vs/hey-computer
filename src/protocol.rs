@@ -1626,8 +1626,13 @@ pub enum Reply {
     },
     HistoryFeed {
         now_ms: i64,
+        /// The newest `limit` conversations.
         items: Vec<crate::store::HistoryItem>,
         active_threads: Vec<crate::store::HistoryActiveThread>,
+        /// Older conversations than `items` with an answer that nobody has opened, the newest
+        /// first. At most 20, and none for a search or with `no_threads`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        older_unseen: Vec<crate::store::HistoryItem>,
     },
     Turn {
         turn: Option<Box<crate::store::TurnRecord>>,
