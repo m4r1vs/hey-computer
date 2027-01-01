@@ -263,7 +263,7 @@ public enum StepLabel: Equatable, Sendable {
 
     /// The words for the label. `thinkingLabels` are those of the profiles, from the boot payload.
     public func text(
-        copy: SharedCopy = .fallback,
+        copy: SharedCopy = .shared,
         profile: String = "",
         thinkingLabels: [String: String] = [:]
     ) -> String {

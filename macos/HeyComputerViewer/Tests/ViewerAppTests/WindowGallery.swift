@@ -97,21 +97,21 @@ final class WindowGallery: XCTestCase {
                 let sheets = VStack(spacing: 24) {
                     HStack(alignment: .top, spacing: 24) {
                         ExportSheetView(
-                            documentTitle: "The ferry", hasExportableContent: true, copy: .fallback, accentColor: accent, onSelectFormat: { _ in }, onClose: {}
+                            documentTitle: "The ferry", hasExportableContent: true, copy: .shared, accentColor: accent, onSelectFormat: { _ in }, onClose: {}
                         )
                         SnippetConfirmSheet(
-                            request: SnippetConfirmState(code: "true", lang: "sh", preview: "true"), copy: .fallback, accentColor: accent,
+                            request: SnippetConfirmState(code: "true", lang: "sh", preview: "true"), copy: .shared, accentColor: accent,
                             onConfirm: {}, onCancel: {}
                         )
                     }
-                    ShortcutsSheetView(copy: .fallback, accentColor: accent) {}
+                    ShortcutsSheetView(copy: .shared, accentColor: accent) {}
                 }
                 let question = PendingQuestion(question: "Which one do you want to take?", options: ["The early one, at seven from the north quay", "The one at nine", "None"])
                 let lights = try Self.card("expand/hue_rooms"), every = try Self.card("authored/every_element")
                 let cards = HStack(alignment: .top, spacing: 24) {
                     VStack(spacing: 24) {
-                        TurnSteps(notes: [], label: "Thinking…", isOpen: false, toggle: {}, copy: .fallback)
-                        TurnQuestion(question: question, answer: { _ in nil }, copy: .fallback)
+                        TurnSteps(notes: [], label: "Thinking…", isOpen: false, toggle: {}, copy: .shared)
+                        TurnQuestion(question: question, answer: { _ in nil }, copy: .shared)
                         lights
                     }
                     every
@@ -172,7 +172,7 @@ final class WindowGallery: XCTestCase {
         let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file.standardizedFileURL))
         return CardView(
             card: try XCTUnwrap(Card(view: raw["view"])), input: CardInput(), isSuperseded: false,
-            abilities: CardAbilities(hasDaemonActions: true), copy: SharedCopy.fallback.card, perform: { _ in .accepted }
+            abilities: CardAbilities(hasDaemonActions: true), copy: SharedCopy.shared.card, perform: { _ in .accepted }
         ).environment(\.codeColors, AssetResolver.codeColors(bootAssetsDir: nil))
     }
 

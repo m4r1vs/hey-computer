@@ -671,7 +671,7 @@ final class CardTests: XCTestCase {
     }
 
     func testAReplyIsReadAsWhatItMeansForTheReader() {
-        let copy = SharedCopy.fallback.card
+        let copy = SharedCopy.shared.card
         let done = CardReply(["actionId": "a", "outcome": "done", "message": "", "widgets": [
             ["turn_id": 7, "widget": ["id": "a", "kind": "tasks", "title": "Tasks", "data": [:], "rev": "b"]],
             ["turn_id": 7],

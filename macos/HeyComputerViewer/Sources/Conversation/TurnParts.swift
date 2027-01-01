@@ -274,7 +274,7 @@ public struct TurnBanners: View {
         self.copy = copy
     }
 
-    public static func isEmpty(_ turn: ViewerTurn) -> Bool { banners(of: turn, .fallback).isEmpty }
+    public static func isEmpty(_ turn: ViewerTurn) -> Bool { banners(of: turn, .shared).isEmpty }
 
     public var body: some View {
         let banners = Self.banners(of: turn, copy)

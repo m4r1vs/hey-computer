@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 
 final class ConversationListTests: XCTestCase {
-    private let copy = SharedCopy.fallback
+    private let copy = SharedCopy.shared
     /// Noon, wherever this runs.
     private let now = DateComponents(calendar: Calendar(identifier: .gregorian), year: 2026, month: 12, day: 29, hour: 12).date!
 

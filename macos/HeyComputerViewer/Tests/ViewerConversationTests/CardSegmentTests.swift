@@ -12,7 +12,7 @@ final class CardSegmentTests: XCTestCase {
 
     override func setUp() async throws {
         calls = []
-        context = CardContext(copy: SharedCopy.fallback.card, code: CodeColors(), accent: .blue)
+        context = CardContext(copy: SharedCopy.shared.card, code: CodeColors(), accent: .blue)
         context.send = { [self] in calls.append("send \($0)") }
         context.compose = { [self] in calls.append("compose \($0) \($1 ?? "-")") }
         context.open = { [self] in calls.append("open \($0)") }
@@ -201,7 +201,7 @@ final class CardSegmentTests: XCTestCase {
         let segment = CardSegment(key: CardKey(turn: .id(1), card: "a"), context: context)
         segment.show(old, in: turns[0], of: state, isAnswering: false)
         XCTAssertEqual(segment.host.model.card?.title, "A map")
-        XCTAssertEqual(segment.host.model.card?.children, [.text(SharedCopy.fallback.card.unavailable, role: .note, tone: .neutral)])
+        XCTAssertEqual(segment.host.model.card?.children, [.text(SharedCopy.shared.card.unavailable, role: .note, tone: .neutral)])
         XCTAssertGreaterThan(segment.height(forWidth: 720), 40)
         // The daemon is a new one after a while.
         segment.show(widget("a"), in: turns[0], of: state, isAnswering: false)
@@ -209,7 +209,7 @@ final class CardSegmentTests: XCTestCase {
         var nameless = old
         nameless.title = ""
         segment.show(nameless, in: turns[0], of: state, isAnswering: false)
-        XCTAssertEqual(segment.host.model.card?.title, SharedCopy.fallback.card.unavailable)
+        XCTAssertEqual(segment.host.model.card?.title, SharedCopy.shared.card.unavailable)
         XCTAssertEqual(segment.host.model.card?.children, [])
     }
 }

@@ -1,10 +1,14 @@
 import Foundation
 
-/// Canonical shared copy from `assets/copy.json`, shared across macOS, Linux, and Android.
+/// The words of every app, from `assets/copy.json`, which is compiled in (`Package.swift`).
 public struct SharedCopy: Decodable, Equatable, Sendable {
     public struct Brand: Decodable, Equatable, Sendable {
         public let app: String
         public let ai: String
+    }
+
+    public struct Sections: Decodable, Equatable, Sendable {
+        public let conversations: String
     }
 
     public struct Ask: Decodable, Equatable, Sendable {
@@ -219,6 +223,7 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
     }
 
     public let brand: Brand
+    public let sections: Sections
     public let ask: Ask
     public let list: List
     public let thinking: Thinking
@@ -239,221 +244,8 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         ]
     }
 
-    /// Safe fallback used only if `copy.json` cannot be loaded at runtime.
-    /// `SharedCopyTests` enforces exact equality with `assets/copy.json`.
-    public static let fallback = SharedCopy(
-        brand: Brand(
-            app: "Hey Computer",
-            ai: "Computer"
-        ),
-        ask: Ask(
-            action: "Ask Computer",
-            placeholder: "Ask Computer…",
-            queuePlaceholder: "Queue follow-up…"
-        ),
-        list: List(
-            all: "All conversations",
-            search: "Search conversations…",
-            clearSearch: "Clear search",
-            searching: "Searching…",
-            loading: "Loading conversations…",
-            noMatches: "No matching conversations",
-            noMatchesHint: "Try a different search term.",
-            running: "Running",
-            queued: "Queued",
-            moreQueued: "{n} more queued",
-            unseen: "Not seen yet",
-            needsInput: "1 needs your input",
-            needInput: "{n} need your input",
-            oneTurn: "1 turn",
-            turns: "{n} turns",
-            open: "Open conversation",
-            notLoaded: "Could not load the conversations",
-            onlyThisDevice: "No connection, so only this device was searched"
-        ),
-        thinking: Thinking(
-            deep: "Pondering hard…",
-            carbon: "Diving deep into this rabbit hole…"
-        ),
-        turn: Turn(
-            thinking: "Thinking…",
-            streaming: "Streaming…",
-            queued: "Queued…",
-            resuming: "Resuming…",
-            takenIn: "Added to the running answer",
-            retrying: "Retrying with deep profile…",
-            waitingForInput: "Needs your input",
-            waitingForCoding: "Waiting for coding session…",
-            oneStep: "1 step",
-            steps: "{n} steps",
-            showSteps: "Show steps",
-            hideSteps: "Hide steps",
-            needsInput: "Needs your input",
-            needsInputShort: "Input?",
-            yes: "Yes",
-            no: "No",
-            answerHint: "Type your answer…",
-            sendAnswer: "Send answer",
-            copyAnswer: "Copy answer",
-            cancelled: "Stopped",
-            failed: "Could not answer",
-            failedDetail: "Computer could not complete this request.",
-            refused: "Refused commands",
-            noOutput: "(no output)"
-        ),
-        composer: Composer(
-            send: "Send",
-            stop: "Stop",
-            dictate: "Dictate",
-            stopDictating: "Stop dictating",
-            listening: "Listening…",
-            nothingHeard: "Nothing heard",
-            queue: "Queue follow-up",
-            waiting: "Queued follow-ups",
-            nudge: "Nudge",
-            nudgeNow: "Nudge now",
-            nudgeHint: "Interrupt and redirect",
-            remove: "Remove",
-            attach: "Attach files or images",
-            removeAttachment: "Remove attachment",
-            notAttached: "Could not attach every file",
-            notSent: "Your message was not sent. It is still in the composer.",
-            notQueued: "Could not queue the follow-up",
-            notNudged: "Could not nudge Computer",
-            notRemoved: "Could not remove the follow-up",
-            notStopped: "Could not stop it",
-            answerNotSent: "Could not send the answer"
-        ),
-        action: Action(
-            copy: "Copy",
-            copied: "Copied",
-            copyCode: "Copy code",
-            nothingToCopy: "Nothing to copy yet",
-            readAloud: "Read aloud",
-            stopReading: "Stop reading",
-            nothingToRead: "Nothing to read aloud yet",
-            info: "Info",
-            export: "Export",
-            nothingToExport: "Nothing to export yet",
-            refresh: "Refresh",
-            reply: "Reply",
-            answer: "Answer",
-            open: "Open",
-            openInApp: "Open in Hey Computer",
-            more: "More",
-            back: "Back",
-            close: "Close",
-            cancel: "Cancel",
-            done: "Done",
-            find: "Find in page…",
-            shortcuts: "Keyboard shortcuts",
-            notOpened: "Could not open the conversation"
-        ),
-        time: Time(
-            today: "Today",
-            yesterday: "Yesterday",
-            day: "{weekday} {day} {month}",
-            dayOfYear: "{weekday} {day} {month} {year}",
-            justNow: "Just now",
-            minutesAgo: "{n}m ago",
-            hoursAgo: "{n}h ago",
-            daysAgo: "{n}d ago",
-            seconds: "{n}s",
-            minutes: "{m}m {s}s",
-            hours: "{h}h {m}m",
-            weekdays: [
-                "Mon",
-                "Tue",
-                "Wed",
-                "Thu",
-                "Fri",
-                "Sat",
-                "Sun",
-            ],
-            months: [
-                "January",
-                "February",
-                "March",
-                "April",
-                "May",
-                "June",
-                "July",
-                "August",
-                "September",
-                "October",
-                "November",
-                "December",
-            ]
-        ),
-        fail: Fail(
-            cancelled: "Request cancelled",
-            timeout: "Request timed out",
-            limitReached: "Limit reached",
-            agentDown: "Computer is not running",
-            keyringLocked: "Keyring is locked",
-            agentError: "Computer refused the request",
-            denied: "Command refused",
-            empty: "No answer",
-            networkError: "Network error",
-            mayHaveArrived: "Connection lost. Your message may have arrived.",
-            unknown: "Request failed"
-        ),
-        empty: Empty(
-            conversations: "No conversations yet"
-        ),
-        exportSheet: ExportSheet(
-            hint: "Goes to the Downloads folder and replaces no file there.",
-            thisAnswer: "This answer",
-            wholeConversation: "Whole conversation",
-            markdown: "Markdown",
-            webPage: "Web page",
-            plainText: "Plain text"
-        ),
-        shortcuts: Shortcuts(
-            hint: "Single letters work while you do not write. Esc takes one layer after the other away and never stops an answer.",
-            scrolling: "Scrolling",
-            thisConversation: "This conversation",
-            composer: "Composer",
-            scroll: "Scroll down / up",
-            halfPage: "Half a page down / up",
-            lineUp: "One line up",
-            ends: "Go to the start / end",
-            history: "Go back / forward",
-            goTo: "Go to another conversation",
-            choose: "Choose a conversation and open it",
-            chooseAnswer: "Choose an answer to a question",
-            find: "Find in the conversation, or in the list",
-            nextMatch: "Next / previous match",
-            copy: "Copy the selection, or all of it",
-            copyNumber: "Copy its number",
-            saveToVault: "Save it to the Obsidian vault",
-            export: "Export it",
-            readAloud: "Read aloud, or stop reading",
-            info: "Show when and how it was answered",
-            dropCaps: "Large first letters on or off",
-            closeWindow: "Close the window",
-            write: "Write a message",
-            answer: "Answer a question with its first / second choice",
-            send: "Send, or queue a follow-up",
-            newLine: "New line",
-            nudge: "Nudge: interrupt and redirect",
-            editor: "Write in your text editor"
-        ),
-        card: Card(
-            done: "Done",
-            superseded: "Replaced by a newer card",
-            good: "Good",
-            warn: "Warning",
-            bad: "Problem",
-            send: "Send",
-            changes: "Changes on the card:",
-            changesChipOne: "1 change on the card",
-            changesChipMany: "{n} changes on the card",
-            changesRemove: "Send without them",
-            cut: "The rest of this card is too large to show.",
-            unavailable: "This card cannot be shown here."
-        )
-    )
+    /// Without the words the build fails, so they can always be read.
+    public static let shared = try! JSONDecoder().decode(SharedCopy.self, from: Data(PackageResources.copy_json))
 }
 
 public extension SharedCopy.Card {
@@ -546,11 +338,5 @@ public extension SharedCopy.Time {
         let dayOfYear = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
         let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
         return (era * 146_097 + dayOfEra - 719_468, year, month, day)
-    }
-}
-
-public extension SharedCopy {
-    init(data: Data) throws {
-        self = try JSONDecoder().decode(SharedCopy.self, from: data)
     }
 }

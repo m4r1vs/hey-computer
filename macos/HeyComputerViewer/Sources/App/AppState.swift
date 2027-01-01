@@ -177,7 +177,7 @@ public final class AppState {
     public let bridge: BridgeClient
     public let themeManager: ThemeManager
     public let notifications: NotificationService
-    public var copy: SharedCopy = .fallback
+    public let copy = SharedCopy.shared
 
     /// Whether it belongs to the floating prompt instead of the window.
     public let isPrompt: Bool
@@ -244,7 +244,7 @@ public final class AppState {
     /// The switcher is open in the window.
     public var switcherVisible: Bool = false
     public var status: BridgeStatus = BridgeStatus()
-    public var windowTitle: String = SharedCopy.fallback.list.all
+    public var windowTitle: String = SharedCopy.shared.list.all
     public var isLoading: Bool { opening != nil }
     public var isBooted: Bool = false
     public var isWindowVisible: Bool = false
@@ -273,7 +273,7 @@ public final class AppState {
 
     // Composer state
     public var composerText: String = ""
-    public var profileThinkingLabels: [String: String] = SharedCopy.fallback.defaultThinkingLabels
+    public var profileThinkingLabels: [String: String] = SharedCopy.shared.defaultThinkingLabels
     public var attachments: [ComposerAttachment] = []
     public var composerFocusTrigger: Int = 0
     public var composerHint: String?
@@ -314,12 +314,6 @@ public final class AppState {
         self.bridge = bridge
         self.themeManager = themeManager
         self.notifications = notifications
-        let loadedCopy = AssetResolver.sharedCopyData(bootAssetsDir: nil)
-            .flatMap { try? SharedCopy(data: $0) } ?? .fallback
-        self.copy = loadedCopy
-        self.windowTitle = loadedCopy.list.all
-        self.profileThinkingLabels = loadedCopy.defaultThinkingLabels
-
         self.themeManager.onThemeChanged = { [weak self] in self?.syncLook() }
         if isPrompt {
             conversation.view.onContentHeight = { [weak self] in self?.pageHeight = $0 }
@@ -376,11 +370,6 @@ public final class AppState {
     }
 
     private func applyBootPayload(_ payload: BootPayload) {
-        if let copyData = AssetResolver.sharedCopyData(bootAssetsDir: payload.assetsDir),
-           let loaded = try? SharedCopy(data: copyData)
-        {
-            copy = loaded
-        }
         if !payload.profileThinkingLabels.isEmpty {
             profileThinkingLabels = payload.profileThinkingLabels
         } else {

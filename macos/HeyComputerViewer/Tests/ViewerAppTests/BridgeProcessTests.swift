@@ -934,7 +934,7 @@ final class BridgeProcessTests: XCTestCase {
     }
 
     func testAMessageThatMayHaveArrivedComesBackWithAWord() async throws {
-        let sentence = state?.copy.fail.mayHaveArrived ?? SharedCopy.fallback.fail.mayHaveArrived
+        let sentence = state?.copy.fail.mayHaveArrived ?? SharedCopy.shared.fail.mayHaveArrived
         for (text, isUnsure) in [("unheard", true), ("lost send 3000", true), ("not taken", false)] {
             for isLeft in [false, true] {
                 await launch()

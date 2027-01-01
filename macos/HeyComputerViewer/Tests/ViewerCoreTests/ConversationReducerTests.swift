@@ -205,7 +205,7 @@ final class ConversationReducerTests: XCTestCase {
     // MARK: - The label
 
     func testTheLabelHasTheWordsOfTheProfile() {
-        let copy = SharedCopy.fallback
+        let copy = SharedCopy.shared
         XCTAssertEqual(StepLabel.thinking.text(), copy.turn.thinking)
         XCTAssertEqual(StepLabel.thinking.text(profile: "Deep"), copy.thinking.deep)
         XCTAssertEqual(StepLabel.thinking.text(profile: "carbon"), copy.thinking.carbon)
@@ -217,7 +217,7 @@ final class ConversationReducerTests: XCTestCase {
     }
 
     func testThinkingAsAStepIsNoStep() {
-        let thinking = SharedCopy.fallback.turn.thinking
+        let thinking = SharedCopy.shared.turn.thinking
         XCTAssertEqual(state(after: replying + [.progress(turnId: 58, status: thinking)]).live?.label, .thinking)
         XCTAssertEqual(state(after: replying + [.progress(turnId: 58, status: " Reading ")]).live?.label, .step("Reading"))
         XCTAssertEqual(

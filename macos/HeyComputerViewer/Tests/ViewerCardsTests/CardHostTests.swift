@@ -40,7 +40,7 @@ final class CardHostTests: XCTestCase {
     }
 
     private func host(_ card: Card, input: CardInput = CardInput()) -> CardHostView {
-        let view = CardHostView(input: input, copy: SharedCopy.fallback.card, code: CodeColors(), image: { _ in nil }) { [self] request in
+        let view = CardHostView(input: input, copy: SharedCopy.shared.card, code: CodeColors(), image: { _ in nil }) { [self] request in
             requests.append(request)
             try? await Task.sleep(for: .milliseconds(20))
             return outcome
@@ -254,7 +254,7 @@ final class CardHostTests: XCTestCase {
         return found!
     }
 
-    private let copy = SharedCopy.fallback.card
+    private let copy = SharedCopy.shared.card
 
     func testAnActionLocksSendsAllValuesAndARefusalTakesTheChangeBack() async throws {
         let card = try card("expand/hue_rooms")

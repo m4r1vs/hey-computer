@@ -582,7 +582,7 @@ public struct ViewerThread: Codable, Equatable, Identifiable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: FlexKey.self)
         self.id = try c.decodeFlexIfPresent(String.self, "id") ?? "thread"
-        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? SharedCopy.fallback.brand.app
+        self.title = try c.decodeFlexIfPresent(String.self, "title") ?? SharedCopy.shared.brand.app
         self.badge = try c.decodeFlexIfPresent(String.self, "badge") ?? ""
         self.createdAt = try c.decodeFlexIfPresent(String.self, "createdAt", "created_at") ?? ""
         self.projectSlug = try c.decodeFlexIfPresent(String.self, "projectSlug", "project_slug")
@@ -913,7 +913,7 @@ public struct BootPayload: Codable, Equatable, Sendable {
 
     public init(
         availableProfiles: [String] = ["fast", "deep"],
-        profileThinkingLabels: [String: String] = SharedCopy.fallback.defaultThinkingLabels,
+        profileThinkingLabels: [String: String] = SharedCopy.shared.defaultThinkingLabels,
         defaultProfile: String? = nil,
         vaultConfigured: Bool = false,
         skillsDirConfigured: Bool = false,

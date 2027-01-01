@@ -114,7 +114,7 @@ struct ConversationSequence {
     // MARK: - What is shown, in the words of the fixtures
 
     /// Leaves out what is empty, so that a fixture says only what matters.
-    static func shown(_ state: ConversationState, copy: SharedCopy = .fallback) -> AnyCodable {
+    static func shown(_ state: ConversationState, copy: SharedCopy = .shared) -> AnyCodable {
         var root: [String: AnyCodable] = [:]
         if let thread = state.thread {
             root["thread"] = record([

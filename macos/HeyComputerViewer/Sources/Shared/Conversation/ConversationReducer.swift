@@ -46,7 +46,7 @@ import Foundation
 public struct ConversationReducer: Sendable {
     public var copy: SharedCopy
 
-    public init(copy: SharedCopy = .fallback) {
+    public init(copy: SharedCopy = .shared) {
         self.copy = copy
     }
 

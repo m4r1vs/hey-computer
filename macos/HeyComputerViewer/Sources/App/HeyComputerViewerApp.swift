@@ -305,7 +305,7 @@ final class ControlSocketServer: @unchecked Sendable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static let appName = SharedCopy.fallback.brand.app
+    private static let appName = SharedCopy.shared.brand.app
     private static let defaultContentSize = NSSize(width: 1120, height: 820)
     private static let frameAutosaveName = "HeyComputerViewerMainWindow"
 

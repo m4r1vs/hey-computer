@@ -53,10 +53,10 @@ final class ConversationStage {
                 onPrimaryHex: isDark ? "#100F0F" : "#FFFCF0", remarkable: false, noOutput: "(no output)"
             ),
             cards: CardContext(
-                copy: SharedCopy.fallback.card, code: (try? CodeColors(data: Data(contentsOf: assets.appendingPathComponent("code.json")))) ?? CodeColors(),
+                copy: SharedCopy.shared.card, code: (try? CodeColors(data: Data(contentsOf: assets.appendingPathComponent("code.json")))) ?? CodeColors(),
                 accent: isDark ? Color(red: 0.263, green: 0.522, blue: 0.745) : Color(red: 0.125, green: 0.369, blue: 0.651)
             ),
-            copy: .fallback
+            copy: .shared
         )
         // WebKit runs no animation frames in a window that cannot be seen, and a page
         // that has not painted is not shown.
