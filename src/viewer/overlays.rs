@@ -524,7 +524,7 @@ impl ModalOverlayWidgets {
             &words.composer,
             &[
                 ("i  or  c", &words.write),
-                ("Alt+1 / Alt+2", &words.answer),
+                ("1 / 2, Alt+1 / 2", &words.answer),
                 ("Enter", &words.send),
                 ("Shift+Enter", &words.new_line),
                 ("Ctrl+Shift+Enter", &words.nudge),
