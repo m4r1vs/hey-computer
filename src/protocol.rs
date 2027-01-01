@@ -137,10 +137,7 @@ impl std::fmt::Debug for Base64Data {
 }
 
 /// Version advertised in [`WsServerFrame::Hello`].
-pub const WS_PROTOCOL_VERSION: u32 = 3;
-/// The first version whose server knows [`Request::TurnSeen`], and that says which request it could
-/// not read. An older one answers both with an error without a request id.
-pub const WS_TURN_SEEN_VERSION: u32 = 3;
+pub const WS_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -379,7 +376,7 @@ pub struct InboxMessage {
     pub from: String,
     pub text: String,
     /// The turn that the message gets when it is asked. `cancel` with it takes the message back,
-    /// from any device. Missing for what another thread sent, and from an older server.
+    /// from any device. Missing for what another thread sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<u64>,
 }
@@ -4589,7 +4586,7 @@ mod tests {
 
     #[test]
     fn node_types_and_v2_frames_round_trip() {
-        assert_eq!(WS_PROTOCOL_VERSION, 3);
+        assert_eq!(WS_PROTOCOL_VERSION, 2);
 
         let caps = NodeCapabilities::from_names([
             "gather_context",

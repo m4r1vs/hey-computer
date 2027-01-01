@@ -103,9 +103,8 @@ a `reply` frame on `/v1/ws`.
 
 **Compatibility.** `Request` and nested types with `additionalProperties: false` reject unknown
 fields: an unknown field or `type` is a parse error (`400 invalid request JSON: …`, or an `error`
-frame with the `req_id` of the request). A server with a `protocol_version` below `3` leaves the
-`req_id` out of that frame, so nothing tells which request it means: do not end the others for it.
-The only version on the wire is that `protocol_version` in the WebSocket `hello` (currently `3`),
+frame with the `req_id` of the request).
+The only version on the wire is the `protocol_version` in the WebSocket `hello` (currently `2`),
 and `Reply` and frames have no catch-all variant: to survive a newer server, ignore unknown
 properties and treat unknown `type`/`op` values as opaque.
 
@@ -189,8 +188,7 @@ conversation said before, on all devices; an answer that came later stays unseen
 `turn_get`, `conversation_get` and a notification count for nothing, since nobody may look. Two things
 need no call: a request with `wait: true`, and a person's next message in the conversation. Failed,
 cancelled and suppressed turns are never unseen, nor is what was finished before the server knew this
-call. A server that does not know it answers with an error: leave the mark out then. On a WebSocket
-send it only to a server with `protocol_version` `3` or newer (see Compatibility).
+call.
 
 **Long conversations.** `conversation_get {id, limit}` returns the newest `limit` completed turns,
 oldest first, and `has_more` if there are older ones. For those, ask again with `before` set to the id
