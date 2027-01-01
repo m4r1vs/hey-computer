@@ -1,9 +1,11 @@
 import SwiftUI
 import ViewerCards
+import ViewerShared
 
 public struct ExportSheetView: View {
     public let documentTitle: String
     public let hasExportableContent: Bool
+    public let copy: SharedCopy
     public let accentColor: Color
     public let onSelectFormat: (String) -> Void
     public let onClose: () -> Void
@@ -54,12 +56,14 @@ public struct ExportSheetView: View {
     public init(
         documentTitle: String,
         hasExportableContent: Bool,
+        copy: SharedCopy,
         accentColor: Color,
         onSelectFormat: @escaping (String) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.documentTitle = documentTitle
         self.hasExportableContent = hasExportableContent
+        self.copy = copy
         self.accentColor = accentColor
         self.onSelectFormat = onSelectFormat
         self.onClose = onClose
@@ -79,7 +83,7 @@ public struct ExportSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Export")
+                    Text(copy.action.export)
                         .font(.system(size: 15.5, weight: .semibold))
                     Text(documentTitle.isEmpty ? "Current Conversation" : documentTitle)
                         .font(.system(size: 12))
@@ -100,11 +104,11 @@ public struct ExportSheetView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Close (Esc)")
+                .help("\(copy.action.close) (Esc)")
             }
 
             if !hasExportableContent {
-                Text("Nothing to export yet — open a conversation or Markdown document first.")
+                Text(copy.action.nothingToExport)
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .padding(12)
@@ -190,7 +194,7 @@ public struct ExportSheetView: View {
 
                 Spacer()
 
-                Button("Cancel") {
+                Button(copy.action.cancel) {
                     onClose()
                 }
                 .quietButton()

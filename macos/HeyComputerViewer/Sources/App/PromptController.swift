@@ -22,6 +22,7 @@ final class PromptController {
 
     init(appState: AppState, openInWindow: @escaping (OpenRequest) -> Void) {
         self.appState = appState
+        appState.isInFront = { [weak self] in self?.presentation.isOpen == true }
         appState.onOpenInWindow = { [weak self] request in
             self?.close()
             openInWindow(request)
@@ -47,7 +48,7 @@ final class PromptController {
         let files = Self.copies(of: paths)
         appState.setAskContext(context, attachments: files)
         if files.count < paths.count {
-            appState.showToast("Couldn't attach every file", kind: .error)
+            appState.showToast(appState.copy.composer.notAttached, kind: .error)
         }
         if !presentation.isOpen {
             if let frame = Self.frame() { panel.setFrame(frame, display: false) }
@@ -103,9 +104,12 @@ final class PromptController {
 
     private func makePanel() {
         appState.themeManager.startObservingSystemAppearance()
-        let panel = PromptPanel(onEscape: { [weak self] in
-            guard let self, self.appState.conversation.view.focusedCard?.showOwnPage() != true else { return }
-            self.close()
+        let panel = PromptPanel(title: appState.copy.ask.action, onKey: { [weak self] event in
+            guard let self else { return false }
+            if event.keyCode != 53 { return self.appState.answers(with: event, isTyping: self.panel?.firstResponder is NSText) }
+            // A card that shows another day goes back to its own first.
+            if self.appState.conversation.view.focusedCard?.showOwnPage() != true { self.close() }
+            return true
         })
         let host = NSHostingView(rootView: PromptView(appState: appState, presentation: presentation))
         host.sizingOptions = []
@@ -150,11 +154,13 @@ final class PromptPresentation {
     private(set) var closing = 0
 }
 
-private final class PromptPanel: NSPanel {
-    private let onEscape: () -> Void
+/// A window over the one in front, which stays that.
+final class PromptPanel: NSPanel {
+    /// True for a key that it has taken, before the field gets it.
+    private let onKey: (NSEvent) -> Bool
 
-    init(onEscape: @escaping () -> Void) {
-        self.onEscape = onEscape
+    init(title: String, onKey: @escaping (NSEvent) -> Bool) {
+        self.onKey = onKey
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = .floating
@@ -165,22 +171,19 @@ private final class PromptPanel: NSPanel {
         hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
-        title = SharedCopy.fallback.ask.action
+        self.title = title
     }
 
     override var canBecomeKey: Bool { true }
 
-    /// Escape closes it from wherever the focus is, unless it ends a composed character or a look at another
-    /// day of a card.
+    /// Escape closes it from wherever the focus is, unless it ends a composed character.
     override func sendEvent(_ event: NSEvent) {
         let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
         guard event.type == .keyDown, !isComposing else {
             super.sendEvent(event)
             return
         }
-        if event.keyCode == 53 {
-            onEscape()
-        } else if !handleControl(event) {
+        if !onKey(event), !handleControl(event) {
             super.sendEvent(event)
         }
     }

@@ -19,7 +19,7 @@ import Foundation
 //   on to it.
 
 public struct ConversationState: Equatable, Sendable {
-    /// `nil` while no conversation is shown: the empty page, a document, a project.
+    /// `nil` while no conversation is shown: a document, or nothing.
     public internal(set) var thread: ConversationThread?
     /// What is read in place of a conversation. Its text is the one turn of the page.
     public internal(set) var document: ConversationDocument?
@@ -30,6 +30,9 @@ public struct ConversationState: Equatable, Sendable {
     var asks: [UInt64: BridgeAsk]
     /// What `need` is derived from, beside the turns.
     var follow: FollowUp
+    /// What this app has queued. The daemon tells of a message that waits without its turn, which is what
+    /// takes it back. It outlives the page, as the messages do.
+    var waiting: [WaitingMessage] = []
 
     public init() {
         thread = nil
@@ -53,6 +56,15 @@ public struct ConversationState: Equatable, Sendable {
     }
 }
 
+struct WaitingMessage: Equatable, Sendable {
+    /// Of the conversation, as far as it is known.
+    var root: UInt64?
+    var text: String
+    var turnId: UInt64
+    /// Taken back. The daemon may still tell of it.
+    var isGone = false
+}
+
 struct BridgeAsk: Equatable, Sendable {
     /// Whether the app's own start has come.
     var isShown = false
@@ -62,16 +74,12 @@ struct BridgeAsk: Equatable, Sendable {
     var error: String?
 }
 
-/// A file of the vault, or a page of a project.
+/// A file of the vault.
 public struct ConversationDocument: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case markdown, project }
-
-    public var kind: Kind
     public var title: String
     public var path: String
 
-    public init(kind: Kind, title: String, path: String) {
-        self.kind = kind
+    public init(title: String, path: String) {
         self.title = title
         self.path = path
     }

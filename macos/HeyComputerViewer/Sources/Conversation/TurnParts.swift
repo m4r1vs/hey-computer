@@ -149,16 +149,20 @@ public struct TurnSteps: View {
     }
 }
 
-/// Computer waits for the reader. What is typed is kept only as long as this view is,
-/// so its owner keeps it mounted.
+/// Computer waits for the reader. Whatever has no answer to press is typed into the composer.
 public struct TurnQuestion: View {
     let question: PendingQuestion
+    /// What the card is made of where there is no page behind it.
+    private let glass: AnyView?
     /// Returns why the answer did not arrive. The question goes away when it has.
     let answer: (String) async -> String?
     let copy: SharedCopy
 
-    public init(question: PendingQuestion, answer: @escaping (String) async -> String?, copy: SharedCopy) {
+    public init(
+        question: PendingQuestion, glass: AnyView? = nil, answer: @escaping (String) async -> String?, copy: SharedCopy
+    ) {
         self.question = question
+        self.glass = glass
         self.answer = answer
         self.copy = copy
     }
@@ -166,81 +170,36 @@ public struct TurnQuestion: View {
     public var body: some View {
         // Another question is another view, or a late failure of the first one would
         // free the second one while its answer is on its way.
-        QuestionView(question: question, answer: answer, copy: copy)
+        PendingCard(question: question, glass: glass, answer: answer, copy: copy)
             .id([question.question, question.kind, "\(question.askedAtMs)"] + question.options)
-    }
-
-    static func clean(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    static func options(of question: PendingQuestion, _ copy: SharedCopy) -> [String] {
-        if !question.options.isEmpty { return question.options }
-        return question.kind.lowercased() == "yes_no" ? [copy.turn.yes, copy.turn.no] : []
+            .frame(maxWidth: glass == nil ? 720 : .infinity)
+            .frame(maxWidth: .infinity)
+            .fixedSize(horizontal: false, vertical: true)
+            .transaction { $0.animation = nil }
     }
 }
 
-private struct QuestionView: View {
+private struct PendingCard: View {
     let question: PendingQuestion
+    let glass: AnyView?
     let answer: (String) async -> String?
     let copy: SharedCopy
 
-    @State private var text = ""
-    @State private var isSending = false
+    @State private var sent: String?
     @State private var problem: String?
 
     var body: some View {
-        let options = TurnQuestion.options(of: question, copy)
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(copy.turn.question).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                Text(question.question).font(.title3.weight(.medium)).textSelection(.enabled)
+        QuestionCard(
+            question: question, choices: question.choices(copy), sent: sent, problem: problem, hasKeys: true, copy: copy, glass: glass
+        ) { text in
+            guard sent == nil else { return }
+            sent = text
+            problem = nil
+            Task {
+                guard let why = await answer(text) else { return }
+                problem = why
+                sent = nil
             }
-            if !options.isEmpty {
-                Flow(spacing: 8) {
-                    ForEach(options.indices, id: \.self) { index in
-                        ViewThatFits(in: .horizontal) {
-                            Button(options[index]) { send(options[index]) }.quietButton()
-                            // The system's button cuts off what does not fit, and this has to be read.
-                            Button { send(options[index]) } label: {
-                                Text(options[index])
-                                    .multilineTextAlignment(.leading)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 4)
-                                    .background(.quaternary, in: .rect(cornerRadius: 6))
-                                    .contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            HStack(spacing: 8) {
-                let hint = options.isEmpty ? copy.turn.answerHint : copy.turn.otherAnswerHint
-                TextField(hint, text: $text, prompt: Text(hint))
-                    .themeField()
-                    .labelsHidden()
-                    .onSubmit { send(text) }
-                Button(copy.turn.sendAnswer) { send(text) }
-                    .buttonStyle(.borderedProminent)
-                    .prominentTint()
-                    .disabled(TurnQuestion.clean(text).isEmpty)
-            }
-            if let problem { Text(problem).font(.callout).foregroundStyle(Color.failure.forWords) }
-        }
-        .disabled(isSending)
-        .turnSurface(.tint.opacity(0.16))
-        .turnColumn()
-    }
-
-    private func send(_ raw: String) {
-        let clean = TurnQuestion.clean(raw)
-        guard !clean.isEmpty, !isSending else { return }
-        isSending = true
-        problem = nil
-        Task {
-            let why = await answer(clean)
-            guard let why else { return }
-            problem = why
-            isSending = false
         }
     }
 }
@@ -248,17 +207,20 @@ private struct QuestionView: View {
 /// Follow-ups that wait until the turn is over.
 public struct TurnQueue: View {
     let messages: [InboxMessage]
+    /// Only one that was sent from here can be taken back: it has the number of its turn.
+    let act: (QueueAction, InboxMessage) -> Void
     let copy: SharedCopy
 
-    public init(messages: [InboxMessage], copy: SharedCopy) {
+    public init(messages: [InboxMessage], act: @escaping (QueueAction, InboxMessage) -> Void = { _, _ in }, copy: SharedCopy) {
         self.messages = messages
+        self.act = act
         self.copy = copy
     }
 
     public var body: some View {
         if !messages.isEmpty {
             VStack(alignment: .trailing, spacing: 6) {
-                Label(copy.turn.queued, systemImage: "clock").labelIconToTitleSpacing(5).font(.callout).foregroundStyle(.secondary)
+                Label(copy.composer.waiting, systemImage: "clock").labelIconToTitleSpacing(5).font(.callout).foregroundStyle(.secondary)
                 ForEach(messages.indices, id: \.self) { index in
                     // As the prompt that it will be, and not there yet.
                     Text(messages[index].text)
@@ -269,13 +231,27 @@ public struct TurnQueue: View {
                         .padding(.vertical, 10)
                         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.quaternary) }
                         .frame(maxWidth: 544, alignment: .trailing)
+                    if messages[index].turnId != nil { actions(for: messages[index]) }
                 }
             }
             .padding(.leading, 60)
             .turnColumn(.trailing)
         }
     }
+
+    private func actions(for message: InboxMessage) -> some View {
+        HStack(spacing: 8) {
+            Button(copy.composer.nudgeNow) { act(.nudge, message) }.help(copy.composer.nudgeHint)
+            Button(copy.composer.remove) { act(.remove, message) }
+        }
+        .quietButton()
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+    }
 }
+
+/// What can be done with a message that waits.
+public enum QueueAction: Equatable, Sendable { case nudge, remove }
 
 /// How a turn ended, if not with an answer alone.
 public struct TurnBanners: View {
@@ -352,22 +328,17 @@ public struct TurnFooter: View {
     /// The page leaves the answer itself out of the turn, for this not to be drawn again
     /// with every word.
     private var hasWords: Bool { turn.wordCount > 0 || !turn.markdown.isEmpty }
-    let openProject: ((String) -> Void)?
-    let openSchedule: ((String) -> Void)?
     let copy: SharedCopy
     /// On a sheet, it is told from the answer above by one.
     let hasLine: Bool
 
     public init(
-        turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, openProject: ((String) -> Void)?,
-        openSchedule: ((String) -> Void)?, copy: SharedCopy, hasLine: Bool = false
+        turn: ViewerTurn, showsInfo: Bool, copyAnswer: @escaping () -> Void, copy: SharedCopy, hasLine: Bool = false
     ) {
         self.hasLine = hasLine
         self.turn = turn
         self.showsInfo = showsInfo
         self.copyAnswer = copyAnswer
-        self.openProject = openProject
-        self.openSchedule = openSchedule
         self.copy = copy
     }
 
@@ -376,10 +347,7 @@ public struct TurnFooter: View {
             Flow(spacing: 12) {
                 if !turn.createdAt.isEmpty { Text(turn.createdAt) }
                 if let profile = Self.profile(of: turn) { Text(profile) }
-                if let schedule = turn.scheduleName, !schedule.isEmpty {
-                    place(schedule, "calendar.badge.clock", openSchedule)
-                }
-                if let slug = turn.projectSlug, !slug.isEmpty { place(slug, "folder", openProject) }
+                if let schedule = turn.scheduleName, !schedule.isEmpty { Label(schedule, systemImage: "calendar.badge.clock") }
                 if showsInfo {
                     if let duration = Self.duration(turn.durationMs) { Label(duration, systemImage: "stopwatch") }
                     if turn.wordCount > 0 { Label("\(turn.wordCount)", systemImage: "text.word.spacing") }
@@ -403,17 +371,6 @@ public struct TurnFooter: View {
         .padding(.top, hasLine ? 11 : 0)
         .overlay(alignment: .top) { if hasLine { Rectangle().fill(.primary.opacity(0.14)).frame(height: 0.5) } }
         .turnColumn()
-    }
-
-    @ViewBuilder private func place(_ name: String, _ symbol: String, _ open: ((String) -> Void)?) -> some View {
-        if let open {
-            Button { open(name) } label: { Label(name, systemImage: symbol) }
-                .buttonStyle(.plain)
-                .foregroundStyle(.accentText)
-                .pointerStyle(.link)
-        } else {
-            Label(name, systemImage: symbol)
-        }
     }
 
     static func profile(of turn: ViewerTurn) -> String? {
@@ -447,54 +404,15 @@ public struct TurnNotice: View {
     }
 }
 
-/// Above a conversation that belongs to a project: the way back to it.
-struct ConversationProject: View {
-    let slug: String
-    let open: (String) -> Void
-
-    var body: some View {
-        Button { open(slug) } label: { Label(slug, systemImage: "folder") }
-            .buttonStyle(.plain)
-            .labelIconToTitleSpacing(5)
-            .font(.callout)
-            .foregroundStyle(.accentText)
-            .pointerStyle(.link)
-            .turnColumn()
-    }
-}
-
 struct DocumentHead: View {
     let document: ConversationDocument
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(document.kind == .markdown ? "Markdown" : "Project Hub").font(.subheadline.weight(.semibold)).foregroundStyle(.accentText)
-            Text(document.title).font(.pageTitle(document.title))
+            Text(document.title).font(.largeTitle.bold())
             if !document.path.isEmpty { Text(document.path).font(.callout.monospaced()).foregroundStyle(.secondary) }
         }
         .textSelection(.enabled)
         .turnColumn()
-    }
-}
-
-public struct ConversationEmpty: View {
-    let title: String
-    let subtitle: String
-    let copy: SharedCopy
-
-    public init(title: String, subtitle: String, copy: SharedCopy) {
-        self.title = title
-        self.subtitle = subtitle
-        self.copy = copy
-    }
-
-    public var body: some View {
-        VStack(spacing: 6) {
-            let title = title.isEmpty ? copy.brand.app : title
-            Text(title).font(.pageTitle(title))
-            Text(subtitle.isEmpty ? copy.ask.emptySubtitle : subtitle).font(.title3).foregroundStyle(.secondary)
-        }
-        .multilineTextAlignment(.center)
-        .turnColumn(.center)
     }
 }

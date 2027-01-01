@@ -62,10 +62,8 @@ private enum ComposerPasteFileHelper {
 // MARK: - Auto-Growing Multiline NSTextView
 
 private final class ComposerNSTextView: NSTextView {
-    var isStreaming: Bool = false
     var onSend: (() -> Void)?
-    var onQueue: (() -> Void)?
-    var onSteer: (() -> Void)?
+    var onNudge: (() -> Void)?
     var onAttachItems: (([ComposerAttachment]) -> Void)?
     var onHeightChange: ((CGFloat) -> Void)?
 
@@ -93,19 +91,11 @@ private final class ComposerNSTextView: NSTextView {
                 return
             }
             if flags.contains(.option) {
-                if isStreaming {
-                    onSteer?()
-                } else {
-                    onSend?()
-                }
+                onNudge?()
                 return
             }
             if flags.isDisjoint(with: [.command, .control]) {
-                if isStreaming {
-                    onQueue?()
-                } else {
-                    onSend?()
-                }
+                onSend?()
                 return
             }
         }
@@ -195,13 +185,11 @@ private final class ComposerNSTextView: NSTextView {
 private struct ComposerTextView: NSViewRepresentable {
     @Binding var text: String
     @Binding var measuredHeight: CGFloat
-    let isStreaming: Bool
     let focusTrigger: Int
     /// That can be seen on the glass.
     let accent: Color
     let onSend: () -> Void
-    let onQueue: () -> Void
-    let onSteer: () -> Void
+    let onNudge: () -> Void
     let onAttachItems: ([ComposerAttachment]) -> Void
 
     private static let minHeight: CGFloat = 26
@@ -252,10 +240,8 @@ private struct ComposerTextView: NSViewRepresentable {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? ComposerNSTextView else { return }
 
-        textView.isStreaming = isStreaming
         textView.onSend = onSend
-        textView.onQueue = onQueue
-        textView.onSteer = onSteer
+        textView.onNudge = onNudge
         textView.onAttachItems = onAttachItems
         textView.textColor = .labelColor
         // SwiftUI gives these to its own fields.
@@ -293,10 +279,8 @@ private struct ComposerTextView: NSViewRepresentable {
         }
 
         func bind(textView: ComposerNSTextView) {
-            textView.isStreaming = parent.isStreaming
             textView.onSend = parent.onSend
-            textView.onQueue = parent.onQueue
-            textView.onSteer = parent.onSteer
+            textView.onNudge = parent.onNudge
             textView.onAttachItems = parent.onAttachItems
             textView.onHeightChange = { [weak self] rawHeight in
                 guard let self else { return }
@@ -316,6 +300,37 @@ private struct ComposerTextView: NSViewRepresentable {
                 parent.text = latest
             }
             textView.notifyHeight()
+        }
+    }
+}
+
+/// The one button of the composer.
+enum ComposerAction: Equatable {
+    case send, queue, stop, answer
+
+    var symbol: String {
+        switch self {
+        case .send, .answer: "arrow.up"
+        case .queue: "text.badge.plus"
+        case .stop: "stop.fill"
+        }
+    }
+
+    func name(_ copy: SharedCopy) -> String {
+        switch self {
+        case .send: copy.composer.send
+        case .queue: copy.composer.queue
+        case .stop: copy.composer.stop
+        case .answer: copy.turn.sendAnswer
+        }
+    }
+
+    /// With the keys that do the same, and for a message that is to wait the one that does not let it.
+    func help(_ copy: SharedCopy) -> String {
+        switch self {
+        case .send, .answer: "\(name(copy)) (↩)"
+        case .queue: "\(name(copy)) (↩)\n\(copy.composer.nudge) (⌥↩)"
+        case .stop: name(copy)
         }
     }
 }
@@ -348,28 +363,24 @@ public struct FloatingComposerView: View {
         appState.themeManager.accent
     }
 
-    private var canSubmit: Bool {
-        !appState.isCardStarting && hasSomethingToSend
-    }
+    private var hasText: Bool { !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private var hasSomethingToSend: Bool {
-        !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !appState.attachments.isEmpty
-            || appState.askContext?.defaultPrompt != nil
+        hasText || !appState.attachments.isEmpty || appState.askContext?.defaultPrompt != nil
     }
 
-    private var canQueueOrSteer: Bool {
-        !appState.isCardStarting && !appState.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// What the one button does now.
+    private var action: ComposerAction {
+        if appState.isAwaitingAnswer, appState.attachments.isEmpty { return .answer }
+        guard appState.isStreaming else { return .send }
+        return hasSomethingToSend ? .queue : .stop
     }
 
-    private var activeProjectSlug: String? {
-        appState.selectedProjectSlug.flatMap { $0.isEmpty ? nil : $0 }
-    }
+    private var canAct: Bool { action == .stop || !appState.isCardStarting && hasSomethingToSend }
 
     private var placeholderText: String {
-        if appState.isStreaming {
-            return appState.copy.ask.queuePlaceholder
-        }
+        if appState.isAwaitingAnswer { return appState.copy.turn.answerHint }
+        if appState.isStreaming { return appState.copy.ask.queuePlaceholder }
         return appState.askContext?.placeholder ?? appState.copy.ask.placeholder
     }
 
@@ -425,7 +436,7 @@ public struct FloatingComposerView: View {
                     if appState.composerText.isEmpty {
                         Text(placeholderText)
                             .font(Font(ComposerNSTextView.lineFont))
-                            .foregroundStyle(.secondary.opacity(0.75))
+                            .foregroundStyle(.quiet)
                             .padding(.leading, 3)
                             .padding(.top, 4)
                             .allowsHitTesting(false)
@@ -434,18 +445,10 @@ public struct FloatingComposerView: View {
                     ComposerTextView(
                         text: $appState.composerText,
                         measuredHeight: $editorHeight,
-                        isStreaming: appState.isStreaming,
                         focusTrigger: appState.composerFocusTrigger,
                         accent: AccentText.color(of: accentColor, isDark: isDark),
-                        onSend: {
-                            Task { await submitComposer(interrupt: false) }
-                        },
-                        onQueue: {
-                            Task { await appState.queuePrompt() }
-                        },
-                        onSteer: {
-                            Task { await submitComposer(interrupt: true) }
-                        },
+                        onSend: { Task { await appState.submit() } },
+                        onNudge: { Task { await appState.submit(nudge: appState.isStreaming) } },
                         onAttachItems: { newItems in
                             appendAttachments(newItems)
                         }
@@ -466,57 +469,12 @@ public struct FloatingComposerView: View {
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("Attach files or images")
-
-                    // Project context pill
-                    if let slug = activeProjectSlug {
-                        Menu {
-                            Button("Clear Project Context") {
-                                appState.selectedProjectSlug = nil
-                            }
-                            if !appState.projects.isEmpty {
-                                Divider()
-                                ForEach(appState.projects) { project in
-                                    Button {
-                                        appState.selectedProjectSlug = project.summary.slug
-                                    } label: {
-                                        HStack {
-                                            Text(project.summary.title)
-                                            if project.summary.slug == slug {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                Text(slug)
-                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(.accentText)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(accentColor.opacity(isDark ? 0.16 : 0.10))
-                            .clipShape(Capsule())
-                        }
-                        .menuStyle(.borderlessButton)
-                        // It draws its label itself, and goes by this alone.
-                        .tint(AccentText.color(of: accentColor, isDark: isDark))
-                        .fixedSize()
-                        .help("Project context: \(slug)")
-                    }
+                    .help(appState.copy.composer.attach)
+                    .accessibilityLabel(appState.copy.composer.attach)
 
                     Spacer(minLength: 8)
 
-                    if appState.isStreaming {
-                        streamingActionButtons
-                    } else {
-                        idleSendButton
-                    }
+                    button
                 }
             }
             .padding(.horizontal, 16)
@@ -554,87 +512,36 @@ public struct FloatingComposerView: View {
 
     // MARK: - Subviews
 
-    /// Under white words.
-    @ViewBuilder
-    private func actionFill(_ isReady: Bool, in shape: some Shape) -> some View {
-        if isReady {
-            shape.fill(.tint).prominentTint()
-        } else {
-            shape.fill(Color.primary.opacity(isDark ? 0.10 : 0.08))
-        }
-    }
-
-    @ViewBuilder
-    private var idleSendButton: some View {
+    private var button: some View {
         Button {
-            Task { await submitComposer(interrupt: false) }
+            Task {
+                if action == .stop { await appState.cancelActiveStream() } else { await appState.submit() }
+            }
         } label: {
-            Image(systemName: "arrow.up")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(canSubmit ? Color.white : Color.secondary)
-                .frame(width: 28, height: 28)
-                .background { actionFill(canSubmit, in: .circle) }
+            Group {
+                if action == .answer {
+                    Text(action.name(appState.copy)).font(.system(size: 13, weight: .semibold)).padding(.horizontal, 13)
+                } else {
+                    Image(systemName: action.symbol).font(.system(size: action == .stop ? 11 : 13, weight: .bold)).frame(width: 28)
+                }
+            }
+            .frame(height: 28)
+            .foregroundStyle(!canAct ? AnyShapeStyle(.secondary) : action == .stop ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
+            .background {
+                if canAct, action != .stop {
+                    Capsule().fill(.tint).prominentTint()
+                } else {
+                    Capsule().fill(.primary.opacity(canAct ? 0.14 : 0.08))
+                }
+            }
+            .glassEffect(.clear.interactive(canAct), in: .capsule)
+            .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(.plain)
-        .disabled(!canSubmit)
-        .help("Send (↩)")
-    }
-
-    @ViewBuilder
-    private var streamingActionButtons: some View {
-        HStack(spacing: 6) {
-            Button {
-                Task { await appState.queuePrompt() }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "text.badge.plus")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("Queue")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(isDark ? 0.12 : 0.08))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canQueueOrSteer)
-            .help("Queue follow-up after current turn (↩)")
-
-            Button {
-                Task { await submitComposer(interrupt: true) }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("Steer")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("⌥↩")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .opacity(0.75)
-                }
-                .foregroundStyle(canQueueOrSteer ? Color.white : Color.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background { actionFill(canQueueOrSteer, in: .capsule) }
-            }
-            .buttonStyle(.plain)
-            .disabled(!canQueueOrSteer)
-            .help("Interrupt and steer current turn (⌥↩)")
-
-            Button {
-                Task { await appState.cancelActiveStream() }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 28, height: 28)
-                    .background(Color.primary.opacity(isDark ? 0.16 : 0.10))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Stop running turn")
-        }
+        .disabled(!canAct)
+        .animation(.smooth(duration: 0.18), value: action)
+        .help(action.help(appState.copy))
+        .accessibilityLabel(action.name(appState.copy))
     }
 
     @ViewBuilder
@@ -664,7 +571,8 @@ public struct FloatingComposerView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Remove attachment")
+            .help(appState.copy.composer.removeAttachment)
+            .accessibilityLabel(appState.copy.composer.removeAttachment)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
@@ -673,10 +581,6 @@ public struct FloatingComposerView: View {
     }
 
     // MARK: - Helpers
-
-    private func submitComposer(interrupt: Bool) async {
-        await appState.sendPrompt(interrupt: interrupt)
-    }
 
     private func iconForAttachment(_ item: ComposerAttachment) -> String {
         if let mime = item.mimeType?.lowercased(), mime.hasPrefix("image/") {
@@ -705,8 +609,7 @@ public struct FloatingComposerView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Attach"
-        panel.title = "Attach Files or Images"
+        panel.title = appState.copy.composer.attach
 
         if panel.runModal() == .OK {
             let picked = panel.urls.compactMap { ComposerAttachment(fileURL: $0) }

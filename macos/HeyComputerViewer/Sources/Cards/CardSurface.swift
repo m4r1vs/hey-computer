@@ -37,11 +37,13 @@ extension View {
 }
 
 /// One pixel. That of the system is made for a gray window, and too faint on a color.
-struct Hairline: View {
+public struct Hairline: View {
     @Environment(\.displayScale) private var scale
     @Environment(\.colorSchemeContrast) private var contrast
 
-    var body: some View {
+    public init() {}
+
+    public var body: some View {
         Rectangle()
             .fill(.primary.opacity(contrast == .increased ? 0.5 : 0.16))
             .frame(height: 1 / scale)

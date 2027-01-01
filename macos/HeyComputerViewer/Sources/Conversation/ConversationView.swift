@@ -36,8 +36,7 @@ public final class ConversationView: NSView {
         public var toggleSteps: (_ turn: Int) -> Void = { _ in }
         public var answer: (_ turn: Int, _ text: String) async -> String? = { _, _ in nil }
         public var copyAnswer: (_ turn: Int) -> Void = { _ in }
-        public var openProject: (String) -> Void = { _ in }
-        public var openSchedule: (String) -> Void = { _ in }
+        public var queue: (QueueAction, InboxMessage) -> Void = { _, _ in }
         public var part: (_ turn: Int, PartAction) -> Void = { _, _ in }
 
         public init() {}
@@ -128,6 +127,8 @@ public final class ConversationView: NSView {
     static let nearEnd: CGFloat = 160
 
     public var actions = Actions()
+    /// See `EnvironmentValues.needsYou`.
+    var needsYou = Color.accentColor
     /// The reader or the app has scrolled.
     public var onScroll: ((CGFloat) -> Void)?
     /// How high all of it is, with the insets.
@@ -339,7 +340,7 @@ public final class ConversationView: NSView {
         case .card: return 260
         case .question: return 140
         case .prompt: return 40
-        case .empty, .document: return 96
+        case .document: return 96
         default: return 24
         }
     }
@@ -370,7 +371,7 @@ public final class ConversationView: NSView {
             // All of an answer has the left edge that its cards have.
             let inside = CardSegment.padding
             return switch block.content {
-            case .card: columnWidth
+            case .card, .question: columnWidth
             case .prompt: min(columnWidth, Self.maxWidth - 2 * Self.side)
             case .markdown: max(1, columnWidth - 2 * (inside - Self.side))
             default: max(1, columnWidth - 2 * inside)
@@ -576,7 +577,8 @@ public final class ConversationView: NSView {
         guard let sheet else {
             for view in sheetViews { view.removeFromSuperview() }
             sheetViews = []
-            for view in [faded, bubbles] { view.layer?.mask = nil }
+            bubbles.layer?.mask = nil
+            fadePage()
             bubbleShadows.show([])
             return shadows.show([])
         }
@@ -596,11 +598,11 @@ public final class ConversationView: NSView {
         let fade = max(Self.fade, end + 2), gone = max(0, end - 30)
         let faded = fade * min(1, kept.map { (visible.minY - tops[$0]) / SheetStack.gap } ?? visible.minY / fade)
         let lower = lowerY
-        var frames: [(NSRect, isPrompt: Bool)] = []
+        // What was asked and a question of Computer have their glass themselves.
+        var frames: [(NSRect, isPrompt: Bool, isOwn: Bool)] = []
         for part in sheets {
             if part.isPrompt, part.blocks.lowerBound == kept {
-                // The bubble has its glass itself.
-                if let frame = bubble(part.blocks.lowerBound) { frames.append((frame, true)) }
+                if let frame = bubble(part.blocks.lowerBound) { frames.append((frame, true, true)) }
                 continue
             }
             guard let shown = SheetStack.shown(part, in: visible.minY...visible.maxY) else { continue }
@@ -609,10 +611,10 @@ public final class ConversationView: NSView {
                 guard part.blocks.lowerBound > kept ?? -1, let own = bubble(part.blocks.lowerBound) else { continue }
                 frame = own
             }
-            frames.append((frame, part.isPrompt))
+            frames.append((frame, part.isPrompt, part.isPrompt || part.isQuestion))
         }
         fadeEdges(faded, from: gone, to: fade, below: lower, height: visible.height)
-        let glass = frames.filter { !$0.isPrompt }
+        let glass = frames.filter { !$0.isOwn }
         while sheetViews.count < glass.count {
             let view = SheetView(rootView: sheet(.answer))
             document.addSubview(view, positioned: .below, relativeTo: nil)
@@ -631,6 +633,31 @@ public final class ConversationView: NSView {
             in: CGRect(x: 0, y: -10_000, width: area.width, height: 10_000 + lower)
         )
     }
+
+    /// What scrolls out of a page is gone before it gets to the title, and just below the edge of the composer, or its
+    /// words would be read through the glass.
+    private func fadePage() {
+        let height = visible.height
+        guard topInset >= Self.pageFade.upperBound, height > 0 else {
+            faded.layer?.mask = nil
+            return
+        }
+        faded.wantsLayer = true
+        if faded.layer?.mask !== edges { faded.layer?.mask = edges }
+        edges.frame = CGRect(origin: .zero, size: faded.bounds.size)
+        let (clear, full) = (NSColor.clear.cgColor, NSColor.black.cgColor)
+        // Without a composer there is nothing that it would go behind.
+        edges.colors = [clear, full, full, bottomInset > 60 ? clear : full]
+        let lower = height - bottomInset
+        edges.locations = [Self.pageFade.lowerBound, Self.pageFade.upperBound, lower + 6, lower + 34]
+            .map { NSNumber(value: Double($0 / height)) }
+        let isUpsideDown = faded.layer?.contentsAreFlipped() == false
+        edges.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
+        edges.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
+    }
+
+    /// Below the title of the window.
+    private static let pageFade: ClosedRange<CGFloat> = 44...74
 
     /// Nothing ends at a line: above, it fades as soon as something has scrolled out, and below, from
     /// the edge of the composer on. Nothing that is not behind it fades.
@@ -803,22 +830,17 @@ public final class ConversationView: NSView {
             ))
         case .question(let question):
             host(view, TurnQuestion(
-                question: question, answer: { [weak self] in await self?.actions.answer(key, $0) }, copy: copy
+                question: question, glass: sheet?(.question), answer: { [weak self] in await self?.actions.answer(key, $0) }, copy: copy
             ))
         case .banners(let turn):
             host(view, TurnBanners(turn: turn, copy: copy))
         case .queue(let messages):
-            host(view, TurnQueue(messages: messages, copy: copy))
+            host(view, TurnQueue(messages: messages, act: { [weak self] in self?.actions.queue($0, $1) }, copy: copy))
         case .footer(let turn, let showsInfo):
             host(view, TurnFooter(
                 turn: turn, showsInfo: showsInfo, copyAnswer: { [weak self] in self?.actions.copyAnswer(key) },
-                openProject: { [weak self] in self?.actions.openProject($0) },
-                openSchedule: { [weak self] in self?.actions.openSchedule($0) }, copy: copy, hasLine: sheet != nil
+                copy: copy, hasLine: sheet != nil
             ))
-        case .empty(let title):
-            host(view, ConversationEmpty(title: title, subtitle: "", copy: copy))
-        case .project(let slug):
-            host(view, ConversationProject(slug: slug) { [weak self] in self?.actions.openProject($0) })
         case .document(let document):
             host(view, DocumentHead(document: document))
         case .notice(let notice):
@@ -827,7 +849,7 @@ public final class ConversationView: NSView {
     }
 
     private func host(_ view: NSView, _ content: some View) {
-        (view as? HostedBlock)?.show(AnyView(content.themeColor(cards.accent)))
+        (view as? HostedBlock)?.show(AnyView(content.themeColor(cards.accent, needsYou: needsYou)))
     }
 
     /// Another accent, which the views do not ask for.

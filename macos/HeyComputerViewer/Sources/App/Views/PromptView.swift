@@ -77,7 +77,7 @@ struct PromptView: View {
         .onChange(of: colorScheme) { _, scheme in
             appState.themeManager.syncSystemColorScheme(scheme)
         }
-        .themeColor(appState.themeManager.accent)
+        .themeColor(appState.themeManager.accent, needsYou: appState.themeManager.needsYou)
     }
 
     /// Where it begins: as high as the picker of DarwinShims, which opens with the neighboring keys
@@ -129,7 +129,7 @@ struct PromptView: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
         .keyboardShortcut("o")
-        .help("Open in Hey Computer (⌘O)")
+        .help("\(appState.copy.action.openInApp) (⌘O)")
         .disabled(turnId == nil)
     }
 
@@ -153,19 +153,22 @@ struct AnswerSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var isOpaque
+    @Environment(\.needsYou) private var needsYou
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: surface.radius)
         let isDark = colorScheme == .dark
         let paper = FlexokiPalette.paperBackground(isDark: isDark)
         if isOpaque || contrast == .increased {
-            shape.fill(paper).strokeBorder(.primary.opacity(contrast == .increased ? 0.6 : 0.15))
+            shape.fill(surface == .question ? paper.mix(with: needsYou, by: QuestionCard.strength) : paper)
+                .strokeBorder(.primary.opacity(contrast == .increased ? 0.6 : 0.15))
         } else {
             Color.clear
+                .background(needsYou.opacity(surface == .question ? QuestionCard.strength : 0), in: shape)
                 .background(.black.opacity(isDark ? 0.3 : 0), in: shape)
                 .glassEffect(.regular, in: shape)
                 // The text of an answer below would be seen through a bubble.
-                .background(paper.opacity(surface == .answer ? 0.35 : 0.7), in: shape)
+                .background(paper.opacity(surface == .bubble ? 0.7 : 0.35), in: shape)
         }
     }
 }

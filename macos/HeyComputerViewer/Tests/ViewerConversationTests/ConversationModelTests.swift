@@ -150,7 +150,7 @@ final class ConversationModelTests: XCTestCase {
         stage.load(Made.thread(1))
         start(2, stream: 3)
         model.receive("stream_question", ["turnId": 2, "question": ["question": "Tea?", "kind": "choice", "options": ["Yes", "No"]]], stream: 3)
-        XCTAssertEqual(parts.suffix(3), [.prompt, .steps, .question])
+        XCTAssertEqual(parts.suffix(2), [.prompt, .question])
         model.receive("stream_question_cleared", ["turnId": 2, "answer": "Yes"], stream: 3)
         model.receive("stream_inbox_queued", ["conversationId": 1, "message": ["text": "And then?", "from": "user"]], stream: 3)
         XCTAssertEqual(parts.last, .queue)

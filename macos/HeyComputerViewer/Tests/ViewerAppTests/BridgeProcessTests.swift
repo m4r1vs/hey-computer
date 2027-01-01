@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 @testable import HeyComputerViewer
 @testable import ViewerConversation
@@ -49,7 +50,7 @@ final class BridgeProcessTests: XCTestCase {
             my ($last) = $prompt =~ /last (\d+)/;
             $wait = ($wait // 0) / 1000; $send = ($send // 20) / 1000; $last = ($last // ($prompt =~ /early/ ? 100 : 20)) / 1000;
             note("asked $prompt");
-            note("to " . ($cmd->{reply_to} // "none") . ($cmd->{interrupt} ? " at once" : "") . ($cmd->{project_slug} ? " of $cmd->{project_slug}" : ""));
+            note("to " . ($cmd->{reply_to} // "none") . ($cmd->{interrupt} ? " at once" : "") );
             return say_({id => $id, ok => JSON::PP::false, error => "refused"}) if $prompt =~ /refused/;
             later($wait, sub { $reply->({streamId => $sid, optimisticTurn => {
                 id => "stream-$sid", localId => "stream-$sid", conversationId => $cmd->{reply_to}, prompt => $prompt, status => "running",
@@ -78,14 +79,27 @@ final class BridgeProcessTests: XCTestCase {
         } elsif ($type eq "queue_prompt") {
             note("queued $cmd->{prompt}");
             return say_({id => $id, ok => JSON::PP::false, error => "refused"}) if $cmd->{prompt} =~ /refused/;
-            $reply->({queued => JSON::PP::true});
+            my $turn = number();
+            { open my $f, ">>", "$dir/waiting"; print $f "$turn\n"; close $f }
+            $reply->({queued => JSON::PP::true, turnId => $turn});
         } elsif ($type eq "detach") {
             my $lost = delete $waits{$cmd->{stream_id}};
             note($lost ? "lost $lost" : "detached $cmd->{stream_id}");
             $reply->({});
         } elsif ($type eq "cancel_thread") {
-            note("stopped $cmd->{conversation_id}");
+            my $id_ = $cmd->{conversation_id};
+            note("stopped $id_");
+            my $waits_ = 0;
+            if (open my $f, "<", "$dir/waiting") { $waits_ = grep { $_ == $id_ } <$f>; close $f }
+            # One that was taken in already is not there any more.
+            $reply->({cancelled => JSON::PP::true, cancelledId => $waits_ && !-e "$dir/taken" ? $id_ : undef});
+        } elsif ($type eq "answer_question") {
+            note("answered $cmd->{conversation_id} $cmd->{answer}");
+            return say_({id => $id, ok => JSON::PP::false, error => "too late"}) if $cmd->{answer} eq "late";
             $reply->({});
+        } elsif ($type eq "turn_seen") {
+            note("seen $cmd->{turn_id}");
+            say_({id => $id, ok => JSON::PP::false, error => "unknown variant"});
         } elsif ($type eq "load_thread") {
             my $turn = $cmd->{turn_id};
             return say_({id => $id, ok => JSON::PP::false, error => "no such turn"}) if $turn == 404;
@@ -96,7 +110,7 @@ final class BridgeProcessTests: XCTestCase {
             if ($turn == 8 && open my $f, "<", "$dir/card") { @widgets = $json->decode(join "", <$f>); @turns = ([8, 8, "p"], @turns) }
             @turns = ([$turn, $turn, "p"]) unless @turns;
             my $active = grep { $_->[0] == $runs } @turns;
-            $reply->({id => "thread-$conversation", title => "T", ($turn == 406 ? (projectSlug => "boats") : ()), primaryConversationId => $conversation, ($active ? (activeConversationId => $runs) : ()), turns => [map { {
+            $reply->({id => "thread-$conversation", title => "T", primaryConversationId => $conversation, ($active ? (activeConversationId => $runs) : ()), turns => [map { {
                 id => "$_->[0]", turnId => $_->[0], conversationId => $conversation, prompt => $_->[2],
                 ($runs == $_->[0] ? (status => "running") : (status => "completed", html => "<p>Yes.</p>", markdown => "Yes.")),
                 ($_->[0] == 8 ? (widgets => \@widgets) : ()),
@@ -148,7 +162,7 @@ final class BridgeProcessTests: XCTestCase {
 
     private func launch(isPrompt: Bool = false) async {
         await quit()
-        for file in ["turns", "log", "card"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
+        for file in ["turns", "log", "card", "waiting", "taken"] { try? FileManager.default.removeItem(at: folder.appendingPathComponent(file)) }
         state = AppState(bridge: BridgeClient(binaryOverride: folder.appendingPathComponent("bridge").path), isPrompt: isPrompt)
         await state.boot()
     }
@@ -216,7 +230,7 @@ final class BridgeProcessTests: XCTestCase {
             await ask("hold it")
             try await until("it streams") { self.state.runningTurn != nil }
             let count = processes
-            if way == "left before" || way == "asked before it is there" { state.startNewThread() }
+            if way == "left before" || way == "asked before it is there" { state.closePage() }
             state.status.daemonConnected = true
             try kill()
             if way == "asked before it is there" {
@@ -226,7 +240,7 @@ final class BridgeProcessTests: XCTestCase {
                 try await until("another one runs") { self.processes > count }
                 try await until("the number is forgotten") { self.state.page.stream == nil }
             }
-            if way == "left after" { state.startNewThread() }
+            if way == "left after" { state.closePage() }
             if way == "another thread" { await state.selectTurn(7) }
             for index in 1...3 { try await isAnswered("\(way) \(index)") }
         }
@@ -326,7 +340,7 @@ final class BridgeProcessTests: XCTestCase {
                 let press = Task { await self.ask(text) }
                 try await until("it is asked") { self.log.contains("asked \(text)") }
                 if index == 1 { await press.value }
-                if way == "new thread" { state.startNewThread() } else { await state.selectTurn(8) }
+                if way == "new thread" { state.closePage() } else { await state.selectTurn(8) }
                 await press.value
                 try await until("the daemon has it") { self.log.contains("delivered \(text)") }
                 XCTAssertFalse(log.contains("lost \(text)"))
@@ -418,78 +432,6 @@ final class BridgeProcessTests: XCTestCase {
         }
     }
 
-    /// The button of a card on the page of a schedule.
-    func testACardBesideTheConversationSendsToItsOwn() async throws {
-        for (turn, isThere) in [(7, true), (404, false)] as [(UInt64, Bool)] {
-            await launch()
-            await state.selectTurn(8)
-            let page = state.detail(.schedule)
-            page.receive(.threadLoaded(ViewerThread(id: "s", title: "S", turns: [ViewerTurn(id: "\(turn)", turnId: turn)])), stream: nil)
-            page.cards.send("from the card")
-            if isThere {
-                try await until("it is answered") { self.turns.last?.turn.prompt == "from the card" && !self.state.isStreaming }
-                XCTAssertEqual(sent, ["to 7"])
-            } else {
-                try await until("it is kept") { self.state.composerText == "from the card" }
-                XCTAssertEqual(sent, [])
-                XCTAssertEqual(numbers, [8])
-            }
-        }
-    }
-
-    /// It has no turn to go on from, and the thread that is open has nothing to do with it.
-    func testACardOfAProjectBeginsAConversationOfItsOwn() async throws {
-        for page in [DetailPage.hub, .subpage] {
-            for text in ["now", "early reply 60"] {
-                await launch()
-                await state.selectTurn(8)
-                try showProject("boats", on: page)
-                state.detail(page).cards.send(text)
-                try await until("it is answered") {
-                    self.turns.last?.turn.prompt == text && self.turns.last?.turn.markdown == "Yes." && !self.state.isStreaming
-                }
-                XCTAssertEqual(turns.map(\.turn.prompt), [text])
-                XCTAssertEqual(state.selectedTab, .threads)
-                XCTAssertEqual(sent, ["to none of boats"])
-                let turn = try XCTUnwrap(state.lastTurnId)
-                try await isAnswered("and here")
-                XCTAssertEqual(sent.last, "to \(turn) of boats")
-            }
-        }
-    }
-
-    func testWhatACardWritesIsForItsOwnConversation() async throws {
-        for (turn, last) in [(7, 7), (404, 8), (nil, nil)] as [(UInt64?, UInt64?)] {
-            await launch()
-            await state.selectTurn(8)
-            if let turn {
-                let thread = ViewerThread(id: "s", title: "S", turns: [ViewerTurn(id: "\(turn)", turnId: turn)])
-                state.detail(.schedule).receive(.threadLoaded(thread), stream: nil)
-                state.detail(.schedule).cards.compose("change it", nil)
-            } else {
-                try showProject("boats", on: .hub)
-                state.detail(.hub).cards.compose("change it", nil)
-            }
-            if turn == 404 {
-                try await until("it cannot be loaded") { !self.state.toasts.isEmpty && !self.state.isLoading }
-                try await Task.sleep(for: .milliseconds(50))
-                XCTAssertEqual(state.composerText, "")
-            } else {
-                try await until("it is written") { self.state.composerText == "change it" }
-            }
-            XCTAssertEqual(state.lastTurnId, last)
-            XCTAssertEqual(state.selectedProjectSlug, turn == nil ? "boats" : nil)
-        }
-    }
-
-    private func showProject(_ slug: String, on page: DetailPage) throws {
-        state.selectedProject = try JSONDecoder().decode(ViewerProjectDetail.self, from: Data(#"{"summary": {"slug": "\#(slug)"}}"#.utf8))
-        state.selectedTab = .projects
-        state.detail(page).receive(
-            .documentLoaded(ConversationDocument(kind: .project, title: "P", path: "p.md"), html: "<p>P</p>"), stream: nil
-        )
-    }
-
     func testMessagesKeepTheirOrder() async throws {
         for _ in 1...4 {
             await launch()
@@ -513,7 +455,7 @@ final class BridgeProcessTests: XCTestCase {
         await launch(isPrompt: true)
         state.setAskContext(AskContext(replyTo: 406))
         try await isAnswered("about boats")
-        XCTAssertEqual(sent, ["to 406 of boats"])
+        XCTAssertEqual(sent, ["to 406"])
         state.leaveThread()
         try await isAnswered("something else")
         XCTAssertEqual(sent.last, "to none")
@@ -691,6 +633,113 @@ final class BridgeProcessTests: XCTestCase {
         }
     }
 
+    // MARK: The composer and what waits
+
+    /// A conversation with a turn that goes on, and "Later" waiting behind it.
+    private func queueOne() async throws -> InboxMessage {
+        await launch()
+        await ask("hold it")
+        try await until("it streams") { self.state.runningTurn != nil }
+        state.composerText = "Later"
+        await state.submit()
+        let running = try XCTUnwrap(state.page.stream)
+        // The daemon says it on the stream of the turn, without the number that it waits as.
+        state.handleBridgeEvent(BridgeEvent(event: "stream_inbox_queued", streamId: running, data: [
+            "conversationId": .uint(1), "message": ["text": "Later", "from": "user", "at_ms": 5],
+        ]))
+        let message = try XCTUnwrap(turns.first?.queued.first)
+        XCTAssertEqual(turns.first?.queued.count, 1)
+        XCTAssertNotNil(message.turnId)
+        XCTAssertEqual(state.composerText, "")
+        return message
+    }
+
+    func testAMessageThatWaitsCanBeTakenBack() async throws {
+        let message = try await queueOne(), turn = try XCTUnwrap(message.turnId)
+        await state.act(.remove, on: message)
+        XCTAssertEqual(turns.first?.queued, [])
+        XCTAssertEqual(log.filter { $0.hasPrefix("stopped") }, ["stopped \(turn)"])
+        XCTAssertEqual(state.composerText, "")
+        XCTAssertTrue(state.isStreaming, "the answer goes on")
+        XCTAssertEqual(state.toasts, [])
+        // The daemon may still list it when it is attached to again.
+        state.handleBridgeEvent(BridgeEvent(event: "stream_inbox_queued", streamId: state.page.stream, data: [
+            "conversationId": .uint(1), "message": ["text": "Later", "from": "user", "at_ms": 6],
+        ]))
+        XCTAssertEqual(turns.first?.queued, [])
+    }
+
+    func testANudgeSendsWhatWaitsAtOnce() async throws {
+        let message = try await queueOne()
+        await state.act(.nudge, on: message)
+        XCTAssertEqual(turns.first?.queued, [])
+        try await until("it is asked") { self.sent.count == 2 }
+        XCTAssertTrue(log.contains("asked Later"))
+        XCTAssertTrue(try XCTUnwrap(sent.last).hasSuffix(" at once"), "\(sent)")
+    }
+
+    func testWhatWasTakenInAlreadyIsNotSentTwice() async throws {
+        for action in [QueueAction.nudge, .remove] {
+            let message = try await queueOne()
+            try Data().write(to: folder.appendingPathComponent("taken"))
+            await state.act(action, on: message)
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertEqual(turns.first?.queued.count, 1)
+            try await until("it says so") { !self.state.toasts.isEmpty }
+        }
+    }
+
+    func testTheComposerAnswersAQuestion() async throws {
+        try await openACard()
+        var turn = try XCTUnwrap(turns.first?.turn)
+        (turn.status, turn.pendingQuestion) = ("needs_attention", PendingQuestion(question: "Which one?"))
+        state.conversation.receive(.threadLoaded(ViewerThread(id: "thread-8", title: "T", turns: [turn])), stream: nil)
+        state.composerText = "The blue one"
+        await state.submit()
+        XCTAssertEqual(log.filter { $0.hasPrefix("answered") }, ["answered 8 The blue one"])
+        XCTAssertEqual(state.composerText, "")
+        XCTAssertEqual(sent, [])
+        state.composerText = "late"
+        await state.submit()
+        XCTAssertEqual(state.composerText, "late", "it is there to be sent again")
+    }
+
+    func testTheDigitsPressTheAnswers() async throws {
+        try await openACard()
+        func press(_ key: String, _ flags: NSEvent.ModifierFlags = [], isTyping: Bool = false) throws -> Bool {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 18
+            ))
+            return state.answers(with: event, isTyping: isTyping)
+        }
+        XCTAssertFalse(try press("1"), "nothing is asked")
+        var turn = try XCTUnwrap(turns.first?.turn)
+        (turn.status, turn.pendingQuestion) = ("needs_attention", PendingQuestion(question: "Which one?", kind: "choice", options: ["Red", "Blue"]))
+        state.conversation.receive(.threadLoaded(ViewerThread(id: "thread-8", title: "T", turns: [turn])), stream: nil)
+        XCTAssertFalse(try press("3"))
+        XCTAssertFalse(try press("2", isTyping: true), "it is a part of the answer")
+        XCTAssertTrue(try press("1"))
+        try await until("the first is sent") { self.log.last == "answered 8 Red" }
+        XCTAssertTrue(try press("2", .option, isTyping: true))
+        try await until("the second is sent") { self.log.last == "answered 8 Blue" }
+    }
+
+    func testAnAnswerIsSeenOnlyByAReader() async throws {
+        await launch()
+        func seen() -> [String] { log.filter { $0.hasPrefix("seen") } }
+        try await isAnswered("one")
+        XCTAssertEqual(seen(), [])
+        state.isInFront = { true }
+        try await isAnswered("two")
+        let turn = try XCTUnwrap(state.lastTurnId)
+        try await until("it is seen") { seen().last == "seen \(turn)" }
+        await state.selectTurn(8)
+        try await until("the other one too") { seen().last == "seen 8" }
+        // An older daemon does not know of it, which is not the reader's to hear.
+        XCTAssertEqual(state.toasts, [])
+    }
+
     // MARK: Changes on a card
 
     /// Turn 8 with a card, on which the bread is ticked.
@@ -804,7 +853,7 @@ final class BridgeProcessTests: XCTestCase {
         state.conversation.receive(.threadLoaded(ViewerThread(id: "thread-8", title: "T", turns: [turn])), stream: nil)
         XCTAssertTrue(state.isAwaitingAnswer)
         XCTAssertEqual(state.cardChanges, [])
-        state.startNewThread()
+        state.closePage()
         XCTAssertFalse(state.isAwaitingAnswer)
     }
 
@@ -821,7 +870,7 @@ final class BridgeProcessTests: XCTestCase {
         XCTAssertEqual(numbers.first, 405)
 
         try await openACard()
-        state.startNewThread()
+        state.closePage()
         XCTAssertEqual(state.cardChanges, [])
         try await isAnswered("something new")
         XCTAssertFalse(log.contains("Changes on the card:"))

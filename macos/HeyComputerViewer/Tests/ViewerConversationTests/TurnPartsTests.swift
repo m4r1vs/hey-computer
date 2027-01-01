@@ -28,9 +28,9 @@ final class TurnPartsTests: XCTestCase {
     }
 
     func testWhatAQuestionOffers() {
-        XCTAssertEqual(TurnQuestion.options(of: PendingQuestion(question: "a", kind: "YES_NO"), copy), ["Yes", "No"])
-        XCTAssertEqual(TurnQuestion.options(of: PendingQuestion(question: "a", kind: "yes_no", options: ["b"]), copy), ["b"])
-        XCTAssertEqual(TurnQuestion.options(of: PendingQuestion(question: "a"), copy), [])
+        XCTAssertEqual(PendingQuestion(question: "a", kind: "YES_NO").choices(copy), ["Yes", "No"])
+        XCTAssertEqual(PendingQuestion(question: "a", kind: "yes_no", options: ["b"]).choices(copy), ["b"])
+        XCTAssertEqual(PendingQuestion(question: "a").choices(copy), [])
     }
 
     func testStepsAndTimes() {

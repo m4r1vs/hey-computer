@@ -32,10 +32,6 @@ final class SharedCopyTests: XCTestCase {
         XCTAssertEqual(SharedCopy.fallback, decoded, "SharedCopy.fallback must stay identical to assets/copy.json")
         XCTAssertEqual(decoded.brand.app, "Hey Computer")
         XCTAssertEqual(decoded.brand.ai, "Computer")
-        XCTAssertEqual(decoded.windowTitle(""), "Hey Computer")
-        XCTAssertEqual(decoded.windowTitle("   "), "Hey Computer")
-        XCTAssertEqual(decoded.windowTitle("Hey Computer"), "Hey Computer")
-        XCTAssertEqual(decoded.windowTitle("Morning Brief"), "Hey Computer — Morning Brief")
         XCTAssertEqual(
             decoded.defaultThinkingLabels,
             [

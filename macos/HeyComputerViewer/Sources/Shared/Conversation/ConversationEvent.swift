@@ -8,7 +8,7 @@ import Foundation
 
 public enum ConversationEvent: Equatable, Sendable {
     case threadLoaded(ViewerThread)
-    /// The conversation left the screen, for a new one.
+    /// The conversation left the screen.
     case cleared
     case documentLoaded(ConversationDocument, html: String)
     case start(StreamStart)
@@ -18,6 +18,8 @@ public enum ConversationEvent: Equatable, Sendable {
     case question(turnId: UInt64?, conversationId: UInt64?, question: PendingQuestion)
     case questionCleared(turnId: UInt64?, conversationId: UInt64?, answer: String)
     case queued(conversationId: UInt64?, message: InboxMessage)
+    /// A message that waited was taken back.
+    case withdrawn(turnId: UInt64)
     /// `html` and `segments` are the whole answer so far, `delta` is what is new of its Markdown.
     case chunk(turnId: UInt64?, delta: String, html: String, segments: [AnswerSegment]? = nil)
     /// All widgets of the answer so far: the bridge has gathered them.

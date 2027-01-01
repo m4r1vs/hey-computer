@@ -1,6 +1,7 @@
 import AppKit
 @testable import HeyComputerViewer
 import SwiftUI
+import WebKit
 @testable import ViewerCards
 @testable import ViewerConversation
 @testable import ViewerMarkdown
@@ -101,13 +102,16 @@ final class OverlayTests: XCTestCase {
         state = AppState(bridge: BridgeClient(
             configPath: daemon.config, socketPath: daemon.socket, stateDir: daemon.state.path, binaryOverride: daemon.binary
         ), isPrompt: isPrompt)
-        view.pool.onCreate = { page in
-            let selector = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
-            guard page.responds(to: selector), let method = page.method(for: selector) else { return }
-            unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector, Bool) -> Void).self)(page, selector, false)
-        }
+        view.pool.onCreate = Self.letItPaint
         await state.boot()
         state.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
+    }
+
+    /// A page paints nothing in a window that nobody sees.
+    static func letItPaint(_ page: WKWebView) {
+        let selector = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+        guard page.responds(to: selector), let method = page.method(for: selector) else { return }
+        unsafeBitCast(method, to: (@convention(c) (AnyObject, Selector, Bool) -> Void).self)(page, selector, false)
     }
 
     private func launch(isDark: Bool = false, isPrompt: Bool = true, isOpen: Bool = true, showsWindow: Bool = false) async {
@@ -127,7 +131,7 @@ final class OverlayTests: XCTestCase {
         window.hasShadow = false
         window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         let root = showsWindow
-            ? AnyView(MainSplitView(appState: state).background(FlexokiPalette.paperBackground(isDark: isDark)))
+            ? AnyView(WindowView(appState: state).background(FlexokiPalette.paperBackground(isDark: isDark)))
             : AnyView(PromptView(appState: state, presentation: presentation).background { Self.behind(isDark) })
         let host = NSHostingView(rootView: root)
         host.sizingOptions = []
@@ -138,7 +142,7 @@ final class OverlayTests: XCTestCase {
     }
 
     /// An app below, to see what the glass makes of it.
-    private static func behind(_ isDark: Bool) -> some View {
+    static func behind(_ isDark: Bool) -> some View {
         ZStack {
             LinearGradient(
                 colors: isDark ? [.indigo.mix(with: .black, by: 0.6), .teal.mix(with: .black, by: 0.7)] : [.orange.mix(with: .white, by: 0.6), .cyan.mix(with: .white, by: 0.6)],
@@ -542,10 +546,10 @@ final class OverlayTests: XCTestCase {
             XCTAssertLessThan(top, before - 60, name)
             view.scroll(to: .y(before))
 
-            // The list of the sidebar has the arrows and Return as soon as it is there.
+            // The list of the switcher has the arrows and Return as soon as it is there.
             new.selectKeyView(following: segment.host)
             XCTAssertTrue(view.focusedCard === segment, name)
-            state.sidebarVisible = true
+            state.switcherVisible = true
             try await until("the card has no keys") { self.view.focusedCard == nil }
         }
     }
