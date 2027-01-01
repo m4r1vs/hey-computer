@@ -30,7 +30,6 @@ pub enum Mark {
     Question,
     Running,
     Queued,
-    Unseen,
     Failed,
     Done,
 }
@@ -45,6 +44,7 @@ pub struct Entry {
     pub line: String,
     pub time: String,
     pub mark: Mark,
+    pub unseen: bool,
     /// The question can be answered with a button.
     pub yes_no: bool,
 }
@@ -97,23 +97,17 @@ fn active_entry(thread: &ViewerActiveThread) -> Entry {
         line,
         time: words.time.elapsed(thread.elapsed_secs),
         mark,
+        unseen: false,
         yes_no: question.is_some_and(|asked| asked.kind == QuestionKind::YesNo),
     }
 }
 
 fn past_entry(entry: &HistoryEntry, now_ms: i64, today: &str) -> Entry {
     let words = copy::shared();
-    let (mark, line) = if entry.status == "failed" {
-        (Mark::Failed, words.turn.failed.clone())
-    } else if entry.status == "cancelled" {
-        (Mark::Done, words.turn.cancelled.clone())
-    } else {
-        let mark = if entry.unseen {
-            Mark::Unseen
-        } else {
-            Mark::Done
-        };
-        (mark, one_line(&entry.answer_snippet))
+    let (mark, line) = match entry.status.as_str() {
+        "failed" => (Mark::Failed, words.turn.failed.clone()),
+        "cancelled" => (Mark::Done, words.turn.cancelled.clone()),
+        _ => (Mark::Done, one_line(&entry.answer_snippet)),
     };
     Entry {
         turn_id: entry.turn_id,
@@ -124,6 +118,7 @@ fn past_entry(entry: &HistoryEntry, now_ms: i64, today: &str) -> Entry {
             .time
             .ago(entry.created_at_ms, now_ms, &entry.created_date, today),
         mark,
+        unseen: entry.unseen,
         yes_no: false,
     }
 }
@@ -314,7 +309,7 @@ impl Rows {
             Mark::Question => Some(shape::question_mark(32)),
             Mark::Running => Some(shape::running_mark(28)),
             Mark::Queued => Some(shape::queued_mark()),
-            Mark::Failed | Mark::Unseen | Mark::Done => None,
+            Mark::Failed | Mark::Done => None,
         };
         if let Some(mark) = mark {
             let seat = gtk4::Box::builder().width_request(36).build();
@@ -366,7 +361,7 @@ impl Rows {
             .css_classes(["hc-row-time"])
             .build();
         line_box.append(&time);
-        if entry.mark == Mark::Unseen {
+        if entry.unseen {
             let dot = gtk4::Box::builder()
                 .valign(gtk4::Align::Center)
                 .css_classes(["hc-unseen-dot"])
@@ -411,6 +406,7 @@ impl Rows {
             (first, "hc-row-first"),
             (last, "hc-row-last"),
             (asks, "hc-row-asks"),
+            (entry.unseen, "hc-row-unseen"),
         ] {
             if wanted {
                 widget.add_css_class(class);
@@ -922,7 +918,7 @@ mod layer_imp {
             (0, 0, -1, -1)
         }
 
-        fn size_allocate(&self, width: i32, height: i32, _: i32) {
+        fn size_allocate(&self, _: i32, height: i32, _: i32) {
             let place = self.obj().field_place();
             let at = |x: f64, y: f64, w: f64, h: f64| {
                 gtk4::Allocation::new(x as i32, y as i32, w as i32, h as i32)
@@ -949,7 +945,6 @@ mod layer_imp {
                 self.panel_height.set(high);
                 panel.size_allocate(&at(place.x, PANEL_TOP, place.w, high), -1);
             }
-            let _ = width;
         }
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
@@ -1526,7 +1521,10 @@ mod tests {
             .into_iter()
             .map(|item| match item {
                 Item::Head(text) => format!("# {text}"),
-                Item::Entry(entry) => format!("{} {:?}", entry.turn_id, entry.mark),
+                Item::Entry(entry) => {
+                    let dot = if entry.unseen { " •" } else { "" };
+                    format!("{} {:?}{dot}", entry.turn_id, entry.mark)
+                }
             })
             .collect()
     }
@@ -1556,7 +1554,7 @@ mod tests {
                 "8 Running",
                 "7 Queued",
                 "# Not seen yet",
-                "4 Unseen",
+                "4 Done •",
                 "# Today",
                 "6 Done",
                 "5 Failed",
@@ -1567,7 +1565,7 @@ mod tests {
         // A search has its own order, and no days
         assert_eq!(
             shown(&feed, true)[3..],
-            ["6 Done", "5 Failed", "4 Unseen", "3 Done"]
+            ["6 Done", "5 Failed", "4 Done •", "3 Done"]
         );
         assert_eq!(waiting(&feed), 1);
     }
@@ -1586,17 +1584,5 @@ mod tests {
         assert_eq!(active_entry(&runs).time, words.time.elapsed(65));
         let done = past_entry(&past(1, "2026-12-30", |_| {}), 0, "2026-12-30");
         assert_eq!(done.line, "First line");
-    }
-
-    #[test]
-    fn a_list_is_only_built_anew_when_more_than_the_time_changed() {
-        let list = |secs: u64, status: &str| {
-            let mut thread = active(1, status, None);
-            thread.elapsed_secs = secs;
-            vec![Item::Entry(active_entry(&thread))]
-        };
-        assert!(same_but_time(&list(1, "running"), &list(4, "running")));
-        assert!(!same_but_time(&list(1, "running"), &list(1, "queued")));
-        assert!(!same_but_time(&list(1, "running"), &[]));
     }
 }

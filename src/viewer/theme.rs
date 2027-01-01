@@ -319,6 +319,7 @@ window.hc-window {
 .hc-switcher-rows .hc-row.hc-row-selected .hc-mark-queued,
 .hc-switcher-rows .hc-row.hc-row-selected .hc-unseen-dot { background: var(--on-primary); }
 .hc-row-title { font-size: 15px; font-weight: 600; }
+.hc-row-unseen .hc-row-title { font-weight: 800; }
 .hc-row-line { font-size: 13px; font-weight: 400; color: var(--on-surface-variant); }
 .hc-row-time {
   font-size: 13px;

@@ -2443,17 +2443,20 @@ impl ViewerController {
     /// its mark goes away on every device. Only with the window in front: a
     /// stream in the background is read by nobody.
     fn mark_seen(&self) {
-        let ui = self.ui.borrow();
-        if self.state.cli.snapshot.is_some()
-            || ui.view_mode != ViewMode::Thread
-            || !self.window.is_active()
-        {
-            return;
-        }
+        let is_streaming = {
+            let ui = self.ui.borrow();
+            if self.state.cli.snapshot.is_some()
+                || ui.view_mode != ViewMode::Thread
+                || !self.window.is_active()
+            {
+                return;
+            }
+            ui.is_streaming
+        };
         let Some(turn_id) = self.state.latest_turn_id.get() else {
             return;
         };
-        let now = (turn_id, ui.is_streaming);
+        let now = (turn_id, is_streaming);
         if self.seen.get() == Some(now) {
             return;
         }
@@ -2461,6 +2464,13 @@ impl ViewerController {
             self.seen.set(Some(now));
             stream::send_turn_seen(transport, turn_id);
         }
+        // The next list says the same, but the switcher may be opened before it
+        if let Some(feed) = self.ui.borrow_mut().feed.as_mut() {
+            for entry in feed.items.iter_mut().filter(|e| e.turn_id == turn_id) {
+                entry.unseen = false;
+            }
+        }
+        self.show_feed();
     }
 
     /* ----- View Transitions & Actions ----- */
