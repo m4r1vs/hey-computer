@@ -37,6 +37,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.theme.longQuestion
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import kotlinx.coroutines.delay
 
 /**
@@ -108,10 +113,10 @@ private fun Question(
             Text(
                 text = question.text,
                 // Never cut off: what is asked is mostly at the end of it.
-                style = with(MaterialTheme.typography) {
-                    if (question.text.length > LONG_QUESTION) titleMediumEmphasized else headlineSmallEmphasized
+                style = MaterialTheme.typography.run {
+                    if (question.text.length > LONG_QUESTION) longQuestion else this.question
                 },
-                color = colors.onTertiaryContainer,
+                color = colors.onNeedsYouContainer,
             )
         }
         if (given is GivenAnswer.Failed) NotSent(given, Modifier.padding(top = 12.dp))
@@ -126,9 +131,9 @@ private fun Question(
                 Button(
                     onClick = { if (canAnswer()) onOpen() },
                     shapes = ButtonDefaults.shapes(),
-                    colors = ButtonDefaults.buttonColors(colors.onTertiaryContainer, colors.tertiaryContainer),
+                    colors = ButtonDefaults.buttonColors(colors.onNeedsYouContainer, colors.needsYouContainer),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                ) { Text("Answer", style = MaterialTheme.typography.titleMediumEmphasized) }
+                ) { Text(SharedCopy.shared.action.answer, style = MaterialTheme.typography.titleMediumEmphasized) }
             }
         }
     }
@@ -150,9 +155,9 @@ private fun RowScope.Answer(isYes: Boolean, given: GivenAnswer?, sending: Boolea
         onClick = onClick,
         shapes = ButtonDefaults.shapes(),
         colors = if (isYes) {
-            ButtonDefaults.buttonColors(colors.onTertiaryContainer, colors.tertiaryContainer)
+            ButtonDefaults.buttonColors(colors.onNeedsYouContainer, colors.needsYouContainer)
         } else {
-            ButtonDefaults.buttonColors(colors.onTertiaryContainer.copy(alpha = 0.12f), colors.onTertiaryContainer)
+            ButtonDefaults.buttonColors(colors.onNeedsYouContainer.copy(alpha = 0.12f), colors.onNeedsYouContainer)
         },
         contentPadding = PaddingValues(horizontal = 12.dp),
         modifier = Modifier

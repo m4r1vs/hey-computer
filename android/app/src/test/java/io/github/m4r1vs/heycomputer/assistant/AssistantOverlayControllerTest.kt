@@ -159,6 +159,7 @@ class AssistantOverlayControllerTest {
             assertEquals(7L, completed.conversationId)
             assertEquals("**Sunny**, 22°C", completed.answerMarkdown)
             assertEquals(listOf(note), completed.statusNotes)
+            assertEquals("read here, so seen everywhere", listOf(42L), backend.seenTurns)
         }
     }
 
@@ -2137,6 +2138,11 @@ class AssistantOverlayControllerTest {
         val askCalls = mutableListOf<AskCall>()
         val answerCalls = mutableListOf<Pair<Long, String>>()
         val cancelCalls = mutableListOf<Long>()
+        val seenTurns = mutableListOf<Long>()
+
+        override fun markSeen(conversationId: Long?, turnId: Long) {
+            seenTurns += turnId
+        }
 
         override val enrollmentState: StateFlow<EnrollmentState> = enrollmentFlow
         override val connectionState: StateFlow<WsConnectionState> = connectionFlow

@@ -2,6 +2,7 @@ package io.github.m4r1vs.heycomputer.ui.theme
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
@@ -38,6 +39,15 @@ val Reforma1969FontFamily =
 val successColor: Color
     @Composable get() =
         if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFF81C784) else Color(0xFF2E7D32)
+
+/**
+ * The color of what waits for a person, and nothing else. It is a name of its own, so that it can get a value of its
+ * own: today that is Material's `tertiary`.
+ */
+val ColorScheme.needsYou: Color get() = tertiary
+val ColorScheme.onNeedsYou: Color get() = onTertiary
+val ColorScheme.needsYouContainer: Color get() = tertiaryContainer
+val ColorScheme.onNeedsYouContainer: Color get() = onTertiaryContainer
 
 @Composable
 fun HeyComputerTheme(

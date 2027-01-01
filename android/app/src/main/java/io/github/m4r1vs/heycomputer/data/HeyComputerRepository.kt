@@ -32,6 +32,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -91,6 +92,9 @@ private const val FETCH_LIMIT_MS = 30_000L
 
 private const val TAKE_UP_PAUSE_MS = 1_000L
 
+/** Somebody has opened the app and waits for a screen. */
+private const val LOOK_UP_MS = 3_000L
+
 private val NO_CHANGED_CARDS = MutableSharedFlow<List<TurnWidget>>()
 
 interface HeyComputerBackend {
@@ -130,6 +134,27 @@ interface HeyComputerBackend {
     suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit>
 
     suspend fun cancelTurn(turnId: Long): Result<Unit>
+
+    /**
+     * Has [text] wait for the end of the turn that runs in the conversation of [replyToTurnId]. The result is the id
+     * of its own turn. The [activeTurn] stays the one that runs.
+     */
+    suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> =
+        Result.failure(IOException(NO_CONNECTION))
+
+    /** False if the turn had begun before it could be taken back, or was taken in by the one that runs. */
+    suspend fun removeQueued(turnId: Long): Result<Boolean> = Result.failure(IOException(NO_CONNECTION))
+
+    /** A person has [turnId] in front of them, and with it all before it in [conversationId]. Nobody waits for it. */
+    fun markSeen(conversationId: Long?, turnId: Long) = Unit
+
+    /** Also of a turn that the server has not named the conversation of yet. Null if that cannot be found out soon. */
+    suspend fun conversationOfActiveTurn(): Long? {
+        val active = activeTurn.value ?: return null
+        active.conversationId?.let { return it }
+        val turnId = active.turnId ?: return null
+        return withTimeoutOrNull(LOOK_UP_MS) { fetchTurn(turnId).getOrNull()?.conversationId }
+    }
 
     fun clearActiveTurn()
 
@@ -629,6 +654,52 @@ class HeyComputerRepository(
             Result.failure(e)
         }
 
+    override suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> {
+        val request = Request.Ask(
+            text = text.trim(),
+            source = source,
+            replyTo = replyToTurnId,
+            origin = OriginContext(
+                deviceId = store.state.value.deviceId.ifBlank { null },
+                platform = "android",
+            ),
+        )
+        // It goes also when the screen that it was written on does not stay.
+        return applicationScope.async {
+            singleReplyRequest(request, cancelOnFlowClose = false) { reply ->
+                when (reply) {
+                    is Reply.Accepted -> Result.success(reply.id)
+                    is Reply.Error -> Result.failure(IOException(reply.message))
+                    is Reply.Failed -> Result.failure(IOException(reply.message))
+                    else -> Result.failure(IOException("Unexpected reply type: $reply"))
+                }
+            }
+        }.await()
+    }
+
+    override suspend fun removeQueued(turnId: Long): Result<Boolean> =
+        singleReplyRequest(Request.Cancel(id = turnId)) { reply ->
+            when (reply) {
+                is Reply.Cancelled -> Result.success(reply.id != null)
+                is Reply.Error -> Result.failure(IOException(reply.message))
+                is Reply.Failed -> Result.failure(IOException(reply.message))
+                else -> Result.failure(IOException("Unexpected reply type: $reply"))
+            }
+        }
+
+    override fun markSeen(conversationId: Long?, turnId: Long) {
+        _cachedHistoryFeed.update { feed ->
+            feed?.copy(
+                items = feed.items.map { item ->
+                    val isThis = item.conversationId == conversationId && item.id <= turnId
+                    if (isThis && item.unseen) item.copy(unseen = false) else item
+                },
+            )
+        }
+        // An older server refuses it, and then there is no mark either.
+        applicationScope.launch { singleReplyRequest(Request.TurnSeen(id = turnId)) { Result.success(Unit) } }
+    }
+
     override fun clearActiveTurn() {
         activeTurnJob?.cancel()
         activeTurnJob = null
@@ -640,7 +711,7 @@ class HeyComputerRepository(
         query: String?,
     ): Result<Reply.HistoryFeed> {
         val normalizedQuery = query?.trim()?.takeIf { it.isNotEmpty() }
-        return singleReplyRequest(Request.HistoryFeed(limit = limit, query = normalizedQuery)) { reply ->
+        return singleReplyRequest(Request.HistoryFeed(limit = limit, query = normalizedQuery, includeFailed = true)) { reply ->
             when (reply) {
                 is Reply.HistoryFeed -> {
                     // Filtered searches must never overwrite the unfiltered conversation cache.
@@ -961,9 +1032,10 @@ class HeyComputerRepository(
 
     private suspend fun <T> singleReplyRequest(
         request: Request,
+        cancelOnFlowClose: Boolean = true,
         transform: (Reply) -> Result<T>,
     ): Result<T> = try {
-        val reply = wsClient.sendRequest(request).firstOrNull()
+        val reply = wsClient.sendRequest(request, cancelOnFlowClose).firstOrNull()
             ?: return Result.failure(IOException("No reply received from server"))
         transform(reply)
     } catch (e: DeviceRevokedException) {

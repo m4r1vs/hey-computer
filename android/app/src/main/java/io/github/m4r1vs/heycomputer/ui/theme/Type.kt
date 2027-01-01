@@ -15,7 +15,8 @@ private val Gris = FontWeight.Medium
 private val Negra = FontWeight.Bold
 
 /**
- * The type of the app: Reforma speaks, Roboto works.
+ * The type of the app: Reforma speaks, Roboto works. Reforma is for answers, questions and the one large value of a
+ * card; what the app itself says, also the names of its pages and of the conversations, is in Roboto.
  *
  * Reforma's small letters are 0.49 em high and Roboto's 0.53, so Reforma gets about 6 % more size than
  * Material's token to look as large. It is dark enough in Gris from 38 sp down; above, the light
@@ -59,6 +60,21 @@ internal val HeyComputerTypography: Typography = with(Typography()) {
         labelSmallEmphasized = labelSmall.roboto(FontWeight.Bold, 0.03.em).tabular(),
     )
 }
+
+/** The name of a page. It is no word of Computer, so it is not set in Reforma. */
+internal val Typography.pageTitle: TextStyle get() = titleLarge.copy(fontSize = 34.sp, lineHeight = 42.sp)
+
+/** The name of a conversation above it, for the same reason. */
+internal val Typography.conversationTitle: TextStyle get() = titleLarge
+
+/** What Computer asks, which it says as it says an answer. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+internal val Typography.question: TextStyle get() = headlineSmallEmphasized
+
+/** One of many lines, with the room for it. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+internal val Typography.longQuestion: TextStyle
+    get() = headlineSmallEmphasized.copy(fontSize = 20.sp, lineHeight = 25.sp)
 
 private fun TextStyle.reforma(size: TextUnit, line: TextUnit, tracking: TextUnit, weight: FontWeight) = copy(
     fontFamily = Reforma1969FontFamily,

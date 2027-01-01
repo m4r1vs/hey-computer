@@ -16,6 +16,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.MotionDurationScale
 import io.github.m4r1vs.heycomputer.data.ClearedQuestion
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.PendingQuestion
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -123,8 +124,13 @@ internal class QuestionStage(
     }
 
     fun answer(text: String) {
-        val card = card?.takeIf { it.takesAnswer && it.question == plan.shown } ?: return
-        if (!plan.send()) return
+        if (answered(text)) onAnswer(text)
+    }
+
+    /** Shows [text] as the answer, which is on its way already. False if there is none to give now. */
+    fun answered(text: String): Boolean {
+        val card = card?.takeIf { it.takesAnswer && it.question == plan.shown } ?: return false
+        if (!plan.send()) return false
         card.answer = text
         card.trouble.to(0f, motion.defaultSpatialSpec())
         inOrder {
@@ -137,8 +143,8 @@ internal class QuestionStage(
             pause(WAIT_MS)
             card.wait.to(1f, motion.defaultSpatialSpec())
         }
-        onAnswer(text)
         watch()
+        return true
     }
 
     /** As the wave does at each new step of the turn. */
@@ -218,7 +224,7 @@ internal class QuestionStage(
 
     private fun giveBack() = inOrder {
         val card = card ?: return@inOrder
-        card.problem = error?.takeIf(String::isNotBlank) ?: "Failed to submit answer"
+        card.problem = error?.takeIf(String::isNotBlank) ?: SharedCopy.shared.composer.answerNotSent
         card.trouble.to(1f, motion.defaultSpatialSpec())
         play(HapticCue.ERROR)
         card.wait.to(0f, motion.fastEffectsSpec())

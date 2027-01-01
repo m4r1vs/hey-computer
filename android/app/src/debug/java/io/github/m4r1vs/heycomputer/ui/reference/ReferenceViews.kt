@@ -96,7 +96,7 @@ internal class ReferenceBackend(
     connection: WsConnectionState = WsConnectionState.Connected("reference", DeviceRole.MOBILE),
     live: ActiveTurnSnapshot? = null,
     private val turns: List<TurnRecord> = ANSWERED,
-    private val active: List<HistoryActiveThread> = ACTIVE,
+    active: List<HistoryActiveThread> = ACTIVE,
     private val history: List<HistoryItem> = HISTORY,
     private val feed: Loading = Loading.DONE,
     private val thread: Loading = Loading.DONE,
@@ -112,11 +112,24 @@ internal class ReferenceBackend(
             null
         },
     )
+    private var active = active
     private var feedsFetched = 0
     private val question = script?.let { QuestionScript(activeTurn, MainScope(), it).apply { start(RUNNING) } }
 
     override suspend fun answerQuestion(conversationId: Long, answer: String): Result<Unit> =
         question?.answer() ?: failure()
+
+    override suspend fun queueFollowUp(text: String, source: InputSource, replyToTurnId: Long): Result<Long> {
+        delay(300)
+        val id = (active.maxOfOrNull { it.id } ?: 400L) + 1
+        active = active + activeThread(id, TurnStatus.QUEUED, text, elapsedSecs = 0L).copy(conversationId = THREAD)
+        return Result.success(id)
+    }
+
+    override suspend fun removeQueued(turnId: Long): Result<Boolean> {
+        active = active.filter { it.id != turnId }
+        return Result.success(true)
+    }
 
     override fun cachedConversation(conversationId: Long): LoadedTurns? =
         if (thread == Loading.DONE && turns.any { it.conversationId == conversationId }) {
@@ -378,10 +391,11 @@ internal fun historyItem(
     id: Long,
     title: String,
     turnCount: Long,
-    age: String,
+    minutesAgo: Long,
     request: String,
     answer: String,
     error: String? = null,
+    isUnseen: Boolean = false,
 ) = HistoryItem(
     id = id,
     conversationId = id,
@@ -389,16 +403,18 @@ internal fun historyItem(
     lane = Lane.THREAD,
     status = if (error == null) TurnStatus.COMPLETED else TurnStatus.FAILED,
     origin = TurnOrigin.TYPED,
-    createdAtMs = 0L,
+    createdAtMs = System.currentTimeMillis() - minutesAgo * 60_000L,
     createdLocal = "2026-01-01 12:00",
     createdDate = "2026-01-01",
-    relativeTime = age,
+    relativeTime = "",
     title = title,
     requestPreview = request,
     answerPreview = answer,
     widgetCount = 0L,
     hasAnswer = error == null,
     errorPreview = error,
+    unseen = isUnseen,
+    failed = error != null,
 )
 
 internal val HISTORY = listOf(
@@ -406,16 +422,25 @@ internal val HISTORY = listOf(
         THREAD,
         TITLE,
         2L,
-        "12 minutes ago",
+        12L,
         PROMPT,
         "Leave by 08:55. The ride takes about 40 minutes: 11 km, mostly along the river, dry until noon, 9 °C. " +
             "The bike garage at the office opens at 08:00.",
+        isUnseen = true,
+    ),
+    historyItem(
+        305L,
+        "How long do soft-boiled eggs take?",
+        1L,
+        35L,
+        "How long do soft-boiled eggs take?",
+        "Six minutes, if they come from the fridge into boiling water.",
     ),
     historyItem(
         302L,
         "Turn the living room lights off at eleven",
         1L,
-        "2 hours ago",
+        130L,
         "Turn the living room lights off at eleven",
         "",
         error = "Computer did not answer within 10 minutes.",
@@ -424,7 +449,7 @@ internal val HISTORY = listOf(
         303L,
         "What did I still want to buy?",
         5L,
-        "yesterday",
+        24L * 60L,
         "Add oat milk",
         "Added. The list now has six things on it.",
     ),
@@ -432,7 +457,7 @@ internal val HISTORY = listOf(
         304L,
         "Summarize the last three pull requests and say which one is the riskiest to merge before the holidays",
         3L,
-        "3 days ago",
+        3L * 24L * 60L,
         "And who reviewed them?",
         "Two people reviewed the first one, nobody the other two.",
     ),
@@ -544,12 +569,21 @@ internal fun mainViews(): Map<String, MainReference> {
         ),
 
         "thread" to thread(ReferenceBackend(active = emptyList())),
-        "thread-new" to MainReference(MainRoute.ThreadDetail(null)),
         "thread-loading" to thread(ReferenceBackend(thread = Loading.NEVER)),
         "thread-error" to thread(ReferenceBackend(thread = Loading.FAILS)),
         "thread-older" to thread(ReferenceBackend(active = emptyList(), thread = Loading.OLDER_NEVER)),
         "thread-older-failed" to thread(ReferenceBackend(active = emptyList(), thread = Loading.OLDER_FAILS)),
         "thread-running" to live(RUNNING),
+        "thread-waiting" to thread(
+            ReferenceBackend(
+                live = RUNNING,
+                turns = ANSWERED.take(1),
+                active = listOf(
+                    activeThread(401L, TurnStatus.QUEUED, "And put the way home into the calendar", elapsedSecs = 9L),
+                    activeThread(402L, TurnStatus.QUEUED, "Does the garage take the cargo bike too?", elapsedSecs = 4L),
+                ).map { it.copy(conversationId = THREAD) },
+            ),
+        ),
         "thread-running-offline" to thread(
             ReferenceBackend(
                 connection = WsConnectionState.Connecting,

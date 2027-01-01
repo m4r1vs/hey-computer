@@ -300,7 +300,7 @@ class HeyComputerRepositoryThreadTest {
 
         assertTrue(withTimeout(10_000) { repository.fetchHistoryFeed(limit = 50L) }.isSuccess)
         assertEquals(
-            """{"type":"history_feed","limit":50}""",
+            """{"type":"history_feed","limit":50,"include_failed":true}""",
             requests.poll(5, TimeUnit.SECONDS).toString(),
         )
         assertEquals(initialFeed, repository.cachedHistoryFeed.value)
@@ -317,7 +317,7 @@ class HeyComputerRepositoryThreadTest {
 
         assertEquals(searchFeed, searchResult)
         assertEquals(
-            """{"type":"history_feed","limit":50,"query":"train"}""",
+            """{"type":"history_feed","limit":50,"include_failed":true,"query":"train"}""",
             requests.poll(5, TimeUnit.SECONDS).toString(),
         )
         assertEquals(initialFeed, repository.cachedHistoryFeed.value)
@@ -332,10 +332,56 @@ class HeyComputerRepositoryThreadTest {
             withTimeout(10_000) { repository.fetchHistoryFeed(limit = 50L, query = "   ") }.isSuccess,
         )
         assertEquals(
-            """{"type":"history_feed","limit":50}""",
+            """{"type":"history_feed","limit":50,"include_failed":true}""",
             requests.poll(5, TimeUnit.SECONDS).toString(),
         )
         assertEquals(refreshedFeed, repository.cachedHistoryFeed.value)
+    }
+
+    @Test
+    fun aFollowUpIsQueuedBesideTheRunningTurn() = runBlocking {
+        replies["ask"] = Reply.Accepted(id = 10L)
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+
+        val queued = withTimeout(10_000) { repository.queueFollowUp(" And back? ", InputSource.TYPED, replyToTurnId = 9L) }
+
+        assertEquals(10L, queued.getOrThrow())
+        val sent = requests.poll(5, TimeUnit.SECONDS)!!
+        assertEquals("And back?", sent.getValue("text").jsonPrimitive.content)
+        assertEquals("9", sent.getValue("reply_to").jsonPrimitive.content)
+        // It neither interrupts nor is its stream followed: that is the one of the running turn.
+        assertEquals(emptySet<String>(), sent.keys intersect setOf("interrupt", "stream", "wait", "new"))
+        assertNull(repository.activeTurn.value)
+    }
+
+    @Test
+    fun whatHasBegunIsNotTakenBack() = runBlocking {
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+
+        replies["cancel"] = Reply.Cancelled(id = 10L)
+        assertEquals(true, withTimeout(10_000) { repository.removeQueued(10L) }.getOrThrow())
+        replies["cancel"] = Reply.Cancelled(id = null)
+        assertEquals(false, withTimeout(10_000) { repository.removeQueued(10L) }.getOrThrow())
+        assertEquals("""{"type":"cancel","id":10}""", requests.poll(5, TimeUnit.SECONDS).toString())
+    }
+
+    @Test
+    fun whatIsOpenedLosesItsMarkAtOnce() = runBlocking {
+        val marked = listOf(historyItem(11L, 1L, "One"), historyItem(21L, 2L, "Two")).map { it.copy(unseen = true) }
+        replies["history_feed"] = Reply.HistoryFeed(nowMs = 1L, items = marked, activeThreads = emptyList())
+        // An older server does not know the request.
+        replies["turn_seen"] = Reply.Error("unknown request")
+        val repository = repository()
+        withTimeout(10_000) { repository.connected() }
+        withTimeout(10_000) { repository.fetchHistoryFeed(limit = 50L) }
+        requests.clear()
+
+        repository.markSeen(conversationId = 1L, turnId = 11L)
+
+        assertEquals(listOf(false, true), repository.cachedHistoryFeed.value?.items?.map { it.unseen })
+        assertEquals("""{"type":"turn_seen","id":11}""", requests.poll(5, TimeUnit.SECONDS).toString())
     }
 
     @Test

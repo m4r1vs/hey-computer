@@ -25,9 +25,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -52,7 +50,6 @@ import io.github.m4r1vs.heycomputer.net.DeviceRevokedException
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
-import io.github.m4r1vs.heycomputer.ui.components.rememberMascotState
 import io.github.m4r1vs.heycomputer.wire.HistoryActiveThread
 import io.github.m4r1vs.heycomputer.wire.HistoryItem
 import io.github.m4r1vs.heycomputer.wire.TurnStatus
@@ -76,10 +73,6 @@ internal fun ConversationsScreen(
     search: ConversationsBarState,
     answers: ListAnswers,
     isVisible: Boolean,
-    dock: ComposerDock,
-    /** What is written in the input bar. */
-    draft: String,
-    onDraft: (String) -> Unit,
     onOpenConversation: (id: Long, title: String) -> Unit,
     onOpenSetup: () -> Unit,
 ) {
@@ -145,7 +138,7 @@ internal fun ConversationsScreen(
             .onFailure { err ->
                 val isRevokedNow = err is DeviceRevokedException || enrollmentState.revoked
                 if (isAsked || isRevokedNow || activeThreads.isEmpty() && historyItems.isEmpty()) {
-                    errorMessage = err.message ?: "Failed to load conversations"
+                    errorMessage = err.message ?: SharedCopy.shared.list.notLoaded
                     isRevokedError = isRevokedNow
                 }
             }
@@ -169,6 +162,11 @@ internal fun ConversationsScreen(
         if (isSent && enrollmentState.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.Confirm)
     }
     LaunchedEffect(answers.outcomes) { if (answers.outcomes > 0) load(isAsked = false) }
+
+    // What was opened since then has no mark any more.
+    LaunchedEffect(isVisible) {
+        if (!isVisible) repository.cachedHistoryFeed.collect { if (it != null) historyItems = it.items }
+    }
 
     // The server does not say when a list changes. This starts anew when the screen comes back, from
     // another app as well, when the connection does, and when a turn of this phone starts or ends.
@@ -212,7 +210,7 @@ internal fun ConversationsScreen(
         if (!isConnected) {
             // The request would wait for the connection, and the screen with it. This starts anew when it is back.
             delay(OFFLINE_AFTER_MS)
-            searchError = "No connection, so only this phone was searched"
+            searchError = SharedCopy.shared.list.onlyThisDevice
             settledQuery = query
             return@LaunchedEffect
         }
@@ -226,7 +224,7 @@ internal fun ConversationsScreen(
                 val hasLocalMatches = filterActiveThreads(activeThreads, query).isNotEmpty() ||
                     filterHistoryItems(historyItems, query).isNotEmpty()
                 if (!hasLocalMatches || !isConnected) {
-                    searchError = err.message ?: "Search failed"
+                    searchError = err.message ?: SharedCopy.shared.list.notLoaded
                 }
                 if (err is DeviceRevokedException || enrollmentState.revoked) {
                     isRevokedError = true
@@ -289,8 +287,6 @@ internal fun ConversationsScreen(
             ConversationsBar(
                 state = search,
                 scrollBehavior = scrollBehavior,
-                // Where there are none, Computer introduces itself, and that is the headline. A filter needs the room.
-                hasTitle = conversations.isNotEmpty() || !hasLoadedOnce || errorMessage != null || filter != null,
                 isLoading = isSearchLoading,
                 filters = ConversationFilter.offered(conversations, filter),
                 canSearch = enrollmentState.isEnrolled,
@@ -301,9 +297,7 @@ internal fun ConversationsScreen(
         },
     ) { bar ->
         val insets = WindowInsets.ime.union(WindowInsets.navigationBars).asPaddingValues()
-        fun between(sides: Dp) = BetweenBars(sides, bar, insets, { dock.height }, { search.progress })
-        val padding = remember(bar, insets, dock, search) { between(16.dp) }
-        val wholeWidth = remember(bar, insets, dock, search) { between(0.dp) }
+        val padding = remember(bar, insets) { BelowBar(bar, insets) }
         Box(Modifier.fillMaxSize()) {
             // Also when it is empty: it can still be pulled, and the last rows fade out of it.
             ConversationList(
@@ -317,34 +311,21 @@ internal fun ConversationsScreen(
                 listState = listState,
                 banner = error?.takeIf { shown.isNotEmpty() }?.let { { ErrorBanner(it, isRevoked, onOpenSetup) } },
             )
-            // Those of Computer itself are one place, so that it is the same mascot in both.
-            val place = if (notice?.isGreeting == true) ListNotice.EMPTY else notice
-            Crossfade(place, animationSpec = motion.defaultEffectsSpec(), label = "notice") { current ->
-                if (current == ListNotice.EMPTY) {
-                    Greeting(
-                        search = search,
-                        isSearchedFor = notice == ListNotice.NOTHING_FOUND,
-                        isShown = notice?.isGreeting == true,
-                        dock = dock,
-                        draft = draft,
-                        onDraft = onDraft,
-                        isVisible = isVisible,
-                        modifier = Modifier.fillMaxSize().padding(wholeWidth),
-                    )
-                } else if (current != null) {
+            Crossfade(notice, animationSpec = motion.defaultEffectsSpec(), label = "notice") { current ->
+                if (current != null) {
                     Box(Modifier.fillMaxSize().padding(padding).padding(8.dp), Alignment.Center) {
                         when (current) {
                             ListNotice.LOADING -> LateLoadingIndicator()
 
                             ListNotice.FAILED -> LoadingFailed(
-                                message = errorMessage ?: "Unable to load conversations",
+                                message = errorMessage ?: SharedCopy.shared.list.notLoaded,
                                 isRevoked = isRevoked,
                                 onRetry = ::refresh,
                                 onOpenSetup = onOpenSetup,
                             )
 
                             ListNotice.SEARCH_FAILED -> LoadingFailed(
-                                message = searchError ?: "Search failed",
+                                message = searchError ?: SharedCopy.shared.list.notLoaded,
                                 isRevoked = isRevoked,
                                 onRetry = { searchRefreshTick++ },
                                 onOpenSetup = onOpenSetup,
@@ -352,7 +333,9 @@ internal fun ConversationsScreen(
 
                             ListNotice.FILTERED_OUT -> FilteredOut(filter.takeIf { query.isEmpty() })
 
-                            ListNotice.EMPTY, ListNotice.NOTHING_FOUND -> Unit
+                            ListNotice.NOTHING_FOUND -> NothingFound(onClear = search::clear)
+
+                            ListNotice.EMPTY -> NothingYet()
                         }
                     }
                 }
@@ -366,67 +349,12 @@ internal fun ConversationsScreen(
     }
 }
 
-/** Computer itself, where there is nothing to list. It sees what happens on the whole screen while it [isShown]. */
-@Composable
-private fun Greeting(
-    search: ConversationsBarState,
-    isSearchedFor: Boolean,
-    isShown: Boolean,
-    dock: ComposerDock,
-    draft: String,
-    onDraft: (String) -> Unit,
-    isVisible: Boolean,
-    modifier: Modifier,
-) {
-    val mascot = rememberMascotState(sideways = 0.7f)
-    if (isShown && isVisible) {
-        DisposableEffect(dock, mascot) {
-            dock.watcher = mascot
-            onDispose { dock.watcher = null }
-        }
-    }
-    // While it fades, it still says what it said.
-    var searched by remember { mutableStateOf<String?>(null) }
-    if (isShown) searched = search.query.trim().takeIf { isSearchedFor }
-    ConversationsGreeting(
-        draft = draft,
-        onSuggest = {
-            onDraft(it)
-            search.close()
-        },
-        query = searched,
-        onAskInstead = {
-            // After what is already written there, if there is something.
-            val written = draft.trimEnd()
-            onDraft(if (written.isEmpty()) "$it " else "$written $it ")
-            search.close()
-        },
-        onClearSearch = search::clear,
-        mascot = mascot,
-        isVisible = isVisible,
-        caret = { if (search.isSearching) search.caret() else dock.caret },
-        modifier = modifier,
-    )
-}
-
-/**
- * Lets the list scroll behind both bars, but begin and end between them. The one at the bottom leaves while the
- * search opens, and then the list ends above the keyboard. Read while measuring, as all of it moves.
- */
-private class BetweenBars(
-    private val sides: Dp,
-    private val bar: PaddingValues,
-    private val insets: PaddingValues,
-    private val dockHeight: () -> Dp,
-    private val searchProgress: () -> Float,
-) : PaddingValues {
-    override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp = sides
-    override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp = sides
+/** Lets the list scroll behind the bar and the edge of the screen, but begin and end between them and the keyboard. */
+private class BelowBar(private val bar: PaddingValues, private val insets: PaddingValues) : PaddingValues {
+    override fun calculateLeftPadding(layoutDirection: LayoutDirection): Dp = 16.dp
+    override fun calculateRightPadding(layoutDirection: LayoutDirection): Dp = 16.dp
     override fun calculateTopPadding(): Dp = bar.calculateTopPadding() + 4.dp
-    override fun calculateBottomPadding(): Dp = maxOf(
-        insets.calculateBottomPadding() + 16.dp,
-        dockHeight() * (1f - searchProgress().coerceIn(0f, 1f)) + 8.dp,
-    )
+    override fun calculateBottomPadding(): Dp = insets.calculateBottomPadding() + 16.dp
 }
 
 @Composable
@@ -442,9 +370,15 @@ private fun ErrorBanner(text: String, isRevoked: Boolean, onOpenSetup: () -> Uni
 }
 
 internal val TurnStatus.label: String
-    get() = when (this) {
-        TurnStatus.NEEDS_ATTENTION -> SharedCopy.shared.turn.needsInput
-        else -> name.lowercase().replaceFirstChar(Char::uppercase)
+    get() = with(SharedCopy.shared) {
+        when (this@label) {
+            TurnStatus.NEEDS_ATTENTION -> turn.needsInput
+            TurnStatus.RUNNING -> list.running
+            TurnStatus.QUEUED -> list.queued
+            TurnStatus.FAILED -> turn.failed
+            TurnStatus.CANCELLED -> turn.cancelled
+            TurnStatus.COMPLETED, TurnStatus.SUPPRESSED -> action.done
+        }
     }
 
 private const val MIN_REFRESH_MS = 700L

@@ -70,6 +70,11 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import io.github.m4r1vs.heycomputer.ui.theme.longQuestion
+import io.github.m4r1vs.heycomputer.ui.theme.needsYou
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import io.github.m4r1vs.heycomputer.wire.QuestionKind
 import kotlin.math.PI
 import kotlin.math.roundToInt
@@ -81,14 +86,14 @@ import kotlinx.coroutines.currentCoroutineContext
  * the keyboard, the question scrolls and the answer stays whole.
  */
 @Composable
-internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -> Unit) {
+internal fun QuestionContent(card: QuestionCard, isEnabled: Boolean, hasField: Boolean, onAnswer: (String) -> Unit) {
     Layout(
         content = {
             Headline(card)
             Box(Modifier.arrives(card.actions)) {
                 when (card.question.kind) {
                     QuestionKind.YES_NO -> YesOrNo(card, isEnabled, onAnswer)
-                    QuestionKind.OPEN -> OpenAnswer(card, isEnabled, onAnswer)
+                    QuestionKind.OPEN -> if (hasField) OpenAnswer(card, isEnabled, onAnswer) else WrittenAnswer(card)
                 }
             }
             card.problem?.let { problem ->
@@ -128,8 +133,8 @@ private fun Headline(card: QuestionCard) {
     val scroll = rememberScrollState()
     Text(
         text = question,
-        style = if (isTooLongForHeadline(question)) type.titleLargeEmphasized else type.headlineSmallEmphasized,
-        color = MaterialTheme.colorScheme.onTertiaryContainer,
+        style = if (isTooLongForHeadline(question)) type.longQuestion else type.question,
+        color = MaterialTheme.colorScheme.onNeedsYouContainer,
         modifier = Modifier
             .arrives(card.headline)
             .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -195,9 +200,9 @@ private fun YesOrNo(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -
             onClick = { onAnswer(answer) },
             enabled = isEnabled,
             shape = RoundedCornerShape(lerp(BUTTON / 2, 16.dp, press()).coerceAtLeast(0.dp)),
-            // The two colors of the card the other way round: `tertiary` can be as light as the card in the dark.
-            color = lerp(colors.onTertiaryContainer.copy(alpha = QUIET), colors.onTertiaryContainer, loud),
-            contentColor = lerp(colors.onTertiaryContainer, colors.tertiaryContainer, loud),
+            // The two colors of the card the other way round: `needsYou` can be as light as the card in the dark.
+            color = lerp(colors.onNeedsYouContainer.copy(alpha = QUIET), colors.onNeedsYouContainer, loud),
+            contentColor = lerp(colors.onNeedsYouContainer, colors.needsYouContainer, loud),
             interactionSource = touch,
             modifier = Modifier
                 .graphicsLayer { if (isPassed) alpha = (1f - 2.5f * take).coerceIn(0f, 1f) }
@@ -209,7 +214,9 @@ private fun YesOrNo(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -
 
     Layout(
         content = {
-            Choice(YES, words.yes, { yesPress.value }, onYes, isLoud = true)
+            // It can also be answered in other words, which come in the place of the loud one.
+            val other = card.answer?.takeIf { it != YES && it != NO }
+            Choice(other ?: YES, other ?: words.yes, { yesPress.value }, onYes, isLoud = true)
             Choice(NO, words.no, { noPress.value }, onNo, isLoud = false)
         },
         modifier = Modifier.fillMaxWidth(),
@@ -307,6 +314,28 @@ private fun WaitingCheck(card: QuestionCard) {
 
 private fun ripple(x: Float, seconds: Float) = sin(2 * PI.toFloat() * (1.2f * x - 1.4f * seconds))
 
+/** Written in the input bar. There is nothing here before it was sent. */
+@Composable
+private fun WrittenAnswer(card: QuestionCard) {
+    val answer = card.answer ?: return
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(BUTTON / 2),
+        color = colors.onNeedsYouContainer,
+        contentColor = colors.needsYouContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = (2.5f * card.take.value - 1f).coerceIn(0f, 1f) }
+            .layout { measurable, constraints ->
+                val height = BUTTON.roundToPx()
+                val button = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+                layout(button.width, (height * card.take.value.coerceIn(0f, 1f)).roundToInt()) { button.place(0, 0) }
+            },
+    ) {
+        Decision(card, answer, isChosen = true, Modifier.padding(horizontal = 20.dp))
+    }
+}
+
 /** A field with a button at its end, which takes the whole of it with the sent answer. */
 @Composable
 private fun OpenAnswer(card: QuestionCard, isEnabled: Boolean, onAnswer: (String) -> Unit) {
@@ -322,7 +351,7 @@ private fun OpenAnswer(card: QuestionCard, isEnabled: Boolean, onAnswer: (String
         MaterialTheme.motionScheme.fastEffectsSpec(),
         label = "ready",
     )
-    val ink = colors.onTertiaryContainer
+    val ink = colors.onNeedsYouContainer
     val send = {
         if (hasText && isEnabled) {
             focus.clearFocus()
@@ -381,7 +410,7 @@ private fun OpenAnswer(card: QuestionCard, isEnabled: Boolean, onAnswer: (String
                 enabled = hasText && isEnabled,
                 shape = RoundedCornerShape(lerp(BUTTON / 2, 14.dp, press.value).coerceAtLeast(0.dp)),
                 color = lerp(ink.copy(alpha = QUIET), ink, ready),
-                contentColor = lerp(ink.copy(alpha = 0.6f), colors.tertiaryContainer, ready),
+                contentColor = lerp(ink.copy(alpha = 0.6f), colors.needsYouContainer, ready),
                 interactionSource = touch,
                 modifier = Modifier
                     .focusProperties { canFocus = card.answer == null }

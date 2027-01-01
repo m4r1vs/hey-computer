@@ -35,8 +35,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
+import io.github.m4r1vs.heycomputer.ui.theme.needsYou
+import io.github.m4r1vs.heycomputer.ui.theme.needsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYou
+import io.github.m4r1vs.heycomputer.ui.theme.onNeedsYouContainer
+import io.github.m4r1vs.heycomputer.ui.theme.question
 import kotlin.math.ceil
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
@@ -56,6 +62,7 @@ internal fun ConversationMark(
     seed: Int,
     isVisible: Boolean,
     modifier: Modifier,
+    askSize: Dp = 42.dp,
 ) {
     val motion = MaterialTheme.motionScheme
     val colors = MaterialTheme.colorScheme
@@ -99,7 +106,7 @@ internal fun ConversationMark(
 
     val size by animateDpAsState(
         when (phase) {
-            ConversationPhase.ASKS -> 42.dp
+            ConversationPhase.ASKS -> askSize
             ConversationPhase.RUNS -> 32.dp
             ConversationPhase.WAITS -> 14.dp
             ConversationPhase.DONE -> 0.dp
@@ -109,8 +116,8 @@ internal fun ConversationMark(
     )
     val color by animateColorAsState(
         when (phase) {
-            // In a dark theme the tertiary color is nearly that of the open row.
-            ConversationPhase.ASKS -> if (isOpen) colors.onTertiaryContainer else colors.tertiary
+            // In a dark theme the color of a question is nearly that of the open row.
+            ConversationPhase.ASKS -> if (isOpen) colors.onNeedsYouContainer else colors.needsYou
             ConversationPhase.WAITS -> colors.outlineVariant
             ConversationPhase.RUNS, ConversationPhase.DONE -> colors.primary
         },
@@ -142,8 +149,8 @@ internal fun ConversationMark(
             Icon(
                 Icons.Rounded.QuestionMark,
                 contentDescription = null,
-                tint = if (isOpen) colors.tertiaryContainer else colors.onTertiary,
-                modifier = Modifier.size(22.dp).scale(asks).alpha(asks.coerceIn(0f, 1f)),
+                tint = if (isOpen) colors.needsYouContainer else colors.onNeedsYou,
+                modifier = Modifier.size(askSize * 0.52f).scale(asks).alpha(asks.coerceIn(0f, 1f)),
             )
         }
     }

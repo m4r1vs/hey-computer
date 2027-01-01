@@ -66,6 +66,8 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.theme.conversationTitle
+import io.github.m4r1vs.heycomputer.ui.theme.pageTitle
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
@@ -83,8 +85,6 @@ import kotlinx.coroutines.launch
  * It is made for the `topBar` of a Scaffold and keeps to the contract of Material's own bars: [scrollBehavior]
  * says how far it is collapsed, and the bar says how far it can. [SearchedList] ties the list below to it.
  *
- * @param hasTitle false where something else is the headline of the screen: two of them would compete. The icons
- * stay, and the room of the title goes to what is below.
  * @param isLoading while the server is searching. A pause between two letters is not to end it.
  * @param filters those that would find something, from [ConversationFilter.offered]. Without any the list moves up.
  * @param isActive false while something else covers the screen. The back gesture is then not for the search.
@@ -95,7 +95,6 @@ import kotlinx.coroutines.launch
 internal fun ConversationsBar(
     state: ConversationsBarState,
     scrollBehavior: TopAppBarScrollBehavior,
-    hasTitle: Boolean,
     isLoading: Boolean,
     filters: List<ConversationFilter>,
     canSearch: Boolean,
@@ -169,18 +168,8 @@ internal fun ConversationsBar(
         motion.defaultSpatialSpec(),
         label = "filterRoom",
     )
-    val titleRoomPart by animateFloatAsState(
-        if (hasTitle) 1f else 0f,
-        motion.defaultSpatialSpec(),
-        label = "titleRoom",
-    )
-    val titleAlpha by animateFloatAsState(
-        if (hasTitle) 1f else 0f,
-        motion.defaultEffectsSpec(),
-        label = "titleAlpha",
-    )
     val background = MaterialTheme.colorScheme.background
-    val smallTitle = type.headlineSmall.fontSize.value / type.displaySmall.fontSize.value
+    val smallTitle = type.conversationTitle.fontSize.value / type.pageTitle.fontSize.value
 
     Layout(
         modifier = modifier
@@ -211,19 +200,15 @@ internal fun ConversationsBar(
         content = {
             Text(
                 text = SharedCopy.shared.sections.conversations,
-                style = type.displaySmall,
+                style = type.pageTitle,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Visible,
                 // It is read first, although the icons are higher up.
-                modifier = if (hasTitle) {
-                    Modifier.semantics {
-                        heading()
-                        traversalIndex = -2f
-                    }
-                } else {
-                    Modifier.clearAndSetSemantics {}
+                modifier = Modifier.semantics {
+                    heading()
+                    traversalIndex = -2f
                 },
             )
             Filters(state, filters)
@@ -267,7 +252,7 @@ internal fun ConversationsBar(
         val problem = badge.measure(Constraints(maxWidth = (iconsLeft - side).coerceAtLeast(0) / 2, maxHeight = row))
         val problemLeft = iconsLeft - problem.width
 
-        val titleRoom = (title.height + HEADER_BOTTOM.toPx()) * titleRoomPart.coerceAtLeast(0f)
+        val titleRoom = title.height + HEADER_BOTTOM.toPx()
         val room = headerRoom(progress, titleRoom, filterRoom)
         // A filter that is on stays in sight. Without it nobody would know why the list is that short.
         val canLeave = if (state.filter == null) room else 0f
@@ -287,7 +272,7 @@ internal fun ConversationsBar(
                     scaleX = place.scale
                     scaleY = place.scale
                     translationY = place.top + lift
-                    alpha = (1f - gone) * titleAlpha
+                    alpha = 1f - gone
                 }
             }
             // It slides below the bar when the list scrolls.

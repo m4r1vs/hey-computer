@@ -261,6 +261,7 @@ class AssistantOverlayController(
     val isVisible: Boolean get() = isSessionVisible
     private var overlayOpenHapticJob: Job? = null
     private var lastReceivedHapticTurnId: Long = -1L
+    private var lastSeenTurnId: Long = -1L
     private var lastQuestionHapticKey: Pair<Long?, Long>? = null
     private var lastErrorHapticKey: String? = null
 
@@ -1358,6 +1359,10 @@ class AssistantOverlayController(
                     statusNotes = snapshot.statusNotes,
                 )
                 val completedTurnId = snapshot.turnId ?: 0L
+                if (isSessionVisible && snapshot.turnId != null && snapshot.turnId != lastSeenTurnId) {
+                    lastSeenTurnId = snapshot.turnId
+                    backend.markSeen(snapshot.conversationId, snapshot.turnId)
+                }
                 if (isSessionVisible && completedTurnId != lastReceivedHapticTurnId) {
                     lastReceivedHapticTurnId = completedTurnId
                     haptics.play(HapticCue.MESSAGE_RECEIVED)
