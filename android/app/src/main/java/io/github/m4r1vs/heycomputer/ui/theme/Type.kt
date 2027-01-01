@@ -67,6 +67,13 @@ internal val Typography.pageTitle: TextStyle get() = titleLarge.copy(fontSize = 
 /** The name of a conversation above it, for the same reason. */
 internal val Typography.conversationTitle: TextStyle get() = titleLarge
 
+/** The one sentence of a page that is about the app, such as how many things are left to set up. */
+internal val Typography.statement: TextStyle get() = titleLarge.copy(fontSize = 25.sp, lineHeight = 30.sp)
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+internal val Typography.emphasizedStatement: TextStyle
+    get() = titleLargeEmphasized.copy(fontSize = 25.sp, lineHeight = 30.sp)
+
 /** What Computer asks, which it says as it says an answer. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 internal val Typography.question: TextStyle get() = headlineSmallEmphasized

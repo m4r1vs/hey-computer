@@ -141,7 +141,7 @@ class Tree:
 
     def composer(self):
         """The input bar around its button, whatever that does right now."""
-        labels = ("@Start dictation", "@Send", "@Cancel request", "@Stop dictation", "@Stop listening and send")
+        labels = ("@Dictate", "@Send", "@Queue follow-up", "@Send answer", "@Stop", "@Stop dictating", "@Stop listening and send")
         return self.any(*labels).button().up(2)
 
     def last(self, label):

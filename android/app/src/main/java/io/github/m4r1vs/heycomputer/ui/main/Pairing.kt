@@ -32,6 +32,7 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.PairingLink
 import io.github.m4r1vs.heycomputer.data.UrlNormalizer
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -106,7 +107,7 @@ fun PairingDialog(
             title = { Text("Not a pairing code", textAlign = TextAlign.Center) },
             text = { Text("This is not a valid Hey Computer pairing link. Create a new one in the dashboard.") },
             confirmButton = {
-                TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("Close") }
+                TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text(SharedCopy.shared.action.close) }
             },
         )
 
@@ -191,7 +192,7 @@ fun PairingDialog(
                 },
                 dismissButton = {
                     TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), enabled = !state.isEnrolling) {
-                        Text("Cancel")
+                        Text(SharedCopy.shared.action.cancel)
                     }
                 },
             )

@@ -73,6 +73,7 @@ import io.github.m4r1vs.heycomputer.net.WsConnectionState
 import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.stt.SpeechSupportStatus
 import io.github.m4r1vs.heycomputer.stt.parseConfiguredLanguages
+import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.update.UpdateStatus
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -451,7 +452,7 @@ private fun SetupBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onNavigateBack != null) {
-            IconButton(onClick = onNavigateBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+            IconButton(onClick = onNavigateBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, SharedCopy.shared.action.back) }
         }
         Text(
             text = "Setup",

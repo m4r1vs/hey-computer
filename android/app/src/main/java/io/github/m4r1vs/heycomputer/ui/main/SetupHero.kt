@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import androidx.graphics.shapes.Morph
+import io.github.m4r1vs.heycomputer.ui.theme.emphasizedStatement
+import io.github.m4r1vs.heycomputer.ui.theme.statement
 import kotlin.math.floor
 
 /**
@@ -77,7 +79,7 @@ internal fun setupHeroHeight(headline: SetupHeadline): Dp {
     return remember(headline.line, type, density, width) {
         with(density) {
             val room = Constraints(maxWidth = (width - TEXT_MARGINS.roundToPx()).coerceAtLeast(0))
-            val title = measurer.measure("1", type.headlineSmallEmphasized).size.height
+            val title = measurer.measure("1", type.emphasizedStatement).size.height
             val line = measurer.measure(headline.line, type.bodyMedium, constraints = room).size.height
             SHAPE_SIZE + HEADLINE_GAP + title.toDp() + LINE_GAP + line.toDp() + BELOW_GAP
         }
@@ -115,7 +117,7 @@ internal fun SetupHero(
             RollingCount(
                 count = headline.count,
                 words = headline.words,
-                style = if (headline.needsYou) type.headlineSmallEmphasized else type.headlineSmall,
+                style = if (headline.needsYou) type.emphasizedStatement else type.statement,
                 isAnnounced = true,
             )
             AnimatedContent(
