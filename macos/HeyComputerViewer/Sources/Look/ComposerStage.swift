@@ -37,7 +37,8 @@ public final class ComposerStage {
     }
 
     private func moveLine() {
-        let line = pageHeight.flatMap { height in sheetTop.map { height - max(0, $0) } } ?? 0
+        // While older answers are read, the newest can be below the page.
+        let line = pageHeight.flatMap { height in sheetTop.map { max(0, height - $0) } } ?? 0
         // By less than this it is the reader who scrolls, or an answer that grows by a line.
         change { $0.setLine(line, glides: abs(line - $0.wantedLine) > 30) }
     }
