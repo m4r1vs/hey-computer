@@ -45,8 +45,10 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::copy;
 use crate::ipc;
+use crate::look::bar::{State, Tones};
 use crate::protocol::{
-    InboxMessage, InputSource, PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec,
+    InboxMessage, InputSource, PendingQuestion, QuestionKind, StatusNote, StatusNoteKind,
+    TurnWidget, WidgetSpec,
 };
 use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use crate::store;
@@ -100,7 +102,7 @@ use self::stream::{
     CardPictures, CardPress, StartedTurn, StreamUiEvent, normalize_ask_profile, spawn_ask_stream,
     spawn_attach_stream,
 };
-use self::theme::{DesktopTheme, app_roles, build_css, switcher_colors};
+use self::theme::{DesktopTheme, app_roles, build_css, role, switcher_colors};
 use self::views::{
     ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult,
     live_turn_to_viewer_turn, render_thread_view,
@@ -111,6 +113,9 @@ const DEFAULT_APP_ID: &str = "hey_computer.answer";
 
 /// Maximum size for a remote card picture fetch (15 MiB).
 const MAX_REMOTE_CARD_PICTURE_BYTES: usize = 15 * 1024 * 1024;
+
+/// So much the face and its jumps are above the composer.
+const FACE_ROOM: f64 = 80.0;
 
 /// As many conversations as one call gives.
 const FEED_LIMIT: usize = 50;
@@ -1085,6 +1090,8 @@ struct ViewerController {
     scroll_running: Cell<bool>,
     scroll_save_debounce: RefCell<Option<glib::SourceId>>,
     suppress_scroll_follow_check: Cell<bool>,
+    /// The next change of the height is one to follow.
+    goes_to_end: Cell<bool>,
     card_pictures: Arc<CardPictures>,
     remarkable_available: bool,
     /// The turn that was last reported as seen, and whether it was still running.
@@ -1346,6 +1353,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         scroll_running: Cell::new(false),
         scroll_save_debounce: RefCell::new(None),
         suppress_scroll_follow_check: Cell::new(false),
+        goes_to_end: Cell::new(false),
         card_pictures: Arc::new(CardPictures::default()),
         remarkable_available,
         seen: Cell::new(None),
@@ -1355,6 +1363,8 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
 
     // Apply initial Material Design 3 Expressive stylesheet.
     controller.apply_theme_css();
+
+    controller.composer.follow(&root_overlay);
 
     // Install centralized keyboard controller (`docs/VIEWER_SHORTCUTS.md`).
     controller.install_keys();
@@ -1369,9 +1379,22 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
             let val = adj.value();
             let max_v = (adj.upper() - adj.page_size()).max(0.0);
             if !c.suppress_scroll_follow_check.get() {
-                c.ui.borrow_mut().streaming_follow = (max_v - val) <= 48.0;
+                let at_end = (max_v - val) <= 48.0;
+                c.ui.borrow_mut().streaming_follow = at_end;
+                if !at_end {
+                    c.goes_to_end.set(false);
+                }
             }
             c.schedule_scroll_persist(val);
+        });
+        let ctrl_weak = Rc::downgrade(&controller);
+        main_scroll.vadjustment().connect_changed(move |_| {
+            if let Some(c) = ctrl_weak.upgrade()
+                && c.goes_to_end.take()
+            {
+                // A move during the layout itself would not be seen
+                glib::idle_add_local_once(move || c.scroll_to_immediate(f64::MAX));
+            }
         });
     }
 
@@ -1519,6 +1542,8 @@ impl ViewerController {
         self.css_provider
             .load_from_string(&build_css(&roles, pal.as_ref(), dark));
         self.switcher.set_colors(switcher_colors(&roles));
+        self.composer
+            .set_tones(Tones::neutral(|name| role(&roles, name)));
     }
 
     fn install_keys(self: &Rc<Self>) {
@@ -1945,8 +1970,11 @@ impl ViewerController {
         let working = self.ui.borrow().is_streaming;
         self.tools.update(on_list, speaking, working);
         // A file has nobody to go on talking with
-        self.composer_clamp
-            .set_visible(!on_list && self.resolve_active_conversation_id().is_some());
+        let can_go_on = !on_list && self.resolve_active_conversation_id().is_some();
+        if !can_go_on && self.composer.text_view.has_focus() {
+            gtk4::prelude::GtkWindowExt::set_focus(&self.window, gtk4::Widget::NONE);
+        }
+        self.composer_clamp.set_present(can_go_on, FACE_ROOM);
         self.refresh_composer_state();
         self.sync_place();
     }
@@ -2130,12 +2158,8 @@ impl ViewerController {
         if !self.ui.borrow().streaming_follow {
             return;
         }
-        let scroll = self.main_scroll.clone();
-        glib::idle_add_local_once(move || {
-            let vadj = scroll.vadjustment();
-            let max_v = (vadj.upper() - vadj.page_size()).max(0.0);
-            vadj.set_value(max_v);
-        });
+        // Once the new content has its height
+        self.goes_to_end.set(true);
     }
 
     fn schedule_scroll_persist(self: &Rc<Self>, scroll_y: f64) {
@@ -3764,13 +3788,18 @@ impl ViewerController {
                 self.render_current_view();
             }
             StreamUiEvent::Progress { id, status, .. } => {
+                // The daemon repeats the step that it is at
+                let mut is_new = false;
                 if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
                     if lt.turn_id.is_none() {
                         lt.turn_id = Some(id);
                     }
+                    is_new = lt.progress.as_ref() != Some(&status);
                     lt.progress = Some(status);
                 }
-                self.render_current_view();
+                if is_new {
+                    self.render_current_view();
+                }
             }
             StreamUiEvent::StatusNote { id, note } => {
                 {
@@ -3790,6 +3819,11 @@ impl ViewerController {
                         prev.at_ms == note.at_ms && prev.kind == note.kind && prev.text == note.text
                     });
                     if !dup {
+                        // An answered question is none
+                        if note.kind != StatusNoteKind::Question {
+                            lt.progress = Some(note.text.clone());
+                            self.composer.step();
+                        }
                         lt.status_notes.push(note);
                     }
                 }
@@ -3943,6 +3977,7 @@ impl ViewerController {
                     last.file = None;
                 }
                 persist_view_state_async(&self.state);
+                self.composer.ended(State::Answer);
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
                 self.mark_seen();
@@ -3965,6 +4000,8 @@ impl ViewerController {
                     }
                     self.render_current_view();
                 }
+                self.composer.ended(State::Stopped);
+                self.refresh_composer_state();
                 self.refresh_feed();
             }
             StreamUiEvent::AttachUnavailable {
@@ -4176,6 +4213,8 @@ impl ViewerController {
     /// With `follow` the stream of a conversation that still works comes after it.
     fn load_turn(self: &Rc<Self>, turn_id: u64, scroll_y: f64, follow: bool) {
         self.stop_reading();
+        self.composer.ended(State::Rest);
+        self.goes_to_end.set(false);
         detach_active_stream(&self.state);
         *self.live_turn.borrow_mut() = None;
         let local_dir = self.state.local_store_dir().map(Path::to_path_buf);

@@ -25,7 +25,7 @@ use super::markdown_view::{
 };
 use super::motion::{self, Spring, lerp};
 use super::palette::WallpaperPalette;
-use super::shape::{failed_mark, running_mark};
+use super::shape::failed_mark;
 use super::state::ViewerUiState;
 
 /* --------------------------------------------------------------------------
@@ -42,6 +42,10 @@ mod clamp_imp {
         /// How far the content has come in.
         pub(super) slide: Cell<Option<Spring>>,
         pub(super) running: Cell<bool>,
+        /// It is on its way out of the window, or gone.
+        pub(super) leaves: Cell<bool>,
+        /// From where it slides.
+        pub(super) from: Cell<f64>,
     }
 
     #[glib::object_subclass]
@@ -103,7 +107,7 @@ mod clamp_imp {
             };
             let way = self.slide.get().map_or(1.0, |spring| spring.value);
             if way != 1.0 {
-                let off = lerp(SLIDE, 0.0, way) as f32;
+                let off = lerp(self.from.get(), 0.0, way) as f32;
                 snapshot.translate(&gtk4::graphene::Point::new(0.0, off));
             }
             self.obj().snapshot_child(&child, snapshot);
@@ -127,6 +131,37 @@ impl ClampBin {
         let mut spring = Spring::new(0.0, motion::DEFAULT);
         spring.go(1.0);
         imp.slide.set(Some(spring));
+        imp.from.set(SLIDE);
+        self.slide();
+    }
+
+    /// Slides the content out of the window over its lower edge, or back in. Its
+    /// place stays until it is gone. `above` is how much it paints above itself.
+    pub fn set_present(&self, present: bool, above: f64) {
+        let imp = self.imp();
+        if imp.leaves.replace(!present) != present {
+            return;
+        }
+        if !self.root().is_some_and(|window| window.is_mapped()) {
+            self.set_visible(present);
+            return;
+        }
+        let (from, kind) = if present {
+            (0.0, motion::DEFAULT)
+        } else {
+            (1.0, motion::EFFECTS)
+        };
+        let now = imp.slide.get().filter(|_| imp.running.get());
+        let mut spring = Spring::new(now.map_or(from, |spring| spring.value), kind);
+        spring.go(f64::from(u8::from(present)));
+        imp.slide.set(Some(spring));
+        imp.from.set(f64::from(self.height().max(1)) + above);
+        self.set_visible(true);
+        self.slide();
+    }
+
+    fn slide(&self) {
+        let imp = self.imp();
         self.queue_draw();
         motion::animate(self, &imp.running, |bin, dt| {
             let imp = bin.imp();
@@ -136,6 +171,9 @@ impl ClampBin {
                 moving
             });
             imp.running.set(moving);
+            if !moving && imp.leaves.get() {
+                bin.set_visible(false);
+            }
             bin.queue_draw();
             moving
         });
@@ -535,9 +573,6 @@ fn build_steps(
     };
 
     let pill = gtk4::Box::builder().spacing(8).build();
-    if is_working {
-        pill.append(&running_mark(16));
-    }
     pill.append(
         &gtk4::Label::builder()
             .label(&what)

@@ -185,6 +185,9 @@ impl WaveBar {
     }
 
     pub fn set_state(&self, state: State) {
+        if self.bar().borrow().state() == state {
+            return;
+        }
         self.change(|bar| bar.set_state(state));
     }
 

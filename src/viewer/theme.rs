@@ -9,9 +9,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::look::turn;
+use crate::look::{Rgba, turn};
 use crate::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
-use gtk4::gdk;
 use markdown_reformed_gtk4::Palette as MarkdownPalette;
 
 use super::nav::SwitcherColors;
@@ -122,14 +121,17 @@ pub fn app_roles(
     roles
 }
 
+/// The color of a role, for what paints itself: the wave and the face.
+pub fn role(roles: &Roles, name: &str) -> Rgba {
+    roles
+        .get(name)
+        .and_then(|hex| Rgba::from_hex(hex))
+        .unwrap_or(Rgba([0.0, 0.0, 0.0, 1.0]))
+}
+
 /// The colors that the switcher mixes itself on its way.
 pub fn switcher_colors(roles: &Roles) -> SwitcherColors {
-    let role = |name: &str| {
-        roles
-            .get(name)
-            .and_then(|hex| gdk::RGBA::parse(hex.as_str()).ok())
-            .unwrap_or(gdk::RGBA::BLACK)
-    };
+    let role = |name: &str| rgba(role(roles, name));
     SwitcherColors {
         pill: role("surface-container-high"),
         field: role("primary-container"),
@@ -541,7 +543,7 @@ window.hc-window {
 
 /* What scrolls out goes below the pill and the composer, and ends softly */
 .hc-fade-top { min-height: 96px; background: linear-gradient(to bottom, var(--surface) 30%, alpha(var(--surface), 0)); }
-.hc-fade-bottom { min-height: 40px; background: linear-gradient(to top, var(--surface), alpha(var(--surface), 0)); }
+.hc-fade-bottom { min-height: 60px; background: linear-gradient(to top, var(--surface) 40%, alpha(var(--surface), 0)); }
 
 .hc-remarkable-btn {
   padding: 3px 12px;
@@ -690,11 +692,10 @@ window.hc-window {
 
 /* ---- The composer ---- */
 .hc-composer-wrap { padding: 0 24px 24px 24px; }
-.hc-composer {
+/* Its body is painted by the wave, because its walls give way */
+.hc-composer-row {
   min-height: 48px;
   padding: 16px 16px 16px 28px;
-  border-radius: 40px;
-  background: var(--surface-container-highest);
   color: var(--on-surface);
 }
 .hc-composer-text { margin-right: 16px; }
@@ -704,7 +705,8 @@ window.hc-window {
   caret-color: var(--primary);
   font-size: 18px;
 }
-.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); }
+.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); transition: color 150ms linear; }
+.hc-composer-hint.hc-on-wave { color: var(--on-surface); }
 .hc-profile {
   min-height: 32px;
   min-width: 32px;
@@ -733,13 +735,14 @@ window.hc-window {
 .hc-act blob { color: var(--primary); transition: color 150ms linear; }
 .hc-act sign, .hc-act label { color: var(--on-primary); }
 .hc-act label { font-size: 14px; font-weight: 600; }
-.hc-act.hc-hears blob { color: var(--tertiary-container); }
-.hc-act.hc-hears sign { color: var(--on-tertiary-container); }
+.hc-act.hc-dictates blob { color: var(--primary-container); }
+.hc-act.hc-dictates sign { color: var(--on-primary-container); }
 .hc-act > overlay { transition: transform 200ms cubic-bezier(0.3, 1.5, 0.6, 1); }
 .hc-act:active > overlay { transform: scale(0.92); }
 .hc-act:disabled { opacity: 0.38; }
+/* Beside the face, which looks over the edge below it */
 .hc-changes-chip {
-  margin: 0 0 8px 12px;
+  margin: 0 0 8px 112px;
   border-radius: 18px;
   background: var(--secondary-container);
   color: var(--on-secondary-container);

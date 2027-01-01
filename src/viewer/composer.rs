@@ -2,7 +2,10 @@
 //! always does what fits. With nothing typed it dictates, or stops the work;
 //! with text it sends, queues, or answers. `Enter` does what the button shows.
 //!
-//! [`job`] decides what that is, without a display. Dictation is the work of
+//! The bar is the vessel of the wave, and Computer's face sits behind its edge
+//! ([`WaveBar`]): what the two do says what the conversation is at ([`state`]).
+//!
+//! [`job`] decides what the button does, without a display. Dictation is the work of
 //! `npu-dictate`, which types into the field that has the focus.
 
 use std::cell::Cell;
@@ -11,17 +14,35 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::copy;
-use gtk4::{gio, glib, prelude::*};
+use crate::look::bar::{State, Tones};
+use crate::look::face::Look;
+use gtk4::{gio, glib, graphene, prelude::*};
 
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring};
 use super::shape::{Blob, COOKIE4, Form, SOFT_BURST};
+use super::wave::{Fitting, Pushed, WaveBar};
 
 const DICTATE: &str = "npu-dictate";
 
 /// Puts a single line into the middle of the bar.
 const LINE_TOP: i32 = 13;
+
+const FITTING: Fitting = Fitting {
+    radius: 40.0,
+    face: 52.0,
+    seat: 68.0,
+    button: 40.0,
+};
+
+/// Where a question or the end of an answer stands, seen from the corner of the
+/// bar: in the column above it.
+const ABOVE: Look = Look::At(300.0, -104.0);
+
+/// How far the button turns with each step, and with each new job.
+const STEP_TURN: f64 = 0.36;
+const JOB_TURN: f64 = std::f64::consts::FRAC_PI_4;
 
 /// What the button does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,6 +73,18 @@ pub fn job(phase: Phase, has_text: bool, can_dictate: bool, hearing: bool) -> Jo
         (false, false, true) => Job::Send,
         (_, _, false) if can_dictate => Job::Dictate,
         _ => Job::Send,
+    }
+}
+
+/// What the wave and the face show. `ended` is how the work ended that was seen
+/// here: [`State::Answer`], [`State::Stopped`], or [`State::Rest`] for none.
+fn state(phase: Phase, has_text: bool, hearing: bool, ended: State) -> State {
+    match (phase.asked, phase.working, has_text) {
+        _ if hearing => State::Listening,
+        (true, _, false) => State::Question,
+        (false, true, _) => State::Thinking,
+        (_, _, true) => State::Typing,
+        (false, false, false) => ended,
     }
 }
 
@@ -95,6 +128,7 @@ struct ActButton {
     sign: SignIcon,
     words: gtk4::Label,
     job: Rc<Cell<Option<Job>>>,
+    angle: Rc<Cell<f64>>,
     motion: Rc<Motion>,
 }
 
@@ -123,11 +157,19 @@ impl ActButton {
             sign,
             words,
             job: Rc::default(),
+            angle: Rc::default(),
             motion: Rc::new(Motion {
                 wide: Cell::new(Spring::new(48.0, motion::FAST)),
                 clear: Cell::new(Spring::new(1.0, motion::EFFECTS)),
                 running: Cell::new(false),
             }),
+        }
+    }
+
+    fn turn(&self, by: f64) {
+        self.angle.set(self.angle.get() + by);
+        if let Some(job) = self.job.get() {
+            self.blob.become_form(job.look().0, self.angle.get());
         }
     }
 
@@ -137,12 +179,12 @@ impl ActButton {
         if before == Some(job) {
             return;
         }
-        let (form, wide, sign) = job.look();
-        set_css_flag(&self.root, "hc-hears", job == Job::Hear);
+        let (_, wide, sign) = job.look();
+        set_css_flag(&self.root, "hc-dictates", job == Job::Dictate);
         self.root.set_tooltip_text(Some(job.says()));
         self.root
             .update_property(&[gtk4::accessible::Property::Label(job.says())]);
-        self.blob.become_form(form, 0.0);
+        self.turn(JOB_TURN);
         let (mut width, mut clear) = (self.motion.wide.get(), self.motion.clear.get());
         width.go(f64::from(wide));
         if before.is_some_and(|before| before.look().2 != sign) {
@@ -192,11 +234,13 @@ pub struct ComposerWidgets {
     placeholder: gtk4::Label,
     profile: gtk4::Button,
     chips: gtk4::Revealer,
+    wave: WaveBar,
     button: ActButton,
     phase: Rc<Cell<Phase>>,
     /// The program for it is there.
     can_dictate: bool,
     hearing: Rc<Cell<bool>>,
+    ended: Rc<Cell<State>>,
     on_dictation_failed: Rc<dyn Fn(String)>,
     has_profile: Rc<Cell<bool>>,
 }
@@ -249,7 +293,12 @@ impl ComposerWidgets {
         changes_box.append(&changes_detail);
         root.append(&changes_box);
 
-        let bar = gtk4::Box::builder().css_classes(["hc-composer"]).build();
+        let wave = WaveBar::new(FITTING, 11);
+        wave.look_at(State::Question, Some(ABOVE));
+        wave.look_at(State::Answer, Some(ABOVE));
+        let bar = gtk4::Box::builder()
+            .css_classes(["hc-composer-row"])
+            .build();
 
         let profile = gtk4::Button::builder()
             .focusable(false)
@@ -302,8 +351,18 @@ impl ComposerWidgets {
         bar.append(&input);
 
         let button = ActButton::new();
-        bar.append(&button.root);
-        root.append(&bar);
+        // At the wall of the vessel, and it goes along when that gives way
+        let pushed = Pushed::by_right_wall(&wave, &button.root);
+        pushed.set_valign(gtk4::Align::End);
+        bar.append(&pushed);
+        let field = gtk4::Overlay::builder()
+            .child(&wave)
+            .css_classes(["hc-composer"])
+            .build();
+        field.add_overlay(&bar);
+        // The text says how high it is
+        field.set_measure_overlay(&bar, true);
+        root.append(&field);
 
         let composer = Self {
             root,
@@ -314,10 +373,12 @@ impl ComposerWidgets {
             placeholder,
             profile,
             chips,
+            wave,
             button,
             phase: Rc::default(),
             can_dictate: on_path(DICTATE),
             hearing: Rc::default(),
+            ended: Rc::new(Cell::new(State::Rest)),
             on_dictation_failed: callbacks.on_dictation_failed,
             has_profile: Rc::default(),
         };
@@ -328,6 +389,17 @@ impl ComposerWidgets {
                 .text_view
                 .buffer()
                 .connect_changed(move |_| c.paint());
+        }
+        {
+            let c = composer.clone();
+            composer
+                .text_view
+                .buffer()
+                .connect_cursor_position_notify(move |_| {
+                    // Once the text has its new lines
+                    let c = c.clone();
+                    glib::idle_add_local_once(move || c.look_at_caret());
+                });
         }
         {
             let c = composer.clone();
@@ -357,6 +429,41 @@ impl ComposerWidgets {
             bar.add_controller(click);
         }
         composer
+    }
+
+    /// The colors of the wave and the face, which the style sheet does not reach.
+    pub fn set_tones(&self, tones: Tones) {
+        self.wave.set_tones(tones);
+    }
+
+    /// The face looks at the pointer on `area`.
+    pub fn follow(&self, area: &impl IsA<gtk4::Widget>) {
+        self.wave.follow(area);
+    }
+
+    /// The work goes on with its next step.
+    pub fn step(&self) {
+        self.wave.step();
+        self.button.turn(STEP_TURN);
+    }
+
+    /// How the work ended that was seen here, for the next paint. See [`state`].
+    pub fn ended(&self, how: State) {
+        self.ended.set(how);
+    }
+
+    fn look_at_caret(&self) {
+        let (caret, _) = self.text_view.cursor_locations(None);
+        let (x, y) = self.text_view.buffer_to_window_coords(
+            gtk4::TextWindowType::Widget,
+            caret.x(),
+            caret.y() + caret.height() / 2,
+        );
+        let at = graphene::Point::new(x as f32, y as f32);
+        if let Some(at) = self.text_view.compute_point(&self.wave, &at) {
+            let at = Look::At(f64::from(at.x()), f64::from(at.y()));
+            self.wave.look_at(State::Typing, Some(at));
+        }
     }
 
     pub fn text(&self) -> String {
@@ -412,6 +519,14 @@ impl ComposerWidgets {
         let needs_text = matches!(job, Job::Send | Job::Queue | Job::Answer);
         let blank = self.text().trim().is_empty();
         self.button.show(job, !(needs_text && blank));
+        if !blank || phase.working {
+            self.ended.set(State::Rest);
+        }
+        let state = state(phase, !blank, self.hearing.get(), self.ended.get());
+        self.wave.set_state(state);
+        // The grey of a hint is too weak on the darker wave
+        let is_dark = matches!(state, State::Thinking | State::Listening);
+        set_css_flag(&self.placeholder, "hc-on-wave", is_dark);
     }
 
     fn show_chips(&self) {
@@ -578,6 +693,20 @@ mod tests {
             assert_eq!(job(phase, false, true, false), empty, "{phase:?}");
             assert_eq!(job(phase, true, true, false), typed, "{phase:?}");
             assert_eq!(job(phase, true, true, true), Job::Hear, "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn the_wave_shows_what_the_conversation_is_at() {
+        for (phase, ended, empty, typed) in [
+            (REST, State::Rest, State::Rest, State::Typing),
+            (REST, State::Answer, State::Answer, State::Typing),
+            (WORK, State::Rest, State::Thinking, State::Thinking),
+            (ASKED, State::Rest, State::Question, State::Typing),
+        ] {
+            assert_eq!(state(phase, false, false, ended), empty, "{phase:?}");
+            assert_eq!(state(phase, true, false, ended), typed, "{phase:?}");
+            assert_eq!(state(phase, true, true, ended), State::Listening);
         }
     }
 
