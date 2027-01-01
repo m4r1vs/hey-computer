@@ -9,6 +9,8 @@
 //! - **Spoken words go where the user looks** ([`Destination`]): a question is answered, the app's
 //!   window with the focus goes on, and everything else is new. The places are asked when the key goes
 //!   down, because the field takes the focus away.
+//! - **Space in the empty field is that key too**, where the button offers to dictate. What is said with
+//!   it is for the conversation here, like what is typed.
 //! - **Who speaks gets a spoken answer.** It is read from the stream, so the stream stays until the end.
 
 use std::cell::{Cell, RefCell};
@@ -82,6 +84,8 @@ enum At {
 struct Listening {
     from: At,
     draft: String,
+    /// It is Space that is held.
+    by_space: bool,
 }
 
 /// What was typed while an answer came. It is asked already, and its own answer is next.
@@ -128,6 +132,8 @@ pub struct Flow {
     hears: Cell<bool>,
     hold: Cell<u64>,
     pressed: Cell<Instant>,
+    /// Space is down, and the microphone is on for it.
+    space: Cell<bool>,
     listening: RefCell<Option<Listening>>,
     /// The words that came while the key was down.
     heard: Cell<bool>,
@@ -212,6 +218,7 @@ impl Flow {
             hears: Cell::new(false),
             hold: Cell::new(0),
             pressed: Cell::new(Instant::now()),
+            space: Cell::new(false),
             listening: RefCell::default(),
             heard: Cell::new(false),
             app: RefCell::default(),
@@ -301,6 +308,15 @@ impl Flow {
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
+            }
+        });
+        let weak = Rc::downgrade(self);
+        keys.connect_key_released(move |_, key, _, _| {
+            if let Some(flow) = weak.upgrade()
+                && key == gdk::Key::space
+                && flow.space.take()
+            {
+                feed::press("stop");
             }
         });
         self.window.add_controller(keys);
@@ -497,6 +513,7 @@ impl Flow {
             self.listening.replace(Some(Listening {
                 from: at,
                 draft: self.field.typed(),
+                by_space: self.space.get(),
             }));
             self.field.set_text("");
             self.stage.show_words("", "");
@@ -510,7 +527,7 @@ impl Flow {
         self.stage.let_go();
         if let Some(listening) = self.listening.take() {
             // As the key of every menu, a tap puts it away
-            if self.pressed.get().elapsed() < TAP {
+            if self.pressed.get().elapsed() < TAP && !listening.by_space {
                 self.close();
             } else {
                 self.listened_in_vain(listening);
@@ -542,11 +559,15 @@ impl Flow {
         })
     }
 
+    fn by_space(&self) -> bool {
+        let listening = self.listening.borrow();
+        listening.as_ref().is_some_and(|it| it.by_space)
+    }
+
     fn goes(&self) -> Destination {
-        Destination::of(
-            self.place(),
-            self.app.borrow().as_ref().map(|window| window.place),
-        )
+        let app = self.app.borrow();
+        let window = app.as_ref().filter(|_| !self.by_space());
+        Destination::of(self.place(), window.map(|window| window.place))
     }
 
     fn spoken(self: &Rc<Self>) {
@@ -583,7 +604,7 @@ impl Flow {
     }
 
     fn written(self: &Rc<Self>, text: &str) {
-        let goes = self.goes();
+        let (goes, goes_on) = (self.goes(), self.by_space());
         let listening = self.listening.take();
         if text.is_empty() {
             match listening {
@@ -625,7 +646,7 @@ impl Flow {
                     Destination::Answer { conversation, .. } => {
                         flow.reply(conversation, text, true);
                     }
-                    _ => flow.ask(text, InputSource::Voice, None),
+                    _ => flow.ask(text, InputSource::Voice, None, goes_on),
                 }
             });
         });
@@ -908,12 +929,25 @@ impl Flow {
 
     fn key(self: &Rc<Self>, key: gdk::Key, alt: bool) -> bool {
         match key {
-            gdk::Key::Escape if self.listening.borrow().is_some() => feed::press("cancel"),
+            gdk::Key::Escape if self.listening.borrow().is_some() => {
+                self.space.set(false);
+                feed::press("cancel");
+            }
             gdk::Key::Escape => self.close(),
             gdk::Key::c if alt => self.copy(),
             gdk::Key::o if alt => self.open_in_app(),
             gdk::Key::_1 if alt => return self.answer_yes_no(true),
             gdk::Key::_2 if alt => return self.answer_yes_no(false),
+            // The keyboard repeats a key that is held
+            gdk::Key::space if self.space.get() => {}
+            gdk::Key::space
+                if self.field.text.has_focus()
+                    && self.field.typed().is_empty()
+                    && self.field.button.job() == Some(Job::Dictate) =>
+            {
+                self.space.set(true);
+                feed::press("hold");
+            }
             _ => return false,
         }
         true
@@ -940,7 +974,7 @@ impl Flow {
         if text.is_empty() {
             let default = self.subject.borrow().default.clone();
             if let Some(default) = default.filter(|_| self.at.get() == At::Open) {
-                self.ask(default, InputSource::Typed, None);
+                self.ask(default, InputSource::Typed, None, false);
             }
         } else if phase.asked {
             if let Some(conversation) = self.answer.conversation() {
@@ -949,7 +983,7 @@ impl Flow {
         } else if phase.working {
             self.queue(text);
         } else {
-            self.ask(text, InputSource::Typed, None);
+            self.ask(text, InputSource::Typed, None, true);
         }
     }
 
@@ -1005,16 +1039,16 @@ impl Flow {
 
     // ---- The question --------------------------------------------------------
 
-    /// Sends it. `shown` is what is seen of it, if that is something else.
-    fn ask(self: &Rc<Self>, text: String, source: InputSource, shown: Option<&str>) {
+    /// Sends it. `shown` is what is seen of it, if that is something else. With `goes_on` it goes on
+    /// with the answer that is there, if there is one.
+    fn ask(self: &Rc<Self>, text: String, source: InputSource, shown: Option<&str>, goes_on: bool) {
         if let Some(problem) = self.subject.borrow().problem.clone() {
             self.fail(&problem, "", false);
             return;
         }
-        let follows = self.at.get() == At::Reading && source == InputSource::Typed;
-        let earlier = self.answer.turn().filter(|_| follows);
+        let earlier = self.answer.turn().filter(|_| goes_on);
         let text_seen = shown.unwrap_or(&text).to_string();
-        let text = if follows {
+        let text = if goes_on {
             self.answer.with_changes(&text)
         } else {
             text
@@ -1472,7 +1506,7 @@ impl Flow {
     fn callbacks(self: &Rc<Self>) -> ViewCallbacks {
         let flow = Rc::clone(self);
         let prompt: Rc<dyn Fn(String)> =
-            Rc::new(move |text| flow.ask(text, InputSource::Typed, Some("")));
+            Rc::new(move |text| flow.ask(text, InputSource::Typed, Some(""), true));
         let flow = Rc::clone(self);
         let open: Rc<dyn Fn(String)> = Rc::new(move |url| {
             if ["https://", "http://", "mailto:"]

@@ -58,7 +58,7 @@ fn follow(mut stream: UnixStream, tell: &UnboundedSender<Feed>) -> io::Result<()
     Ok(())
 }
 
-/// Presses the key for somebody who uses the button: `hold`, `stop` or `cancel`.
+/// Presses the key for somebody who uses the button or Space: `hold`, `stop` or `cancel`.
 pub fn press(request: &'static str) {
     let Some(socket) = socket() else { return };
     std::thread::spawn(move || {
