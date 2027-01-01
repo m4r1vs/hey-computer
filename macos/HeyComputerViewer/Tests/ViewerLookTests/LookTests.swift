@@ -53,7 +53,7 @@ final class LookTests: XCTestCase {
         bar.advance(Look.face.life.restAfterMs / 1000 + 20)
         var wait = 0.0
         for _ in 0..<600 {
-            wait += min(bar.pace, 0.1)
+            wait += bar.pace > 0.05 ? 0.1 : 0
             bar.advance(0.1)
         }
         XCTAssertGreaterThan(wait, 35, "of 60 seconds")

@@ -99,7 +99,7 @@ struct Face {
     init(seed: UInt64, idle: Idle, isStill: Bool = false) {
         let springs = look.springs
         (chance, self.idle, self.isStill) = (Chance(state: seed), idle, isStill)
-        (pupils, brows, lean) = (.init(springs.pupils, 0.002), .init(springs.brows, 0.002), .init(springs.lean, 0.004))
+        (pupils, brows, lean) = (.init(springs.pupils, 0.008), .init(springs.brows, 0.008), .init(springs.lean, 0.02))
         (leftLift, rightLift, frown) = (.init(0, springs.mood, 0.1), .init(0, springs.mood, 0.1), .init(0, springs.mood, 0.05))
         (near, open, tilt) = (.init(0, springs.near, 0.002), .init(1, springs.quick, 0.002), .init(0, springs.lean, 0.02))
         (press, loud, morph) = (.init(0, springs.quick, 0.002), .init(0, springs.quick, 0.002), .init(1, springs.mood, 0.002))
@@ -300,9 +300,11 @@ struct Face {
 
     /// How many seconds from now the next picture is worth it.
     var pace: Double {
-        if hurries { return 0 }
-        // A slow turn, and a voice that moves it by a point or two.
-        if turns || drifts || loud.isMoving { return 1 / 30 }
+        // A blink now and then, of a face that nobody does anything with.
+        if hurries { return isResting ? 1 / 30 : 1 / 60 }
+        // A voice moves it by a point or two, and it turns by less.
+        if drifts || loud.isMoving { return 1 / 30 }
+        if turns { return 1 / 15 }
         let due = [blinkDue, outlineDue, pastimeDue, beatDue, restDue, forgetDue].compactMap(\.self).min()
         return due.map { max(1 / 30, $0 - now) } ?? .infinity
     }

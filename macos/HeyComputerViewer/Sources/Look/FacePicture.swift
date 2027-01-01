@@ -12,10 +12,11 @@ struct FacePicture {
     private static let brows = (left: Path(path(Look.face.glyph.leftBrow)), right: Path(path(Look.face.glyph.rightBrow)))
 
     let size: Double
+    /// Around the middle of the body, which is not that of the face while it leans.
     let body: CGPath
+    let middle: CGPoint
     let eyes: CGPath
     /// Of the body, whose outline goes a little beyond it here and there.
-    let middle: CGPoint
     let radius: Double
 
     /// `form` is what a jump does to all of it.
@@ -26,10 +27,9 @@ struct FacePicture {
         let away = -Self.pressing.away * press / max(0.01, hypot(pushed.x, pushed.y))
         let lean = Self.direction(face.lean.value, Self.easing.lean)
         let whole = form.scaledBy(x: size * grown, y: size * grown).translatedBy(x: pushed.x * away, y: pushed.y * away)
-        let trunk = whole.translatedBy(x: lean.x * Self.leaning.body, y: lean.y * Self.leaning.body)
-        middle = CGPoint.zero.applying(trunk)
+        middle = CGPoint(x: lean.x * Self.leaning.body, y: lean.y * Self.leaning.body).applying(whole)
         radius = 0.46 * size * grown * (abs(form.a * form.d - form.b * form.c)).squareRoot()
-        body = Self.body(face, trunk, from: atan2(pushed.y, pushed.x))
+        body = Self.body(face, CGAffineTransform(a: whole.a, b: whole.b, c: whole.c, d: whole.d, tx: 0, ty: 0), from: atan2(pushed.y, pushed.x))
         // They lie in front of the body, so they go further.
         eyes = Self.eyes(
             face, whole.translatedBy(x: lean.x * Self.leaning.eyes, y: lean.y * Self.leaning.eyes)
@@ -140,31 +140,26 @@ extension FacePicture {
         var ink: CGColor { isDark ? .gray(1, 0.92) : .gray(0, 0.84) }
     }
 
-    /// The bead without what shines through it, in a context whose y goes down and whose origin is its middle.
-    /// `scale` is how many pixels a point has.
-    func draw(_ glass: Glass, in context: CGContext, scale: Double) {
+    // In contexts whose y goes down and whose origin is the middle. `scale` is how many pixels a point has.
+
+    /// The bead without its eyes and what shines through it.
+    func drawBody(_ glass: Glass, in context: CGContext, scale: Double) {
         let isDark = glass.isDark, r = radius
-        func shadow(_ strength: Double, blur: Double, down: Double) {
-            // In pixels, and with y going up.
-            context.setShadow(
-                offset: CGSize(width: 0, height: -down * size * scale), blur: blur * size * scale, color: .gray(0, strength)
-            )
-        }
-        let all = CGRect(x: middle.x - size, y: middle.y - size, width: 2 * size, height: 2 * size)
+        let all = CGRect(x: -size, y: -size, width: 2 * size, height: 2 * size)
         // Its shadow on what is behind it. Only outside: glass has no dark inside.
         context.saveGState()
         context.addRect(all)
         context.addPath(body)
         context.clip(using: .evenOdd)
         context.saveGState()
-        shadow(isDark ? 0.5 : 0.17, blur: 0.13, down: 0.055)
+        shadow(isDark ? 0.5 : 0.17, blur: 0.13, down: 0.055, in: context, scale)
         context.addPath(body)
         context.setFillColor(.gray(0, 1))
         context.fillPath()
         context.restoreGState()
         if glass.isOnPaper {
             // The light that it gathers falls into that shadow, just below it.
-            context.shine(at: CGPoint(x: middle.x + r * 0.1, y: middle.y + r * 1.06), r * 0.42, [(0, isDark ? 0.07 : 0.4), (1, 0)])
+            context.shine(at: CGPoint(x: r * 0.1, y: r * 1.06), r * 0.42, [(0, isDark ? 0.07 : 0.4), (1, 0)])
         }
         context.restoreGState()
 
@@ -178,13 +173,13 @@ extension FacePicture {
         context.fill(all)
         // A drop of water is a little darker where the light comes in, and bright where it leaves.
         context.drawLinearGradient(
-            .shades(of: 0, [(0, isDark ? 0.1 : 0.06), (1, 0)]), start: CGPoint(x: middle.x - r * 0.4, y: middle.y - r),
-            end: CGPoint(x: middle.x + r * 0.2, y: middle.y + r * 0.2), options: .drawsBeforeStartLocation
+            .shades(of: 0, [(0, isDark ? 0.1 : 0.06), (1, 0)]), start: CGPoint(x: -r * 0.4, y: -r),
+            end: CGPoint(x: r * 0.2, y: r * 0.2), options: .drawsBeforeStartLocation
         )
         context.drawRadialGradient(
             .shades(of: 1, [(0, isDark ? 0.17 : 0.55), (0.55, isDark ? 0.05 : 0.18), (1, 0)]),
-            startCenter: CGPoint(x: middle.x + r * 0.3, y: middle.y + r * 0.62), startRadius: 0,
-            endCenter: CGPoint(x: middle.x + r * 0.22, y: middle.y + r * 0.46), endRadius: r * 0.9, options: []
+            startCenter: CGPoint(x: r * 0.3, y: r * 0.62), startRadius: 0,
+            endCenter: CGPoint(x: r * 0.22, y: r * 0.46), endRadius: r * 0.9, options: []
         )
         // How thick the glass is: a soft line just inside the edge.
         context.addPath(body)
@@ -192,7 +187,7 @@ extension FacePicture {
         context.setStrokeColor(isDark ? .gray(1, 0.07) : CGColor(red: 0.16, green: 0.12, blue: 0.08, alpha: 0.07))
         context.strokePath()
         // The lamp, mirrored at its upper left.
-        context.translateBy(x: middle.x - r * 0.46, y: middle.y - r * 0.6)
+        context.translateBy(x: -r * 0.46, y: -r * 0.6)
         context.rotate(by: -38 * .pi / 180)
         context.scaleBy(x: 1, y: 0.3)
         context.shine(at: .zero, r * 0.36, [(0, isDark ? 0.42 : 0.9), (0.55, isDark ? 0.12 : 0.34), (1, 0)])
@@ -208,7 +203,7 @@ extension FacePicture {
         context.clip()
         let bright = isDark ? 0.7 : 1, dim = isDark ? 0.1 : 0.5, between = isDark ? 0.4 : 0.85, seam = (dim + between) / 2
         CGContextDrawConicGradient(
-            context, .shades(of: 1, [(0, seam), (0.125, between), (0.375, dim), (0.625, bright), (0.875, dim), (1, seam)]), middle, 0
+            context, .shades(of: 1, [(0, seam), (0.125, between), (0.375, dim), (0.625, bright), (0.875, dim), (1, seam)]), .zero, 0
         )
         context.restoreGState()
         if !isDark {
@@ -218,13 +213,18 @@ extension FacePicture {
             context.setStrokeColor(CGColor(red: 0.24, green: 0.2, blue: 0.16, alpha: 0.2))
             context.strokePath()
         }
+    }
 
-        context.saveGState()
-        shadow(isDark ? 0.4 : 0.2, blur: 0.035, down: 0.014)
+    func drawEyes(_ glass: Glass, in context: CGContext, scale: Double, hasShadow: Bool) {
+        if hasShadow { shadow(glass.isDark ? 0.4 : 0.2, blur: 0.035, down: 0.014, in: context, scale) }
         context.addPath(eyes)
         context.setFillColor(glass.ink)
         context.fillPath()
-        context.restoreGState()
+    }
+
+    private func shadow(_ strength: Double, blur: Double, down: Double, in context: CGContext, _ scale: Double) {
+        // In pixels, and with y going up.
+        context.setShadow(offset: CGSize(width: 0, height: -down * size * scale), blur: blur * size * scale, color: .gray(0, strength))
     }
 }
 

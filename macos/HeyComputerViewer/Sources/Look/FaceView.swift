@@ -80,8 +80,8 @@ public final class FaceView: NSView {
     }
 }
 
-/// The face as a layer whose y goes up. Its picture is drawn again only when the face has changed, and where
-/// it is moves the layer.
+/// The face as a layer whose y goes up. Its body and its eyes are two pictures, each of which is drawn again only
+/// when it has changed: a face at rest blinks and looks around, and its body does no more than lean.
 @MainActor
 final class Bead {
     /// So much larger than the face its picture is, for the shadow.
@@ -91,7 +91,7 @@ final class Bead {
     private let size: Double
     private let hasBody: Bool
     private let lens: Lens?
-    private let picture = CALayer()
+    private let trunk = CALayer(), front = CALayer()
     private var drawn: (body: CGPath, eyes: CGPath, scale: Double)?
     var glass = FacePicture.Glass(isDark: false, accent: .black, isOnPaper: true) { didSet { if glass != oldValue { drawn = nil } } }
 
@@ -99,9 +99,12 @@ final class Bead {
         (self.size, self.hasBody) = (size, hasBody)
         lens = hasBody ? Lens("face", [.bend]) : nil
         layer.bounds = CGRect(x: 0, y: 0, width: size * Self.room, height: size * Self.room)
-        lens?.layers.forEach(layer.addSublayer)
-        picture.frame = layer.bounds
-        layer.addSublayer(picture)
+        // The picture of the body lies on the lens.
+        let body = CALayer()
+        for part in [trunk, front, body] { part.frame = layer.bounds }
+        for part in (lens?.layers ?? []) + [body] { trunk.addSublayer(part) }
+        layer.addSublayer(trunk)
+        layer.addSublayer(front)
     }
 
     func show(_ face: Face, _ place: WaveBar.Place, in window: NSWindow) {
@@ -115,13 +118,18 @@ final class Bead {
         let form = CGAffineTransform(rotationAngle: place.angle * .pi / 180)
             .scaledBy(x: place.wide * place.nearness, y: place.high * place.nearness)
         let now = FacePicture(face, size: size, form), scale = window.backingScaleFactor
-        if let drawn, drawn == (now.body, now.eyes, scale) { return }
+        trunk.position = CGPoint(x: layer.bounds.midX + now.middle.x, y: layer.bounds.midY - now.middle.y)
+        if hasBody, drawn?.body != now.body || drawn?.scale != scale {
+            trunk.sublayers?.last?.contents = picture(scale) { now.drawBody(glass, in: $0, scale: scale) }
+            lens?.show(map(now, window.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()), in: trunk.bounds)
+        }
+        if drawn?.eyes != now.eyes || drawn?.scale != scale {
+            front.contents = picture(scale) { now.drawEyes(glass, in: $0, scale: scale, hasShadow: hasBody) }
+        }
         drawn = (now.body, now.eyes, scale)
-        picture.contents = draw(now, scale)
-        lens?.show(map(now, window.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()), in: layer.bounds)
     }
 
-    /// The middle of the face is its origin, its unit is a point, and its y goes down.
+    /// Its middle is its origin, its unit is a point, and its y goes down.
     private func context(_ scale: Double) -> CGContext? {
         let pixels = Int((size * Self.room * scale).rounded(.up))
         let context = CGContext(
@@ -133,13 +141,9 @@ final class Bead {
         return context
     }
 
-    private func draw(_ now: FacePicture, _ scale: Double) -> CGImage? {
+    private func picture(_ scale: Double, _ draw: (CGContext) -> Void) -> CGImage? {
         guard let context = context(scale) else { return nil }
-        if hasBody { now.draw(glass, in: context, scale: scale) } else {
-            context.addPath(now.eyes)
-            context.setFillColor(glass.ink)
-            context.fillPath()
-        }
+        draw(context)
         return context.makeImage()
     }
 
@@ -151,7 +155,7 @@ final class Bead {
         guard let drawn = context.data?.assumingMemoryBound(to: UInt32.self) else { return nil }
         let count = context.width, half = Double(count) / 2, r = now.radius
         let pixels = (0..<count * count).map { index in
-            let x = Double(index % count) + 0.5 - half - now.middle.x, y = Double(index / count) + 0.5 - half - now.middle.y
+            let x = Double(index % count) + 0.5 - half, y = Double(index / count) + 0.5 - half
             let edge = max(0, hypot(x, y) / r - 0.5) / 0.5, from = -0.14 - 0.7 * min(1, edge * edge)
             return Lens.pixel(x: x * from, y: y * from, coverage: Double(drawn[index] >> 24) / 255)
         }

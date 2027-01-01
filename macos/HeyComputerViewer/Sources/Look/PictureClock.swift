@@ -57,7 +57,7 @@ final class PictureClock: NSObject {
             frames = view.displayLink(target: self, selector: #selector(tick))
             frames?.add(to: .main, forMode: .common)
         }
-        let rate: Float = pace < 0.01 ? 120 : pace < 0.02 ? 60 : pace < 0.05 ? 30 : 10
+        let rate: Float = pace < 0.01 ? 120 : pace < 0.02 ? 60 : pace < 0.05 ? 30 : pace < 0.09 ? 15 : 10
         if frames?.preferredFrameRateRange.preferred != rate {
             frames?.preferredFrameRateRange = CAFrameRateRange(minimum: min(rate, 60), maximum: rate, preferred: rate)
         }

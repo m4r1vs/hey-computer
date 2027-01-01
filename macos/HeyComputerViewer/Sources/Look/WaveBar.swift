@@ -351,8 +351,10 @@ public struct WaveBar {
     mutating func advance(_ seconds: Double) {
         var left = seconds
         while left > 1e-9 {
-            step(min(left, 1 / 120))
-            left -= 1 / 120
+            // The springs are exact for every step. Only what follows the surface needs small ones.
+            let step = isJumping || isLively ? 1.0 / 120 : 1.0 / 30
+            self.step(min(left, step))
+            left -= step
         }
     }
 

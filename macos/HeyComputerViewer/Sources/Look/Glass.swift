@@ -8,18 +8,29 @@ extension GlassRibbon {
     /// Points for each pixel. The composer blurs it all, but on a dark page not enough to hide larger ones.
     private static let grain = (x: 2.5, y: 1.5)
 
-    /// Asks for a color at each `x`, and there for each place across the ribbon, from -1 to 1.
+    /// One column of the picture.
+    struct Slice {
+        let x, middle, half, slope, turn: Double
+    }
+
+    /// What the lens and the light both need.
+    var slices: [Slice] {
+        (0..<Int(size.width / Self.grain.x)).map { index in
+            let x = (Double(index) + 0.5) * Self.grain.x
+            return Slice(x: x, middle: middle(x), half: half(x), slope: slope(x), turn: turn(x))
+        }
+    }
+
+    /// Asks for a color in each slice, and there for each place across the ribbon, from -1 to 1.
     func image(
-        colorSpace: CGColorSpace, _ column: (Double) -> (_ across: Double, _ coverage: Double) -> UInt32
+        of slices: [Slice], colorSpace: CGColorSpace, _ column: (Slice) -> (_ across: Double, _ coverage: Double) -> UInt32
     ) -> CGImage? {
-        let columns = Int(size.width / Self.grain.x)
+        let columns = slices.count
         let rows = Int(size.height / Self.grain.y)
         guard columns > 0, rows > 0 else { return nil }
         var pixels = [UInt32](repeating: 0, count: columns * rows)
-        for index in 0..<columns {
-            let x = (Double(index) + 0.5) * Self.grain.x
-            let (middle, half) = (middle(x), half(x))
-            let color = column(x)
+        for (index, slice) in slices.enumerated() {
+            let (middle, half, color) = (slice.middle, slice.half, column(slice))
             let first = max(0, Int((middle - half) / Self.grain.y) - 1)
             let last = min(rows - 1, Int((middle + half) / Self.grain.y) + 1)
             guard first <= last else { continue }
@@ -27,6 +38,7 @@ extension GlassRibbon {
                 let distance = (Double(row) + 0.5) * Self.grain.y - middle
                 // Without it, the edge would climb in steps.
                 let coverage = max(0, min(1, (half - abs(distance)) / Self.grain.y + 0.5))
+                if coverage == 0 { continue }
                 pixels[row * columns + index] = color(max(-1, min(1, distance / max(half, 0.5))), coverage)
             }
         }
@@ -102,7 +114,7 @@ final class Lens {
 
     /// The numbers of the map have to arrive as they are, so it is in the color space of the screen.
     func show(_ map: CGImage?, in bounds: CGRect) {
-        for (layer, own) in zip(layers, maps) {
+        for (layer, own) in zip(layers, maps) where !layer.isHidden {
             layer.frame = bounds
             own.frame = CGRect(origin: .zero, size: bounds.size)
             own.contents = map
@@ -112,10 +124,10 @@ final class Lens {
 
 extension GlassRibbon {
     /// How it bends what is behind it.
-    func lens(_ colorSpace: CGColorSpace) -> CGImage? {
-        image(colorSpace: colorSpace) { x in
-            let slope = slope(x), length = (1 + slope * slope).squareRoot()
-            let thickness = half(x) * (1 + 0.3 * energy), side = sin(turn(x))
+    func lens(_ slices: [Slice], _ colorSpace: CGColorSpace) -> CGImage? {
+        image(of: slices, colorSpace: colorSpace) { slice in
+            let slope = slice.slope, length = (1 + slope * slope).squareRoot()
+            let thickness = slice.half * (1 + 0.3 * energy), side = sin(slice.turn)
             return { across, coverage in
                 // Like through a rod: larger in the middle, and turned back at the edges.
                 let square = across * across
@@ -146,9 +158,9 @@ struct BentLight {
     let ribbon: GlassRibbon
     let isDark: Bool
 
-    func image() -> CGImage? {
-        ribbon.image(colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) { x in
-            let place = Place(ribbon, x: x)
+    func image(_ slices: [GlassRibbon.Slice]) -> CGImage? {
+        ribbon.image(of: slices, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!) { slice in
+            let place = Place(ribbon, slice)
             return { across, coverage in color(at: place, across: across, coverage: coverage) }
         }
     }
@@ -157,20 +169,18 @@ struct BentLight {
     private struct Place {
         let x, slope, side, strength: Double
 
-        init(_ ribbon: GlassRibbon, x: Double) {
-            self.x = x
-            slope = ribbon.slope(x)
-            side = sin(ribbon.turn(x))
+        init(_ ribbon: GlassRibbon, _ slice: GlassRibbon.Slice) {
+            (x, slope, side) = (slice.x, slice.slope, sin(slice.turn))
             let far = 0.26 + 0.3 * ribbon.energy
             strength = ribbon.shore(x) * (far + (1 - far) * ribbon.near(x))
         }
     }
 
     private func color(at place: Place, across: Double, coverage: Double) -> UInt32 {
-        let cube = across * across * across
+        let square = across * across, fifth = square * square * across
         let fold = 0.42 * sin(place.x / 46 + across * 1.1 + ribbon.time * 1.2)
             + 0.16 * sin(place.x / 23 - across * 1.9 - ribbon.time * 1.8)
-        let angle = 0.75 * across + 1.15 * cube * across * across + 0.9 * place.side + 0.8 * place.slope + fold
+        let angle = 0.75 * across + 1.15 * fifth + 0.9 * place.side + 0.8 * place.slope + fold
         let split = (isDark ? 0.10 : 0.17) + 0.07 * ribbon.energy + 0.13 * abs(across) + 0.05 * abs(place.slope)
         var light = SIMD3(lamps(angle - split), lamps(angle), lamps(angle + split)) * place.strength
         // Clear at rest, and there is less of it. Light stands out more in the dark.
@@ -179,21 +189,35 @@ struct BentLight {
         light = (gray + (light - gray) * 1.3 * ribbon.energy) * (rest + (1 - rest) * ribbon.energy)
         light.clamp(lowerBound: .zero, upperBound: .one)
         // Along its skin one does not see through glass.
-        let skin = pow(abs(across), 11) * (across > 0 ? 0.72 : 0.5) * place.strength * (0.5 + 0.5 * ribbon.energy)
+        let skin = abs(fifth * fifth * across) * (across > 0 ? 0.72 : 0.5) * place.strength * (0.5 + 0.5 * ribbon.energy)
         return pixel((isDark ? added(light) : taken(light, skin: skin)) * coverage)
     }
 
-    /// How bright the room is in one direction. On paper, which is white, only what is darker shows, and
-    /// that has to be slim.
+    /// How bright the room is in one direction. It is asked for three times at each point, so it comes from a table.
     private func lamps(_ angle: Double) -> Double {
-        let turn = 3.4
-        let a = angle - turn * (angle / turn).rounded()
-        return isDark
+        let turns = angle / Self.turn, place = (turns - turns.rounded(.down)) * Double(Self.steps), index = min(Self.steps - 1, Int(place))
+        let room = isDark ? Self.dark : Self.light
+        return mix(room[index], room[index + 1], place - Double(index))
+    }
+
+    private static let turn = 3.4, steps = 1_024
+    private static let dark = room(isDark: true), light = room(isDark: false)
+
+    private static func room(isDark: Bool) -> [Double] {
+        (0...steps).map { step in
+            let angle = turn * Double(step) / Double(steps)
+            return lamps(angle > turn / 2 ? angle - turn : angle, isDark: isDark)
+        }
+    }
+
+    /// On paper, which is white, only what is darker shows, and that has to be slim.
+    private static func lamps(_ a: Double, isDark: Bool) -> Double {
+        isDark
             ? lamp(a, 0.35, 0.80, soft: 0.10) + 0.8 * lamp(a, 1.12, 1.24, soft: 0.07) + 0.6 * lamp(a, -1.15, -0.80, soft: 0.14)
             : 0.8 * lamp(a, 0.42, 0.72, soft: 0.16) + 0.95 * lamp(a, 1.13, 1.19, soft: 0.07) + 0.6 * lamp(a, -1.20, -0.85, soft: 0.18)
     }
 
-    private func lamp(_ a: Double, _ from: Double, _ to: Double, soft: Double) -> Double {
+    private static func lamp(_ a: Double, _ from: Double, _ to: Double, soft: Double) -> Double {
         smoothstep(from - soft, from + soft, a) * (1 - smoothstep(to - soft, to + soft, a))
     }
 

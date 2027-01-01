@@ -196,14 +196,16 @@ public final class WaveView: NSView {
 
     func show(_ ribbon: GlassRibbon) {
         guard bounds.width > 1, bounds.height > 1 else { return }
+        let slices = ribbon.slices
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         light.frame = bounds
-        light.contents = BentLight(ribbon: ribbon, isDark: isDark).image()
+        light.contents = BentLight(ribbon: ribbon, isDark: isDark).image(slices)
         if let lens {
-            lens.show(ribbon.lens(window?.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()), in: bounds)
-            // Clear glass at rest.
+            // Clear glass at rest, when the second lens would only cost something.
             lens.layers[1].opacity = Float(ribbon.energy)
+            lens.layers[1].isHidden = ribbon.energy < 0.004
+            lens.show(ribbon.lens(slices, window?.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()), in: bounds)
         }
         CATransaction.commit()
     }
