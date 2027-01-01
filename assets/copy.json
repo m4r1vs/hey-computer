@@ -7,17 +7,11 @@
   "ask": {
     "action": "Ask Computer",
     "placeholder": "Ask Computer…",
-    "queuePlaceholder": "Queue follow-up…",
-    "emptySubtitle": "Ask a question below to start a new conversation."
+    "queuePlaceholder": "Queue follow-up…"
   },
   "sections": {
     "conversations": "Conversations",
-    "activeConversations": "Active",
-    "projects": "Projects",
-    "schedules": "Schedules",
-    "memory": "Memory",
-    "coding": "Coding",
-    "codingSessions": "Coding Sessions"
+    "memory": "Memory"
   },
   "list": {
     "all": "All conversations",
@@ -33,21 +27,11 @@
     "unseen": "Not seen yet",
     "needsInput": "1 needs your input",
     "needInput": "{n} need your input",
-    "spoken": "Spoken",
     "oneTurn": "1 turn",
     "turns": "{n} turns",
     "open": "Open conversation",
     "notLoaded": "Could not load the conversations",
     "onlyThisDevice": "No connection, so only this device was searched"
-  },
-  "schedules": {
-    "pause": "Pause",
-    "paused": "Paused",
-    "resume": "Resume",
-    "resumed": "Resumed",
-    "delete": "Delete",
-    "deleted": "Deleted",
-    "managedPauseHint": "Managed in config — pause instead of deleting"
   },
   "thinking": {
     "deep": "Pondering hard…",
@@ -68,11 +52,9 @@
     "hideSteps": "Hide steps",
     "needsInput": "Needs your input",
     "needsInputShort": "Input?",
-    "question": "Needs your input",
     "yes": "Yes",
     "no": "No",
     "answerHint": "Type your answer…",
-    "otherAnswerHint": "Or type another answer…",
     "sendAnswer": "Send answer",
     "copyAnswer": "Copy answer",
     "cancelled": "Stopped",
@@ -94,7 +76,6 @@
     "nudgeNow": "Nudge now",
     "nudgeHint": "Interrupt and redirect",
     "remove": "Remove",
-    "edit": "Edit",
     "attach": "Attach files or images",
     "removeAttachment": "Remove attachment",
     "notAttached": "Could not attach every file",
@@ -122,14 +103,10 @@
     "open": "Open",
     "openInApp": "Open in Hey Computer",
     "more": "More",
-    "less": "Less",
-    "expanded": "Expanded",
-    "collapsed": "Collapsed",
     "back": "Back",
     "close": "Close",
     "cancel": "Cancel",
     "done": "Done",
-    "save": "Save",
     "find": "Find in page…",
     "shortcuts": "Keyboard shortcuts",
     "notOpened": "Could not open the conversation"
@@ -195,10 +172,6 @@
     "projects": "No projects found",
     "schedules": "No schedules configured",
     "codingSessions": "No coding sessions"
-  },
-  "coding": {
-    "takeover": "Take over from Computer",
-    "handback": "Hand back to Computer"
   },
   "menus": {
     "failure": {

@@ -33,7 +33,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let hideSteps: String
         public let needsInput: String
         public let needsInputShort: String
-        public let question: String
         public let yes: String
         public let no: String
         public let answerHint: String
@@ -61,7 +60,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let unseen: String
         public let needsInput: String
         public let needInput: String
-        public let spoken: String
         public let oneTurn: String
         public let turns: String
         public let open: String
@@ -83,7 +81,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let nudgeNow: String
         public let nudgeHint: String
         public let remove: String
-        public let edit: String
         public let attach: String
         public let removeAttachment: String
         public let notAttached: String
@@ -113,14 +110,10 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
         public let open: String
         public let openInApp: String
         public let more: String
-        public let less: String
-        public let expanded: String
-        public let collapsed: String
         public let back: String
         public let close: String
         public let cancel: String
         public let done: String
-        public let save: String
         public let find: String
         public let shortcuts: String
         public let notOpened: String
@@ -272,7 +265,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             unseen: "Not seen yet",
             needsInput: "1 needs your input",
             needInput: "{n} need your input",
-            spoken: "Spoken",
             oneTurn: "1 turn",
             turns: "{n} turns",
             open: "Open conversation",
@@ -298,7 +290,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             hideSteps: "Hide steps",
             needsInput: "Needs your input",
             needsInputShort: "Input?",
-            question: "Needs your input",
             yes: "Yes",
             no: "No",
             answerHint: "Type your answer…",
@@ -323,7 +314,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             nudgeNow: "Nudge now",
             nudgeHint: "Interrupt and redirect",
             remove: "Remove",
-            edit: "Edit",
             attach: "Attach files or images",
             removeAttachment: "Remove attachment",
             notAttached: "Could not attach every file",
@@ -351,14 +341,10 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
             open: "Open",
             openInApp: "Open in Hey Computer",
             more: "More",
-            less: "Less",
-            expanded: "Expanded",
-            collapsed: "Collapsed",
             back: "Back",
             close: "Close",
             cancel: "Cancel",
             done: "Done",
-            save: "Save",
             find: "Find in page…",
             shortcuts: "Keyboard shortcuts",
             notOpened: "Could not open the conversation"

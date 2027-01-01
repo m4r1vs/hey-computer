@@ -25,7 +25,6 @@ class SharedCopyTest {
         assertEquals("Computer", copy.brand.ai)
         assertEquals("Ask Computer…", copy.ask.placeholder)
         assertEquals("Conversations", copy.sections.conversations)
-        assertEquals("Active", copy.sections.activeConversations)
         assertEquals("Needs your input", copy.turn.needsInput)
         assertEquals("Input?", copy.turn.needsInputShort)
         assertEquals("1 step", copy.turn.steps(1))

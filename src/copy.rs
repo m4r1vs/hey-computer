@@ -19,13 +19,12 @@ use serde::Deserialize;
 pub const RAW_JSON: &str = include_str!("../assets/copy.json");
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SharedCopy {
     pub brand: BrandCopy,
     pub ask: AskCopy,
     pub sections: SectionsCopy,
     pub list: ListCopy,
-    pub schedules: SchedulesCopy,
     pub thinking: ThinkingCopy,
     pub turn: TurnCopy,
     pub composer: ComposerCopy,
@@ -34,7 +33,6 @@ pub struct SharedCopy {
     pub fail: FailCopy,
     pub status: StatusCopy,
     pub empty: EmptyCopy,
-    pub coding: CodingCopy,
     pub menus: MenusCopy,
     pub export_sheet: ExportSheetCopy,
     pub shortcuts: ShortcutsCopy,
@@ -43,7 +41,7 @@ pub struct SharedCopy {
 
 /// What the desktop apps say where an answer is written to a file.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportSheetCopy {
     pub hint: String,
     pub this_answer: String,
@@ -55,7 +53,7 @@ pub struct ExportSheetCopy {
 
 /// The list of keys of the desktop apps. The keys differ, what they do has the same words.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShortcutsCopy {
     pub hint: String,
     pub scrolling: String,
@@ -88,7 +86,7 @@ pub struct ShortcutsCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BrandCopy {
     pub app: String,
     pub ai: String,
@@ -96,47 +94,29 @@ pub struct BrandCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AskCopy {
     pub action: String,
     pub placeholder: String,
     pub queue_placeholder: String,
-    pub empty_subtitle: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SectionsCopy {
     pub conversations: String,
-    pub active_conversations: String,
-    pub projects: String,
-    pub schedules: String,
     pub memory: String,
-    pub coding: String,
-    pub coding_sessions: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SchedulesCopy {
-    pub pause: String,
-    pub paused: String,
-    pub resume: String,
-    pub resumed: String,
-    pub delete: String,
-    pub deleted: String,
-    pub managed_pause_hint: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ThinkingCopy {
     pub deep: String,
     pub carbon: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnCopy {
     pub thinking: String,
     pub streaming: String,
@@ -152,11 +132,9 @@ pub struct TurnCopy {
     pub hide_steps: String,
     pub needs_input: String,
     pub needs_input_short: String,
-    pub question: String,
     pub yes: String,
     pub no: String,
     pub answer_hint: String,
-    pub other_answer_hint: String,
     pub send_answer: String,
     pub copy_answer: String,
     pub cancelled: String,
@@ -169,7 +147,7 @@ pub struct TurnCopy {
 /// The list of conversations. In the order: questions, running, queued, finished and not seen, then
 /// by day ([`TimeCopy::day`]).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListCopy {
     pub all: String,
     pub search: String,
@@ -186,8 +164,6 @@ pub struct ListCopy {
     /// How many conversations wait for the reader: one, or `{n}` with `need_input`.
     pub needs_input: String,
     pub need_input: String,
-    /// For whoever cannot see the mark of a conversation that began with the voice.
-    pub spoken: String,
     pub one_turn: String,
     pub turns: String,
     pub open: String,
@@ -197,7 +173,7 @@ pub struct ListCopy {
 
 /// The one button of the composer, and a message that waits for the running turn.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ComposerCopy {
     pub send: String,
     pub stop: String,
@@ -212,7 +188,6 @@ pub struct ComposerCopy {
     pub nudge_now: String,
     pub nudge_hint: String,
     pub remove: String,
-    pub edit: String,
     pub attach: String,
     pub remove_attachment: String,
     pub not_attached: String,
@@ -226,7 +201,7 @@ pub struct ComposerCopy {
 
 /// What a button, a menu or a key does, by the same word everywhere.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionCopy {
     pub copy: String,
     pub copied: String,
@@ -244,14 +219,10 @@ pub struct ActionCopy {
     pub open: String,
     pub open_in_app: String,
     pub more: String,
-    pub less: String,
-    pub expanded: String,
-    pub collapsed: String,
     pub back: String,
     pub close: String,
     pub cancel: String,
     pub done: String,
-    pub save: String,
     pub find: String,
     pub shortcuts: String,
     pub not_opened: String,
@@ -260,7 +231,7 @@ pub struct ActionCopy {
 /// Days and times of day, as [`TimeCopy::day`], [`TimeCopy::ago`] and [`TimeCopy::elapsed`] write
 /// them. `tests/fixtures/copy-times.json` has the cases that all hosts follow.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimeCopy {
     pub today: String,
     pub yesterday: String,
@@ -279,7 +250,7 @@ pub struct TimeCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FailCopy {
     pub cancelled: String,
     pub timeout: String,
@@ -296,7 +267,7 @@ pub struct FailCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatusCopy {
     pub connected: String,
     pub connecting: String,
@@ -306,7 +277,7 @@ pub struct StatusCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EmptyCopy {
     pub conversations: String,
     pub projects: String,
@@ -314,16 +285,9 @@ pub struct EmptyCopy {
     pub coding_sessions: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodingCopy {
-    pub takeover: String,
-    pub handback: String,
-}
-
 /// The menus of the launcher (`src/menus/`). `{name}` and the like are filled in there.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MenusCopy {
     pub failure: MenuFailureCopy,
     pub ask: MenuAskCopy,
@@ -333,7 +297,7 @@ pub struct MenusCopy {
 
 /// Why a request came to nothing, besides [`FailCopy`].
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MenuFailureCopy {
     pub offline: String,
     pub locked: String,
@@ -344,7 +308,7 @@ pub struct MenuFailureCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MenuAskCopy {
     pub about: String,
     pub about_one: String,
@@ -369,7 +333,7 @@ pub struct MenuAskCopy {
 
 /// What several menus call the same.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MenuRowCopy {
     pub untitled: String,
     pub open: String,
@@ -382,7 +346,7 @@ pub struct MenuRowCopy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MenuHistoryCopy {
     pub placeholder: String,
     pub actions: String,
@@ -410,7 +374,7 @@ pub struct MenuHistoryCopy {
 
 /// What a host says on a card besides the card's own text.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CardCopy {
     pub done: String,
     /// On a card whose group has a newer one.
@@ -572,35 +536,6 @@ mod tests {
         }
     }
 
-    /// A key that this reader does not have would be missing on one host only.
-    #[test]
-    fn every_key_of_the_file_has_a_field() {
-        fn keys(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
-            if let serde_json::Value::Object(map) = value {
-                for (key, inner) in map {
-                    keys(inner, &format!("{path}.{key}"), out);
-                }
-            } else {
-                out.push(path.to_string());
-            }
-        }
-        let source = include_str!("copy.rs");
-        let raw: serde_json::Value = serde_json::from_str(RAW_JSON).unwrap();
-        let mut all = Vec::new();
-        keys(&raw, "", &mut all);
-        for path in all {
-            let key = path.rsplit('.').next().unwrap();
-            let mut field = String::new();
-            for letter in key.chars() {
-                if letter.is_ascii_uppercase() {
-                    field.push('_');
-                }
-                field.push(letter.to_ascii_lowercase());
-            }
-            assert!(source.contains(&format!("pub {field}: ")), "{path}");
-        }
-    }
-
     #[test]
     fn days_and_times_are_written_as_on_the_other_hosts() {
         let cases: serde_json::Value =
@@ -645,9 +580,6 @@ mod tests {
         assert_eq!(copy.ask.placeholder, "Ask Computer…");
         assert_eq!(copy.sections.conversations, "Conversations");
         assert_eq!(copy.turn.needs_input, "Needs your input");
-        assert_eq!(copy.schedules.pause, "Pause");
-        assert_eq!(copy.schedules.resume, "Resume");
-        assert_eq!(copy.schedules.delete, "Delete");
 
         assert_eq!(copy.window_title(""), "Hey Computer");
         assert_eq!(copy.window_title("Hey Computer"), "Hey Computer");
