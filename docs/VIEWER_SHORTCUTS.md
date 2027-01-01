@@ -88,6 +88,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 | `Enter` | `Enter` | Send prompt (or queue a follow-up while a turn is streaming) |
 | `Shift+Enter` | `Shift+Enter` or `Ctrl+Enter` | Insert a newline in the composer |
 | `⌥Enter` | `Ctrl+Shift+Enter` | Nudge: interrupt and redirect the running answer at once |
+| — | `1` / `2`, `Alt+1` / `Alt+2` while you write | Answer a yes/no question |
 | `⌘A` or `Ctrl+a` | `Ctrl+a` | Select all text in the input |
 | `Ctrl+w` | `Ctrl+w` | Delete word backward inside text inputs |
 | `⌘V` | `Ctrl+v` | Paste text, local files, or clipboard screenshots into the composer |
@@ -97,7 +98,7 @@ Pressing `Esc` peels back one layer at a time in strict order:
 
 ## Platform Notes
 
-- **Appearance:** Hey Computer on macOS automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette. The theme color is the first color of `~/.theme/palette.json`, as on Linux.
+- **Appearance:** Hey Computer on macOS automatically follows macOS System Appearance (Light / Dark) using the Flexoki warm-paper / dark-ink palette. The theme color is the first color of `~/.theme/palette.json`. On Linux the app takes the colors of the desktop from `~/.theme/theme.json`, or makes them from that palette if the file is missing.
 - **Floating prompt:** On macOS, `hey-computer-viewer --ask` shows the composer over whatever is open, without making Hey Computer the active app. The answer takes its place and pushes it down: a sheet of glass for each answer, with its cards, and a bubble above it for what was asked. A long answer stays in the middle of the screen: what scrolls out fades at the top and goes below the composer, and the bubble stays in sight until the next one pushes it out. The wave behind the composer says that Computer works, without a line for it. Called again it starts a new conversation. Other programs can open it for something: `--attach` adds files, which the app copies first, `--reply-to` goes on with the conversation of a turn (`--steer` interrupts it), `--placeholder` says what it is about, and `--default` is what `Return` sends while nothing is typed, announced by `--hint`. `Esc`, or anything else that takes the keyboard, closes it: a running conversation goes on without it, and text that was not sent is there again the next time. `⌘O` opens the conversation in the window. Ctrl works there like `⌘` for `A`, `C`, `O`, `V`, `X` and `Z`, whatever app is below. `Ctrl+W` deletes a word, `Ctrl+K` to the end of the line, and `Ctrl+D`, `E`, `H` and `Y` stay as macOS has them; the other letters do nothing.
 - **Window lifecycle:** On macOS, `⌘W`, `q`, `Ctrl+q`, `Ctrl+w`, and step 5 of `Esc` hide the window while keeping Hey Computer resident for instant reopen (`hey-computer-viewer --toggle` or `⌘Q` to quit completely).
 - **Single source of truth:** The macOS `?` Shortcuts sheet renders directly from `macos/HeyComputerViewer/Sources/App/KeyboardShortcuts.swift`, which mirrors this document.

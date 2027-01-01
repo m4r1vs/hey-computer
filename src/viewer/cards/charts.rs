@@ -1040,12 +1040,8 @@ fn draw_band_heading(
 ) {
     let mut line_start = 6.0;
     if let Some(txt) = label.filter(|s| !s.is_empty()) {
-        cr.select_font_face(
-            "sans-serif",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Bold,
-        );
-        cr.set_font_size(10.5);
+        select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(11.0);
         cr.set_source_rgba(
             pal.on_surface_variant.0,
             pal.on_surface_variant.1,
@@ -1157,11 +1153,7 @@ pub(crate) fn draw_track_rail(cr: &cairo::Context, width: f64, pal: &ChartPalett
 
     // Target branch label (`into`) above the merge point.
     if let Some(into) = track.into.as_deref().filter(|s| !s.is_empty()) {
-        cr.select_font_face(
-            "monospace",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Bold,
-        );
+        select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
         cr.set_font_size(11.0);
         let tw = cr.text_extents(into).map_or(0.0, |e| e.width());
         let tx = (joins_x - tw / 2.0).clamp(inset, (width - inset - tw).max(inset));
@@ -1417,6 +1409,13 @@ fn draw_stop_marker(
             let _ = cr.fill();
         }
         StopState::Open => {
+            // The ring is empty: the dotted line that bends away from it would
+            // leave its first dots inside
+            let _ = cr.save();
+            cr.set_operator(cairo::Operator::Clear);
+            cr.arc(cx, cy, r + 3.0, 0.0, TAU);
+            let _ = cr.fill();
+            let _ = cr.restore();
             cr.set_source_rgba(
                 pal.on_primary_container.0,
                 pal.on_primary_container.1,
@@ -1636,11 +1635,7 @@ fn draw_hours_timeline(
         let _ = cr.stroke();
 
         // Pane title
-        cr.select_font_face(
-            "sans-serif",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Bold,
-        );
+        select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
         cr.set_font_size(11.0);
         cr.set_source_rgba(
             pal.on_primary_container.0,
@@ -1664,7 +1659,7 @@ fn draw_hours_timeline(
                 cairo::FontWeight::Normal
             };
             if let Some(lbl) = row.label.as_deref() {
-                cr.select_font_face("sans-serif", cairo::FontSlant::Normal, weight);
+                select_font(cr, cairo::FontSlant::Normal, weight);
                 cr.set_font_size(12.0);
                 cr.set_source_rgba(
                     pal.on_primary_container.0,
@@ -1675,7 +1670,7 @@ fn draw_hours_timeline(
                 show_text_at(cr, lbl, 8.0, mid_y + 4.0);
             }
             if let Some(note) = row.note.as_deref() {
-                cr.select_font_face("sans-serif", cairo::FontSlant::Normal, weight);
+                select_font(cr, cairo::FontSlant::Normal, weight);
                 cr.set_font_size(11.5);
                 let tw = cr.text_extents(note).map_or(14.0, |e| e.width());
                 let nx = 68.0 - tw;
@@ -1832,12 +1827,8 @@ fn draw_hours_timeline(
                         let _ = cr.save();
                         rounded_rect_corners(cr, sx0 + 4.0, sy, (sw - 8.0).max(1.0), sh, radii);
                         cr.clip();
-                        cr.select_font_face(
-                            "sans-serif",
-                            cairo::FontSlant::Normal,
-                            cairo::FontWeight::Bold,
-                        );
-                        cr.set_font_size(10.5);
+                        select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+                        cr.set_font_size(11.0);
                         let tc = if is_clear {
                             pal.on_primary_container
                         } else {
@@ -1853,12 +1844,8 @@ fn draw_hours_timeline(
 
         // Optional aside label (e.g. birthday)
         if let Some(aside) = row.aside.as_deref().filter(|s| !s.is_empty()) {
-            cr.select_font_face(
-                "sans-serif",
-                cairo::FontSlant::Italic,
-                cairo::FontWeight::Normal,
-            );
-            cr.set_font_size(10.5);
+            select_font(cr, cairo::FontSlant::Italic, cairo::FontWeight::Normal);
+            cr.set_font_size(11.0);
             let aw = cr.text_extents(aside).map_or(0.0, |e| e.width());
             cr.set_source_rgba(
                 pal.on_primary_container.0,
@@ -1892,12 +1879,8 @@ fn draw_hours_timeline(
         && now <= hours.to
         && let Some(now_text) = hours.now_text.as_deref().filter(|s| !s.is_empty())
     {
-        cr.select_font_face(
-            "monospace",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Bold,
-        );
-        cr.set_font_size(10.0);
+        select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(11.0);
         let ntw = cr.text_extents(now_text).map_or(28.0, |e| e.width());
         let nx = (x_of(now) - ntw / 2.0).clamp(tl_left, (tl_right - ntw).max(tl_left));
         Some((nx - 6.0, nx + ntw + 6.0))
@@ -1911,12 +1894,8 @@ fn draw_hours_timeline(
             continue;
         }
         let tx = x_of(tick.at);
-        cr.select_font_face(
-            "monospace",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Normal,
-        );
-        cr.set_font_size(10.0);
+        select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(11.0);
         let tw = cr.text_extents(&tick.text).map_or(0.0, |e| e.width());
         let clamped_x = (tx - tw / 2.0).clamp(tl_left, (tl_right - tw).max(tl_left));
         if let Some((nl, nr)) = now_label_span
@@ -1986,12 +1965,8 @@ fn draw_hours_timeline(
             let _ = cr.fill();
 
             if !is_week && let Some(now_txt) = hours.now_text.as_deref().filter(|s| !s.is_empty()) {
-                cr.select_font_face(
-                    "monospace",
-                    cairo::FontSlant::Normal,
-                    cairo::FontWeight::Bold,
-                );
-                cr.set_font_size(10.5);
+                select_font(cr, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+                cr.set_font_size(11.0);
                 let nw = cr.text_extents(now_txt).map_or(0.0, |e| e.width());
                 let clamped = (nx - nw / 2.0).clamp(tl_left, (tl_right - nw).max(tl_left));
                 cr.set_source_rgba(
@@ -2023,6 +1998,7 @@ pub(crate) fn build_agenda(env: &Rc<CardEnv>, entries: &[Entry]) -> gtk4::Widget
     let max_lane = entries.iter().map(|e| e.lane.min(3)).max().unwrap_or(0);
     let rail_w = 12 + (max_lane as i32) * 9;
 
+    let times = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
     for (idx, entry) in entries.iter().enumerate() {
         let next_is_entry = entries.get(idx + 1).is_some_and(|n| n.look != Look::Free);
 
@@ -2037,8 +2013,6 @@ pub(crate) fn build_agenda(env: &Rc<CardEnv>, entries: &[Entry]) -> gtk4::Widget
             let time_col = gtk4::Box::builder()
                 .orientation(gtk4::Orientation::Vertical)
                 .spacing(1)
-                .width_request(58)
-                .halign(gtk4::Align::End)
                 .valign(gtk4::Align::Start)
                 .margin_top(4)
                 .build();
@@ -2062,6 +2036,7 @@ pub(crate) fn build_agenda(env: &Rc<CardEnv>, entries: &[Entry]) -> gtk4::Widget
                         .build(),
                 );
             }
+            times.add_widget(&time_col);
             row.append(&time_col);
         }
 
@@ -2301,6 +2276,21 @@ fn rounded_rect_corners(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: 
     cr.close_path();
 }
 
+thread_local! {
+    /// What the system writes with. Cairo knows no such name as "the font of the
+    /// app", and what it takes for "sans-serif" is another one.
+    static FAMILY: String = gtk4::is_initialized_main_thread()
+        .then(gtk4::Settings::default)
+        .flatten()
+        .and_then(|s| s.gtk_font_name())
+        .and_then(|name| pango::FontDescription::from_string(&name).family())
+        .map_or_else(|| "sans-serif".to_string(), |family| family.to_string());
+}
+
+fn select_font(cr: &cairo::Context, slant: cairo::FontSlant, weight: cairo::FontWeight) {
+    FAMILY.with(|family| cr.select_font_face(family, slant, weight));
+}
+
 /// `show_text` leaves its end as the current point, and the next `arc` would be
 /// joined to it by a line.
 fn show_text_at(cr: &cairo::Context, text: &str, x: f64, y: f64) {
@@ -2318,7 +2308,7 @@ fn draw_centered_text(
     weight: cairo::FontWeight,
     color: Rgb,
 ) {
-    cr.select_font_face("sans-serif", cairo::FontSlant::Normal, weight);
+    select_font(cr, cairo::FontSlant::Normal, weight);
     cr.set_font_size(size);
     cr.set_source_rgba(color.0, color.1, color.2, 1.0);
     let w = cr.text_extents(text).map_or(0.0, |e| e.width());

@@ -757,7 +757,7 @@ fn copy_text_to_clipboard(
     if !silent {
         let toast_label = label
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Copied to clipboard");
+            .unwrap_or(&copy::shared().action.copied);
         toasts.show(toast_label, ToastKind::Ok);
     }
 }
@@ -821,7 +821,7 @@ fn ask_to_run_snippet(
         .bottom_margin(10)
         .left_margin(12)
         .right_margin(12)
-        .css_classes(["hc-memory-editor"])
+        .css_classes(["hc-plain-text"])
         .build();
     text.buffer().set_text(code);
     let scroller = gtk4::ScrolledWindow::builder()
@@ -832,7 +832,7 @@ fn ask_to_run_snippet(
         .vexpand(true)
         .build();
     let cancel = gtk4::Button::builder()
-        .label("Cancel")
+        .label(&copy::shared().action.cancel)
         .css_classes(["hc-pill-btn"])
         .build();
     let run = gtk4::Button::builder()
@@ -1842,7 +1842,7 @@ impl ViewerController {
             on_copy_code: {
                 let c = Rc::clone(&c);
                 Rc::new(move |code| {
-                    copy_text_to_clipboard(&c.state, &c.toasts, &code, Some("Copied code"), false);
+                    copy_text_to_clipboard(&c.state, &c.toasts, &code, None, false);
                 })
             },
             on_run_code: {
@@ -2552,13 +2552,7 @@ impl ViewerController {
 
     fn copy_selection_or_markdown(&self) {
         if let Some(selected) = self.last_render.borrow().selected_text() {
-            copy_text_to_clipboard(
-                &self.state,
-                &self.toasts,
-                &selected,
-                Some("Copied selection"),
-                false,
-            );
+            copy_text_to_clipboard(&self.state, &self.toasts, &selected, None, false);
             return;
         }
         self.copy_full_markdown();
@@ -2567,16 +2561,11 @@ impl ViewerController {
     fn copy_full_markdown(&self) {
         let md = self.full_thread_markdown();
         if md.trim().is_empty() {
-            self.toasts.show("Nothing to copy yet", ToastKind::Info);
+            self.toasts
+                .show(&copy::shared().action.nothing_to_copy, ToastKind::Info);
             return;
         }
-        copy_text_to_clipboard(
-            &self.state,
-            &self.toasts,
-            &md,
-            Some("Copied conversation Markdown"),
-            false,
-        );
+        copy_text_to_clipboard(&self.state, &self.toasts, &md, None, false);
     }
 
     fn copy_active_id(&self) {
@@ -2586,7 +2575,7 @@ impl ViewerController {
         };
         let Some(text) = chip else {
             self.toasts
-                .show("No active conversation ID to copy", ToastKind::Info);
+                .show(&copy::shared().action.nothing_to_copy, ToastKind::Info);
             return;
         };
         copy_text_to_clipboard(
@@ -2653,7 +2642,8 @@ impl ViewerController {
     fn open_export_modal(self: &Rc<Self>) {
         let turn_count = self.ui.borrow().thread.turns.len();
         if turn_count == 0 {
-            self.toasts.show("Nothing to export yet", ToastKind::Info);
+            self.toasts
+                .show(&copy::shared().action.nothing_to_export, ToastKind::Info);
             return;
         }
         let c = Rc::clone(self);
@@ -2671,7 +2661,8 @@ impl ViewerController {
         let current_idx = self.current_visible_turn_index();
         let doc = build_export_document_for_thread(&thread, scope, current_idx);
         if doc.is_empty() {
-            self.toasts.show("Nothing to export yet", ToastKind::Warn);
+            self.toasts
+                .show(&copy::shared().action.nothing_to_export, ToastKind::Warn);
             return;
         }
 
@@ -2825,7 +2816,7 @@ impl ViewerController {
         };
         if text.trim().is_empty() {
             self.toasts
-                .show("No answer text to read aloud", ToastKind::Info);
+                .show(&copy::shared().action.nothing_to_read, ToastKind::Info);
             return;
         }
 
@@ -3401,7 +3392,7 @@ impl ViewerController {
     fn answer_pending_question(self: &Rc<Self>, conv_id: u64, answer: String) {
         let Some(transport) = self.state.effective_transport() else {
             self.toasts
-                .show("No daemon transport configured", ToastKind::Error);
+                .show(&copy::shared().composer.answer_not_sent, ToastKind::Error);
             return;
         };
         let here = self.asking_conversation() == Some(conv_id);
@@ -4198,7 +4189,7 @@ impl ViewerController {
                 }
                 Ok(Ok(None)) => {
                     c.toasts
-                        .show(&format!("Turn #{turn_id} was not found"), ToastKind::Warn);
+                        .show(&copy::shared().action.not_opened, ToastKind::Warn);
                 }
                 Ok(Err(err)) => {
                     c.toasts.show(

@@ -16,6 +16,7 @@ use gtk4::{glib, pango, prelude::*};
 use hey_computer::copy;
 use hey_computer::render::{ExportFormat, ExportScope};
 
+use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
 
 /* --------------------------------------------------------------------------
@@ -42,20 +43,16 @@ impl FindPillWidgets {
     pub fn build(callbacks: FindCallbacks) -> Self {
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
-            .spacing(6)
+            .spacing(10)
             .halign(gtk4::Align::End)
             .valign(gtk4::Align::Start)
             .visible(false)
             .css_classes(["hc-find-pill"])
             .build();
 
-        let slash = gtk4::Label::builder()
-            .label("/")
-            .css_classes(["hc-keycap"])
-            .build();
         let entry = gtk4::Entry::builder()
             .placeholder_text(&copy::shared().action.find)
-            .width_chars(22)
+            .width_chars(20)
             .build();
         let status_label = gtk4::Label::builder()
             .label("")
@@ -63,20 +60,21 @@ impl FindPillWidgets {
             .build();
 
         let prev_btn = gtk4::Button::builder()
-            .label("‹")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Down, 20))
+            .css_classes(["hc-round", "hc-prev"])
             .focusable(false)
             .tooltip_text("Previous match (N)")
             .build();
         let next_btn = gtk4::Button::builder()
-            .label("›")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Down, 20))
+            .css_classes(["hc-round"])
             .focusable(false)
             .tooltip_text("Next match (n)")
             .build();
         let close_btn = gtk4::Button::builder()
-            .label("×")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Close, 20))
+            .valign(gtk4::Align::Start)
+            .css_classes(["hc-round"])
             .focusable(false)
             .tooltip_text("Close Find (Esc)")
             .build();
@@ -105,7 +103,7 @@ impl FindPillWidgets {
             close_btn.connect_clicked(move |_| cb());
         }
 
-        root.append(&slash);
+        root.append(&SignIcon::new(Sign::Search, 20));
         root.append(&entry);
         root.append(&status_label);
         root.append(&prev_btn);
@@ -244,8 +242,9 @@ impl ModalOverlayWidgets {
                 .build(),
         );
         let close_btn = gtk4::Button::builder()
-            .label("×")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Close, 20))
+            .valign(gtk4::Align::Start)
+            .css_classes(["hc-round"])
             .focusable(false)
             .build();
         {
@@ -256,7 +255,7 @@ impl ModalOverlayWidgets {
         head.append(&close_btn);
         card.append(&head);
 
-        // Scope toggle: Current turn vs Full thread (N)
+        // Scope toggle: this answer or the whole conversation
         let scope_cell = Rc::new(Cell::new(if turn_count <= 1 {
             ExportScope::Current
         } else {
@@ -264,13 +263,13 @@ impl ModalOverlayWidgets {
         }));
         let scope_row = gtk4::Box::builder().spacing(8).build();
         let current_btn = gtk4::Button::builder()
-            .label("Current turn")
+            .label("This answer")
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .hexpand(true)
             .build();
         let thread_btn = gtk4::Button::builder()
-            .label(format!("Full thread ({turn_count})"))
+            .label(format!("Whole conversation ({turn_count})"))
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .hexpand(true)
@@ -383,7 +382,7 @@ impl ModalOverlayWidgets {
             .bottom_margin(10)
             .left_margin(12)
             .right_margin(12)
-            .css_classes(["hc-memory-editor"])
+            .css_classes(["hc-plain-text"])
             .build();
         tv.buffer().set_text(preview_text);
         let scroll = gtk4::ScrolledWindow::builder()
@@ -401,7 +400,7 @@ impl ModalOverlayWidgets {
             .halign(gtk4::Align::End)
             .build();
         let copy_btn = gtk4::Button::builder()
-            .label("Copy")
+            .label(&copy::shared().action.copy)
             .css_classes(["hc-pill-btn", "hc-primary-filled"])
             .focusable(false)
             .build();
@@ -410,7 +409,7 @@ impl ModalOverlayWidgets {
             copy_btn.connect_clicked(move |_| on_copy(text.clone()));
         }
         let close_btn = gtk4::Button::builder()
-            .label("Close")
+            .label(&copy::shared().action.close)
             .css_classes(["hc-pill-btn"])
             .focusable(false)
             .build();
@@ -458,8 +457,9 @@ impl ModalOverlayWidgets {
                 .build(),
         );
         let close_btn = gtk4::Button::builder()
-            .label("×")
-            .css_classes(["hc-pill-btn"])
+            .child(&SignIcon::new(Sign::Close, 20))
+            .valign(gtk4::Align::Start)
+            .css_classes(["hc-round"])
             .focusable(false)
             .build();
         {
@@ -521,6 +521,7 @@ impl ModalOverlayWidgets {
             "Composer",
             &[
                 ("i  or  c", "Write"),
+                ("1 / 2", "Answer yes / no, Alt+1 / Alt+2 while you write"),
                 ("Enter", "Send, or queue a follow-up"),
                 ("Shift+Enter", "New line"),
                 ("Ctrl+Shift+Enter", "Nudge: interrupt and redirect"),
@@ -579,6 +580,7 @@ fn shortcut_section(title: &str, rows: &[(&str, &str)]) -> gtk4::Box {
             &gtk4::Label::builder()
                 .label(*keys)
                 .xalign(0.0)
+                .width_chars(17)
                 .css_classes(["hc-keycap"])
                 .build(),
         );

@@ -61,6 +61,8 @@ pub(crate) fn build_cover(
     let wants_photo = !is_drawn && (has_photo || cover.url.is_some() || cover.stored);
     if wants_photo {
         hero_overlay.add_css_class("hc-cover-has-photo");
+    } else if !is_drawn && cover.figure.is_none() {
+        hero_overlay.add_css_class("hc-cover-bare");
     }
 
     // Base child has zero intrinsic size so high-res photos never inflate the
@@ -91,7 +93,7 @@ pub(crate) fn build_cover(
 
     if let Some(over) = cover.over.as_deref().filter(|s| !s.is_empty()) {
         let lbl = gtk4::Label::builder()
-            .label(over.to_uppercase())
+            .label(over)
             .css_classes(["hc-card-cover-over"])
             .xalign(0.0)
             .wrap(true)
@@ -113,27 +115,50 @@ pub(crate) fn build_cover(
         text_stack.append(&lbl);
         photo_labels.push(lbl);
     }
-    if let Some(figure) = cover.figure.as_deref().filter(|s| !s.is_empty()) {
+    // One thing is large: the figure, or the title where there is none. Above a
+    // drawing they stand side by side, as it needs the height.
+    let figure = cover.figure.as_deref().filter(|s| !s.is_empty());
+    let beside = gtk4::Box::builder().spacing(16).build();
+    let words = if is_drawn && figure.is_some() {
+        text_stack.append(&beside);
+        gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(3)
+            .valign(gtk4::Align::End)
+            .margin_bottom(8)
+            .build()
+    } else {
+        text_stack.clone()
+    };
+    if let Some(figure) = figure {
         let lbl = gtk4::Label::builder()
             .label(figure)
             .css_classes(["hc-card-cover-figure"])
             .xalign(0.0)
-            .margin_top(4)
             .selectable(true)
             .build();
-        text_stack.append(&lbl);
+        if is_drawn {
+            beside.append(&lbl);
+            beside.append(&words);
+        } else {
+            text_stack.append(&lbl);
+        }
         photo_labels.push(lbl);
     }
     if let Some(title) = cover.title.as_deref().filter(|s| !s.is_empty()) {
         let lbl = gtk4::Label::builder()
             .label(title)
-            .css_classes(["hc-card-cover-title"])
+            .css_classes([if figure.is_some() {
+                "hc-card-cover-title"
+            } else {
+                "hc-card-cover-name"
+            }])
             .xalign(0.0)
             .wrap(true)
             .wrap_mode(pango::WrapMode::WordChar)
             .selectable(true)
             .build();
-        text_stack.append(&lbl);
+        words.append(&lbl);
         photo_labels.push(lbl);
     }
     if let Some(note) = cover.note.as_deref().filter(|s| !s.is_empty()) {
@@ -145,7 +170,7 @@ pub(crate) fn build_cover(
             .wrap_mode(pango::WrapMode::WordChar)
             .selectable(true)
             .build();
-        text_stack.append(&lbl);
+        words.append(&lbl);
         photo_labels.push(lbl);
     }
 

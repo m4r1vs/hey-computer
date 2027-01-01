@@ -1619,7 +1619,7 @@ in {
       description = ''
         Link the bundled `recall` skill (when {option}`skills.enable` is set)
         so Computer can search past turns via `hey-computer recall` and open
-        past conversations or schedules in Hey Computer via `hey-computer view --detach`.
+        past conversations in Hey Computer via `hey-computer view --detach`.
       '';
     };
 

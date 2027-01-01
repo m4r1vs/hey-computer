@@ -146,7 +146,7 @@ impl FindState {
         if self.query.is_empty() {
             String::new()
         } else if self.total == 0 {
-            "No matches".into()
+            "0/0".into()
         } else {
             format!("{}/{}", self.active_index + 1, self.total)
         }

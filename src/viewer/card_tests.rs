@@ -252,6 +252,10 @@ fn no_line_runs_from_the_labels_of_a_track_to_its_stops() {
         !drawn(480..560, 76..100),
         "a line crosses the space between the labels of two stops"
     );
+    assert!(
+        !drawn(598..606, 62..70),
+        "the ring of an open stop is not empty"
+    );
 }
 
 #[test]

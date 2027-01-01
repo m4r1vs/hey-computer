@@ -395,7 +395,18 @@ pub fn build_card(ctx: CardRenderCtx<'_>) -> gtk4::Widget {
             .wrap_mode(pango::WrapMode::WordChar)
             .selectable(true)
             .build();
-        head.append(&title_lbl);
+        title_lbl.set_hexpand(true);
+        let line = gtk4::Box::builder().spacing(12).build();
+        line.append(&title_lbl);
+        head.append(&line);
+        // How many are on belongs to the title, not below it
+        let counted = match env.card.children.first() {
+            Some(count @ Node::Count { .. }) => {
+                line.append(&nodes::build_node(&env, count));
+                1
+            }
+            _ => 0,
+        };
         if let Some(sub) = env.card.subtitle.as_deref().filter(|s| !s.is_empty()) {
             let sub_lbl = gtk4::Label::builder()
                 .label(sub)
@@ -408,19 +419,17 @@ pub fn build_card(ctx: CardRenderCtx<'_>) -> gtk4::Widget {
             head.append(&sub_lbl);
         }
         root.append(&head);
-        0
+        counted
     };
 
     let body_children = &env.card.children[body_start..];
     if !body_children.is_empty() || card_note.is_some() {
         let body = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
-            .spacing(10)
+            .spacing(16)
             .css_classes(["hc-card-body"])
             .build();
-        for child in body_children {
-            body.append(&nodes::build_node(&env, child));
-        }
+        nodes::append_nodes(&env, &body, body_children);
         if let Some((msg, is_error)) = card_note {
             let banner = gtk4::Label::builder()
                 .label(&msg)
@@ -510,7 +519,7 @@ pub fn icon_glyph(icon: Icon) -> &'static str {
         Icon::Chat => "\u{f0b79}",     // nf-md-chat
         Icon::Mail => "\u{f01ee}",     // nf-md-email
         Icon::Video => "\u{f0567}",    // nf-md-video
-        Icon::Train => "\u{f0518}",    // nf-md-train
+        Icon::Train => "\u{f052c}",    // nf-md-train
         Icon::Bus => "\u{f00e7}",      // nf-md-bus
         Icon::Task => "\u{f0134}",     // nf-md-checkbox_marked_circle_outline
         Icon::Check => "\u{2713}",     // ✓
@@ -646,6 +655,8 @@ pub(crate) fn make_icon_label(icon: Icon, tone: Tone, size_px: f32) -> gtk4::Lab
         .label(glyph)
         .valign(gtk4::Align::Center)
         .halign(gtk4::Align::Center)
+        // The glyphs are wider than the font says
+        .width_request((size_px * 1.2).ceil() as i32)
         .build();
     let attrs = pango::AttrList::new();
     insert_pango_attr(

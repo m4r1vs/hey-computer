@@ -14,6 +14,7 @@ use hey_computer::widget::tree::{
 use markdown_reformed::colors as code_colors;
 use markdown_reformed::highlight::highlight_lines;
 
+use super::super::icons::{Sign, SignIcon};
 use super::{
     CardEnv, charts, cover, icon_glyph, insert_pango_attr, is_safe_image_url, is_safe_url,
     make_icon_label, parse_hex_u16, snap_slider_value, tone_badge_class, tone_fg_class,
@@ -167,26 +168,92 @@ pub(crate) fn build_node(env: &Rc<CardEnv>, node: &Node) -> gtk4::Widget {
     }
 }
 
+/// What is one row of a list, and joins the rows next to it.
+fn is_row(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Item { .. }
+            | Node::Toggle { .. }
+            | Node::Slider { .. }
+            | Node::Choice { .. }
+            | Node::Field { .. }
+            | Node::Stepper { .. }
+    )
+}
+
+/// Puts nodes below each other. Rows that follow each other are one block: they
+/// stand close, and only its ends are round.
+pub(crate) fn append_nodes(env: &Rc<CardEnv>, column: &gtk4::Box, nodes: &[Node]) {
+    let mut block: Option<gtk4::Box> = None;
+    for node in nodes {
+        let widget = build_node(env, node);
+        if is_row(node) {
+            block
+                .get_or_insert_with(|| {
+                    let rows = rows_box();
+                    column.append(&rows);
+                    rows
+                })
+                .append(&widget);
+        } else {
+            block = None;
+            column.append(&widget);
+        }
+    }
+}
+
+fn rows_box() -> gtk4::Box {
+    gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(2)
+        .css_classes(["hc-card-rows"])
+        .hexpand(true)
+        .build()
+}
+
 fn build_section(env: &Rc<CardEnv>, title: Option<&str>, children: &[Node]) -> gtk4::Widget {
     let col = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(8)
+        .spacing(10)
         .hexpand(true)
         .build();
+    let mut children = children;
     if let Some(t) = title.filter(|s| !s.is_empty()) {
-        col.append(
-            &gtk4::Label::builder()
-                .label(t.to_uppercase())
-                .css_classes(["hc-card-section-title"])
-                .xalign(0.0)
-                .wrap(true)
-                .wrap_mode(pango::WrapMode::WordChar)
-                .build(),
-        );
+        let head = gtk4::Box::builder()
+            .spacing(12)
+            .css_classes(["hc-card-section-head"])
+            .build();
+        let label = gtk4::Label::builder()
+            .label(t)
+            .css_classes(["hc-card-section-title"])
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .build();
+        head.append(&label);
+        // What scales the whole section stands in its heading, where its own
+        // name would say the same again
+        if let Some((
+            Node::Stepper {
+                name,
+                value,
+                min,
+                max,
+                texts,
+                ..
+            },
+            rest,
+        )) = children.split_first()
+        {
+            head.append(&build_stepper_buttons(env, name, *value, *min, *max, texts));
+            // Else the narrow column of a split breaks it in the middle
+            label.set_wrap(false);
+            children = rest;
+        }
+        col.append(&head);
     }
-    for child in children {
-        col.append(&build_node(env, child));
-    }
+    append_nodes(env, &col, children);
     col.upcast()
 }
 
@@ -225,6 +292,7 @@ fn build_row(env: &Rc<CardEnv>, children: &[Node]) -> gtk4::Widget {
     flow.set_homogeneous(false);
     flow.set_activate_on_single_click(false);
     flow.set_max_children_per_line(12);
+    flow.set_halign(gtk4::Align::Start);
     for child in children {
         let w = build_node(env, child);
         flow.insert(&w, -1);
@@ -238,8 +306,8 @@ fn build_row(env: &Rc<CardEnv>, children: &[Node]) -> gtk4::Widget {
 fn build_grid(env: &Rc<CardEnv>, children: &[Node]) -> gtk4::Widget {
     let grid = gtk4::Grid::builder()
         .column_homogeneous(true)
-        .column_spacing(10)
-        .row_spacing(10)
+        .column_spacing(16)
+        .row_spacing(20)
         .hexpand(true)
         .build();
     for (idx, child) in children.iter().enumerate() {
@@ -253,38 +321,39 @@ fn build_grid(env: &Rc<CardEnv>, children: &[Node]) -> gtk4::Widget {
 fn build_list(env: &Rc<CardEnv>, numbered: bool, children: &[Node]) -> gtk4::Widget {
     let col = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
+        .spacing(10)
         .hexpand(true)
         .build();
+    if !numbered {
+        append_nodes(env, &col, children);
+        return col.upcast();
+    }
+    let rows = rows_box();
     for (idx, child) in children.iter().enumerate() {
-        if numbered {
-            let row = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(10)
-                .hexpand(true)
-                .build();
-            let badge = gtk4::Label::builder()
+        let row = gtk4::Box::builder()
+            .spacing(16)
+            .css_classes(["hc-card-item", "hc-card-step"])
+            .hexpand(true)
+            .build();
+        row.append(
+            &gtk4::Label::builder()
                 .label((idx + 1).to_string())
                 .css_classes(["hc-card-step-num"])
                 .valign(gtk4::Align::Start)
-                .margin_top(8)
-                .build();
-            let body = build_node(env, child);
-            body.set_hexpand(true);
-            row.append(&badge);
-            row.append(&body);
-            col.append(&row);
-        } else {
-            col.append(&build_node(env, child));
-        }
+                .build(),
+        );
+        let body = build_node(env, child);
+        body.set_hexpand(true);
+        row.append(&body);
+        rows.append(&row);
     }
-    col.upcast()
+    rows.upcast()
 }
 
 fn build_split(env: &Rc<CardEnv>, children: &[Node]) -> gtk4::Widget {
     let hbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
-        .spacing(14)
+        .spacing(24)
         .hexpand(true)
         .build();
     for (idx, child) in children.iter().enumerate() {
@@ -309,7 +378,7 @@ fn build_disclosure(env: &Rc<CardEnv>, title: &str, open: bool, children: &[Node
 
     let is_open = Rc::new(Cell::new(open));
     let header_lbl = gtk4::Label::builder()
-        .label(format!("{} {title}", if open { "▾" } else { "▸" }))
+        .label(title)
         .css_classes(["hc-card-item-title"])
         .xalign(0.0)
         .wrap(true)
@@ -319,20 +388,24 @@ fn build_disclosure(env: &Rc<CardEnv>, title: &str, open: bool, children: &[Node
 
     let header_btn = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
-        .css_classes(["hc-card-item"])
+        .css_classes(["hc-card-more"])
+        .spacing(8)
         .hexpand(true)
         .build();
     header_btn.set_cursor_from_name(Some("pointer"));
     header_btn.append(&header_lbl);
+    let arrow = SignIcon::new(Sign::Down, 20);
+    arrow.add_css_class("hc-steps-arrow");
+    header_btn.append(&arrow);
+    if open {
+        header_btn.add_css_class("hc-open");
+    }
 
     let body = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(8)
-        .margin_start(12)
         .build();
-    for child in children {
-        body.append(&build_node(env, child));
-    }
+    append_nodes(env, &body, children);
 
     let revealer = gtk4::Revealer::new();
     revealer.set_transition_type(gtk4::RevealerTransitionType::SlideDown);
@@ -340,16 +413,19 @@ fn build_disclosure(env: &Rc<CardEnv>, title: &str, open: bool, children: &[Node
     revealer.set_reveal_child(open);
     revealer.set_child(Some(&body));
 
-    let title_owned = title.to_string();
     let rev_c = revealer.clone();
-    let lbl_c = header_lbl.clone();
+    let header_c = header_btn.clone();
     let open_c = Rc::clone(&is_open);
     let click = gtk4::GestureClick::new();
     click.set_button(1);
     click.connect_released(move |_, _, _, _| {
         let now = !open_c.get();
         open_c.set(now);
-        lbl_c.set_label(&format!("{} {title_owned}", if now { "▾" } else { "▸" }));
+        if now {
+            header_c.add_css_class("hc-open");
+        } else {
+            header_c.remove_css_class("hc-open");
+        }
         rev_c.set_reveal_child(now);
     });
     header_btn.add_controller(click);
@@ -367,9 +443,7 @@ fn build_unknown(env: &Rc<CardEnv>, children: &[Node]) -> gtk4::Widget {
     if children.is_empty() {
         col.set_visible(false);
     } else {
-        for child in children {
-            col.append(&build_node(env, child));
-        }
+        append_nodes(env, &col, children);
     }
     col.upcast()
 }
@@ -398,7 +472,7 @@ fn build_item(env: &Rc<CardEnv>, spec: ItemSpec<'_>) -> gtk4::Widget {
 
     let row = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
-        .spacing(10)
+        .spacing(14)
         .valign(gtk4::Align::Center)
         .hexpand(true)
         .build();
@@ -438,11 +512,17 @@ fn build_item(env: &Rc<CardEnv>, spec: ItemSpec<'_>) -> gtk4::Widget {
         row.append(&check);
     }
 
+    let mut indent = 0;
     // Optional semantic icon glyph.
     if let Some(ic) = spec.icon
         && !icon_glyph(ic).is_empty()
     {
-        row.append(&make_icon_label(ic, spec.tone, 15.0));
+        let icon = make_icon_label(ic, spec.tone, 22.0);
+        icon.add_css_class("hc-card-icon");
+        icon.set_valign(gtk4::Align::Start);
+        row.append(&icon);
+        // Below the title, not below the icon
+        indent = icon.width_request() + 14;
     }
 
     // Optional Portion (scaled live by linked Stepper).
@@ -453,7 +533,8 @@ fn build_item(env: &Rc<CardEnv>, spec: ItemSpec<'_>) -> gtk4::Widget {
             .format_portion(&env.card, portion)
             .unwrap_or_default();
         let portion_lbl = gtk4::Label::builder()
-            .label(&initial_text)
+            .label(portion_markup(&initial_text))
+            .use_markup(true)
             .css_classes(["hc-card-portion"])
             .xalign(1.0)
             .valign(gtk4::Align::Center)
@@ -467,7 +548,7 @@ fn build_item(env: &Rc<CardEnv>, spec: ItemSpec<'_>) -> gtk4::Widget {
                 .borrow()
                 .format_portion(&env_c.card, &portion_owned)
                 .unwrap_or_default();
-            lbl_c.set_label(&txt);
+            lbl_c.set_label(&portion_markup(&txt));
         }));
         row.append(&portion_lbl);
     }
@@ -556,7 +637,7 @@ fn build_item(env: &Rc<CardEnv>, spec: ItemSpec<'_>) -> gtk4::Widget {
             flow.set_column_spacing(6);
             flow.set_row_spacing(6);
             flow.set_activate_on_single_click(false);
-            flow.set_margin_start(16);
+            flow.set_margin_start(indent);
             for child in spec.children {
                 let w = build_node(env, child);
                 flow.insert(&w, -1);
@@ -569,16 +650,25 @@ fn build_item(env: &Rc<CardEnv>, spec: ItemSpec<'_>) -> gtk4::Widget {
             let nested = gtk4::Box::builder()
                 .orientation(gtk4::Orientation::Vertical)
                 .spacing(6)
-                .margin_start(18)
+                .margin_start(indent)
                 .build();
-            for child in spec.children {
-                nested.append(&build_node(env, child));
-            }
+            append_nodes(env, &nested, spec.children);
             outer.append(&nested);
         }
     }
 
     outer.upcast()
+}
+
+/// The amount is what the eye looks for, its unit is not.
+fn portion_markup(text: &str) -> String {
+    let (amount, unit) = text.split_once(' ').unwrap_or((text, ""));
+    let amount = glib::markup_escape_text(amount);
+    if unit.is_empty() {
+        return format!("<b>{amount}</b>");
+    }
+    let unit = glib::markup_escape_text(unit);
+    format!("<b>{amount}</b> <span alpha=\"75%\">{unit}</span>")
 }
 
 fn build_text(text: &str, role: TextRole, tone: Tone) -> gtk4::Widget {
@@ -620,7 +710,13 @@ pub(crate) fn build_badge(
     if let Some(ic) = icon
         && !icon_glyph(ic).is_empty()
     {
-        pill.append(&make_icon_label(ic, Tone::Neutral, 12.0));
+        pill.append(&make_icon_label(ic, Tone::Neutral, 16.0));
+    } else if let Some(sign) = match tone {
+        Tone::Good => Some(Sign::Done),
+        Tone::Bad | Tone::Warn => Some(Sign::Alert),
+        Tone::Accent | Tone::Neutral => None,
+    } {
+        pill.append(&SignIcon::new(sign, 16));
     }
     pill.append(&gtk4::Label::builder().label(text).build());
     pill.upcast()
@@ -953,8 +1049,11 @@ fn build_button(
     icon: Option<hey_computer::widget::tree::Icon>,
     action: Option<&Action>,
 ) -> gtk4::Widget {
-    let btn = gtk4::Button::new();
-    btn.add_css_class("hc-pill-btn");
+    let btn = gtk4::Button::builder()
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Center)
+        .css_classes(["hc-pill-btn", "hc-card-button"])
+        .build();
     match tone {
         Tone::Accent => btn.add_css_class("hc-primary-filled"),
         Tone::Bad => btn.add_css_class("hc-danger"),
@@ -972,7 +1071,7 @@ fn build_button(
     if let Some(ic) = icon
         && !icon_glyph(ic).is_empty()
     {
-        content.append(&make_icon_label(ic, Tone::Neutral, 13.5));
+        content.append(&make_icon_label(ic, Tone::Neutral, 18.0));
     }
     content.append(&gtk4::Label::builder().label(label).build());
     btn.set_child(Some(&content));
@@ -1178,24 +1277,26 @@ fn build_choice(
 
     let col = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
+        .spacing(10)
         .css_classes(["hc-card-item"])
         .hexpand(true)
         .build();
     col.append(
         &gtk4::Label::builder()
             .label(label)
-            .css_classes(["hc-card-item-sub"])
+            .css_classes(["hc-card-item-title"])
             .xalign(0.0)
             .build(),
     );
 
-    if opts.len() <= 4 {
-        let flow = gtk4::FlowBox::new();
-        flow.set_selection_mode(gtk4::SelectionMode::None);
-        flow.set_column_spacing(6);
-        flow.set_row_spacing(6);
-        flow.set_activate_on_single_click(false);
+    // Side by side as long as their words have room, else a list to choose from
+    let letters: usize = opts.iter().map(|(_, label)| label.chars().count()).sum();
+    if opts.len() <= 4 && letters + 4 * opts.len() <= 40 {
+        let group = gtk4::Box::builder()
+            .spacing(2)
+            .homogeneous(true)
+            .css_classes(["hc-card-choice"])
+            .build();
         let buttons: Rc<Vec<(String, gtk4::Button)>> = Rc::new(
             opts.iter()
                 .map(|(ov, ol)| {
@@ -1205,10 +1306,7 @@ fn build_choice(
                         b.add_css_class("hc-chosen");
                     }
                     b.set_sensitive(enabled);
-                    flow.insert(&b, -1);
-                    if let Some(fbc) = b.parent().and_downcast::<gtk4::FlowBoxChild>() {
-                        fbc.set_focusable(false);
-                    }
+                    group.append(&b);
                     (ov.clone(), b)
                 })
                 .collect(),
@@ -1240,7 +1338,7 @@ fn build_choice(
                 }
             });
         }
-        col.append(&flow);
+        col.append(&group);
     } else {
         let labels: Vec<&str> = opts.iter().map(|(_, ol)| ol.as_str()).collect();
         let dd = gtk4::DropDown::from_strings(&labels);
@@ -1287,7 +1385,7 @@ fn build_field(
 ) -> gtk4::Widget {
     let col = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
+        .spacing(10)
         .css_classes(["hc-card-item"])
         .hexpand(true)
         .build();
@@ -1335,7 +1433,7 @@ fn build_field(
     row.append(&entry);
 
     if let Some(act) = action.cloned() {
-        let submit = gtk4::Button::with_label("Send");
+        let submit = gtk4::Button::with_label(&hey_computer::copy::shared().card.send);
         submit.add_css_class("hc-pill-btn");
         submit.add_css_class("hc-primary-filled");
         submit.set_sensitive(enabled);
@@ -1394,7 +1492,18 @@ fn build_stepper(
             .hexpand(true)
             .build(),
     );
+    row.append(&build_stepper_buttons(env, name, value, min, max, texts));
+    row.upcast()
+}
 
+fn build_stepper_buttons(
+    env: &Rc<CardEnv>,
+    name: &str,
+    value: i32,
+    min: i32,
+    max: i32,
+    texts: &[String],
+) -> gtk4::Widget {
     let clamped_max = max.max(min);
     let initial = match env.state.borrow().values.get(name) {
         Some(InputValue::Int(v)) => (*v as i32).clamp(min, clamped_max),
@@ -1405,7 +1514,7 @@ fn build_stepper(
 
     let pill = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
+        .spacing(2)
         .css_classes(["hc-card-stepper"])
         .valign(gtk4::Align::Center)
         .build();
@@ -1420,7 +1529,7 @@ fn build_stepper(
     };
     let val_lbl = gtk4::Label::builder()
         .label(text_for(initial, texts))
-        .css_classes(["hc-card-item-meta"])
+        .css_classes(["hc-card-stepper-value"])
         .build();
 
     let plus_btn = gtk4::Button::with_label("+");
@@ -1472,8 +1581,7 @@ fn build_stepper(
     pill.append(&minus_btn);
     pill.append(&val_lbl);
     pill.append(&plus_btn);
-    row.append(&pill);
-    row.upcast()
+    pill.upcast()
 }
 
 fn build_people(groups: &[PeopleGroup]) -> gtk4::Widget {
@@ -1589,9 +1697,7 @@ fn build_pages(env: &Rc<CardEnv>, current: u32, pages: &[Page]) -> gtk4::Widget 
             .spacing(8)
             .hexpand(true)
             .build();
-        for child in &page.children {
-            pbox.append(&build_node(env, child));
-        }
+        append_nodes(env, &pbox, &page.children);
         stack.add_named(&pbox, Some(&format!("page-{idx}")));
     }
 

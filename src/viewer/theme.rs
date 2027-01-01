@@ -512,273 +512,143 @@ window.hc-window {
 .hc-fade-bottom { min-height: 40px; background: linear-gradient(to top, var(--surface), alpha(var(--surface), 0)); }
 
 .hc-remarkable-btn {
-  padding: 3px 10px;
+  padding: 3px 12px;
   min-height: 24px;
   border-radius: 999px;
-  background: var(--surface-container-high);
-  color: var(--primary);
-  border: 1px solid alpha(var(--primary), 0.3);
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  border: none;
+  font-family: initial;
+  font-size: 13px;
   font-weight: 600;
   box-shadow: none;
 }
-.hc-remarkable-btn:hover {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-remarkable-btn.hc-sent {
-  background: var(--success-container);
-  color: var(--on-success-container);
-  border-color: transparent;
-}
-.hc-remarkable-btn.hc-err {
-  background: var(--error-container);
-  color: var(--on-error-container);
-  border-color: transparent;
-}
+.hc-remarkable-btn:hover { background: color-mix(in srgb, var(--secondary-container) 90%, var(--on-secondary-container)); }
+.hc-remarkable-btn.hc-sent { background: var(--success-container); color: var(--on-success-container); }
+.hc-remarkable-btn.hc-err { background: var(--error-container); color: var(--on-error-container); }
 
-/* ---- Material 3 Expressive Widget Cards (always opaque for WCAG contrast) ---- */
+/* ---- Cards ----
+   A card has no box around it. Its rows are blocks of one tone, and one thing in
+   it is large */
 .hc-card {
-  margin: 16px 0;
-  border-radius: 24px;
-  background: var(--surface-container-low);
+  margin: 20px 0;
   color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+  font-family: initial;
+  font-size: 15px;
 }
-.hc-card.hc-card-done {
-  opacity: 0.92;
-}
-.hc-card-head {
-  padding: 18px 20px 10px 20px;
-}
-.hc-card-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 24px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.hc-card-subtitle {
-  font-size: 13px;
-  color: var(--on-surface-variant);
-  margin-top: 2px;
-}
-.hc-card-body {
-  padding: 10px 20px 18px 20px;
-}
-.hc-card-section-title {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--on-surface-variant);
-  margin-top: 10px;
-  margin-bottom: 6px;
-}
+/* They go as far as the blocks above them */
+.hc-card flowboxchild { padding: 0; }
+.hc-card.hc-card-done { opacity: 0.85; }
+.hc-card-head { padding: 0 4px; }
+.hc-card-body { margin-top: 20px; }
+.hc-card-title { font-size: 22px; font-weight: 600; color: var(--on-surface); }
+.hc-card-subtitle { font-size: 14px; color: var(--on-surface-variant); }
+.hc-card-section-head { padding: 0 4px; margin-top: 8px; }
+.hc-card-section-title { font-size: 15px; font-weight: 600; color: var(--on-surface); }
 .hc-card-item {
-  padding: 10px 14px;
-  border-radius: 14px;
+  padding: 14px 20px;
+  border-radius: 20px;
   background: var(--surface-container);
   color: var(--on-surface);
 }
-.hc-card-item-title {
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--on-surface);
-}
-.hc-card-item-sub {
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-}
+.hc-card-rows > .hc-card-item { border-radius: 4px; }
+.hc-card-rows > .hc-card-item:first-child { border-top-left-radius: 20px; border-top-right-radius: 20px; }
+.hc-card-rows > .hc-card-item:last-child { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
+.hc-card-item .hc-card-item { padding: 0; background: none; border-radius: 0; }
+.hc-card-icon { min-width: 24px; color: var(--on-surface-variant); }
+.hc-card-item-title { font-size: 16px; font-weight: 400; }
+.hc-card-step .hc-card-item-title { font-weight: 600; }
+.hc-card-item-sub { font-size: 14px; color: var(--on-surface-variant); }
 .hc-card-item-meta {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 500;
   font-feature-settings: "tnum", "lnum";
   color: var(--on-surface-variant);
 }
-.hc-card-portion {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12.5px;
-  font-weight: 700;
-  font-feature-settings: "tnum", "lnum";
-  color: var(--primary);
-  min-width: 64px;
-}
-.hc-card-step-num {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12px;
-  font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-card-badge {
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-feature-settings: "tnum", "lnum";
-  background: var(--surface-container-high);
-  color: var(--on-surface-variant);
-}
-.hc-card-badge.hc-tone-accent {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-card-badge.hc-tone-good {
-  background: var(--success-container);
-  color: var(--on-success-container);
-}
-.hc-card-badge.hc-tone-warn {
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-}
-.hc-card-badge.hc-tone-bad {
-  background: var(--error-container);
-  color: var(--on-error-container);
-}
-.hc-tone-accent-fg { color: var(--primary); }
-.hc-tone-good-fg { color: var(--success); }
-.hc-tone-warn-fg { color: var(--secondary); }
-.hc-tone-bad-fg { color: var(--error); }
+.hc-card-portion { font-size: 16px; font-feature-settings: "tnum", "lnum"; min-width: 64px; }
+.hc-card-step-num { min-width: 20px; font-size: 16px; font-weight: 600; font-feature-settings: "tnum"; color: var(--primary); }
+.hc-card-more { min-height: 40px; }
+.hc-card-badge { font-size: 14px; font-weight: 600; font-feature-settings: "tnum", "lnum"; color: var(--on-surface-variant); }
+.hc-card-badge.hc-tone-accent, .hc-tone-accent-fg { color: var(--primary); }
+.hc-card-badge.hc-tone-good, .hc-tone-good-fg { color: var(--success); }
+.hc-card-badge.hc-tone-warn, .hc-tone-warn-fg { color: var(--secondary); }
+.hc-card-badge.hc-tone-bad, .hc-tone-bad-fg { color: var(--error); }
 
-.hc-card-text-lead {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 20px;
-  font-weight: 500;
-  line-height: 1.4;
-}
-.hc-card-text-body {
-  font-size: 14.5px;
-  line-height: 1.5;
-}
-.hc-card-text-note {
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-}
-.hc-card-text-quote {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-style: italic;
-  font-size: 16px;
-  padding: 8px 14px;
-  border-left: 3px solid var(--primary);
-  background: var(--surface-container);
-  border-radius: 0 12px 12px 0;
-}
+.hc-card-text-lead { font-size: 18px; font-weight: 600; }
+.hc-card-text-body { font-size: 15px; }
+.hc-card-text-note { font-size: 14px; color: var(--on-surface-variant); }
+.hc-card-text-quote { font-size: 16px; padding: 2px 0 2px 16px; border-left: 3px solid var(--primary); }
 .hc-card-code {
-  padding: 10px 14px;
-  border-radius: 14px;
-  background: var(--surface-container-lowest);
-  border: 1px solid var(--outline-variant);
+  padding: 14px 20px;
+  border-radius: 20px;
+  background: var(--surface-container);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 13px;
 }
-.hc-card-divider {
-  background: var(--outline-variant);
-  min-height: 1px;
-  margin: 8px 0;
-}
-.hc-card-cover-hero {
-  border-radius: 23px 23px 0 0;
-  background: var(--primary-container);
-  min-height: 0;
-}
-.hc-card-cover-hero.hc-cover-has-photo {
-  min-height: 196px;
-}
+.hc-card-divider { background: var(--outline-variant); min-height: 1px; margin: 4px; }
+
+.hc-card-cover-hero { border-radius: 28px; background: var(--primary-container); min-height: 0; }
+.hc-card-cover-hero.hc-cover-has-photo { min-height: 220px; }
+.hc-card-cover-hero.hc-cover-bare { border-radius: 0; background: none; }
 .hc-card-cover-scrim {
-  padding: 20px 22px 20px 22px;
+  padding: 22px 24px;
   background: linear-gradient(180deg, rgba(16, 15, 15, 0.42) 0%, rgba(16, 15, 15, 0.56) 55%, rgba(16, 15, 15, 0.78) 100%);
 }
-.hc-card-cover-plain {
-  padding: 18px 22px 18px 22px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-card-cover-plain .hc-card-text-note {
-  color: var(--on-primary-container);
-  opacity: 0.82;
-}
-.hc-card-cover-on-photo,
-.hc-card-cover-on-photo label {
+.hc-card-cover-plain { padding: 22px 24px; color: var(--on-primary-container); }
+.hc-cover-bare .hc-card-cover-plain { padding: 0 4px; color: var(--on-surface); }
+.hc-card-cover-plain .hc-card-text-note { color: inherit; opacity: 0.82; }
+.hc-card-cover-on-photo, .hc-card-cover-on-photo label {
   color: #FFFCF0;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
-.hc-card-cover-over {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  opacity: 0.85;
-}
-.hc-card-cover-figure {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 48px;
-  font-weight: 400;
-  line-height: 1.05;
-  font-feature-settings: "tnum", "lnum";
-}
-.hc-card-cover-title {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 24px;
-  font-weight: 500;
-}
-.hc-card-cover-figures {
-  padding: 12px 20px;
-  background: var(--surface-container);
-  border-bottom: 1px solid var(--outline-variant);
-}
-.hc-card-fig-val {
-  font-size: 16px;
-  font-weight: 700;
-  font-feature-settings: "tnum", "lnum";
-  color: var(--on-surface);
-}
-.hc-card-fig-lbl {
-  font-size: 11px;
-  color: var(--on-surface-variant);
-}
-.hc-card-stepper {
-  padding: 6px 10px;
-  border-radius: 999px;
-  background: var(--surface-container-high);
-}
-.hc-card-stepper-btn {
-  min-width: 30px;
-  min-height: 30px;
-  padding: 0;
-  border-radius: 999px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-weight: 700;
-  border: none;
-  box-shadow: none;
-}
-.hc-card-choice-btn {
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: var(--surface-container-high);
-  color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
-  font-size: 12.5px;
-  box-shadow: none;
-}
-.hc-card-choice-btn.hc-chosen {
-  background: var(--primary);
-  color: var(--on-primary);
-  border-color: var(--primary);
+.hc-card-cover-over { font-size: 15px; font-weight: 600; }
+.hc-card-cover-figure, .hc-card-cover-name { font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif; }
+.hc-card-cover-figure { font-size: 80px; font-weight: 400; line-height: 0.8; font-feature-settings: "tnum", "lnum"; }
+.hc-card-cover-name { font-size: 48px; font-weight: 700; line-height: 0.85; }
+.hc-cover-bare .hc-card-cover-name { color: var(--primary); }
+.hc-card-cover-title { font-size: 20px; font-weight: 600; }
+.hc-card-cover-figures { padding: 16px 4px 4px 4px; }
+.hc-card-fig-val { font-size: 16px; font-weight: 600; font-feature-settings: "tnum", "lnum"; }
+.hc-card-fig-lbl { font-size: 14px; color: var(--on-surface-variant); }
+
+.hc-pill-btn.hc-card-button {
+  min-height: 40px;
+  padding: 0 18px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font-size: 14px;
   font-weight: 600;
 }
+.hc-card-button:hover { background: color-mix(in srgb, var(--secondary-container) 90%, var(--on-secondary-container)); }
+.hc-pill-btn.hc-card-button:active { border-radius: 12px; }
+.hc-pill-btn.hc-card-button.hc-primary-filled { background: var(--primary); color: var(--on-primary); }
+.hc-pill-btn.hc-card-button.hc-danger { background: var(--error-container); color: var(--on-error-container); }
+.hc-pill-btn.hc-card-button.hc-success { background: var(--success-container); color: var(--on-success-container); }
+.hc-card-choice-btn, .hc-card-stepper-btn, .hc-card-stepper-value {
+  min-height: 40px;
+  min-width: 0;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  box-shadow: none;
+  font-size: 14px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-card-stepper-btn { min-width: 20px; font-size: 18px; }
+.hc-card-stepper-value { padding: 0 14px; }
+.hc-card-choice-btn:first-child, .hc-card-stepper-btn:first-child { border-top-left-radius: 20px; border-bottom-left-radius: 20px; }
+.hc-card-choice-btn:last-child, .hc-card-stepper-btn:last-child { border-top-right-radius: 20px; border-bottom-right-radius: 20px; }
+.hc-card-choice-btn.hc-chosen { border-radius: 20px; background: var(--primary); color: var(--on-primary); }
 .hc-card-avatar {
-  min-width: 26px;
-  min-height: 26px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 16px;
+  font-size: 13px;
+  font-weight: 600;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
 }
@@ -863,28 +733,33 @@ window.hc-window {
 
 /* ---- Floating Find Pill, Popovers, Modals, Snackbars ---- */
 .hc-find-pill {
-  padding: 6px 12px;
-  margin: 72px 18px 12px 18px;
-  border-radius: 999px;
-  background: var(--surface-container-high);
+  min-height: 40px;
+  padding: 4px 4px 4px 18px;
+  margin: 76px 24px 12px 24px;
+  border-radius: 24px;
+  background: var(--surface-container-highest);
   color: var(--on-surface);
-  border: 1.5px solid var(--primary);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.20);
+  box-shadow: 0 6px 20px alpha(black, 0.16);
 }
 .hc-find-pill entry,
 .hc-card-item entry {
-  background: var(--surface-container-lowest);
+  background: none;
   color: var(--on-surface);
   caret-color: var(--primary);
-  border-radius: 999px;
-  border: 1px solid var(--outline-variant);
-  padding: 4px 12px;
-  min-height: 30px;
+  border: none;
+  outline: none;
+  padding: 0;
+  min-height: 40px;
   box-shadow: none;
+  font-size: 16px;
 }
-.hc-find-pill entry:focus-within,
-.hc-card-item entry:focus-within {
-  border-color: var(--primary);
+.hc-find-pill .hc-round { background: transparent; margin-left: -8px; }
+.hc-find-pill .hc-round:hover { background: alpha(var(--on-surface), 0.08); }
+.hc-prev { transform: rotate(180deg); }
+.hc-card-item entry {
+  padding: 0 16px;
+  border-radius: 20px;
+  background: var(--surface-container-highest);
 }
 .hc-find-pill entry selection,
 .hc-card-item entry selection,
@@ -893,13 +768,15 @@ label selection {
   background: var(--primary-container);
   color: var(--on-primary-container);
 }
+.hc-modal-card .hc-round { background: transparent; margin: -8px -8px 0 0; }
+.hc-modal-card .hc-round:hover { background: alpha(var(--on-surface), 0.08); }
+.hc-keycap { font-size: 14px; font-weight: 600; }
 .hc-modal-card {
   padding: 20px 24px;
   border-radius: 28px;
   background: var(--surface-container-high);
   color: var(--on-surface);
-  border: 1px solid var(--outline-variant);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.32);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.24);
 }
 .hc-toast {
   padding: 10px 16px;
@@ -922,11 +799,10 @@ label selection {
   border: none;
   box-shadow: none;
 }
-.hc-memory-editor {
+.hc-plain-text {
   padding: 10px;
   border-radius: 16px;
   background: var(--surface-container-lowest);
-  border: 1px solid var(--outline-variant);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 12.5px;
 }
@@ -968,6 +844,16 @@ scale > trough > slider {
   background: var(--primary);
   border-color: var(--primary);
   box-shadow: none;
+}
+/* In a card: a thick bar with a gap around its handle */
+.hc-card scale > trough { min-height: 14px; border-radius: 7px; background: var(--secondary-container); border: none; }
+.hc-card scale > trough > highlight { min-height: 14px; border-radius: 7px; }
+.hc-card scale > trough > slider {
+  min-width: 4px;
+  min-height: 36px;
+  margin: -11px 0;
+  border-radius: 2px;
+  box-shadow: 0 0 0 5px var(--surface-container);
 }
 check, radio {
   background: transparent;
