@@ -1,16 +1,16 @@
 //! Computer's face on its own: beside a card, in an empty view, in a drop.
 //!
-//! It paints the living face of [`hey_computer::look::face`] as large as the
+//! It paints the living face of [`crate::look::face`] as large as the
 //! widget is high or wide, whichever is less. Its colors are the CSS variables
 //! that [`FaceView::set_colors`] is given as colors, because they glide from one
 //! to the next and a style sheet cannot do that here.
 
 use std::cell::{OnceCell, RefCell};
 
+use crate::look::face::{Face, Idle, Look};
+use crate::look::path::Affine;
+use crate::look::{Mood, Pace, Rgba};
 use gtk4::{glib, prelude::*, subclass::prelude::*};
-use hey_computer::look::face::{Face, Idle, Look};
-use hey_computer::look::path::Affine;
-use hey_computer::look::{Mood, Pace, Rgba};
 
 use super::paint;
 use super::pulse::{self, Lives, Pulse};

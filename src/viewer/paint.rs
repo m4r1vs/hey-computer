@@ -1,10 +1,10 @@
-//! Fills the outlines of [`hey_computer::look`] with their colors.
+//! Fills the outlines of [`crate::look`] with their colors.
 
+use crate::look::Rgba;
+use crate::look::bar::{Picture, Walls};
+use crate::look::face::Drawn;
+use crate::look::path::{Path, Piece};
 use gtk4::{gdk, graphene, gsk, prelude::*};
-use hey_computer::look::Rgba;
-use hey_computer::look::bar::{Picture, Walls};
-use hey_computer::look::face::Drawn;
-use hey_computer::look::path::{Path, Piece};
 
 /// More than any face or drop is away from its bar.
 const FAR: f32 = 4000.0;

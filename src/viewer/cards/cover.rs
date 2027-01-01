@@ -7,10 +7,10 @@
 
 use std::rc::Rc;
 
+use crate::widget::tree::Cover;
 use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
-use hey_computer::widget::tree::Cover;
 
 use super::{CardEnv, charts, is_safe_image_url, scene_filename};
 

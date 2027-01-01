@@ -3,15 +3,15 @@
 //! The app has the colors of the desktop ([`DesktopTheme`]) and its font, so that
 //! it looks like the shell around it. Answers, rendered by
 //! `markdown-reformed-gtk4`, have the warm paper and the ink of
-//! [`hey_computer::viewer_core::palette`], which is also what the app falls back
+//! [`crate::viewer_core::palette`], which is also what the app falls back
 //! to without a theme of the desktop.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::look::turn;
+use crate::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
 use gtk4::gdk;
-use hey_computer::look::turn;
-use hey_computer::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
 use markdown_reformed_gtk4::Palette as MarkdownPalette;
 
 use super::nav::SwitcherColors;
@@ -943,7 +943,7 @@ switch:disabled, scale:disabled, checkbutton:disabled, dropdown:disabled {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hey_computer::viewer_core::palette::parse_palette_json;
+    use crate::viewer_core::palette::parse_palette_json;
 
     #[test]
     fn build_css_populates_m3_roles_for_light_dark_and_custom_wallpaper() {

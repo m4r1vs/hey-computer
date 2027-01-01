@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::copy;
 use gtk4::{gio, glib, prelude::*};
-use hey_computer::copy;
 
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;

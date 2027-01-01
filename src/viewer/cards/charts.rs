@@ -8,14 +8,14 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 
+use crate::widget::tree::{
+    Entry, Hours, Look, Per, Point, Sky, StopState, Tone, Track, TrackState,
+};
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
-use hey_computer::widget::tree::{
-    Entry, Hours, Look, Per, Point, Sky, StopState, Tone, Track, TrackState,
-};
 
 use super::{CardEnv, ChartPalette, Rgb, format_degrees, is_safe_url, nodes};
 

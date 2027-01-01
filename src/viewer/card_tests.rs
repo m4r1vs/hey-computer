@@ -4,15 +4,15 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use gtk4::cairo;
-use hey_computer::protocol::WidgetSpec;
-use hey_computer::viewer_core::loader::ViewerTurn;
-use hey_computer::widget::static_html::render_card_static_html;
-use hey_computer::widget::tree::{
+use crate::protocol::WidgetSpec;
+use crate::viewer_core::loader::ViewerTurn;
+use crate::widget::static_html::render_card_static_html;
+use crate::widget::tree::{
     Card, CardState, Icon, InputValue, Node, Portion, Scene, Sky, Stop, StopState, Tone, Track,
     TrackState,
 };
-use hey_computer::widget::{Ctx, count_texts, expand, initial_values};
+use crate::widget::{Ctx, count_texts, expand, initial_values};
+use gtk4::cairo;
 use serde_json::Value;
 
 use super::cards::charts::{draw_sky_icon, draw_track_rail};
@@ -467,23 +467,23 @@ fn url_sanitization_slider_snapping_degrees_and_tokens() {
 
     // Every widget Token maps cleanly to markdown_reformed::colors::look.
     for tok in [
-        hey_computer::widget::tree::Token::Fg,
-        hey_computer::widget::tree::Token::Comment,
-        hey_computer::widget::tree::Token::Kw,
-        hey_computer::widget::tree::Token::Decl,
-        hey_computer::widget::tree::Token::Num,
-        hey_computer::widget::tree::Token::Op,
-        hey_computer::widget::tree::Token::Type,
-        hey_computer::widget::tree::Token::Prim,
-        hey_computer::widget::tree::Token::Str,
-        hey_computer::widget::tree::Token::Fn,
-        hey_computer::widget::tree::Token::Const,
-        hey_computer::widget::tree::Token::Meta,
-        hey_computer::widget::tree::Token::Module,
-        hey_computer::widget::tree::Token::Del,
-        hey_computer::widget::tree::Token::Title,
-        hey_computer::widget::tree::Token::Strong,
-        hey_computer::widget::tree::Token::Em,
+        crate::widget::tree::Token::Fg,
+        crate::widget::tree::Token::Comment,
+        crate::widget::tree::Token::Kw,
+        crate::widget::tree::Token::Decl,
+        crate::widget::tree::Token::Num,
+        crate::widget::tree::Token::Op,
+        crate::widget::tree::Token::Type,
+        crate::widget::tree::Token::Prim,
+        crate::widget::tree::Token::Str,
+        crate::widget::tree::Token::Fn,
+        crate::widget::tree::Token::Const,
+        crate::widget::tree::Token::Meta,
+        crate::widget::tree::Token::Module,
+        crate::widget::tree::Token::Del,
+        crate::widget::tree::Token::Title,
+        crate::widget::tree::Token::Strong,
+        crate::widget::tree::Token::Em,
     ] {
         let look = markdown_reformed::colors::look(widget_token_to_reformed(tok));
         assert!(look.light.starts_with('#'));

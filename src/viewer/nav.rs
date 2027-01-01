@@ -10,9 +10,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::copy;
+use crate::protocol::QuestionKind;
 use gtk4::{gdk, glib, graphene, gsk, pango, prelude::*, subclass::prelude::*};
-use hey_computer::copy;
-use hey_computer::protocol::QuestionKind;
 
 use super::icons::{Sign, SignIcon};
 use super::loader::{FeedProblem, HistoryEntry, ViewerActiveThread, ViewerHistoryFeed};
@@ -1479,7 +1479,7 @@ impl ListPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hey_computer::protocol::PendingQuestion;
+    use crate::protocol::PendingQuestion;
 
     fn active(id: u64, status: &str, question: Option<QuestionKind>) -> ViewerActiveThread {
         ViewerActiveThread {

@@ -7,7 +7,7 @@
 //! syncs `$HOME/.theme/mode`, GTK `prefer-dark-theme`, and
 //! `$HOME/.theme/palette.json` live via GIO `FileMonitor` into dynamic M3
 //! Expressive GTK4 CSS ([`self::theme`]), streams live turns and card actions
-//! over `hey-computer.sock` or a remote [`hey_computer::transport::Transport`],
+//! over `hey-computer.sock` or a remote [`crate::transport::Transport`],
 //! streams on-demand TTS (`ReadAloud` + offline local fallback), and supports
 //! deterministic native GTK4 `--snapshot` rendering via `WidgetPaintable`.
 
@@ -42,24 +42,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
-use clap::{Parser, ValueEnum};
-use gtk4::{gdk, gio, glib, graphene, prelude::*};
-use hey_computer::config::Config;
-use hey_computer::copy;
-use hey_computer::ipc;
-use hey_computer::protocol::{
+use crate::config::Config;
+use crate::copy;
+use crate::ipc;
+use crate::protocol::{
     InboxMessage, InputSource, PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec,
 };
-use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
-use hey_computer::store;
-use hey_computer::viewer_core::{
+use crate::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
+use crate::store;
+use crate::viewer_core::{
     LiveCompletedTurnInput, build_available_profiles, build_live_completed_turn,
     format_window_title, generate_random_hex_token, query_history_feed_with_live_status_transport,
     resolve_assets_dir, resolve_live_prompt_visibility, safe_join_asset, thread_run_state_as_str,
 };
-use hey_computer::widget::static_html::render_card_static_html;
-use hey_computer::widget::tree::Values;
+use crate::widget::static_html::render_card_static_html;
+use crate::widget::tree::Values;
+use anyhow::Result;
+use clap::{Parser, ValueEnum};
+use gtk4::{gdk, gio, glib, graphene, prelude::*};
 use markdown_reformed::without_slots;
 
 use self::actions::{
@@ -307,7 +307,7 @@ struct AppState {
     config: Config,
     state_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
-    transport: Option<hey_computer::transport::Transport>,
+    transport: Option<crate::transport::Transport>,
     vault: Option<PathBuf>,
     assets_dir: PathBuf,
     active_thread: RefCell<ViewerThread>,
@@ -348,7 +348,7 @@ impl AppState {
             || self
                 .transport
                 .as_ref()
-                .is_some_and(hey_computer::transport::Transport::is_remote)
+                .is_some_and(crate::transport::Transport::is_remote)
     }
 
     /// Local `<state_dir>` eligible for direct `history.db` / local store reads
@@ -360,13 +360,13 @@ impl AppState {
             .flatten()
     }
 
-    fn effective_transport(&self) -> Option<hey_computer::transport::Transport> {
+    fn effective_transport(&self) -> Option<crate::transport::Transport> {
         self.transport.clone().or_else(|| {
             (!self.is_remote_mode())
                 .then(|| {
                     self.socket
                         .clone()
-                        .map(hey_computer::transport::Transport::LocalSocket)
+                        .map(crate::transport::Transport::LocalSocket)
                 })
                 .flatten()
         })
@@ -397,13 +397,13 @@ fn resolve_startup_with_transport(
     config: &Config,
     state_dir: Option<&Path>,
     socket: Option<&Path>,
-    transport: Option<&hey_computer::transport::Transport>,
+    transport: Option<&crate::transport::Transport>,
 ) -> Result<ResolvedStartup> {
-    let is_remote_mode = config.is_remote_mode()
-        || transport.is_some_and(hey_computer::transport::Transport::is_remote);
+    let is_remote_mode =
+        config.is_remote_mode() || transport.is_some_and(crate::transport::Transport::is_remote);
     let local_db_dir = (!is_remote_mode).then_some(state_dir).flatten();
     let fallback_socket_transport = (transport.is_none() && !is_remote_mode)
-        .then(|| socket.map(|p| hey_computer::transport::Transport::LocalSocket(p.to_path_buf())))
+        .then(|| socket.map(|p| crate::transport::Transport::LocalSocket(p.to_path_buf())))
         .flatten();
     let effective_transport = transport.or(fallback_socket_transport.as_ref());
 
@@ -920,7 +920,7 @@ pub fn run() -> Result<()> {
     let socket = ipc::socket_path(cli.socket.as_deref()).ok();
     let is_remote_mode = config.is_remote_mode();
     let transport =
-        match hey_computer::transport::Transport::resolve(&config, cli.socket.as_deref(), false) {
+        match crate::transport::Transport::resolve(&config, cli.socket.as_deref(), false) {
             Ok(t) => Some(t),
             Err(err) => {
                 if is_remote_mode {
@@ -2200,9 +2200,9 @@ impl ViewerController {
                 return;
             }
             if forward {
-                ui.find.next()
+                ui.find.next_match()
             } else {
-                ui.find.prev()
+                ui.find.prev_match()
             }
         };
         if stepped.is_some() {
@@ -4015,10 +4015,8 @@ impl ViewerController {
                     if let Some(st) = c.live_card_states.borrow().get(&key)
                         && !result.message.trim().is_empty()
                     {
-                        let is_err = !matches!(
-                            result.outcome,
-                            hey_computer::protocol::WidgetActionOutcome::Done
-                        );
+                        let is_err =
+                            !matches!(result.outcome, crate::protocol::WidgetActionOutcome::Done);
                         st.borrow_mut().note = Some((result.message.clone(), is_err));
                     }
                     c.apply_card_action_result(&result);
@@ -4044,7 +4042,7 @@ impl ViewerController {
         }
         if !result.message.trim().is_empty() {
             let kind = match result.outcome {
-                hey_computer::protocol::WidgetActionOutcome::Done => ToastKind::Ok,
+                crate::protocol::WidgetActionOutcome::Done => ToastKind::Ok,
                 _ => ToastKind::Warn,
             };
             self.toasts.show(&result.message, kind);
@@ -4479,17 +4477,15 @@ mod tests {
         AppState, Cli, DEFAULT_APP_ID, ForceTheme, build_available_profiles, gio, is_valid_app_id,
         safe_join_asset,
     };
-    use clap::Parser;
-    use hey_computer::config::{Config, History as HistoryConfig};
-    use hey_computer::protocol::{FailReason, WidgetSpec};
-    use hey_computer::store::{
-        FailureDeliver, Lane, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus,
-    };
-    use hey_computer::viewer_core::{
+    use crate::config::{Config, History as HistoryConfig};
+    use crate::protocol::{FailReason, WidgetSpec};
+    use crate::store::{FailureDeliver, Lane, NewSchedule, NewTurn, Store, TurnOrigin, TurnStatus};
+    use crate::viewer_core::{
         LiveCompletedTurnInput, build_live_completed_turn, build_profile_thinking_labels,
         escape_json_for_inline_script, parse_hc_local_image_uri, resolve_live_prompt_visibility,
         resolve_local_image_path,
     };
+    use clap::Parser;
     use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, HashSet};
@@ -4749,10 +4745,10 @@ mod tests {
         let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Review MR", None)
             .expect("save task to vault");
         assert!(out.saved);
-        assert!(out.path.ends_with(&format!(
-            "Journal/{}.md",
-            hey_computer::store::local_today_ymd()
-        )));
+        assert!(
+            out.path
+                .ends_with(&format!("Journal/{}.md", crate::store::local_today_ymd()))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4957,7 +4953,7 @@ mod tests {
     async fn loads_threads_schedules_and_recall_from_store_v4() {
         let dir = temp_test_dir("store");
         let (store, _) = Store::open(&dir, &HistoryConfig::default()).expect("open store");
-        let sched = hey_computer::store::create_schedule(
+        let sched = crate::store::create_schedule(
             &dir,
             &NewSchedule {
                 name: "morning-digest".to_string(),
@@ -5187,8 +5183,8 @@ mod tests {
             viewer_resume_state_path,
         };
         use super::resolve_startup;
-        use hey_computer::config::History;
-        use hey_computer::store::{Lane, NewTurn, Store, TurnOrigin, TurnStatus};
+        use crate::config::History;
+        use crate::store::{Lane, NewTurn, Store, TurnOrigin, TurnStatus};
 
         let dir = temp_test_dir("resume");
         let (store, _) = Store::open(&dir, &History::default()).expect("open store");
@@ -5404,7 +5400,7 @@ mod tests {
 
     #[test]
     fn builds_viewer_profile_metadata() {
-        use hey_computer::config::Profile;
+        use crate::config::Profile;
 
         let mut cfg = Config::default();
         cfg.profiles
@@ -5902,7 +5898,7 @@ journal: Journal
         let dir = temp_test_dir("vault-sections");
         let journal_dir = dir.join("Journal");
         std::fs::create_dir_all(&journal_dir).unwrap();
-        let note_path = journal_dir.join(format!("{}.md", hey_computer::store::local_today_ymd()));
+        let note_path = journal_dir.join(format!("{}.md", crate::store::local_today_ymd()));
         std::fs::write(&note_path, six_section_empty_personal).unwrap();
 
         let out = save_to_vault(Some(&dir), "prepend_task", "Journal", "Order tea", None)
@@ -5931,10 +5927,8 @@ journal: Journal
     #[test]
     fn overlay_live_active_thread_statuses_applies_waiting_coding_and_preserves_queued() {
         use super::loader::ViewerActiveThread;
-        use hey_computer::protocol::{
-            ActiveThreadSummary, PendingQuestion, QuestionKind, ThreadRunState,
-        };
-        use hey_computer::viewer_core::overlay_live_active_thread_statuses;
+        use crate::protocol::{ActiveThreadSummary, PendingQuestion, QuestionKind, ThreadRunState};
+        use crate::viewer_core::overlay_live_active_thread_statuses;
 
         let make_entry = |turn_id: u64, conversation_id: u64, status: &str| ViewerActiveThread {
             id: format!("turn-{turn_id}"),
@@ -6012,13 +6006,13 @@ journal: Journal
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        use hey_computer::config::History as HistoryConfig;
-        use hey_computer::protocol::{AgentState, Reply, Request, Status};
-        use hey_computer::store::{
+        use crate::config::History as HistoryConfig;
+        use crate::protocol::{AgentState, Reply, Request, Status};
+        use crate::store::{
             FailureDeliver, HistoryItem, Lane, NewSchedule, NewTurn, ScheduleRecord, Store,
             TurnOrigin, TurnRecord, TurnStatus,
         };
-        use hey_computer::transport::Transport;
+        use crate::transport::Transport;
 
         let root = std::env::temp_dir().join(format!(
             "hc-viewer-remote-regression-{}-{}",
@@ -6029,7 +6023,7 @@ journal: Journal
         let stale_state = root.join("stale-state");
         std::fs::create_dir_all(&stale_state).unwrap();
 
-        let now_ms = hey_computer::store::unix_timestamp_ms();
+        let now_ms = crate::store::unix_timestamp_ms();
         {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -6076,7 +6070,7 @@ journal: Journal
                 );
                 st.flush().await;
             });
-            hey_computer::store::create_schedule(
+            crate::store::create_schedule(
                 &stale_state,
                 &NewSchedule {
                     name: "local-stale-schedule".to_string(),

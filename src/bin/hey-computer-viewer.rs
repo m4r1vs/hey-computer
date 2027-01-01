@@ -1,8 +1,5 @@
-//! Native GTK4 desktop app (`hey-computer-viewer`).
-
-#[path = "../viewer/mod.rs"]
-mod viewer;
+//! Hey Computer for Linux. All of it is in [`hey_computer::viewer`].
 
 fn main() -> anyhow::Result<()> {
-    viewer::run()
+    hey_computer::viewer::run()
 }

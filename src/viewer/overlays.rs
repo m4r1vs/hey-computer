@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::copy;
+use crate::render::{ExportFormat, ExportScope};
 use gtk4::{glib, pango, prelude::*};
-use hey_computer::copy;
-use hey_computer::render::{ExportFormat, ExportScope};
 
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;

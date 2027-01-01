@@ -4,13 +4,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gtk4::glib;
-use gtk4::pango;
-use gtk4::prelude::*;
-use hey_computer::widget::tree::{
+use crate::widget::tree::{
     Action, Answer, Aspect, DiffLine, DiffOp, InputValue, Node, Page, PeopleGroup, Portion, Run,
     TextRole, Tone,
 };
+use gtk4::glib;
+use gtk4::pango;
+use gtk4::prelude::*;
 use markdown_reformed::colors as code_colors;
 use markdown_reformed::highlight::highlight_lines;
 
@@ -452,7 +452,7 @@ struct ItemSpec<'a> {
     title: &'a str,
     subtitle: Option<&'a str>,
     meta: Option<&'a str>,
-    icon: Option<hey_computer::widget::tree::Icon>,
+    icon: Option<crate::widget::tree::Icon>,
     tone: Tone,
     url: Option<&'a str>,
     name: Option<&'a str>,
@@ -695,7 +695,7 @@ fn build_text(text: &str, role: TextRole, tone: Tone) -> gtk4::Widget {
 pub(crate) fn build_badge(
     text: &str,
     tone: Tone,
-    icon: Option<hey_computer::widget::tree::Icon>,
+    icon: Option<crate::widget::tree::Icon>,
 ) -> gtk4::Widget {
     let pill = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
@@ -1046,7 +1046,7 @@ fn build_button(
     name: &str,
     label: &str,
     tone: Tone,
-    icon: Option<hey_computer::widget::tree::Icon>,
+    icon: Option<crate::widget::tree::Icon>,
     action: Option<&Action>,
 ) -> gtk4::Widget {
     let btn = gtk4::Button::builder()
@@ -1433,7 +1433,7 @@ fn build_field(
     row.append(&entry);
 
     if let Some(act) = action.cloned() {
-        let submit = gtk4::Button::with_label(&hey_computer::copy::shared().card.send);
+        let submit = gtk4::Button::with_label(&crate::copy::shared().card.send);
         submit.add_css_class("hc-pill-btn");
         submit.add_css_class("hc-primary-filled");
         submit.set_sensitive(enabled);

@@ -12,14 +12,12 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::protocol::WidgetSpec;
+use crate::viewer_core::palette::load_wallpaper_palette;
+use crate::widget::tree::{Action, Card, CardState, Cover, Icon, Node, Scene, Token, Tone, Values};
 use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
-use hey_computer::protocol::WidgetSpec;
-use hey_computer::viewer_core::palette::load_wallpaper_palette;
-use hey_computer::widget::tree::{
-    Action, Card, CardState, Cover, Icon, Node, Scene, Token, Tone, Values,
-};
 
 use super::state::CardRuntimeState;
 use super::theme::{DesktopTheme, app_roles};

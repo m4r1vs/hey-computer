@@ -11,8 +11,8 @@
 //! private directory, `mcp` its MCP configuration and the internal stdio MCP
 //! servers, `context` opt-in ambient time/desktop headers, `store` persistent
 //! SQLite state (`history.db`), `present` TTS and opening Hey Computer,
-//! `viewer_core` the toolkit-agnostic app logic shared by the Linux GTK app
-//! and `viewer_bridge` (the macOS app's stdio sidecar), `render` answer
+//! `viewer` the Linux app (feature `viewer`), `viewer_core` what it shares with
+//! `viewer_bridge` (the macOS app's stdio sidecar) and needs no toolkit, `render` answer
 //! exports (Markdown itself is read by `markdown-reformed`, which the
 //! Android app shares), `policy` the deny list and lane policies,
 //! `routing` per-turn profile routing, `protocol` and `ipc` the socket
@@ -80,6 +80,8 @@ pub mod scheduler;
 pub mod server;
 pub mod store;
 pub mod transport;
+#[cfg(feature = "viewer")]
+pub mod viewer;
 pub mod viewer_bridge;
 pub mod viewer_core;
 pub mod widget;

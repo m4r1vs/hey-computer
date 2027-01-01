@@ -10,8 +10,8 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::TAU;
 use std::time::Duration;
 
+use crate::copy;
 use gtk4::{glib, gsk, prelude::*, subclass::prelude::*};
-use hey_computer::copy;
 
 use super::motion::{self, Spring};
 

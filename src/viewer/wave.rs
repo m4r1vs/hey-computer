@@ -1,4 +1,4 @@
-//! The bar of a composer as a widget: [`hey_computer::look::bar`] with its wave
+//! The bar of a composer as a widget: [`crate::look::bar`] with its wave
 //! and the face that sits behind its edge.
 //!
 //! It is the lowest layer of a `gtk4::Overlay`, and the text and the buttons lie
@@ -11,10 +11,10 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 
+use crate::look::Pace;
+use crate::look::bar::{Bar, Carried, Phase, Shape, State, Tones};
+use crate::look::face::Look;
 use gtk4::{glib, graphene, prelude::*, subclass::prelude::*};
-use hey_computer::look::Pace;
-use hey_computer::look::bar::{Bar, Carried, Phase, Shape, State, Tones};
-use hey_computer::look::face::Look;
 
 use super::face::{Pointer, follow, on_reduced, reduced};
 use super::paint;

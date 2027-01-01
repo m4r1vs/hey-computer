@@ -7,8 +7,8 @@
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
+use crate::look::Pace;
 use gtk4::{glib, prelude::*};
-use hey_computer::look::Pace;
 
 /// So much longer than planned a pause may have been. What was asleep for an
 /// hour does not go through that hour again.

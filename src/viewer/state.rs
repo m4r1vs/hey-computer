@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use hey_computer::protocol::WidgetSpec;
-use hey_computer::widget::tree::{Card, CardState, InputValue, Node, Portion, Values};
+use crate::protocol::WidgetSpec;
+use crate::widget::tree::{Card, CardState, InputValue, Node, Portion, Values};
 
 use super::loader::{ViewerHistoryFeed, ViewerThread};
 
@@ -111,7 +111,7 @@ impl FindState {
         }
     }
 
-    pub fn next(&mut self) -> Option<usize> {
+    pub fn next_match(&mut self) -> Option<usize> {
         if self.total == 0 {
             return None;
         }
@@ -119,7 +119,7 @@ impl FindState {
         Some(self.active_index)
     }
 
-    pub fn prev(&mut self) -> Option<usize> {
+    pub fn prev_match(&mut self) -> Option<usize> {
         if self.total == 0 {
             return None;
         }
@@ -323,7 +323,7 @@ impl CardRuntimeState {
             };
             if matches!(
                 node.action(),
-                Some(hey_computer::widget::tree::Action::Host { .. })
+                Some(crate::widget::tree::Action::Host { .. })
             ) {
                 return;
             }
@@ -535,7 +535,7 @@ impl ViewerUiState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hey_computer::widget::tree::{Action, Tone};
+    use crate::widget::tree::{Action, Tone};
 
     #[test]
     fn escape_takes_one_layer_after_the_other() {

@@ -9,11 +9,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use gtk4::{glib, pango, prelude::*, subclass::prelude::*};
-use hey_computer::protocol::{
+use crate::protocol::{
     InboxMessage, PendingQuestion, QuestionKind, StatusNote, StatusNoteKind, WidgetSpec,
 };
-use hey_computer::{copy, store};
+use crate::{copy, store};
+use gtk4::{glib, pango, prelude::*, subclass::prelude::*};
 use markdown_reformed_gtk4::{FindMatch, RenderSession};
 
 use super::cards::CardCallbacks;

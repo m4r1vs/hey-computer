@@ -12,12 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::copy;
+use crate::protocol::WidgetSpec;
+use crate::viewer_core::resolve_local_image_path;
+use crate::widget::tree::{Card, CardState};
+use crate::widget::{Ctx, expand};
 use gtk4::{gdk, glib, pango, prelude::*};
-use hey_computer::copy;
-use hey_computer::protocol::WidgetSpec;
-use hey_computer::viewer_core::resolve_local_image_path;
-use hey_computer::widget::tree::{Card, CardState};
-use hey_computer::widget::{Ctx, expand};
 use markdown_reformed::{Block, ParseOptions, claim_slots, parse_with, without_unfinished_slot};
 use markdown_reformed_gtk4::{RenderHooks, RenderOptions, RenderSession, render_block_slice};
 

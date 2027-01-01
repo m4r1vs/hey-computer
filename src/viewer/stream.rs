@@ -1,4 +1,4 @@
-//! GTK4/GLib main-loop adapter over [`hey_computer::viewer_core::stream`].
+//! GTK4/GLib main-loop adapter over [`crate::viewer_core::stream`].
 //!
 //! Coalesces live streaming Markdown chunks onto the GLib main loop via
 //! `glib::idle_add_once` and marshals one-shot daemon RPC completions back onto
@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::config::Speak as SpeakConfig;
+use crate::transport::Transport;
 use anyhow::Result;
 use gtk4::glib;
-use hey_computer::config::Speak as SpeakConfig;
-use hey_computer::transport::Transport;
 
-pub use hey_computer::viewer_core::stream::*;
+pub use crate::viewer_core::stream::*;
 
 struct PendingChunk {
     id: u64,

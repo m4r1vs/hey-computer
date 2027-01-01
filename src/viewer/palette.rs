@@ -1,4 +1,4 @@
 //! Re-exports of dynamic palette and dark-mode helpers from
-//! [`hey_computer::viewer_core::palette`].
+//! [`crate::viewer_core::palette`].
 
-pub use hey_computer::viewer_core::palette::*;
+pub use crate::viewer_core::palette::*;
