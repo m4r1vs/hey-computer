@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::copy;
@@ -105,7 +105,7 @@ use self::stream::{
 use self::theme::{DesktopTheme, app_roles, build_css, role, switcher_colors};
 use self::views::{
     ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult,
-    live_turn_to_viewer_turn, render_thread_view,
+    live_turn_to_viewer_turn, render_live_turn, render_thread_view,
 };
 
 /// No `-` outside the last element: see [`is_valid_app_id`].
@@ -116,6 +116,12 @@ const MAX_REMOTE_CARD_PICTURE_BYTES: usize = 15 * 1024 * 1024;
 
 /// So much the face and its jumps are above the composer.
 const FACE_ROOM: f64 = 80.0;
+
+/// The least time between two parts of a running answer.
+const GROW_PAUSE: Duration = Duration::from_millis(30);
+
+/// So many times what it took, the window does other things after that.
+const GROW_REST: u32 = 8;
 
 /// As many conversations as one call gives.
 const FEED_LIMIT: usize = 50;
@@ -1092,6 +1098,9 @@ struct ViewerController {
     suppress_scroll_follow_check: Cell<bool>,
     /// The next change of the height is one to follow.
     goes_to_end: Cell<bool>,
+    /// More text of the running answer is about to be shown, this long after it came.
+    grows: Cell<bool>,
+    grow_pause: Cell<Duration>,
     card_pictures: Arc<CardPictures>,
     remarkable_available: bool,
     /// The turn that was last reported as seen, and whether it was still running.
@@ -1354,6 +1363,8 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         scroll_save_debounce: RefCell::new(None),
         suppress_scroll_follow_check: Cell::new(false),
         goes_to_end: Cell::new(false),
+        grows: Cell::new(false),
+        grow_pause: Cell::new(GROW_PAUSE),
         card_pictures: Arc::new(CardPictures::default()),
         remarkable_available,
         seen: Cell::new(None),
@@ -1910,34 +1921,53 @@ impl ViewerController {
         }
     }
 
-    fn render_current_view(self: &Rc<Self>) {
-        self.drop_label_focus();
-        self.remarkable_buttons.borrow_mut().clear();
-        let callbacks = self.build_view_callbacks();
-        let pal_guard = self.current_palette.borrow();
-        let live_guard = self.live_turn.borrow();
-        let ui_guard = self.ui.borrow();
-
-        let env = ViewRenderEnv {
-            ui: &ui_guard,
-            live_turn: live_guard.as_ref(),
+    fn with_render_env<T>(self: &Rc<Self>, render: impl FnOnce(&ViewRenderEnv<'_>) -> T) -> T {
+        render(&ViewRenderEnv {
+            ui: &self.ui.borrow(),
+            live_turn: self.live_turn.borrow().as_ref(),
             can_nudge: !self.phase().asked,
-            palette: pal_guard.as_ref(),
+            palette: self.current_palette.borrow().as_ref(),
             assets_dir: &self.state.assets_dir,
             vault_dir: self.state.vault.as_deref(),
             remarkable_available: self.remarkable_available,
             remarkable_buttons: Rc::clone(&self.remarkable_buttons),
             card_states: Rc::clone(&self.live_card_states),
-            callbacks: &callbacks,
-        };
+            callbacks: &self.build_view_callbacks(),
+        })
+    }
 
-        let rendered = render_thread_view(&self.column_box, &env);
+    /// The running answer has more text. Text comes faster than it can be laid out
+    /// in a long answer, so each time waits in proportion to what the last one
+    /// took, and most of the time is left for the keys and the wheel.
+    fn grow_live_turn(self: &Rc<Self>) {
+        if self.grows.replace(true) {
+            return;
+        }
+        let c = Rc::clone(self);
+        glib::timeout_add_local_once(self.grow_pause.get(), move || {
+            c.grows.set(false);
+            if c.live_turn.borrow().is_none() {
+                return;
+            }
+            let began = Instant::now();
+            c.drop_label_focus();
+            let grown = c.with_render_env(|env| {
+                render_live_turn(&c.column_box, env, &mut c.last_render.borrow_mut())
+            });
+            if !grown {
+                c.render_current_view();
+            }
+            c.scroll_to_bottom_if_following();
+            let pause = began.elapsed() * GROW_REST;
+            c.grow_pause.set(pause.clamp(GROW_PAUSE, 10 * GROW_PAUSE));
+        });
+    }
 
+    fn render_current_view(self: &Rc<Self>) {
+        self.drop_label_focus();
+        self.remarkable_buttons.borrow_mut().clear();
+        let rendered = self.with_render_env(|env| render_thread_view(&self.column_box, env));
         let total_matches = rendered.find_matches.len();
-        drop(ui_guard);
-        drop(live_guard);
-        drop(pal_guard);
-
         *self.last_render.borrow_mut() = rendered;
 
         {
@@ -3871,8 +3901,7 @@ impl ViewerController {
                     }
                     lt.markdown.push_str(&delta);
                 }
-                self.render_current_view();
-                self.scroll_to_bottom_if_following();
+                self.grow_live_turn();
             }
             StreamUiEvent::Widget { id, widgets, .. } => {
                 if let Some(ref mut lt) = *self.live_turn.borrow_mut() {

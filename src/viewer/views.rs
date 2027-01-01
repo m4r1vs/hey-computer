@@ -356,6 +356,45 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
     result
 }
 
+/// Puts more text into the running turn, and leaves all others alone. False if the
+/// view has to be rendered as a whole.
+pub fn render_live_turn(
+    container: &gtk4::Box,
+    env: &ViewRenderEnv<'_>,
+    result: &mut ViewRenderResult,
+) -> bool {
+    let Some(live) = env.live_turn else {
+        return false;
+    };
+    // The matches are counted through the whole conversation
+    if env.ui.find.active_query().is_some() {
+        return false;
+    }
+    let shown = result
+        .turn_widgets
+        .iter_mut()
+        .find(|(id, _)| *id == live.turn_id);
+    let Some((_, before)) = shown.filter(|(id, _)| id.is_some()) else {
+        return false;
+    };
+    let mut turns = env.ui.thread.turns.iter();
+    let stored = turns.find(|turn| turn.turn_id == live.turn_id);
+    let turn = live_turn_to_viewer_turn(live, stored, env.ui.drop_cap_enabled);
+    let is_first = before.prev_sibling().is_none();
+    let drop_cap = is_first && (turn.is_morning_brief || env.ui.drop_cap_enabled);
+    // Nothing comes after it that could replace its cards
+    let superseded = HashSet::new();
+    let (card, session) = render_turn_card(&turn, true, Some(live), drop_cap, &superseded, 0, env);
+    container.insert_child_after(&card, Some(before));
+    container.remove(before);
+    *before = card.upcast();
+    result
+        .selectable_labels
+        .retain(|label| label.is_ancestor(container));
+    result.absorb_session(session);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_turn_card(
     turn: &ViewerTurn,
