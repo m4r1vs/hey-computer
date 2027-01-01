@@ -37,7 +37,6 @@ public struct WindowView: View {
     @State private var keyMonitor = ViewerKeyMonitor()
     @State private var composerHeight = ComposerHeight(whole: 112)
     @State private var lastGKeyTime: Date?
-    @State private var waveMotion: WaveMotion?
 
     /// The title and the buttons beside it. What is read begins below, and is gone before it gets there.
     private static let barInset: CGFloat = 8, barHeight: CGFloat = 36, topInset: CGFloat = 88
@@ -54,7 +53,7 @@ public struct WindowView: View {
 
     /// A document has none, and neither has the list: a conversation begins in the prompt.
     private var hasComposer: Bool { appState.hasThread && !appState.showsList }
-    private var bottomInset: CGFloat { hasComposer ? max(120, composerHeight.whole + 34) : 48 }
+    private var bottomInset: CGFloat { hasComposer ? composerHeight.whole + Self.composerBottom + WaveBar.room + 8 : 48 }
 
     private var exportDocumentTitle: String {
         [appState.standaloneMarkdown?.title, appState.activeThread?.title].compactMap(\.self).first { !$0.isEmpty }
@@ -100,10 +99,6 @@ public struct WindowView: View {
         }
         .onDisappear {
             keyMonitor.stop()
-        }
-        .task(id: appState.bootFlags.assetsDir) {
-            waveMotion = AssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
-                .flatMap { try? WaveMotion(turnLook: $0) }
         }
         .onChange(of: colorScheme) { _, nextScheme in
             appState.themeManager.syncSystemColorScheme(nextScheme)
@@ -153,20 +148,16 @@ public struct WindowView: View {
     }
 
     private var composer: some View {
-        FloatingComposerView(appState: appState) { measured in
+        WindowComposer(appState: appState) { measured in
             guard abs(composerHeight.whole - measured.whole) > 1 || composerHeight.changes != measured.changes
             else { return }
             composerHeight = measured
         }
-        .background {
-            if let waveMotion {
-                GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount).padding(1)
-            }
-        }
         .padding(.horizontal, 20)
         .padding(.bottom, Self.composerBottom)
         .frame(maxHeight: .infinity, alignment: .bottom)
-        .transition(.opacity)
+        // Together with the face, which never fades.
+        .transition(isStill ? .opacity : .offset(y: composerHeight.whole + Self.composerBottom + WaveBar.room))
     }
 
     // MARK: - Title & Switcher
@@ -813,5 +804,17 @@ public struct WindowView: View {
         case .success: return AnyShapeStyle(Color.success)
         case .error: return AnyShapeStyle(Color.failure)
         }
+    }
+}
+
+/// The composer with its face, which is another one each time that it comes.
+private struct WindowComposer: View {
+    let appState: AppState
+    let onHeightChanged: (ComposerHeight) -> Void
+    @State private var stage = ComposerStage()
+
+    var body: some View {
+        FloatingComposerView(appState: appState, stage: stage, onHeightChanged: onHeightChanged)
+            .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: true).padding(.top, -WaveBar.room) }
     }
 }

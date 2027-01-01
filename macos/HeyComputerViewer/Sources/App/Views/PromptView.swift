@@ -8,6 +8,8 @@ import ViewerShared
 struct PromptView: View {
     /// Room for the shadows.
     static let margin: CGFloat = 40
+    /// Above the answer, from where the face jumps.
+    static let roof: CGFloat = 86
     private static let gap = ConversationView.composerGap
     /// Of the composer. See `SheetStack.inset` for the answer above it.
     static let width: CGFloat = 755
@@ -19,7 +21,7 @@ struct PromptView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var waveMotion: WaveMotion?
+    @State private var stage = ComposerStage()
     @State private var isPointedAt = false
     @State private var composerHeight = ComposerHeight(whole: 80)
 
@@ -29,22 +31,16 @@ struct PromptView: View {
 
     var body: some View {
         GeometryReader { space in
-            let limit = space.size.height - 2 * Self.margin - Self.gap - composerHeight.whole
+            let limit = space.size.height - Self.roof - Self.margin - Self.gap - composerHeight.whole
             let page = min(appState.pageHeight, limit)
             let rest = showsAnswer ? page + Self.gap : 0
             // By changes on a card it grows only down where there is room, or the next row to tick would go
             // away under the mouse.
-            let lowest = max(Self.margin, space.size.height - Self.margin - composerHeight.whole - rest)
+            let lowest = max(Self.roof, space.size.height - Self.margin - composerHeight.whole - rest)
             let top = min(lowest, Self.top(of: composerHeight.plain + rest, in: space.size.height))
             VStack(spacing: Self.gap) {
                 // The answer takes the place of the composer and pushes it down.
-                FloatingComposerView(appState: appState) { composerHeight = $0 }
-                    .background {
-                        if let waveMotion {
-                            GlassWave(motion: waveMotion, isWorking: appState.isWorking, stepCount: appState.stepCount)
-                                .padding(1)
-                        }
-                    }
+                FloatingComposerView(appState: appState, stage: stage, isShown: presentation.isOpen) { composerHeight = $0 }
                     .background(paper)
                     // What changes inside moves along with it.
                     .geometryGroup()
@@ -56,6 +52,9 @@ struct PromptView: View {
                             .allowsHitTesting(showsAnswer)
                             .accessibilityHidden(!showsAnswer)
                     }
+                    // Behind the answer as well, over whose edge it looks.
+                    .background { ComposerFace(stage, accent: appState.themeManager.accent, isOnPaper: false).padding(.top, -WaveBar.room) }
+                    .onChange(of: showsAnswer ? page + Self.gap : nil, initial: true) { stage.pageHeight = $1 }
                     .padding(.top, top)
                     .animation(reduceMotion ? nil : .spring(duration: 0.45, bounce: 0.12), value: showsAnswer)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: page)
@@ -71,10 +70,7 @@ struct PromptView: View {
         }
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(.smooth(duration: PromptPresentation.fade), value: presentation.isOpen)
-        .task {
-            waveMotion = AssetResolver.turnLook(bootAssetsDir: appState.bootFlags.assetsDir)
-                .flatMap { try? WaveMotion(turnLook: $0) }
-        }
+        .onAppear { appState.conversation.view.onAnswerTop = { [stage] in stage.sheetTop = $0 } }
         .onChange(of: colorScheme) { _, scheme in
             appState.themeManager.syncSystemColorScheme(scheme)
         }
@@ -86,7 +82,7 @@ struct PromptView: View {
     /// and grows up as well as down.
     static func top(of height: CGFloat, in space: CGFloat) -> CGFloat {
         let picker: CGFloat = 420
-        return max(margin, min((space - picker) * 0.35, (space - height) / 2))
+        return max(roof, min((space - picker) * 0.35, (space - height) / 2))
     }
 
     /// Always there, because a page takes longer to load than an answer may take to begin.

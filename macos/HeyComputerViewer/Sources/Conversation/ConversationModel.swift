@@ -101,6 +101,12 @@ public final class ConversationModel {
         return nil
     }
 
+    /// Whether the last turn has ended without doing what it was asked to.
+    public var hasStopped: Bool {
+        for case .turn(let turn) in state.items.reversed() { return ["cancelled", "failed"].contains(turn.turn.status) }
+        return false
+    }
+
     /// Its number, if it has one.
     public var lastTurn: UInt64? {
         for case .turn(let turn) in state.items.reversed() { return turn.turn.turnId }

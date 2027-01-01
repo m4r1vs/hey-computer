@@ -510,7 +510,7 @@
 
           cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
-          for asset in viewer.css markdown.css markdown.js turn.json face.json code.json; do
+          for asset in viewer.css markdown.css markdown.js code.json; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
           for sound in assets/sounds/*.wav; do

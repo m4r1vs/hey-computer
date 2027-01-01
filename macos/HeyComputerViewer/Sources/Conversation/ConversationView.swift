@@ -136,6 +136,9 @@ public final class ConversationView: NSView {
     /// How high all of it is, with the insets.
     public var onContentHeight: ((CGFloat) -> Void)?
     public private(set) var contentHeight: CGFloat = 0
+    /// How far below the upper edge the sheet of the newest answer or question begins, if there is one. The reader
+    /// may have scrolled it past that edge.
+    public var onAnswerTop: ((CGFloat?) -> Void)?
     /// What answers and questions lie on, if there is no page below them. To be set before there is
     /// content: a card is wider with it, and has no glass of its own.
     public var sheet: ((SheetSurface) -> AnyView)? {
@@ -586,6 +589,7 @@ public final class ConversationView: NSView {
         }
         let visible = visible
         guard !visible.isEmpty else { return }
+        onAnswerTop?(sheets[(sheets.lastIndex(where: \.isPrompt).map { $0 + 1 } ?? 0)...].first.map { $0.top - visible.minY })
         for index in slots.indices where slots[index].block.kind == .prompt {
             if let view = slots[index].view { place(view, at: index) }
         }

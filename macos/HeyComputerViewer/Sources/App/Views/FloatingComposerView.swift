@@ -3,6 +3,7 @@ import Darwin
 import SwiftUI
 import ViewerCards
 import ViewerConversation
+import ViewerLook
 import UniformTypeIdentifiers
 import ViewerShared
 
@@ -66,6 +67,8 @@ private final class ComposerNSTextView: NSTextView {
     var onNudge: (() -> Void)?
     var onAttachItems: (([ComposerAttachment]) -> Void)?
     var onHeightChange: ((CGFloat) -> Void)?
+    /// In the coordinates of the window.
+    var onCaret: ((CGPoint) -> Void)?
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -163,6 +166,13 @@ private final class ComposerNSTextView: NSTextView {
         return width > textContainer.size.width - 2 * textContainer.lineFragmentPadding
     }
 
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        guard let window, let onCaret else { return }
+        let caret = window.convertFromScreen(firstRect(forCharacterRange: selectedRange(), actualRange: nil))
+        onCaret(CGPoint(x: caret.minX, y: caret.midY))
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         let widthChanges = newSize.width != frame.width
         super.setFrameSize(newSize)
@@ -191,6 +201,7 @@ private struct ComposerTextView: NSViewRepresentable {
     let onSend: () -> Void
     let onNudge: () -> Void
     let onAttachItems: ([ComposerAttachment]) -> Void
+    let onCaret: (CGPoint) -> Void
 
     private static let minHeight: CGFloat = 26
     private static let maxHeight: CGFloat = 160
@@ -243,6 +254,7 @@ private struct ComposerTextView: NSViewRepresentable {
         textView.onSend = onSend
         textView.onNudge = onNudge
         textView.onAttachItems = onAttachItems
+        textView.onCaret = onCaret
         textView.textColor = .labelColor
         // SwiftUI gives these to its own fields.
         textView.insertionPointColor = NSColor(accent)
@@ -347,23 +359,37 @@ private struct AsDrawn: ButtonStyle {
 
 // MARK: - FloatingComposerView
 
-public struct FloatingComposerView: View {
+/// What the face and the wave know of the conversation.
+struct ComposerMoment: Equatable {
+    var page = 0
+    var isShown = true, isHeard = false, isAsked = false, isWorking = false, hasText = false
+
+    func state(_ ended: WaveBar.State) -> WaveBar.State {
+        !isShown ? .away : isHeard ? .listening : isAsked ? .question : isWorking ? .thinking : hasText ? .typing : ended
+    }
+
+    /// How the last turn ended, until something else is done. What was over before the page came is no news.
+    func ended(_ ended: WaveBar.State, after old: Self, hasStopped: Bool) -> WaveBar.State {
+        if page != old.page || isWorking || hasText || !isShown { return .rest }
+        return old.isWorking && !isAsked ? hasStopped ? .stopped : .answer : ended
+    }
+}
+
+struct FloatingComposerView: View {
     @Bindable var appState: AppState
+    /// Of the face that sits on it, which the owner puts behind everything else.
+    let stage: ComposerStage
+    /// Else it is there, but nobody sees it.
+    var isShown = true
     let onHeightChanged: (ComposerHeight) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var editorHeight: CGFloat = 28
     @State private var isDropTargeted: Bool = false
+    /// What is left of a turn that has ended here.
+    @State private var ended = WaveBar.State.rest
 
     private static let spacing: CGFloat = 8
-
-    init(
-        appState: AppState,
-        onHeightChanged: @escaping (ComposerHeight) -> Void
-    ) {
-        self.appState = appState
-        self.onHeightChanged = onHeightChanged
-    }
 
     private var isDark: Bool {
         colorScheme == .dark
@@ -402,7 +428,14 @@ public struct FloatingComposerView: View {
         return appState.askContext?.placeholder ?? appState.copy.ask.placeholder
     }
 
-    public var body: some View {
+    private var moment: ComposerMoment {
+        ComposerMoment(
+            page: appState.page.number, isShown: isShown, isHeard: isDictating, isAsked: appState.isAwaitingAnswer,
+            isWorking: appState.isWorking, hasText: !appState.composerText.isEmpty
+        )
+    }
+
+    var body: some View {
         GlassEffectContainer(spacing: 12) {
             VStack(alignment: .leading, spacing: Self.spacing) {
                 // Optional hint banner (e.g. from Day Plan widget "Iterate in Chat")
@@ -469,7 +502,8 @@ public struct FloatingComposerView: View {
                         onNudge: { Task { await appState.submit(nudge: appState.isStreaming) } },
                         onAttachItems: { newItems in
                             appendAttachments(newItems)
-                        }
+                        },
+                        onCaret: { stage.look(atCaret: $0) }
                     )
                     .frame(height: editorHeight)
                 }
@@ -526,6 +560,14 @@ public struct FloatingComposerView: View {
                 Color.clear.onChange(of: height, initial: true) { onHeightChanged(height) }
             }
         }
+        .background { ComposerWave(stage).padding(1) }
+        .givesWay(to: stage)
+        .onChange(of: moment, initial: true) { old, now in
+            ended = now.ended(ended, after: old, hasStopped: appState.conversation.hasStopped)
+            stage.show(now.state(ended))
+        }
+        .onChange(of: appState.stepCount) { stage.step() }
+        .onAppear { stage.level = { appState.voice?.dictation?.words.level ?? 0 } }
     }
 
     // MARK: - Subviews
