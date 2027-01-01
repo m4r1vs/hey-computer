@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -114,6 +114,9 @@ const FEED_LIMIT: usize = 50;
 /// How often a list in sight is read again. Nothing tells an app that an answer
 /// was seen or a question asked somewhere else.
 const FEED_POLL: Duration = Duration::from_secs(3);
+
+/// Between two tries to follow an answer that cannot be followed.
+const ATTACH_PAUSE: Duration = Duration::from_secs(3);
 
 /// Every so many of those while no list is in sight, for the count in the pill.
 const QUIET_POLLS: u32 = 4;
@@ -331,6 +334,8 @@ struct AppState {
     persist_in_flight: Cell<bool>,
     history_search_gen: Cell<u64>,
     thread_load_gen: Cell<u64>,
+    /// When a running answer could last not be followed.
+    attach_failed_at: Cell<Option<Instant>>,
     /// Starts with all conversations.
     initial_list: bool,
     initial_scroll_y: f64,
@@ -1040,6 +1045,7 @@ pub fn run() -> Result<()> {
         persist_in_flight: Cell::new(false),
         history_search_gen: Cell::new(0),
         thread_load_gen: Cell::new(0),
+        attach_failed_at: Cell::new(None),
         initial_list: startup.list,
         initial_scroll_y,
         initial_feed: RefCell::new(initial_feed),
@@ -3931,13 +3937,17 @@ impl ViewerController {
                 self.state.active_thread.borrow_mut().active_conversation_id = None;
                 let live = self.live_turn.borrow_mut().take();
                 self.ui.borrow_mut().is_streaming = false;
-                let turn = live.and_then(|lt| lt.turn_id);
+                let turn = live.as_ref().and_then(|lt| lt.turn_id);
                 // What is stored says how it ended, in its place, and what goes on
                 if let Some(turn) = turn {
                     self.open_turn_at_scroll(turn, self.main_scroll.vadjustment().value());
                 } else {
                     self.toasts.show(&message, ToastKind::Error);
-                    if let Some(next) = conversation.filter(|id| self.waiting.any(*id)) {
+                    if let Some(live) = live.filter(|lt| !lt.hide_prompt) {
+                        self.composer.give_back(&live.prompt);
+                    }
+                    // What it was to interrupt may still run
+                    if let Some(next) = conversation {
                         self.start_attach_stream(next);
                     }
                     self.render_current_view();
@@ -3953,7 +3963,24 @@ impl ViewerController {
                 self.state.active_conversation_id.set(None);
                 self.waiting.ended(conversation_id);
                 let target_tid = self.state.latest_turn_id.get().unwrap_or(conversation_id);
-                self.open_turn_at_scroll(target_tid, self.main_scroll.vadjustment().value());
+                let scroll_y = self.main_scroll.vadjustment().value();
+                let failed_before = self.state.attach_failed_at.replace(Some(Instant::now()));
+                if failed_before.is_none_or(|at| at.elapsed() > ATTACH_PAUSE * 2) {
+                    // Mostly it has just ended, and is stored
+                    self.open_turn_at_scroll(target_tid, scroll_y);
+                    return;
+                }
+                // Stored as running and not to be followed: the daemon is away.
+                // Without the pause the two would follow each other at once.
+                let load_gen = self.state.thread_load_gen.get();
+                let c = Rc::clone(self);
+                glib::timeout_add_local_once(ATTACH_PAUSE, move || {
+                    if c.state.thread_load_gen.get() == load_gen
+                        && c.state.active_stream_seq.get() == 0
+                    {
+                        c.open_turn_at_scroll(target_tid, scroll_y);
+                    }
+                });
             }
         }
     }
@@ -4704,6 +4731,7 @@ mod tests {
             persist_in_flight: Cell::new(false),
             history_search_gen: Cell::new(0),
             thread_load_gen: Cell::new(0),
+            attach_failed_at: Cell::new(None),
             initial_list: false,
             initial_scroll_y: 0.0,
             initial_feed: RefCell::new(None),

@@ -75,6 +75,7 @@ mod imp {
     #[derive(Default)]
     pub struct SignIcon {
         pub sign: Cell<Sign>,
+        pub size: Cell<i32>,
     }
 
     #[glib::object_subclass]
@@ -91,6 +92,12 @@ mod imp {
     impl ObjectImpl for SignIcon {}
 
     impl WidgetImpl for SignIcon {
+        /// Its own size and not a size request, which a negative margin of the
+        /// style would turn into less than nothing.
+        fn measure(&self, _: gtk4::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            (self.size.get(), self.size.get(), -1, -1)
+        }
+
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let widget = self.obj();
             let Ok(path) = gsk::Path::parse(self.sign.get().path()) else {
@@ -117,7 +124,7 @@ impl SignIcon {
     pub fn new(sign: Sign, size: i32) -> Self {
         let icon: Self = glib::Object::new();
         icon.imp().sign.set(sign);
-        icon.set_size_request(size, size);
+        icon.imp().size.set(size);
         icon.set_halign(gtk4::Align::Center);
         icon.set_valign(gtk4::Align::Center);
         icon.set_can_target(false);
