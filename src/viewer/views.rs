@@ -1,8 +1,8 @@
 //! Centered M3 Expressive views for `hey-computer-viewer`:
 //!
 //! - [`ClampBin`]: responsive centered container (`max-width: 760px`)
-//! - Thread View (turn cards, live streaming, auto-collapsing activity log,
-//!   pending question card, status banners, queued inbox)
+//! - The conversation: what was asked on the right, the steps, a question with
+//!   its answers, the answer, and the messages that still wait
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -10,13 +10,15 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::{glib, pango, prelude::*, subclass::prelude::*};
-use hey_computer::copy;
 use hey_computer::protocol::{
     InboxMessage, PendingQuestion, QuestionKind, StatusNote, StatusNoteKind, WidgetSpec,
 };
+use hey_computer::{copy, store};
 use markdown_reformed_gtk4::{FindMatch, RenderSession};
 
 use super::cards::CardCallbacks;
+use super::composer::WaitingLine;
+use super::icons::{Sign, SignIcon};
 use super::loader::ViewerTurn;
 use super::markdown_view::{
     CardStateMap, MarkdownTurnContext, MarkdownViewCallbacks, RemarkableButtonRegistry, clear_box,
@@ -24,6 +26,7 @@ use super::markdown_view::{
 };
 use super::motion::{self, Spring, lerp};
 use super::palette::WallpaperPalette;
+use super::shape::{failed_mark, running_mark};
 use super::state::ViewerUiState;
 
 /* --------------------------------------------------------------------------
@@ -179,6 +182,8 @@ pub struct LiveTurnView {
     pub pending_question: Option<PendingQuestion>,
     pub queued_messages: Vec<InboxMessage>,
     pub created_at: String,
+    /// When the work began, if that is known.
+    pub started_ms: Option<i64>,
 }
 
 /// Widgets and metadata collected across a rendered view for Find, Footnotes,
@@ -224,10 +229,11 @@ impl ViewRenderResult {
 
 #[derive(Clone)]
 pub struct ViewCallbacks {
-    pub on_copy_turn_id: Rc<dyn Fn(Option<u64>, Option<u64>)>,
-    pub on_cancel_thread: Rc<dyn Fn(u64)>,
+    pub on_copy_answer: Rc<dyn Fn(String)>,
     pub on_answer_question: Rc<dyn Fn(u64, String)>,
-    pub on_focus_composer: Rc<dyn Fn()>,
+    /// What waits is asked at once, or not at all.
+    pub on_nudge_waiting: Rc<dyn Fn(u64)>,
+    pub on_remove_waiting: Rc<dyn Fn(u64)>,
     pub on_activity_toggled: Rc<dyn Fn(String, bool, bool)>,
     pub card_callbacks: CardCallbacks,
     pub md_callbacks: MarkdownViewCallbacks,
@@ -236,6 +242,8 @@ pub struct ViewCallbacks {
 pub struct ViewRenderEnv<'a> {
     pub ui: &'a ViewerUiState,
     pub live_turn: Option<&'a LiveTurnView>,
+    /// What is asked after the running answer.
+    pub waiting: &'a [WaitingLine],
     pub palette: Option<&'a WallpaperPalette>,
     pub assets_dir: &'a Path,
     pub vault_dir: Option<&'a Path>,
@@ -255,7 +263,7 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
     let thread = &env.ui.thread;
 
     // Build effective turns list, replacing a stale in-progress turn with live stream state.
-    let mut display_turns: Vec<(ViewerTurn, bool, Option<String>, Vec<InboxMessage>)> = Vec::new();
+    let mut display_turns: Vec<(ViewerTurn, bool, Option<&LiveTurnView>)> = Vec::new();
     let mut live_consumed = false;
     for turn in &thread.turns {
         if let Some(live) = env.live_turn
@@ -266,15 +274,14 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
             display_turns.push((
                 live_turn_to_viewer_turn(live, Some(turn), env.ui.drop_cap_enabled),
                 true,
-                live.progress.clone(),
-                live.queued_messages.clone(),
+                Some(live),
             ));
         } else {
             let is_active = matches!(
                 turn.status.as_str(),
                 "running" | "queued" | "needs_attention" | "waiting_coding"
             );
-            display_turns.push((turn.clone(), is_active, None, Vec::new()));
+            display_turns.push((turn.clone(), is_active, None));
         }
     }
     if let Some(live) = env.live_turn
@@ -283,22 +290,20 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
         display_turns.push((
             live_turn_to_viewer_turn(live, None, env.ui.drop_cap_enabled),
             true,
-            live.progress.clone(),
-            live.queued_messages.clone(),
+            Some(live),
         ));
     }
 
-    let plain_turns: Vec<ViewerTurn> = display_turns.iter().map(|(t, _, _, _)| t.clone()).collect();
+    let plain_turns: Vec<ViewerTurn> = display_turns.iter().map(|(t, _, _)| t.clone()).collect();
     let superseded = super::state::superseded_card_keys(&plain_turns);
     let mut find_offset = 0usize;
 
-    for (idx, (turn, is_live, progress, queued_inbox)) in display_turns.iter().enumerate() {
+    for (idx, (turn, is_live, live)) in display_turns.iter().enumerate() {
         let drop_cap = idx == 0 && (turn.is_morning_brief || env.ui.drop_cap_enabled);
         let (card, session) = render_turn_card(
             turn,
             *is_live,
-            progress.as_deref(),
-            queued_inbox,
+            *live,
             drop_cap,
             &superseded,
             find_offset,
@@ -311,6 +316,9 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
             .push((turn.turn_id, card.clone().upcast()));
         container.append(&card);
     }
+    for line in env.waiting {
+        container.append(&build_waiting(line, env.callbacks));
+    }
 
     result
 }
@@ -319,8 +327,7 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
 fn render_turn_card(
     turn: &ViewerTurn,
     is_live: bool,
-    progress_text: Option<&str>,
-    queued_inbox: &[InboxMessage],
+    live: Option<&LiveTurnView>,
     drop_cap: bool,
     superseded: &HashSet<(String, String)>,
     find_offset: usize,
@@ -338,224 +345,49 @@ fn render_turn_card(
         .unwrap_or_else(|| Rc::new(RefCell::new(HashMap::new())));
     let empty_outputs = HashMap::new();
     let code_outputs = runtime.map(|rt| &rt.code_outputs).unwrap_or(&empty_outputs);
-    let queued_opt: &[String] = runtime
-        .map(|rt| rt.queued_optimistic.as_slice())
-        .unwrap_or(&[]);
 
-    // 1. Meta header
-    let meta = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .css_classes(["hc-turn-meta"])
-        .build();
-
-    if !turn.created_at.trim().is_empty() {
-        meta.append(
-            &gtk4::Label::builder()
-                .label(&turn.created_at)
-                .css_classes(["hc-meta-text"])
-                .build(),
-        );
-    }
-
-    if let Some(tid) = turn.turn_id {
-        let cid = turn.conversation_id;
-        let id_btn = gtk4::Button::builder()
-            .label(format!("#{tid}"))
-            .css_classes(["hc-id-chip"])
-            .focusable(false)
-            .tooltip_text("Copy turn reference")
-            .build();
-        let cb = Rc::clone(&env.callbacks.on_copy_turn_id);
-        id_btn.connect_clicked(move |_| cb(cid, Some(tid)));
-        meta.append(&id_btn);
-    }
-
-    let meta_spacer = gtk4::Box::builder().hexpand(true).build();
-    meta.append(&meta_spacer);
-
-    if is_live {
-        meta.append(
-            &gtk4::Label::builder()
-                .label("●")
-                .css_classes(["hc-stream-dot"])
-                .build(),
-        );
-        let status_lbl = progress_text
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| live_status_copy(&turn.status));
-        meta.append(
-            &gtk4::Label::builder()
-                .label(&status_lbl)
-                .ellipsize(pango::EllipsizeMode::End)
-                .max_width_chars(34)
-                .css_classes(["hc-meta-text"])
-                .build(),
-        );
-        if let Some(conv_id) = turn
-            .conversation_id
-            .or(turn.turn_id)
-            .or(env.ui.thread.active_conversation_id)
-        {
-            let cancel_btn = gtk4::Button::builder()
-                .label("Cancel")
-                .css_classes(["hc-pill-btn", "hc-danger"])
-                .focusable(false)
-                .tooltip_text("Cancel running request (Esc never cancels)")
-                .build();
-            let cb = Rc::clone(&env.callbacks.on_cancel_thread);
-            cancel_btn.connect_clicked(move |_| cb(conv_id));
-            meta.append(&cancel_btn);
-        }
-    }
-
-    card.append(&meta);
-
-    // 2. Prompt pill
     if !turn.hide_prompt && !turn.prompt.trim().is_empty() {
-        let prompt_box = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .css_classes(["hc-turn-prompt"])
-            .build();
-        prompt_box.append(
+        card.append(&build_bubble(turn.prompt.trim()));
+    }
+    if env.ui.show_turn_info {
+        card.append(
             &gtk4::Label::builder()
-                .label(turn.prompt.trim())
+                .label(turn_info(turn))
                 .xalign(0.0)
                 .wrap(true)
-                .wrap_mode(pango::WrapMode::WordChar)
                 .selectable(true)
+                .css_classes(["hc-turn-info"])
                 .build(),
         );
-        card.append(&prompt_box);
     }
 
-    // 3. Toggleable Turn Info strip (`I`)
-    if env.ui.show_turn_info {
-        let mut parts = Vec::new();
-        if !turn.profile.trim().is_empty() {
-            parts.push(format!("profile={}", turn.profile));
-        }
-        if !turn.lane.trim().is_empty() {
-            parts.push(format!("lane={}", turn.lane));
-        }
-        if !turn.origin.trim().is_empty() {
-            parts.push(format!("origin={}", turn.origin));
-        }
-        parts.push(format!("status={}", turn.status));
-        if let Some(ms) = turn.duration_ms {
-            parts.push(format!("duration={}", format_duration_ms(ms)));
-        }
-        if turn.word_count > 0 {
-            if !turn.reading_time.is_empty() {
-                parts.push(format!("{} ({} words)", turn.reading_time, turn.word_count));
-            } else {
-                parts.push(format!("{} words", turn.word_count));
-            }
-        }
-        if !turn.denied.is_empty() {
-            parts.push(format!("denied=[{}]", turn.denied.join(", ")));
-        }
-        if let Some(pal) = env.palette {
-            parts.push(format!("wallpaper={}", pal.primary_hex));
-        }
-        let strip = gtk4::Label::builder()
-            .label(parts.join(" · "))
-            .xalign(0.0)
-            .wrap(true)
-            .selectable(true)
-            .css_classes(["hc-turn-info-strip"])
-            .build();
-        card.append(&strip);
+    let asked = turn
+        .pending_question
+        .as_ref()
+        .filter(|_| is_live || turn.status == "needs_attention");
+    if let Some(steps) = build_steps(turn, is_live && asked.is_none(), live, env) {
+        card.append(&steps);
     }
-
-    // 4. Auto-collapsing Activity Log (`turn-activity-log`)
-    let has_activity = !turn.status_notes.is_empty()
-        || (is_live && progress_text.is_some_and(|p| !p.trim().is_empty()));
-    if has_activity {
-        let has_prose = !turn.markdown.trim().is_empty();
-        let default_open = is_live && !has_prose;
-        let expanded = runtime
-            .and_then(|rt| rt.activity_override)
-            .and_then(|(phase, user_open)| (phase == has_prose).then_some(user_open))
-            .unwrap_or(default_open);
-
-        let step_count = turn.status_notes.len();
-        let c = &copy::shared().turn;
-        let count_lbl = if step_count == 1 {
-            c.one_step.clone()
-        } else if step_count > 1 {
-            c.steps.replace("{n}", &step_count.to_string())
-        } else {
-            c.thinking.clone()
-        };
-        let latest_text = turn
-            .status_notes
-            .last()
-            .map(|n| n.text.as_str())
-            .or(progress_text)
-            .unwrap_or("");
-        let header_text = if latest_text.trim().is_empty() {
-            count_lbl
-        } else {
-            format!("{count_lbl} · {}", latest_text.trim())
-        };
-
-        let log_body = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(3)
-            .margin_top(6)
-            .build();
-        for note in &turn.status_notes {
-            log_body.append(&build_activity_note_row(note));
-        }
-        if turn.status_notes.is_empty()
-            && let Some(prog) = progress_text.filter(|s| !s.trim().is_empty())
+    for note in &turn.status_notes {
+        if let Some(answer) = note.answer.as_deref().filter(|a| !a.trim().is_empty())
+            && note.kind == StatusNoteKind::Question
         {
-            log_body.append(
-                &gtk4::Label::builder()
-                    .label(format!("• {prog}"))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .css_classes(["hc-activity-item"])
-                    .build(),
-            );
+            card.append(&build_answered(&note.text, answer.trim()));
         }
-
-        let head_lbl = gtk4::Label::builder()
-            .label(&header_text)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .css_classes(["hc-activity-head"])
-            .build();
-        let expander = gtk4::Expander::builder()
-            .label_widget(&head_lbl)
-            .child(&log_body)
-            .expanded(expanded)
-            .css_classes(["hc-activity-log"])
-            .build();
-
-        let turn_key = turn.id.clone();
-        let on_toggled = Rc::clone(&env.callbacks.on_activity_toggled);
-        expander.connect_expanded_notify(move |exp| {
-            on_toggled(turn_key.clone(), has_prose, exp.is_expanded());
-        });
-        card.append(&expander);
     }
-
-    // 5. Pending Question Card
-    if let Some(ref pq) = turn.pending_question
-        && (is_live || turn.status == "needs_attention")
-    {
-        let conv_id = turn
+    if let Some(asked) = asked {
+        let conversation = turn
             .conversation_id
             .or(turn.turn_id)
             .or(env.ui.thread.active_conversation_id)
             .unwrap_or(0);
-        card.append(&build_pending_question_card(pq, conv_id, env.callbacks));
+        card.append(&build_pending_question_card(
+            asked,
+            conversation,
+            env.callbacks,
+        ));
     }
 
-    // 6. Markdown + Inline Cards
     let body_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(0)
@@ -594,204 +426,411 @@ fn render_turn_card(
         card.append(&body_box);
     }
 
-    // 7. Status callout banners
     append_turn_status_banners(&card, turn);
 
-    // 8. Queued follow-up inbox
-    if !queued_inbox.is_empty() || !queued_opt.is_empty() {
-        let qbox = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(4)
-            .css_classes(["hc-queued-box"])
-            .build();
-        qbox.append(
-            &gtk4::Label::builder()
-                .label("QUEUED FOLLOW-UPS")
-                .xalign(0.0)
-                .css_classes(["hc-card-section-title"])
-                .build(),
-        );
-        for msg in queued_inbox {
-            qbox.append(
-                &gtk4::Label::builder()
-                    .label(format!("• [{}] {}", msg.from, msg.text))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .build(),
-            );
-        }
-        for text in queued_opt {
-            qbox.append(
-                &gtk4::Label::builder()
-                    .label(format!("• {text}"))
-                    .xalign(0.0)
-                    .wrap(true)
-                    .build(),
-            );
-        }
-        card.append(&qbox);
+    if !is_live && !turn.markdown.trim().is_empty() {
+        card.append(&build_turn_foot(turn, env.callbacks));
     }
 
     (card, session)
 }
 
-fn build_activity_note_row(note: &StatusNote) -> gtk4::Box {
-    let row = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(2)
-        .css_classes(["hc-activity-item"])
+/// What the reader wrote, on the right.
+fn build_bubble(text: &str) -> gtk4::Box {
+    let bubble = gtk4::Box::builder()
+        .halign(gtk4::Align::End)
+        .css_classes(["hc-bubble"])
         .build();
-    let prefix = match note.kind {
-        StatusNoteKind::Status => "•",
-        StatusNoteKind::Narration => "›",
-        StatusNoteKind::Question => "?",
-    };
-    row.append(
+    bubble.append(
         &gtk4::Label::builder()
-            .label(format!("{prefix} {}", note.text))
+            .label(text)
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .max_width_chars(BUBBLE_CHARS)
             .selectable(true)
             .build(),
     );
-    if let Some(ref ans) = note.answer
-        && !ans.trim().is_empty()
-    {
-        row.append(
+    bubble
+}
+
+/// About 560 pixels.
+const BUBBLE_CHARS: i32 = 62;
+
+/// A follow-up that is asked after the running answer.
+fn build_waiting(line: &WaitingLine, callbacks: &ViewCallbacks) -> gtk4::Box {
+    let words = &copy::shared().composer;
+    let bubble = build_bubble(&line.text);
+    bubble.add_css_class("hc-waits");
+    bubble.set_tooltip_text(Some(&copy::shared().list.queued));
+    let Some(key) = line.key else {
+        return bubble;
+    };
+    let button = |label: &str, class: &str, act: &Rc<dyn Fn(u64)>| {
+        let button = gtk4::Button::builder()
+            .label(label)
+            .focusable(false)
+            .valign(gtk4::Align::Center)
+            .css_classes(["hc-small-button", class])
+            .build();
+        let act = Rc::clone(act);
+        button.connect_clicked(move |_| act(key));
+        button
+    };
+    let nudge = button(&words.nudge_now, "hc-tonal", &callbacks.on_nudge_waiting);
+    nudge.set_tooltip_text(Some(&words.nudge_hint));
+    bubble.append(&nudge);
+    bubble.append(&button(
+        &words.remove,
+        "hc-quiet",
+        &callbacks.on_remove_waiting,
+    ));
+    bubble
+}
+
+/// What Computer does now, or how many steps it took. Opens to all of them.
+fn build_steps(
+    turn: &ViewerTurn,
+    is_working: bool,
+    live: Option<&LiveTurnView>,
+    env: &ViewRenderEnv<'_>,
+) -> Option<gtk4::Box> {
+    let words = &copy::shared().turn;
+    let notes = &turn.status_notes;
+    if !is_working && notes.is_empty() {
+        return None;
+    }
+    let what = if is_working {
+        let doing = live.and_then(|live| live.progress.as_deref());
+        match turn.status.as_str() {
+            "queued" => words.queued.clone(),
+            "waiting_coding" => words.waiting_for_coding.clone(),
+            _ => doing
+                .or(notes.last().map(|note| note.text.as_str()))
+                .map(str::trim)
+                .filter(|doing| !doing.is_empty())
+                .unwrap_or(&words.thinking)
+                .to_string(),
+        }
+    } else if notes.len() == 1 {
+        words.one_step.clone()
+    } else {
+        words.steps.replace("{n}", &notes.len().to_string())
+    };
+
+    let pill = gtk4::Box::builder().spacing(8).build();
+    if is_working {
+        pill.append(&running_mark(16));
+    }
+    pill.append(
+        &gtk4::Label::builder()
+            .label(&what)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(60)
+            .build(),
+    );
+    if is_working && let Some(since) = live.and_then(|live| live.started_ms) {
+        pill.append(&build_clock(since));
+    }
+
+    // All of them while there is nothing else to read
+    let has_prose = !turn.markdown.trim().is_empty();
+    let chosen = env.ui.turns_runtime.get(&turn.id);
+    let chosen = chosen.and_then(|runtime| runtime.activity_override);
+    let open = chosen
+        .filter(|(phase, _)| *phase == has_prose)
+        .is_some_and(|(_, open)| open);
+
+    let root = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .css_classes(["hc-steps"])
+        .build();
+    let head = gtk4::Button::builder()
+        .child(&pill)
+        .focusable(false)
+        .halign(gtk4::Align::Start)
+        .css_classes(["hc-steps-pill"])
+        .build();
+    root.append(&head);
+    if notes.is_empty() {
+        head.set_can_target(false);
+        return Some(root);
+    }
+    let arrow = SignIcon::new(Sign::Down, 16);
+    arrow.add_css_class("hc-steps-arrow");
+    pill.append(&arrow);
+    let list = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(6)
+        .css_classes(["hc-steps-list"])
+        .build();
+    for note in notes {
+        list.append(
             &gtk4::Label::builder()
-                .label(format!("  ↳ {ans}"))
+                .label(&note.text)
                 .xalign(0.0)
                 .wrap(true)
-                .css_classes(["hc-meta-text"])
+                .selectable(true)
                 .build(),
         );
     }
+    let body = gtk4::Revealer::builder()
+        .child(&list)
+        .transition_type(gtk4::RevealerTransitionType::SlideDown)
+        .transition_duration(200)
+        .reveal_child(open)
+        .build();
+    root.append(&body);
+    let show = move |head: &gtk4::Button, open: bool| {
+        head.set_tooltip_text(Some(if open {
+            &words.hide_steps
+        } else {
+            &words.show_steps
+        }));
+        if open {
+            head.add_css_class("hc-open");
+        } else {
+            head.remove_css_class("hc-open");
+        }
+    };
+    show(&head, open);
+    let turn_key = turn.id.clone();
+    let on_toggled = Rc::clone(&env.callbacks.on_activity_toggled);
+    head.connect_clicked(move |head| {
+        let open = !body.reveals_child();
+        body.set_reveal_child(open);
+        show(head, open);
+        on_toggled(turn_key.clone(), has_prose, open);
+    });
+    Some(root)
+}
+
+/// How long the work has gone on, which goes on counting.
+fn build_clock(since_ms: i64) -> gtk4::Label {
+    let text = move || {
+        let secs = (store::unix_timestamp_ms() - since_ms).max(0) / 1000;
+        copy::shared().time.elapsed(secs as u64)
+    };
+    let clock = gtk4::Label::builder()
+        .label(text())
+        .css_classes(["hc-steps-clock"])
+        .build();
+    let weak = clock.downgrade();
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(clock) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        clock.set_label(&text());
+        glib::ControlFlow::Continue
+    });
+    clock
+}
+
+/// A question that has its answer.
+fn build_answered(question: &str, answer: &str) -> gtk4::Box {
+    let row = gtk4::Box::builder()
+        .spacing(12)
+        .halign(gtk4::Align::Start)
+        .tooltip_text(question)
+        .css_classes(["hc-answered"])
+        .build();
+    let tick = gtk4::Box::builder()
+        .valign(gtk4::Align::Center)
+        .css_classes(["hc-answered-tick"])
+        .build();
+    let sign = SignIcon::new(Sign::Check, 16);
+    sign.set_hexpand(true);
+    tick.append(&sign);
+    row.append(&tick);
+    row.append(
+        &gtk4::Label::builder()
+            .label(answer)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(60)
+            .build(),
+    );
     row
 }
 
 fn build_pending_question_card(
-    pq: &PendingQuestion,
-    conv_id: u64,
+    asked: &PendingQuestion,
+    conversation: u64,
     callbacks: &ViewCallbacks,
 ) -> gtk4::Box {
-    let c = &copy::shared().turn;
-    let qcard = gtk4::Box::builder()
+    let words = &copy::shared().turn;
+    let card = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(8)
         .css_classes(["hc-question-card"])
         .build();
-    qcard.append(
+    card.append(
         &gtk4::Label::builder()
-            .label(&c.needs_input)
+            .label(&words.needs_input)
             .xalign(0.0)
-            .css_classes(["hc-question-kicker"])
+            .css_classes(["hc-question-label"])
             .build(),
     );
-    qcard.append(
+    card.append(
         &gtk4::Label::builder()
-            .label(&pq.question)
+            .label(&asked.question)
             .xalign(0.0)
             .wrap(true)
             .selectable(true)
             .css_classes(["hc-question-text"])
             .build(),
     );
-
-    let actions = gtk4::Box::builder().spacing(8).margin_top(4).build();
-    match pq.kind {
-        QuestionKind::YesNo => {
-            let yes_btn = gtk4::Button::builder()
-                .label(&c.yes)
-                .css_classes(["hc-pill-btn", "hc-primary-filled"])
-                .focusable(false)
+    // Any other answer is typed below, where the composer says so
+    if asked.kind == QuestionKind::YesNo {
+        let both = gtk4::Grid::builder()
+            .column_spacing(8)
+            .column_homogeneous(true)
+            .css_classes(["hc-question-answers"])
+            .build();
+        for (column, wide, answer, key, class) in [
+            (0, 2, &words.yes, "Alt+1", "hc-yes"),
+            (2, 1, &words.no, "Alt+2", "hc-no"),
+        ] {
+            let line = gtk4::Box::builder()
+                .spacing(10)
+                .halign(gtk4::Align::Center)
                 .build();
-            {
-                let cb = Rc::clone(&callbacks.on_answer_question);
-                let ans = c.yes.clone();
-                yes_btn.connect_clicked(move |_| cb(conv_id, ans.clone()));
-            }
-            let no_btn = gtk4::Button::builder()
-                .label(&c.no)
-                .css_classes(["hc-pill-btn"])
-                .focusable(false)
-                .build();
-            {
-                let cb = Rc::clone(&callbacks.on_answer_question);
-                let ans = c.no.clone();
-                no_btn.connect_clicked(move |_| cb(conv_id, ans.clone()));
-            }
-            actions.append(&yes_btn);
-            actions.append(&no_btn);
-            actions.append(
+            line.append(&gtk4::Label::new(Some(answer)));
+            line.append(
                 &gtk4::Label::builder()
-                    .label(&c.other_answer_hint)
-                    .css_classes(["hc-meta-text"])
+                    .label(key)
+                    .valign(gtk4::Align::Center)
+                    .css_classes(["hc-answer-key"])
                     .build(),
             );
-        }
-        QuestionKind::Open => {
-            let reply_btn = gtk4::Button::builder()
-                .label(&c.answer_hint)
-                .css_classes(["hc-pill-btn", "hc-primary-filled"])
+            let button = gtk4::Button::builder()
+                .child(&line)
                 .focusable(false)
+                .hexpand(true)
+                .css_classes(["hc-answer", "hc-answer-wide", class])
                 .build();
-            let cb = Rc::clone(&callbacks.on_focus_composer);
-            reply_btn.connect_clicked(move |_| cb());
-            actions.append(&reply_btn);
+            let (on_answer, answer) = (Rc::clone(&callbacks.on_answer_question), answer.clone());
+            button.connect_clicked(move |_| on_answer(conversation, answer.clone()));
+            both.attach(&button, column, 0, wide, 1);
         }
+        card.append(&both);
     }
-    qcard.append(&actions);
-    qcard
+    card
 }
 
+/// When it was asked, and a way to take the answer along.
+fn build_turn_foot(turn: &ViewerTurn, callbacks: &ViewCallbacks) -> gtk4::Box {
+    let words = &copy::shared().action;
+    let foot = gtk4::Box::builder().css_classes(["hc-turn-foot"]).build();
+    let now = store::format_local_timestamp(store::unix_timestamp_ms());
+    foot.append(
+        &gtk4::Label::builder()
+            .label(short_time(
+                &turn.created_at,
+                now.get(..10).unwrap_or_default(),
+            ))
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["hc-meta-text"])
+            .build(),
+    );
+    let copy = gtk4::Button::builder()
+        .child(&SignIcon::new(Sign::Copy, 18))
+        .focusable(false)
+        .tooltip_text(&words.copy)
+        .css_classes(["hc-round"])
+        .build();
+    copy.update_property(&[gtk4::accessible::Property::Label(&words.copy)]);
+    let (on_copy, answer) = (Rc::clone(&callbacks.on_copy_answer), turn.markdown.clone());
+    copy.connect_clicked(move |_| on_copy(answer.clone()));
+    foot.append(&copy);
+    foot
+}
+
+/// `14:05` for today, and the day before it for any other.
+fn short_time(at: &str, today: &str) -> String {
+    let at = at.trim();
+    let Some((date, time)) = at.split_once(' ') else {
+        return at.to_string();
+    };
+    let time = time.get(..5).unwrap_or(time);
+    if date == today {
+        return time.to_string();
+    }
+    format!("{} · {time}", copy::shared().time.day(date, today))
+}
+
+/// Of a turn, for the curious.
+fn turn_info(turn: &ViewerTurn) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(turn.turn_id.map(|id| format!("#{id}")));
+    for part in [&turn.profile, &turn.lane, &turn.origin, &turn.status] {
+        parts.push(part.trim().replace('_', " "));
+    }
+    parts.extend(turn.duration_ms.map(format_duration_ms));
+    if turn.word_count > 0 {
+        parts.push(format!("{} words", turn.word_count));
+    }
+    parts.retain(|part| !part.is_empty());
+    parts.join(" · ")
+}
+
+/// How a turn ended, if not with an answer.
 fn append_turn_status_banners(card: &gtk4::Box, turn: &ViewerTurn) {
-    let c = &copy::shared().turn;
+    let words = &copy::shared().turn;
     match turn.status.as_str() {
         "failed" => {
-            let detail = turn
+            let why = turn
                 .error_message
                 .as_deref()
                 .or(turn.fail_reason.as_deref())
-                .unwrap_or(&c.failed_detail);
-            card.append(&status_banner(&format!("{}: {detail}", c.failed), true));
+                .unwrap_or(&words.failed_detail);
+            card.append(&status_banner(&words.failed, why, true));
         }
-        "cancelled" => {
-            card.append(&status_banner(&c.cancelled, false));
-        }
+        "cancelled" => card.append(&status_banner(&words.cancelled, "", false)),
         "suppressed" => {
-            let tok = turn.suppressed_token.as_deref().unwrap_or("suppressed");
-            card.append(&status_banner(&format!("Suppressed ({tok})"), false));
-        }
-        "waiting_coding" => {
-            card.append(&status_banner(&c.waiting_for_coding, false));
-        }
-        "queued" => {
-            card.append(&status_banner(&c.queued, false));
+            let token = turn.suppressed_token.as_deref().unwrap_or_default();
+            card.append(&status_banner("Suppressed", token, false));
         }
         _ => {}
     }
-
     if !turn.denied.is_empty() {
-        card.append(&status_banner(
-            &format!("{}: {}", c.refused, turn.denied.join(", ")),
-            true,
-        ));
+        let denied = turn.denied.join("\n");
+        card.append(&status_banner(&words.refused, &denied, true));
     }
 }
 
-fn status_banner(text: &str, is_error: bool) -> gtk4::Label {
-    let classes: &[&str] = if is_error {
-        &["hc-status-banner", "hc-error"]
-    } else {
-        &["hc-status-banner"]
-    };
-    gtk4::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .wrap(true)
-        .selectable(true)
-        .css_classes(classes)
-        .build()
+fn status_banner(title: &str, detail: &str, is_error: bool) -> gtk4::Box {
+    let banner = gtk4::Box::builder()
+        .spacing(12)
+        .css_classes(["hc-status-banner"])
+        .build();
+    if is_error {
+        banner.add_css_class("hc-error");
+        let mark = failed_mark(24);
+        mark.set_valign(gtk4::Align::Start);
+        banner.append(&mark);
+    }
+    let text = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk4::Align::Center)
+        .build();
+    for (line, class) in [(title, "hc-banner-title"), (detail, "hc-banner-detail")] {
+        if !line.trim().is_empty() {
+            text.append(
+                &gtk4::Label::builder()
+                    .label(line.trim())
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .css_classes([class])
+                    .build(),
+            );
+        }
+    }
+    banner.append(&text);
+    banner
 }
 
 fn live_turn_to_viewer_turn(
@@ -865,16 +904,6 @@ fn live_turn_to_viewer_turn(
     }
 }
 
-fn live_status_copy(status: &str) -> String {
-    let c = &copy::shared().turn;
-    match status {
-        "needs_attention" => c.waiting_for_input.clone(),
-        "waiting_coding" => c.waiting_for_coding.clone(),
-        "queued" => c.queued.clone(),
-        _ => c.streaming.clone(),
-    }
-}
-
 fn format_duration_ms(ms: u64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -883,5 +912,20 @@ fn format_duration_ms(ms: u64) -> String {
     } else {
         let secs = ms / 1000;
         format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_is_short_for_today() {
+        assert_eq!(short_time("2027-01-01 14:05", "2027-01-01"), "14:05");
+        assert_eq!(
+            short_time("2026-12-31 09:30:12", "2027-01-01"),
+            "Yesterday · 09:30"
+        );
+        assert_eq!(short_time("", "2027-01-01"), "");
     }
 }

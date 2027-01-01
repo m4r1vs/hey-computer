@@ -1,9 +1,10 @@
 //! Material Design 3 Expressive GTK4 theme engine for `hey-computer-viewer`.
 //!
-//! Translates [`hey_computer::viewer_core::palette::resolved_material_roles`]
-//! (dynamic `~/.theme/palette.json` OKLCH tonal roles + Flexoki warm paper / dark
-//! ink reading surface) into live GTK4 CSS matching Marius's `marius-wayland-shell`
-//! / Waybar / swaync desktop setup and the `hey-computer` Android app.
+//! The app has the colors of the desktop ([`DesktopTheme`]) and its font, so that
+//! it looks like the shell around it. Answers, rendered by
+//! `markdown-reformed-gtk4`, have the warm paper and the ink of
+//! [`hey_computer::viewer_core::palette`], which is also what the app falls back
+//! to without a theme of the desktop.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -61,14 +62,70 @@ pub fn markdown_palette(palette: Option<&WallpaperPalette>, dark: bool) -> Markd
     }
 }
 
+/// The colors of the desktop, by their role and without a prefix.
+type Roles = HashMap<String, String>;
+
+/// `~/.theme/theme.json`: the colors that the shell and every app of the desktop
+/// take. The app takes them too, while answers keep the paper and the ink of
+/// `palette.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct DesktopTheme {
+    #[serde(default)]
+    light: Roles,
+    #[serde(default)]
+    dark: Roles,
+}
+
+impl DesktopTheme {
+    /// `None` if it is no theme. What is no color is left out, as it would go
+    /// into the style sheet.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut theme: Self = serde_json::from_str(raw).ok()?;
+        for roles in [&mut theme.light, &mut theme.dark] {
+            roles.retain(|role, color| {
+                role.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    && color.strip_prefix('#').is_some_and(|hex| {
+                        hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())
+                    })
+            });
+        }
+        let known = |roles: &Roles| roles.contains_key("surface") && roles.contains_key("primary");
+        (known(&theme.light) && known(&theme.dark)).then_some(theme)
+    }
+
+    pub fn load() -> Option<Self> {
+        let path = dirs::home_dir()?.join(".theme/theme.json");
+        Self::parse(&std::fs::read_to_string(path).ok()?)
+    }
+}
+
+/// The colors of the app: those of the desktop, and what it does not name from
+/// the wallpaper.
+pub fn app_roles(
+    desktop: Option<&DesktopTheme>,
+    palette: Option<&WallpaperPalette>,
+    dark: bool,
+) -> Roles {
+    let mut roles: Roles = resolved_material_roles(palette, dark)
+        .into_iter()
+        .map(|(name, color)| {
+            let short = name.strip_prefix("--md-sys-color-").unwrap_or(name);
+            (short.to_string(), color)
+        })
+        .collect();
+    if let Some(desktop) = desktop {
+        let own = if dark { &desktop.dark } else { &desktop.light };
+        roles.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    roles
+}
+
 /// The colors that the switcher mixes itself on its way.
-pub fn switcher_colors(palette: Option<&WallpaperPalette>, dark: bool) -> SwitcherColors {
-    let roles = resolved_material_roles(palette, dark);
+pub fn switcher_colors(roles: &Roles) -> SwitcherColors {
     let role = |name: &str| {
         roles
-            .iter()
-            .find(|(key, _)| key.strip_prefix("--md-sys-color-") == Some(name))
-            .and_then(|(_, hex)| gdk::RGBA::parse(hex.as_str()).ok())
+            .get(name)
+            .and_then(|hex| gdk::RGBA::parse(hex.as_str()).ok())
             .unwrap_or(gdk::RGBA::BLACK)
     };
     SwitcherColors {
@@ -78,74 +135,37 @@ pub fn switcher_colors(palette: Option<&WallpaperPalette>, dark: bool) -> Switch
     }
 }
 
-/// Build the complete Material Design 3 Expressive GTK4 stylesheet for the viewer.
-pub fn build_css(palette: Option<&WallpaperPalette>, dark: bool, glass: bool) -> String {
-    let roles = resolved_material_roles(palette, dark);
-    let role_map: HashMap<&'static str, &str> =
-        roles.iter().map(|(k, v)| (*k, v.as_str())).collect();
-
-    let paper = if dark { "#100F0F" } else { "#F2F0E5" };
-    let paper_card = if dark { "#1C1B1A" } else { "#FFFCF0" };
-    let window_bg = if glass {
-        if dark {
-            "rgba(16, 15, 15, 0.86)"
-        } else {
-            "rgba(242, 240, 229, 0.88)"
-        }
-    } else {
-        paper
-    };
-
-    let mut css = String::with_capacity(16_384);
+/// The whole style sheet: the app in the colors of the desktop, answers in those
+/// of the wallpaper.
+pub fn build_css(app: &Roles, palette: Option<&WallpaperPalette>, dark: bool) -> String {
+    let mut css = String::with_capacity(32_768);
     css.push_str(":root {\n");
-    for (name, hex) in &roles {
-        let short = name.strip_prefix("--md-sys-color-").unwrap_or(name);
-        let _ = writeln!(css, "  --{short}: {hex};");
-        let _ = writeln!(css, "  {name}: {hex};");
+    let mut app: Vec<_> = app.iter().collect();
+    app.sort();
+    for (name, color) in app {
+        let _ = writeln!(css, "  --{name}: {color};");
     }
-    let _ = writeln!(css, "  --paper: {paper};");
-    let _ = writeln!(css, "  --paper-card: {paper_card};");
-    let _ = writeln!(css, "  --window-bg: {window_bg};");
     // What waits for the reader, in every place that says so
     css.push_str("  --needs-you: var(--primary-container);\n");
     css.push_str("  --on-needs-you: var(--on-primary-container);\n");
-    // Feed `markdown-reformed-gtk4` tokens directly from our M3 roles.
-    let on_surface = role_map
-        .get("--md-sys-color-on-surface")
-        .copied()
-        .unwrap_or("#100F0F");
-    let on_surface_v = role_map
-        .get("--md-sys-color-on-surface-variant")
-        .copied()
-        .unwrap_or("#575653");
-    let primary = role_map
-        .get("--md-sys-color-primary")
-        .copied()
-        .unwrap_or("#66800B");
-    let on_primary = role_map
-        .get("--md-sys-color-on-primary")
-        .copied()
-        .unwrap_or("#FFFCF0");
-    let error = role_map
-        .get("--md-sys-color-error")
-        .copied()
-        .unwrap_or("#AF3029");
-    let surf_high = role_map
-        .get("--md-sys-color-surface-container-high")
-        .copied()
-        .unwrap_or("#E6E4D9");
-    let outline = role_map
-        .get("--md-sys-color-outline-variant")
-        .copied()
-        .unwrap_or("#DAD8CE");
-    let _ = writeln!(css, "  --md-on-surface: {on_surface};");
-    let _ = writeln!(css, "  --md-on-surface-variant: {on_surface_v};");
-    let _ = writeln!(css, "  --md-primary: {primary};");
-    let _ = writeln!(css, "  --md-on-primary: {on_primary};");
-    let _ = writeln!(css, "  --md-error: {error};");
-    let _ = writeln!(css, "  --md-card: {paper_card};");
-    let _ = writeln!(css, "  --md-surface-high: {surf_high};");
-    let _ = writeln!(css, "  --md-outline: {outline};");
+
+    let paper: HashMap<&'static str, String> =
+        resolved_material_roles(palette, dark).into_iter().collect();
+    for (token, role) in [
+        ("on-surface", "on-surface"),
+        ("on-surface-variant", "on-surface-variant"),
+        ("primary", "primary"),
+        ("on-primary", "on-primary"),
+        ("error", "error"),
+        ("surface-high", "surface-container-high"),
+        ("outline", "outline-variant"),
+    ] {
+        if let Some(color) = paper.get(format!("--md-sys-color-{role}").as_str()) {
+            let _ = writeln!(css, "  --md-{token}: {color};");
+        }
+    }
+    let card = if dark { "#1C1B1A" } else { "#FFFCF0" };
+    let _ = writeln!(css, "  --md-card: {card};");
     css.push_str("}\n\n");
 
     css.push_str(VIEWER_M3E_CSS);
@@ -156,16 +176,10 @@ pub fn build_css(palette: Option<&WallpaperPalette>, dark: bool, glass: bool) ->
 
 const VIEWER_M3E_CSS: &str = r#"
 window.hc-window {
-  background: var(--window-bg);
+  background: var(--surface);
   color: var(--on-surface);
-  font-family: "Roboto", "Inter", "Cantarell", sans-serif;
-}
-window.hc-glass {
-  background: none;
-}
-.hc-root {
-  background: var(--window-bg);
-  color: var(--on-surface);
+  /* The font of the desktop: a name such as "sans-serif" may be anything */
+  font-family: initial;
 }
 
 /* ---- The pill, the tools and the lists ---- */
@@ -204,7 +218,7 @@ window.hc-glass {
   min-height: 40px;
   padding: 0;
   border-radius: 20px;
-  background: var(--window-bg);
+  background: var(--surface);
   color: var(--on-surface-variant);
   transition: background-color 150ms linear, border-radius 200ms;
 }
@@ -303,7 +317,7 @@ window.hc-glass {
   color: var(--on-needs-you);
 }
 .hc-row.hc-row-asks .hc-row-line, .hc-row.hc-row-asks .hc-row-time { color: var(--on-needs-you); opacity: 0.8; }
-.hc-row-question { font-family: "Reforma 1969", "Reforma 2018", Georgia, serif; font-size: 21px; font-weight: 500; line-height: 1.3; margin: 10px 0 0 50px; }
+.hc-row-question { font-family: "Reforma 1969", "Reforma 2018", Georgia, serif; font-size: 21px; font-weight: 500; line-height: 1; margin: 10px 0 0 50px; }
 .hc-row-answers { margin: 14px 0 0 50px; }
 .hc-answer {
   min-height: 40px;
@@ -365,135 +379,138 @@ window.hc-glass {
   color: var(--on-success-container);
   font-weight: 600;
 }
-.hc-id-chip {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 3px 10px;
-  min-height: 24px;
-  border-radius: 999px;
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-  border: none;
-  box-shadow: none;
-}
-.hc-id-chip:hover {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-keycap {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 7px;
-  background: alpha(var(--on-surface), 0.08);
-  color: var(--on-surface-variant);
-}
-
-/* ---- Main Reading Column ---- */
-.hc-column {
-  padding: 88px 28px 28px 28px;
-}
-
-/* ---- Turn Cards ---- */
-.hc-turn-card {
-  margin-bottom: 24px;
-}
-.hc-turn-meta {
-  margin-bottom: 8px;
-}
+/* ---- A conversation ---- */
+/* 36 pixels from line to line. The factor is of the font's own height, which is tall */
+.hc-column .md-p { line-height: 1.33; }
+.hc-column .md-p-callout { line-height: 1.28; }
+.hc-column { padding: 92px 24px 56px 24px; }
+.hc-turn-card { margin-bottom: 36px; }
 .hc-meta-text {
-  font-size: 12px;
-  font-weight: 500;
-  font-feature-settings: "tnum", "lnum";
+  font-size: 13px;
+  font-weight: 400;
+  font-feature-settings: "tnum";
   color: var(--on-surface-variant);
 }
-.hc-turn-prompt {
-  padding: 14px 20px;
+.hc-bubble {
+  padding: 11px 18px;
+  margin: 0 0 20px 80px;
+  border-radius: 22px 22px 6px 22px;
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  font-size: 16px;
+  line-height: 1.2;
+}
+.hc-bubble.hc-waits {
+  padding: 6px 6px 6px 18px;
+  margin-bottom: 8px;
+  border-radius: 24px 24px 6px 24px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--outline-variant);
+  color: var(--on-surface-variant);
+}
+.hc-bubble.hc-waits > label { margin: 5px 12px 5px 0; }
+.hc-small-button {
+  min-height: 34px;
+  min-width: 0;
+  padding: 0 14px;
+  border: none;
+  border-radius: 17px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 600;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-small-button:hover { background: alpha(var(--on-surface), 0.08); }
+.hc-small-button:active { border-radius: 10px; }
+.hc-small-button.hc-tonal { background: var(--secondary-container); color: var(--on-secondary-container); }
+.hc-small-button.hc-tonal:hover { background: color-mix(in srgb, var(--secondary-container) 90%, var(--on-secondary-container)); }
+.hc-turn-info {
+  margin: 0 4px 12px 4px;
+  font-size: 13px;
+  font-feature-settings: "tnum";
+  color: var(--on-surface-variant);
+}
+.hc-steps { margin-bottom: 14px; }
+.hc-steps-pill {
+  min-height: 32px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 16px;
+  background: var(--surface-container-high);
+  color: var(--on-surface-variant);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 150ms linear, border-radius 200ms;
+}
+.hc-steps-pill:hover { background: var(--surface-container-highest); }
+.hc-steps-pill:active { border-radius: 10px; }
+.hc-steps-clock { font-feature-settings: "tnum"; }
+.hc-steps-arrow { margin-right: -4px; transition: transform 200ms; }
+.hc-open .hc-steps-arrow { transform: rotate(180deg); }
+.hc-steps-list { padding: 12px 14px 4px 14px; font-size: 14px; color: var(--on-surface-variant); }
+.hc-answered {
+  min-height: 48px;
   margin-bottom: 14px;
-  border-radius: 22px;
-  background: var(--surface-container-low);
-  border: 1px solid var(--outline-variant);
+  padding: 0 20px 0 12px;
+  border-radius: 24px;
+  background: var(--surface-container-high);
   color: var(--on-surface);
   font-size: 15px;
-  line-height: 1.5;
-}
-.hc-turn-info-strip {
-  padding: 10px 14px;
-  margin-bottom: 12px;
-  border-radius: 16px;
-  background: var(--surface-container);
-  border: 1px solid var(--outline-variant);
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11.5px;
-  color: var(--on-surface-variant);
-}
-.hc-activity-log {
-  margin-bottom: 14px;
-  padding: 10px 16px;
-  border-radius: 18px;
-  background: var(--surface-container-low);
-  border: 1px solid var(--outline-variant);
-}
-.hc-activity-head {
-  font-size: 12.5px;
   font-weight: 600;
-  color: var(--on-surface-variant);
 }
-.hc-activity-item {
-  font-size: 12.5px;
-  color: var(--on-surface-variant);
-  padding: 2px 0;
+.hc-answered-tick {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 14px;
+  background: var(--primary);
+  color: var(--on-primary);
 }
 .hc-question-card {
   margin-bottom: 16px;
-  padding: 16px 20px;
-  border-radius: 24px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  border: 1px solid alpha(var(--primary), 0.35);
+  padding: 24px;
+  border-radius: 40px;
+  background: var(--needs-you);
+  color: var(--on-needs-you);
 }
-.hc-question-kicker {
-  font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  color: var(--on-primary-container);
-  opacity: 0.8;
-}
+.hc-question-label { margin: 0 4px 8px 4px; font-size: 13px; font-weight: 600; opacity: 0.8; }
 .hc-question-text {
-  font-family: "Reforma 1969", "Reforma 2018", "EB Garamond", Georgia, serif;
-  font-size: 22px;
-  font-weight: 500;
-  color: var(--on-primary-container);
-  margin-top: 4px;
+  margin: 0 4px;
+  font-family: "Reforma 1969", "Reforma 2018", Georgia, serif;
+  font-size: 25px;
+  font-weight: 700;
+  line-height: 1;
 }
+.hc-question-answers { margin-top: 20px; }
+.hc-answer.hc-answer-wide { min-height: 56px; border-radius: 28px; font-size: 16px; }
+.hc-answer.hc-answer-wide:active { border-radius: 16px; }
+.hc-answer-key {
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: alpha(currentColor, 0.16);
+  font-size: 12px;
+  font-weight: 500;
+}
+.hc-turn-foot { margin: 6px 0 0 4px; }
+.hc-turn-foot .hc-round { background: transparent; }
+.hc-turn-foot .hc-round:hover { background: var(--surface-container-high); }
 .hc-status-banner {
-  margin-top: 12px;
-  padding: 12px 16px;
-  border-radius: 16px;
-  background: var(--surface-container);
-  border: 1px solid var(--outline-variant);
-  font-size: 13.5px;
+  margin-top: 8px;
+  padding: 14px 20px;
+  border-radius: 20px;
+  background: var(--surface-container-high);
   color: var(--on-surface);
 }
-.hc-status-banner.hc-error {
-  background: var(--error-container);
-  color: var(--on-error-container);
-  border-color: alpha(var(--error), 0.35);
-}
-.hc-queued-box {
-  margin-top: 12px;
-  padding: 10px 16px;
-  border-radius: 16px;
-  background: var(--secondary-container);
-  color: var(--on-secondary-container);
-}
-.hc-stream-dot {
-  color: var(--primary);
-  font-size: 14px;
-}
+.hc-status-banner.hc-error { background: var(--error-container); color: var(--on-error-container); }
+.hc-banner-title { font-size: 15px; font-weight: 600; }
+.hc-banner-detail { font-size: 14px; }
+
+/* What scrolls out goes below the pill and the composer, and ends softly */
+.hc-fade-top { min-height: 96px; background: linear-gradient(to bottom, var(--surface) 30%, alpha(var(--surface), 0)); }
+.hc-fade-bottom { min-height: 40px; background: linear-gradient(to top, var(--surface), alpha(var(--surface), 0)); }
+
 .hc-remarkable-btn {
   padding: 3px 10px;
   min-height: 24px;
@@ -654,7 +671,7 @@ window.hc-glass {
 .hc-card-code {
   padding: 10px 14px;
   border-radius: 14px;
-  background: var(--paper-card);
+  background: var(--surface-container-lowest);
   border: 1px solid var(--outline-variant);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 12.5px;
@@ -769,57 +786,75 @@ window.hc-glass {
 .hc-card-avatar.hc-ans-no { background: var(--error-container); color: var(--on-error-container); }
 .hc-card-avatar.hc-ans-maybe { background: var(--primary-container); color: var(--on-primary-container); }
 
-/* ---- Floating Composer Dock ---- */
-.hc-composer-wrap {
-  padding: 6px 18px 12px 18px;
-}
-.hc-composer-dock {
-  background: var(--surface-container-high);
-  border: 1.5px solid var(--outline-variant);
-  border-radius: 26px;
-  padding: 8px 12px;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.14);
-}
-.hc-composer-dock .hc-pill-btn {
+/* ---- The composer ---- */
+.hc-composer-wrap { padding: 0 24px 24px 24px; }
+.hc-composer {
+  min-height: 48px;
+  padding: 16px 16px 16px 28px;
+  border-radius: 40px;
   background: var(--surface-container-highest);
   color: var(--on-surface);
-  min-height: 30px;
-  padding: 4px 12px;
 }
-.hc-composer-dock .hc-pill-btn:hover {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-composer-dock .hc-pill-btn.hc-primary-filled {
-  background: var(--primary);
-  color: var(--on-primary);
-}
-.hc-composer-dock .hc-pill-btn.hc-accent {
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-}
-.hc-composer-dock:focus-within {
-  border-color: var(--primary);
-}
-.hc-composer-input {
+.hc-composer-text { margin-right: 16px; }
+.hc-composer-input, .hc-composer-input text {
   background: transparent;
   color: var(--on-surface);
-  font-size: 15px;
+  caret-color: var(--primary);
+  font-size: 18px;
 }
-.hc-composer-input text {
-  background: transparent;
-  color: var(--on-surface);
-}
-.hc-changes-chip {
-  padding: 5px 12px;
-  margin-bottom: 8px;
-  border-radius: 14px;
-  background: var(--primary-container);
-  color: var(--on-primary-container);
-  font-size: 12.5px;
+.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); }
+.hc-profile {
+  min-height: 32px;
+  min-width: 32px;
+  padding: 0 14px;
+  margin: 8px 12px 8px -12px;
+  border: none;
+  border-radius: 16px;
+  background: alpha(var(--on-surface), 0.09);
+  color: var(--on-surface-variant);
+  box-shadow: none;
+  font-size: 14px;
   font-weight: 500;
+  transition: background-color 150ms linear, color 150ms linear;
 }
-
+.hc-profile:hover { color: var(--on-surface); }
+.hc-profile.hc-chosen { background: var(--secondary-container); color: var(--on-secondary-container); }
+.hc-act {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  transition: opacity 150ms linear;
+}
+.hc-act blob { color: var(--primary); transition: color 150ms linear; }
+.hc-act sign { color: var(--on-primary); }
+.hc-act.hc-hears blob { color: var(--tertiary-container); }
+.hc-act.hc-hears sign { color: var(--on-tertiary-container); }
+.hc-act > overlay { transition: transform 200ms cubic-bezier(0.3, 1.5, 0.6, 1); }
+.hc-act:active > overlay { transform: scale(0.92); }
+.hc-act:disabled { opacity: 0.38; }
+.hc-changes-chip {
+  margin: 0 0 8px 12px;
+  border-radius: 18px;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+.hc-changes-text, .hc-changes-clear {
+  min-height: 36px;
+  min-width: 0;
+  padding: 0 8px 0 16px;
+  border: none;
+  border-radius: 18px;
+  background: none;
+  color: inherit;
+  box-shadow: none;
+  font-size: 14px;
+  font-weight: 600;
+}
+.hc-changes-clear { padding: 0 12px 0 8px; }
+.hc-changes-lines { padding: 0 16px 12px 16px; font-size: 14px; }
 
 /* ---- Behind a dialog ---- */
 .hc-scrim {
@@ -890,7 +925,7 @@ label selection {
 .hc-memory-editor {
   padding: 10px;
   border-radius: 16px;
-  background: var(--paper-card);
+  background: var(--surface-container-lowest);
   border: 1px solid var(--outline-variant);
   font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace;
   font-size: 12.5px;
@@ -963,7 +998,7 @@ dropdown > popover > contents {
   color: var(--on-surface);
   border: 1px solid var(--outline-variant);
   border-radius: 16px;
-  font-family: "Roboto", "Inter", "Cantarell", sans-serif;
+  font-family: initial;
   font-size: 13px;
 }
 dropdown > popover listview {
@@ -994,12 +1029,11 @@ mod tests {
     #[test]
     fn build_css_populates_m3_roles_for_light_dark_and_custom_wallpaper() {
         let wp = parse_palette_json(r##"{"primary_hex":"#3b82f6"}"##).expect("palette");
-        let light = build_css(Some(&wp), false, false);
-        let dark = build_css(Some(&wp), true, true);
-        assert!(light.contains("--md-sys-color-primary: #"));
+        let light = build_css(&app_roles(None, Some(&wp), false), Some(&wp), false);
+        let dark = build_css(&app_roles(None, Some(&wp), true), Some(&wp), true);
+        assert!(light.contains("  --primary: #"));
         assert!(light.contains("--md-on-surface: #"));
         assert!(light.contains(".md-code-block"));
-        assert!(dark.contains("--window-bg: rgba(16, 15, 15, 0.86)"));
         assert!(
             !light.contains("light-dark("),
             "GTK4 CSS must resolve light-dark()"
@@ -1008,6 +1042,42 @@ mod tests {
             !dark.contains("light-dark("),
             "GTK4 CSS must resolve light-dark()"
         );
+    }
+
+    const DESKTOP: &str = r##"{
+        "light": {"surface": "#f0f0f0", "primary": "#112233"},
+        "dark": {"surface": "#101010", "primary": "#aabbcc", "x": "red; } * {"}
+    }"##;
+
+    #[test]
+    fn the_app_has_the_colors_of_the_desktop_and_answers_keep_theirs() {
+        let wallpaper = parse_palette_json(r##"{"primary_hex":"#3b82f6"}"##).unwrap();
+        let desktop = DesktopTheme::parse(DESKTOP).unwrap();
+        for (dark, primary) in [(false, "#112233"), (true, "#aabbcc")] {
+            let roles = app_roles(Some(&desktop), Some(&wallpaper), dark);
+            assert_eq!(roles["primary"], primary);
+            assert!(
+                roles.contains_key("success"),
+                "the desktop has no such role"
+            );
+            let css = build_css(&roles, Some(&wallpaper), dark);
+            assert!(css.contains(&format!("  --primary: {primary};")));
+            assert!(!css.contains(&format!("--md-primary: {primary};")));
+            assert!(!css.contains("red; }"), "only colors come in");
+        }
+    }
+
+    #[test]
+    fn what_is_no_theme_is_none() {
+        for raw in [
+            "",
+            "[]",
+            "{}",
+            r#"{"light": {}, "dark": {}}"#,
+            r#"{"light": 1}"#,
+        ] {
+            assert_eq!(DesktopTheme::parse(raw), None, "{raw}");
+        }
     }
 
     #[test]
@@ -1026,7 +1096,7 @@ mod tests {
     #[test]
     fn gtk_controls_take_their_colors_from_the_palette() {
         for dark in [false, true] {
-            let css = build_css(None, dark, false);
+            let css = build_css(&app_roles(None, None, dark), None, dark);
             let block = |selector: &str| {
                 let start = css
                     .find(&format!("\n{selector} {{"))

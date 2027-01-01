@@ -79,8 +79,10 @@ pub struct KeyDispatcher {
 
     // Composer
     pub on_composer_send: Rc<dyn Fn()>,
-    pub on_composer_steer: Rc<dyn Fn()>,
+    pub on_composer_nudge: Rc<dyn Fn()>,
     pub on_composer_external_edit: Rc<dyn Fn()>,
+    /// Presses a button of the question that is open, yes or no. False if there is none.
+    pub on_answer: Rc<dyn Fn(bool) -> bool>,
 }
 
 /// Attach the Capture-phase `EventControllerKey` onto `dispatcher.window`.
@@ -154,6 +156,25 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
             return glib::Propagation::Stop;
         }
 
+        // The buttons of a question: with Alt also while something is typed
+        let answer = match key.to_unicode() {
+            Some('1') => Some(true),
+            Some('2') => Some(false),
+            _ => None,
+        };
+        if let Some(yes) = answer
+            && !ctrl
+            && !super_mod
+            && (alt || !input_focused)
+            && !modal_open
+            && !switcher_open
+            && !(dispatcher.is_on_list)()
+            && (dispatcher.on_answer)(yes)
+        {
+            last_g.set(None);
+            return glib::Propagation::Stop;
+        }
+
         // 3. Input Mode (any Entry / TextView / card Field has focus).
         if input_focused {
             last_g.set(None);
@@ -220,7 +241,7 @@ pub fn install_key_controller(dispatcher: Rc<KeyDispatcher>) {
                 }
                 if is_return_key(key) {
                     if ctrl && shift && !alt && !super_mod {
-                        (dispatcher.on_composer_steer)();
+                        (dispatcher.on_composer_nudge)();
                         return glib::Propagation::Stop;
                     }
                     if (shift || ctrl) && !alt && !super_mod {

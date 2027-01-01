@@ -187,7 +187,6 @@ pub struct TurnRuntimeState {
     /// `(has_prose_phase, user_opened)` override for `turn-activity-log`.
     pub activity_override: Option<(bool, bool)>,
     pub code_outputs: HashMap<usize, CodeRunOutput>,
-    pub queued_optimistic: Vec<String>,
 }
 
 /// Interactive state for one rendered widget card `(turn_key, widget_id)`.
@@ -513,7 +512,6 @@ pub struct ViewerUiState {
     pub is_streaming: bool,
     pub tts_playing: bool,
     pub dark_mode: bool,
-    pub glass_mode: bool,
     pub find: FindState,
     pub jump_list: JumpList,
     pub turns_runtime: HashMap<String, TurnRuntimeState>,

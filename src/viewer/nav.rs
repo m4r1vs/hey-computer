@@ -579,6 +579,7 @@ impl Pill {
 }
 
 pub struct ToolCallbacks {
+    pub on_stop: Rc<dyn Fn()>,
     pub on_speak: Rc<dyn Fn()>,
     pub on_copy: Rc<dyn Fn()>,
     pub on_find: Rc<dyn Fn()>,
@@ -635,6 +636,7 @@ impl Tools {
             .build();
         let mut of_thread = Vec::new();
         for (text, key, needs_thread, act) in [
+            (&copy::shared().composer.stop, "", true, callbacks.on_stop),
             (&words.copy, "Y", true, callbacks.on_copy),
             (&words.find, "/", true, callbacks.on_find),
             (&words.export, "Ctrl+E", true, callbacks.on_export),
@@ -649,12 +651,14 @@ impl Tools {
                     .hexpand(true)
                     .build(),
             );
-            line.append(
-                &gtk4::Label::builder()
-                    .label(key)
-                    .css_classes(["hc-key"])
-                    .build(),
-            );
+            if !key.is_empty() {
+                line.append(
+                    &gtk4::Label::builder()
+                        .label(key)
+                        .css_classes(["hc-key"])
+                        .build(),
+                );
+            }
             let button = gtk4::Button::builder()
                 .child(&line)
                 .focusable(false)
@@ -698,11 +702,15 @@ impl Tools {
         self.menu.popdown();
     }
 
-    pub fn update(&self, on_list: bool, speaking: bool) {
+    pub fn update(&self, on_list: bool, speaking: bool, working: bool) {
         let words = &copy::shared().action;
         self.speak.set_visible(!on_list);
         for button in &self.of_thread {
             button.set_visible(!on_list);
+        }
+        // The button of the composer answers while a question is open
+        if let Some(stop) = self.of_thread.first() {
+            stop.set_visible(!on_list && working);
         }
         let (sign, says) = if speaking {
             (Sign::Stop, &words.stop_reading)

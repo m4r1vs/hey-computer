@@ -31,6 +31,8 @@ pub enum Form {
     Pill(f64),
 }
 
+/// Of the button that sends.
+pub const COOKIE4: Form = Form::Lobes(4, 0.09);
 pub const COOKIE9: Form = Form::Lobes(9, 0.07);
 pub const SOFT_BURST: Form = Form::Lobes(10, 0.1);
 
@@ -298,10 +300,7 @@ mod tests {
 
     #[test]
     fn no_shape_leaves_its_box() {
-        for form in DANCE
-            .into_iter()
-            .chain([Form::Lobes(4, 0.09), Form::Circle])
-        {
+        for form in DANCE.into_iter().chain([COOKIE4, Form::Circle]) {
             for radius in form.sample() {
                 assert!(radius > 0.6 && radius <= 1.0 + 1e-9, "{form:?}: {radius}");
             }

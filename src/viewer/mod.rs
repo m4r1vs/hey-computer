@@ -44,7 +44,7 @@ use gtk4::{gdk, gio, glib, graphene, prelude::*};
 use hey_computer::config::Config;
 use hey_computer::copy;
 use hey_computer::ipc;
-use hey_computer::protocol::{StatusNote, TurnWidget, WidgetSpec};
+use hey_computer::protocol::{PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec};
 use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
 use hey_computer::viewer_core::{
@@ -64,7 +64,9 @@ use self::actions::{
     save_viewer_resume_state, send_url_to_remarkable, validate_remarkable_url,
 };
 use self::cards::CardCallbacks;
-use self::composer::{ComposerCallbacks, ComposerWidgets, parse_composer_slash_prefix};
+use self::composer::{
+    ComposerCallbacks, ComposerWidgets, Phase, WaitingList, parse_composer_slash_prefix,
+};
 use self::external_editor::{ExternalEditOutcome, launch_external_editor};
 use self::instance::{
     FocusRequest, ViewerInstanceHandle, ViewerTarget, focus_hyprland_window_by_pid,
@@ -92,7 +94,7 @@ use self::stream::{
     CardPictures, CardPress, StartedTurn, StreamUiEvent, TtsUiEvent, normalize_ask_profile,
     spawn_ask_stream, spawn_attach_stream, spawn_tts_stream,
 };
-use self::theme::{build_css, switcher_colors};
+use self::theme::{DesktopTheme, app_roles, build_css, switcher_colors};
 use self::views::{
     ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult, render_thread_view,
 };
@@ -1124,6 +1126,7 @@ struct ViewerController {
     remarkable_buttons: RemarkableButtonRegistry,
     last_render: RefCell<ViewRenderResult>,
     current_palette: RefCell<Option<WallpaperPalette>>,
+    desktop_theme: RefCell<Option<DesktopTheme>>,
     scroll_spring: Cell<Option<Spring>>,
     scroll_running: Cell<bool>,
     scroll_save_debounce: RefCell<Option<glib::SourceId>>,
@@ -1132,6 +1135,8 @@ struct ViewerController {
     remarkable_available: bool,
     /// The turn that was last reported as seen, and whether it was still running.
     seen: Cell<Option<(u64, bool)>>,
+    /// The follow-ups of this window.
+    waiting: WaitingList,
 }
 
 fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
@@ -1140,7 +1145,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_label_select_on_focus(false);
     }
-    let glass = state.cli.snapshot.is_none();
     let initial_dark = resolve_is_dark(state.cli.force_theme, state.initial_system_dark);
     let initial_mode = if state.initial_list {
         ViewMode::List
@@ -1171,7 +1175,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         is_streaming: false,
         tts_playing: false,
         dark_mode: initial_dark,
-        glass_mode: glass,
         find: initial_find,
         jump_list: JumpList::default(),
         turns_runtime: HashMap::new(),
@@ -1215,6 +1218,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
 
     let pill = Pill::new(with_ctrl(&ctrl_slot, |c| c.toggle_switcher()));
     let tools = Tools::new(ToolCallbacks {
+        on_stop: with_ctrl(&ctrl_slot, |c| c.stop()),
         on_speak: with_ctrl(&ctrl_slot, |c| c.toggle_speak()),
         on_copy: with_ctrl(&ctrl_slot, |c| c.copy_full_markdown()),
         on_find: with_ctrl(&ctrl_slot, |c| c.open_find(None)),
@@ -1253,10 +1257,15 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
 
     let composer = ComposerWidgets::build(ComposerCallbacks {
         on_send: with_ctrl(&ctrl_slot, |c| c.send_from_composer(false)),
-        on_steer: with_ctrl(&ctrl_slot, |c| c.send_from_composer(true)),
+        on_stop: with_ctrl(&ctrl_slot, |c| c.stop()),
         on_cycle_profile: with_ctrl(&ctrl_slot, |c| c.cycle_profile()),
-        on_edit_external: with_ctrl(&ctrl_slot, |c| c.launch_composer_external_editor()),
         on_clear_card_changes: with_ctrl(&ctrl_slot, |c| c.clear_unsent_card_changes()),
+        on_dictation_failed: with_ctrl_arg(&ctrl_slot, |c, said: String| {
+            let said = Some(said).filter(|said| !said.is_empty());
+            let nothing = &copy::shared().composer.nothing_heard;
+            c.toasts
+                .show(said.as_ref().unwrap_or(nothing), ToastKind::Error);
+        }),
     });
 
     let find_pill = FindPillWidgets::build(FindCallbacks {
@@ -1313,7 +1322,20 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .vexpand(true)
         .css_classes(["hc-root"])
         .build();
-    root_box.append(&pages);
+    let faded = gtk4::Overlay::builder().child(&pages).build();
+    for (class, side) in [
+        ("hc-fade-top", gtk4::Align::Start),
+        ("hc-fade-bottom", gtk4::Align::End),
+    ] {
+        faded.add_overlay(
+            &gtk4::Box::builder()
+                .valign(side)
+                .can_target(false)
+                .css_classes([class])
+                .build(),
+        );
+    }
+    root_box.append(&faded);
     root_box.append(&composer_clamp);
 
     let root_overlay = gtk4::Overlay::new();
@@ -1334,9 +1356,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         .child(&root_overlay)
         .css_classes(["hc-window"])
         .build();
-    if glass {
-        window.add_css_class("hc-glass");
-    }
 
     let css_provider = gtk4::CssProvider::new();
     gtk4::style_context_add_provider_for_display(
@@ -1371,6 +1390,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         remarkable_buttons: Rc::new(RefCell::new(HashMap::new())),
         last_render: RefCell::new(ViewRenderResult::default()),
         current_palette: RefCell::new(state.initial_palette.clone()),
+        desktop_theme: RefCell::new(DesktopTheme::load()),
         scroll_spring: Cell::new(None),
         scroll_running: Cell::new(false),
         scroll_save_debounce: RefCell::new(None),
@@ -1378,6 +1398,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         card_pictures: Arc::new(CardPictures::default()),
         remarkable_available,
         seen: Cell::new(None),
+        waiting: WaitingList::default(),
     });
 
     *ctrl_slot.borrow_mut() = Some(Rc::downgrade(&controller));
@@ -1521,17 +1542,11 @@ impl ViewerController {
 
     fn apply_theme_css(&self) {
         let dark = self.ui.borrow().dark_mode;
-        let glass = self.ui.borrow().glass_mode;
         let pal = self.current_palette.borrow();
-        let css = build_css(pal.as_ref(), dark, glass);
-        self.css_provider.load_from_string(&css);
-        self.switcher
-            .set_colors(switcher_colors(pal.as_ref(), dark));
-        if glass {
-            self.window.add_css_class("hc-glass");
-        } else {
-            self.window.remove_css_class("hc-glass");
-        }
+        let roles = app_roles(self.desktop_theme.borrow().as_ref(), pal.as_ref(), dark);
+        self.css_provider
+            .load_from_string(&build_css(&roles, pal.as_ref(), dark));
+        self.switcher.set_colors(switcher_colors(&roles));
     }
 
     fn install_keys(self: &Rc<Self>) {
@@ -1742,13 +1757,17 @@ impl ViewerController {
                 let c = Rc::clone(&c);
                 Rc::new(move || c.send_from_composer(false))
             },
-            on_composer_steer: {
+            on_composer_nudge: {
                 let c = Rc::clone(&c);
                 Rc::new(move || c.send_from_composer(true))
             },
             on_composer_external_edit: {
                 let c = Rc::clone(&c);
                 Rc::new(move || c.launch_composer_external_editor())
+            },
+            on_answer: {
+                let c = Rc::clone(&c);
+                Rc::new(move |yes| c.answer_yes_no(yes))
             },
         });
 
@@ -1863,32 +1882,24 @@ impl ViewerController {
         };
 
         ViewCallbacks {
-            on_copy_turn_id: {
+            on_copy_answer: {
                 let c = Rc::clone(&c);
-                Rc::new(move |cid, tid| {
-                    let text = format_id_ref(cid, tid);
-                    if !text.is_empty() {
-                        copy_text_to_clipboard(
-                            &c.state,
-                            &c.toasts,
-                            &text,
-                            Some(&format!("Copied {text}")),
-                            false,
-                        );
-                    }
+                Rc::new(move |answer| {
+                    let copied = &copy::shared().action.copied;
+                    copy_text_to_clipboard(&c.state, &c.toasts, &answer, Some(copied), false);
                 })
             },
-            on_cancel_thread: {
+            on_nudge_waiting: {
                 let c = Rc::clone(&c);
-                Rc::new(move |conv_id| c.cancel_thread(conv_id))
+                Rc::new(move |key| c.take_back(key, true))
+            },
+            on_remove_waiting: {
+                let c = Rc::clone(&c);
+                Rc::new(move |key| c.take_back(key, false))
             },
             on_answer_question: {
                 let c = Rc::clone(&c);
                 Rc::new(move |conv_id, answer| c.answer_pending_question(conv_id, answer))
-            },
-            on_focus_composer: {
-                let c = Rc::clone(&c);
-                Rc::new(move || c.composer.focus_end())
             },
             on_activity_toggled: {
                 let c = Rc::clone(&c);
@@ -1910,9 +1921,18 @@ impl ViewerController {
         let live_guard = self.live_turn.borrow();
         let ui_guard = self.ui.borrow();
 
+        let told = live_guard.as_ref().map(|lt| {
+            let told = lt.queued_messages.iter();
+            told.map(|message| message.text.clone()).collect::<Vec<_>>()
+        });
+        let waiting = self
+            .resolve_active_conversation_id()
+            .map(|id| self.waiting.lines(id, &told.unwrap_or_default()))
+            .unwrap_or_default();
         let env = ViewRenderEnv {
             ui: &ui_guard,
             live_turn: live_guard.as_ref(),
+            waiting: &waiting,
             palette: pal_guard.as_ref(),
             assets_dir: &self.state.assets_dir,
             vault_dir: self.state.vault.as_deref(),
@@ -1958,7 +1978,8 @@ impl ViewerController {
 
         self.window.set_title(Some(&format_window_title(&title)));
         self.switcher.set_title(&title, waiting);
-        self.tools.update(on_list, speaking);
+        let working = self.ui.borrow().is_streaming;
+        self.tools.update(on_list, speaking, working);
         // A file has nobody to go on talking with
         self.composer_clamp
             .set_visible(!on_list && self.resolve_active_conversation_id().is_some());
@@ -1993,19 +2014,12 @@ impl ViewerController {
         self.sync_card_states_to_ui();
         let ui = self.ui.borrow();
         let changes = collect_unsent_card_changes(&ui.thread, &ui.card_states);
-        let has_pq = self
-            .live_turn
-            .borrow()
-            .as_ref()
-            .and_then(|lt| lt.pending_question.as_ref())
-            .is_some()
-            || ui
-                .thread
-                .turns
-                .last()
-                .is_some_and(|t| t.status == "needs_attention" && t.pending_question.is_some());
+        let phase = Phase {
+            working: ui.is_streaming,
+            asked: self.open_question().is_some(),
+        };
         self.composer
-            .update_state(&ui.selected_profile, ui.is_streaming, has_pq, &changes);
+            .update_state(&ui.selected_profile, phase, &changes);
     }
 
     fn clear_unsent_card_changes(self: &Rc<Self>) {
@@ -2355,10 +2369,28 @@ impl ViewerController {
         });
     }
 
+    /// The stream may be there before the list, which knows when the work began.
+    fn fill_in_start(self: &Rc<Self>) {
+        let missing = self
+            .live_turn
+            .borrow()
+            .as_ref()
+            .filter(|lt| lt.started_ms.is_none())
+            .and_then(|lt| lt.turn_id);
+        let Some(started_ms) = missing.and_then(|turn| self.work_began(turn)) else {
+            return;
+        };
+        if let Some(lt) = self.live_turn.borrow_mut().as_mut() {
+            lt.started_ms = Some(started_ms);
+        }
+        self.render_current_view();
+    }
+
     fn refresh_feed(self: &Rc<Self>) {
         let c = Rc::clone(self);
         self.load_feed(String::new(), move |feed| {
             c.ui.borrow_mut().feed = Some(feed);
+            c.fill_in_start();
             c.show_feed();
             c.refresh_chrome_state();
         });
@@ -3116,7 +3148,8 @@ impl ViewerController {
         });
     }
 
-    fn send_from_composer(self: &Rc<Self>, steer: bool) {
+    /// What `Enter` does, or with `nudge` a word to the running answer.
+    fn send_from_composer(self: &Rc<Self>, nudge: bool) {
         let raw_text = self.composer.text();
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
@@ -3137,26 +3170,7 @@ impl ViewerController {
             collect_unsent_card_changes(&ui.thread, &ui.card_states)
         };
 
-        let pending_q_conv = self
-            .live_turn
-            .borrow()
-            .as_ref()
-            .and_then(|lt| {
-                lt.pending_question
-                    .as_ref()
-                    .and(lt.conversation_id.or(lt.turn_id))
-            })
-            .or_else(|| {
-                let ui = self.ui.borrow();
-                ui.thread.turns.last().and_then(|t| {
-                    (t.status == "needs_attention" && t.pending_question.is_some())
-                        .then_some(t.conversation_id.or(t.turn_id))
-                        .flatten()
-                })
-            });
-
-        // 1. If a pending question is awaiting input (and not steering), answer it.
-        if !steer && let Some(conv_id) = pending_q_conv {
+        if !nudge && let Some(conv_id) = self.asking_conversation() {
             self.composer.clear();
             self.answer_pending_question(conv_id, body_text);
             return;
@@ -3175,32 +3189,17 @@ impl ViewerController {
 
         let is_streaming = self.ui.borrow().is_streaming;
         let active_conv = self.resolve_active_conversation_id();
-        let project_slug = self.ui.borrow().thread.project_slug.clone();
 
         self.composer.clear();
 
-        // 2. While streaming: `Enter` queues follow-up; `Ctrl+Shift+Enter` / `Steer now` interrupts & steers.
-        if is_streaming
-            && !steer
-            && let Some(conv_id) = active_conv
-        {
-            self.queue_followup_prompt(conv_id, prompt, profile, project_slug);
+        if let Some(conv_id) = active_conv.filter(|_| is_streaming && !nudge) {
+            self.queue_followup_prompt(conv_id, prompt, profile);
             return;
         }
-
-        if steer && let Some(conv_id) = active_conv {
-            self.start_live_stream(
-                prompt,
-                LiveStreamOptions {
-                    profile,
-                    explicit_reply_to: Some(conv_id),
-                    interrupt: true,
-                    ..LiveStreamOptions::default()
-                },
-            );
+        if let Some(conv_id) = active_conv.filter(|_| nudge) {
+            self.nudge(conv_id, prompt, profile);
             return;
         }
-
         self.start_live_stream(
             prompt,
             LiveStreamOptions {
@@ -3208,6 +3207,60 @@ impl ViewerController {
                 ..LiveStreamOptions::default()
             },
         );
+    }
+
+    /// Interrupts the running answer, which goes on with this.
+    fn nudge(self: &Rc<Self>, conv_id: u64, prompt: String, profile: Option<String>) {
+        self.start_live_stream(
+            prompt,
+            LiveStreamOptions {
+                profile,
+                explicit_reply_to: Some(conv_id),
+                interrupt: true,
+                ..LiveStreamOptions::default()
+            },
+        );
+    }
+
+    /// What the open conversation asks, if it does.
+    fn open_question(&self) -> Option<PendingQuestion> {
+        let live = self.live_turn.borrow();
+        if let Some(live) = live.as_ref() {
+            return live.pending_question.clone();
+        }
+        let ui = self.ui.borrow();
+        let last = ui.thread.turns.last()?;
+        (last.status == "needs_attention")
+            .then(|| last.pending_question.clone())
+            .flatten()
+    }
+
+    /// The open conversation, if it asks something.
+    fn asking_conversation(&self) -> Option<u64> {
+        self.open_question()?;
+        let live = self.live_turn.borrow();
+        let live = live
+            .as_ref()
+            .and_then(|lt| lt.conversation_id.or(lt.turn_id));
+        live.or_else(|| {
+            let ui = self.ui.borrow();
+            let last = ui.thread.turns.last()?;
+            last.conversation_id.or(last.turn_id)
+        })
+    }
+
+    /// Presses yes or no. Says whether there was such a button.
+    fn answer_yes_no(self: &Rc<Self>, yes: bool) -> bool {
+        let words = &copy::shared().turn;
+        let asks = self
+            .open_question()
+            .is_some_and(|asked| asked.kind == QuestionKind::YesNo);
+        let Some(conv_id) = self.asking_conversation().filter(|_| asks) else {
+            return false;
+        };
+        let answer = if yes { &words.yes } else { &words.no };
+        self.answer_pending_question(conv_id, answer.clone());
+        true
     }
 
     fn resolve_active_conversation_id(&self) -> Option<u64> {
@@ -3236,26 +3289,18 @@ impl ViewerController {
         conv_id: u64,
         prompt: String,
         profile: Option<String>,
-        project: Option<String>,
     ) {
+        let words = &copy::shared().composer;
         let Some(transport) = self.state.effective_transport() else {
-            self.toasts
-                .show("No daemon transport configured", ToastKind::Error);
+            self.composer.give_back(&prompt);
+            self.toasts.show(&words.not_queued, ToastKind::Error);
             return;
         };
-        let turn_key = self
-            .live_turn
-            .borrow()
-            .as_ref()
-            .and_then(|lt| lt.turn_id.map(|id| id.to_string()))
-            .unwrap_or_else(|| "live".to_string());
-        self.ui
-            .borrow_mut()
-            .turn_runtime(&turn_key)
-            .queued_optimistic
-            .push(prompt.clone());
+        let key = self.waiting.add(conv_id, prompt.clone());
         self.render_current_view();
+        self.scroll_to_bottom_if_following();
 
+        let project = self.ui.borrow().thread.project_slug.clone();
         let c = Rc::clone(self);
         stream::send_queue_prompt_with_transport(
             transport,
@@ -3264,50 +3309,93 @@ impl ViewerController {
             profile,
             project,
             move |res| match res {
-                Ok(_) => {
-                    if let Some(rt) = c.ui.borrow_mut().turns_runtime.get_mut(&turn_key)
-                        && let Some(pos) = rt.queued_optimistic.iter().position(|x| x == &prompt)
-                    {
-                        rt.queued_optimistic.remove(pos);
-                    }
+                Ok(turn) => {
+                    c.waiting.taken(key, turn);
                     if c.state.active_stream_seq.get() == 0 {
                         c.start_attach_stream(conv_id);
                     }
+                    c.render_current_view();
                     c.refresh_feed();
                 }
                 Err(err) => {
-                    if let Some(rt) = c.ui.borrow_mut().turns_runtime.get_mut(&turn_key)
-                        && let Some(pos) = rt.queued_optimistic.iter().position(|x| x == &prompt)
-                    {
-                        rt.queued_optimistic.remove(pos);
-                    }
-                    c.toasts.show(
-                        &format!("Queue follow-up failed: {err:#}"),
-                        ToastKind::Error,
-                    );
+                    tracing::warn!("a follow-up was not queued: {err:#}");
+                    c.waiting.drop_it(key);
+                    c.composer.give_back(&prompt);
+                    c.toasts.show(&words.not_queued, ToastKind::Error);
                     c.render_current_view();
                 }
             },
         );
     }
 
-    fn cancel_thread(self: &Rc<Self>, conv_id: u64) {
-        let Some(transport) = self.state.effective_transport() else {
-            self.toasts
-                .show("No daemon transport configured", ToastKind::Error);
+    /// Takes a message back that waits for its turn. With `nudge` it is asked at
+    /// once instead, which interrupts the running answer.
+    fn take_back(self: &Rc<Self>, key: u64, nudge: bool) {
+        let words = &copy::shared().composer;
+        let failed = if nudge {
+            &words.not_nudged
+        } else {
+            &words.not_removed
+        };
+        let Some(waiting) = self.waiting.get(key) else {
+            return;
+        };
+        let (Some(turn), Some(transport)) = (waiting.turn, self.state.effective_transport()) else {
+            self.toasts.show(failed, ToastKind::Error);
+            return;
+        };
+        self.waiting.set_removed(key, true);
+        self.render_current_view();
+        let c = Rc::clone(self);
+        // The number of its own turn: that of the conversation would stop the answer
+        stream::send_cancel_thread_with_transport(transport, turn, move |res| match res {
+            Ok(Some(_)) => {
+                if nudge {
+                    c.nudge(waiting.conversation, waiting.text, None);
+                }
+                c.refresh_feed();
+            }
+            // Its turn had begun meanwhile
+            Ok(None) => c.refresh_feed(),
+            Err(err) => {
+                tracing::warn!("a follow-up was not taken back: {err:#}");
+                c.waiting.set_removed(key, false);
+                c.toasts.show(failed, ToastKind::Error);
+                c.render_current_view();
+            }
+        });
+    }
+
+    fn stop(self: &Rc<Self>) {
+        let words = &copy::shared().composer;
+        let (Some(conv_id), Some(transport)) = (
+            self.resolve_active_conversation_id(),
+            self.state.effective_transport(),
+        ) else {
+            self.toasts.show(&words.not_stopped, ToastKind::Error);
             return;
         };
         let c = Rc::clone(self);
-        stream::send_cancel_thread_with_transport(transport, conv_id, move |res| match res {
-            Ok(_) => {
-                c.toasts.show("Cancellation requested", ToastKind::Info);
-                c.refresh_feed();
+        stream::send_cancel_thread_with_transport(transport, conv_id, move |res| {
+            if let Err(err) = res {
+                tracing::warn!("the answer was not stopped: {err:#}");
+                c.toasts.show(&words.not_stopped, ToastKind::Error);
             }
-            Err(err) => {
-                c.toasts
-                    .show(&format!("Cancel failed: {err:#}"), ToastKind::Error);
-            }
+            c.refresh_feed();
         });
+    }
+
+    /// When a running turn began. The stream does not tell it, the list does.
+    fn work_began(&self, turn_id: u64) -> Option<i64> {
+        let live = self.live_turn.borrow();
+        let known = live.as_ref().filter(|lt| lt.turn_id == Some(turn_id));
+        known.and_then(|lt| lt.started_ms).or_else(|| {
+            let ui = self.ui.borrow();
+            let feed = ui.feed.as_ref()?;
+            let thread = feed.active_threads.iter().find(|t| t.turn_id == turn_id)?;
+            let secs = i64::try_from(thread.elapsed_secs).ok()?;
+            Some(store::unix_timestamp_ms() - secs * 1000)
+        })
     }
 
     fn answer_pending_question(self: &Rc<Self>, conv_id: u64, answer: String) {
@@ -3316,7 +3404,9 @@ impl ViewerController {
                 .show("No daemon transport configured", ToastKind::Error);
             return;
         };
-        if let Some(ref mut lt) = *self.live_turn.borrow_mut() {
+        let here = self.asking_conversation() == Some(conv_id);
+        let asked = self.open_question().filter(|_| here);
+        if let Some(lt) = self.live_turn.borrow_mut().as_mut().filter(|_| here) {
             lt.pending_question = None;
             lt.status = "running".to_string();
         }
@@ -3326,7 +3416,7 @@ impl ViewerController {
         stream::send_answer_question_with_transport(
             transport,
             conv_id,
-            answer,
+            answer.clone(),
             move |res| match res {
                 Ok(()) => {
                     if c.state.active_stream_seq.get() == 0 {
@@ -3335,8 +3425,21 @@ impl ViewerController {
                     c.refresh_feed();
                 }
                 Err(err) => {
+                    tracing::warn!("an answer was not sent: {err:#}");
+                    if let Some(lt) = c.live_turn.borrow_mut().as_mut()
+                        && asked.is_some()
+                        && lt.conversation_id == Some(conv_id)
+                    {
+                        lt.pending_question = asked;
+                        lt.status = "needs_attention".to_string();
+                    }
+                    let words = copy::shared();
+                    if here && answer != words.turn.yes && answer != words.turn.no {
+                        c.composer.give_back(&answer);
+                    }
                     c.toasts
-                        .show(&format!("Failed sending reply: {err:#}"), ToastKind::Error);
+                        .show(&words.composer.answer_not_sent, ToastKind::Error);
+                    c.render_current_view();
                 }
             },
         );
@@ -3384,6 +3487,7 @@ impl ViewerController {
             pending_question: None,
             queued_messages: Vec::new(),
             created_at,
+            started_ms: Some(store::unix_timestamp_ms()),
         });
         {
             let mut ui = self.ui.borrow_mut();
@@ -3565,6 +3669,9 @@ impl ViewerController {
                 self.state.active_conversation_id.set(Some(conversation_id));
                 self.state.latest_turn_id.set(Some(turn_id));
                 sync_instance_target(&self.state);
+                let told: Vec<String> = queued_messages.iter().map(|m| m.text.clone()).collect();
+                self.waiting.began(conversation_id, turn_id, &told);
+                let started_ms = self.work_began(turn_id);
                 *self.live_turn.borrow_mut() = Some(LiveTurnView {
                     turn_id: Some(turn_id),
                     conversation_id: Some(conversation_id),
@@ -3580,6 +3687,7 @@ impl ViewerController {
                     pending_question,
                     queued_messages,
                     created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
+                    started_ms,
                 });
                 self.ui.borrow_mut().is_streaming = true;
                 self.render_current_view();
@@ -3605,6 +3713,7 @@ impl ViewerController {
                         status: "running".to_string(),
                         progress: Some(copy::shared().turn.thinking.clone()),
                         created_at: store::format_local_timestamp(store::unix_timestamp_ms()),
+                        started_ms: Some(store::unix_timestamp_ms()),
                         ..LiveTurnView::default()
                     });
                 }
@@ -3724,7 +3833,8 @@ impl ViewerController {
                 self.state.active_conversation_id.set(None);
                 self.state.latest_turn_id.set(Some(id));
                 self.state.hidden_turn_cache.borrow_mut().insert(id, false);
-                *self.live_turn.borrow_mut() = None;
+                let live = self.live_turn.borrow_mut().take();
+                let more = live.is_some_and(|lt| !lt.queued_messages.is_empty());
 
                 let c = ctx.borrow();
                 let resolved_project = project_slug.or_else(|| c.requested_project.clone());
@@ -3788,6 +3898,10 @@ impl ViewerController {
                     last.file = None;
                 }
                 persist_view_state_async(&self.state);
+                // What was queued is asked next
+                if more || self.waiting.any(conversation_id) {
+                    self.start_attach_stream(conversation_id);
+                }
                 self.render_current_view();
                 self.scroll_to_bottom_if_following();
                 self.mark_seen();
@@ -3795,12 +3909,21 @@ impl ViewerController {
             }
             StreamUiEvent::Error { message, .. } => {
                 clear_stream_slot_if_current(&self.state, seq);
-                self.state.active_conversation_id.set(None);
+                let conversation = self.state.active_conversation_id.take();
                 self.state.active_thread.borrow_mut().active_conversation_id = None;
-                *self.live_turn.borrow_mut() = None;
+                let live = self.live_turn.borrow_mut().take();
                 self.ui.borrow_mut().is_streaming = false;
-                self.toasts.show(&message, ToastKind::Error);
-                self.render_current_view();
+                let turn = live.and_then(|lt| lt.turn_id);
+                // What is stored says how it ended, in its place, and what goes on
+                if let Some(turn) = turn {
+                    self.open_turn_at_scroll(turn, self.main_scroll.vadjustment().value());
+                } else {
+                    self.toasts.show(&message, ToastKind::Error);
+                    if let Some(next) = conversation.filter(|id| self.waiting.any(*id)) {
+                        self.start_attach_stream(next);
+                    }
+                    self.render_current_view();
+                }
                 self.refresh_feed();
             }
             StreamUiEvent::AttachUnavailable {
@@ -3810,6 +3933,7 @@ impl ViewerController {
                 *self.live_turn.borrow_mut() = None;
                 self.ui.borrow_mut().is_streaming = false;
                 self.state.active_conversation_id.set(None);
+                self.waiting.ended(conversation_id);
                 let target_tid = self.state.latest_turn_id.get().unwrap_or(conversation_id);
                 self.open_turn(target_tid);
             }
@@ -4201,6 +4325,11 @@ fn setup_live_theme_watcher(ctrl: &Rc<ViewerController>) {
                 *c.current_palette.borrow_mut() = Some(pal);
                 changed = true;
             }
+            let desktop = DesktopTheme::load();
+            if desktop.is_some() && *c.desktop_theme.borrow() != desktop {
+                *c.desktop_theme.borrow_mut() = desktop;
+                changed = true;
+            }
             if changed {
                 c.apply_theme_css();
                 c.render_current_view();
@@ -4261,7 +4390,8 @@ fn attach_theme_dir_monitor(
             f.basename()
                 .and_then(|n| n.into_os_string().into_string().ok())
                 .is_some_and(|name| {
-                    name == "palette.json" || name == "mode" || name.starts_with('.')
+                    matches!(name.as_str(), "theme.json" | "palette.json" | "mode")
+                        || name.starts_with('.')
                 })
         });
         if !relevant || pending.get() {
