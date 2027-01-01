@@ -180,8 +180,7 @@ pub struct Jump {
     pub hop: f64,
 }
 
-/// The wave of a running turn. The rest of its `wave` is for the apps that draw
-/// the wave of before.
+/// The wave of a running turn.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnLook {

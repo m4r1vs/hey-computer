@@ -26,7 +26,7 @@ mod tests;
 
 use serde::Deserialize;
 
-pub use data::{Mood, Shape, turn};
+pub use data::{Mood, turn};
 
 /// A color with red, green, blue and alpha from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
