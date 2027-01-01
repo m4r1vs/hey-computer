@@ -995,8 +995,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
     let on_event = make_stream_event_sink(Arc::clone(&state), ctx);
 
     let abort_opt = if resolved_attachments.is_empty() {
-        stream::spawn_ask_stream_from(
-            args.source,
+        stream::spawn_ask_stream_with_sink(
             AskStreamParams {
                 socket: socket_path,
                 transport: Some(eff_transport),
@@ -1007,6 +1006,7 @@ async fn handle_ask(state: Arc<BridgeState>, args: AskArgs) -> Result<Value> {
                 interrupt: args.interrupt,
                 new_conversation,
                 project: None,
+                source: args.source,
             },
             on_event,
         )

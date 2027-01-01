@@ -180,6 +180,8 @@ pub struct AskStreamParams {
     pub interrupt: bool,
     pub new_conversation: bool,
     pub project: Option<String>,
+    /// The daemon speaks no answer that goes to a stream. Who asks for a spoken one reads it aloud.
+    pub source: InputSource,
 }
 
 pub struct AttachStreamParams {
@@ -572,15 +574,6 @@ pub fn spawn_ask_stream_with_sink(
     params: AskStreamParams,
     on_event: Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
 ) -> Option<tokio::task::AbortHandle> {
-    spawn_ask_stream_from(InputSource::Typed, params, on_event)
-}
-
-/// As [`spawn_ask_stream_with_sink`], for a prompt that may have been spoken.
-pub fn spawn_ask_stream_from(
-    source: InputSource,
-    params: AskStreamParams,
-    on_event: Arc<dyn Fn(StreamUiEvent) + Send + Sync>,
-) -> Option<tokio::task::AbortHandle> {
     let rt = match viewer_runtime() {
         Ok(rt) => rt,
         Err(err) => {
@@ -612,7 +605,7 @@ pub fn spawn_ask_stream_from(
             profile: params.profile,
             suppress_token: None,
             attachments: Vec::new(),
-            source,
+            source: params.source,
             reply_to: if params.new_conversation {
                 None
             } else {

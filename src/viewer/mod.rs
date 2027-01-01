@@ -49,7 +49,7 @@ use hey_computer::config::Config;
 use hey_computer::copy;
 use hey_computer::ipc;
 use hey_computer::protocol::{
-    InboxMessage, PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec,
+    InboxMessage, InputSource, PendingQuestion, QuestionKind, StatusNote, TurnWidget, WidgetSpec,
 };
 use hey_computer::render::{ExportDocument, ExportFormat, ExportScope, ExportTurn};
 use hey_computer::store;
@@ -3567,6 +3567,7 @@ impl ViewerController {
                 interrupt: opts.interrupt,
                 new_conversation: false,
                 project,
+                source: InputSource::Typed,
             },
             move |ev| deliver_stream_event(seq, ev),
         );
