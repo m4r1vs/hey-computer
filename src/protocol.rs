@@ -137,7 +137,10 @@ impl std::fmt::Debug for Base64Data {
 }
 
 /// Version advertised in [`WsServerFrame::Hello`].
-pub const WS_PROTOCOL_VERSION: u32 = 2;
+pub const WS_PROTOCOL_VERSION: u32 = 3;
+/// The first version whose server knows [`Request::TurnSeen`], and that says which request it could
+/// not read. An older one answers both with an error without a request id.
+pub const WS_TURN_SEEN_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -4576,7 +4579,7 @@ mod tests {
 
     #[test]
     fn node_types_and_v2_frames_round_trip() {
-        assert_eq!(WS_PROTOCOL_VERSION, 2);
+        assert_eq!(WS_PROTOCOL_VERSION, 3);
 
         let caps = NodeCapabilities::from_names([
             "gather_context",
