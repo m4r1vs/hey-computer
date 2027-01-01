@@ -42,23 +42,24 @@ struct ConversationRows: View {
 
     @ViewBuilder private func line(_ row: ConversationRow, at now: Date) -> some View {
         let isSelected = picker.selection == row.id
+        let mark: RowMark = !isSelected ? .none : !hasHeadings ? .filled : picker.mover == .pointer ? .pointed : .outlined
         if let question = row.question {
             QuestionCard(
                 question: question, heading: .init(title: row.title, time: time(of: row, at: now)),
                 choices: question.choices(appState.copy), chosen: isSelected ? picker.choice : nil,
                 problem: picker.problems[row.id], copy: appState.copy
             ) { picker.answer($0, of: row) }
-                .overlay { if isSelected { RoundedRectangle(cornerRadius: 26).strokeBorder(.accentText, lineWidth: 2) } }
+                .overlay { if mark == .filled || mark == .outlined { RoundedRectangle(cornerRadius: 26).strokeBorder(.accentText, lineWidth: 2) } }
                 .contentShape(.rect(cornerRadius: 26))
                 .onTapGesture { picker.open(row) }
-                .onHover { if $0 { picker.select(row.id, byKeys: false) } }
+                .onHover { picker.point(at: row.id, $0) }
                 .padding(.bottom, 4)
         } else {
             Button { picker.open(row) } label: {
-                ConversationLine(row: row, time: time(of: row, at: now), copy: appState.copy, isSelected: isSelected)
+                ConversationLine(row: row, time: time(of: row, at: now), copy: appState.copy, mark: mark)
             }
             .buttonStyle(.plain)
-            .onHover { if $0 { picker.select(row.id, byKeys: false) } }
+            .onHover { picker.point(at: row.id, $0) }
         }
     }
 
@@ -88,6 +89,10 @@ struct ConversationRows: View {
     }
 }
 
+/// How the chosen row stands out. The switcher is all about choosing. On the page that would be louder than what
+/// is on it, a question above all.
+private enum RowMark { case none, filled, outlined, pointed }
+
 /// Where the rows end, from the top of the list.
 struct RowEnds: PreferenceKey {
     static let defaultValue: [CGFloat] = []
@@ -109,7 +114,7 @@ private struct ConversationLine: View {
     let row: ConversationRow
     let time: Text
     let copy: SharedCopy
-    let isSelected: Bool
+    let mark: RowMark
 
     var body: some View {
         HStack(spacing: 10) {
@@ -138,15 +143,22 @@ private struct ConversationLine: View {
         .foregroundStyle(ink(.primary))
         .padding(.horizontal, 20)
         .frame(height: Self.height)
-        .background { if isSelected { SelectedFill() } }
+        .background {
+            switch mark {
+            case .none: EmptyView()
+            case .filled: SelectedFill()
+            case .outlined: Capsule().fill(.primary.opacity(0.06)).overlay { Capsule().strokeBorder(.accentText, lineWidth: 2) }
+            case .pointed: Capsule().fill(.primary.opacity(0.06))
+            }
+        }
         .contentShape(.capsule)
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(mark == .none ? [] : .isSelected)
     }
 
-    /// On the fill of the selected one everything is white.
+    /// On the fill everything is white.
     private func ink(_ style: some ShapeStyle) -> AnyShapeStyle {
-        isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(style)
+        mark == .filled ? AnyShapeStyle(.white) : AnyShapeStyle(style)
     }
 }
 

@@ -62,6 +62,12 @@ final class WindowGallery: XCTestCase {
                     let state = try await Self.state(file, scene, in: folder)
                     let window = WindowView(appState: state)
                     try await draw(scene.rawValue, window)
+                    // Down to the one that failed.
+                    if scene == .list, name == "olive" {
+                        try await draw("list-tall", window, NSSize(width: 1_120, height: 1_250))
+                        for _ in 0..<2 { state.library.move(by: 1) }
+                        try await draw("list-keys", window)
+                    }
                     if scene == .thread, name == "olive" {
                         try await draw("thread-small", window, NSSize(width: 760, height: 520))
                         state.switcher.reset()
@@ -70,9 +76,17 @@ final class WindowGallery: XCTestCase {
                     }
                     await state.bridge.stop()
                 }
-                let state = try await Self.state(file, .list, in: folder)
                 let presentation = PromptPresentation()
                 presentation.isOpen = true
+                let prompt = try await Self.state(file, .question, in: folder, isPrompt: true)
+                // The system tells it in the app.
+                prompt.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
+                try await draw(
+                    "ask", PromptView(appState: prompt, presentation: presentation).background { OverlayTests.behind(isDark) },
+                    NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
+                )
+                await prompt.bridge.stop()
+                let state = try await Self.state(file, .list, in: folder)
                 let picker = ConversationPicker(appState: state, limit: 9) { _ in }
                 picker.selectFirst()
                 try await draw("alone", SwitcherOverlay(
@@ -111,6 +125,48 @@ final class WindowGallery: XCTestCase {
         }
     }
 
+    /// The title lies where the title bar of the system is, which must not take its clicks.
+    func testTheTitleTakesAClick() async throws {
+        guard ProcessInfo.processInfo.environment["HC_GALLERY"] != nil else { throw XCTSkip("set HC_GALLERY to a folder") }
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        object_setClass(NSApplication.shared, FrontApp.self)
+        let state = try await Self.state(URL(fileURLWithPath: "/nowhere"), .thread, in: FileManager.default.temporaryDirectory)
+        // As the app makes it, in a window that stays out of sight.
+        let real = AppDelegate.makeWindow(state)
+        let window = FarWindow(contentRect: real.frame, styleMask: real.styleMask, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        (window.titleVisibility, window.titlebarAppearsTransparent) = (real.titleVisibility, real.titlebarAppearsTransparent)
+        window.toolbar = NSToolbar()
+        (window.toolbarStyle, window.titlebarSeparatorStyle) = (real.toolbarStyle, real.titlebarSeparatorStyle)
+        let content = real.contentViewController
+        real.contentViewController = nil
+        window.contentViewController = content
+        Self.window = window
+        let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
+        let frame = NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 1_000, height: 700)
+        window.setFrame(frame, display: false)
+        window.orderBack(nil)
+        defer { window.close() }
+        precondition(!NSScreen.screens.contains { $0.frame.intersects(window.frame) }, "the window could be seen")
+        try await Task.sleep(for: .milliseconds(600))
+        func click(_ x: CGFloat, fromTop y: CGFloat = 26) async throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: x, y: 700 - y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                )))
+            }
+            try await Task.sleep(for: .milliseconds(600))
+        }
+        try await click(560)
+        XCTAssertFalse(state.switcherVisible, "there is nothing")
+        try await click(140)
+        XCTAssertTrue(state.switcherVisible)
+        try await click(500, fromTop: 690)
+        XCTAssertFalse(state.switcherVisible, "a click beside it closes it")
+        await state.bridge.stop()
+    }
+
     private static func card(_ fixture: String) throws -> some View {
         let file = URL(fileURLWithPath: #filePath).appendingPathComponent("../../../../../tests/fixtures/widgets/\(fixture).json")
         let raw = try JSONDecoder().decode(AnyCodable.self, from: Data(contentsOf: file.standardizedFileURL))
@@ -135,7 +191,7 @@ final class WindowGallery: XCTestCase {
     }
     """#
 
-    private static func state(_ palette: URL, _ scene: Scene, in folder: URL) async throws -> AppState {
+    private static func state(_ palette: URL, _ scene: Scene, in folder: URL, isPrompt: Bool = false) async throws -> AppState {
         let question = PendingQuestion(question: "Do you want me to book the ferry at nine?", kind: "yes_no", askedAtMs: 1)
         func words(_ count: Int) -> String {
             (1...count).map { "<h2>Part \($0)</h2><p>The ferry to the island leaves from the <strong>north quay</strong> at \($0) o'clock. It takes the long way when the wind is from the west, and nobody minds.</p><ul><li>a rope</li><li>a lamp</li></ul>" }.joined()
@@ -182,11 +238,11 @@ final class WindowGallery: XCTestCase {
         try bridge.write(to: script, atomically: true, encoding: .utf8)
         try JSONSerialization.data(withJSONObject: data).write(to: URL(fileURLWithPath: script.path + ".json"))
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-        let state = AppState(bridge: BridgeClient(binaryOverride: script.path), themeManager: ThemeManager(paletteFile: palette))
+        let state = AppState(bridge: BridgeClient(binaryOverride: script.path), themeManager: ThemeManager(paletteFile: palette), isPrompt: isPrompt)
         state.conversation.view.pool.onCreate = OverlayTests.letItPaint
         await state.boot()
         switch scene {
-        case .list, .none: state.library.selectFirst()
+        case .list, .none: break
         case .search:
             state.library.query = "ferry"
             try await Task.sleep(for: .milliseconds(400))
@@ -202,6 +258,7 @@ final class WindowGallery: XCTestCase {
             state.conversation.receive(.queued(conversationId: 3, message: InboxMessage(text: "And take the bicycles along.", turnId: 31)), stream: nil)
             state.conversation.receive("stream_inbox_queued", ["conversationId": 3, "message": ["text": "And take the bicycles along.", "from": "user"]], stream: 1)
             state.composerText = "Window seats, if there are any"
+            state.conversation.view.scroll(to: .end)
         case .question: state.conversation.view.scroll(to: .end)
         case .switcher:
             state.switcher.reset()

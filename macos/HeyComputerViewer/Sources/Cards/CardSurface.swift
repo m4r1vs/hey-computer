@@ -300,20 +300,22 @@ public struct AccentText: ShapeStyle {
 
 extension View {
     /// For a button that is filled with the accent, and has white words on it.
-    public func prominentTint() -> some View { modifier(ProminentTint()) }
+    public func prominentTint(_ color: Color? = nil) -> some View { modifier(ProminentTint(color: color)) }
 }
 
-/// The accent, as dark as white words on it need. On a dark page it is a light color.
+/// The accent, or another color, as dark as white words on it need. On a dark page it is a light color.
 struct ProminentTint: ViewModifier {
+    var color: Color?
     @Environment(\.self) private var environment
 
-    static func color(in environment: EnvironmentValues) -> Color {
-        let colors = (0...20).lazy.map { environment.cardAccent.mix(with: .black, by: Double($0) / 20, in: .device) }
+    static func color(_ color: Color? = nil, in environment: EnvironmentValues) -> Color {
+        let color = color ?? environment.cardAccent
+        let colors = (0...20).lazy.map { color.mix(with: .black, by: Double($0) / 20, in: .device) }
         // Some more than the 4.5 that they need: the system shades its buttons.
         return colors.first { 1.05 / ($0.resolve(in: environment).luminance + 0.05) >= 5.2 } ?? .black
     }
 
-    func body(content: Content) -> some View { content.tint(Self.color(in: environment)) }
+    func body(content: Content) -> some View { content.tint(Self.color(color, in: environment)) }
 }
 
 extension ShapeStyle where Self == SmallPrint {

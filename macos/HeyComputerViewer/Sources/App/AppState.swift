@@ -236,7 +236,7 @@ public final class AppState {
     /// Nothing is open, or about to be.
     var showsList: Bool { if case .nothing = page.content { true } else { false } }
     /// For the page of all conversations.
-    @ObservationIgnored private(set) lazy var library = ConversationPicker(appState: self) { [weak self] in self?.openConversation($0) }
+    @ObservationIgnored private(set) lazy var library = ConversationPicker(appState: self, startsAtFirst: false) { [weak self] in self?.openConversation($0) }
     /// For the switcher of the window. The one that opens alone has its own.
     @ObservationIgnored private(set) lazy var switcher = ConversationPicker(appState: self, limit: 9) { [weak self] in self?.openConversation($0) }
     /// Whether a person has its page before them, and not only open. Set by the owner of the window.
@@ -675,7 +675,8 @@ public final class AppState {
     /// The page of all conversations.
     public func showList(looksFor words: String? = nil) {
         switcherVisible = false
-        library.query = words ?? ""
+        library.reset()
+        if let words { library.query = words }
         if showsList { opening = nil } else {
             leaveStreams(of: page.number)
             closePage()
@@ -830,10 +831,10 @@ public final class AppState {
     }
 
     /// Text that does not come from the composer. It is there afterwards if it could not be sent.
-    func sendPromptText(_ text: String, to target: Target, interrupt: Bool = false) async {
+    func sendPromptText(_ text: String, to target: Target) async {
         let draft = Draft(text: text)
         let number = open(target)
-        await inOrder(draft) { await self.deliver(text, draft, on: number, interrupt: interrupt) }
+        await inOrder(draft) { await self.deliver(text, draft, on: number) }
     }
 
     private struct Draft {
@@ -1089,6 +1090,7 @@ public final class AppState {
         guard let turn = message.turnId else { return }
         let page = page.number
         let problem = action == .nudge ? copy.composer.notNudged : copy.composer.notRemoved
+        if action == .nudge, isAwaitingAnswer { return showToast(problem, kind: .warning) }
         do {
             // By its own number this stops it alone, and only while it waits.
             let reply = try await bridge.send(command: "cancel_thread", fields: ["conversation_id": .uint(turn)])
@@ -1097,7 +1099,20 @@ public final class AppState {
             return showToast("\(problem): \(error.localizedDescription)", kind: .error)
         }
         conversation.receive(.withdrawn(turnId: turn), stream: nil)
-        if action == .nudge { await sendPromptText(message.text, to: .page(page), interrupt: true) }
+        if action == .nudge { await nudge(message.text, on: page) }
+    }
+
+    private func nudge(_ text: String, on page: Int) async {
+        let draft = Draft(text: text)
+        await inOrder(draft) {
+            // While a question is open, the daemon takes whatever is sent as the answer to it. One can have come
+            // since the button was pressed.
+            guard self.page.number != page || !self.isAwaitingAnswer else {
+                self.showToast(self.copy.composer.notNudged, kind: .warning)
+                return .failed
+            }
+            return await self.deliver(text, draft, on: page, interrupt: true)
+        }
     }
 
     func attach(to conversationId: UInt64) async throws {

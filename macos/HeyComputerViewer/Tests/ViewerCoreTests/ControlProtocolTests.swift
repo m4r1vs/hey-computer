@@ -55,6 +55,7 @@ final class ControlProtocolTests: XCTestCase {
             XCTAssertEqual(try ViewerCLIArgs.parse(flags).get(), OpenRequest(history: true), "\(flags)")
         }
         XCTAssertEqual(try ViewerCLIArgs.parse(["--new"]).get(), OpenRequest(ask: true))
+        XCTAssertTrue(try ViewerCLIArgs.parse(["--ask", "--project", "boat"]).get().ask, "the prompt goes before the list")
         for link in ["projects", "projects/boat", "schedules", "memory", "new", "open?memory=1", "open?project=boat", "open?new=1"] {
             let url = try XCTUnwrap(URL(string: "hey-computer://\(link)"))
             XCTAssertEqual(OpenRequest.from(url: url), OpenRequest(history: true), link)

@@ -592,9 +592,6 @@ final class NativeConversationTests: XCTestCase {
         try await daemon.start()
         await launch()
         await state.handleOpenRequest(OpenRequest(schedule: "harbour-check"))
-        let hasCommand = (try? await state.bridge.send(command: "schedule_run", fields: ["name": "harbour-check"])) != nil
-        // An older bridge than this app does not know it.
-        guard hasCommand else { return XCTAssertTrue(state.showsList) }
         XCTAssertEqual(turns.last?.turn.turnId, 2)
         state.showList()
         await state.handleOpenRequest(OpenRequest(schedule: "nothing of this name"))

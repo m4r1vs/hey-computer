@@ -187,7 +187,8 @@ public struct WindowView: View {
         ZStack(alignment: .top) {
             if appState.switcherVisible {
                 // Nothing below is dark for it. A click there puts it away.
-                Color.clear.contentShape(.rect).onTapGesture { appState.switcherVisible = false }.accessibilityHidden(true)
+                Button { appState.switcherVisible = false } label: { Color.clear.contentShape(.rect) }
+                    .buttonStyle(.plain).focusable(false).accessibilityHidden(true)
             }
             GlassEffectContainer {
                 if appState.switcherVisible {
@@ -229,7 +230,7 @@ public struct WindowView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .frame(minWidth: 20, minHeight: 20)
-                        .background { Capsule().fill(appState.themeManager.needsYou).tint(appState.themeManager.needsYou).prominentTint() }
+                        .background { Capsule().fill(.tint).prominentTint(appState.themeManager.needsYou) }
                         .accessibilityLabel(appState.copy.list.waiting(waiting))
                 }
             }

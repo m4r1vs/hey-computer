@@ -137,7 +137,9 @@ struct SwitcherOverlay: View {
             .scaleEffect(presentation.isOpen || isStill ? 1 : 0.95, anchor: .top)
             .padding(.top, Self.top)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background { Color.clear.contentShape(.rect).onTapGesture(perform: close).accessibilityHidden(true) }
+            .background {
+                Button(action: close) { Color.clear.contentShape(.rect) }.buttonStyle(.plain).focusable(false).accessibilityHidden(true)
+            }
         }
         .opacity(presentation.isOpen ? 1 : 0)
         .animation(.smooth(duration: PromptPresentation.fade), value: presentation.isOpen)

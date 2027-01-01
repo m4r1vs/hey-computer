@@ -207,12 +207,17 @@ private struct PendingCard: View {
 /// Follow-ups that wait until the turn is over.
 public struct TurnQueue: View {
     let messages: [InboxMessage]
+    let canNudge: Bool
     /// Only one that was sent from here can be taken back: it has the number of its turn.
     let act: (QueueAction, InboxMessage) -> Void
     let copy: SharedCopy
 
-    public init(messages: [InboxMessage], act: @escaping (QueueAction, InboxMessage) -> Void = { _, _ in }, copy: SharedCopy) {
+    public init(
+        messages: [InboxMessage], canNudge: Bool = true, act: @escaping (QueueAction, InboxMessage) -> Void = { _, _ in },
+        copy: SharedCopy
+    ) {
         self.messages = messages
+        self.canNudge = canNudge
         self.act = act
         self.copy = copy
     }
@@ -241,8 +246,8 @@ public struct TurnQueue: View {
 
     private func actions(for message: InboxMessage) -> some View {
         HStack(spacing: 8) {
-            Button(copy.composer.nudgeNow) { act(.nudge, message) }.help(copy.composer.nudgeHint)
             Button(copy.composer.remove) { act(.remove, message) }
+            if canNudge { Button(copy.composer.nudgeNow) { act(.nudge, message) }.help(copy.composer.nudgeHint) }
         }
         .quietButton()
         .buttonBorderShape(.capsule)
