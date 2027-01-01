@@ -511,7 +511,7 @@ private fun QuestionScreen(
         ) {
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth().transformedHeight(this, transformationSpec),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 ) {
@@ -770,25 +770,20 @@ private fun PlainAnswerScreen(
                         textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 28.dp)
-                            .transformedHeight(this, transformationSpec),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp),
                     )
                 }
             }
             item {
                 // On the page itself, as on the phone, and as far from the sides as the round edge needs it: nearer to
-                // them the first and last letters of a line are gone long before the line is.
+                // them the first and last letters of a line are gone long before the line is. It keeps its height at
+                // the edges, where a surface shrinks: text that does not shrink with it loses its last line.
                 Text(
                     text = answerText.ifBlank { SharedCopy.shared.turn.noOutput },
                     style = MaterialTheme.typography.answer,
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Start,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 22.dp)
-                        .transformedHeight(this, transformationSpec),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp),
                 )
             }
             if (handoffError != null) {
