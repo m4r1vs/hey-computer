@@ -277,6 +277,7 @@ window.hc-window {
   font-size: 14px;
   font-weight: 600;
 }
+.hc-list-problem { margin: 4px 20px 12px 20px; color: var(--error); font-size: 14px; font-weight: 600; }
 .hc-list-empty { padding: 48px 20px; color: var(--on-surface-variant); }
 .hc-button {
   min-height: 40px;
@@ -303,6 +304,19 @@ window.hc-window {
 .hc-row.hc-row-first { border-top-left-radius: 20px; border-top-right-radius: 20px; }
 .hc-row.hc-row-last { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
 .hc-row.hc-row-selected { border-radius: 20px; box-shadow: inset 0 0 0 2px var(--primary); }
+/* Of a question the outline, as its color says more */
+.hc-row.hc-row-asks.hc-row-selected { box-shadow: inset 0 0 0 2px var(--on-needs-you); }
+/* The switcher is there to choose, so the choice is as plain as it can be */
+.hc-switcher-rows .hc-row.hc-row-selected:not(.hc-row-asks) {
+  background: var(--primary);
+  color: var(--on-primary);
+  box-shadow: none;
+}
+.hc-switcher-rows .hc-row.hc-row-selected:not(.hc-row-asks) .hc-row-line,
+.hc-switcher-rows .hc-row.hc-row-selected:not(.hc-row-asks) .hc-row-time { color: var(--on-primary); }
+.hc-switcher-rows .hc-row.hc-row-selected .hc-mark-running { color: var(--on-primary); }
+.hc-switcher-rows .hc-row.hc-row-selected .hc-mark-queued,
+.hc-switcher-rows .hc-row.hc-row-selected .hc-unseen-dot { background: var(--on-primary); }
 .hc-row-title { font-size: 15px; font-weight: 600; }
 .hc-row-line { font-size: 13px; font-weight: 400; color: var(--on-surface-variant); }
 .hc-row-time {
@@ -317,8 +331,9 @@ window.hc-window {
   color: var(--on-needs-you);
 }
 .hc-row.hc-row-asks .hc-row-line, .hc-row.hc-row-asks .hc-row-time { color: var(--on-needs-you); opacity: 0.8; }
-.hc-row-question { font-family: "Reforma 1969", "Reforma 2018", Georgia, serif; font-size: 21px; font-weight: 500; line-height: 1; margin: 10px 0 0 50px; }
-.hc-row-answers { margin: 14px 0 0 50px; }
+.hc-row-question { font-family: "Reforma 1969", "Reforma 2018", Georgia, serif; font-size: 21px; font-weight: 700; line-height: 1; margin-top: 12px; }
+.hc-row-answers { margin-top: 14px; }
+.hc-row-answers:disabled { opacity: 0.5; }
 .hc-answer {
   min-height: 40px;
   min-width: 72px;
@@ -340,6 +355,9 @@ window.hc-window {
 .hc-mark-running { color: var(--primary); }
 .hc-mark-failed { color: var(--error); }
 .hc-mark-failed .hc-mark-sign { color: var(--on-error); font-size: 13px; font-weight: 800; }
+.hc-mark-queued { min-width: 10px; min-height: 10px; border-radius: 5px; background: var(--outline); }
+.hc-row-failed { color: var(--error); }
+.hc-row-failed > label:first-child { font-weight: 800; }
 
 /* ---- Small buttons ---- */
 .hc-pill-btn {
@@ -400,15 +418,15 @@ window.hc-window {
   font-size: 16px;
   line-height: 1.2;
 }
+.hc-waiting { margin-bottom: 16px; }
 .hc-bubble.hc-waits {
-  padding: 6px 6px 6px 18px;
-  margin-bottom: 8px;
-  border-radius: 24px 24px 6px 24px;
+  padding: 11px 18px 11px 14px;
+  margin-bottom: 6px;
   background: transparent;
   box-shadow: inset 0 0 0 1px var(--outline-variant);
   color: var(--on-surface-variant);
 }
-.hc-bubble.hc-waits > label { margin: 5px 12px 5px 0; }
+.hc-bubble.hc-waits > sign { margin: 1px 8px 0 0; }
 .hc-small-button {
   min-height: 34px;
   min-width: 0;

@@ -901,7 +901,7 @@ pub async fn cancel_thread_async(
     }
 }
 
-/// Send `Request::Cancel` on the shared Tokio runtime and invoke `on_done` with the result.
+/// Send `Request::Cancel` on the shared Tokio runtime and then calls `on_done` with the result.
 pub fn send_cancel_thread_with_callback(
     transport: Transport,
     conversation_id: u64,
@@ -940,7 +940,7 @@ pub async fn answer_question_async(
     }
 }
 
-/// Send `Request::AnswerQuestion` on the shared Tokio runtime and invoke `on_done`.
+/// Send `Request::AnswerQuestion` on the shared Tokio runtime and then calls `on_done`.
 pub fn send_answer_question_with_callback(
     transport: Transport,
     conversation_id: u64,
@@ -985,13 +985,15 @@ pub fn send_turn_seen(transport: Transport, turn_id: u64) {
     }
 }
 
-/// Async helper to queue a follow-up prompt onto an active conversation via `transport`.
+/// Async helper to send a prompt to an active conversation via `transport`. It waits there for its
+/// turn, or with `interrupt` ends the running one.
 pub async fn queue_prompt_async(
     transport: &Transport,
     prompt: String,
     conversation_id: u64,
     profile: Option<String>,
     project: Option<String>,
+    interrupt: bool,
 ) -> Result<u64> {
     let origin = if transport.is_direct_remote() {
         Some(transport::build_origin_context(
@@ -1010,7 +1012,7 @@ pub async fn queue_prompt_async(
         attachments: Vec::new(),
         source: InputSource::Typed,
         reply_to: Some(conversation_id),
-        interrupt: false,
+        interrupt,
         thread_hop: 0,
         stream: false,
         distill: false,
@@ -1026,13 +1028,14 @@ pub async fn queue_prompt_async(
     transport.ask_request(&req).await.map(|(id, _)| id)
 }
 
-/// Queue a follow-up prompt on the shared Tokio runtime and invoke `on_done`.
+/// Does what [`queue_prompt_async`] does on the shared Tokio runtime and then calls `on_done`.
 pub fn send_queue_prompt_with_callback(
     transport: Transport,
     prompt: String,
     conversation_id: u64,
     profile: Option<String>,
     project: Option<String>,
+    interrupt: bool,
     on_done: impl FnOnce(Result<u64>) + Send + 'static,
 ) {
     let rt = match viewer_runtime() {
@@ -1043,7 +1046,15 @@ pub fn send_queue_prompt_with_callback(
         }
     };
     rt.spawn(async move {
-        let res = queue_prompt_async(&transport, prompt, conversation_id, profile, project).await;
+        let res = queue_prompt_async(
+            &transport,
+            prompt,
+            conversation_id,
+            profile,
+            project,
+            interrupt,
+        )
+        .await;
         on_done(res);
     });
 }
@@ -1057,7 +1068,7 @@ pub async fn schedule_run_async(transport: &Transport, target: String) -> Result
     }
 }
 
-/// Trigger `Request::ScheduleRun` on the shared Tokio runtime and invoke `on_done`.
+/// Trigger `Request::ScheduleRun` on the shared Tokio runtime and then calls `on_done`.
 pub fn send_schedule_run_with_callback(
     transport: Option<Transport>,
     target: String,

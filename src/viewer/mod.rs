@@ -67,7 +67,7 @@ use self::actions::{
 };
 use self::cards::CardCallbacks;
 use self::composer::{
-    ComposerCallbacks, ComposerWidgets, Phase, WaitingList, parse_composer_slash_prefix,
+    ComposerCallbacks, ComposerWidgets, Goes, Phase, WaitingList, goes, parse_composer_slash_prefix,
 };
 use self::external_editor::{ExternalEditOutcome, launch_external_editor};
 use self::instance::{
@@ -1900,11 +1900,11 @@ impl ViewerController {
             },
             on_nudge_waiting: {
                 let c = Rc::clone(&c);
-                Rc::new(move |key| c.take_back(key, true))
+                Rc::new(move |turn| c.take_back(turn, true))
             },
             on_remove_waiting: {
                 let c = Rc::clone(&c);
-                Rc::new(move |key| c.take_back(key, false))
+                Rc::new(move |turn| c.take_back(turn, false))
             },
             on_answer_question: {
                 let c = Rc::clone(&c);
@@ -1930,18 +1930,16 @@ impl ViewerController {
         let live_guard = self.live_turn.borrow();
         let ui_guard = self.ui.borrow();
 
-        let told = live_guard.as_ref().map(|lt| {
-            let told = lt.queued_messages.iter();
-            told.map(|message| message.text.clone()).collect::<Vec<_>>()
-        });
+        let told = live_guard.as_ref().map(|lt| lt.queued_messages.as_slice());
         let waiting = self
             .resolve_active_conversation_id()
-            .map(|id| self.waiting.lines(id, &told.unwrap_or_default()))
+            .map(|id| self.waiting.lines(id, told.unwrap_or_default()))
             .unwrap_or_default();
         let env = ViewRenderEnv {
             ui: &ui_guard,
             live_turn: live_guard.as_ref(),
             waiting: &waiting,
+            can_nudge: goes(self.phase(), true) == Goes::Nudge,
             palette: pal_guard.as_ref(),
             assets_dir: &self.state.assets_dir,
             vault_dir: self.state.vault.as_deref(),
@@ -2023,12 +2021,15 @@ impl ViewerController {
         self.sync_card_states_to_ui();
         let ui = self.ui.borrow();
         let changes = collect_unsent_card_changes(&ui.thread, &ui.card_states);
-        let phase = Phase {
-            working: ui.is_streaming,
-            asked: self.open_question().is_some(),
-        };
         self.composer
-            .update_state(&ui.selected_profile, phase, &changes);
+            .update_state(&ui.selected_profile, self.phase(), &changes);
+    }
+
+    fn phase(&self) -> Phase {
+        Phase {
+            working: self.ui.borrow().is_streaming,
+            asked: self.open_question().is_some(),
+        }
     }
 
     fn clear_unsent_card_changes(self: &Rc<Self>) {
@@ -2370,7 +2371,11 @@ impl ViewerController {
             )
         };
         if self.state.cli.snapshot.is_some() {
-            then(load());
+            // A picture is of what is stored, and needs no daemon
+            then(ViewerHistoryFeed {
+                problem: None,
+                ..load()
+            });
             return;
         }
         glib::spawn_future_local(async move {
@@ -2397,8 +2402,22 @@ impl ViewerController {
 
     fn refresh_feed(self: &Rc<Self>) {
         let c = Rc::clone(self);
-        self.load_feed(String::new(), move |feed| {
-            c.ui.borrow_mut().feed = Some(feed);
+        self.load_feed(String::new(), move |mut feed| {
+            {
+                let mut ui = c.ui.borrow_mut();
+                // What was loaded before is still good to open and to read
+                if feed.problem.is_some()
+                    && feed.active_threads.is_empty()
+                    && feed.items.is_empty()
+                    && let Some(before) = ui.feed.take()
+                {
+                    feed = ViewerHistoryFeed {
+                        problem: feed.problem,
+                        ..before
+                    };
+                }
+                ui.feed = Some(feed);
+            }
             c.fill_in_start();
             c.show_feed();
             c.refresh_chrome_state();
@@ -3170,7 +3189,10 @@ impl ViewerController {
             collect_unsent_card_changes(&ui.thread, &ui.card_states)
         };
 
-        if !nudge && let Some(conv_id) = self.asking_conversation() {
+        let goes = goes(self.phase(), nudge);
+        if goes == Goes::Answer
+            && let Some(conv_id) = self.asking_conversation()
+        {
             self.composer.clear();
             self.answer_pending_question(conv_id, body_text);
             return;
@@ -3187,16 +3209,15 @@ impl ViewerController {
         let selected_profile = self.ui.borrow().selected_profile.clone();
         let profile = slash_profile.or_else(|| normalize_ask_profile(Some(&selected_profile)));
 
-        let is_streaming = self.ui.borrow().is_streaming;
         let active_conv = self.resolve_active_conversation_id();
 
         self.composer.clear();
 
-        if let Some(conv_id) = active_conv.filter(|_| is_streaming && !nudge) {
+        if let Some(conv_id) = active_conv.filter(|_| goes == Goes::Queue) {
             self.queue_followup_prompt(conv_id, prompt, profile);
             return;
         }
-        if let Some(conv_id) = active_conv.filter(|_| nudge) {
+        if let Some(conv_id) = active_conv.filter(|_| goes == Goes::Nudge) {
             self.nudge(conv_id, prompt, profile);
             return;
         }
@@ -3296,7 +3317,7 @@ impl ViewerController {
             self.toasts.show(&words.not_queued, ToastKind::Error);
             return;
         };
-        let key = self.waiting.add(conv_id, prompt.clone());
+        let key = self.waiting.add(conv_id, prompt.clone(), profile.clone());
         self.render_current_view();
         self.scroll_to_bottom_if_following();
 
@@ -3308,6 +3329,7 @@ impl ViewerController {
             conv_id,
             profile,
             project,
+            false,
             move |res| match res {
                 Ok(turn) => {
                     c.waiting.taken(key, turn);
@@ -3328,30 +3350,39 @@ impl ViewerController {
         );
     }
 
-    /// Takes a message back that waits for its turn. With `nudge` it is asked at
-    /// once instead, which interrupts the running answer.
-    fn take_back(self: &Rc<Self>, key: u64, nudge: bool) {
+    /// Takes the message back that waits to be this turn. With `nudge` it is asked
+    /// at once instead, which interrupts the running answer.
+    fn take_back(self: &Rc<Self>, turn: u64, nudge: bool) {
         let words = &copy::shared().composer;
         let failed = if nudge {
             &words.not_nudged
         } else {
             &words.not_removed
         };
-        let Some(waiting) = self.waiting.get(key) else {
-            return;
-        };
-        let (Some(turn), Some(transport)) = (waiting.turn, self.state.effective_transport()) else {
+        let own = self.waiting.of_turn(turn);
+        // Sent from another device, or before this window was opened
+        let told = self.live_turn.borrow().as_ref().and_then(|lt| {
+            let mut told = lt.queued_messages.iter();
+            let message = told.find(|message| message.turn_id == Some(turn))?;
+            Some((lt.conversation_id?, message.text.clone(), None))
+        });
+        let message = own
+            .map(|own| (own.conversation, own.text, own.profile))
+            .or(told);
+        let (Some((conv_id, text, profile)), Some(transport)) =
+            (message, self.state.effective_transport())
+        else {
             self.toasts.show(failed, ToastKind::Error);
             return;
         };
-        self.waiting.set_removed(key, true);
+        self.waiting.take_back(turn);
         self.render_current_view();
         let c = Rc::clone(self);
         // The number of its own turn: that of the conversation would stop the answer
         stream::send_cancel_thread_with_transport(transport, turn, move |res| match res {
             Ok(Some(_)) => {
                 if nudge {
-                    c.nudge(waiting.conversation, waiting.text, None);
+                    c.nudge_with_taken_back(conv_id, text, profile);
                 }
                 c.refresh_feed();
             }
@@ -3359,11 +3390,63 @@ impl ViewerController {
             Ok(None) => c.refresh_feed(),
             Err(err) => {
                 tracing::warn!("a follow-up was not taken back: {err:#}");
-                c.waiting.set_removed(key, false);
+                c.waiting.put_back(turn);
                 c.toasts.show(failed, ToastKind::Error);
                 c.render_current_view();
             }
         });
+    }
+
+    /// Much can have happened until the daemon gave the message back: a question
+    /// may be open, or another conversation.
+    fn nudge_with_taken_back(self: &Rc<Self>, conv_id: u64, text: String, profile: Option<String>) {
+        let on_screen = self.ui.borrow().view_mode == ViewMode::Thread
+            && self.resolve_active_conversation_id() == Some(conv_id);
+        let asked = if on_screen {
+            self.open_question().is_some()
+        } else {
+            let ui = self.ui.borrow();
+            let mut active = ui.feed.iter().flat_map(|feed| &feed.active_threads);
+            active.any(|t| t.conversation_id == conv_id && t.status == "needs_attention")
+        };
+        let phase = Phase {
+            working: true,
+            asked,
+        };
+        let words = &copy::shared().composer;
+        if goes(phase, true) != Goes::Nudge {
+            self.composer.give_back(&text);
+            self.toasts.show(&words.not_nudged, ToastKind::Error);
+            return;
+        }
+        if on_screen {
+            self.nudge(conv_id, text, profile);
+            return;
+        }
+        let Some(transport) = self.state.effective_transport() else {
+            self.composer.give_back(&text);
+            self.toasts.show(&words.not_nudged, ToastKind::Error);
+            return;
+        };
+        let c = Rc::clone(self);
+        let prompt = text.clone();
+        stream::send_queue_prompt_with_transport(
+            transport,
+            prompt,
+            conv_id,
+            profile,
+            None,
+            true,
+            move |res| {
+                if let Err(err) = res {
+                    tracing::warn!("a follow-up did not interrupt: {err:#}");
+                    c.composer.give_back(&text);
+                    let words = &copy::shared().composer;
+                    c.toasts.show(&words.not_nudged, ToastKind::Error);
+                }
+                c.refresh_feed();
+            },
+        );
     }
 
     fn stop(self: &Rc<Self>) {
@@ -3693,8 +3776,8 @@ impl ViewerController {
                 self.state.active_conversation_id.set(Some(conversation_id));
                 self.state.latest_turn_id.set(Some(turn_id));
                 sync_instance_target(&self.state);
-                let told: Vec<String> = queued_messages.iter().map(|m| m.text.clone()).collect();
-                self.waiting.began(conversation_id, turn_id, &told);
+                self.waiting
+                    .began(conversation_id, turn_id, &queued_messages);
                 let started_ms = self.work_began(turn_id);
                 *self.live_turn.borrow_mut() = Some(LiveTurnView {
                     turn_id: Some(turn_id),
@@ -3858,7 +3941,7 @@ impl ViewerController {
                 self.state.latest_turn_id.set(Some(id));
                 self.state.hidden_turn_cache.borrow_mut().insert(id, false);
                 let live = self.live_turn.borrow_mut().take();
-                let more = live.is_some_and(|lt| !lt.queued_messages.is_empty());
+                let told = live.map(|lt| lt.queued_messages).unwrap_or_default();
 
                 let c = ctx.borrow();
                 let resolved_project = project_slug.or_else(|| c.requested_project.clone());
@@ -3923,7 +4006,7 @@ impl ViewerController {
                 }
                 persist_view_state_async(&self.state);
                 // What was queued is asked next
-                if more || self.waiting.any(conversation_id) {
+                if !self.waiting.lines(conversation_id, &told).is_empty() {
                     self.start_attach_stream(conversation_id);
                 }
                 self.render_current_view();

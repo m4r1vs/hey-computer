@@ -15,11 +15,11 @@ use hey_computer::copy;
 use hey_computer::protocol::QuestionKind;
 
 use super::icons::{Sign, SignIcon};
-use super::loader::{HistoryEntry, ViewerActiveThread, ViewerHistoryFeed};
+use super::loader::{FeedProblem, HistoryEntry, ViewerActiveThread, ViewerHistoryFeed};
 use super::markdown_view::clear_box;
 use super::motion::{self, Spring, lerp};
 use super::shape;
-use super::views::ClampBin;
+use super::views::{ClampBin, build_yes_no};
 
 /* --------------------------------------------------------------------------
 What a list shows
@@ -148,7 +148,8 @@ pub fn items(
         out.push(Item::Entry(entry));
     };
     for thread in &feed.active_threads {
-        push(&words.sections.active_conversations, active_entry(thread));
+        // They come first and have a mark, so they need no name
+        push("", active_entry(thread));
     }
     let entry = |past: &HistoryEntry| past_entry(past, now_ms, today);
     if searched {
@@ -199,6 +200,8 @@ struct RowsInner {
     selected: Cell<Option<usize>>,
     /// Left and Right go to one of the answers of a question.
     answer: Cell<Option<usize>>,
+    /// Without the daemon nothing can be answered.
+    reachable: Cell<bool>,
     callbacks: RowCallbacks,
 }
 
@@ -233,8 +236,22 @@ impl Rows {
             shown: RefCell::new(Vec::new()),
             selected: Cell::new(None),
             answer: Cell::new(None),
+            reachable: Cell::new(true),
             callbacks,
         }))
+    }
+
+    fn set_reachable(&self, reachable: bool) {
+        if self.0.reachable.replace(reachable) == reachable {
+            return;
+        }
+        self.0.answer.set(None);
+        for button in self.0.shown.borrow().iter().flat_map(|row| &row.answers) {
+            button.remove_css_class("hc-chosen");
+            if let Some(grid) = button.parent() {
+                grid.set_sensitive(reachable);
+            }
+        }
     }
 
     /// Only the times move while nothing else has changed, so a row stays under
@@ -296,8 +313,8 @@ impl Rows {
         let mark = match entry.mark {
             Mark::Question => Some(shape::question_mark(32)),
             Mark::Running => Some(shape::running_mark(28)),
-            Mark::Failed => Some(shape::failed_mark(20)),
-            Mark::Queued | Mark::Unseen | Mark::Done => None,
+            Mark::Queued => Some(shape::queued_mark()),
+            Mark::Failed | Mark::Unseen | Mark::Done => None,
         };
         if let Some(mark) = mark {
             let seat = gtk4::Box::builder().width_request(36).build();
@@ -326,14 +343,22 @@ impl Rows {
             entry.line.as_str()
         };
         if !second.is_empty() {
-            words.append(
+            let line = gtk4::Box::builder()
+                .spacing(6)
+                .css_classes(["hc-row-line"])
+                .build();
+            if entry.mark == Mark::Failed {
+                line.add_css_class("hc-row-failed");
+                line.append(&gtk4::Label::new(Some("!")));
+            }
+            line.append(
                 &gtk4::Label::builder()
                     .label(second)
                     .xalign(0.0)
                     .ellipsize(pango::EllipsizeMode::End)
-                    .css_classes(["hc-row-line"])
                     .build(),
             );
+            words.append(&line);
         }
         line_box.append(&words);
         let time = gtk4::Label::builder()
@@ -367,24 +392,13 @@ impl Rows {
                     .build(),
             );
             if entry.yes_no {
-                let buttons = gtk4::Box::builder()
-                    .spacing(8)
-                    .css_classes(["hc-row-answers"])
-                    .build();
-                let turn = &copy::shared().turn;
-                for (text, class) in [(&turn.yes, "hc-yes"), (&turn.no, "hc-no")] {
-                    let button = gtk4::Button::builder()
-                        .label(text)
-                        .focusable(false)
-                        .css_classes(["hc-answer", class])
-                        .build();
-                    let (on_answer, text) = (Rc::clone(&self.0.callbacks.on_answer), text.clone());
-                    let conversation = entry.conversation_id;
-                    button.connect_clicked(move |_| on_answer(conversation, text.clone()));
-                    buttons.append(&button);
-                    answers.push(button);
-                }
-                content.append(&buttons);
+                let on_answer = Rc::clone(&self.0.callbacks.on_answer);
+                let conversation = entry.conversation_id;
+                let grid;
+                (grid, answers) = build_yes_no(false, move |text| on_answer(conversation, text));
+                grid.add_css_class("hc-row-answers");
+                grid.set_sensitive(self.0.reachable.get());
+                content.append(&grid);
             }
         }
 
@@ -471,7 +485,7 @@ impl Rows {
         let Some(row) = self.0.selected.get().and_then(|at| shown.get(at)) else {
             return false;
         };
-        if row.answers.is_empty() {
+        if row.answers.is_empty() || !self.0.reachable.get() {
             return false;
         }
         let at = match self.0.answer.get() {
@@ -508,6 +522,26 @@ impl Rows {
     fn is_empty(&self) -> bool {
         self.0.shown.borrow().is_empty()
     }
+}
+
+/// Says above the rows that they are not what the daemon has now.
+fn problem_line() -> gtk4::Label {
+    gtk4::Label::builder()
+        .xalign(0.0)
+        .visible(false)
+        .css_classes(["hc-list-problem"])
+        .build()
+}
+
+fn show_problem(line: &gtk4::Label, rows: &Rows, problem: Option<FeedProblem>) {
+    rows.set_reachable(problem.is_none());
+    line.set_visible(problem.is_some());
+    let words = copy::shared();
+    line.set_label(match problem {
+        Some(FeedProblem::Offline) => &words.status.offline,
+        Some(FeedProblem::Failed) => &words.list.not_loaded,
+        None => "",
+    });
 }
 
 /* --------------------------------------------------------------------------
@@ -655,6 +689,7 @@ impl Tools {
                 line.append(
                     &gtk4::Label::builder()
                         .label(key)
+                        .valign(gtk4::Align::Center)
                         .css_classes(["hc-key"])
                         .build(),
                 );
@@ -1096,6 +1131,7 @@ pub struct Switcher {
     ghost: PillContent,
     pill: Pill,
     rows: Rows,
+    problem: gtk4::Label,
     empty: gtk4::Label,
     scroll: gtk4::ScrolledWindow,
 }
@@ -1167,6 +1203,8 @@ impl Switcher {
             .orientation(gtk4::Orientation::Vertical)
             .css_classes(["hc-switcher-panel"])
             .build();
+        let problem = problem_line();
+        panel.append(&problem);
         panel.append(&scroll);
         panel.append(&empty);
         panel.append(&foot);
@@ -1202,6 +1240,7 @@ impl Switcher {
             ghost,
             pill: pill.clone(),
             rows,
+            problem,
             empty,
             scroll,
         }
@@ -1252,7 +1291,9 @@ impl Switcher {
         if self.rows.selected().is_none() || (before && !self.rows.is_empty()) {
             self.rows.select_first();
         }
-        self.empty.set_visible(self.rows.is_empty());
+        show_problem(&self.problem, &self.rows, feed.problem);
+        self.empty
+            .set_visible(self.rows.is_empty() && feed.problem.is_none());
         self.empty.set_label(if searched {
             &copy::shared().list.no_matches
         } else {
@@ -1307,6 +1348,7 @@ pub struct ListPage {
     pub clamp: ClampBin,
     rows: Rows,
     scroll: gtk4::ScrolledWindow,
+    problem: gtk4::Label,
     empty: gtk4::Box,
     empty_title: gtk4::Label,
     empty_hint: gtk4::Label,
@@ -1342,6 +1384,8 @@ impl ListPage {
             field.add_controller(click);
         }
         column.append(&field);
+        let problem = problem_line();
+        column.append(&problem);
 
         let empty = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
@@ -1374,6 +1418,7 @@ impl ListPage {
             clamp,
             rows,
             scroll,
+            problem,
             empty,
             empty_title,
             empty_hint,
@@ -1402,7 +1447,9 @@ impl ListPage {
         self.empty_title.set_label(title);
         self.empty_hint.set_label(hint);
         self.empty_hint.set_visible(!hint.is_empty());
-        self.empty.set_visible(self.rows.is_empty());
+        show_problem(&self.problem, &self.rows, feed.problem);
+        self.empty
+            .set_visible(self.rows.is_empty() && feed.problem.is_none());
     }
 
     pub fn select_turn(&self, turn_id: u64) {
@@ -1506,7 +1553,6 @@ mod tests {
         assert_eq!(
             shown(&feed, false),
             [
-                "# Active",
                 "9 Question",
                 "8 Running",
                 "7 Queued",

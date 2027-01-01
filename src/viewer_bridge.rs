@@ -2402,6 +2402,7 @@ async fn handle_queue_prompt(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string),
+        false,
     )
     .await?;
     Ok(json!({ "queued": true, "turnId": turn_id }))

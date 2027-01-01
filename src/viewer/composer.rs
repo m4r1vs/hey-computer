@@ -6,12 +6,14 @@
 //! `npu-dictate`, which types into the field that has the focus.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk4::{gio, glib, prelude::*};
 use hey_computer::copy;
+use hey_computer::protocol::InboxMessage;
 
 use super::icons::{Sign, SignIcon};
 use super::markdown_view::clear_box;
@@ -53,6 +55,27 @@ pub fn job(phase: Phase, has_text: bool, can_dictate: bool, hearing: bool) -> Jo
         (_, _, false) if can_dictate => Job::Dictate,
         (true, _, false) => Job::Answer,
         (false, false, false) => Job::Send,
+    }
+}
+
+/// Where a written message goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goes {
+    Answer,
+    /// To the running answer, which it interrupts.
+    Nudge,
+    Queue,
+    Send,
+}
+
+/// `nudge` is the wish to interrupt. The daemon takes whatever comes to a
+/// conversation with an open question as the answer, so there is no nudge then.
+pub fn goes(phase: Phase, nudge: bool) -> Goes {
+    match (phase.asked, nudge, phase.working) {
+        (true, _, _) => Goes::Answer,
+        (false, true, _) => Goes::Nudge,
+        (false, false, true) => Goes::Queue,
+        (false, false, false) => Goes::Send,
     }
 }
 
@@ -356,11 +379,9 @@ impl ComposerWidgets {
         self.text_view.buffer().set_text(value);
     }
 
-    /// Something that was not sent comes back, if nothing else was typed.
+    /// Something that was not sent comes back, in front of what was typed since.
     pub fn give_back(&self, text: &str) {
-        if self.text().trim().is_empty() {
-            self.set_text(text);
-        }
+        self.set_text(&both(text, &self.text()));
     }
 
     pub fn clear(&self) {
@@ -473,6 +494,13 @@ impl ComposerWidgets {
     }
 }
 
+fn both(first: &str, then: &str) -> String {
+    if then.trim().is_empty() {
+        return first.to_string();
+    }
+    format!("{first}\n\n{then}")
+}
+
 fn on_path(program: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::env::var_os("PATH").is_some_and(|paths| {
@@ -509,36 +537,47 @@ pub struct Waiting {
     pub key: u64,
     pub conversation: u64,
     pub text: String,
+    pub profile: Option<String>,
     /// The number of its turn, once the daemon has it.
     pub turn: Option<u64>,
-    /// It was taken back. The daemon still has it in its list.
-    pub removed: bool,
 }
 
 /// A message below the conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingLine {
     pub text: String,
-    /// The key, if it can be taken back: only the one who sent it knows its turn.
-    pub key: Option<u64>,
+    /// The turn it will be. Without one nobody can take it back yet.
+    pub turn: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 pub struct WaitingList {
     sent: RefCell<Vec<Waiting>>,
+    /// Turns that were taken back. The daemon still has them in its list.
+    taken_back: RefCell<HashSet<u64>>,
     next: Cell<u64>,
 }
 
+/// Whether this is what the daemon tells.
+fn is_told(waiting: &Waiting, told: &InboxMessage) -> bool {
+    match (waiting.turn, told.turn_id) {
+        (Some(own), Some(turn)) => own == turn,
+        // An older daemon does not tell the turn, and a younger one may be faster
+        // than its reply
+        _ => waiting.text == told.text,
+    }
+}
+
 impl WaitingList {
-    pub fn add(&self, conversation: u64, text: String) -> u64 {
+    pub fn add(&self, conversation: u64, text: String, profile: Option<String>) -> u64 {
         let key = self.next.get();
         self.next.set(key + 1);
         self.sent.borrow_mut().push(Waiting {
             key,
             conversation,
             text,
+            profile,
             turn: None,
-            removed: false,
         });
         key
     }
@@ -551,8 +590,10 @@ impl WaitingList {
         }
     }
 
-    pub fn get(&self, key: u64) -> Option<Waiting> {
-        self.sent.borrow().iter().find(|w| w.key == key).cloned()
+    /// The one that gets this turn, if this window has sent it.
+    pub fn of_turn(&self, turn: u64) -> Option<Waiting> {
+        let sent = self.sent.borrow();
+        sent.iter().find(|w| w.turn == Some(turn)).cloned()
     }
 
     /// The daemon never had it.
@@ -560,20 +601,21 @@ impl WaitingList {
         self.sent.borrow_mut().retain(|waiting| waiting.key != key);
     }
 
-    pub fn set_removed(&self, key: u64, removed: bool) {
-        for waiting in self.sent.borrow_mut().iter_mut() {
-            if waiting.key == key {
-                waiting.removed = removed;
-            }
-        }
+    pub fn take_back(&self, turn: u64) {
+        self.taken_back.borrow_mut().insert(turn);
+    }
+
+    /// That did not work, so it waits again.
+    pub fn put_back(&self, turn: u64) {
+        self.taken_back.borrow_mut().remove(&turn);
     }
 
     /// A turn began. `told` are the messages that wait behind it.
-    pub fn began(&self, conversation: u64, turn: u64, told: &[String]) {
+    pub fn began(&self, conversation: u64, turn: u64, told: &[InboxMessage]) {
         self.sent.borrow_mut().retain(|waiting| {
             waiting.conversation != conversation
                 || waiting.turn.is_none()
-                || waiting.turn != Some(turn) && told.contains(&waiting.text)
+                || waiting.turn != Some(turn) && told.iter().any(|told| is_told(waiting, told))
         });
     }
 
@@ -584,39 +626,31 @@ impl WaitingList {
             .retain(|waiting| waiting.conversation != conversation || waiting.turn.is_none());
     }
 
-    pub fn any(&self, conversation: u64) -> bool {
-        let sent = self.sent.borrow();
-        sent.iter()
-            .any(|waiting| waiting.conversation == conversation && !waiting.removed)
-    }
-
     /// Those of the daemon in its order, then what it does not have yet.
-    pub fn lines(&self, conversation: u64, told: &[String]) -> Vec<WaitingLine> {
-        let sent = self.sent.borrow();
+    pub fn lines(&self, conversation: u64, told: &[InboxMessage]) -> Vec<WaitingLine> {
+        let (sent, taken_back) = (self.sent.borrow(), self.taken_back.borrow());
         let mut left: Vec<&Waiting> = sent
             .iter()
             .filter(|waiting| waiting.conversation == conversation)
             .collect();
-        let line = |waiting: &Waiting| {
-            (!waiting.removed).then(|| WaitingLine {
-                text: waiting.text.clone(),
-                key: waiting.turn.map(|_| waiting.key),
-            })
-        };
         let mut lines = Vec::new();
-        for text in told {
-            match left.iter().position(|waiting| waiting.text == *text) {
-                Some(at) => lines.extend(line(left.remove(at))),
-                None => lines.push(WaitingLine {
-                    text: text.clone(),
-                    key: None,
-                }),
-            }
+        for told in told {
+            let own = left.iter().position(|waiting| is_told(waiting, told));
+            let own = own.map(|at| left.remove(at));
+            lines.push(WaitingLine {
+                text: told.text.clone(),
+                turn: told.turn_id.or(own.and_then(|waiting| waiting.turn)),
+            });
         }
-        lines.extend(left.into_iter().filter_map(line));
+        lines.extend(left.into_iter().map(|waiting| WaitingLine {
+            text: waiting.text.clone(),
+            turn: waiting.turn,
+        }));
+        lines.retain(|line| line.turn.is_none_or(|turn| !taken_back.contains(&turn)));
         lines
     }
 }
+
 /// Parse an optional leading slash profile command (`/fast`, `/deep`, `/d`, `/carbon`,
 /// `/c`, or `/<configured-profile>`) from composer text, returning `(profile, rest)`.
 pub fn parse_composer_slash_prefix(
@@ -695,49 +729,118 @@ mod tests {
         assert_eq!(job(WORK, false, false, false), Job::Stop);
     }
 
-    fn line(text: &str, key: Option<u64>) -> WaitingLine {
+    #[test]
+    fn nothing_nudges_while_a_question_is_open() {
+        for nudge in [false, true] {
+            assert_eq!(goes(ASKED, nudge), Goes::Answer);
+        }
+        assert_eq!(goes(WORK, true), Goes::Nudge);
+        assert_eq!(goes(WORK, false), Goes::Queue);
+        assert_eq!(goes(REST, false), Goes::Send);
+    }
+
+    #[test]
+    fn what_comes_back_does_not_replace_what_was_typed() {
+        assert_eq!(both("and tomorrow?", " \n"), "and tomorrow?");
+        assert_eq!(both("and tomorrow?", "new"), "and tomorrow?\n\nnew");
+    }
+
+    fn line(text: &str, turn: Option<u64>) -> WaitingLine {
         WaitingLine {
             text: text.to_string(),
-            key,
+            turn,
+        }
+    }
+
+    fn told(text: &str, turn_id: Option<u64>) -> InboxMessage {
+        InboxMessage {
+            at_ms: 0,
+            from: "user".to_string(),
+            text: text.to_string(),
+            turn_id,
         }
     }
 
     #[test]
     fn a_message_can_be_taken_back_once_its_turn_is_known() {
         let list = WaitingList::default();
-        let told =
-            |texts: &[&str]| -> Vec<String> { texts.iter().map(|text| text.to_string()).collect() };
-        let key = list.add(7, "and tomorrow?".to_string());
-        list.add(8, "somewhere else".to_string());
+        let key = list.add(7, "and tomorrow?".to_string(), Some("deep".to_string()));
+        list.add(8, "somewhere else".to_string(), None);
         assert_eq!(list.lines(7, &[]), [line("and tomorrow?", None)]);
+        // The daemon may tell it before it has answered
+        assert_eq!(
+            list.lines(7, &[told("and tomorrow?", Some(12))]),
+            [line("and tomorrow?", Some(12))]
+        );
         list.taken(key, 12);
-        let both = told(&["from the phone", "and tomorrow?"]);
+        assert_eq!(list.of_turn(12).unwrap().profile.as_deref(), Some("deep"));
+        let both = [
+            told("from the phone", Some(11)),
+            told("and tomorrow?", Some(12)),
+        ];
+        let phone = line("from the phone", Some(11));
+        assert_eq!(
+            list.lines(7, &both),
+            [phone.clone(), line("and tomorrow?", Some(12))]
+        );
+        // The daemon goes on telling it, but it is gone
+        list.take_back(12);
+        assert_eq!(list.lines(7, &both), [phone]);
+        list.take_back(11);
+        assert_eq!(list.lines(7, &both), []);
+        list.put_back(12);
+        assert_eq!(list.lines(7, &both), [line("and tomorrow?", Some(12))]);
+    }
+
+    /// Its list has no turns, so only the one who sent a message knows it.
+    #[test]
+    fn with_an_older_daemon_only_the_own_messages_can_be_taken_back() {
+        let list = WaitingList::default();
+        let key = list.add(7, "and tomorrow?".to_string(), None);
+        list.taken(key, 12);
+        let both = [told("from the phone", None), told("and tomorrow?", None)];
         assert_eq!(
             list.lines(7, &both),
             [
                 line("from the phone", None),
-                line("and tomorrow?", Some(key))
+                line("and tomorrow?", Some(12))
             ]
         );
-        // The daemon goes on telling it, but it is gone
-        list.set_removed(key, true);
+        list.take_back(12);
         assert_eq!(list.lines(7, &both), [line("from the phone", None)]);
-        assert!(!list.any(7) && list.any(8));
+    }
+
+    #[test]
+    fn two_messages_with_the_same_words_are_two() {
+        let list = WaitingList::default();
+        for turn in [12, 13] {
+            let key = list.add(7, "go on".to_string(), None);
+            list.taken(key, turn);
+        }
+        list.take_back(12);
+        let both = [told("go on", Some(12)), told("go on", Some(13))];
+        assert_eq!(list.lines(7, &both), [line("go on", Some(13))]);
     }
 
     #[test]
     fn a_message_whose_turn_began_waits_no_more() {
         let list = WaitingList::default();
-        let (first, second) = (list.add(7, "one".into()), list.add(7, "two".into()));
+        let add = |text: &str| list.add(7, text.to_string(), None);
+        let (first, second) = (add("one"), add("two"));
         list.taken(first, 12);
         list.taken(second, 13);
-        let not_sent = list.add(7, "three".into());
-        list.began(7, 12, &["two".to_string()]);
-        assert_eq!(list.get(first), None);
-        assert_eq!(list.lines(7, &["two".to_string()]).len(), 2);
+        add("three");
+        let behind = [told("two", Some(13))];
+        list.began(7, 12, &behind);
+        assert_eq!(list.of_turn(12), None);
+        assert_eq!(list.lines(7, &behind).len(), 2);
         list.ended(7);
-        assert_eq!(list.get(second), None);
-        assert!(list.get(not_sent).is_some(), "it is still on its way");
+        assert_eq!(list.of_turn(13), None);
+        assert_eq!(
+            list.lines(7, &[]),
+            [line("three", None)],
+            "it is still on its way"
+        );
     }
 
     #[test]

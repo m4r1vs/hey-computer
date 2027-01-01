@@ -244,6 +244,8 @@ pub struct ViewRenderEnv<'a> {
     pub live_turn: Option<&'a LiveTurnView>,
     /// What is asked after the running answer.
     pub waiting: &'a [WaitingLine],
+    /// Nothing is asked that the next message would answer.
+    pub can_nudge: bool,
     pub palette: Option<&'a WallpaperPalette>,
     pub assets_dir: &'a Path,
     pub vault_dir: Option<&'a Path>,
@@ -317,7 +319,7 @@ pub fn render_thread_view(container: &gtk4::Box, env: &ViewRenderEnv<'_>) -> Vie
         container.append(&card);
     }
     for line in env.waiting {
-        container.append(&build_waiting(line, env.callbacks));
+        container.append(&build_waiting(line, env.can_nudge, env.callbacks));
     }
 
     result
@@ -457,35 +459,52 @@ fn build_bubble(text: &str) -> gtk4::Box {
 /// About 560 pixels.
 const BUBBLE_CHARS: i32 = 62;
 
-/// A follow-up that is asked after the running answer.
-fn build_waiting(line: &WaitingLine, callbacks: &ViewCallbacks) -> gtk4::Box {
+/// A follow-up that is asked after the running answer, and below it what can be
+/// done with it until then.
+fn build_waiting(line: &WaitingLine, can_nudge: bool, callbacks: &ViewCallbacks) -> gtk4::Box {
     let words = &copy::shared().composer;
+    let queued = &copy::shared().list.queued;
+    let waiting = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .css_classes(["hc-waiting"])
+        .build();
     let bubble = build_bubble(&line.text);
     bubble.add_css_class("hc-waits");
-    bubble.set_tooltip_text(Some(&copy::shared().list.queued));
-    let Some(key) = line.key else {
-        return bubble;
+    bubble.set_tooltip_text(Some(queued));
+    let clock = SignIcon::new(Sign::Clock, 18);
+    clock.set_valign(gtk4::Align::Start);
+    clock.update_property(&[gtk4::accessible::Property::Label(queued)]);
+    bubble.prepend(&clock);
+    waiting.append(&bubble);
+    let Some(turn) = line.turn else {
+        return waiting;
     };
+    let buttons = gtk4::Box::builder()
+        .spacing(4)
+        .halign(gtk4::Align::End)
+        .build();
     let button = |label: &str, class: &str, act: &Rc<dyn Fn(u64)>| {
         let button = gtk4::Button::builder()
             .label(label)
             .focusable(false)
-            .valign(gtk4::Align::Center)
             .css_classes(["hc-small-button", class])
             .build();
         let act = Rc::clone(act);
-        button.connect_clicked(move |_| act(key));
+        button.connect_clicked(move |_| act(turn));
         button
     };
-    let nudge = button(&words.nudge_now, "hc-tonal", &callbacks.on_nudge_waiting);
-    nudge.set_tooltip_text(Some(&words.nudge_hint));
-    bubble.append(&nudge);
-    bubble.append(&button(
+    buttons.append(&button(
         &words.remove,
         "hc-quiet",
         &callbacks.on_remove_waiting,
     ));
-    bubble
+    if can_nudge {
+        let nudge = button(&words.nudge_now, "hc-tonal", &callbacks.on_nudge_waiting);
+        nudge.set_tooltip_text(Some(&words.nudge_hint));
+        buttons.append(&nudge);
+    }
+    waiting.append(&buttons);
+    waiting
 }
 
 /// What Computer does now, or how many steps it took. Opens to all of them.
@@ -681,20 +700,37 @@ fn build_pending_question_card(
     );
     // Any other answer is typed below, where the composer says so
     if asked.kind == QuestionKind::YesNo {
-        let both = gtk4::Grid::builder()
-            .column_spacing(8)
-            .column_homogeneous(true)
-            .css_classes(["hc-question-answers"])
+        let on_answer = Rc::clone(&callbacks.on_answer_question);
+        let (both, _) = build_yes_no(true, move |answer| on_answer(conversation, answer));
+        both.add_css_class("hc-question-answers");
+        card.append(&both);
+    }
+    card
+}
+
+/// Yes with two parts of the room and no with one. `large` also has the keys on
+/// them, which answer the conversation that is open.
+pub fn build_yes_no(
+    large: bool,
+    on_answer: impl Fn(String) + 'static,
+) -> (gtk4::Grid, Vec<gtk4::Button>) {
+    let words = &copy::shared().turn;
+    let on_answer = Rc::new(on_answer);
+    let both = gtk4::Grid::builder()
+        .column_spacing(8)
+        .column_homogeneous(true)
+        .build();
+    let mut buttons = Vec::new();
+    for (column, wide, answer, key, class) in [
+        (0, 2, &words.yes, "Alt+1", "hc-yes"),
+        (2, 1, &words.no, "Alt+2", "hc-no"),
+    ] {
+        let line = gtk4::Box::builder()
+            .spacing(10)
+            .halign(gtk4::Align::Center)
             .build();
-        for (column, wide, answer, key, class) in [
-            (0, 2, &words.yes, "Alt+1", "hc-yes"),
-            (2, 1, &words.no, "Alt+2", "hc-no"),
-        ] {
-            let line = gtk4::Box::builder()
-                .spacing(10)
-                .halign(gtk4::Align::Center)
-                .build();
-            line.append(&gtk4::Label::new(Some(answer)));
+        line.append(&gtk4::Label::new(Some(answer)));
+        if large {
             line.append(
                 &gtk4::Label::builder()
                     .label(key)
@@ -702,19 +738,22 @@ fn build_pending_question_card(
                     .css_classes(["hc-answer-key"])
                     .build(),
             );
-            let button = gtk4::Button::builder()
-                .child(&line)
-                .focusable(false)
-                .hexpand(true)
-                .css_classes(["hc-answer", "hc-answer-wide", class])
-                .build();
-            let (on_answer, answer) = (Rc::clone(&callbacks.on_answer_question), answer.clone());
-            button.connect_clicked(move |_| on_answer(conversation, answer.clone()));
-            both.attach(&button, column, 0, wide, 1);
         }
-        card.append(&both);
+        let button = gtk4::Button::builder()
+            .child(&line)
+            .focusable(false)
+            .hexpand(true)
+            .css_classes(["hc-answer", class])
+            .build();
+        if large {
+            button.add_css_class("hc-answer-wide");
+        }
+        let (on_answer, answer) = (Rc::clone(&on_answer), answer.clone());
+        button.connect_clicked(move |_| on_answer(answer.clone()));
+        both.attach(&button, column, 0, wide, 1);
+        buttons.push(button);
     }
-    card
+    (both, buttons)
 }
 
 /// When it was asked, and a way to take the answer along.

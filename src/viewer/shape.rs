@@ -277,10 +277,20 @@ pub fn question_mark(size: i32) -> gtk4::Widget {
     signed(COOKIE9, size, "?", "hc-mark-question", says)
 }
 
-/// The mark of a conversation whose last answer did not work.
+/// An answer that did not work.
 pub fn failed_mark(size: i32) -> gtk4::Widget {
     let says = &copy::shared().turn.failed;
     signed(Form::Circle, size, "!", "hc-mark-failed", says)
+}
+
+/// The mark of a conversation that waits until there is room for it.
+pub fn queued_mark() -> gtk4::Widget {
+    let dot = gtk4::Box::builder()
+        .halign(gtk4::Align::Center)
+        .valign(gtk4::Align::Center)
+        .css_classes(["hc-mark-queued"])
+        .build();
+    dot.upcast()
 }
 
 #[cfg(test)]
