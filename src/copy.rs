@@ -112,7 +112,6 @@ pub struct SectionsCopy {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ThinkingCopy {
     pub deep: String,
-    pub carbon: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

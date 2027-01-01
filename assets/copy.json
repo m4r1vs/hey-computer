@@ -34,8 +34,7 @@
     "onlyThisDevice": "No connection, so only this device was searched"
   },
   "thinking": {
-    "deep": "Pondering hard…",
-    "carbon": "Diving deep into this rabbit hole…"
+    "deep": "Pondering hard…"
   },
   "turn": {
     "thinking": "Thinking…",
@@ -190,8 +189,8 @@
       "aboutItems": "Ask Computer about {n} selected items…",
       "reply": "Reply to #{id}…",
       "nudge": "Nudge #{id}…",
-      "commands": "/deep · /fast · /carbon · /new · /speak",
-      "commandsReply": "/nudge · /deep · /fast · /carbon",
+      "commands": "/deep · /fast · /new · /speak",
+      "commandsReply": "/nudge · /deep · /fast",
       "locked": "Locked",
       "starting": "Starting…",
       "active": "{n} active",

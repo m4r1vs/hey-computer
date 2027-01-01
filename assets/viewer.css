@@ -739,7 +739,7 @@ body.show-turn-info .turn-info-strip {
 }
 
 /* `background` and `file` are no profiles, and have no color. */
-.profile-badge:is([data-badge="auto"], [data-badge="follow-up"], [data-badge="fast"], [data-badge="deep"], [data-badge="carbon"], [data-badge="distill"]) {
+.profile-badge:is([data-badge="auto"], [data-badge="follow-up"], [data-badge="fast"], [data-badge="deep"], [data-badge="distill"]) {
   color: rgb(var(--primary-color));
   border-color: rgba(var(--primary-color), 0.32);
   background-color: rgba(var(--primary-color), 0.1);

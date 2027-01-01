@@ -319,7 +319,6 @@ fn read(typed: &str) -> Typed {
         match word {
             "!" | "/new" => typing.new = true,
             "/deep" | "/d" => typing.profile = Some("deep"),
-            "/carbon" | "/c" => typing.profile = Some("carbon"),
             "/fast" => typing.profile = Some("fast"),
             // The word was "steer" until 2027, and hands keep it.
             "/nudge" | "!nudge" | "/steer" | "!steer" => typing.nudge = true,
@@ -829,8 +828,6 @@ mod tests {
             ("/new  x  y ", typing("x  y", true, None, false)),
             ("/deep x", typing("x", false, Some("deep"), false)),
             ("/d x", typing("x", false, Some("deep"), false)),
-            ("/carbon x", typing("x", false, Some("carbon"), false)),
-            ("/c x", typing("x", false, Some("carbon"), false)),
             ("/fast x", typing("x", false, Some("fast"), false)),
             ("/nudge x", typing("x", false, None, true)),
             ("!nudge x", typing("x", false, None, true)),
@@ -843,7 +840,7 @@ mod tests {
             ),
             // Nothing to ask
             ("/deep", typing("", false, Some("deep"), false)),
-            ("/new /c ", typing("", true, Some("carbon"), false)),
+            ("/new /d ", typing("", true, Some("deep"), false)),
             ("", typing("", false, None, false)),
             // None of ours
             ("!x", typing("!x", false, None, false)),
@@ -889,9 +886,7 @@ mod tests {
         assert_eq!(page.view.status.as_deref(), Some("1 active"));
         assert_eq!(
             page.view.hint.as_deref(),
-            Some(
-                "1 needs your input · Spoken answers on · /deep · /fast · /carbon · /new · /speak"
-            )
+            Some("1 needs your input · Spoken answers on · /deep · /fast · /new · /speak")
         );
         assert_eq!(pose(page), "default");
         assert!(page.rows.is_empty() && page.error.is_none());
@@ -1444,7 +1439,7 @@ mod tests {
                 _ => None,
             }
         };
-        let commands = "/deep · /fast · /carbon · /new · /speak";
+        let commands = "/deep · /fast · /new · /speak";
         for (agent, status, hint, picture, accent) in [
             (
                 AgentState::Ready,
@@ -1527,8 +1522,8 @@ mod tests {
         };
         // Without room for the commands
         assert_eq!(
-            hint("A song").await,
-            "A song · 1 needs your input · Spoken answers on"
+            hint("A song of a band").await,
+            "A song of a band · 1 needs your input · Spoken answers on"
         );
         let long = hint(&"long ".repeat(30)).await;
         assert!(

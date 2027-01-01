@@ -266,7 +266,6 @@ public enum StepLabel: Equatable, Sendable {
                     return label
                 }
             }
-            if lower == "carbon" { return copy.thinking.carbon }
             if lower == "deep" { return copy.thinking.deep }
             return copy.turn.thinking
         case .streaming: return copy.turn.streaming

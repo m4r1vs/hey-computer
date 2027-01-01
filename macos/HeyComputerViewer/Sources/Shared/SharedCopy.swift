@@ -19,7 +19,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
 
     public struct Thinking: Decodable, Equatable, Sendable {
         public let deep: String
-        public let carbon: String
     }
 
     public struct Turn: Decodable, Equatable, Sendable {
@@ -239,7 +238,6 @@ public struct SharedCopy: Decodable, Equatable, Sendable {
 
     public var defaultThinkingLabels: [String: String] {
         [
-            "carbon": thinking.carbon,
             "deep": thinking.deep,
         ]
     }

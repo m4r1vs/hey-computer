@@ -5404,8 +5404,6 @@ mod tests {
         let mut cfg = Config::default();
         cfg.profiles
             .insert("research".to_string(), Profile::default());
-        cfg.profiles
-            .insert("carbon".to_string(), Profile::default());
         cfg.profiles.insert(
             "deep".to_string(),
             Profile {
@@ -5419,21 +5417,13 @@ mod tests {
 
         assert_eq!(
             build_available_profiles(&cfg),
-            vec!["fast", "deep", "carbon", "research"]
+            vec!["fast", "deep", "research"]
         );
 
         let labels = build_profile_thinking_labels(&cfg);
-        assert_eq!(
-            labels.get("carbon").map(String::as_str),
-            Some("Diving deep into this rabbit hole…")
-        );
         assert_eq!(labels.get("deep").map(String::as_str), Some("Custom Deep…"));
 
         let default_labels = build_profile_thinking_labels(&Config::default());
-        assert_eq!(
-            default_labels.get("carbon").map(String::as_str),
-            Some("Diving deep into this rabbit hole…")
-        );
         assert_eq!(
             default_labels.get("deep").map(String::as_str),
             Some("Pondering hard…")

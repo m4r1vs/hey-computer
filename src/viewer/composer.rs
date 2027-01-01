@@ -253,7 +253,7 @@ impl ComposerWidgets {
 
         let profile = gtk4::Button::builder()
             .focusable(false)
-            .tooltip_text("/fast · /deep · /carbon")
+            .tooltip_text("/fast · /deep")
             .valign(gtk4::Align::End)
             .css_classes(["hc-profile"])
             .build();
@@ -510,8 +510,8 @@ fn dictate(args: &[&str]) -> Result<String, String> {
     Err(said.trim().lines().last().unwrap_or_default().to_string())
 }
 
-/// Parse an optional leading slash profile command (`/fast`, `/deep`, `/d`, `/carbon`,
-/// `/c`, or `/<configured-profile>`) from composer text, returning `(profile, rest)`.
+/// Parse an optional leading slash profile command (`/fast`, `/deep`, `/d`, or
+/// `/<configured-profile>`) from composer text, returning `(profile, rest)`.
 pub fn parse_composer_slash_prefix(
     raw: &str,
     available_profiles: &[String],
@@ -531,7 +531,6 @@ pub fn parse_composer_slash_prefix(
     let resolved = match cmd.as_str() {
         "fast" | "f" => Some("fast".to_string()),
         "deep" | "d" => Some("deep".to_string()),
-        "carbon" | "c" => Some("carbon".to_string()),
         other => available_profiles
             .iter()
             .find(|p| p.eq_ignore_ascii_case(other))
@@ -593,7 +592,6 @@ mod tests {
         let profiles = vec![
             "fast".to_string(),
             "deep".to_string(),
-            "carbon".to_string(),
             "research".to_string(),
         ];
         assert_eq!(
@@ -603,10 +601,6 @@ mod tests {
         assert_eq!(
             parse_composer_slash_prefix("/d compare architectures", &profiles),
             (Some("deep".into()), "compare architectures".into())
-        );
-        assert_eq!(
-            parse_composer_slash_prefix("/c deep dive", &profiles),
-            (Some("carbon".into()), "deep dive".into())
         );
         assert_eq!(
             parse_composer_slash_prefix("/research check paper", &profiles),
