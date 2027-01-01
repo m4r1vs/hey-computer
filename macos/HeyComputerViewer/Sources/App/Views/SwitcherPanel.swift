@@ -30,7 +30,7 @@ struct SwitcherPanel: View {
                     ConversationRows(appState: appState, picker: picker).padding(Self.inset)
                 }
                 .onChange(of: picker.selection) { _, row in
-                    if picker.movedByKeys, let row { scroller.scrollTo(row) }
+                    if picker.mover == .keys, let row { scroller.scrollTo(row) }
                 }
             }
             .scrollBounceBehavior(.basedOnSize)

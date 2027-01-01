@@ -236,7 +236,7 @@ public final class AppState {
     /// Nothing is open, or about to be.
     var showsList: Bool { if case .nothing = page.content { true } else { false } }
     /// For the page of all conversations.
-    @ObservationIgnored private(set) lazy var library = ConversationPicker(appState: self) { [weak self] in self?.openConversation($0) }
+    @ObservationIgnored private(set) lazy var library = ConversationPicker(appState: self, startsAtFirst: false) { [weak self] in self?.openConversation($0) }
     /// For the switcher of the window. The one that opens alone has its own.
     @ObservationIgnored private(set) lazy var switcher = ConversationPicker(appState: self, limit: 9) { [weak self] in self?.openConversation($0) }
     /// Whether a person has its page before them, and not only open. Set by the owner of the window.
@@ -675,7 +675,8 @@ public final class AppState {
     /// The page of all conversations.
     public func showList(looksFor words: String? = nil) {
         switcherVisible = false
-        library.query = words ?? ""
+        library.reset()
+        if let words { library.query = words }
         if showsList { opening = nil } else {
             leaveStreams(of: page.number)
             closePage()

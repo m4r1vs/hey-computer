@@ -10,6 +10,8 @@ public final class ConversationPicker {
     @ObservationIgnored private unowned let appState: AppState
     /// How many there are at most while nothing is looked for. Nil for all.
     private let limit: Int?
+    /// Whether Return has a conversation to open before a key was used. That row is marked.
+    private let startsAtFirst: Bool
     /// Of the turn of a conversation.
     @ObservationIgnored private let onOpen: (UInt64) -> Void
 
@@ -25,16 +27,18 @@ public final class ConversationPicker {
     private(set) var selection: UInt64?
     /// The answer that the keys are at, on the card of a question.
     private(set) var choice: Int?
-    /// Whether the keys moved it, which the list then shows. The pointer is there already.
-    private(set) var movedByKeys = false
+    /// Who chose it.
+    enum Mover { case keys, pointer, list }
+    private(set) var mover = Mover.list
     /// Counts up when the field is to have the keyboard.
     private(set) var focusTrigger = 0
     /// What went wrong with the answer to the question of a conversation.
     private(set) var problems: [UInt64: String] = [:]
 
-    init(appState: AppState, limit: Int? = nil, onOpen: @escaping (UInt64) -> Void) {
+    init(appState: AppState, limit: Int? = nil, startsAtFirst: Bool = true, onOpen: @escaping (UInt64) -> Void) {
         self.appState = appState
         self.limit = limit
+        self.startsAtFirst = startsAtFirst
         self.onOpen = onOpen
     }
 
@@ -59,22 +63,33 @@ public final class ConversationPicker {
     func reset() {
         query = ""
         problems = [:]
-        selectFirst()
+        begin()
     }
 
     func focus() { focusTrigger += 1 }
 
+    /// On the page nothing is chosen until the reader looks for something: a marked row would look like one that
+    /// is special.
+    private func begin() {
+        if startsAtFirst || !words.isEmpty { selectFirst() } else { select(nil, by: .list) }
+    }
+
     /// What is asked is answered on purpose, so the keys begin below it.
     func selectFirst() {
         let rows = rows
-        select((rows.first { $0.question == nil } ?? rows.first)?.id, byKeys: false)
+        select((rows.first { $0.question == nil } ?? rows.first)?.id, by: .list)
     }
 
-    func select(_ id: UInt64?, byKeys: Bool) {
-        movedByKeys = byKeys
+    func select(_ id: UInt64?, by mover: Mover) {
+        self.mover = mover
         guard id != selection else { return }
         selection = id
         choice = nil
+    }
+
+    /// The pointer came to a row, or went away from it.
+    func point(at id: UInt64, _ isThere: Bool) {
+        if isThere { select(id, by: .pointer) } else if !startsAtFirst, mover == .pointer, selection == id { begin() }
     }
 
     func move(by step: Int) {
@@ -82,7 +97,7 @@ public final class ConversationPicker {
         guard !rows.isEmpty else { return }
         let index = rows.firstIndex { $0.id == selection }
         let next = index.map { min(max($0 + step, 0), rows.count - 1) } ?? (step > 0 ? 0 : rows.count - 1)
-        select(rows[next].id, byKeys: true)
+        select(rows[next].id, by: .keys)
     }
 
     /// To the answer at the left or right, on a card that has some. Else the key is for something else.
@@ -160,7 +175,7 @@ public final class ConversationPicker {
         guard !words.isEmpty else {
             found = nil
             isSearching = false
-            selectFirst()
+            begin()
             return
         }
         isSearching = true

@@ -29,7 +29,7 @@ struct ConversationListPage: View {
                         .frame(maxWidth: .infinity)
                 }
                 .onChange(of: picker.selection) { _, row in
-                    if picker.movedByKeys, let row { scroller.scrollTo(row) }
+                    if picker.mover == .keys, let row { scroller.scrollTo(row) }
                 }
             }
             // What scrolls out does not end at a line.
