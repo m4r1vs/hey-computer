@@ -87,8 +87,9 @@ final class VoiceController {
             guard let sentences = data?["sentences"]?.arrayValue?.compactMap(\.stringValue) else { return nil }
             let language = (data?["lang"]?.stringValue).flatMap(SpokenLanguage.init)
             return .init(language: language ?? .en, sentences: sentences)
-        } hasCards: { [weak window] turn in
-            let thread = try? await window?.bridge.send(
+        } hasCards: { [weak prompt] turn in
+            // Not by the bridge of the window, which takes what it loads for the thread on the page.
+            let thread = try? await prompt?.bridge.send(
                 command: "load_thread", fields: ["turn_id": .uint(turn)], as: ViewerThread.self
             )
             return thread?.turns.first { $0.turnId == turn }?.widgets.isEmpty == false
