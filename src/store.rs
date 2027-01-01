@@ -5189,7 +5189,8 @@ fn row_to_history_item(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Result
 }
 
 /// `HistoryItem::unseen` and `failed` of conversations, for which one look at
-/// the row that stands for a conversation is not enough.
+/// the row that stands for a conversation is not enough. Nor is it for the
+/// preview when another turn has answered that row: it has only words for programs.
 fn mark_history_items(
     conn: &Connection,
     items: &mut [HistoryItem],
@@ -5207,7 +5208,17 @@ fn mark_history_items(
          ORDER BY finished_at DESC, id DESC
          LIMIT 1",
     )?;
+    let mut answer_of =
+        conn.prepare("SELECT answer FROM turns WHERE id = ?1 AND conversation_id = ?2")?;
     for item in items {
+        if let Some(by) = taken_by(&item.answer_preview) {
+            let answer: Option<String> = answer_of
+                .query_row([by as i64, item.conversation_id as i64], |r| r.get(0))
+                .optional()?;
+            let answer = answer.unwrap_or_default();
+            item.answer_preview =
+                derive_answer_preview(TurnStatus::Completed, &answer, &[], None, None, None);
+        }
         let about = if no_threads {
             item.id
         } else {
@@ -11748,6 +11759,24 @@ mod tests {
         let older: Vec<u64> = (39 - MAX_OLDER_UNSEEN as u64..39).rev().collect();
         assert_eq!(ids(&feed.older_unseen), older);
         assert!(feed.older_unseen.iter().all(|i| i.unseen));
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_that_another_turn_took_in_shows_the_answer_of_that_turn() {
+        let dir = scratch("taken-preview");
+        let (store, _) = Store::open(&dir, &keep_everything()).unwrap();
+        for id in [1, 2] {
+            store.create_turn(turn(id, Lane::Thread, TurnStatus::Running, 1, 1_000, "q"));
+        }
+        store.finish_completed(1, "It is **planned**.".to_string(), vec![], 2_000);
+        let taken = answer_of_taken(TakenAs::Absorbed, 1);
+        store.finish_completed(2, taken, vec![], 2_001);
+        store.flush().await;
+        let feed = history_feed(&dir, &HistoryFeedOptions::default()).unwrap();
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].answer_preview, "It is planned.");
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
