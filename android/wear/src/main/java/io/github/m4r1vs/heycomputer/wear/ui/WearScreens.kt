@@ -45,8 +45,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
+import androidx.wear.compose.foundation.lazy.TransformingLazyColumnState
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.ButtonDefaults
@@ -89,7 +96,7 @@ import io.github.m4r1vs.heycomputer.wear.text.MarkdownDetector
 import io.github.m4r1vs.heycomputer.wear.ui.components.WearComputerEyes
 import io.github.m4r1vs.heycomputer.wear.ui.components.WearLoadingIndicator
 import io.github.m4r1vs.heycomputer.wear.ui.components.WearQuestionMark
-import io.github.m4r1vs.heycomputer.wear.ui.components.WearThinkingWave
+import io.github.m4r1vs.heycomputer.wear.ui.components.WearWave
 import io.github.m4r1vs.heycomputer.wear.ui.theme.answer
 import io.github.m4r1vs.heycomputer.wear.ui.theme.needsYou
 import io.github.m4r1vs.heycomputer.wear.ui.theme.needsYouContainer
@@ -130,7 +137,7 @@ internal fun HomeScreen(
                     bottom = 48.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().fadeAtEdges(listState),
             ) {
                 item {
                     Column(
@@ -222,6 +229,25 @@ internal fun HomeScreen(
  */
 private fun Modifier.stillPage(hasEdgeButton: Boolean): Modifier = fillMaxSize()
     .padding(start = 20.dp, end = 20.dp, top = 30.dp, bottom = if (hasEdgeButton) 58.dp else 22.dp)
+
+/** A list goes dark towards an edge it scrolls past: the round screen would cut the ends of the line there. */
+private fun Modifier.fadeAtEdges(list: TransformingLazyColumnState): Modifier = graphicsLayer {
+    compositingStrategy = CompositingStrategy.Offscreen
+}.drawWithContent {
+    drawContent()
+    val fade = EDGE_FADE.toPx()
+    fun edge(at: Float, inwards: Float) = Brush.verticalGradient(
+        0.6f to Color.Transparent,
+        1f to Color.Black,
+        startY = at,
+        endY = at + inwards,
+    )
+    if (list.canScrollBackward) drawRect(edge(0f, fade), blendMode = BlendMode.DstIn)
+    if (list.canScrollForward) drawRect(edge(size.height, -fade), blendMode = BlendMode.DstIn)
+}
+
+/** From here on a line of text is wider than the round screen. */
+private val EDGE_FADE = 36.dp
 
 @Composable
 internal fun ListeningScreen(
@@ -418,12 +444,13 @@ private fun StreamingScreen(
                 RequestPill(snapshot.promptText)
             }
 
-            WearThinkingWave(
+            WearWave(
                 step = stepKey,
-                isThinking = preview == null,
+                hasAnswer = preview != null,
                 onBeat = onBeat,
                 onStepJump = onStepJump,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                // The face looks over its edge.
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 16.dp),
             )
 
             AnimatedContent(
@@ -507,7 +534,7 @@ private fun QuestionScreen(
                 bottom = contentPadding.calculateBottomPadding() + 12.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().fadeAtEdges(listState),
         ) {
             item {
                 Row(
@@ -759,7 +786,7 @@ private fun PlainAnswerScreen(
                 bottom = contentPadding.calculateBottomPadding() + 12.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().fadeAtEdges(listState),
         ) {
             if (promptText.isNotBlank()) {
                 item {
@@ -1045,7 +1072,7 @@ internal fun SetupScreen(
                 bottom = contentPadding.calculateBottomPadding() + 18.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().fadeAtEdges(listState),
         ) {
             item {
                 ListHeader(

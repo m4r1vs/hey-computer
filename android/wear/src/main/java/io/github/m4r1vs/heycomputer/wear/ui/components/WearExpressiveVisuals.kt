@@ -1,7 +1,7 @@
 package io.github.m4r1vs.heycomputer.wear.ui.components
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.TargetBasedAnimation
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloatAsState
@@ -24,32 +24,38 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.withSave
 import androidx.graphics.shapes.CornerRounding
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.RoundedPolygon
@@ -57,21 +63,19 @@ import androidx.graphics.shapes.pill
 import androidx.graphics.shapes.star
 import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.MaterialTheme
-import io.github.m4r1vs.heycomputer.ui.components.TurnLook
+import io.github.m4r1vs.heycomputer.ui.components.FaceLook
+import io.github.m4r1vs.heycomputer.ui.components.Mood
+import io.github.m4r1vs.heycomputer.ui.components.WaveBar
+import io.github.m4r1vs.heycomputer.ui.components.WaveDrawing
 import io.github.m4r1vs.heycomputer.wear.ui.theme.needsYou
 import io.github.m4r1vs.heycomputer.wear.ui.theme.onNeedsYou
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.exp
-import kotlin.math.sin
 import kotlin.random.Random
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 
 /**
  * Pure `androidx.graphics.shapes` silhouettes normalized to `[0, 1]` matching the Material 3
- * Expressive shape library used by `:app` (`ComputerEyes`, `ThinkingWave`, `ListeningShape`),
- * keeping phone `compose-material3` out of the `:wear` APK.
+ * Expressive shape library used by `:app`, keeping phone `compose-material3` out of the `:wear` APK.
  */
 internal object WearShapes {
     val Cookie4: RoundedPolygon = RoundedPolygon.star(
@@ -116,13 +120,6 @@ internal object WearShapes {
         innerRounding = CornerRounding(0.18f),
     ).normalized()
 
-    val Clover4: RoundedPolygon = RoundedPolygon.star(
-        numVerticesPerRadius = 4,
-        innerRadius = 0.45f,
-        rounding = CornerRounding(0.36f),
-        innerRounding = CornerRounding(0.14f),
-    ).normalized()
-
     val Pentagon: RoundedPolygon = RoundedPolygon(
         numVertices = 5,
         rounding = CornerRounding(0.30f),
@@ -149,7 +146,6 @@ internal object WearShapes {
 
     val MascotCycle: List<RoundedPolygon> = listOf(Cookie9, Sunny, Cookie6, Cookie12, Cookie7)
     val LoaderCycle: List<RoundedPolygon> = listOf(SoftBurst, Cookie9, Pentagon, Pill, Sunny, Cookie4, Flower)
-    val WaveCycle: List<RoundedPolygon> = listOf(Cookie9, Clover4, Sunny, Pentagon, SoftBurst, Flower, Cookie4)
 }
 
 internal fun Morph.writeToComposePath(progress: Float, out: Path) {
@@ -192,15 +188,15 @@ internal fun rememberWearBeatClock(beatMs: Long, startMs: Long = 0L, onBeat: () 
 }
 
 /**
- * Hey Computer's signature mascot (`icons/menubar.svg` eyes on a slowly morphing cookie/sunny
- * silhouette), adapted for the round watch face. Pass `look = null` for a calm organic idle gaze.
+ * The face of Computer: the eyes of `icons/menubar.svg` on a shape that turns for a while and then stands. Pass
+ * `look = null` to let it look around.
  */
 @Composable
 internal fun WearComputerEyes(
     size: Dp,
     modifier: Modifier = Modifier,
     look: Offset? = null,
-    shapeColor: Color = defaultMascotColor(),
+    mood: Mood = Mood.CALM,
 ) {
     var idleGaze by remember { mutableStateOf(Offset(0f, 0.25f)) }
     LaunchedEffect(look == null) {
@@ -213,35 +209,23 @@ internal fun WearComputerEyes(
     val effectiveLook = look ?: idleGaze
 
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
-        SlowMascotShape(
-            color = shapeColor,
-            modifier = Modifier.fillMaxSize(),
-        )
-        MascotEyes(
-            look = effectiveLook,
-            modifier = Modifier.size(
-                width = size * EYES_WIDTH,
-                height = size * EYES_WIDTH * (Glyph.height / Glyph.width),
-            ),
-        )
+        SlowMascotShape(MaterialTheme.colorScheme.primaryContainer, Modifier.fillMaxSize())
+        MascotEyes(look = effectiveLook, mood = mood, modifier = Modifier.size(size * Glyph.part))
     }
 }
 
 @Composable
-private fun defaultMascotColor(): Color {
-    val colors = MaterialTheme.colorScheme
-    return if (colors.primary.luminance() > 0.30f) colors.primary else colors.onPrimaryContainer
-}
-
-@Composable
 private fun SlowMascotShape(color: Color, modifier: Modifier) {
-    val millis by rememberWearBeatClock(MASCOT_SHAPE_MS)
+    // Nothing is drawn any more once it stands.
+    val time = remember { Animatable(0f) }
+    LaunchedEffect(time) { time.animateTo(MASCOT_TURNS_MS, tween(MASCOT_TURNS_MS.toInt(), easing = LinearOutSlowInEasing)) }
     val morphs = remember {
         val shapes = WearShapes.MascotCycle
         shapes.indices.map { Morph(shapes[it], shapes[(it + 1) % shapes.size]) }
     }
     val path = remember { Path() }
     Canvas(modifier) {
+        val millis = time.value.toLong()
         val change = MascotChange.getValueFromNanos(millis % MASCOT_SHAPE_MS * 1_000_000)
         morphs[(millis / MASCOT_SHAPE_MS % morphs.size).toInt()].writeToComposePath(change, path)
         val middle = path.getBounds().center
@@ -258,51 +242,62 @@ private fun SlowMascotShape(color: Color, modifier: Modifier) {
 }
 
 @Composable
-private fun MascotEyes(look: Offset, modifier: Modifier) {
+private fun MascotEyes(look: Offset, mood: Mood, modifier: Modifier) {
     val pupils by animateOffsetAsState(
         targetValue = look,
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+        animationSpec = springOf(FaceLook.shared.springs.pupils),
         label = "wearEyesPupils",
     )
     val brows by animateOffsetAsState(
         targetValue = look,
-        animationSpec = spring(dampingRatio = 0.42f, stiffness = 170f),
+        animationSpec = springOf(FaceLook.shared.springs.brows),
         label = "wearEyesBrows",
     )
+    val liftLeft by springTo(mood.look.lifts[0])
+    val liftRight by springTo(mood.look.lifts[1])
+    val frown by springTo(mood.look.frown)
+    val lids by springTo(mood.look.open)
     val open = remember { Animatable(1f) }
+    val life = FaceLook.shared.life
     LaunchedEffect(open) {
         while (true) {
-            delay(Random.nextLong(2_600, 4_800))
-            open.animateTo(0.06f, tween(80))
-            open.animateTo(1f, tween(150))
+            delay(Random.nextLong(life.blinkEveryMs[0], life.blinkEveryMs[1]))
+            open.animateTo(0.06f, tween(life.blinkCloseMs))
+            open.animateTo(1f, tween(life.blinkOpenMs))
         }
     }
     val browPaths = remember {
-        listOf(LEFT_BROW, RIGHT_BROW).map { PathParser().parsePathString(it).toPath() }
+        listOf(Glyph.leftBrow, Glyph.rightBrow).map { PathParser().parsePathString(it).toPath() }
     }
 
+    val ink = MaterialTheme.colorScheme.onPrimaryContainer
     Canvas(modifier) {
         withTransform({
             scale(size.width / Glyph.width, size.width / Glyph.width, Offset.Zero)
-            translate(-Glyph.left, -Glyph.top)
+            translate(Glyph.width / 2 - Glyph.middle[0], Glyph.width / 2 - Glyph.middle[1])
         }) {
             for (eye in 0..1) {
-                val center = EyeCenters[eye]
+                val center = Offset(Glyph.eyes[eye][0], Glyph.eyes[eye][1])
                 val outwards = if (eye == 0) -1f else 1f
                 val raised = (brows.x * outwards).coerceAtLeast(0f)
                 val lowered = brows.y.coerceAtLeast(0f)
                 withTransform({
-                    translate(brows.x * 24f, brows.y * 55f - raised * 50f)
-                    rotate(outwards * (raised * 7f - lowered * 5f), Offset(center.x, BROW_HEIGHT))
-                }) { drawPath(browPaths[eye], MascotInk) }
+                    translate(brows.x * 24f, brows.y * 55f - raised * 50f - if (eye == 0) liftLeft else liftRight)
+                    rotate(outwards * (raised * 7f - lowered * 5f - frown), Offset(center.x, Glyph.browHeight))
+                }) { drawPath(browPaths[eye], ink) }
 
-                drawCircle(MascotInk, RING_RADIUS, center, style = Stroke(RING_WIDTH))
-                val pupil = center + pupils * PUPIL_REACH
-                scale(1f, open.value, pupil) { drawCircle(MascotInk, PUPIL_RADIUS, pupil) }
+                drawCircle(ink, Glyph.ringRadius, center, style = Stroke(Glyph.ringWidth))
+                val pupil = center + pupils * Glyph.pupilReach
+                scale(1f, (open.value * lids).coerceAtLeast(0.05f), pupil) { drawCircle(ink, Glyph.pupilRadius, pupil) }
             }
         }
     }
 }
+
+@Composable
+private fun springTo(target: Float) = animateFloatAsState(target, springOf(FaceLook.shared.springs.mood), label = "wearEyesMood")
+
+private fun <T> springOf(look: FaceLook.Spring) = spring<T>(look.damping.toFloat(), look.stiffness.toFloat())
 
 /** The mark of a question on every device: a question mark on a shape with nine sides, which stands still. */
 @Composable
@@ -388,129 +383,109 @@ internal fun WearLoadingIndicator(
 }
 
 /**
- * Shared Hey Computer thinking wave (`assets/turn.json` via `TurnLook.shared.wave`), scaled for
- * the round watch canvas: a 7-shape roller glides across a sine wave and springs upward on each
- * new agent [step].
+ * The wave at work and the face that dives into it, as in the composer of the phone but smaller. Each new [step] throws a
+ * swell to both sides, and once there [hasAnswer] is something to read the face comes out.
  */
 @Composable
-internal fun WearThinkingWave(
+internal fun WearWave(
     step: Any?,
-    isThinking: Boolean,
+    hasAnswer: Boolean,
     onBeat: () -> Unit,
     onStepJump: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val look = TurnLook.shared.wave
-    val millis by rememberWearBeatClock(look.shapeMs, look.startMs) {
-        if (isThinking) onBeat()
+    val bar = remember { WaveBar() }
+    val drawing = remember { WaveDrawing(bar) }
+    var picture by remember { mutableIntStateOf(0) }
+    var mood by remember { mutableStateOf(bar.mood) }
+    var gaze by remember { mutableStateOf(bar.gaze) }
+    LaunchedEffect(bar, step, hasAnswer) {
+        val motion = currentCoroutineContext()[MotionDurationScale]
+        bar.reduce(motion?.scaleFactor == 0f)
+        val isStep = bar.state == WaveBar.State.THINKING && !hasAnswer
+        bar.become(if (hasAnswer) WaveBar.State.ANSWER else WaveBar.State.THINKING)
+        if (isStep) {
+            bar.step()
+            if (motion?.scaleFactor != 0f) onStepJump()
+        }
+        var last = withFrameNanos { it }
+        var beats = bar.beats
+        // Until nothing moves any more.
+        while (true) {
+            mood = bar.mood
+            gaze = bar.gaze
+            picture++
+            val wait = bar.nextIn() ?: break
+            delay((wait * 1000).toLong())
+            withFrameNanos { now ->
+                bar.advance((now - last) / 1e9)
+                last = now
+            }
+            if (bar.beats != beats && !hasAnswer) onBeat()
+            beats = bar.beats
+        }
     }
 
-    val jump = remember { Animatable(0f) }
-    LaunchedEffect(step) {
-        if (step == null) return@LaunchedEffect
-        val isMoving = currentCoroutineContext()[MotionDurationScale]?.scaleFactor != 0f
-        if (isThinking && isMoving) onStepJump()
-        jump.animateTo(
-            targetValue = 0f,
-            animationSpec = spring(look.jump.damping, look.jump.stiffness),
-            initialVelocity = look.jump.velocity,
-        )
+    val density = LocalDensity.current.density
+    val colors = MaterialTheme.colorScheme
+    val tones = remember(colors) {
+        WaveDrawing.Tones(colors.surfaceContainerHigh.toArgb(), colors.surfaceContainer.toArgb(), colors.primaryContainer.toArgb())
     }
-
-    val morphs = remember {
-        val shapes = WearShapes.WaveCycle
-        shapes.indices.map { Morph(shapes[it], shapes[(it + 1) % shapes.size]) }
+    // All of it is the one of the phone, seen from further away.
+    fun DrawScope.onBar(draw: android.graphics.Canvas.() -> Unit) = drawIntoCanvas { canvas ->
+        picture
+        val scale = density * WATCH_SCALE
+        canvas.nativeCanvas.withSave {
+            scale(scale, scale)
+            draw()
+        }
     }
-    val shape = remember { Path() }
-    val wave = remember { Path() }
-    val roller = MaterialTheme.colorScheme.primary
-    val crest = MaterialTheme.colorScheme.primary
-    val calm = MaterialTheme.colorScheme.secondaryContainer
-
-    Canvas(
+    Box(
         modifier
             .fillMaxWidth()
-            .height((look.height * WATCH_WAVE_SCALE).dp)
-            .progressSemantics(),
+            .height(WAVE_HEIGHT)
+            .progressSemantics()
+            .onSizeChanged {
+                bar.place((it.width / density / WATCH_SCALE).toDouble(), (it.height / density / WATCH_SCALE).toDouble())
+                picture++
+            }
+            .drawBehind { onBar { drawing.draw(this, tones) } },
     ) {
-        val time = millis
-        val radius = (look.radius * WATCH_WAVE_SCALE).dp.toPx()
-        val way = (size.width - 2 * radius).coerceAtLeast(1f)
-        val x = radius + way * (1f - cos(PI.toFloat() * time / look.crossingMs)) / 2f
-        val surface = WaveSurface(size.width, size.height * look.middle, x, time, look, this)
-
-        val gap = radius + (look.gap * WATCH_WAVE_SCALE).dp.toPx()
-        val line = Stroke(
-            width = (look.line * WATCH_WAVE_SCALE).dp.toPx(),
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round,
-        )
-        val brush = Brush.horizontalGradient(
-            listOf(calm, crest, calm),
-            startX = x - size.width * look.fade,
-            endX = x + size.width * look.fade,
-        )
-        wave.rewind()
-        surface.trace(wave, line.width / 2, x - gap)
-        surface.trace(wave, x + gap, size.width - line.width / 2)
-        drawPath(wave, brush, style = line)
-
-        val lift = jump.value * (look.jump.height * WATCH_WAVE_SCALE).dp.toPx()
-        val beat = time / look.shapeMs
-        val change = FastOutSlowInEasing.transform(
-            ((time % look.shapeMs) / look.changeMs.toFloat()).coerceAtMost(1f),
-        )
-        morphs[(beat % morphs.size).toInt()].writeToComposePath(change, shape)
-        val middle = shape.getBounds().center
-        translate(x, surface.height(x) - lift) {
-            rotate(Math.toDegrees((x / radius).toDouble()).toFloat(), pivot = Offset.Zero) {
-                scale(2 * radius, 2 * radius, pivot = Offset.Zero) {
-                    translate(-middle.x, -middle.y) {
-                        drawPath(shape, roller)
+        WearComputerEyes(
+            size = WATCH_FACE,
+            look = Offset(gaze.x, gaze.y).takeIf { it != Offset.Zero },
+            mood = mood,
+            modifier = Modifier
+                .drawWithContent {
+                    if (picture >= 0 && !bar.isFaceSeen) return@drawWithContent
+                    onBar {
+                        drawing.clipFace(this)
+                        scale(1 / (density * WATCH_SCALE), 1 / (density * WATCH_SCALE))
+                        this@drawWithContent.drawContent()
                     }
                 }
-            }
-        }
+                .graphicsLayer {
+                    picture
+                    translationX = bar.x.toFloat() * WATCH_SCALE * density - size.width / 2
+                    translationY = bar.y.toFloat() * WATCH_SCALE * density - size.height / 2
+                    rotationZ = bar.angle.toFloat()
+                    scaleX = bar.scaleX.toFloat()
+                    scaleY = bar.scaleY.toFloat()
+                },
+        )
     }
 }
 
-private class WaveSurface(
-    private val width: Float,
-    private val middle: Float,
-    private val center: Float,
-    private val time: Long,
-    private val look: TurnLook.Wave,
-    scope: DrawScope,
-) {
-    private val amplitude = with(scope) { (look.amplitude * WATCH_WAVE_SCALE).dp.toPx() }
-    private val length = with(scope) { (look.length * WATCH_WAVE_SCALE).dp.toPx() }
-    private val reach = with(scope) { (look.reach * WATCH_WAVE_SCALE).dp.toPx() }
-    private val point = with(scope) { 3.dp.toPx() }
+/** Of what it is in the composer of the phone. */
+private const val WATCH_SCALE = 0.65f
+private val WATCH_FACE = 52.dp * WATCH_SCALE
+private val WAVE_HEIGHT = 42.dp
 
-    fun height(x: Float): Float {
-        val near = (x - center) / reach
-        val shore = (minOf(x, width - x) / length).coerceIn(0f, 1f)
-        val swell = amplitude * shore * (look.calm + (1f - look.calm) * exp(-near * near))
-        return middle + swell * sin(2 * PI.toFloat() * (x / length - time / look.waveMs))
-    }
-
-    fun trace(path: Path, from: Float, to: Float) {
-        if (to <= from) return
-        path.moveTo(from, height(from))
-        var x = from
-        while (to - x > point) {
-            x += point
-            path.lineTo(x, height(x))
-        }
-        path.lineTo(to, height(to))
-    }
-}
-
-private const val WATCH_WAVE_SCALE = 0.85f
-
-private val MascotInk = Color(0xFF0E0E10)
 private const val MASCOT_SHAPE_MS = 1_800L
 private const val MASCOT_TURN_MS = 18_000L
+
+/** For so long it changes its shape: whole ones. */
+private const val MASCOT_TURNS_MS = 4 * 1_800f
 private val MascotChange = TargetBasedAnimation(
     animationSpec = spring(dampingRatio = 0.6f, stiffness = 120f, visibilityThreshold = 0.001f),
     typeConverter = Float.VectorConverter,
@@ -534,23 +509,4 @@ private val LoaderChange = TargetBasedAnimation(
     targetValue = 1f,
 )
 
-private const val EYES_WIDTH = 0.68f
-private val Glyph = Rect(80f, 230f, 1720f, 1570f)
-private val EyeCenters = listOf(Offset(500f, 1150f), Offset(1300f, 1150f))
-private const val RING_RADIUS = 330f
-private const val RING_WIDTH = 150f
-private const val PUPIL_RADIUS = 120f
-private const val PUPIL_REACH = 112f
-private const val BROW_HEIGHT = 450f
-private const val LEFT_BROW =
-    "M208.64 672.27C179.77 693.61 139.07 687.50 117.73 658.64" +
-        "C96.39 629.77 102.50 589.07 131.36 567.73C214.05 490.77 278.29 358.65 379.43 336.85" +
-        "C480.56 315.06 618.59 403.59 738.16 436.96C784.02 447.00 813.07 492.30 803.04 538.16" +
-        "C793.00 584.02 747.70 613.07 701.84 603.04C608.08 589.74 502.77 551.61 420.57 563.15" +
-        "C338.37 574.68 279.28 635.90 208.64 672.27Z"
-private const val RIGHT_BROW =
-    "M1668.64 507.73C1697.50 529.07 1703.61 569.77 1682.27 598.64" +
-        "C1660.93 627.50 1620.23 633.61 1591.36 612.27C1520.72 575.90 1461.63 514.68 1379.43 503.15" +
-        "C1297.23 491.61 1191.92 529.74 1098.16 543.04C1052.30 553.07 1007.00 524.02 996.96 478.16" +
-        "C986.93 432.30 1015.98 387.00 1061.84 376.96C1181.41 343.59 1319.44 255.06 1420.57 276.85" +
-        "C1521.71 298.65 1585.95 430.77 1668.64 507.73Z"
+private val Glyph = FaceLook.shared.glyph

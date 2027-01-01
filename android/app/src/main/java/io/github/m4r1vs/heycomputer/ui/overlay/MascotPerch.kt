@@ -11,7 +11,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.util.lerp
-import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -29,6 +28,9 @@ internal class MascotPerch(private val scope: CoroutineScope, private val spec: 
     /** Where that edge is, in the root. */
     var edge by mutableStateOf<Float?>(null)
         private set
+
+    /** How much higher that gets yet. */
+    var toGrow = 0f
 
     /** How far the mascot still is from it. */
     private var gap by mutableFloatStateOf(0f)
@@ -76,9 +78,6 @@ internal object MascotFit {
     /** From its middle down to the edge, when the whole face is above it. */
     const val UP = 0.27f
 
-    /** How wide its body is, whatever its shape. */
-    const val BODY = 0.92f
-
     /** From its middle up to the edge, when nothing of it is left above. */
     const val AWAY = 0.62f
 
@@ -86,19 +85,15 @@ internal object MascotFit {
     const val ABOVE = UP + 0.5f
 }
 
-/** Where its middle is: [rise] goes from 0, behind the edge, to 1. */
-internal fun mascotMiddle(edge: Float, size: Float, rise: Float): Float =
-    edge - size * lerp(-MascotFit.AWAY, MascotFit.UP, rise)
-
 /**
  * Where its middle is on the way: in the middle of the [drop] at first, then up to its edge and over to the side it
  * will be [to], as far as the drop already reaches. So it is carried, and never falls out.
  */
-internal fun inTheDrop(drop: Rect, to: Offset, size: Float, isMirrored: Boolean, flown: Float): Offset {
+internal fun inTheDrop(drop: Rect, to: Offset, size: Float, flown: Float): Offset {
     val inset = minOf(size, drop.width / 2)
     val climb = smoothStep(flown.within(0.35f, 0.9f))
     val carried = Offset(
-        x = if (isMirrored) drop.right - inset else drop.left + inset,
+        x = drop.left + inset,
         y = lerp(drop.top + minOf(size, drop.height) / 2, drop.top - size * MascotFit.UP, climb),
     )
     return lerp(carried, to, smoothStep(flown.within(0.6f, 1f)))
@@ -107,21 +102,3 @@ internal fun inTheDrop(drop: Rect, to: Offset, size: Float, isMirrored: Boolean,
 /** Whether it is not in the way of the status bar, which a card as high as the screen gets close to. */
 internal fun hasRoomAbove(edge: Float, statusBar: Float, size: Float): Boolean =
     edge - statusBar >= size * MascotFit.ABOVE
-
-/**
- * A leap between two places, along the way that something thrown takes. It gets [clear] above the higher one, and
- * both can move meanwhile.
- */
-internal class Leap(private val from: Offset, private val to: Offset, clear: Float) {
-    private val top = minOf(from.y, to.y) - clear
-    private val up = sqrt(from.y - top)
-    private val down = sqrt(to.y - top)
-
-    /** When it is at its highest, from 0 to 1. */
-    val turnsAt = up / (up + down)
-
-    fun at(part: Float): Offset {
-        val fall = (part - turnsAt) * (up + down)
-        return Offset(lerp(from.x, to.x, part), top + fall * fall)
-    }
-}

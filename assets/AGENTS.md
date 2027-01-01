@@ -5,10 +5,10 @@
   (`SharedCopy.swift`) and Android (`SharedCopy.kt`). Update it here rather than duplicating
   strings per host.
 - `turn.json`: the motion of the wave, and `needsYou`, the violet of everything that waits for the
-  user. Apps that still draw the wave as a line read only its `wave`; those keys go when no app
-  reads them any more.
+  user.
 - `face.json`: Computer's face: its eyes and brows, moods, outlines, springs and times, and the jump
-  into the wave and out of it. Each host has its own colors. Linux reads both files in `src/look/`.
+  into the wave and out of it. Each host has its own colors. Linux reads both files in `src/look/`,
+  Android in `TurnLook.kt`, with the outlines from Material itself.
 - Both hold only what every host needs so that face and wave feel the same. What only one drawing
   needs is a constant in its code.
 - `sounds/`: when the microphone runs and when the words are sent. `scripts/look/sounds.mjs` makes

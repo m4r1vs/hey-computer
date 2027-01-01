@@ -1,10 +1,7 @@
 package io.github.m4r1vs.heycomputer.data
 
-import io.github.m4r1vs.heycomputer.ui.components.TurnLook
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WearThemeSyncProtocolTest {
@@ -57,13 +54,5 @@ class WearThemeSyncProtocolTest {
         assertEquals(white, WearThemeSyncProtocol.blendArgb(white, black, 0f))
         assertEquals(black, WearThemeSyncProtocol.blendArgb(white, black, 1f))
         assertEquals(0xFF808080.toInt(), WearThemeSyncProtocol.blendArgb(white, black, 0.5f))
-    }
-
-    @Test
-    fun loadsSharedTurnLookFromCoreResources() {
-        val wave = TurnLook.shared.wave
-        assertTrue(wave.height > 0f)
-        assertTrue(wave.shapeMs > 0L)
-        assertNotNull(wave.jump)
     }
 }

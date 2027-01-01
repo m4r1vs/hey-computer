@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.ui.card.CardContent
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
+import io.github.m4r1vs.heycomputer.ui.components.rememberMascotState
+import io.github.m4r1vs.heycomputer.ui.composer.BarWave
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
 import io.github.m4r1vs.heycomputer.ui.theme.HeyComputerTheme
@@ -90,7 +92,9 @@ class CardReferenceActivity : ComponentActivity() {
     @Composable
     private fun Bar(changes: CardChanges) {
         var text by remember { mutableStateOf("") }
+        val mascot = rememberMascotState()
         Composer(
+            wave = remember { BarWave(mascot) },
             text = text,
             onTextChange = { text = it },
             placeholder = SharedCopy.shared.ask.placeholder,
