@@ -756,6 +756,9 @@ private fun OlderTurns(hasFailed: Boolean, onRetry: () -> Unit) {
     }
 }
 
+/** What the server stores as the answer of a message that the running turn took in, which has the real one. */
+private val TAKEN_IN = Regex("""\((addressed in|answered runtime question on active) turn #\d+\)""")
+
 @Composable
 private fun TurnItem(
     turn: TurnRecord,
@@ -779,10 +782,11 @@ private fun TurnItem(
 
         Steps(notes = turn.statusNotes)
 
-        if (turn.answer.isNotBlank() || turn.widgets.isNotEmpty()) {
+        val answer = turn.answer.takeUnless(TAKEN_IN::matches).orEmpty()
+        if (answer.isNotBlank() || turn.widgets.isNotEmpty()) {
             AnswerContent(
                 turnId = turn.id,
-                markdown = turn.answer,
+                markdown = answer,
                 widgets = turn.widgets,
                 streaming = false,
                 host = cards,
@@ -793,7 +797,7 @@ private fun TurnItem(
 
         if (problem != null && turn.status != TurnStatus.CANCELLED) StatusBanner(text = problem, isError = true)
 
-        if (!hasNoText(turn.answer)) AnswerFooter(answer = turn.answer, onCopy = onCopy)
+        if (!hasNoText(answer)) AnswerFooter(answer = answer, onCopy = onCopy)
     }
 }
 
