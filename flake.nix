@@ -503,11 +503,12 @@
 
           cp icons/macos/Assets.car icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/"
 
-          for asset in viewer.css markdown.css markdown.js turn.json copy.json code.json; do
+          for asset in viewer.css markdown.css markdown.js turn.json face.json copy.json code.json; do
             cp "assets/$asset" "$APP_DIR/Contents/Resources/$asset"
           done
           cp assets/fonts/Euler-Math.otf "$APP_DIR/Contents/Resources/fonts/Euler-Math.otf"
           cp assets/scenes/*.webp "$APP_DIR/Contents/Resources/scenes/"
+          cp -r assets/sounds "$APP_DIR/Contents/Resources/sounds"
 
           /usr/bin/codesign --force --deep --sign - \
             --identifier io.github.m4r1vs.hey-computer-viewer \

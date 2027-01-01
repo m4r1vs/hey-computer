@@ -86,6 +86,7 @@
 
   eulerFont = root + "/assets/fonts/Euler-Math.otf";
   turnLook = root + "/assets/turn.json";
+  faceLook = root + "/assets/face.json";
   sharedCopy = root + "/assets/copy.json";
   codeLook = root + "/assets/code.json";
   scenes = lib.fileset.toSource {
@@ -241,10 +242,11 @@
 
       cp -r --no-preserve=mode ${jniLibs} app/src/main/jniLibs
       # In git links to the repository's one copy, which is outside this source.
-      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/assets/scenes/*.webp core/src/main/resources/{turn,copy,code}.json
+      rm app/src/main/assets/fonts/Euler-Math.otf app/src/main/assets/scenes/*.webp core/src/main/resources/{turn,face,copy,code}.json
       cp --no-preserve=mode ${eulerFont} app/src/main/assets/fonts/Euler-Math.otf
       cp --no-preserve=mode ${scenes}/*.webp app/src/main/assets/scenes/
       cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
+      cp --no-preserve=mode ${faceLook} core/src/main/resources/face.json
       cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
       cp --no-preserve=mode ${codeLook} core/src/main/resources/code.json
     '';
@@ -315,8 +317,9 @@
       export ANDROID_USER_HOME="$TMPDIR/android-home"
       mkdir -p "$HOME" "$ANDROID_USER_HOME"
 
-      rm core/src/main/resources/{turn,copy,code}.json
+      rm core/src/main/resources/{turn,face,copy,code}.json
       cp --no-preserve=mode ${turnLook} core/src/main/resources/turn.json
+      cp --no-preserve=mode ${faceLook} core/src/main/resources/face.json
       cp --no-preserve=mode ${sharedCopy} core/src/main/resources/copy.json
       cp --no-preserve=mode ${codeLook} core/src/main/resources/code.json
     '';

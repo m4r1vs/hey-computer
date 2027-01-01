@@ -16,5 +16,47 @@
     "shapeMs": 1100,
     "changeMs": 520,
     "jump": { "height": 16, "velocity": 9, "damping": 0.2, "stiffness": 400 }
+  },
+  "ribbon": {
+    "box": [755, 140], "margin": 110,
+    "flow": { "running": 0.95, "drifting": 0.05, "glide": 0.9, "stillAfterMs": 6000 },
+    "waves": [{ "height": 13, "length": 52, "speed": -3.4 }, { "height": 4, "length": 83, "speed": 2.1 }],
+    "near": 170, "far": 0.3, "stir": 0.6,
+    "turn": { "length": 105, "speed": -1.5, "sway": 0.5, "swayLength": 170, "swaySpeed": 0.8 },
+    "half": { "least": 8, "near": 20, "energy": 14, "edge": 0.1, "hair": 0.8, "body": 5 },
+    "swell": { "height": 12, "speed": 420, "width": 46, "seconds": 1.4 }
+  },
+  "vessel": {
+    "level": 0.74, "tallest": 96, "rise": 0.7, "fat": 0.45,
+    "columns": { "count": 152, "speed": 420, "pull": 5, "damping": 1.15, "stopped": 5, "smooth": 0.02, "still": 0.03 },
+    "walls": { "give": 1.6, "most": 6, "least": -1.5, "listening": 0.3, "damping": 0.6, "stiffness": 800 }
+  },
+  "splash": {
+    "in": { "lifts": [[0, 30, -13], [-62, 22, 7], [62, 22, 7]], "push": [44, -120], "drops": 8, "power": 1 },
+    "swell": { "lifts": [], "push": [52, 190], "drops": 0, "power": 0 },
+    "out": { "lifts": [[0, 26, 9], [-50, 20, -5], [50, 20, -5]], "push": [0, 0], "drops": 9, "power": 1.25 },
+    "catch": { "height": 9, "width": 30, "damping": 0.8, "stiffness": 380 },
+    "drop": { "gravity": 1500, "from": [6, 20], "wide": [0.25, 1], "aside": [30, 180], "up": [170, 400], "radius": [1.8, 4.4], "ring": [8, 0.9] },
+    "ring": 26
+  },
+  "swell": { "height": 7, "width": 38 },
+  "voice": {
+    "loud": 20, "rippleMs": 560, "steady": 0.55, "width": 10, "reach": 24, "follow": 14, "energy": [0.3, 0.7],
+    "floodMs": 600, "ebbMs": 350
+  },
+  "tones": {
+    "workMs": 300, "restMs": 700,
+    "colored": { "rest": 0.06, "work": 0.12 }
+  },
+  "needsYou": {
+    "light": {
+      "fill": "#c5b7ff", "ink": "#221345", "mark": "#5129a1", "markInk": "#ffffff", "sign": "#5129a1", "signInk": "#ffffff",
+      "tint": "#d2c5ffb8", "row": "#ccbeffcc", "paper": "#e1dbff", "paperInk": "#221345"
+    },
+    "dark": {
+      "fill": "#6741be", "ink": "#faf9ff", "mark": "#d5cbff", "markInk": "#241548", "sign": "#ab93ff", "signInk": "#160b30",
+      "tint": "#523696a8", "row": "#6042abc7", "paper": "#432f79", "paperInk": "#ffffffeb"
+    },
+    "dotOnDark": "#b7a1ff", "dotOnLight": "#5129a1"
   }
 }

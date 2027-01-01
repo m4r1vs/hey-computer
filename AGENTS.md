@@ -59,7 +59,8 @@ nix flake check                           # the gate: every commit passes it
   Canonical cross-host labels: **Conversations**, **Needs your input**, **Pause / Resume / Delete**.
   `assets/copy.json` is the single source of truth for shared user-facing copy across Rust
   (`src/copy.rs`, including the native GTK4 Linux viewer in `src/viewer/`), macOS
-  (`SharedCopy.swift`), and Android (`SharedCopy.kt`); wave physics live in `assets/turn.json`.
+  (`SharedCopy.swift`), and Android (`SharedCopy.kt`); the wave lives in `assets/turn.json` and
+  the face in `assets/face.json`.
   Update `assets/copy.json` first — never duplicate shared copy strings across hosts.
 
 ## Conventions
@@ -74,8 +75,8 @@ Claude Code loads a subdirectory's `AGENTS.md` only when its Read tool opens a f
 
 - `src/AGENTS.md`: the Rust crate. `src/server/AGENTS.md`: the server's listeners.
 - `tests/AGENTS.md`: the test harness, and the rules for real agy runs.
-- `assets/AGENTS.md`: shared cross-host copy (`copy.json`), wave motion (`turn.json`), and the
-  Markdown styles in the Obsidian theme.
+- `assets/AGENTS.md`: shared cross-host copy (`copy.json`), the wave and the face (`turn.json`,
+  `face.json`), and the Markdown styles in the Obsidian theme.
 - `dashboard/AGENTS.md`, `android/AGENTS.md`, `nix/AGENTS.md`.
 - `docs/OPERATIONS.md`: deploying to the server (`brainix`) and inspecting a thread there. Never
   let brainix compile; ssh to it only as that file says.
