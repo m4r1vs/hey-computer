@@ -47,7 +47,7 @@ struct ConversationRows: View {
             QuestionCard(
                 question: question, heading: .init(title: row.title, time: time(of: row, at: now)),
                 choices: question.choices(appState.copy), chosen: isSelected ? picker.choice : nil,
-                problem: picker.problems[row.id], copy: appState.copy
+                problem: picker.problems[row.id], copy: appState.copy, isInGlass: !hasHeadings
             ) { picker.answer($0, of: row) }
                 .overlay { if mark == .filled || mark == .outlined { RoundedRectangle(cornerRadius: 26).strokeBorder(.accentText, lineWidth: 2) } }
                 .contentShape(.rect(cornerRadius: 26))

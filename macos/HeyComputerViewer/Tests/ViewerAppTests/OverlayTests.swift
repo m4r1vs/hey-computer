@@ -384,7 +384,8 @@ final class OverlayTests: XCTestCase {
             var chosen: Set<Int> = []
             for y in stride(from: 120.0, to: 420, by: 10) where chosen.count < 7 {
                 let spot = segment.convert(NSPoint(x: 40, y: y), to: nil)
-                guard spot.y < window?.contentView?.bounds.height ?? 0 else { continue }
+                // Above the page of the window is its title, which would open the switcher.
+                guard spot.y < (window?.contentView?.bounds.height ?? 0) - (showsWindow ? 60 : 0) else { continue }
                 try click(at: spot)
                 try await Task.sleep(for: .milliseconds(30))
                 if let new = input.page(of: card), new != own { chosen.insert(new) }
@@ -788,8 +789,8 @@ final class OverlayTests: XCTestCase {
         XCTAssertEqual(PromptView.top(of: 80, in: 860), 154, "as high as the picker")
         XCTAssertEqual(PromptView.top(of: 500, in: 860), 154)
         XCTAssertEqual(PromptView.top(of: 640, in: 860), 110, "in the middle")
-        XCTAssertEqual(PromptView.top(of: 780, in: 860), PromptView.margin)
-        XCTAssertEqual(PromptView.top(of: 900, in: 860), PromptView.margin)
+        XCTAssertEqual(PromptView.top(of: 780, in: 860), PromptView.roof)
+        XCTAssertEqual(PromptView.top(of: 900, in: 860), PromptView.roof)
     }
 
     func testACardThatIsAskedForWithAFile() async throws {

@@ -8,7 +8,8 @@
   user.
 - `face.json`: Computer's face: its eyes and brows, moods, outlines, springs and times, and the jump
   into the wave and out of it. Each host has its own colors. Linux reads both files in `src/look/`,
-  Android in `TurnLook.kt`, with the outlines from Material itself.
+  macOS in `Sources/Look/LookData.swift`, and Android in `TurnLook.kt`, with the outlines from
+  Material itself.
 - Both hold only what every host needs so that face and wave feel the same. What only one drawing
   needs is a constant in its code.
 - `sounds/`: when the microphone runs and when the words are sent. `scripts/look/sounds.mjs` makes

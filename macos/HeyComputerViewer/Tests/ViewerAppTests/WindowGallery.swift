@@ -20,13 +20,13 @@ import XCTest
 /// as controls have no color otherwise. Nothing can be seen, as in the `Gallery` of the cards.
 @MainActor
 final class WindowGallery: XCTestCase {
-    private final class FrontApp: NSApplication {
+    final class FrontApp: NSApplication {
         override var isActive: Bool { true }
         override var keyWindow: NSWindow? { WindowGallery.window }
         override var mainWindow: NSWindow? { WindowGallery.window }
     }
 
-    private final class FarWindow: NSWindow {
+    final class FarWindow: NSWindow {
         // Without these its pages have nothing in them.
         override var screen: NSScreen? { NSScreen.screens.first }
         override var occlusionState: NSWindow.OcclusionState { .visible }
@@ -39,7 +39,7 @@ final class WindowGallery: XCTestCase {
         @objc func _hasMainAppearance() -> Bool { true }
     }
 
-    private static weak var window: FarWindow?
+    static weak var window: FarWindow?
 
     private static let palettes = [
         ("olive", "129, 145, 63"), ("red", "120, 20, 25"), ("yellow", "240, 210, 40"), ("gray", "128, 128, 128"),
@@ -344,7 +344,7 @@ final class WindowGallery: XCTestCase {
     }
 
     /// See the `Gallery` of the cards.
-    private static func compose(_ window: NSWindow) -> CGImage? {
+    static func compose(_ window: NSWindow) -> CGImage? {
         typealias Create = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
         return unsafeBitCast(symbol, to: Create.self)(.null, 1 << 3, UInt32(window.windowNumber), 1 | 1 << 3)?.takeRetainedValue()
