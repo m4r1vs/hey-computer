@@ -149,7 +149,7 @@ without `id` only stops the server's speech output.
 live updates until `answer` or `failed`. The stream can also end without a terminal reply; then look
 the turn up again. Errors: `thread #N is not active`, `… is not currently running`, `… cannot be
 observed` (hidden, restricted or `caller` turns). `history_feed.active_threads` lists up to 20
-running, queued or `needs_attention` turns; finished results come from `turn_get` or
+conversations with a running, queued or `needs_attention` turn; finished results come from `turn_get` or
 `conversation_get`.
 
 **Lists.** `history_feed` answers with `active_threads` (one per conversation: questions, then

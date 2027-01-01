@@ -11378,6 +11378,15 @@ mod tests {
             },
             turn(6, Lane::Thread, TurnStatus::Running, 6, 1_000, "q"),
             turn(7, Lane::Thread, TurnStatus::Running, 7, 1_000, "q"),
+            // Two runs of a schedule: the second takes no mark from the first.
+            NewTurn {
+                schedule_id: Some(1),
+                ..turn(8, Lane::Automated, TurnStatus::Running, 8, 1_000, "q")
+            },
+            NewTurn {
+                schedule_id: Some(1),
+                ..turn(9, Lane::Automated, TurnStatus::Running, 9, 1_000, "q")
+            },
         ];
         for row in rows {
             let id = row.id;
@@ -11397,7 +11406,7 @@ mod tests {
             .unwrap()
             .map(|id| id.unwrap() as u64)
             .collect();
-        assert_eq!(marked, [1, 2]);
+        assert_eq!(marked, [1, 2, 8, 9]);
         store.shutdown().await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
