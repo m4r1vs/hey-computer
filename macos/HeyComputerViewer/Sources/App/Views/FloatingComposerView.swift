@@ -311,7 +311,7 @@ enum ComposerAction: Equatable {
     var symbol: String {
         switch self {
         case .send, .answer: "arrow.up"
-        case .queue: "text.badge.plus"
+        case .queue: "clock"
         case .stop: "stop.fill"
         }
     }
@@ -332,6 +332,13 @@ enum ComposerAction: Equatable {
         case .queue: "\(name(copy)) (↩)\n\(copy.composer.nudge) (⌥↩)"
         case .stop: name(copy)
         }
+    }
+}
+
+/// The plain style of the system dims a button that is off once more, until it cannot be seen on glass.
+private struct AsDrawn: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.75 : 1)
     }
 }
 
@@ -526,18 +533,18 @@ public struct FloatingComposerView: View {
                 }
             }
             .frame(height: 28)
-            .foregroundStyle(!canAct ? AnyShapeStyle(.secondary) : action == .stop ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
+            .foregroundStyle(!canAct ? AnyShapeStyle(.quiet) : action == .stop ? AnyShapeStyle(.primary) : AnyShapeStyle(.white))
             .background {
                 if canAct, action != .stop {
                     Capsule().fill(.tint).prominentTint()
                 } else {
-                    Capsule().fill(.primary.opacity(canAct ? 0.14 : 0.08))
+                    Capsule().fill(.primary.opacity(canAct ? 0.16 : 0.1))
                 }
             }
-            .glassEffect(.clear.interactive(canAct), in: .capsule)
+            .glassEffect(canAct ? .clear.interactive() : .identity, in: .capsule)
             .contentTransition(.symbolEffect(.replace))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(AsDrawn())
         .disabled(!canAct)
         .animation(.smooth(duration: 0.18), value: action)
         .help(action.help(appState.copy))
