@@ -30,6 +30,8 @@ use crate::notify::compose::{self, Target};
 use crate::notify::linux::{self, Display, Timing};
 use crate::protocol::{FailReason, NodePresentationKind, WidgetSpec};
 
+pub mod speakable;
+
 static LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The clipboard program gets this long to accept stdin and exit (or fork).
