@@ -241,7 +241,7 @@ final class WindowGallery: XCTestCase {
             )
         }
         items[1].unseen = true
-        (items[3].failed, items[3].status, items[5].status) = (true, "failed", "cancelled")
+        (items[3].status, items[5].status) = ("failed", "cancelled")
         let feed = scene == .none ? ViewerHistoryFeed() : ViewerHistoryFeed(
             activeThreads: [
                 ViewerActiveThread(id: "29", turnId: 29, conversationId: 29, status: "needs_attention", elapsedSecs: 65, title: "Book the ferry", pendingQuestion: question),
