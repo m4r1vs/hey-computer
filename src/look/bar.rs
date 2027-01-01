@@ -1112,7 +1112,20 @@ impl Bar {
     /// of the button: its place and its radius.
     fn fill(&self, walls: &Walls, moment: &Moment, circle: Option<(f64, f64)>) -> Path {
         let (mut top, mut floor) = (Vec::new(), Vec::new());
-        for x in walls.places() {
+        let mut places = walls.places();
+        if let Some((middle, radius)) = circle {
+            // Or its edge would be as rough as the places are far apart
+            const PARTS: u32 = 16;
+            let high = radius.min(walls.height / 2.0);
+            for part in 0..=PARTS {
+                let y = high * f64::from(part) / f64::from(PARTS);
+                let wide = (radius * radius - y * y).max(0.0).sqrt();
+                places.extend([middle - wide, middle + wide]);
+            }
+            places.retain(|x| (-walls.left..=walls.width + walls.right).contains(x));
+            places.sort_by(f64::total_cmp);
+        }
+        for x in places {
             let Some(inset) = walls.inset(x) else {
                 continue;
             };

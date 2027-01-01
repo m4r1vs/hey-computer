@@ -251,7 +251,7 @@ impl Chance {
     }
 
     /// From 0 to 1, without the 1.
-    pub fn next(&mut self) -> f64 {
+    pub fn part(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x6D2B_79F5);
         let mut t = (self.0 ^ (self.0 >> 15)).wrapping_mul(1 | self.0);
         t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
@@ -259,10 +259,10 @@ impl Chance {
     }
 
     pub fn between(&mut self, [low, high]: [f64; 2]) -> f64 {
-        low + self.next() * (high - low)
+        low + self.part() * (high - low)
     }
 
     pub fn below(&mut self, count: usize) -> usize {
-        (self.next() * count as f64) as usize
+        (self.part() * count as f64) as usize
     }
 }

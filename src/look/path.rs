@@ -42,12 +42,26 @@ impl Affine {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Piece {
-    Move(Point),
-    Line(Point),
-    Quad(Point, Point),
-    Cubic(Point, Point, Point),
+pub enum Piece<T = f64> {
+    Move([T; 2]),
+    Line([T; 2]),
+    Quad([T; 2], [T; 2]),
+    Cubic([T; 2], [T; 2], [T; 2]),
     Close,
+}
+
+impl Piece {
+    /// The same piece in other numbers.
+    pub fn map<T: Copy>(self, number: impl Fn(f64) -> T) -> Piece<T> {
+        let point = |[x, y]: Point| [number(x), number(y)];
+        match self {
+            Self::Move(a) => Piece::Move(point(a)),
+            Self::Line(a) => Piece::Line(point(a)),
+            Self::Quad(a, b) => Piece::Quad(point(a), point(b)),
+            Self::Cubic(a, b, c) => Piece::Cubic(point(a), point(b), point(c)),
+            Self::Close => Piece::Close,
+        }
+    }
 }
 
 /// Closed outlines that are filled by the non-zero rule.
