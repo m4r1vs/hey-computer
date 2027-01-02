@@ -138,8 +138,15 @@ final class PromptController {
         round += 1
         let round = round, panel = panel, wasOpen = scene.isOpen
         let seconds = scene.close(hasAnswer: hasAnswer, sulks: sulks)
-        panel?.takesInput = false
-        panel?.isAboveMenuBar = true
+        if let panel {
+            panel.takesInput = false
+            panel.isAboveMenuBar = true
+            if panel.isKeyWindow {
+                // What is typed from now on is for the app below. A window gives up the keyboard only when it goes.
+                panel.orderOut(nil)
+                panel.orderFrontRegardless()
+            }
+        }
         Task {
             try? await Task.sleep(for: .seconds(seconds))
             guard round == self.round else { return }
@@ -259,6 +266,7 @@ final class PromptPanel: NSPanel {
         // The glass has its own.
         hasShadow = false
         hidesOnDeactivate = false
+        animationBehavior = .none
         isReleasedWhenClosed = false
         self.title = title
     }
