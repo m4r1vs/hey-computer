@@ -22,13 +22,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.m4r1vs.heycomputer.assistant.OverlayUiState
-import io.github.m4r1vs.heycomputer.markdown.hasNoText
 import io.github.m4r1vs.heycomputer.ui.card.AnswerContent
 import io.github.m4r1vs.heycomputer.ui.card.CardHost
 import io.github.m4r1vs.heycomputer.ui.card.LocalScrollBy
 import io.github.m4r1vs.heycomputer.ui.components.TurnQuestion
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.withAnswers
+import io.github.m4r1vs.heycomputer.ui.composer.FACE_ABOVE
+import io.github.m4r1vs.heycomputer.ui.composer.hasAnswer
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 import io.github.m4r1vs.heycomputer.wire.StatusNoteKind
@@ -46,12 +47,12 @@ internal fun StreamingCard(
     onOpenInApp: (conversationId: Long?) -> Unit,
     onOpenLink: (url: String) -> Unit,
     haptics: HapticsPlayer,
-    onToGrow: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val answeredHere = remember(state.turnId) { mutableStateListOf<StatusNote>() }
+    val hasAnswer = hasAnswer(state.streamedMarkdown, state.widgets)
 
-    Column(modifier = modifier.fillMaxWidth().padding(vertical = 12.dp)) {
+    Column(modifier = modifier.fillMaxWidth().padding(top = CARD_END, bottom = if (hasAnswer) CARD_END else FACE_ABOVE)) {
         Text(
             text = state.promptText.ifBlank { "Working on it…" },
             style = MaterialTheme.typography.titleMedium,
@@ -71,7 +72,6 @@ internal fun StreamingCard(
             haptics = haptics,
             // It is wider than the rest: it has large type and stands in another card.
             modifier = Modifier.padding(horizontal = SIDE - WIDER),
-            onToGrow = onToGrow,
             onAnswer = onAnswerQuestion,
             onStop = onStop,
             writtenAnswer = writtenAnswer,
@@ -91,7 +91,7 @@ internal fun StreamingCard(
             )
         }
 
-        if (!hasNoText(state.streamedMarkdown, isGrowing = true) || state.widgets.isNotEmpty()) {
+        if (hasAnswer) {
             Spacer(modifier = Modifier.height(10.dp))
             AnswerContainer(
                 turnId = state.turnId,
@@ -108,7 +108,7 @@ internal fun StreamingCard(
     }
 }
 
-/** An answer in a surface of its own, which scrolls. */
+/** An answer in a surface of its own, which scrolls. Its last line ends above the face. */
 @Composable
 internal fun AnswerContainer(
     turnId: Long?,
@@ -140,7 +140,7 @@ internal fun AnswerContainer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(scrollState)
-                    .padding(14.dp),
+                    .padding(start = 14.dp, top = 14.dp, end = 14.dp, bottom = FACE_ABOVE - CARD_END),
                 onLinkClick = onOpenLink,
                 onTextClick = onClick.takeIf { widgets.isNotEmpty() },
                 container = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -151,6 +151,9 @@ internal fun AnswerContainer(
 
 /** The answer needs the rest of the card. */
 internal val STEPS_HEIGHT = 200.dp
+
+/** Above and below what is in a card. Without an answer at its end there is [FACE_ABOVE] below. */
+internal val CARD_END = 12.dp
 
 private val SIDE = 16.dp
 private val WIDER = 8.dp

@@ -46,6 +46,7 @@ import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
+import io.github.m4r1vs.heycomputer.ui.composer.FACE_ABOVE
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.Waves
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
@@ -316,8 +317,6 @@ private fun DockedComposer(
     }
 }
 
-/** As high as the face is above the bar, so that the thread ends above it. */
-private val FACE_ABOVE = 40.dp
 private const val ERROR_MS = 6_000L
 
 /** For a host that is never made anew. */

@@ -29,6 +29,7 @@ import io.github.m4r1vs.heycomputer.ui.components.LateLoadingIndicator
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.TurnSteps
 import io.github.m4r1vs.heycomputer.ui.components.withAnswers
+import io.github.m4r1vs.heycomputer.ui.composer.FACE_ABOVE
 import io.github.m4r1vs.heycomputer.wire.StatusNote
 
 @Composable
@@ -41,10 +42,12 @@ internal fun CompletedCard(
     onOpenLink: (url: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isLoading = state.isLoadingDetails && state.answerMarkdown.isBlank()
+    val hasAnswer = !isLoading && (state.answerMarkdown.isNotBlank() || state.errorDetail == null || state.widgets.isNotEmpty())
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(start = 16.dp, top = CARD_END, end = 16.dp, bottom = if (hasAnswer) CARD_END else FACE_ABOVE),
     ) {
         Text(
             text = state.promptText.ifBlank { "Answer" },
@@ -98,7 +101,7 @@ internal fun CompletedCard(
         }
 
         when {
-            state.isLoadingDetails && state.answerMarkdown.isBlank() -> {
+            isLoading -> {
                 Spacer(modifier = Modifier.height(8.dp))
                 Surface(
                     modifier = Modifier
@@ -118,9 +121,7 @@ internal fun CompletedCard(
                 }
             }
 
-            state.answerMarkdown.isBlank() && state.errorDetail != null && state.widgets.isEmpty() -> Unit
-
-            else -> {
+            hasAnswer -> {
                 Spacer(modifier = Modifier.height(8.dp))
                 AnswerContainer(
                     turnId = state.turnId,

@@ -40,15 +40,11 @@ class WaveBarTest {
         bar.step()
         run(1.0)
         assertEquals(Phase.UNDER, bar.phase)
-        // A card comes up above the bar, and it lands on that.
-        bar.lineAt(0.0, goal = 200.0)
         bar.become(State.ANSWER)
-        run(0.3)
-        bar.lineAt(200.0)
-        run(1.5)
+        run(1.8)
         assertEquals(Phase.SEAT, bar.phase)
         assertEquals(1, bar.nods)
-        assertEquals(-200 - 0.27 * 52, bar.y, 0.1)
+        assertEquals(-0.27 * 52, bar.y, 0.1)
     }
 
     @Test

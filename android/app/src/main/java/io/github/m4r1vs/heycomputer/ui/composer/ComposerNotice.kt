@@ -8,7 +8,6 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -37,10 +36,10 @@ import androidx.compose.ui.unit.dp
 
 class ComposerNotice(val text: String, val isError: Boolean)
 
-/** Above the bar, in the words of the [speaker] if there is one: their middle, from the start of the bar. */
+/** Above the bar, in the words of the [speaker]: their middle, from the start of the bar. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-internal fun Notice(notice: ComposerNotice?, speaker: Dp?) {
+internal fun Notice(notice: ComposerNotice?, speaker: Dp) {
     // The last one is still shown while it goes away.
     var shown by remember { mutableStateOf(notice) }
     if (notice != null) shown = notice
@@ -51,7 +50,7 @@ internal fun Notice(notice: ComposerNotice?, speaker: Dp?) {
     AnimatedVisibility(
         visible = notice != null,
         enter = fadeIn(motion.fastEffectsSpec()) + expandVertically(motion.defaultSpatialSpec(), clip = false) +
-            scaleIn(motion.defaultSpatialSpec(), if (speaker != null) 0.2f else 0.8f, from),
+            scaleIn(motion.defaultSpatialSpec(), 0.2f, from),
         exit = fadeOut(motion.fastEffectsSpec()) + shrinkVertically(motion.defaultSpatialSpec(), clip = false) +
             scaleOut(motion.fastSpatialSpec(), 0.8f, from),
     ) {
@@ -59,9 +58,9 @@ internal fun Notice(notice: ComposerNotice?, speaker: Dp?) {
         val colors = MaterialTheme.colorScheme
         Surface(
             modifier = Modifier
-                .padding(start = if (speaker != null) speaker + BESIDE else 0.dp, bottom = ABOVE)
+                .padding(start = speaker + BESIDE, bottom = ABOVE)
                 .semantics { liveRegion = LiveRegionMode.Polite },
-            shape = if (speaker != null) SpeechBubble else CircleShape,
+            shape = SpeechBubble,
             color = if (current.isError) colors.errorContainer else colors.secondaryContainer,
             contentColor = if (current.isError) colors.onErrorContainer else colors.onSecondaryContainer,
             shadowElevation = 3.dp,
@@ -70,8 +69,8 @@ internal fun Notice(notice: ComposerNotice?, speaker: Dp?) {
                 text = current.text,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(
-                    start = if (speaker != null) 14.dp + TAIL else 16.dp,
-                    end = if (speaker != null) 14.dp else 16.dp,
+                    start = 14.dp + TAIL,
+                    end = 14.dp,
                     top = 8.dp,
                     bottom = 8.dp,
                 ),

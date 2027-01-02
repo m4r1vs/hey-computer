@@ -51,7 +51,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -95,7 +94,6 @@ import io.github.m4r1vs.heycomputer.ui.card.rememberPhotosWhileShown
 import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
-import io.github.m4r1vs.heycomputer.ui.components.WaveBar
 import io.github.m4r1vs.heycomputer.ui.components.WavyProgress
 import io.github.m4r1vs.heycomputer.ui.components.watchedBy
 import io.github.m4r1vs.heycomputer.ui.composer.BarWave
@@ -178,8 +176,6 @@ fun AssistantOverlayRoot(
 
     val scope = rememberCoroutineScope()
     val mascot = remember(sessionEpoch) { MascotState(scope) }
-    val perchSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
-    val perch = remember(sessionEpoch) { MascotPerch(scope, perchSpec) }
     // It dives for what was said to the drop too, and the bar is not there yet then.
     val wave = remember(sessionEpoch) { BarWave(mascot).apply { start(state.waveState(isWriting = false)) } }
     var isWriting by remember(sessionEpoch) { mutableStateOf(false) }
@@ -188,10 +184,6 @@ fun AssistantOverlayRoot(
     SideEffect {
         wave.mood = state.ownMood
         if (isAtEdge) mascot.mood = if (isPushedIn) Mood.ASLEEP else Mood.LISTENING
-        // It dives from where it is, and comes out to what is the topmost thing by then.
-        if (state.waveState(isWriting) != WaveBar.State.THINKING || perch.edge == null) {
-            perch.standOn(if (state.hasCard) state::class else InputBar)
-        }
     }
 
     LaunchedEffect(state is OverlayUiState.Editing, focusRequests) {
@@ -344,7 +336,6 @@ fun AssistantOverlayRoot(
                 MascotLayer(
                     state = state,
                     wave = wave,
-                    perch = perch,
                     morph = morph,
                     hasInput = state.hasInput,
                     notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
@@ -374,7 +365,7 @@ fun AssistantOverlayRoot(
                         cardTargetRect = morph.cardTarget,
                         pickerMorphProgress = morph.flowed,
                         onCardBounds = { morph.cardTarget = it },
-                        perch = perch,
+                        wave = wave,
                         modifier = Modifier.weight(1f, fill = false),
                     ) { current ->
                         when (current) {
@@ -405,7 +396,6 @@ fun AssistantOverlayRoot(
                                 onOpenInApp = onOpenInApp,
                                 onOpenLink = onOpenLink,
                                 haptics = haptics,
-                                onToGrow = { perch.toGrow = it },
                             )
 
                             is OverlayUiState.Completed -> CompletedCard(
@@ -466,7 +456,6 @@ fun AssistantOverlayRoot(
                                 onCancelTurn = onCancelTurn,
                                 onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
                                 wave = wave,
-                                onBarPlaced = { perch.place(InputBar, it) },
                             )
                         }
                     }
@@ -497,9 +486,6 @@ private val OverlayUiState.hasInput: Boolean
 
 private const val PROBLEM_MS = 6_000L
 
-/** What the mascot stands on without a card, which stands for its own class. */
-private data object InputBar
-
 /** Whether there is a card, and not just the input bar. */
 private val OverlayUiState.hasCard: Boolean
     get() = this !is OverlayUiState.Listening && this !is OverlayUiState.Editing
@@ -514,7 +500,7 @@ private fun OverlayCard(
     cardTargetRect: Rect?,
     pickerMorphProgress: Float,
     onCardBounds: (Rect) -> Unit,
-    perch: MascotPerch,
+    wave: BarWave,
     modifier: Modifier = Modifier,
     content: @Composable (OverlayUiState) -> Unit,
 ) {
@@ -541,7 +527,6 @@ private fun OverlayCard(
             Spacer(Modifier.fillMaxWidth())
             return@AnimatedContent
         }
-        DisposableEffect(perch) { onDispose { perch.forget(current::class) } }
         // Measure on the untranslated wrapper so graphicsLayer morph offsets never feed back into
         // cardTargetRect.
         Box(
@@ -551,7 +536,8 @@ private fun OverlayCard(
                 .onGloballyPositioned {
                     val bounds = it.boundsInRoot()
                     onCardBounds(bounds)
-                    perch.place(current::class, bounds.top)
+                    // Without an input bar the face looks over this one. The card that goes has no say in it.
+                    if (!state.hasInput && state::class == current::class) wave.corner = bounds.topLeft
                 },
         ) {
             val morphingModifier = when {
@@ -646,7 +632,6 @@ private fun OverlayComposer(
     onCancelTurn: () -> Unit,
     onListeningBeat: () -> Unit,
     wave: BarWave,
-    onBarPlaced: (top: Float) -> Unit,
 ) {
     val completed = state as? OverlayUiState.Completed
     val editing = state as? OverlayUiState.Editing
@@ -719,9 +704,7 @@ private fun OverlayComposer(
         onChangesHeight = onChangesHeight,
         focusRequester = focusRequester,
         wave = wave,
-        barModifier = Modifier.onGloballyPositioned { onBarPlaced(it.boundsInRoot().top) },
         hasFace = false,
-        isFaceAbove = !state.hasCard,
     )
 }
 

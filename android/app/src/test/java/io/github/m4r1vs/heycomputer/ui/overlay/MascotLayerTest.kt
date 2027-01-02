@@ -3,18 +3,11 @@ package io.github.m4r1vs.heycomputer.ui.overlay
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class MascotPerchTest {
+class MascotLayerTest {
     private val size = 100f
-
-    @Test
-    fun staysOutOfTheStatusBar() {
-        assertTrue(hasRoomAbove(edge = 200f, statusBar = 100f, size = size))
-        assertFalse(hasRoomAbove(edge = 150f, statusBar = 100f, size = size))
-    }
 
     @Test
     fun startsInTheMiddleOfTheDropAndEndsAtItsPlace() {
@@ -27,9 +20,9 @@ class MascotPerchTest {
     @Test
     fun isCarriedByTheDropWhileThatIsStillSmall() {
         val drop = Rect(500f, 400f, 900f, 700f)
-        for (flown in listOf(0.1f, 0.3f, 0.5f)) {
-            val at = inTheDrop(drop, Offset(-5_000f, 9_000f), size, flown)
-            assertTrue("$at at $flown", at.x in drop.left..drop.right && at.y in drop.top - size / 2..drop.bottom)
+        for (flown in listOf(0.1f, 0.3f, 0.5f, 0.7f)) {
+            val at = inTheDrop(drop, Offset(-5_000f, 650f), size, flown)
+            assertTrue("$at at $flown", at.x in drop.left + size / 2..drop.right && at.y in drop.top..drop.bottom)
         }
     }
 }

@@ -44,8 +44,6 @@ fun TurnQuestion(
     modifier: Modifier = Modifier,
     /** Between it and what follows. */
     below: Dp = 0.dp,
-    /** How much higher it gets yet, in pixels, for who is to stand on what it is in. */
-    onToGrow: (Float) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val motion = MaterialTheme.motionScheme
@@ -73,7 +71,6 @@ fun TurnQuestion(
                 stage.cardHeight = lerp(stage.heightBefore, content.height, stage.swap.value)
                 val open = stage.height.value.coerceAtLeast(0f)
                 val height = (stage.cardHeight * open).roundToInt().coerceAtMost(constraints.maxHeight)
-                onToGrow((stage.cardHeight - height).toFloat())
                 layout(content.width, height + (below.toPx() * open.coerceAtMost(1f)).roundToInt()) { content.place(0, 0) }
             }
             .drawBehind {

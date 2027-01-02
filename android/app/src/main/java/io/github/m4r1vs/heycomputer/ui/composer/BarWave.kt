@@ -65,7 +65,7 @@ internal class BarWave(val mascot: MascotState) {
     var isUnder by mutableStateOf(false)
         private set
 
-    /** Where the bar is in the root. */
+    /** Where the bar is in the root, or the card that the overlay has instead of it. */
     var corner by mutableStateOf(Offset.Zero)
 
     /** Where the writing goes on, in the root. */
@@ -148,12 +148,8 @@ internal class BarWave(val mascot: MascotState) {
         }
     }
 
-    /** The edge that it looks over is so many dp above the bar, and will be at [goal]. */
-    fun lookOver(above: Float, goal: Float) = bar.lineAt(above.toDouble(), goal.toDouble())
-
     /** The middle of the face from the corner of the bar, in dp. */
     val middle: Offset get() = picture.let { Offset(bar.x.toFloat(), bar.y.toFloat()) }
-    val line: Float get() = bar.line.toFloat()
 
     /** Cuts off what is behind the edge or under water. The corner of the bar is at [origin]. */
     fun DrawScope.drawCut(origin: Offset, draw: () -> Unit) {
@@ -227,8 +223,6 @@ internal fun BarFace(
     wave: BarWave,
     modifier: Modifier = Modifier,
     origin: () -> Offset = { Offset.Zero },
-    /** Before each picture, for who moves the edge. */
-    onPicture: () -> Unit = {},
     /** What has it at the moment, from its place on the bar. */
     carried: (seat: Offset) -> Carried? = { null },
     sway: () -> Float = { 0f },
@@ -244,7 +238,6 @@ internal fun BarFace(
             modifier = Modifier
                 .size(FACE)
                 .drawWithContent {
-                    onPicture()
                     val carrier = carried(origin() + wave.middle * density)
                     if (carrier == null) {
                         with(wave) { drawCut(origin()) { drawContent() } }
@@ -256,7 +249,6 @@ internal fun BarFace(
                     }
                 }
                 .graphicsLayer {
-                    onPicture()
                     val seat = origin() + wave.middle * density
                     val carrier = carried(seat)
                     val at = carrier?.at ?: seat
@@ -277,14 +269,13 @@ internal fun BarFace(
                 Modifier
                     .size(FACE, TOUCH_HEIGHT)
                     .graphicsLayer {
-                        onPicture()
                         translationX = origin().x + wave.middle.x * density - size.width / 2
-                        translationY = origin().y + wave.line * density - size.height
+                        translationY = origin().y - size.height
                     }
                     .pointerInput(wave) {
                         detectTapGestures(
                             onPress = { at ->
-                                val upper = wave.corner + Offset(wave.middle.x * density - size.width / 2, wave.line * density - size.height)
+                                val upper = wave.corner + Offset(wave.middle.x * density - size.width / 2, -size.height.toFloat())
                                 mascot.touch(upper + at, isOnIt = true)
                                 poked()
                                 tryAwaitRelease()
@@ -308,6 +299,9 @@ internal fun rememberWaveTones(): WaveDrawing.Tones {
 }
 
 internal val FACE = 52.dp
+
+/** As high as the face is above the bar, so that what is above the bar ends above it too. */
+internal val FACE_ABOVE = 40.dp
 
 /** From the start of the bar to the middle of the face. */
 internal val FACE_INSET = 68.dp

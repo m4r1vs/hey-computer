@@ -85,14 +85,10 @@ internal fun Composer(
     /** How much higher the bar is with them. */
     onChangesHeight: (Dp) -> Unit = {},
     focusRequester: FocusRequester = remember { FocusRequester() },
-    /** Of the bar itself, without the notice above it. */
-    barModifier: Modifier = Modifier,
-    /** Whether the face is on this bar. Else its owner has it on something above. */
+    /** Whether the face is drawn with this bar. Else its owner does that. */
     hasFace: Boolean = true,
-    /** The face that is on it was touched. */
+    /** The face that is drawn with it was touched. */
     onPoke: () -> Unit = {},
-    /** Whether it stands on this bar, whoever has it, and so says the notice. */
-    isFaceAbove: Boolean = hasFace,
 ) {
     val isListening = listening != null
     val action = composerAction(
@@ -150,8 +146,8 @@ internal fun Composer(
     val measured = if (isListening) withNewestWord(shown) else AnnotatedString(shown)
 
     Column(modifier.fillMaxWidth()) {
-        Notice(notice.takeIf { hasArrived }, FACE_INSET.takeIf { isFaceAbove })
-        BoxWithConstraints(barModifier.fillMaxWidth().onGloballyPositioned { wave.corner = it.positionInRoot() }) {
+        Notice(notice.takeIf { hasArrived }, FACE_INSET)
+        BoxWithConstraints(Modifier.fillMaxWidth().onGloballyPositioned { wave.corner = it.positionInRoot() }) {
             val isWrapped = wrapsWithin(maxWidth - TEXT_INSET - BUTTON_INSET - BUTTON_SIZE - TEXT_GAP, measured)
             var chipOnly by remember { mutableIntStateOf(0) }
             val style = if (isWrapped) wrappedStyle() else lineStyle()

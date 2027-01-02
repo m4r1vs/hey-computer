@@ -31,7 +31,7 @@ class WaveDrawing(private val bar: WaveBar) {
     /** Cuts off what the edge or the water hides of the face. */
     fun clipFace(canvas: Canvas) {
         if (bar.until == WaveBar.Until.EDGE) {
-            canvas.clipRect(-FAR, -FAR, FAR, bar.line.toFloat())
+            canvas.clipRect(-FAR, -FAR, FAR, 0f)
             return
         }
         // Above the surface, to both sides as far as there is anything.

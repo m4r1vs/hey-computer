@@ -60,18 +60,12 @@ class WaveBar(private val random: Random = Random.Default) {
     private val giveRight = Springy(0.02, look.springs.quick)
     private val caught = Springy(0.02, look.springs.mood)
 
-    /** The edge that the face looks over, and where it will be: of the bar, or of a card above it. Up is less. */
-    var line = 0.0
-        private set
-    private var goal = 0.0
-
     private val hop = Springy(0.02, look.springs.quick)
     private val squash = Springy(0.001, look.springs.quick)
     private var isFlying = false
     private var from = 0.0
     private var speed = 0.0
     private var time = 0.0
-    private var aim = 0.0
     private var isClear = false
     private var isOut = false
     private var isWet = false
@@ -178,13 +172,6 @@ class WaveBar(private val random: Random = Random.Default) {
         stir()
     }
 
-    /** The edge the face looks over is [above] the bar, and will be at [goal]: that of a card, for example. */
-    fun lineAt(above: Double, goal: Double = above) {
-        line = -above
-        this.goal = -goal
-        settle()
-    }
-
     /** Something happens here, so it does not come to rest. */
     fun stir() {
         if (state == State.THINKING) clock.run() else clock.drift()
@@ -260,7 +247,7 @@ class WaveBar(private val random: Random = Random.Default) {
         }
     }
 
-    private val seatY get() = line - SEAT * face
+    private val seatY get() = -SEAT * face
 
     /** Where it goes into the wave and comes out of it. */
     private val entry get() = seat + jump.beside * face
@@ -322,7 +309,7 @@ class WaveBar(private val random: Random = Random.Default) {
         angle = jump.turn * smooth(0.05, 1.0, part)
         stretch(200.0, speed + jump.gravity * s)
         // It comes up from behind the edge and goes down in front of it: the change is made while all of it is above.
-        if (y + face * ABOVE < line) isClear = true
+        if (y + face * ABOVE < 0) isClear = true
         until = if (isClear) Until.SURFACE else Until.EDGE
         if (!isWet && y + face * WET >= surfaceAt(x)) {
             isWet = true
@@ -337,16 +324,13 @@ class WaveBar(private val random: Random = Random.Default) {
     private fun rise(t: Double) {
         if (!isFlying) {
             isFlying = true
-            aim = goal
-            val to = aim - SEAT * face
             from = deep
-            speed = -sqrt(2 * jump.gravity * (from - (min(to, from) - jump.clear)))
-            time = (-speed + sqrt(max(0.0, speed * speed - 2 * jump.gravity * (from - to)))) / jump.gravity
+            speed = -sqrt(2 * jump.gravity * (from - seatY + jump.clear))
+            time = (-speed + sqrt(2 * jump.gravity * jump.clear)) / jump.gravity
         }
         val s = min(t, time)
         val part = s / time
-        // The edge may have moved on since it jumped.
-        y = from + speed * s + jump.gravity * s * s / 2 + (goal - aim) * part * part
+        y = from + speed * s + jump.gravity * s * s / 2
         x = lerp(entry, seat, part)
         // A whole turn on the way when there is something to cheer about.
         angle = if (cheers) -360 * smooth(0.08, 0.92, part) else -jump.lean * sin(PI * part)
@@ -356,7 +340,7 @@ class WaveBar(private val random: Random = Random.Default) {
             isOut = true
             splash(x, turn.splash.out)
         }
-        if (y + face * ABOVE < line) isClear = true
+        if (y + face * ABOVE < 0) isClear = true
         until = if (isClear) Until.EDGE else Until.SURFACE
         if (s < time) return
         hop.setOff(y - seatY, (now * 0.45).coerceIn(-400.0, 400.0))
