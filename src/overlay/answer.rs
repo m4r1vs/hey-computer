@@ -65,12 +65,6 @@ impl Answer {
             .orientation(gtk4::Orientation::Vertical)
             .css_classes(["hc-column", "hc-ask-answer"])
             .build();
-        let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_height(true)
-            .vexpand(true)
-            .child(&column)
-            .build();
         let words = &copy::shared().action;
         let (copy, open) = (
             chip(&words.copy, "Alt+C"),
@@ -84,10 +78,17 @@ impl Answer {
             .build();
         foot.append(&copy);
         foot.append(&open);
-        let view = gtk4::Overlay::builder().child(&scroll).build();
-        view.add_overlay(&foot);
+        // In the room that the column leaves at its end, beside the face
+        let whole = gtk4::Overlay::builder().child(&column).build();
+        whole.add_overlay(&foot);
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_height(true)
+            .vexpand(true)
+            .child(&whole)
+            .build();
         let panel = theme::panel();
-        panel.append(&view);
+        panel.append(&scroll);
         let ui = ViewerUiState {
             view_mode: ViewMode::Thread,
             thread: nothing(),

@@ -11,8 +11,8 @@ window.hc-ask-window { background: transparent; }
 .hc-ask .hc-step { font-size: 20px; font-weight: 500; color: var(--on-primary-container); font-feature-settings: "tnum"; }
 .hc-ask-hint { font-size: 15px; font-weight: 500; color: alpha(var(--on-primary-container), 0.75); }
 
-/* The text goes on to the edge of the panel, and its end can be scrolled clear of the face, which looks
-   over the field, and of the buttons */
+/* The text goes on to the edge of the panel. Below its end is room for the face, which looks over the
+   field, and beside that for the buttons */
 window.hc-ask-window .panel { padding-bottom: 0; }
 .hc-column.hc-ask-answer { padding: 20px 28px 52px 28px; }
 .hc-ask-answer .hc-turn-card { margin-bottom: 0; }
