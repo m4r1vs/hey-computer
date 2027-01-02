@@ -9425,7 +9425,9 @@ mod tests {
             128,
         )
         .unwrap();
-        record_schedule_skip(&dir, oneshot.id, now + 9_000, now + 10_000, true).unwrap();
+        // After the time at which it was made, which `now` need not be by now.
+        let skipped_at = oneshot.updated_at + 1_000;
+        record_schedule_skip(&dir, oneshot.id, skipped_at, skipped_at + 1_000, true).unwrap();
         let after_oneshot_skip = get_schedule(&dir, "once-check").unwrap().unwrap();
         assert!(!after_oneshot_skip.enabled);
         assert_eq!(after_oneshot_skip.next_run_at, None);

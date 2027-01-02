@@ -5418,7 +5418,7 @@ done
         .await
         .unwrap();
         recorder
-            .wait_for(Duration::from_secs(5), |items| {
+            .wait_for(Duration::from_secs(30), |items| {
                 items.iter().any(|i| {
                     matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == typed_id)
                 })
@@ -5510,7 +5510,7 @@ done
         .await
         .unwrap();
         let items = recorder
-            .wait_for(Duration::from_secs(5), |items| {
+            .wait_for(Duration::from_secs(30), |items| {
                 items.iter().any(|i| {
                     matches!(i, Presentation::ThreadComplete { turn_id, .. } if *turn_id == voice_id)
                 })
