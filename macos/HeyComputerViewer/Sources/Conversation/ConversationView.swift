@@ -147,12 +147,11 @@ public final class ConversationView: NSView {
     }
     /// How much of the upper edge what scrolls out fades over.
     static let fade: CGFloat = 44
-    /// The same at the lower edge, where all of it is below the composer.
-    static let lowerFade: CGFloat = 24
     /// From the end of the answer to the composer.
     public nonisolated static let composerGap: CGFloat = 14
-    let edges = CAGradientLayer()
-    private let lowerEdge = CAGradientLayer()
+    /// What goes at the upper edge. At the lower one all goes on behind the composer.
+    let edge = CAGradientLayer()
+    private let bubbleEdge = CAGradientLayer()
     /// What was asked stays in sight. Of a long one there is no more than that, about three lines.
     static let keptHeight: CGFloat = 84
     /// How far this view goes on past its sheets at the sides, or the glass would lose its own shadow there.
@@ -615,7 +614,7 @@ public final class ConversationView: NSView {
             }
             frames.append((frame, part.isPrompt, part.isPrompt || part.isQuestion))
         }
-        fadeEdges(faded, from: gone, to: fade, below: lower, height: visible.height)
+        fadeEdge(faded, from: gone, to: fade)
         let glass = frames.filter { !$0.isOwn }
         while sheetViews.count < glass.count {
             let view = SheetView(rootView: sheet(.answer))
@@ -636,53 +635,35 @@ public final class ConversationView: NSView {
         )
     }
 
-    /// What scrolls out of a page is gone before it gets to the title, and just below the edge of the composer, or its
-    /// words would be read through the glass.
+    /// What scrolls out of a page is gone before it gets to the title.
     private func fadePage() {
-        let height = visible.height
-        guard topInset >= Self.pageFade.upperBound, height > 0 else {
+        guard topInset >= Self.pageFade.upperBound, visible.height > 0 else {
             faded.layer?.mask = nil
             return
         }
-        faded.wantsLayer = true
-        if faded.layer?.mask !== edges { faded.layer?.mask = edges }
-        edges.frame = CGRect(origin: .zero, size: faded.bounds.size)
-        let (clear, full) = (NSColor.clear.cgColor, NSColor.black.cgColor)
-        // Without a composer there is nothing that it would go behind.
-        edges.colors = [clear, full, full, bottomInset > 60 ? clear : full]
-        let lower = height - bottomInset
-        edges.locations = [Self.pageFade.lowerBound, Self.pageFade.upperBound, lower + 6, lower + 34]
-            .map { NSNumber(value: Double($0 / height)) }
-        let isUpsideDown = faded.layer?.contentsAreFlipped() == false
-        edges.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
-        edges.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
+        fade(faded, with: edge, from: Self.pageFade.lowerBound, to: Self.pageFade.upperBound)
     }
 
     /// Below the title of the window.
     private static let pageFade: ClosedRange<CGFloat> = 44...74
 
-    /// Nothing ends at a line: above, it fades as soon as something has scrolled out, and below, from
-    /// the edge of the composer on. Nothing that is not behind it fades.
-    private func fadeEdges(_ faded: CGFloat, from gone: CGFloat, to fade: CGFloat, below lower: CGFloat, height: CGFloat) {
-        for (view, mask) in [(self.faded, edges), (bubbles, lowerEdge)] {
-            view.wantsLayer = true
-            if view.layer?.mask !== mask { view.layer?.mask = mask }
-            mask.frame = CGRect(origin: .zero, size: view.bounds.size)
-        }
-        let top = NSColor.black.withAlphaComponent(1 - faded / fade).cgColor
-        let full = NSColor.black.cgColor
-        edges.colors = [top, full, full, underlap > 0 ? NSColor.clear.cgColor : full]
-        edges.locations = [gone / height, fade / height, lower / height, (lower + Self.lowerFade) / height].map { NSNumber(value: Double(min(1, $0))) }
+    /// Without a page it fades as soon as something has scrolled out.
+    private func fadeEdge(_ faded: CGFloat, from gone: CGFloat, to fade: CGFloat) {
+        self.fade(self.faded, with: edge, from: gone, to: fade, left: 1 - faded / fade)
         // A bubble that is pushed out has the room above for that.
-        lowerEdge.colors = [topRoom > 0 ? NSColor.clear.cgColor : full, full] + (edges.colors?.suffix(2) ?? [])
-        lowerEdge.locations = [0, topRoom, topRoom + lower, topRoom + lower + Self.lowerFade].map {
-            NSNumber(value: Double(min(1, $0 / (topRoom + height))))
-        }
-        for (view, mask) in [(self.faded, edges), (bubbles, lowerEdge)] {
-            let isUpsideDown = view.layer?.contentsAreFlipped() == false
-            mask.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
-            mask.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
-        }
+        self.fade(bubbles, with: bubbleEdge, from: 0, to: topRoom, left: topRoom > 0 ? 0 : 1)
+    }
+
+    /// `left` is what there still is of it at `from`, and above that.
+    private func fade(_ view: NSView, with mask: CAGradientLayer, from gone: CGFloat, to fade: CGFloat, left: CGFloat = 0) {
+        view.wantsLayer = true
+        if view.layer?.mask !== mask { view.layer?.mask = mask }
+        mask.frame = CGRect(origin: .zero, size: view.bounds.size)
+        mask.colors = [NSColor.black.withAlphaComponent(left).cgColor, NSColor.black.cgColor]
+        mask.locations = [gone, fade].map { NSNumber(value: Double(min(1, $0 / max(1, view.bounds.height)))) }
+        let isUpsideDown = view.layer?.contentsAreFlipped() == false
+        mask.startPoint = CGPoint(x: 0.5, y: isUpsideDown ? 1 : 0)
+        mask.endPoint = CGPoint(x: 0.5, y: isUpsideDown ? 0 : 1)
     }
 
     /// Of a bubble that is pushed out.
