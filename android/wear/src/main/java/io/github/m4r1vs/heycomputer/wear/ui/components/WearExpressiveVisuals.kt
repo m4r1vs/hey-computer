@@ -190,7 +190,7 @@ internal fun rememberWearBeatClock(beatMs: Long, startMs: Long = 0L, onBeat: () 
 
 /**
  * The face of Computer: the eyes of `icons/menubar.svg` on a shape that turns for a while and then stands. Pass
- * `look = null` to let it look around.
+ * `look = null` to let it look around. Unless it [isAwake], it holds still, for when nothing of it can be seen.
  */
 @Composable
 internal fun WearComputerEyes(
@@ -198,6 +198,7 @@ internal fun WearComputerEyes(
     modifier: Modifier = Modifier,
     look: Offset? = null,
     mood: Mood = Mood.CALM,
+    isAwake: Boolean = true,
 ) {
     var idleGaze by remember { mutableStateOf(Offset(0f, 0.25f)) }
     LaunchedEffect(look == null) {
@@ -213,16 +214,17 @@ internal fun WearComputerEyes(
     val effectiveLook = look ?: idleGaze
 
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
-        SlowMascotShape(MaterialTheme.colorScheme.primaryContainer, Modifier.fillMaxSize())
-        MascotEyes(look = effectiveLook, mood = mood, modifier = Modifier.size(size * Glyph.part))
+        SlowMascotShape(MaterialTheme.colorScheme.primaryContainer, isAwake, Modifier.fillMaxSize())
+        MascotEyes(look = effectiveLook, mood = mood, isAwake = isAwake, modifier = Modifier.size(size * Glyph.part))
     }
 }
 
 @Composable
-private fun SlowMascotShape(color: Color, modifier: Modifier) {
+private fun SlowMascotShape(color: Color, isAwake: Boolean, modifier: Modifier) {
     // Nothing is drawn any more once it stands.
     val time = remember { Animatable(0f) }
     LaunchedEffect(time) { time.animateTo(MASCOT_TURNS_MS, tween(MASCOT_TURNS_MS.toInt(), easing = LinearOutSlowInEasing)) }
+    LaunchedEffect(time, isAwake) { if (!isAwake) time.snapTo(MASCOT_TURNS_MS) }
     val morphs = remember {
         val shapes = WearShapes.MascotCycle
         shapes.indices.map { Morph(shapes[it], shapes[(it + 1) % shapes.size]) }
@@ -246,7 +248,7 @@ private fun SlowMascotShape(color: Color, modifier: Modifier) {
 }
 
 @Composable
-private fun MascotEyes(look: Offset, mood: Mood, modifier: Modifier) {
+private fun MascotEyes(look: Offset, mood: Mood, isAwake: Boolean, modifier: Modifier) {
     val pupils by animateOffsetAsState(
         targetValue = look,
         animationSpec = springOf(FaceLook.shared.springs.pupils),
@@ -263,7 +265,10 @@ private fun MascotEyes(look: Offset, mood: Mood, modifier: Modifier) {
     val lids by springTo(mood.look.open)
     val open = remember { Animatable(1f) }
     val life = FaceLook.shared.life
-    LaunchedEffect(open) {
+    LaunchedEffect(open, isAwake) {
+        // It may have been about to blink.
+        open.snapTo(1f)
+        if (!isAwake || currentCoroutineContext()[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
         while (true) {
             delay(Random.nextLong(life.blinkEveryMs[0], life.blinkEveryMs[1]))
             open.animateTo(0.06f, tween(life.blinkCloseMs))
@@ -403,6 +408,7 @@ internal fun WearWave(
     var picture by remember { mutableIntStateOf(0) }
     var mood by remember { mutableStateOf(bar.mood) }
     var gaze by remember { mutableStateOf(bar.gaze) }
+    var isFaceSeen by remember { mutableStateOf(bar.isFaceSeen) }
     LaunchedEffect(bar, step, hasAnswer) {
         val motion = currentCoroutineContext()[MotionDurationScale]
         bar.reduce(motion?.scaleFactor == 0f)
@@ -418,6 +424,7 @@ internal fun WearWave(
         while (true) {
             mood = bar.mood
             gaze = bar.gaze
+            isFaceSeen = bar.isFaceSeen
             picture++
             val wait = bar.nextIn() ?: break
             delay((wait * 1000).toLong())
@@ -459,9 +466,10 @@ internal fun WearWave(
             size = WATCH_FACE,
             look = Offset(gaze.x, gaze.y).takeIf { it != Offset.Zero },
             mood = mood,
+            isAwake = isFaceSeen,
             modifier = Modifier
                 .drawWithContent {
-                    if (picture >= 0 && !bar.isFaceSeen) return@drawWithContent
+                    if (!isFaceSeen) return@drawWithContent
                     onBar {
                         drawing.clipFace(this)
                         scale(1 / (density * WATCH_SCALE), 1 / (density * WATCH_SCALE))
@@ -469,6 +477,7 @@ internal fun WearWave(
                     }
                 }
                 .graphicsLayer {
+                    if (!isFaceSeen) return@graphicsLayer
                     picture
                     translationX = bar.x.toFloat() * WATCH_SCALE * density - size.width / 2
                     translationY = bar.y.toFloat() * WATCH_SCALE * density - size.height / 2
