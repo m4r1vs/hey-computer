@@ -21,7 +21,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -43,7 +42,6 @@ import io.github.m4r1vs.heycomputer.data.EnrollmentState
 import io.github.m4r1vs.heycomputer.data.HeyComputerBackend
 import io.github.m4r1vs.heycomputer.data.LoadedTurns
 import io.github.m4r1vs.heycomputer.net.WsConnectionState
-import io.github.m4r1vs.heycomputer.stt.SpeechController
 import io.github.m4r1vs.heycomputer.ui.components.SharedCopy
 import io.github.m4r1vs.heycomputer.ui.components.WaveBar
 import io.github.m4r1vs.heycomputer.ui.components.rememberMascotState
@@ -51,13 +49,11 @@ import io.github.m4r1vs.heycomputer.ui.composer.BarWave
 import io.github.m4r1vs.heycomputer.ui.composer.Composer
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerAction
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerCancel
-import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.Waves
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
 import io.github.m4r1vs.heycomputer.ui.composer.composerState
-import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
@@ -67,7 +63,6 @@ import io.github.m4r1vs.heycomputer.widget.CardInputs
 import io.github.m4r1vs.heycomputer.widget.CardMessage
 import io.github.m4r1vs.heycomputer.widget.CardPhotos
 import io.github.m4r1vs.heycomputer.widget.withOffer
-import io.github.m4r1vs.heycomputer.wire.InputSource
 import kotlinx.coroutines.delay
 
 /** The list with a thread or [setup] over it. A conversation starts in the overlay, so only a thread has an input bar. */
@@ -76,12 +71,9 @@ internal fun MainScreens(
     route: MainRoute,
     onRoute: (MainRoute) -> Unit,
     repository: HeyComputerBackend,
-    speechController: SpeechController,
     enrollmentState: EnrollmentState,
     connectionState: WsConnectionState,
     isResumed: Boolean,
-    hasMicPermission: Boolean,
-    onRequestMicPermission: () -> Unit,
     haptics: HapticsPlayer,
     searchRequestToken: Int = 0,
     answers: ListAnswers = rememberListAnswers(repository),
@@ -147,10 +139,7 @@ internal fun MainScreens(
                     DockedComposer(
                         dock = dock,
                         isOnTop = route == card,
-                        speechController = speechController,
                         enrollmentState = enrollmentState,
-                        hasMicPermission = hasMicPermission,
-                        onRequestMicPermission = onRequestMicPermission,
                         haptics = haptics,
                     )
                 }
@@ -218,7 +207,7 @@ internal class ThreadInput(
     /** Null while what is written is no message. */
     val changes: CardChanges?,
     /** False if it did not go, so that it has to stay in the bar. */
-    val onSend: (source: InputSource, message: () -> CardMessage) -> Boolean,
+    val onSend: (message: () -> CardMessage) -> Boolean,
 )
 
 /** Lets a list scroll behind the input bar, but end above it. Read while measuring, as it follows the keyboard. */
@@ -250,36 +239,20 @@ internal class SeenAboveDock(private val dockHeight: () -> Float) : BringIntoVie
         super.calculateScrollDistance(offset, size, containerSize - dockHeight())
 }
 
-/** [isSpoken] as soon as a part of it was dictated. */
-private data class Draft(val text: String = "", val isSpoken: Boolean = false) {
-    companion object {
-        val Saver = listSaver<Draft, Any>(
-            save = { listOf(it.text, it.isSpoken) },
-            restore = { Draft(it[0] as String, it[1] as Boolean) },
-        )
-    }
-}
-
 @Composable
 private fun DockedComposer(
     dock: ComposerDock,
     /** False while the thread slides out. */
     isOnTop: Boolean,
-    speechController: SpeechController,
     enrollmentState: EnrollmentState,
-    hasMicPermission: Boolean,
-    onRequestMicPermission: () -> Unit,
     haptics: HapticsPlayer,
     modifier: Modifier = Modifier,
 ) {
-    var draft by rememberSaveable(stateSaver = Draft.Saver) { mutableStateOf(Draft()) }
+    var draft by rememberSaveable { mutableStateOf("") }
 
-    val dictation = rememberDictation(speechController)
     val focus = LocalFocusManager.current
     LaunchedEffect(isOnTop) {
-        if (isOnTop) return@LaunchedEffect
-        dictation.cancel()
-        focus.clearFocus()
+        if (!isOnTop) focus.clearFocus()
     }
 
     val focusRequester = remember { FocusRequester() }
@@ -288,15 +261,10 @@ private fun DockedComposer(
     LaunchedEffect(dock.offer) {
         val offer = dock.offer ?: return@LaunchedEffect
         dock.offer = null
-        draft = Draft(withOffer(draft.text, offer.text), draft.isSpoken)
+        draft = withOffer(draft, offer.text)
         hint = offer.hint
         focusRequester.requestFocus()
         keyboard?.show()
-    }
-
-    LaunchedEffect(dictation.error) {
-        delay(ERROR_MS)
-        dictation.dismissError()
     }
 
     LaunchedEffect(dock.problem) {
@@ -310,7 +278,7 @@ private fun DockedComposer(
     dock.thread?.let { thread ->
         // The assistant may be open on top of this, with a wave of its own for the same turn.
         val isInFront = LocalWindowInfo.current.isWindowFocused
-        val state = composerState(thread.turn, dictation.isListening, draft.text, isWriting)
+        val state = composerState(thread.turn, isListening = false, draft, isWriting)
         Waves(wave, state, thread.step, if (isInFront) haptics else NoOpHapticsPlayer)
     }
 
@@ -331,41 +299,24 @@ private fun DockedComposer(
         val thread = dock.thread
         Composer(
             wave = wave,
-            text = draft.text,
-            onTextChange = { draft = Draft(it, draft.isSpoken && it.isNotBlank()) },
+            text = draft,
+            onTextChange = { draft = it },
             placeholder = hint?.takeIf { thread?.cancel == null } ?: thread?.placeholder ?: SharedCopy.shared.ask.placeholder,
             onSend = {
-                val source = if (draft.isSpoken) InputSource.VOICE else InputSource.TYPED
-                val prompt = draft.text.trim()
-                val isSent = thread != null &&
-                    thread.onSend(source) { thread.changes?.messageOf(prompt) ?: CardMessage(prompt) }
+                val prompt = draft.trim()
+                val isSent = thread != null && thread.onSend { thread.changes?.messageOf(prompt) ?: CardMessage(prompt) }
                 if (isSent) {
-                    draft = Draft()
+                    draft = ""
                     hint = null
-                }
-            },
-            onDictate = {
-                if (hasMicPermission) {
-                    dictation.start(enrollmentState.preferredLanguageTag) { heard ->
-                        val both = listOf(draft.text.trimEnd(), heard).filter(String::isNotBlank)
-                        draft = Draft(both.joinToString(" "), isSpoken = true)
-                    }
-                } else {
-                    onRequestMicPermission()
                 }
             },
             enabled = enrollmentState.isEnrolled,
             canSend = thread?.canSend != false,
             sendAs = thread?.sendAs ?: ComposerAction.SEND,
-            listening = if (dictation.isListening) {
-                ComposerListening(dictation.transcript, { dictation.level }, onStop = dictation::stop)
-            } else {
-                null
-            },
             cancel = thread?.cancel,
-            notice = (dictation.error ?: dock.problem)?.let { ComposerNotice(it, isError = true) }
-                ?: thread?.hint?.takeIf { draft.text.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
-            changes = composerChanges(thread?.changes, draft.text),
+            notice = dock.problem?.let { ComposerNotice(it, isError = true) }
+                ?: thread?.hint?.takeIf { draft.isNotBlank() }?.let { ComposerNotice(it, isError = false) },
+            changes = composerChanges(thread?.changes, draft),
             onChangesHeight = { dock.changesHeight = it },
             focusRequester = focusRequester,
             // The same small tick as in the overlay.

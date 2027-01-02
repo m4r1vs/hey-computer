@@ -252,14 +252,11 @@ private val EDGE_FADE = 38.dp
 @Composable
 internal fun ListeningScreen(
     partialText: String,
-    rmsDb: Float,
     onBeat: () -> Unit,
     onSendNow: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val copy = SharedCopy.shared
-    val pulse = ((rmsDb.coerceIn(-2f, 10f) + 2f) / 12f)
-    val voiceScale = 0.90f + pulse * 0.32f
     val hasSpeech = partialText.isNotBlank()
     val motion = MaterialTheme.motionScheme
 
@@ -277,7 +274,6 @@ internal fun ListeningScreen(
                     size = 74.dp,
                     contained = false,
                     color = MaterialTheme.colorScheme.primary,
-                    voiceScale = voiceScale,
                     onBeat = onBeat,
                 )
                 Icon(

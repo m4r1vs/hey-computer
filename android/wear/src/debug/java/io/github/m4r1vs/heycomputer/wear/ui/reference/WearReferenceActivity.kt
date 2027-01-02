@@ -112,7 +112,6 @@ private fun Home(connection: WsConnectionState, hasNotificationPermission: Boole
 @Composable
 private fun Listening(heard: String) = ListeningScreen(
     partialText = heard,
-    rmsDb = 4f,
     onBeat = {},
     onSendNow = {},
     onCancel = {},

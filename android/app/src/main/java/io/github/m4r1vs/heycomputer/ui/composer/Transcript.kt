@@ -158,7 +158,7 @@ private fun DrawScope.drawArriving(text: TextLayoutResult, words: List<ArrivingW
     }
 }
 
-/** From the side of the button, where the sound comes from too. */
+/** From the side of the button. */
 private val COMES_BY = 18.dp
 private const val PAUSE_MS = 45L
 private const val LONGEST_PAUSE_MS = 240L

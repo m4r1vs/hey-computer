@@ -176,9 +176,9 @@ front of the title, so the titles of each group begin below each other:
 | `unseen` | a dot in the primary color at the end, the title in bold | the beginning of the answer |
 | else | none | the beginning of the answer |
 
-**Composer.** One button, by what is there. While a question is open it is empty: dictate; with text:
-send the text as the answer (`turn.sendAnswer`, in words where there is room). While a turn runs it is
-empty: stop; with text: queue it. Else it is empty: dictate; with text: send. Whenever a turn is open
+**Composer.** One button, by what is there, and disabled where it has no text to send. While a question
+is open: send the text as the answer (`turn.sendAnswer`, in words where there is room). While a turn
+runs it is empty: stop; with text: queue it. Else: send. Nobody dictates into it. Whenever a turn is open
 and the button does not stop it, stopping is in a second place, such as the menu of the conversation.
 
 **Seen.** Send `turn_seen {id}` (on `POST /v1/rpc` too) with the newest turn that a person has on the

@@ -334,8 +334,7 @@ internal fun WearQuestionMark(size: Dp, modifier: Modifier = Modifier) {
 /**
  * M3 Expressive 7-shape morphing loading indicator (replaces baseline indeterminate circular
  * progress indicators for waits under 5 seconds). Supports both uncontained (`primary`) and
- * contained (`onPrimaryContainer` inside a circular `primaryContainer`) modes, plus optional
- * voice-reactive scale for `ListeningScreen`.
+ * contained (`onPrimaryContainer` inside a circular `primaryContainer`) modes.
  */
 @Composable
 internal fun WearLoadingIndicator(
@@ -348,7 +347,6 @@ internal fun WearLoadingIndicator(
         MaterialTheme.colorScheme.primary
     },
     containerColor: Color = MaterialTheme.colorScheme.primaryContainer,
-    voiceScale: Float = 1f,
     onBeat: () -> Unit = {},
 ) {
     val millis by rememberWearBeatClock(LOADER_BEAT_MS, onBeat = onBeat)
@@ -357,11 +355,6 @@ internal fun WearLoadingIndicator(
         shapes.indices.map { Morph(shapes[it], shapes[(it + 1) % shapes.size]) }
     }
     val path = remember { Path() }
-    val smoothScale by animateFloatAsState(
-        targetValue = voiceScale.coerceIn(0.85f, 1.35f),
-        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-        label = "wearLoaderScale",
-    )
 
     val boxModifier = if (contained) {
         modifier
@@ -379,7 +372,7 @@ internal fun WearLoadingIndicator(
             morphs[(beat % morphs.size).toInt()].writeToComposePath(change, path)
             val middle = path.getBounds().center
             val turned = (beat % 4 + change) * 90f + millis % LOADER_TURN_MS * 360f / LOADER_TURN_MS
-            val extent = (if (contained) 0.64f else 0.74f) * smoothScale
+            val extent = if (contained) 0.64f else 0.74f
             rotate(turned) {
                 translate(center.x, center.y) {
                     scale(this.size.minDimension * extent, pivot = Offset.Zero) {
@@ -440,7 +433,7 @@ internal fun WearWave(
     val density = LocalDensity.current.density
     val colors = MaterialTheme.colorScheme
     val tones = remember(colors) {
-        WaveDrawing.Tones(colors.surfaceContainerHigh.toArgb(), colors.surfaceContainer.toArgb(), colors.primaryContainer.toArgb())
+        WaveDrawing.Tones(colors.surfaceContainerHigh.toArgb(), colors.surfaceContainer.toArgb())
     }
     // All of it is the one of the phone, seen from further away.
     fun DrawScope.onBar(draw: android.graphics.Canvas.() -> Unit) = drawIntoCanvas { canvas ->

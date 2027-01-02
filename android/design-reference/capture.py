@@ -63,8 +63,6 @@ MAIN = {
     "thread-stopped": {},
     "thread-revoked": {},
     "thread-failed": {},
-    "thread-dictation": {"tap": "Dictate"},
-    "thread-mic-error": {"tap": "Dictate"},
     "thread-brief": {"tall": 2700, "settle": 1500},
     "thread-brief-activated": {"tall": 2700, "settle": 1500},
     "thread-markdown": {"tall": 1760, "settle": 1500},

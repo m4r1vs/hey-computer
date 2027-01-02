@@ -43,16 +43,14 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** What is heard so far, and how loud it is from 0 to 1. */
+/** What the assistant hears so far. */
 class ComposerListening(
     val transcript: String,
-    val level: () -> Float,
     val onStop: () -> Unit,
-    val stopLabel: String = SharedCopy.shared.composer.stopDictating,
     /** A tap on the transcript. */
-    val onEdit: () -> Unit = onStop,
+    val onEdit: () -> Unit,
     /** The turning button got as far as from one of its points to the next. */
-    val onBeat: () -> Unit = {},
+    val onBeat: () -> Unit,
 )
 
 /** A running turn that can be cancelled, as soon as it [isReady]. */
@@ -74,7 +72,6 @@ internal fun Composer(
     /** What the bar is filled with. */
     wave: BarWave,
     onSend: () -> Unit,
-    onDictate: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     /** Whether text can go now. Unlike [enabled], it leaves the keyboard open. */
@@ -147,7 +144,6 @@ internal fun Composer(
     val reportChanges by rememberUpdatedState(onChangesHeight)
     DisposableEffect(Unit) { onDispose { reportChanges(0.dp) } }
 
-    SideEffect { wave.level = listening?.level ?: { 0f } }
     val tones = rememberWaveTones()
     val shown = if (listening != null) heard(text, listening.transcript) else text
     // The newest word is a little wider than it will be.
@@ -216,22 +212,19 @@ internal fun Composer(
                         enabled = when (action) {
                             ComposerAction.STOP -> cancel?.isReady == true
                             ComposerAction.HEARD -> true
-                            ComposerAction.SEND, ComposerAction.QUEUE, ComposerAction.ANSWER -> enabled && canSend
-                            ComposerAction.DICTATE -> enabled
+                            ComposerAction.SEND, ComposerAction.QUEUE, ComposerAction.ANSWER ->
+                                enabled && canSend && text.isNotBlank()
                         },
                         label = when (action) {
-                            ComposerAction.DICTATE -> SharedCopy.shared.composer.dictate
-                            ComposerAction.HEARD -> listening?.stopLabel.orEmpty()
+                            ComposerAction.HEARD -> "Stop listening and send"
                             ComposerAction.SEND -> SharedCopy.shared.composer.send
                             ComposerAction.QUEUE -> SharedCopy.shared.composer.queue
                             ComposerAction.ANSWER -> SharedCopy.shared.turn.sendAnswer
                             ComposerAction.STOP -> SharedCopy.shared.composer.stop
                         },
-                        loudness = { wave.loudness },
                         onStopBeat = listening?.onBeat ?: {},
                         onClick = {
                             when (action) {
-                                ComposerAction.DICTATE -> onDictate()
                                 ComposerAction.HEARD -> listening?.onStop?.invoke()
                                 ComposerAction.SEND, ComposerAction.QUEUE, ComposerAction.ANSWER -> {
                                     bar.holdText(written)

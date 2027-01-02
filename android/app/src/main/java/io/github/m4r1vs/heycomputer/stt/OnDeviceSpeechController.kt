@@ -15,7 +15,6 @@ import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -28,8 +27,6 @@ private const val POSSIBLY_COMPLETE_SILENCE_LENGTH_MS = 1_500L
 
 sealed interface SpeechEvent {
     data object Ready : SpeechEvent
-
-    data class RmsChanged(val rmsDb: Float) : SpeechEvent
 
     data class LanguageDetected(val languageTag: String) : SpeechEvent
 
@@ -52,9 +49,6 @@ sealed interface SpeechEvent {
     ) : SpeechEvent
 
     data object NoMatch : SpeechEvent
-
-    /** Another one listens now, such as the assistant over the app, or nobody does any more. */
-    data object Interrupted : SpeechEvent
 
     data class Unavailable(val reason: String) : SpeechEvent
 
@@ -228,7 +222,6 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = ContextCompat.getMainExecutor(appContext)
     private val sessionCounter = AtomicLong(0L)
-    private val currentListener = AtomicReference<((SpeechEvent) -> Unit)?>(null)
 
     // Only accessed on the main thread.
     private var recognizer: SpeechRecognizer? = null
@@ -501,7 +494,6 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
         onEvent: (SpeechEvent) -> Unit,
     ) {
         val sessionId = sessionCounter.incrementAndGet()
-        replaceListener(onEvent)
         runOnMain {
             if (sessionId != sessionCounter.get()) return@runOnMain
 
@@ -530,10 +522,7 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
 
                     override fun onBeginningOfSpeech() = Unit
 
-                    override fun onRmsChanged(rmsdB: Float) {
-                        if (sessionId != sessionCounter.get()) return
-                        onEvent(SpeechEvent.RmsChanged(rmsdB))
-                    }
+                    override fun onRmsChanged(rmsdB: Float) = Unit
 
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
 
@@ -614,18 +603,12 @@ class OnDeviceSpeechController(context: Context) : SpeechController {
 
     override fun cancelListening() {
         sessionCounter.incrementAndGet()
-        replaceListener(null)
         runOnMain {
             try {
                 recognizer?.cancel()
             } catch (_: Throwable) {
             }
         }
-    }
-
-    private fun replaceListener(next: ((SpeechEvent) -> Unit)?) {
-        val interrupted = currentListener.getAndSet(next) ?: return
-        runOnMain { interrupted(SpeechEvent.Interrupted) }
     }
 
     override fun release() {

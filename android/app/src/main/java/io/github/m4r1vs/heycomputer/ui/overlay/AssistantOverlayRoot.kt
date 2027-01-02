@@ -106,7 +106,6 @@ import io.github.m4r1vs.heycomputer.ui.composer.ComposerListening
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerNotice
 import io.github.m4r1vs.heycomputer.ui.composer.ComposerOffer
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
-import io.github.m4r1vs.heycomputer.ui.composer.speechLevel
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
@@ -133,9 +132,7 @@ fun AssistantOverlayRoot(
     onSubmitTyped: (String) -> Unit,
     /** What a card asks when it is pressed. */
     onCardPrompt: (String) -> Unit,
-    onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
     onSwitchToTyping: () -> Unit,
-    onStartVoiceFromEditing: () -> Unit,
     onAnswerQuestion: (String) -> Unit,
     onCancelTurn: () -> Unit,
     onRetry: () -> Unit,
@@ -186,10 +183,6 @@ fun AssistantOverlayRoot(
     // It dives for what was said to the drop too, and the bar is not there yet then.
     val wave = remember(sessionEpoch) { BarWave(mascot).apply { start(state.waveState(isWriting = false)) } }
     var isWriting by remember(sessionEpoch) { mutableStateOf(false) }
-    val current by rememberUpdatedState(state)
-    LaunchedEffect(mascot) {
-        mascot.level = { (current as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f }
-    }
     // Its eyes close when it would go back into the edge.
     val isPushedIn = isAtEdge && morph.rightCommitted
     SideEffect {
@@ -320,7 +313,6 @@ fun AssistantOverlayRoot(
         EdgeMorph(
             state = morph,
             mascot = mascot,
-            level = { (state as? OverlayUiState.Listening)?.rmsDb?.let(::speechLevel) ?: 0f },
             isListening = isAtEdge,
             onOpen = onTapToEdit,
             onBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
@@ -471,8 +463,6 @@ fun AssistantOverlayRoot(
                                 problem = problem,
                                 isConnected = isConnected,
                                 isCardStarting = cardActions?.isStarting == true,
-                                onStartFollowUpVoice = onStartFollowUpVoice,
-                                onStartVoiceFromEditing = onStartVoiceFromEditing,
                                 onCancelTurn = onCancelTurn,
                                 onListeningBeat = { haptics.play(HapticCue.LISTENING_BEAT) },
                                 wave = wave,
@@ -653,8 +643,6 @@ private fun OverlayComposer(
     problem: String?,
     isConnected: Boolean,
     isCardStarting: Boolean,
-    onStartFollowUpVoice: (turnId: Long, conversationId: Long?) -> Unit,
-    onStartVoiceFromEditing: () -> Unit,
     onCancelTurn: () -> Unit,
     onListeningBeat: () -> Unit,
     wave: BarWave,
@@ -702,15 +690,6 @@ private fun OverlayComposer(
             next = ""
             if (isAsked) onAnswer(text) else onSubmitTyped(text)
         },
-        onDictate = {
-            if (completed != null) {
-                onStartFollowUpVoice(completed.turnId, completed.conversationId)
-            } else if (streaming?.turnId != null) {
-                onStartFollowUpVoice(streaming.turnId, streaming.conversationId)
-            } else {
-                onStartVoiceFromEditing()
-            }
-        },
         // Taps beside the text do not close the assistant.
         modifier = Modifier.pointerInput(Unit) { detectTapGestures { } },
         enabled = streaming == null || streaming.canBeNudged || streaming.canBeAnswered,
@@ -720,9 +699,7 @@ private fun OverlayComposer(
         listening = listening?.let {
             ComposerListening(
                 transcript = it.partialText,
-                level = { speechLevel(it.rmsDb) },
                 onStop = onStopListening,
-                stopLabel = "Stop listening and send",
                 onEdit = onTapToEdit,
                 onBeat = onListeningBeat,
             )
