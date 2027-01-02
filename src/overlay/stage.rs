@@ -959,9 +959,14 @@ impl Stage {
                 [x, y, wide, high].map(|value| value.round() as i32)
             };
             pieces.push(whole(body.x, body.y, body.wide, body.high));
+            let mut edge = body.y;
             if motion.open.now() > 0.5 {
-                pieces.push(whole(self.left(), self.top(), WIDE, motion.open.now()));
+                edge = self.top();
+                pieces.push(whole(self.left(), edge, WIDE, motion.open.now()));
             }
+            // The face can be poked
+            let (x, high) = (self.left() + SEAT - FACE / 2.0, FACE * (0.5 + SUNK));
+            pieces.push(whole(x, edge - high, FACE, high));
         }
         if *imp.region.borrow() == pieces {
             return;

@@ -297,7 +297,7 @@ impl Flow {
                 flow.stage.open_sheet();
             }
         }));
-        self.field.bar.follow(&self.field.bar);
+        self.field.bar.follow(&self.stage);
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
