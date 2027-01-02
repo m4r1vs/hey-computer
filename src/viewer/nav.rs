@@ -846,7 +846,7 @@ mod layer_imp {
         pub grow: Cell<Spring>,
         pub unroll: Cell<Spring>,
         pub fade: Cell<Spring>,
-        /// Seconds until the panel starts.
+        /// Seconds until the panel starts, before [`motion::SPEED`].
         pub wait: Cell<f64>,
         pub running: Cell<bool>,
         pub panel_height: Cell<f64>,
@@ -1090,7 +1090,7 @@ impl SwitcherLayer {
     fn frame(&self, dt: f64) -> bool {
         let imp = self.imp();
         let (mut grow, mut unroll, mut fade) = (imp.grow.get(), imp.unroll.get(), imp.fade.get());
-        let wait = (imp.wait.get() - dt).max(0.0);
+        let wait = (imp.wait.get() - dt * motion::SPEED).max(0.0);
         imp.wait.set(wait);
         let mut moving = grow.step(dt);
         // The panel comes a little after the field

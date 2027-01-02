@@ -337,7 +337,7 @@ impl ComposerWidgets {
         let chips = gtk4::Revealer::builder()
             .child(&profile)
             .transition_type(gtk4::RevealerTransitionType::SlideRight)
-            .transition_duration(200)
+            .transition_duration(motion::sped_up(200))
             .valign(gtk4::Align::End)
             .build();
         bar.append(&chips);

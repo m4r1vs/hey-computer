@@ -13,6 +13,7 @@ use crate::look::{Rgba, turn};
 use crate::viewer_core::palette::{WallpaperPalette, resolved_material_roles};
 use markdown_reformed_gtk4::Palette as MarkdownPalette;
 
+use super::motion::SPEED;
 use super::nav::SwitcherColors;
 use super::paint::rgba;
 
@@ -144,6 +145,7 @@ pub fn switcher_colors(roles: &Roles) -> SwitcherColors {
 pub fn build_css(app: &Roles, palette: Option<&WallpaperPalette>, dark: bool) -> String {
     let mut css = String::with_capacity(32_768);
     css.push_str(":root {\n");
+    let _ = writeln!(css, "  --hc-speed: {SPEED};");
     let mut app: Vec<_> = app.iter().collect();
     app.sort();
     for (name, color) in app {
@@ -209,7 +211,7 @@ window.hc-window {
   border-radius: 24px;
   background: var(--surface-container-high);
   color: var(--on-surface);
-  transition: background-color 150ms linear;
+  transition: background-color calc(150ms / var(--hc-speed)) linear;
 }
 .hc-title-pill:hover { background: var(--surface-container-highest); }
 .hc-ghost { padding: 0 10px 0 20px; min-height: 48px; color: var(--on-surface); }
@@ -234,7 +236,7 @@ window.hc-window {
   border-radius: 20px;
   background: var(--surface);
   color: var(--on-surface-variant);
-  transition: background-color 150ms linear, border-radius 200ms;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed));
 }
 .hc-round:hover { background: var(--surface-container-high); color: var(--on-surface); }
 .hc-round:active { border-radius: 12px; }
@@ -302,7 +304,7 @@ window.hc-window {
   color: var(--on-surface);
   font-size: 14px;
   font-weight: 600;
-  transition: background-color 150ms linear, border-radius 200ms;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed));
 }
 .hc-button:hover { background: var(--surface-container-highest); }
 .hc-button:active { border-radius: 12px; }
@@ -312,7 +314,7 @@ window.hc-window {
   border-radius: 6px;
   background: var(--surface-container-high);
   color: var(--on-surface);
-  transition: background-color 150ms linear, border-radius 200ms, box-shadow 120ms linear;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed)), box-shadow calc(120ms / var(--hc-speed)) linear;
 }
 .hc-row:hover { background: var(--surface-container-highest); }
 .hc-row:active { border-radius: 20px; }
@@ -359,7 +361,7 @@ window.hc-window {
   color: var(--on-needs-you);
   font-size: 14px;
   font-weight: 600;
-  transition: background-color 150ms linear, border-radius 200ms;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed));
 }
 .hc-answer:hover { background: alpha(var(--on-needs-you), 0.2); }
 .hc-answer:active, .hc-answer.hc-chosen { border-radius: 12px; }
@@ -388,7 +390,7 @@ window.hc-window {
   font-size: 13px;
   font-weight: 500;
   font-feature-settings: "tnum", "lnum";
-  transition: background-color 140ms, color 140ms, border-radius 160ms;
+  transition: background-color calc(140ms / var(--hc-speed)), color calc(140ms / var(--hc-speed)), border-radius calc(160ms / var(--hc-speed));
 }
 .hc-pill-btn:hover {
   background: var(--surface-container-highest);
@@ -454,7 +456,7 @@ window.hc-window {
   box-shadow: none;
   font-size: 13px;
   font-weight: 600;
-  transition: background-color 150ms linear, border-radius 200ms;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed));
 }
 .hc-small-button:hover { background: alpha(var(--on-surface), 0.08); }
 .hc-small-button:active { border-radius: 10px; }
@@ -477,12 +479,12 @@ window.hc-window {
   box-shadow: none;
   font-size: 13px;
   font-weight: 500;
-  transition: background-color 150ms linear, border-radius 200ms;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed));
 }
 .hc-steps-pill:hover { background: var(--surface-container-highest); }
 .hc-steps-pill:active { border-radius: 10px; }
 .hc-steps-clock { font-feature-settings: "tnum"; }
-.hc-steps-arrow { margin-right: -4px; transition: transform 200ms; }
+.hc-steps-arrow { margin-right: -4px; transition: transform calc(200ms / var(--hc-speed)); }
 .hc-open .hc-steps-arrow { transform: rotate(180deg); }
 .hc-steps-list { padding: 12px 14px 4px 14px; font-size: 14px; color: var(--on-surface-variant); }
 .hc-answered {
@@ -670,7 +672,7 @@ window.hc-window {
   font-size: 14px;
   font-weight: 600;
   font-feature-settings: "tnum";
-  transition: background-color 150ms linear, border-radius 200ms;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, border-radius calc(200ms / var(--hc-speed));
 }
 .hc-card-stepper-btn { min-width: 20px; font-size: 18px; }
 .hc-card-stepper-value { padding: 0 14px; }
@@ -705,7 +707,7 @@ window.hc-window {
   caret-color: var(--primary);
   font-size: 18px;
 }
-.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); transition: color 150ms linear; }
+.hc-composer-hint { font-size: 18px; color: var(--on-surface-variant); transition: color calc(150ms / var(--hc-speed)) linear; }
 .hc-composer-hint.hc-on-wave { color: var(--on-surface); }
 .hc-profile {
   min-height: 32px;
@@ -719,7 +721,7 @@ window.hc-window {
   box-shadow: none;
   font-size: 14px;
   font-weight: 500;
-  transition: background-color 150ms linear, color 150ms linear;
+  transition: background-color calc(150ms / var(--hc-speed)) linear, color calc(150ms / var(--hc-speed)) linear;
 }
 .hc-profile:hover { color: var(--on-surface); }
 .hc-profile.hc-chosen { background: var(--secondary-container); color: var(--on-secondary-container); }
@@ -730,12 +732,12 @@ window.hc-window {
   border: none;
   background: none;
   box-shadow: none;
-  transition: opacity 150ms linear;
+  transition: opacity calc(150ms / var(--hc-speed)) linear;
 }
-.hc-act blob { color: var(--primary); transition: color 150ms linear; }
+.hc-act blob { color: var(--primary); transition: color calc(150ms / var(--hc-speed)) linear; }
 .hc-act sign, .hc-act label { color: var(--on-primary); }
 .hc-act label { font-size: 14px; font-weight: 600; }
-.hc-act > overlay { transition: transform 200ms cubic-bezier(0.3, 1.5, 0.6, 1); }
+.hc-act > overlay { transition: transform calc(200ms / var(--hc-speed)) cubic-bezier(0.3, 1.5, 0.6, 1); }
 .hc-act:active > overlay { transform: scale(0.92); }
 .hc-act:disabled { opacity: 0.38; }
 /* Beside the face, which looks over the edge below it */

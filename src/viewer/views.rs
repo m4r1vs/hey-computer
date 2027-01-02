@@ -837,7 +837,7 @@ fn build_steps(
     let body = gtk4::Revealer::builder()
         .child(&list)
         .transition_type(gtk4::RevealerTransitionType::SlideDown)
-        .transition_duration(200)
+        .transition_duration(motion::sped_up(200))
         .reveal_child(open)
         .build();
     root.append(&body);

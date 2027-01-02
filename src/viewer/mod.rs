@@ -1253,7 +1253,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     // What was there fades while the new one slides into its place
     let pages = gtk4::Stack::builder()
         .transition_type(gtk4::StackTransitionType::Crossfade)
-        .transition_duration(150)
+        .transition_duration(motion::sped_up(150))
         .hhomogeneous(true)
         .vhomogeneous(true)
         .vexpand(true)

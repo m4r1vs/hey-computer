@@ -10,6 +10,15 @@ use std::cell::Cell;
 use crate::look::motion::Kind;
 use gtk4::{glib, prelude::*};
 
+/// Everything that is over soon runs so many times faster than its numbers, as on
+/// a phone that is set to half the duration of animations.
+pub const SPEED: f64 = 2.0;
+
+/// What a widget of GTK or a timer takes for a motion of so many milliseconds.
+pub const fn sped_up(ms: u32) -> u32 {
+    (ms as f64 / SPEED) as u32
+}
+
 /// Material 3, expressive: small things, larger ones, and fades, which never
 /// go too far.
 pub const FAST: Kind = kind(0.6, 800.0);
@@ -69,6 +78,7 @@ impl Spring {
     /// The exact solution, so that a late frame does not change the curve.
     /// Says whether it still moves.
     pub fn step(&mut self, dt: f64) -> bool {
+        let dt = dt * SPEED;
         let (d, v) = self.kind.step(self.value - self.target, self.speed, dt);
         if d.abs() < 0.001 && v.abs() < 0.01 {
             self.jump(self.target);
