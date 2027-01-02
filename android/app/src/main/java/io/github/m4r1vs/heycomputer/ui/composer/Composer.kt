@@ -92,6 +92,8 @@ internal fun Composer(
     barModifier: Modifier = Modifier,
     /** Whether the face is on this bar. Else its owner has it on something above. */
     hasFace: Boolean = true,
+    /** The face that is on it was touched. */
+    onPoke: () -> Unit = {},
     /** Whether it stands on this bar, whoever has it, and so says the notice. */
     isFaceAbove: Boolean = hasFace,
 ) {
@@ -239,7 +241,7 @@ internal fun Composer(
                             }
                         },
                     )
-                    if (hasFace) BarFace(wave)
+                    if (hasFace) BarFace(wave, onPoke = onPoke)
                 },
             ) { parts, constraints ->
                 val (chip, lines, field, button) = parts

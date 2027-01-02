@@ -442,8 +442,14 @@ private class BodyMorph(private val from: FloatArray, private val to: FloatArray
         return (MEAN_RADIUS + old * (from[index] - MEAN_RADIUS) + new * (to[index] - MEAN_RADIUS)).coerceIn(0.3f, 0.6f)
     }
 
-    /** With a [dent] at the angle [dentAt]. */
+    /** What the path shows. */
+    private var traced: List<Any>? = null
+
+    /** With a [dent] at the angle [dentAt]. It is the same [path] each time: a blink or the slow turn leaves it as it is. */
     fun toPath(path: Path, center: Offset, unit: Float, dent: Float, dentAt: Float) {
+        val wanted = listOf(progress.value, center, unit, dent, if (dent == 0f) 0f else dentAt)
+        if (wanted == traced) return
+        traced = wanted
         fun point(index: Int): Offset {
             val angle = index % STEPS * STEP
             val distance = (angle - dentAt).let { abs(atan2(sin(it), cos(it))) } / 0.5f
