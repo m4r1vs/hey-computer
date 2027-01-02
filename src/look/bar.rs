@@ -83,14 +83,20 @@ pub struct Tones {
 }
 
 impl Tones {
-    /// On `surface-container-highest`, as the composer of a conversation.
+    /// As the composer of a conversation: the brighter of two containers is the
+    /// bar, the darker one the wave, in light and in dark.
     /// `role` gives the color of a Material role by its name. Its wave has one color:
     /// only how it moves says that Computer works.
     pub fn neutral(role: impl Fn(&str) -> Rgba) -> Self {
+        let light = |color: Rgba| color.0[..3].iter().sum::<f64>();
+        let (mut bar, mut wave) = (role("surface-container-highest"), role("surface-container"));
+        if light(wave) > light(bar) {
+            std::mem::swap(&mut bar, &mut wave);
+        }
         Self {
-            bar: role("surface-container-highest"),
-            rest: role("surface-container"),
-            work: role("surface-container"),
+            bar,
+            rest: wave,
+            work: wave,
             body: role("primary-container"),
             eyes: role("on-primary-container"),
         }

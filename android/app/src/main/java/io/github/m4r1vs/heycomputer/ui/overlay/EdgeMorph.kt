@@ -63,6 +63,7 @@ import io.github.m4r1vs.heycomputer.ui.components.MascotState
 import io.github.m4r1vs.heycomputer.ui.components.Mood
 import io.github.m4r1vs.heycomputer.ui.components.rememberBeatClock
 import io.github.m4r1vs.heycomputer.ui.composer.PILL_HEIGHT
+import io.github.m4r1vs.heycomputer.ui.composer.waveTones
 import io.github.m4r1vs.heycomputer.ui.theme.needsYou
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -490,7 +491,8 @@ internal fun EdgeMorph(
 ) {
     val colors = MaterialTheme.colorScheme
     val motion = MaterialTheme.motionScheme
-    val pill = colors.surfaceContainerHighest
+    // It becomes the input bar
+    val pill = remember(colors) { Color(colors.waveTones.bar) }
     // The one of the two that is light, in both modes: it is on black.
     val primaryGlow = if (colors.primary.luminance() > 0.35f) colors.primary else colors.inversePrimary
     val scope = rememberCoroutineScope()

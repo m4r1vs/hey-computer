@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -288,9 +289,15 @@ internal fun BarFace(
     }
 }
 
-/** Neutral, so that it does not compete with what is said above it. */
+/**
+ * Neutral, so that it does not compete with what is said above it. The brighter of two containers is the bar, the
+ * darker one the wave, in light and in dark.
+ */
 internal val ColorScheme.waveTones: WaveDrawing.Tones
-    get() = WaveDrawing.Tones(surfaceContainerHighest.toArgb(), surfaceContainer.toArgb())
+    get() {
+        val (wave, bar) = listOf(surfaceContainer, surfaceContainerHighest).sortedBy { it.luminance() }
+        return WaveDrawing.Tones(bar = bar.toArgb(), wave = wave.toArgb())
+    }
 
 @Composable
 internal fun rememberWaveTones(): WaveDrawing.Tones {

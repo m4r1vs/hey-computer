@@ -234,3 +234,18 @@ fn a_mood_that_is_not_in_the_file_is_noticed() {
     }
     assert!(data::turn().needs_you.colors(true).fill != data::turn().needs_you.colors(false).fill);
 }
+
+#[test]
+fn the_bar_is_brighter_than_its_wave_in_light_and_in_dark() {
+    for (container, highest) in [(0.94, 0.9), (0.12, 0.22)] {
+        let tones = Tones::neutral(|name| {
+            let value = if name == "surface-container" {
+                container
+            } else {
+                highest
+            };
+            Rgba([value, value, value, 1.0])
+        });
+        assert!(tones.bar.0[0] > tones.rest.0[0] && tones.rest == tones.work);
+    }
+}
