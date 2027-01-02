@@ -144,6 +144,30 @@ fn parse_widget_name(obj: &Map<String, Value>) -> std::result::Result<String, St
     }
 }
 
+/// Whether what Computer wrote was lost before the call got here. It is gone
+/// already in agy's own transcript of the call (agy 1.6.2, Gemini Helium on
+/// high effort), probably because the `Arguments` of `call_mcp_tool` have no
+/// type: the shape arrives, with null for the texts or for each element of a
+/// list. Told that `kind` is required or that an element must be an object,
+/// Computer would correct what was right. A field that is null is no sign of
+/// it: day plans have some.
+fn lost_on_the_way(call: &Map<String, Value>) -> bool {
+    fn has_lost_list(value: &Value) -> bool {
+        match value {
+            Value::Array(list) => {
+                (!list.is_empty() && list.iter().all(Value::is_null))
+                    || list.iter().any(has_lost_list)
+            }
+            Value::Object(map) => map.values().any(has_lost_list),
+            _ => false,
+        }
+    }
+    let no_texts = ["kind", "title"]
+        .iter()
+        .all(|key| call.get(*key) == Some(&Value::Null));
+    no_texts || call.get("data").is_some_and(has_lost_list)
+}
+
 /// Validate and normalize arguments to `mcp-ui`'s `show_widget` tool. The id
 /// is still the name that Computer wrote, or empty for none.
 pub fn parse_show_widget_args(args: &Value) -> std::result::Result<WidgetSpec, String> {
@@ -151,13 +175,8 @@ pub fn parse_show_widget_args(args: &Value) -> std::result::Result<WidgetSpec, S
         .as_object()
         .ok_or_else(|| "show_widget arguments must be a JSON object".to_string())?;
 
-    // It happens that every text of a call is lost on its way from the model,
-    // and only the shape arrives. "`kind` is required" was no help then.
-    if ["kind", "title"]
-        .iter()
-        .all(|key| obj.get(*key) == Some(&Value::Null))
-    {
-        return Err("the texts of this call were lost: every one arrived as null. Make the same call once more, with each text as a JSON string; if that fails too, answer without the card".to_string());
+    if lost_on_the_way(obj) {
+        return Err("parts of this call were lost on the way and arrived as null. What you wrote was not wrong: make the same call again. If three calls in a row were lost, answer without the card and say in one plain sentence that it could not be drawn".to_string());
     }
 
     let id = parse_widget_name(obj)?;
@@ -5350,12 +5369,26 @@ mod tests {
     }
 
     #[test]
-    fn a_call_that_lost_its_texts_is_told_so() {
-        let lost = json!({"kind": null, "title": null, "data": {"subtitle": null, "children": [null, null]}});
-        let why = parse_show_widget_args(&lost).unwrap_err();
-        assert!(why.contains("arrived as null"), "{why}");
+    fn a_call_that_was_lost_on_the_way_is_told_so() {
+        for lost in [
+            json!({"kind": null, "title": null, "data": {"lang": null, "days": [null], "hours": [null, null]}}),
+            // The texts beside the list arrived.
+            json!({"kind": "card", "title": "Trip", "data": {"subtitle": "May", "children": [null]}}),
+            json!({"kind": "weather", "title": "Sunday", "data": {"lang": "en", "hours": [null, null]}}),
+            json!({"kind": "card", "title": "Trip", "data": {"children": [
+                {"type": "section", "title": "Pack", "children": [null, null]}
+            ]}}),
+        ] {
+            let why = parse_show_widget_args(&lost).unwrap_err();
+            assert!(why.contains("arrived as null"), "{why}");
+        }
         let why = parse_show_widget_args(&json!({"title": "T", "data": {}})).unwrap_err();
         assert_eq!(why, "`kind` is required");
+        // A field without a value is not a loss.
+        let plan = json!({"kind": "day_plan", "title": "Today", "data": {
+            "tasks": [{"text": "Water the plants", "due": null, "ref": null}]
+        }});
+        assert!(parse_show_widget_args(&plan).is_ok());
     }
 
     #[test]
