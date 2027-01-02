@@ -58,6 +58,7 @@ import io.github.m4r1vs.heycomputer.ui.composer.Waves
 import io.github.m4r1vs.heycomputer.ui.composer.composerChanges
 import io.github.m4r1vs.heycomputer.ui.composer.composerState
 import io.github.m4r1vs.heycomputer.ui.composer.rememberDictation
+import io.github.m4r1vs.heycomputer.ui.haptics.HapticCue
 import io.github.m4r1vs.heycomputer.ui.haptics.HapticsPlayer
 import io.github.m4r1vs.heycomputer.ui.haptics.NoOpHapticsPlayer
 import io.github.m4r1vs.heycomputer.widget.CardActions
@@ -367,6 +368,8 @@ private fun DockedComposer(
             changes = composerChanges(thread?.changes, draft.text),
             onChangesHeight = { dock.changesHeight = it },
             focusRequester = focusRequester,
+            // The same small tick as in the overlay.
+            onPoke = { haptics.play(HapticCue.PICKER_TICK) },
         )
     }
 }
