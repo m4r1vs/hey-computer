@@ -22,7 +22,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -184,7 +183,6 @@ private fun WearRoot(
 
     var route by remember { mutableStateOf<WearScreenRoute?>(null) }
     var partialText by remember { mutableStateOf("") }
-    var rmsDb by remember { mutableFloatStateOf(0f) }
     var voicePurpose by remember { mutableStateOf(VoicePurpose.NEW_ASK) }
     var pendingVoiceAfterMicGrant by remember { mutableStateOf(false) }
     var hasNotificationPermission by remember {
@@ -256,13 +254,11 @@ private fun WearRoot(
     fun startVoiceCapture(purpose: VoicePurpose) {
         voicePurpose = purpose
         partialText = ""
-        rmsDb = 0f
         route = WearScreenRoute.Listening
         container.haptics.click()
         container.speechController.startListening { event ->
             when (event) {
                 WearSpeechEvent.Ready -> Unit
-                is WearSpeechEvent.RmsChanged -> rmsDb = event.rmsDb
                 is WearSpeechEvent.Partial -> partialText = event.text
                 is WearSpeechEvent.Final -> submitSpokenText(event.text)
                 WearSpeechEvent.NoMatch -> {
@@ -530,7 +526,6 @@ private fun WearRoot(
 
                 WearScreenRoute.Listening -> ListeningScreen(
                     partialText = partialText,
-                    rmsDb = rmsDb,
                     onBeat = { container.haptics.tick() },
                     onSendNow = {
                         val captured = partialText.trim()

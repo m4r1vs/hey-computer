@@ -104,7 +104,7 @@ internal fun rememberChangesRow(changes: ComposerChanges?): ChangesRow =
 private fun fade(isShown: Boolean): State<Float> =
     animateFloatAsState(if (isShown) 1f else 0f, MaterialTheme.motionScheme.fastEffectsSpec(), label = "changes")
 
-/** What is beside something to press: a tap there would get to the bar, and stop the dictation. */
+/** What is beside something to press: a tap there would get to the bar, and open the keyboard. */
 private fun Modifier.keepsTaps() = pointerInput(Unit) { detectTapGestures { } }
 
 @Composable

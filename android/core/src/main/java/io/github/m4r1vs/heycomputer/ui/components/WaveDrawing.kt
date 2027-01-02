@@ -3,13 +3,12 @@ package io.github.m4r1vs.heycomputer.ui.components
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
-import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.withClip
 
 /** Draws a [WaveBar] for the phone and the watch, in the dp of the bar. Nothing is made anew for a frame. */
 class WaveDrawing(private val bar: WaveBar) {
-    /** The bar, the wave at rest, and the wave at work. */
-    class Tones(val bar: Int, val rest: Int, val work: Int)
+    /** The wave has one color: only how it moves tells work from rest. */
+    class Tones(val bar: Int, val wave: Int)
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val walls = Path()
@@ -20,20 +19,10 @@ class WaveDrawing(private val bar: WaveBar) {
     fun draw(canvas: Canvas, tones: Tones) {
         traceWalls()
         traceWater()
-        val tone = ColorUtils.blendARGB(tones.rest, tones.work, bar.worked.toFloat().coerceIn(0f, 1f))
         paint.color = tones.bar
         canvas.drawPath(walls, paint)
-        canvas.withClip(walls) {
-            paint.color = tone
-            drawPath(water, paint)
-            if (bar.flow > 0.001) {
-                withClip(water) {
-                    paint.color = tones.work
-                    drawCircle(bar.floodX.toFloat(), (bar.height / 2).toFloat(), bar.flooded.toFloat(), paint)
-                }
-            }
-        }
-        paint.color = ColorUtils.blendARGB(tone, tones.work, bar.flow.toFloat().coerceIn(0f, 1f))
+        paint.color = tones.wave
+        canvas.withClip(walls) { drawPath(water, paint) }
         for (drop in bar.drops) {
             if (drop.isThere) canvas.drawCircle(drop.x.toFloat(), drop.y.toFloat(), drop.radius.toFloat(), paint)
         }

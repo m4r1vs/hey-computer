@@ -408,8 +408,8 @@ internal fun ThreadDetailScreen(
         }
     }
 
-    fun start(text: String, source: InputSource, replyTo: Long, isNudge: Boolean, onSettled: (Boolean) -> Unit) {
-        repository.startAsk(text, source, replyTo, isNudge = isNudge, onSettled = onSettled)
+    fun start(text: String, replyTo: Long, isNudge: Boolean, onSettled: (Boolean) -> Unit) {
+        repository.startAsk(text, InputSource.TYPED, replyTo, isNudge = isNudge, onSettled = onSettled)
         startedNewTurnHere = true
         attachedHere = false
         if (title == null) title = threadTitle(text)
@@ -418,10 +418,10 @@ internal fun ThreadDetailScreen(
         haptics.play(HapticCue.MESSAGE_SENT)
     }
 
-    fun queue(message: CardMessage, source: InputSource, replyTo: Long) {
+    fun queue(message: CardMessage, replyTo: Long) {
         haptics.play(HapticCue.MESSAGE_SENT)
         scope.launch {
-            repository.queueFollowUp(message.text, source, replyTo)
+            repository.queueFollowUp(message.text, replyTo)
                 .onFailure { dock.giveBack(message.text, SharedCopy.shared.composer.notQueued) }
                 .let { message.settle(it.isSuccess) }
         }
@@ -445,9 +445,9 @@ internal fun ThreadDetailScreen(
             when (val to = latestMessage) {
                 is ThreadMessage.Queue -> {
                     latestLive?.let { loaded = loaded.withInterrupted(it) }
-                    start(text, InputSource.TYPED, to.turnId, isNudge = true, onSettled)
+                    start(text, to.turnId, isNudge = true, onSettled)
                 }
-                is ThreadMessage.Ask -> start(text, InputSource.TYPED, to.replyTo, isNudge = false, onSettled)
+                is ThreadMessage.Ask -> start(text, to.replyTo, isNudge = false, onSettled)
                 // A question came meanwhile, and this is no answer to it.
                 ThreadMessage.Answer, is ThreadMessage.NotYet -> dock.giveBack(text, problem)
             }
@@ -486,7 +486,7 @@ internal fun ThreadDetailScreen(
                 }
             }
         },
-        onSend = send@{ source, text ->
+        onSend = send@{ text ->
             when (message) {
                 is ThreadMessage.NotYet -> return@send false
 
@@ -495,10 +495,10 @@ internal fun ThreadDetailScreen(
                     answerQuestion(answer)
                 }
 
-                is ThreadMessage.Queue -> queue(text(), source, message.turnId)
+                is ThreadMessage.Queue -> queue(text(), message.turnId)
 
                 is ThreadMessage.Ask -> text().let {
-                    start(it.text, source, message.replyTo, isNudge = false, onSettled = it::settle)
+                    start(it.text, message.replyTo, isNudge = false, onSettled = it::settle)
                 }
             }
             true
@@ -523,7 +523,7 @@ internal fun ThreadDetailScreen(
             photos = photos,
             startedBy = startedBy,
             replaced = replaced,
-            onPrompt = { latestInput.onSend(InputSource.TYPED) { CardMessage(it) } },
+            onPrompt = { latestInput.onSend { CardMessage(it) } },
             onCompose = { text, hint -> dock.offer = ComposerOffer(text, hint) },
             onStart = {
                 // As for a message that is sent here.

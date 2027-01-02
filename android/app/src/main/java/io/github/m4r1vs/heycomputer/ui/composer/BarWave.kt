@@ -68,10 +68,6 @@ internal class BarWave(val mascot: MascotState) {
     /** Where the bar is in the root. */
     var corner by mutableStateOf(Offset.Zero)
 
-    /** How loud it is, from 0 to 1, while it listens. */
-    var level: () -> Float = { 0f }
-    val loudness: Float get() = picture.let { bar.heard.toFloat() }
-
     /** Where the writing goes on, in the root. */
     var caret by mutableStateOf<Offset?>(null)
 
@@ -115,7 +111,6 @@ internal class BarWave(val mascot: MascotState) {
                 continue
             }
             withFrameNanos { now ->
-                bar.hear(level().toDouble())
                 bar.advance((now - last) / 1e9 / slowness)
                 last = now
                 picture++
@@ -302,9 +297,9 @@ internal fun BarFace(
     }
 }
 
-/** Neutral, so that it does not compete with what is said above it. At work, the wave has the color of the face. */
+/** Neutral, so that it does not compete with what is said above it. */
 internal val ColorScheme.waveTones: WaveDrawing.Tones
-    get() = WaveDrawing.Tones(surfaceContainerHighest.toArgb(), surfaceContainerHigh.toArgb(), primaryContainer.toArgb())
+    get() = WaveDrawing.Tones(surfaceContainerHighest.toArgb(), surfaceContainer.toArgb())
 
 @Composable
 internal fun rememberWaveTones(): WaveDrawing.Tones {

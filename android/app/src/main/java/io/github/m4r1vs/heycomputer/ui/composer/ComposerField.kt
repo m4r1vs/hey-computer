@@ -43,7 +43,7 @@ internal class WrittenText {
 
 /**
  * What was typed can come back later than the next letter is typed. Only a text that was not typed
- * here, such as a dictated one, replaces what is in the field.
+ * here, such as the one of a card, replaces what is in the field.
  */
 internal class TypedText {
     private val typed = ArrayDeque<String>()

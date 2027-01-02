@@ -97,12 +97,10 @@ class AssistantOverlayControllerTest {
 
             speech.emit(SpeechEvent.Ready)
             speech.emit(SpeechEvent.LanguageDetected("de-DE"))
-            speech.emit(SpeechEvent.RmsChanged(4.5f))
             speech.emit(SpeechEvent.PartialResult("what's the weather"))
             val listening = controller.uiState.value as OverlayUiState.Listening
             assertTrue(listening.isReady)
             assertEquals("de-DE", listening.detectedLanguage)
-            assertEquals(4.5f, listening.rmsDb)
             assertEquals("what's the weather", listening.partialText)
 
             speech.emit(SpeechEvent.FinalResult("what's the weather today"))
@@ -237,7 +235,7 @@ class AssistantOverlayControllerTest {
 
             val editing = controller.uiState.value as OverlayUiState.Editing
             assertEquals("maybe", editing.draftText)
-            assertEquals("Didn't catch that — tap mic or type", editing.infoBanner)
+            assertEquals("Didn't catch that — type it instead", editing.infoBanner)
             assertEquals(0, backend.askCalls.size)
         }
     }
@@ -273,27 +271,6 @@ class AssistantOverlayControllerTest {
             val updated = controller.uiState.value as OverlayUiState.Streaming
             assertNull(updated.pendingQuestion)
             assertFalse(updated.isSubmittingAnswer)
-        }
-    }
-
-    @Test
-    fun aQuestionIsAnsweredByVoice() = runTest {
-        val backend = FakeBackend(initialEnrollment = enrolledState())
-        backend.connectionFlow.value = CONNECTED
-        val speech = FakeSpeechController()
-        val open = asking("Which address?", askedAtMs = 1L)
-        backend.activeTurnFlow.value = open
-        withController(this, backend, speech, hasPermission = true) { controller ->
-            controller.onSessionShown(showActiveTurn = true)
-            advanceUntilIdle()
-            controller.onStartFollowUpVoice(requireNotNull(open.turnId), open.conversationId)
-            advanceUntilIdle()
-            speech.lastListeningCallback?.invoke(SpeechEvent.FinalResult("From home"))
-            advanceUntilIdle()
-
-            assertEquals(listOf(open.conversationId to "From home"), backend.answerCalls)
-            assertEquals(0, backend.askCalls.size)
-            assertEquals(open.promptText, (controller.uiState.value as OverlayUiState.Streaming).promptText)
         }
     }
 
@@ -1100,14 +1077,15 @@ class AssistantOverlayControllerTest {
             assertTrue(controller.uiState.value is OverlayUiState.Editing)
             assertFalse(controller.isViewingActiveTurn.value)
 
-            // Starting follow-up voice from a viewed completed turn clears isViewingActiveTurn until sent.
+            // Another request by voice over a viewed completed turn clears isViewingActiveTurn until sent.
             backend.activeTurnFlow.value = background.copy(isStreaming = false, isCompleted = true, streamedMarkdown = "All set")
             controller.onSessionHidden()
             controller.onSessionShown(showCompletedTurn = true)
             advanceUntilIdle()
             assertTrue(controller.isViewingActiveTurn.value)
 
-            controller.onStartFollowUpVoice(81L, 20L)
+            controller.prepareForShow()
+            controller.onSessionShown()
             advanceUntilIdle()
             assertFalse(controller.isViewingActiveTurn.value)
             speech.emit(SpeechEvent.FinalResult("Thanks, one more thing"))
@@ -1896,6 +1874,15 @@ class AssistantOverlayControllerTest {
         }
     }
 
+    /** A follow-up that is in the input bar again, as it was cancelled before the server had it. */
+    private fun TestScope.sendAndTakeBack(controller: AssistantOverlayController, backend: FakeBackend, text: String) {
+        controller.onSubmitTyped(text)
+        backend.lastOnSettled(false)
+        backend.activeTurnFlow.value =
+            ActiveTurnSnapshot(conversationId = 3L, promptText = text, isStreaming = false, failReason = FailReason.CANCELLED)
+        advanceUntilIdle()
+    }
+
     private val planTicked = "\n\nChanges on the card:\n✓ Water the plants"
 
     @Test
@@ -1908,23 +1895,9 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
-    fun aSpokenFollowUpShowsWhatWasTickedAndTellsIt() = withTickedPlan { controller, backend, speech, waiting ->
-        controller.onStartFollowUpVoice(5L, 3L)
-        advanceUntilIdle()
-        assertTrue(controller.uiState.value is OverlayUiState.Listening)
-        assertEquals("while it listens", listOf("✓ Water the plants"), waiting())
-        controller.onTapToEdit()
-        assertEquals("while it is edited", listOf("✓ Water the plants"), waiting())
-        controller.onStartVoiceFromEditing()
-        advanceUntilIdle()
-        speech.emit(SpeechEvent.FinalResult("Fine"))
-        assertEquals("Fine$planTicked", backend.askCalls.single().text)
-        assertEquals(InputSource.VOICE, backend.askCalls.single().source)
-    }
-
-    @Test
     fun anotherConversationHearsNothingOfTheCard() = withTickedPlan { controller, backend, speech, waiting ->
-        controller.onStartNewVoice()
+        controller.prepareForShow()
+        controller.onSessionShown()
         advanceUntilIdle()
         assertEquals(emptyList<String>(), waiting())
         speech.emit(SpeechEvent.FinalResult("Any news"))
@@ -1954,9 +1927,9 @@ class AssistantOverlayControllerTest {
     }
 
     @Test
-    fun aCardThatIsDoneByNowSaysNothingWhileAFollowUpIsSpoken() = withTickedPlan { controller, backend, speech, waiting ->
-        controller.onStartFollowUpVoice(5L, 3L)
-        advanceUntilIdle()
+    fun aCardThatIsDoneByNowSaysNothingWhileAFollowUpIsWritten() = withTickedPlan { controller, backend, _, waiting ->
+        sendAndTakeBack(controller, backend, "Fine")
+        assertEquals("while it is edited", listOf("✓ Water the plants"), waiting())
         val read = mutableSetOf<Any>()
         Snapshot.observe(readObserver = read::add) { controller.answerWithCards(controller.uiState.value) }
         var isNoticed = false
@@ -1969,23 +1942,17 @@ class AssistantOverlayControllerTest {
         Snapshot.sendApplyNotifications()
         observer.dispose()
         assertTrue("the input bar is drawn again", isNoticed)
-        speech.emit(SpeechEvent.FinalResult("Fine"))
-        assertEquals("Fine", backend.askCalls.single().text)
+        controller.onSubmitTyped("Fine")
+        assertEquals("Fine", backend.askCalls.last().text)
     }
 
     @Test
     fun nothingRepliesWhileACardIsStartingATurn() {
         var isStarting = true
-        withTickedPlan(isCardStarting = { isStarting }) { controller, backend, speech, waiting ->
+        withTickedPlan(isCardStarting = { isStarting }) { controller, backend, _, waiting ->
             controller.onSubmitTyped("Fine")
             controller.onCardPrompt("Draft a reply")
             assertTrue("the answer stays", controller.uiState.value is OverlayUiState.Completed)
-            controller.onStartFollowUpVoice(5L, 3L)
-            advanceUntilIdle()
-            speech.emit(SpeechEvent.FinalResult("Fine"))
-            assertEquals(OverlayUiState.Editing("Fine", 3L, 5L), controller.uiState.value)
-            controller.onSubmitTyped("Fine")
-            assertEquals("still written there", OverlayUiState.Editing("Fine", 3L, 5L), controller.uiState.value)
             assertEquals(emptyList<AskCall>(), backend.askCalls)
             assertEquals("nothing is told by it", listOf("✓ Water the plants"), waiting())
             isStarting = false
@@ -1996,7 +1963,8 @@ class AssistantOverlayControllerTest {
 
     @Test
     fun aNewConversationDoesNotWaitForACard() = withTickedPlan(isCardStarting = { true }) { controller, backend, speech, _ ->
-        controller.onStartNewVoice()
+        controller.prepareForShow()
+        controller.onSessionShown()
         advanceUntilIdle()
         speech.emit(SpeechEvent.FinalResult("Any news"))
         assertEquals("Any news", backend.askCalls.single().text)
@@ -2004,9 +1972,7 @@ class AssistantOverlayControllerTest {
 
     @Test
     fun whatWasBeingWrittenIsStillThereWhenACardStartsATurn() = withTickedPlan { controller, backend, _, _ ->
-        controller.onStartFollowUpVoice(5L, 3L)
-        advanceUntilIdle()
-        controller.onTapToEdit()
+        sendAndTakeBack(controller, backend, "Fine")
         controller.onDraftChanged("And then")
         val started = ActiveTurnSnapshot(turnId = 6L, conversationId = 3L, promptText = "Activate plan", startedBy = CardKey(5L, "plan"))
         backend.activeTurnFlow.value = started

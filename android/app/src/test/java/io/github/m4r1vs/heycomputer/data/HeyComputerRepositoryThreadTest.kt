@@ -356,7 +356,7 @@ class HeyComputerRepositoryThreadTest {
         val repository = repository()
         withTimeout(10_000) { repository.connected() }
 
-        val queued = withTimeout(10_000) { repository.queueFollowUp(" And back? ", InputSource.VOICE, replyToTurnId = 9L) }
+        val queued = withTimeout(10_000) { repository.queueFollowUp(" And back? ", replyToTurnId = 9L) }
 
         assertEquals(10L, queued.getOrThrow())
         val sent = requests.poll(5, TimeUnit.SECONDS)!!

@@ -12,8 +12,6 @@ class TurnLook(
     val vessel: Vessel,
     val splash: Splashes,
     val step: Bump,
-    val voice: Voice,
-    val tones: Tones,
     val needsYou: NeedsYou,
 ) {
     @Serializable
@@ -35,7 +33,6 @@ class TurnLook(
         val give: Double,
         val most: Double,
         val least: Double,
-        val listening: Double,
     )
 
     @Serializable
@@ -47,12 +44,6 @@ class TurnLook(
 
     @Serializable
     class Bump(val height: Double, val width: Double)
-
-    @Serializable
-    class Voice(val loud: Double, val rippleMs: Double, val steady: Double, val floodMs: Double, val ebbMs: Double)
-
-    @Serializable
-    class Tones(val workMs: Double, val restMs: Double)
 
     @Serializable
     class NeedsYou(val light: Violet, val dark: Violet)
@@ -98,9 +89,9 @@ class FaceLook(
         val rightBrow: String,
     )
 
-    /** The brows go up by [lifts], and further by [voice]; [frown] turns their inner ends down, [tilt] the whole face. */
+    /** The brows go up by [lifts]; [frown] turns their inner ends down, [tilt] the whole face. */
     @Serializable
-    class Expression(val lifts: List<Float>, val frown: Float, val open: Float, val tilt: Float, val voice: Float)
+    class Expression(val lifts: List<Float>, val frown: Float, val open: Float, val tilt: Float)
 
     @Serializable
     class Beat(val mood: Mood, val ms: Long, val look: List<Float>)

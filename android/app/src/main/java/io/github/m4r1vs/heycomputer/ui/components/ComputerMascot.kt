@@ -82,9 +82,6 @@ internal class MascotState(private val scope: CoroutineScope) {
     /** With nothing better to do. */
     var looksAround by mutableStateOf(false)
 
-    /** How loud it is, from 0 to 1, for [Mood.LISTENING]. */
-    var level by mutableStateOf<() -> Float>({ 0f })
-
     /** Where the screen is touched, or was a moment ago. */
     var finger by mutableStateOf<Offset?>(null)
         private set
@@ -122,7 +119,6 @@ internal class MascotState(private val scope: CoroutineScope) {
     private var forgetting: Job? = null
 
     val face: Mood get() = if (isPressed) Mood.BRACED else reaction?.mood ?: mood
-    val loudness: Float get() = if (face.look.voice > 0f) level().coerceIn(0f, 1f) else 0f
     val gaze: Gaze
         get() {
             val touched = finger
@@ -285,8 +281,6 @@ internal fun ComputerMascot(
     val open = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.face.look.open }
     val tilt = follow(Float.VectorConverter, motion.slowSpatialSpec()) { state.face.look.tilt }
     val press = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.press }
-    val loudness = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.loudness }
-    val voice = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.loudness * state.face.look.voice }
 
     val pop = remember { Animatable(0f) }
     val known = remember { state.pops }
@@ -335,7 +329,7 @@ internal fun ComputerMascot(
         val away = pushedTo / pushedTo.getDistance().coerceAtLeast(0.01f) * (-0.035f * press.value)
         val leaning = look(lean.value, 0.6f)
         val bodyLean = leaning * 0.018f + away
-        val scale = 1f + 0.13f * pop.value + 0.07f * loudness.value
+        val scale = 1f + 0.13f * pop.value
 
         withTransform({
             scale(scale, scale)
@@ -375,7 +369,7 @@ internal fun ComputerMascot(
                     pupil = look(pupils.value - from, lerp(0.45f, 0.16f, nearness)),
                     brows = look(brows.value),
                     open = (open.value * blink.value).coerceIn(0.05f, 1.1f),
-                    lift = (if (eye == 0) liftLeft.value else liftRight.value) + voice.value,
+                    lift = if (eye == 0) liftLeft.value else liftRight.value,
                     frown = frown.value,
                     lid = state.eyes.value,
                 )
