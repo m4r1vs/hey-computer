@@ -32,7 +32,7 @@ use super::stage::{Moment, Parts, Stage, role};
 use crate::config::Config;
 use crate::copy;
 use crate::look::bar::{State, Tones};
-use crate::look::motion::{SPEED, sped_up};
+use crate::look::motion::sped_up;
 use crate::menus::context::{self, Context, Places};
 use crate::menus::daemon::Daemon;
 use crate::menus::settings::Settings;
@@ -346,10 +346,8 @@ impl Flow {
         let palette = load_wallpaper_palette();
         let roles = app_roles(DesktopTheme::load().as_ref(), palette.as_ref(), dark);
         let css = build_css(&roles, palette.as_ref(), dark);
-        self.css.load_from_string(&format!(
-            "{css}\n.hc-ask-foot {{ --hc-speed: {SPEED}; }}\n{}",
-            include_str!("overlay.css")
-        ));
+        self.css
+            .load_from_string(&format!("{css}\n{}", include_str!("overlay.css")));
         self.field.set_size(self.tier.get());
         self.field.bar.set_tones(Tones::colored(role));
         self.answer.dress(dark);
@@ -842,7 +840,7 @@ impl Flow {
             self.field.hint.set_text(&hint);
         }
         let can_send = has_text || (at == At::Open && subject.default.is_some());
-        let job = job(phase, can_send, false, false);
+        let job = job(phase, can_send);
         self.field.button.show(job, can_send || job == Job::Stop);
     }
 

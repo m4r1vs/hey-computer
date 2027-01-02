@@ -25,7 +25,6 @@ use super::markdown_view::{
 };
 use super::motion::{self, Spring, lerp};
 use super::palette::WallpaperPalette;
-use super::shape::failed_mark;
 use super::state::ViewerUiState;
 use super::stream::StreamUiEvent;
 use crate::viewer_core::{LiveCompletedTurnInput, build_live_completed_turn};
@@ -36,6 +35,8 @@ Responsive Centered Reading-Column ClampBin (max-width: 760px)
 
 mod clamp_imp {
     use super::*;
+
+    type OnHeight = Rc<dyn Fn(i32)>;
 
     #[derive(Default)]
     pub struct ClampBin {
@@ -48,6 +49,8 @@ mod clamp_imp {
         pub(super) leaves: Cell<bool>,
         /// From where it slides.
         pub(super) from: Cell<f64>,
+        pub(super) height: Cell<i32>,
+        pub(super) on_height: RefCell<Option<OnHeight>>,
     }
 
     #[glib::object_subclass]
@@ -93,10 +96,22 @@ mod clamp_imp {
             }
         }
 
+        /// What is beside the content is no part of it, so that the pointer gets to
+        /// what lies behind.
+        fn contains(&self, _: f64, _: f64) -> bool {
+            false
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             let Some(child) = self.child.borrow().clone() else {
                 return;
             };
+            if self.height.replace(height) != height
+                && let Some(then) = self.on_height.borrow().clone()
+            {
+                // Nothing may ask for another size in the middle of this
+                glib::idle_add_local_once(move || then(height));
+            }
             let max_w = self.max_width.get().max(120);
             let cw = width.min(max_w).max(0);
             let x = ((width - cw) / 2).max(0);
@@ -186,6 +201,11 @@ impl ClampBin {
         bin.imp().max_width.set(max_width);
         bin.set_hexpand(true);
         bin
+    }
+
+    /// Tells how high it is, whenever that changes.
+    pub fn connect_height(&self, then: impl Fn(i32) + 'static) {
+        self.imp().on_height.replace(Some(Rc::new(then)));
     }
 
     pub fn set_child(&self, child: Option<&impl IsA<gtk4::Widget>>) {
@@ -613,13 +633,6 @@ fn render_turn_card(
     if let Some(steps) = build_steps(turn, is_live && asked.is_none(), live, env) {
         card.append(&steps);
     }
-    for note in &turn.status_notes {
-        if let Some(answer) = note.answer.as_deref().filter(|a| !a.trim().is_empty())
-            && note.kind == StatusNoteKind::Question
-        {
-            card.append(&build_answered(&note.text, answer.trim()));
-        }
-    }
     if let Some(asked) = asked {
         let conversation = turn
             .conversation_id
@@ -714,7 +727,7 @@ fn build_waiting(message: &InboxMessage, can_nudge: bool, callbacks: &ViewCallba
     let bubble = build_bubble(&message.text);
     bubble.add_css_class("hc-waits");
     bubble.set_tooltip_text(Some(queued));
-    let clock = SignIcon::new(Sign::Clock, 18);
+    let clock = SignIcon::new(Sign::Clock, 20);
     clock.set_valign(gtk4::Align::Start);
     clock.update_property(&[gtk4::accessible::Property::Label(queued)]);
     bubble.prepend(&clock);
@@ -751,7 +764,8 @@ fn build_waiting(message: &InboxMessage, can_nudge: bool, callbacks: &ViewCallba
     waiting
 }
 
-/// What Computer does now, or how many steps it took. Opens to all of them.
+/// What Computer does now, or how many steps it took: a small pill that grows into
+/// a card with all of them.
 fn build_steps(
     turn: &ViewerTurn,
     is_working: bool,
@@ -781,12 +795,13 @@ fn build_steps(
         words.steps.replace("{n}", &notes.len().to_string())
     };
 
-    let pill = gtk4::Box::builder().spacing(8).build();
+    let pill = gtk4::Box::builder().spacing(4).build();
     pill.append(
         &gtk4::Label::builder()
             .label(&what)
             .ellipsize(pango::EllipsizeMode::End)
             .max_width_chars(60)
+            .xalign(0.0)
             .build(),
     );
     if is_working && let Some(since) = live.and_then(|live| live.started_ms) {
@@ -803,17 +818,21 @@ fn build_steps(
 
     let root = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
+        .overflow(gtk4::Overflow::Hidden)
         .css_classes(["hc-steps"])
         .build();
+    if is_working {
+        root.add_css_class("hc-working");
+    }
     let head = gtk4::Button::builder()
         .child(&pill)
         .focusable(false)
-        .halign(gtk4::Align::Start)
         .css_classes(["hc-steps-pill"])
         .build();
     root.append(&head);
     if notes.is_empty() {
         head.set_can_target(false);
+        root.set_halign(gtk4::Align::Start);
         return Some(root);
     }
     let arrow = SignIcon::new(Sign::Down, 16);
@@ -821,36 +840,48 @@ fn build_steps(
     pill.append(&arrow);
     let list = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
+        .spacing(8)
         .css_classes(["hc-steps-list"])
         .build();
     for note in notes {
-        list.append(
-            &gtk4::Label::builder()
-                .label(&note.text)
-                .xalign(0.0)
-                .wrap(true)
-                .selectable(true)
-                .build(),
-        );
+        list.append(&build_step(note));
     }
     let body = gtk4::Revealer::builder()
         .child(&list)
         .transition_type(gtk4::RevealerTransitionType::SlideDown)
-        .transition_duration(200)
+        .transition_duration(motion::sped_up(200))
         .reveal_child(open)
         .build();
     root.append(&body);
-    let show = move |head: &gtk4::Button, open: bool| {
-        head.set_tooltip_text(Some(if open {
-            &words.hide_steps
-        } else {
-            &words.show_steps
-        }));
-        if open {
-            head.add_css_class("hc-open");
-        } else {
-            head.remove_css_class("hc-open");
+    // What is closed would still ask for the width of its text
+    let fit = {
+        let root = root.downgrade();
+        move |body: &gtk4::Revealer| {
+            let Some(root) = root.upgrade() else { return };
+            let open = body.reveals_child() || body.is_child_revealed();
+            body.set_visible(open);
+            root.set_halign(if open {
+                gtk4::Align::Fill
+            } else {
+                gtk4::Align::Start
+            });
+        }
+    };
+    fit(&body);
+    body.connect_child_revealed_notify(fit.clone());
+    let show = {
+        let root = root.downgrade();
+        move |head: &gtk4::Button, open: bool| {
+            head.set_tooltip_text(Some(if open {
+                &words.hide_steps
+            } else {
+                &words.show_steps
+            }));
+            match root.upgrade() {
+                Some(root) if open => root.add_css_class("hc-open"),
+                Some(root) => root.remove_css_class("hc-open"),
+                None => {}
+            }
         }
     };
     show(&head, open);
@@ -858,11 +889,52 @@ fn build_steps(
     let on_toggled = Rc::clone(&env.callbacks.on_activity_toggled);
     head.connect_clicked(move |head| {
         let open = !body.reveals_child();
+        // A revealer that cannot be seen opens without a motion
+        body.set_visible(true);
         body.set_reveal_child(open);
+        fit(&body);
         show(head, open);
         on_toggled(turn_key.clone(), has_prose, open);
     });
     Some(root)
+}
+
+/// What was done, or a question with its answer.
+fn build_step(note: &StatusNote) -> gtk4::Box {
+    let words = &copy::shared().turn;
+    let answer = note.answer.as_deref().map(str::trim);
+    let answer = answer.filter(|answer| !answer.is_empty());
+    let row = gtk4::Box::builder().spacing(8).build();
+    let mark: gtk4::Widget = if answer.is_some() {
+        SignIcon::new(Sign::Check, 12).upcast()
+    } else {
+        let dot = gtk4::Box::builder().halign(gtk4::Align::Center);
+        dot.css_classes(["hc-step-dot"]).build().upcast()
+    };
+    mark.set_valign(gtk4::Align::Start);
+    row.append(&mark);
+    let label = gtk4::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .selectable(true)
+        .build();
+    if let Some(answer) = answer {
+        let answer = match answer {
+            "yes" => &words.yes,
+            "no" => &words.no,
+            other => other,
+        };
+        label.set_markup(&format!(
+            "{} <b>{}</b>",
+            glib::markup_escape_text(&note.text),
+            glib::markup_escape_text(answer)
+        ));
+    } else {
+        label.set_label(&note.text);
+    }
+    row.append(&label);
+    row
 }
 
 /// How long the work has gone on, which goes on counting.
@@ -886,31 +958,16 @@ fn build_clock(since_ms: i64) -> gtk4::Label {
     clock
 }
 
-/// A question that has its answer.
-fn build_answered(question: &str, answer: &str) -> gtk4::Box {
-    let row = gtk4::Box::builder()
-        .spacing(12)
-        .halign(gtk4::Align::Start)
-        .tooltip_text(question)
-        .css_classes(["hc-answered"])
-        .build();
-    let tick = gtk4::Box::builder()
-        .valign(gtk4::Align::Center)
-        .css_classes(["hc-answered-tick"])
-        .build();
-    let sign = SignIcon::new(Sign::Check, 16);
-    sign.set_hexpand(true);
-    tick.append(&sign);
-    row.append(&tick);
-    row.append(
-        &gtk4::Label::builder()
-            .label(answer)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .max_width_chars(60)
-            .build(),
-    );
-    row
+/// A question of more letters is set smaller.
+const LONG_QUESTION: usize = 110;
+
+pub fn question_classes(class: &'static str, question: &str) -> Vec<&'static str> {
+    let is_long = question.chars().count() > LONG_QUESTION;
+    if is_long {
+        vec![class, "hc-long"]
+    } else {
+        vec![class]
+    }
 }
 
 fn build_pending_question_card(
@@ -936,7 +993,7 @@ fn build_pending_question_card(
             .xalign(0.0)
             .wrap(true)
             .selectable(true)
-            .css_classes(["hc-question-text"])
+            .css_classes(question_classes("hc-question-text", &asked.question))
             .build(),
     );
     // Any other answer is typed below, where the composer says so
@@ -997,24 +1054,12 @@ pub fn build_yes_no(
     (both, buttons)
 }
 
-/// When it was asked, and a way to take the answer along.
+/// A way to take the answer along.
 fn build_turn_foot(turn: &ViewerTurn, callbacks: &ViewCallbacks) -> gtk4::Box {
     let words = &copy::shared().action;
     let foot = gtk4::Box::builder().css_classes(["hc-turn-foot"]).build();
-    let now = store::format_local_timestamp(store::unix_timestamp_ms());
-    foot.append(
-        &gtk4::Label::builder()
-            .label(short_time(
-                &turn.created_at,
-                now.get(..10).unwrap_or_default(),
-            ))
-            .xalign(0.0)
-            .hexpand(true)
-            .css_classes(["hc-meta-text"])
-            .build(),
-    );
     let copy = gtk4::Button::builder()
-        .child(&SignIcon::new(Sign::Copy, 18))
+        .child(&SignIcon::new(Sign::Copy, 20))
         .focusable(false)
         .tooltip_text(&words.copy)
         .css_classes(["hc-round"])
@@ -1043,6 +1088,9 @@ fn short_time(at: &str, today: &str) -> String {
 fn turn_info(turn: &ViewerTurn) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.extend(turn.turn_id.map(|id| format!("#{id}")));
+    let now = store::format_local_timestamp(store::unix_timestamp_ms());
+    let today = now.get(..10).unwrap_or_default();
+    parts.push(short_time(&turn.created_at, today));
     for part in [&turn.profile, &turn.lane, &turn.origin, &turn.status] {
         parts.push(part.trim().replace('_', " "));
     }
@@ -1064,43 +1112,25 @@ fn append_turn_status_banners(card: &gtk4::Box, turn: &ViewerTurn) {
                 .as_deref()
                 .or(turn.fail_reason.as_deref())
                 .unwrap_or(&words.failed_detail);
-            card.append(&status_banner(&words.failed, why, true));
+            append_ending(card, &words.failed, why);
         }
-        "cancelled" => card.append(&status_banner(&words.cancelled, "", false)),
+        "cancelled" => append_ending(card, &words.cancelled, ""),
         "suppressed" => {
             let token = turn.suppressed_token.as_deref().unwrap_or_default();
-            card.append(&status_banner("Suppressed", token, false));
+            append_ending(card, &format!("Suppressed {token}"), "");
         }
         _ => {}
     }
     if !turn.denied.is_empty() {
-        let denied = turn.denied.join("\n");
-        card.append(&status_banner(&words.refused, &denied, true));
+        append_ending(card, &words.refused, &turn.denied.join("\n"));
     }
 }
 
-fn status_banner(title: &str, detail: &str, is_error: bool) -> gtk4::Box {
-    let banner = gtk4::Box::builder()
-        .spacing(12)
-        .css_classes(["hc-status-banner"])
-        .build();
-    if !is_error {
-        banner.set_halign(gtk4::Align::Start);
-    }
-    if is_error {
-        banner.add_css_class("hc-error");
-        let mark = failed_mark(24);
-        mark.set_valign(gtk4::Align::Start);
-        banner.append(&mark);
-    }
-    let text = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(2)
-        .valign(gtk4::Align::Center)
-        .build();
-    for (line, class) in [(title, "hc-banner-title"), (detail, "hc-banner-detail")] {
+/// `how` in the place of an answer, and below it what went wrong.
+fn append_ending(card: &gtk4::Box, how: &str, problem: &str) {
+    for (line, class) in [(how, "hc-ending"), (problem, "hc-problem")] {
         if !line.trim().is_empty() {
-            text.append(
+            card.append(
                 &gtk4::Label::builder()
                     .label(line.trim())
                     .xalign(0.0)
@@ -1112,8 +1142,6 @@ fn status_banner(title: &str, detail: &str, is_error: bool) -> gtk4::Box {
             );
         }
     }
-    banner.append(&text);
-    banner
 }
 
 pub fn live_turn_to_viewer_turn(

@@ -33,7 +33,6 @@ impl Field {
                 radius: ROUND,
                 face: FACE,
                 seat: SEAT,
-                button: ROUND,
             },
             7,
         );

@@ -100,7 +100,7 @@ use self::stream::{
     CardPictures, CardPress, StartedTurn, StreamUiEvent, normalize_ask_profile, spawn_ask_stream,
     spawn_attach_stream,
 };
-use self::theme::{DesktopTheme, app_roles, build_css, role, switcher_colors};
+use self::theme::{DesktopTheme, build_css, role, switcher_colors, window_roles};
 use self::views::{
     ClampBin, LiveTurnView, ViewCallbacks, ViewRenderEnv, ViewRenderResult,
     live_turn_to_viewer_turn, put_turn, render_live_turn, render_thread_view,
@@ -1215,12 +1215,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         on_stop: with_ctrl(&ctrl_slot, |c| c.stop()),
         on_cycle_profile: with_ctrl(&ctrl_slot, |c| c.cycle_profile()),
         on_clear_card_changes: with_ctrl(&ctrl_slot, |c| c.clear_unsent_card_changes()),
-        on_dictation_failed: with_ctrl_arg(&ctrl_slot, |c, said: String| {
-            let said = Some(said).filter(|said| !said.is_empty());
-            let nothing = &copy::shared().composer.nothing_heard;
-            c.toasts
-                .show(said.as_ref().unwrap_or(nothing), ToastKind::Error);
-        }),
     });
 
     let find_pill = FindPillWidgets::build(FindCallbacks {
@@ -1259,7 +1253,7 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     // What was there fades while the new one slides into its place
     let pages = gtk4::Stack::builder()
         .transition_type(gtk4::StackTransitionType::Crossfade)
-        .transition_duration(150)
+        .transition_duration(motion::sped_up(150))
         .hhomogeneous(true)
         .vhomogeneous(true)
         .vexpand(true)
@@ -1268,33 +1262,29 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
     pages.add_named(&list_page.root, Some(ViewMode::List.page()));
 
     let composer_clamp = ClampBin::new(760);
+    composer_clamp.set_valign(gtk4::Align::End);
     composer_clamp.set_child(Some(&composer.root));
 
-    let root_box = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(0)
-        .hexpand(true)
-        .vexpand(true)
-        .css_classes(["hc-root"])
-        .build();
-    let faded = gtk4::Overlay::builder().child(&pages).build();
-    for (class, side) in [
-        ("hc-fade-top", gtk4::Align::Start),
-        ("hc-fade-bottom", gtk4::Align::End),
-    ] {
-        faded.add_overlay(
-            &gtk4::Box::builder()
-                .valign(side)
-                .can_target(false)
-                .css_classes([class])
-                .build(),
-        );
+    // The text goes on behind the composer, and its end can be scrolled clear of it
+    {
+        let column = column_clamp.downgrade();
+        composer_clamp.connect_height(move |height| {
+            if let Some(column) = column.upgrade() {
+                column.set_margin_bottom(height);
+            }
+        });
     }
-    root_box.append(&faded);
-    root_box.append(&composer_clamp);
 
     let root_overlay = gtk4::Overlay::new();
-    root_overlay.set_child(Some(&root_box));
+    root_overlay.set_child(Some(&pages));
+    root_overlay.add_overlay(
+        &gtk4::Box::builder()
+            .valign(gtk4::Align::Start)
+            .can_target(false)
+            .css_classes(["hc-fade-top"])
+            .build(),
+    );
+    root_overlay.add_overlay(&composer_clamp);
     root_overlay.add_overlay(&pill.root);
     root_overlay.add_overlay(&tools.root);
     root_overlay.add_overlay(&find_pill.root);
@@ -1458,6 +1448,12 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         controller.show_history(state.cli.recall.as_deref());
     }
 
+    // Before the first layout, or the place at the end would be out of reach
+    let (_, room, ..) = controller
+        .composer_clamp
+        .measure(gtk4::Orientation::Vertical, -1);
+    controller.column_clamp.set_margin_bottom(room);
+
     // Restore saved scroll offset after layout settles.
     if state.initial_scroll_y > 0.0 {
         let c = Rc::clone(&controller);
@@ -1539,7 +1535,7 @@ impl ViewerController {
     fn apply_theme_css(&self) {
         let dark = self.ui.borrow().dark_mode;
         let pal = self.current_palette.borrow();
-        let roles = app_roles(self.desktop_theme.borrow().as_ref(), pal.as_ref(), dark);
+        let roles = window_roles(self.desktop_theme.borrow().as_ref(), pal.as_ref(), dark);
         self.css_provider
             .load_from_string(&build_css(&roles, pal.as_ref(), dark));
         self.switcher.set_colors(switcher_colors(&roles));

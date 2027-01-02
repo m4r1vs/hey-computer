@@ -7,7 +7,7 @@
 //! Its color is the CSS `color`, so the style sheet decides about colors.
 
 use std::cell::{Cell, RefCell};
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_4, TAU};
 use std::time::Duration;
 
 use crate::copy;
@@ -27,12 +27,12 @@ pub enum Form {
     Lobes(u32, f64),
     /// A polygon with round corners.
     Corners(u32),
-    /// A bar with round ends, this many times as wide as it is high.
-    Pill(f64),
+    /// Four broad lobes, one in each corner of the box.
+    Cookie4,
+    /// A short bar with round ends that leans to the right.
+    Pill,
 }
 
-/// Of the button that sends.
-pub const COOKIE4: Form = Form::Lobes(4, 0.09);
 pub const COOKIE9: Form = Form::Lobes(9, 0.07);
 pub const SOFT_BURST: Form = Form::Lobes(10, 0.1);
 
@@ -61,15 +61,16 @@ impl Form {
                 // Between the polygon and the circle that touches its corners
                 0.5 * edge + 0.44 + 0.06 * (f64::from(corners) * angle).cos()
             }
-            Self::Pill(wide) => {
-                let (sin, cos) = angle.sin_cos();
-                let middle = (wide - 1.0).max(0.0);
-                let top = 1.0 / cos.abs().max(1e-6);
-                if top * sin.abs() <= middle {
-                    return top;
+            Self::Cookie4 => 0.907 - 0.147 * (4.0 * angle).cos(),
+            Self::Pill => {
+                let (half, longer) = (0.857, 0.198);
+                let (across, along) = (angle - FRAC_PI_4).sin_cos();
+                let side = half / across.abs().max(1e-6);
+                if side * along.abs() <= longer {
+                    return side;
                 }
-                let along = middle * sin.abs();
-                along + (along * along - middle * middle + 1.0).max(0.0).sqrt()
+                let middle = longer * along.abs();
+                middle + (middle * middle - longer * longer + half * half).sqrt()
             }
         }
     }
@@ -259,36 +260,26 @@ pub fn running_mark(size: i32) -> gtk4::Widget {
     blob.upcast()
 }
 
-fn signed(form: Form, size: i32, sign: &str, class: &str, says: &str) -> gtk4::Widget {
+/// The mark of a conversation that waits for its reader.
+pub fn question_mark(size: i32) -> gtk4::Widget {
     let mark = gtk4::Overlay::builder()
         .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
-        .css_classes([class])
+        .css_classes(["hc-mark-question"])
+        .child(&Blob::new(COOKIE9, size, size))
         .build();
-    mark.set_child(Some(&Blob::new(form, size, size)));
     mark.add_overlay(
         &gtk4::Label::builder()
-            .label(sign)
+            .label("?")
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
             .can_target(false)
             .css_classes(["hc-mark-sign"])
             .build(),
     );
+    let says = &copy::shared().turn.needs_input;
     mark.update_property(&[gtk4::accessible::Property::Label(says)]);
     mark.upcast()
-}
-
-/// The mark of a conversation that waits for its reader.
-pub fn question_mark(size: i32) -> gtk4::Widget {
-    let says = &copy::shared().turn.needs_input;
-    signed(COOKIE9, size, "?", "hc-mark-question", says)
-}
-
-/// An answer that did not work.
-pub fn failed_mark(size: i32) -> gtk4::Widget {
-    let says = &copy::shared().turn.failed;
-    signed(Form::Circle, size, "!", "hc-mark-failed", says)
 }
 
 /// The mark of a conversation that waits until there is room for it.
@@ -307,9 +298,14 @@ mod tests {
 
     #[test]
     fn no_shape_leaves_its_box() {
-        for form in DANCE.into_iter().chain([COOKIE4, Form::Circle]) {
-            for radius in form.sample() {
-                assert!(radius > 0.6 && radius <= 1.0 + 1e-9, "{form:?}: {radius}");
+        for form in DANCE
+            .into_iter()
+            .chain([Form::Cookie4, Form::Pill, Form::Circle])
+        {
+            for (i, radius) in form.sample().into_iter().enumerate() {
+                let (sin, cos) = (TAU * i as f64 / POINTS as f64).sin_cos();
+                let far = radius * sin.abs().max(cos.abs());
+                assert!(radius > 0.6 && far <= 1.0 + 1e-9, "{form:?}: {radius}");
             }
         }
     }

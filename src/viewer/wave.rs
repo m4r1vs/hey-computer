@@ -28,8 +28,6 @@ pub struct Fitting {
     pub face: f64,
     /// From the left edge to its middle.
     pub seat: f64,
-    /// From the right edge to the middle of the button with the microphone.
-    pub button: f64,
 }
 
 type OnGive = Box<dyn Fn([f64; 2])>;
@@ -127,7 +125,6 @@ impl WaveBar {
             radius: fitting.radius,
             face: fitting.face,
             seat: fitting.seat,
-            button: fitting.button,
         };
         let bar = Bar::new(shape, seed, reduced(&widget));
         let _ = widget.imp().bar.set(RefCell::new(bar));
@@ -177,16 +174,6 @@ impl WaveBar {
     /// A step of the running turn.
     pub fn step(&self) {
         self.change(Bar::step);
-    }
-
-    /// How loud the voice is, from 0 to 1, as often as there is a level.
-    pub fn hear(&self, level: f64) {
-        // A voice comes more often than a picture is due
-        if self.bar().borrow().state() == State::Listening && pulse::is_planned(self) {
-            self.bar().borrow_mut().hear(level);
-        } else {
-            self.change(|bar| bar.hear(level));
-        }
     }
 
     /// What the face looks at in the states typing, question and answer.

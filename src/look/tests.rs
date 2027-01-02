@@ -23,7 +23,6 @@ fn bar() -> Bar {
             radius: 40.0,
             face: 52.0,
             seat: 68.0,
-            button: 40.0,
         },
         11,
         false,

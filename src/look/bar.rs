@@ -69,9 +69,6 @@ pub struct Shape {
     /// The width of the face, and the place of its middle from the left.
     pub face: f64,
     pub seat: f64,
-    /// From the right edge to the middle of the button with the microphone,
-    /// where the voice comes from.
-    pub button: f64,
 }
 
 /// The colors of one bar.
@@ -87,12 +84,13 @@ pub struct Tones {
 
 impl Tones {
     /// On `surface-container-highest`, as the composer of a conversation.
-    /// `role` gives the color of a Material role by its name.
+    /// `role` gives the color of a Material role by its name. Its wave has one color:
+    /// only how it moves says that Computer works.
     pub fn neutral(role: impl Fn(&str) -> Rgba) -> Self {
         Self {
             bar: role("surface-container-highest"),
-            rest: role("surface-container-high"),
-            work: role("primary-container"),
+            rest: role("surface-container"),
+            work: role("surface-container"),
             body: role("primary-container"),
             eyes: role("on-primary-container"),
         }
@@ -138,21 +136,11 @@ pub struct Picture {
     pub walls: Walls,
     pub bar: Rgba,
     pub drops: Path,
-    pub drop: Rgba,
     pub face: Option<FacePicture>,
     /// It hides what is under its surface, so it comes last. Only what is inside
     /// of the walls is seen.
     pub wave: Path,
-    pub tone: Rgba,
-    pub flood: Option<Flood>,
-}
-
-/// The color of the voice runs out of the button: in this circle the wave has
-/// another one.
-#[derive(Debug, Clone, Copy)]
-pub struct Flood {
-    pub middle: Point,
-    pub radius: f64,
+    /// Of the wave and the drops.
     pub tone: Rgba,
 }
 
@@ -390,9 +378,6 @@ impl Bar {
     pub fn hop_up(&mut self) {
         self.hop.kick([-data::face().jump.hop], self.reduced);
     }
-
-    /// Nobody needs the voice any more.
-    pub fn hear(&mut self, _: f64) {}
 
     /// What the face looks at in the states typing, question and answer: the
     /// caret, the question, the answer.
@@ -944,11 +929,9 @@ impl Bar {
             walls,
             bar: tones.bar,
             drops,
-            drop: tone,
             face: self.face_picture(),
             wave: self.wave(),
             tone,
-            flood: None,
         })
     }
 
