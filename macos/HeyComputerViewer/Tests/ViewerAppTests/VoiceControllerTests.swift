@@ -60,7 +60,7 @@ final class VoiceControllerTests: XCTestCase {
     }
     private let deaf = OSAllocatedUnfairLock(initialState: false)
     private var places: (prompt: Destination.Place?, window: Destination.Place?) = (nil, nil)
-    private var promptsOpened = 0
+    private var moments: [VoiceController.Moment] = []
     private var explained: [VoicePermissions.Kind] = []
 
     override func setUp() async throws {
@@ -90,10 +90,15 @@ final class VoiceControllerTests: XCTestCase {
             window: window, prompt: prompt,
             surroundings: .init(
                 places: { [unowned self] in places },
-                openPrompt: { [unowned self] in
-                    promptsOpened += 1
-                    if prompt.hasThread { prompt.leaveThread() }
+                show: { [unowned self] moment in
+                    moments.append(moment)
+                    switch moment {
+                    case .spoken: places.prompt = .init()
+                    case .tapped: places.prompt = places.prompt == nil ? .init() : nil
+                    default: break
+                    }
                 },
+                settle: {},
                 hasKeyboard: { true },
                 explain: { [unowned self] in explained.append($0) }
             ),
@@ -138,10 +143,10 @@ final class VoiceControllerTests: XCTestCase {
         state.conversation.state.items.compactMap { if case .turn(let turn) = $0 { turn.turn } else { nil } }
     }
 
-    private func hold(_ text: String, line: UInt = #line) async throws {
+    private func hold(_ text: String, isSpace: Bool = false, line: UInt = #line) async throws {
         words = text
         let now = ContinuousClock.now
-        controller.pressed(at: now)
+        controller.pressed(at: now, isSpace: isSpace)
         XCTAssertTrue(controller.hold.isHeld, line: line)
         try await until("the words are there", line: line) { text.isEmpty || !controller.hold.live.isEmpty }
         controller.released(at: now + .milliseconds(700))
@@ -156,7 +161,7 @@ final class VoiceControllerTests: XCTestCase {
     func testARequestIsSpokenFromTheKeyToTheAnswer() async throws {
         try await hold("tell me of the ferry")
         try await untilAnswered(prompt, 1)
-        XCTAssertEqual(promptsOpened, 1)
+        XCTAssertEqual(moments, [.held, .spoken, .sent])
         XCTAssertEqual(turns(prompt)[0].prompt, "tell me of the ferry")
         XCTAssertEqual(controller.hold.phase, .text("tell me of the ferry"))
         try await until("all of it is read") { voice.said.count == 3 }
@@ -186,7 +191,7 @@ final class VoiceControllerTests: XCTestCase {
         try await hold("and back")
         try await untilAnswered(window, 2)
         XCTAssertEqual(turns(window)[1].prompt, "and back")
-        XCTAssertEqual(promptsOpened, 0)
+        XCTAssertEqual(moments, [.held, .handedOver], "the answer is in the window, and not twice")
         try await until("it is read") { voice.said == ["Back at five."] }
         // By hand, and a second time to stop it.
         voice.endAll()
@@ -203,8 +208,8 @@ final class VoiceControllerTests: XCTestCase {
         let now = ContinuousClock.now
         controller.pressed(at: now)
         controller.released(at: now + .milliseconds(120))
-        XCTAssertEqual(controller.hold.phase, .tap)
-        XCTAssertEqual(promptsOpened, 1)
+        XCTAssertEqual(moments, [.held, .tapped])
+        places.prompt = nil
 
         controller.pressed(at: now)
         try await until("words") { !controller.hold.live.isEmpty }
@@ -212,8 +217,31 @@ final class VoiceControllerTests: XCTestCase {
         XCTAssertEqual(controller.hold.phase, .cancelled)
         controller.released()
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(promptsOpened, 1)
+        XCTAssertEqual(moments, [.held, .tapped, .held, .thrownAway])
         XCTAssertTrue(turns(prompt).isEmpty && turns(window).isEmpty)
+    }
+
+    /// The key that works everywhere begins another conversation, and Space in the prompt goes on with that one.
+    func testSpaceGoesOnWithTheConversationInThePrompt() async throws {
+        try await hold("only code")
+        try await untilAnswered(prompt, 1)
+        places.prompt = .init(turn: prompt.lastTurnId, hasFocus: true)
+        places.window = .init(turn: 7)
+        try await hold("and back", isSpace: true)
+        try await untilAnswered(prompt, 2)
+        XCTAssertEqual(turns(prompt).map(\.prompt), ["only code", "and back"])
+        // A short one is no more than that.
+        moments = []
+        let now = ContinuousClock.now
+        controller.pressed(at: now, isSpace: true)
+        controller.released(at: now + .milliseconds(120))
+        XCTAssertEqual(moments, [.held, .thrownAway])
+    }
+
+    func testSilenceChangesNothingInAnOpenField() async throws {
+        places.prompt = .init(hasFocus: true)
+        try await hold("")
+        try await until("it is over") { moments == [.held, .thrownAway] }
     }
 
     func testANewHoldStopsTheReading() async throws {
@@ -260,13 +288,13 @@ final class VoiceControllerTests: XCTestCase {
         isDeaf = true
         controller.pressed()
         controller.released(at: .now + .milliseconds(700))
-        try await until("the field opens and says so") { toasts(prompt) == [prompt.copy.voice.failed] }
-        XCTAssertEqual(promptsOpened, 1)
+        try await until("the drop says so") { moments == [.held, .failed(prompt.copy.voice.failed)] }
         places.window = .init(turn: 1, hasFocus: true)
         controller.pressed()
         controller.released(at: .now + .milliseconds(700))
-        try await until("the window says so") { toasts(window) == [window.copy.voice.failed] }
-        XCTAssertEqual(promptsOpened, 1)
+        // Nobody knows yet that there are words for the window.
+        try await until("the drop says so") { moments.count == 4 && moments.last == .failed(prompt.copy.voice.failed) }
+        XCTAssertEqual(toasts(window), [])
     }
 
     func testDictationGoesIntoTheField() async throws {
@@ -316,7 +344,7 @@ final class VoiceControllerTests: XCTestCase {
         places.window = .init(question: 1, turn: 1)
         try await hold("and back")
         try await untilAnswered(window, 2)
-        XCTAssertEqual(promptsOpened, 0)
+        XCTAssertEqual(moments, [.held, .handedOver])
         try await until("it is read") { voice.said == ["Back at five."] }
     }
 
@@ -336,7 +364,7 @@ final class VoiceControllerTests: XCTestCase {
         try await until("it is in the field") { window.composerText == "the early one" }
         XCTAssertTrue(toasts(window).contains { $0.hasPrefix(window.copy.composer.answerNotSent) })
         XCTAssertEqual(voice.said, [])
-        XCTAssertEqual(promptsOpened, 0)
+        XCTAssertEqual(moments, [.held, .handedOver])
     }
 
     func testTheMissingPermissionIsExplainedOnce() async throws {

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ViewerLook
 import ViewerShared
 
 /// The prompt that floats over whatever is open: the composer of the window, and the answer.
@@ -10,26 +11,30 @@ import ViewerShared
 final class PromptController {
     /// Not that of the window, which shows another thread at the same time.
     let appState: AppState
-    private let presentation = PromptPresentation()
+    private let scene = PromptScene()
+    /// The face in the menu bar, where the prompt comes from.
+    private let menuBar: any MenuBarFace
     private var panel: PromptPanel?
     private var focusLoss: (any NSObjectProtocol)?
     private var openedAt = Date.distantPast
     private var tookFocusBack = false
 
-    convenience init(notifications: NotificationService, openInWindow: @escaping (OpenRequest) -> Void) {
-        self.init(appState: AppState(notifications: notifications, isPrompt: true), openInWindow: openInWindow)
+    convenience init(
+        notifications: NotificationService, menuBar: any MenuBarFace, openInWindow: @escaping (OpenRequest) -> Void
+    ) {
+        self.init(appState: AppState(notifications: notifications, isPrompt: true), menuBar: menuBar, openInWindow: openInWindow)
     }
 
-    init(appState: AppState, openInWindow: @escaping (OpenRequest) -> Void) {
-        self.appState = appState
-        appState.isInFront = { [weak self] in self?.presentation.isOpen == true }
+    init(appState: AppState, menuBar: any MenuBarFace, openInWindow: @escaping (OpenRequest) -> Void) {
+        (self.appState, self.menuBar) = (appState, menuBar)
+        appState.isInFront = { [weak self] in self?.scene.isOpen == true }
         appState.onOpenInWindow = { [weak self] request in
             self?.close()
             openInWindow(request)
         }
     }
 
-    var isOpen: Bool { presentation.isOpen }
+    var isOpen: Bool { scene.isOpen }
     var hasFocus: Bool { isOpen && panel.map(Self.hasFocus) == true }
 
     func prepare(_ request: OpenRequest) async {
@@ -45,22 +50,103 @@ final class PromptController {
     /// Always a new prompt, with what was typed last and not sent. A thread it still shows goes on
     /// without it.
     func open(_ context: AskContext? = nil) {
-        guard let panel else { return }
-        if !presentation.isOpen || appState.hasThread { appState.leaveThread() }
+        guard panel != nil else { return }
+        if !scene.isOpen || appState.hasThread { appState.leaveThread() }
         let paths = context?.attachments ?? []
         let files = Self.copies(of: paths)
         appState.setAskContext(context, attachments: files)
         if files.count < paths.count {
             appState.showToast(appState.copy.composer.notAttached, kind: .error)
         }
-        if !presentation.isOpen {
-            if let frame = Self.frame() { panel.setFrame(frame, display: false) }
-            presentation.isOpen = true
-            openedAt = .now
-            tookFocusBack = false
+        takeKeyboard(isQuick: true)
+    }
+
+    // MARK: The key
+
+    /// What becomes of a hold of the key, as `VoiceController` sees it.
+    func show(_ moment: VoiceController.Moment) {
+        switch moment {
+        case .held:
+            guard panel != nil else { return }
+            if !scene.isOpen { comeUp() }
+            scene.listen()
+        case .tapped: if scene.isOpen { close() } else { open() }
+        case .spoken: takeKeyboard(isQuick: false)
+        case .sent: scene.forgetWords()
+        case .handedOver: if scene.isOpen { scene.forgetWords() } else { leave() }
+        case .thrownAway: if scene.isOpen { scene.forgetWords() } else { leave(sulks: true) }
+        case .failed(let word):
+            guard !scene.isOpen else {
+                scene.forgetWords()
+                return appState.showToast(word, kind: .warning)
+            }
+            let round = round
+            Task {
+                await scene.say(word)
+                if round == self.round, !scene.isOpen { leave() }
+            }
         }
+    }
+
+    /// The words of a hold are in the field.
+    func settle() async { await scene.settle() }
+
+    /// The window is there, for the drop. It takes no click and no key.
+    private func comeUp() {
+        guard let panel else { return }
+        round += 1
+        // That of the one before, if it is still on its way out.
+        if appState.hasThread { appState.leaveThread() }
+        if let screen = Self.screen() {
+            let frame = NSRect(
+                x: screen.frame.minX, y: screen.visibleFrame.minY, width: screen.frame.width,
+                height: screen.frame.maxY - screen.visibleFrame.minY
+            )
+            panel.setFrame(frame, display: false)
+            let face = menuBar.place(on: screen)
+            (scene.roof, scene.icon) = (screen.frame.maxY - screen.visibleFrame.maxY, CGPoint(x: face.x - frame.minX, y: frame.maxY - face.y))
+        }
+        menuBar.hasFace = false
+        panel.takesInput = false
+        panel.isAboveMenuBar = true
+        panel.orderFrontRegardless()
+    }
+
+    private func takeKeyboard(isQuick: Bool) {
+        guard let panel else { return }
+        if !scene.isOpen {
+            if !panel.isVisible { comeUp() }
+            round += 1
+            (openedAt, tookFocusBack) = (.now, false)
+            let round = round
+            Task {
+                // The last of the drop is in the menu bar until then.
+                try? await Task.sleep(for: .seconds(ComposerStage.lands))
+                if round == self.round { panel.isAboveMenuBar = false }
+            }
+        }
+        scene.open(isQuick: isQuick)
+        panel.takesInput = true
         panel.makeKeyAndOrderFront(nil)
         appState.triggerComposerFocus()
+    }
+
+    /// Counts up with everything that happens to the window, so that what is late does nothing.
+    private var round = 0
+
+    private func leave(hasAnswer: Bool = false, sulks: Bool = false) {
+        round += 1
+        let round = round, panel = panel, wasOpen = scene.isOpen
+        let seconds = scene.close(hasAnswer: hasAnswer, sulks: sulks)
+        panel?.takesInput = false
+        panel?.isAboveMenuBar = true
+        Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            guard round == self.round else { return }
+            panel?.orderOut(nil)
+            menuBar.hasFace = true
+            if wasOpen { appState.leaveThread() }
+        }
     }
 
     /// The program that asks may delete its files once the prompt is open. A copy takes no space on APFS.
@@ -83,26 +169,15 @@ final class PromptController {
     }
 
     func close() {
-        guard presentation.isOpen else { return }
-        presentation.isOpen = false
-        let closing = presentation.closing
-        Task {
-            // Until it is out of sight.
-            try? await Task.sleep(for: .seconds(PromptPresentation.fade))
-            guard !presentation.isOpen, closing == presentation.closing else { return }
-            panel?.orderOut(nil)
-            appState.leaveThread()
-        }
+        guard scene.isOpen else { return }
+        // A hold that began here ends here.
+        appState.voice?.cancelled()
+        leave(hasAnswer: appState.hasThread)
     }
 
-    /// All the height there is. The prompt has its place in it, and what is clear lets clicks through.
-    private static func frame() -> NSRect? {
+    private static func screen() -> NSScreen? {
         let pointer = NSEvent.mouseLocation
-        let screens = NSScreen.screens
-        guard let room = (screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main)?.visibleFrame
-        else { return nil }
-        let width = PromptView.width + 2 * PromptView.margin
-        return NSRect(x: (room.midX - width / 2).rounded(), y: room.minY, width: width, height: room.height)
+        return NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main
     }
 
     private func makePanel() {
@@ -114,10 +189,17 @@ final class PromptController {
             if self.appState.conversation.view.focusedCard?.showOwnPage() != true { self.close() }
             return true
         })
-        let host = NSHostingView(rootView: PromptView(appState: appState, presentation: presentation))
+        // In the empty field, where the button offers to dictate.
+        panel.holdsSpace = { [weak self] in
+            guard let self, let panel = self.panel else { return false }
+            return scene.isOpen && panel.firstResponder is NSText && appState.canListen && appState.voice?.hold.isHeld == false
+        }
+        panel.onSpace = { [weak self] isDown in
+            if isDown { self?.appState.voice?.pressed(isSpace: true) } else { self?.appState.voice?.released() }
+        }
+        let host = NSHostingView(rootView: PromptView(appState: appState, scene: scene))
         host.sizingOptions = []
         panel.contentView = host
-        if let frame = Self.frame() { panel.setFrame(frame, display: false) }
         focusLoss = NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
         ) { [weak self] _ in
@@ -134,7 +216,7 @@ final class PromptController {
 
     /// Whatever else gets the keyboard closes it, so that two overlays are never open together.
     private func closeUnlessFocused() {
-        guard let panel, presentation.isOpen, !Self.hasFocus(panel) else { return }
+        guard let panel, scene.isOpen, !Self.hasFocus(panel) else { return }
         // An overlay that closes for this one gives the focus back to its app, and that can come after.
         if !tookFocusBack, Date.now.timeIntervalSince(openedAt) < 0.6 {
             tookFocusBack = true
@@ -161,6 +243,10 @@ final class PromptPresentation {
 final class PromptPanel: NSPanel {
     /// True for a key that it has taken, before the field gets it.
     private let onKey: (NSEvent) -> Bool
+    /// Whether Space is the key to speak now, and that it went down or up.
+    var holdsSpace: () -> Bool = { false }
+    var onSpace: (_ isDown: Bool) -> Void = { _ in }
+    private var isHoldingSpace = false
 
     init(title: String, onKey: @escaping (NSEvent) -> Bool) {
         self.onKey = onKey
@@ -177,14 +263,44 @@ final class PromptPanel: NSPanel {
         self.title = title
     }
 
-    override var canBecomeKey: Bool { true }
+    /// Without it clicks go through all of it, and with it still where it is clear.
+    var takesInput = true {
+        didSet {
+            ignoresMouseEvents = !takesInput
+            if takesInput { ClickThrough.restore(self) }
+        }
+    }
+
+    var isAboveMenuBar = false {
+        didSet { level = isAboveMenuBar ? .init(rawValue: NSWindow.Level.statusBar.rawValue + 1) : .floating }
+    }
+
+    override var canBecomeKey: Bool { takesInput }
+
+    override func resignKey() {
+        super.resignKey()
+        // Somebody else sees it go up.
+        isHoldingSpace = false
+    }
 
     /// Escape closes it from wherever the focus is, unless it ends a composed character.
     override func sendEvent(_ event: NSEvent) {
         let isComposing = (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+        if event.type == .keyUp, event.keyCode == 49, isHoldingSpace {
+            isHoldingSpace = false
+            return onSpace(false)
+        }
         guard event.type == .keyDown, !isComposing else {
             super.sendEvent(event)
             return
+        }
+        if event.keyCode == 49 {
+            // The keyboard repeats a key that is held.
+            if isHoldingSpace { return }
+            if event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift]), holdsSpace() {
+                isHoldingSpace = true
+                return onSpace(true)
+            }
         }
         if !onKey(event), !handleControl(event) {
             super.sendEvent(event)
@@ -251,5 +367,30 @@ private extension NSEvent {
             timestamp: timestamp, windowNumber: windowNumber, context: nil,
             characters: key, charactersIgnoringModifiers: key, isARepeat: isARepeat, keyCode: keyCode
         )
+    }
+}
+
+/// Clicks go through the clear parts of a window only until somebody has said whether it ignores them: from then
+/// on it is all or nothing. AppKit has no way back, so this takes that mark off again.
+enum ClickThrough {
+    private typealias Connection = @convention(c) () -> Int32
+    private typealias Tags = @convention(c) (Int32, UInt32, UnsafeMutablePointer<UInt64>, Int32) -> Int32
+
+    private static let takesAll: UInt64 = 0x400
+    private nonisolated(unsafe) static let server = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+    private static let connection = dlsym(server, "SLSMainConnectionID").map { unsafeBitCast($0, to: Connection.self) }
+
+    @MainActor
+    static func restore(_ window: NSWindow) { _ = call("SLSClearWindowTags", window, takesAll) }
+
+    /// For a test: whether clear parts let clicks through.
+    @MainActor
+    static func isOn(_ window: NSWindow) -> Bool? { call("SLSGetWindowTags", window, 0).map { $0 & takesAll == 0 } }
+
+    @MainActor
+    private static func call(_ name: String, _ window: NSWindow, _ tags: UInt64) -> UInt64? {
+        guard let connection, let symbol = dlsym(server, name), let number = UInt32(exactly: window.windowNumber) else { return nil }
+        var tags = tags
+        return unsafeBitCast(symbol, to: Tags.self)(connection(), number, &tags, 64) == 0 ? tags : nil
     }
 }

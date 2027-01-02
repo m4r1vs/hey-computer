@@ -8,6 +8,13 @@ import WebKit
 @testable import ViewerShared
 import XCTest
 
+/// For a prompt without the face in the menu bar.
+@MainActor
+final class NoMenuBar: MenuBarFace {
+    var hasFace = true
+    func place(on screen: NSScreen) -> CGPoint { CGPoint(x: screen.frame.midX, y: screen.frame.maxY - 12) }
+}
+
 /// The prompt that floats over other apps, with cards in its answers: a daemon, the real bridge and
 /// the view of the overlay at its size, in a window that nobody sees.
 ///
@@ -17,7 +24,7 @@ final class OverlayTests: XCTestCase {
     private var daemon: ScratchDaemon!
     private var window: NSWindow?
     private var state: AppState!
-    private let presentation = PromptPresentation()
+    private var scene = PromptScene()
     private var view: ConversationView { state.conversation.view }
 
     /// As `PromptPanel`, but far away.
@@ -116,7 +123,7 @@ final class OverlayTests: XCTestCase {
 
     private func launch(isDark: Bool = false, isPrompt: Bool = true, isOpen: Bool = true, showsWindow: Bool = false) async {
         await start(isDark: isDark, isPrompt: isPrompt)
-        presentation.isOpen = isOpen
+        scene = PromptScene(isOpen: isOpen)
         let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
         // A screen of 1440 × 900.
         let size = NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
@@ -132,7 +139,7 @@ final class OverlayTests: XCTestCase {
         window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         let root = showsWindow
             ? AnyView(WindowView(appState: state).background(FlexokiPalette.paperBackground(isDark: isDark)))
-            : AnyView(PromptView(appState: state, presentation: presentation).background { Self.behind(isDark) })
+            : AnyView(PromptView(appState: state, scene: scene).background { Self.behind(isDark) })
         let host = NSHostingView(rootView: root)
         host.sizingOptions = []
         window.contentView = host
@@ -174,14 +181,13 @@ final class OverlayTests: XCTestCase {
 
     /// As `PromptController` does it, which only knows real screens.
     private func openOverlay() {
-        if !presentation.isOpen || state.hasThread { state.leaveThread() }
-        presentation.isOpen = true
+        if !scene.isOpen || state.hasThread { state.leaveThread() }
+        scene.open(isQuick: true)
         window?.orderBack(nil)
     }
 
     private func closeOverlay() async {
-        presentation.isOpen = false
-        try? await Task.sleep(for: .seconds(PromptPresentation.fade))
+        try? await Task.sleep(for: .seconds(scene.close(hasAnswer: state.hasThread)))
         window?.orderOut(nil)
         state.leaveThread()
     }
@@ -555,12 +561,29 @@ final class OverlayTests: XCTestCase {
         }
     }
 
+    /// Where it is clear, a click is for the app below, also after the drop, which takes no click at all.
+    func testClicksGoThroughWhereThePromptIsClear() throws {
+        let panel = PromptPanel(title: "") { _ in false }
+        let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
+        panel.setFrame(NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 100, height: 100), display: false)
+        panel.orderBack(nil)
+        defer { panel.close() }
+        for _ in 0..<2 {
+            panel.takesInput = false
+            XCTAssertTrue(panel.ignoresMouseEvents)
+            XCTAssertFalse(panel.canBecomeKey)
+            panel.takesInput = true
+            XCTAssertFalse(panel.ignoresMouseEvents)
+            XCTAssertEqual(ClickThrough.isOn(panel), true)
+        }
+    }
+
     /// The real one, which has the keyboard while another app is in front. It is seen for some seconds.
     func testAWeekAndTheKeysOfThePrompt() async throws {
         guard Self.isSeen else { throw XCTSkip("set HC_SEEN=1") }
         for isDark in [false, true] {
             await start(isDark: isDark, isPrompt: true)
-            let prompt = PromptController(appState: state) { _ in }
+            let prompt = PromptController(appState: state, menuBar: NoMenuBar()) { _ in }
             let others = NSApp.windows
             await prompt.prepare(OpenRequest())
             let panel = try XCTUnwrap(NSApp.windows.first { $0.title == SharedCopy.shared.ask.action && !others.contains($0) })
@@ -859,7 +882,7 @@ final class OverlayTests: XCTestCase {
         )
         try await until("the message is answered") { self.turns.count == 2 && self.turns[1].turn.status == "completed" }
         XCTAssertEqual(turns[1].turn.conversationId, turn.conversationId)
-        XCTAssertTrue(presentation.isOpen)
+        XCTAssertTrue(scene.isOpen)
         XCTAssertEqual(cards().count, 1)
     }
 

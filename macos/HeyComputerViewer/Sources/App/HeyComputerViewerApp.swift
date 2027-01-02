@@ -313,7 +313,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let appState = AppState()
     private var controlServer: ControlSocketServer?
     private var mainWindow: NSWindow?
-    private lazy var prompt = PromptController(notifications: appState.notifications) { [weak self] request in
+    private lazy var menuBar = MenuBarItem(appState: appState) { [weak self] request in
+        Task { await self?.open(request) }
+    }
+    private lazy var prompt = PromptController(notifications: appState.notifications, menuBar: menuBar) { [weak self] request in
         Task { await self?.appState.handleOpenRequest(request) }
     }
     private lazy var switcher = SwitcherController(appState: appState) { [weak self] request in
@@ -323,7 +326,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let permissions = VoicePermissions()
     private lazy var voice = VoiceController(window: appState, prompt: prompt.appState, surroundings: .init(
         places: { [weak self] in (self?.promptPlace, self?.windowPlace) },
-        openPrompt: { [weak self] in self?.prompt.open() },
+        show: { [weak self] in self?.prompt.show($0) },
+        settle: { [weak self] in await self?.prompt.settle() },
         hasKeyboard: { NSApp.keyWindow != nil },
         explain: { [weak self] kind in
             guard let self else { return }
@@ -364,6 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.controlServer = server
         server.start()
 
+        _ = menuBar
+        appState.startStatusPolling()
         dispatchLaunchRequest(launchRequest, startInBackground: startInBackground)
         voice.start()
     }

@@ -84,7 +84,7 @@ final class WindowGallery: XCTestCase {
                 let prompt = try await Self.state(file, .question, in: folder, isPrompt: true)
                 // The system tells it in the app.
                 prompt.themeManager.syncSystemColorScheme(isDark ? .dark : .light)
-                let ask = PromptView(appState: prompt, presentation: presentation).background { OverlayTests.behind(isDark) }
+                let ask = PromptView(appState: prompt, scene: PromptScene(isOpen: true)).background { OverlayTests.behind(isDark) }
                 let room = NSSize(width: PromptView.width + 2 * PromptView.margin, height: 860)
                 try await draw("ask", ask, room)
                 if name == "olive" { try await Self.speak(prompt) { try await draw("ask-\($0)", ask, room) } }
@@ -182,7 +182,7 @@ final class WindowGallery: XCTestCase {
         let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
         let voice = VoiceController(
             window: state, prompt: AppState(isPrompt: true),
-            surroundings: .init(places: { (nil, nil) }, openPrompt: {}, hasKeyboard: { true }, explain: { _ in }),
+            surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _ in }),
             settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice()
         )
         try await draw("voice")

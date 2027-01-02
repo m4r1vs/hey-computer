@@ -14,11 +14,27 @@ final class VoiceController {
     struct Surroundings {
         /// What the prompt and the window show. Nil is what is not on the screen.
         var places: () -> (prompt: Destination.Place?, window: Destination.Place?)
-        /// The text field over other apps, for a new conversation.
-        var openPrompt: () -> Void
+        /// The prompt, or the drop that it comes out of.
+        var show: (Moment) -> Void
+        /// Returns when the words are in the field of the prompt.
+        var settle: () async -> Void
         /// A window of this app has the keyboard.
         var hasKeyboard: () -> Bool
         var explain: (VoicePermissions.Kind) -> Void
+    }
+
+    /// What is seen of a hold.
+    enum Moment: Equatable {
+        case held
+        /// Nothing was said.
+        case tapped
+        /// The words are for the prompt, and then they are on their way.
+        case spoken, sent
+        /// The window has them, and there is nothing to see here.
+        case handedOver
+        case thrownAway
+        /// With a short word.
+        case failed(String)
     }
 
     /// Dictation into a composer. Its words are in the field, and not in `hold`: on Linux too, what is
@@ -53,6 +69,7 @@ final class VoiceController {
     @ObservationIgnored private let settings: UserDefaults
     @ObservationIgnored private let tap = HoldKeyTap()
     @ObservationIgnored private var destination = Destination.new
+    @ObservationIgnored private var press = (began: ContinuousClock.now, isSpace: false, isShort: false)
     @ObservationIgnored private var observers: [(NotificationCenter, any NSObjectProtocol)] = []
     @ObservationIgnored private var keys: Any?
     @ObservationIgnored private var waits: Task<Void, Never>?
@@ -213,70 +230,89 @@ final class VoiceController {
         }
     }
 
-    func pressed(at time: ContinuousClock.Instant = .now) {
+    /// With Space it goes on with what the prompt shows.
+    func pressed(at time: ContinuousClock.Instant = .now, isSpace: Bool = false) {
         // Else Computer hears itself.
         answers.silence()
         // What is on the screen now, not what is when the words are there.
         let places = surroundings.places()
-        destination = Destination(prompt: places.prompt, window: places.window)
+        destination = isSpace ? Destination(from: places.prompt) : Destination(prompt: places.prompt, window: places.window)
+        press = (time, isSpace, false)
         listener.begin(isKey: true, at: time) { [weak self] in self?.take($0) }
     }
 
-    func released(at time: ContinuousClock.Instant = .now) { if hold.isHeld { listener.end(at: time) } }
+    func released(at time: ContinuousClock.Instant = .now) {
+        guard hold.isHeld else { return }
+        press.isShort = press.began.duration(to: time) < HoldVerdict.shortest
+        listener.end(at: time)
+    }
 
     func cancelled() { if hold.isHeld { listener.cancel() } }
 
     private func take(_ event: HoldEvent) {
+        let before = hold.phase
         hold.take(event)
         switch event.what {
+        case .down: surroundings.show(.held)
         case .open: sounds.play(.listen)
-        case .up(let verdict):
+        case .up(.speech):
             tap.endHold()
-            if verdict == .tap { surroundings.openPrompt() }
+            surroundings.show(destination.isInWindow ? .handedOver : .spoken)
+        case .up(.tap):
+            tap.endHold()
+            // An open field closes with a tap, and a longer silence changes nothing there.
+            let isNothing = press.isSpace || !press.isShort && surroundings.places().prompt != nil
+            surroundings.show(isNothing ? .thrownAway : .tapped)
         case .text(let text):
-            guard text.isEmpty else { return send(text, to: destination) }
-            let page = openPage(of: destination)
-            page.showToast(page.copy.composer.nothingHeard)
+            if text.isEmpty { fail(prompt.copy.composer.nothingHeard, wasHeard: true) } else { send(text, to: destination) }
         case .failed(let reason):
             tap.endHold()
-            explain(reason, on: openPage(of: destination))
-        case .down, .level, .words, .cancelled: break
+            let wasHeard = before == .speech
+            guard let word = explain(reason) else { return surroundings.show(.thrownAway) }
+            fail(word, wasHeard: wasHeard)
+        case .cancelled: surroundings.show(.thrownAway)
+        case .level, .words: break
         }
     }
 
-    /// The page that the words were for. That of a new request opens, where it can be typed instead.
-    private func openPage(of destination: Destination) -> AppState {
-        switch destination {
-        case .answer(_, inWindow: true), .conversation: return window
-        case .answer(_, inWindow: false): return prompt
-        case .new:
-            surroundings.openPrompt()
-            return prompt
-        }
+    /// Says so in the drop, or in the window, once that was to have the words.
+    private func fail(_ word: String, wasHeard: Bool) {
+        if wasHeard, destination.isInWindow { window.showToast(word, kind: .warning) } else { surroundings.show(.failed(word)) }
     }
 
-    private func explain(_ reason: HoldFailure, on page: @autoclosure () -> AppState) {
-        guard reason == .microphone, !Microphone.isAllowed, microphone != nil else {
-            let page = page()
-            return page.showToast(page.copy.voice.failed, kind: .error)
+    /// The short word for it. Nil while macOS asks the user itself.
+    private func explain(_ reason: HoldFailure) -> String? {
+        guard reason == .microphone, !Microphone.isAllowed, microphone != nil else { return prompt.copy.voice.failed }
+        guard Microphone.isUndecided else {
+            surroundings.explain(.microphone)
+            return prompt.copy.voice.microphoneTitle
         }
-        guard Microphone.isUndecided else { return surroundings.explain(.microphone) }
         Task { if await Microphone.ask() { warmUp() } }
+        return nil
     }
 
     // MARK: Where the words go
 
     private func send(_ text: String, to destination: Destination) {
         sounds.play(.sent)
+        let id = hold.id
         Task {
+            if !destination.isInWindow {
+                await surroundings.settle()
+                // Closed meanwhile.
+                guard surroundings.places().prompt != nil else { return }
+                // Else the words there are those of the next one.
+                if hold.id == id { surroundings.show(.sent) }
+            }
             switch destination {
             case .answer(let conversation, let inWindow):
                 await answer(conversation, text, on: inWindow ? window : prompt)
-            case .conversation(let turn):
-                await window.sendPromptText(text, to: .turn(turn), isSpoken: true)
+            case .conversation(let turn, let inWindow):
+                await (inWindow ? window : prompt).sendPromptText(text, to: .turn(turn), isSpoken: true)
             case .new:
-                surroundings.openPrompt()
-                await prompt.sendPromptText(text, to: .page(prompt.page.number), isSpoken: true)
+                if prompt.hasThread { prompt.leaveThread() }
+                // With what the prompt was opened for.
+                await prompt.sendPrompt(spoken: text)
             }
         }
     }
@@ -299,7 +335,11 @@ final class VoiceController {
     // MARK: Into the composer
 
     func isDictating(into state: AppState) -> Bool { dictation?.target === state }
-    func level(into state: AppState) -> Double { isDictating(into: state) ? dictation?.level ?? 0 : 0 }
+    func level(into state: AppState) -> Double {
+        if let dictation { return dictation.target === state ? dictation.level : 0 }
+        // The drop hears what is for the window too.
+        return state === prompt ? hold.level : 0
+    }
 
     /// The one button of an empty composer, and the same button while it listens.
     func toggleDictation(into state: AppState) {
@@ -326,7 +366,8 @@ final class VoiceController {
             end(dictation)
         case .failed(let reason):
             end(dictation)
-            explain(reason, on: dictation.target ?? window)
+            let page = dictation.target ?? window
+            if let word = explain(reason), reason != .microphone || Microphone.isAllowed { page.showToast(word, kind: .error) }
         case .level(let level): dictation.level = level
         case .down, .up: break
         }
@@ -368,7 +409,7 @@ final class VoiceController {
 
     /// In a window of ours, before anything else gets it. True if there was something to stop.
     func escape() -> Bool {
-        if dictation != nil {
+        if dictation != nil || hold.isHeld {
             listener.cancel()
             return true
         }

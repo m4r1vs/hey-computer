@@ -444,9 +444,8 @@ final class NativeConversationTests: XCTestCase {
         XCTAssertGreaterThan(own, 200)
         // In its own place, where the view is without a window and without a size for a moment.
         for index in 0..<4 {
-            let presentation = PromptPresentation()
-            presentation.isOpen = true
-            show(PromptView(appState: state, presentation: presentation), isDark: index % 2 == 1)
+            let scene = PromptScene(isOpen: true)
+            show(PromptView(appState: state, scene: scene), isDark: index % 2 == 1)
             try await untilPainted(model)
             try await Task.sleep(for: .milliseconds(300))
             XCTAssertEqual(state.pageHeight, own, accuracy: 30)
@@ -666,9 +665,8 @@ final class NativeConversationTests: XCTestCase {
         await ask("take your time")
         try await untilDone(1)
         for isDark in [false, true] {
-            let presentation = PromptPresentation()
-            presentation.isOpen = true
-            show(PromptView(appState: state, presentation: presentation), isDark: isDark)
+            let scene = PromptScene(isOpen: true)
+            show(PromptView(appState: state, scene: scene), isDark: isDark)
             try await untilPainted(model)
             try await draw("prompt", model)
         }

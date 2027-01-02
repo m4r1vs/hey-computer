@@ -80,7 +80,7 @@ struct VoiceFixtureTests {
             let goes: Value = switch Destination(prompt: place(one.overlay), window: place(one.window)) {
             case .answer(let conversation, let inWindow):
                 .fields(["answer": .number(Double(conversation)), "inWindow": .flag(inWindow)])
-            case .conversation(let turn): .fields(["turn": .number(Double(turn))])
+            case .conversation(let turn, _): .fields(["turn": .number(Double(turn))])
             case .new: .text("new")
             }
             #expect(goes == one.goes, "\(one.why)")

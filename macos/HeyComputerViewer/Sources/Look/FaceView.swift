@@ -117,16 +117,17 @@ final class Bead {
         // Turned and stretched in the picture: a layer that is turned itself bends nothing.
         let form = CGAffineTransform(rotationAngle: place.angle * .pi / 180)
             .scaledBy(x: place.wide * place.nearness, y: place.high * place.nearness)
-        let now = FacePicture(face, size: size, form), scale = window.backingScaleFactor
+        let now = FacePicture(face, size: size, form, trunk: max(0.01, place.trunk)), scale = window.backingScaleFactor
         trunk.position = CGPoint(x: layer.bounds.midX + now.middle.x, y: layer.bounds.midY - now.middle.y)
-        if hasBody, drawn?.body != now.body || drawn?.scale != scale {
+        trunk.isHidden = place.trunk <= 0.01
+        if hasBody, !trunk.isHidden, drawn?.body != now.body || drawn?.scale != scale {
             trunk.sublayers?.last?.contents = picture(scale) { now.drawBody(glass, in: $0, scale: scale) }
             lens?.show(map(now, window.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()), in: trunk.bounds)
         }
         if drawn?.eyes != now.eyes || drawn?.scale != scale {
-            front.contents = picture(scale) { now.drawEyes(glass, in: $0, scale: scale, hasShadow: hasBody) }
+            front.contents = picture(scale) { now.drawEyes(glass, in: $0, scale: scale, hasShadow: hasBody && !trunk.isHidden) }
         }
-        drawn = (now.body, now.eyes, scale)
+        drawn = (trunk.isHidden ? CGMutablePath() : now.body, now.eyes, scale)
     }
 
     /// Its middle is its origin, its unit is a point, and its y goes down.
@@ -160,5 +161,60 @@ final class Bead {
             return Lens.pixel(x: x * from, y: y * from, coverage: Double(drawn[index] >> 24) / 255)
         }
         return .of(pixels, columns: count, colorSpace: colorSpace)
+    }
+}
+
+/// Only the eyes and brows, for a place where there is no view that could be drawn in, as the menu bar.
+@MainActor
+public final class SmallFace {
+    private var face = Face(seed: 11, idle: .seated)
+    private let size: Double
+    private let show: () -> Void
+    private var timer: Timer?
+    private var last = 0.0
+
+    /// Calls `show` for each new picture.
+    public init(size: Double, show: @escaping () -> Void) {
+        (self.size, self.show) = (size, show)
+        face.size = size
+        start()
+    }
+
+    public var mood: Mood {
+        get { face.mood }
+        set {
+            guard newValue != face.mood else { return }
+            face.mood = newValue
+            if timer != nil { start() }
+        }
+    }
+
+    /// Around its middle, with y going down.
+    public var eyes: CGPath { FacePicture(face, size: size).eyes }
+
+    public func start() {
+        stop()
+        face.isStill = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        last = CACurrentMediaTime()
+        plan()
+    }
+
+    public func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func plan() {
+        // Its outline, which nobody sees here, turns all the time.
+        let pace = face.isStill ? 60 : max(1 / 30, face.paceOfEyes)
+        timer = .scheduledTimer(withTimeInterval: pace, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+    }
+
+    private func tick() {
+        let now = CACurrentMediaTime(), passed = max(0, min(30, now - last))
+        last = now
+        face.advance(passed)
+        show()
+        plan()
     }
 }

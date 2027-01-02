@@ -15,7 +15,7 @@ final class LookTests: XCTestCase {
     func testTheFaceNeverJumpsFromOnePictureToTheNext() {
         var chance = Chance(state: 3)
         var bar = WaveBar(seed: 3)
-        let states: [WaveBar.State] = [.rest, .typing, .listening, .thinking, .question, .answering, .answer, .stopped, .away]
+        let states: [WaveBar.State] = [.rest, .typing, .listening, .thinking, .question, .answering, .answer, .stopped]
         for _ in 0..<300 {
             bar.show(states.randomElement(using: &chance)!)
             if Bool.random(using: &chance) { bar.step() }
@@ -27,6 +27,41 @@ final class LookTests: XCTestCase {
                 guard before.nearness > 0, bar.place.nearness > 0 else { continue }
                 XCTAssertLessThan(hypot(bar.place.x - before.x, bar.place.y - before.y), 30, "\(bar.state)")
             }
+        }
+    }
+
+    /// From the menu bar to its seat and back, also when a key interrupts it anywhere.
+    func testTheFaceStaysInSightOnTheWayOfTheDrop() {
+        var chance = Chance(state: 5)
+        for round in 0..<200 {
+            var drop = Drop()
+            (drop.icon, drop.roof, drop.field) = (CGPoint(x: 1130, y: 20), 39, CGRect(x: 342, y: 110, width: 755, height: 90))
+            func run(_ seconds: Double) {
+                for _ in 0..<Int(seconds * 120) {
+                    let before = drop.face(), had = drop.hasFace
+                    if drop.step(1 / 120) == .packs { drop.take(from: CGPoint(x: 342 + 68, y: 96)) }
+                    guard had, drop.hasFace, drop.body != nil else { continue }
+                    let now = drop.face()
+                    XCTAssertGreaterThan(now.nearness, 0.4, "round \(round)")
+                    XCTAssertLessThan(hypot(now.x - before.x, now.y - before.y), 45, "round \(round)")
+                }
+            }
+            drop.comeOut()
+            XCTAssertEqual(drop.face().x, 1130, accuracy: 0.1)
+            XCTAssertEqual(drop.face().y, 20, accuracy: 0.1)
+            run(.random(in: 0...1, using: &chance))
+            if Bool.random(using: &chance) {
+                drop.becomeField(isQuick: Bool.random(using: &chance))
+                run(1.2)
+                XCTAssertNil(drop.body, "all of the composer")
+                XCTAssertFalse(drop.hasFace, "the wave has it")
+                drop.close(hasAnswer: false)
+            } else {
+                drop.leave()
+            }
+            run(1.5)
+            XCTAssertFalse(drop.isMoving)
+            XCTAssertEqual(drop.face().y, 20, accuracy: 0.5, "back in the menu bar")
         }
     }
 

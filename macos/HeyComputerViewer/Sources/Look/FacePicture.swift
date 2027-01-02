@@ -19,8 +19,8 @@ struct FacePicture {
     /// Of the body, whose outline goes a little beyond it here and there.
     let radius: Double
 
-    /// `form` is what a jump does to all of it.
-    init(_ face: Face, size: Double, _ form: CGAffineTransform = .identity) {
+    /// `form` is what a jump does to all of it, and `trunk` how much there is of the body.
+    init(_ face: Face, size: Double, _ form: CGAffineTransform = .identity, trunk: Double = 1) {
         self.size = size
         let grown = 1 + Self.voiceGrows * face.loud.value, press = face.press.value
         let pushed = CGPoint(x: face.pressPoint.x, y: face.pressPoint.y - Face.pressBelow)
@@ -28,8 +28,8 @@ struct FacePicture {
         let lean = Self.direction(face.lean.value, Self.easing.lean)
         let whole = form.scaledBy(x: size * grown, y: size * grown).translatedBy(x: pushed.x * away, y: pushed.y * away)
         middle = CGPoint(x: lean.x * Self.leaning.body, y: lean.y * Self.leaning.body).applying(whole)
-        radius = 0.46 * size * grown * (abs(form.a * form.d - form.b * form.c)).squareRoot()
-        body = Self.body(face, CGAffineTransform(a: whole.a, b: whole.b, c: whole.c, d: whole.d, tx: 0, ty: 0), from: atan2(pushed.y, pushed.x))
+        radius = 0.46 * size * grown * trunk * (abs(form.a * form.d - form.b * form.c)).squareRoot()
+        body = Self.body(face, CGAffineTransform(a: whole.a, b: whole.b, c: whole.c, d: whole.d, tx: 0, ty: 0).scaledBy(x: trunk, y: trunk), from: atan2(pushed.y, pushed.x))
         // They lie in front of the body, so they go further.
         eyes = Self.eyes(
             face, whole.translatedBy(x: lean.x * Self.leaning.eyes, y: lean.y * Self.leaning.eyes)

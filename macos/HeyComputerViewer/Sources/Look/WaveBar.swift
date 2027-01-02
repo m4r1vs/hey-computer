@@ -12,12 +12,11 @@ public struct WaveBar {
         /// The first words of the answer are there, and Computer still works.
         case answering
         case answer, stopped
-        /// The composer is not there, and so neither is the face.
-        case away
     }
 
-    private enum Phase { case seat, dive, under, rise, sink }
-    private enum Later { case lookUp, calmDown, enjoy }
+    /// `carried` is a face that `Drop` has.
+    private enum Phase { case seat, dive, under, rise, carried }
+    private enum Later { case lookUp, calmDown, enjoy, wonder }
 
     /// The face on its seat and on its way, from its middle.
     struct Place {
@@ -27,6 +26,8 @@ public struct WaveBar {
         var wide = 1.0, high = 1.0
         /// It goes away from the reader as it goes down behind the glass: 1 is here, 0 is gone.
         var nearness = 1.0
+        /// How much of its body it has. Without one there are only eyes and brows.
+        var trunk = 1.0
     }
 
     /// The width of the face, and where its middle is from the left edge of the composer.
@@ -37,18 +38,21 @@ public struct WaveBar {
     private static let button = 30.0
     /// Parts of the face: how far its middle is above the edge, where the surface feels it on its way in and out,
     /// and how deep below the surface and the edge it is when nothing of it is left.
-    private static let seat = 0.27, wet = (in: 0.42, out: 0.3), above = 0.62
+    static let seat = 0.27
+    private static let wet = (in: 0.42, out: 0.3), above = 0.62
     private static let depth = (surface: (-0.15, 0.5), edge: (0.25, 0.7))
     private static let crouch = 6.0
     /// The power of the light that runs out from a splash.
     private static let rings = (in: 26.0, out: 18.2)
+    /// Somebody holds the key for so many seconds and says nothing.
+    private static let silence = 2.6
     /// How fast the wave follows a voice, in 1/s.
     private static let hears = 14.0
 
     private let look = Look.face.jump, turn = Look.turn
 
     var size = CGSize(width: Columns.width, height: 88) { didSet { if size != oldValue { settle() } } }
-    private(set) var state = State.away
+    private(set) var state = State.rest
     private(set) var face: Face
     private var flow = Flow()
     private var columns = Columns()
@@ -62,14 +66,13 @@ public struct WaveBar {
     /// All of it has been above the edge, it has been in the surface, and there is something to nod about.
     private var isClear = false, isWet = false, cheers = false
     private var hop = Sprung(0, Look.face.springs.quick, 0.02), squash = Sprung(0, Look.face.springs.quick, 0.001)
-    private var sunk = Sprung(0, SpringLook(damping: 1, stiffness: 900), 0.01)
     private(set) var place = Place(x: 0, y: 0, nearness: 0)
     private var later: (at: Double, Later)?
 
     private var caught = Sprung(0, Look.face.springs.mood, 0.02)
     private var ring: (x: Double, at: Double, power: Double)?
     private var flood = Eased(0)
-    private var heard = 0.0
+    private(set) var heard = 0.0
     /// The voice, from 0 to 1.
     var loudness = 0.0
     private var give = (left: Sprung(0, Look.face.springs.quick, 0.02), right: Sprung(0, Look.face.springs.quick, 0.02))
@@ -112,7 +115,7 @@ public struct WaveBar {
         if state != .listening { loudness = 0 }
         // A short answer is over before the face is on its seat.
         if before == .thinking { cheers = state == .answering || state == .answer }
-        if phase == .seat { express() }
+        if phase == .seat || phase == .carried { express() }
         settle()
     }
 
@@ -128,7 +131,7 @@ public struct WaveBar {
     /// under the hand of the reader.
     mutating func setLine(_ above: Double, glides: Bool) {
         wantedLine = above
-        if phase == .seat, glides { line.go(to: above, isStill: isStill) } else if phase == .seat || phase == .under { line.jump(to: above) }
+        if phase == .seat, glides { line.go(to: above, isStill: isStill) } else if phase != .dive, phase != .rise { line.jump(to: above) }
         if [.question, .answering, .answer].contains(state), phase == .seat, later != nil || state == .question { face.gaze = .at(read) }
         settle()
     }
@@ -137,6 +140,38 @@ public struct WaveBar {
     func isOnFace(_ place: CGPoint) -> Bool { phase == .seat && face.isAt(place) }
     mutating func press(at place: CGPoint) -> Bool { phase == .seat && face.press(at: place) }
     mutating func release() { face.release() }
+
+    /// Somebody else moves the face from now on, until it lands.
+    mutating func carry(_ place: Place) {
+        if phase != .carried {
+            enter(.carried)
+            express()
+        }
+        self.place = place
+        settle()
+    }
+
+    /// It comes down on its seat with some speed.
+    mutating func land() {
+        if !isStill {
+            hop.setOff(from: -2, speed: 117)
+            squash.kick(-2.4)
+        }
+        enter(.seat)
+        settle()
+    }
+
+    /// Nil while it is under the wave.
+    var placeInSight: CGPoint? { place.nearness > 0.5 ? CGPoint(x: place.x, y: place.y) : nil }
+
+    /// There are words beside it, in the drop.
+    mutating func hear() {
+        guard phase == .carried, state == .listening else { return }
+        (face.mood, face.gaze, later) = (.listening, .toward(CGPoint(x: 0.9, y: 0.1)), nil)
+    }
+
+    /// What was said is thrown away.
+    mutating func sulk() { face.mood = .sulking }
 
     /// How far the walls have given way.
     var given: (left: Double, right: Double) { (give.left.value, give.right.value) }
@@ -152,9 +187,11 @@ public struct WaveBar {
         let life = Look.face.life
         face.level = 0
         switch state {
-        case .rest, .away: (face.mood, face.gaze) = (.calm, nil)
+        case .rest: (face.mood, face.gaze) = (.calm, nil)
         case .typing: (face.mood, face.gaze) = (.reading, caret.map { .at($0) })
-        case .listening: (face.mood, face.gaze) = (.listening, nil)
+        case .listening:
+            (face.mood, face.gaze) = (.listening, nil)
+            if phase == .carried { later = (flow.now + Self.silence, .wonder) }
         // Only without motion it is seen while it works.
         case .thinking: if isStill { (face.mood, face.gaze) = (.thinking, nil) }
         case .question: (face.mood, face.gaze) = (.asking, .at(read))
@@ -170,7 +207,7 @@ public struct WaveBar {
     private mutating func enter(_ phase: Phase) {
         self.phase = phase
         (began, flight, isClear, isWet) = (flow.now, nil, false, false)
-        face.idle = phase == .under || phase == .sink ? .nothing : .seated
+        face.idle = phase == .under ? .nothing : .seated
         switch phase {
         case .seat:
             line.go(to: wantedLine, isStill: isStill)
@@ -188,9 +225,9 @@ public struct WaveBar {
             caught.go(to: 0, isStill: isStill)
         case .rise:
             (face.mood, face.gaze) = (.surprised, .toward(CGPoint(x: -0.5, y: -0.6)))
-        case .sink:
-            sunk.jump(to: 0)
-            sunk.go(to: 1, isStill: isStill)
+        case .carried:
+            hop.jump(to: 0)
+            squash.jump(to: 0)
         }
     }
 
@@ -203,7 +240,7 @@ public struct WaveBar {
     /// Puts the face where it belongs at this moment.
     private mutating func settle() {
         defer { face.middle = CGPoint(x: place.x, y: place.y) }
-        if isStill, phase != .seat, state != .away {
+        if isStill, phase != .seat, phase != .carried {
             hop.jump(to: 0)
             enter(.seat)
         }
@@ -212,16 +249,13 @@ public struct WaveBar {
         switch phase {
         case .seat:
             place = seat
-            if state == .away { enter(.sink) } else if dives { enter(.dive) }
+            if dives { enter(.dive) }
         case .dive: dive(t, seat)
         case .under:
             place = Place(x: entry, y: deep, nearness: 0)
-            if !dives, state != .away { enter(.rise) }
+            if !dives { enter(.rise) }
         case .rise: rise(t - look.swellMs / 1000, seat)
-        case .sink:
-            place = seat
-            place.y += sunk.value * Self.face.size
-            if !sunk.isMoving { enter(.under) }
+        case .carried: return
         }
         // What goes down behind the glass gets smaller until nothing is left: nothing is ever cut off.
         if phase == .under { place.nearness = 0 } else if place.nearness > 0 {
@@ -335,7 +369,7 @@ public struct WaveBar {
     // MARK: Time
 
     private var isJumping: Bool {
-        phase == .dive || phase == .rise || phase == .sink || hop.isMoving || squash.isMoving || line.isMoving
+        phase == .dive || phase == .rise || hop.isMoving || squash.isMoving || line.isMoving
     }
 
     /// Whether the wave needs more than the few pictures of its drifting.
@@ -371,21 +405,22 @@ public struct WaveBar {
             case .lookUp: face.gaze = nil
             case .calmDown: face.mood = .calm
             case .enjoy: face.mood = .beaming
+            case .wonder: face.mood = .puzzled
             }
         }
-        line.step(dt); hop.step(dt); squash.step(dt); sunk.step(dt); caught.step(dt); flood.step(dt); face.step(dt)
+        line.step(dt); hop.step(dt); squash.step(dt); caught.step(dt); flood.step(dt); face.step(dt)
         if let at = ring?.at, now - at > 1.4 { ring = nil }
         if !isStill {
             heard += (loudness - heard) * min(1, dt * Self.hears)
-            if state == .listening {
+            if state == .listening, phase != .carried {
                 // Each sound lifts the matter at the microphone, and the columns carry it along.
                 let ripple = sin(2 * .pi * now * 1000 / turn.voice.rippleMs)
                 columns.drive(
                     onColumns(size.width - Self.button),
                     height: turn.voice.loud * heard * (turn.voice.steady + (1 - turn.voice.steady) * ripple)
                 )
-                if phase == .seat { face.level = (heard * 50).rounded() / 50 }
             }
+            if state == .listening, phase == .seat || phase == .carried { face.level = (heard * 50).rounded() / 50 }
             columns.step(dt)
             pushWalls(dt)
         }

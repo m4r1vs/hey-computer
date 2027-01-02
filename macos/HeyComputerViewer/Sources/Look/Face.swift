@@ -304,7 +304,13 @@ struct Face {
         if hurries { return isResting ? 1 / 30 : 1 / 60 }
         // A voice moves it by a point or two, and it turns by less.
         if drifts || loud.isMoving { return 1 / 30 }
-        if turns { return 1 / 15 }
+        return turns ? 1 / 15 : untilNext
+    }
+
+    /// Of the eyes and brows alone.
+    var paceOfEyes: Double { hurries || loud.isMoving ? 1 / 30 : untilNext }
+
+    private var untilNext: Double {
         let due = [blinkDue, outlineDue, pastimeDue, beatDue, restDue, forgetDue].compactMap(\.self).min()
         return due.map { max(1 / 30, $0 - now) } ?? .infinity
     }
