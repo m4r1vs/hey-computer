@@ -3167,12 +3167,10 @@ impl Speech {
         self.send(SpeechCmd::Start { id, epoch, force });
     }
 
+    /// Whether `id` still speaks is for the actor to know: right after [`Self::start`] the utterance
+    /// before it may end, and nothing is active for a moment.
     pub(crate) fn push(&self, id: u64, delta: String) {
-        let shared = &self.shared;
-        if !shared.can_speak_active() || self.active_turn() != Some(id) {
-            return;
-        }
-        let epoch = shared.epoch.load(Ordering::SeqCst);
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
         self.send(SpeechCmd::Chunk { id, delta, epoch });
     }
 
@@ -3184,9 +3182,6 @@ impl Speech {
         has_widgets: bool,
         more_follows: bool,
     ) {
-        if self.active_turn() != Some(id) {
-            return;
-        }
         let epoch = self.shared.epoch.load(Ordering::SeqCst);
         self.send(SpeechCmd::Finish {
             id,

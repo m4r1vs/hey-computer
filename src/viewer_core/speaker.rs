@@ -328,8 +328,10 @@ mod tests {
             ASKED,
             "I found a table. It is at eight\n\nIt is booked.",
         ));
+        wait_for("the rest", || {
+            said(&log) == ["It is at eight", "It is booked."]
+        });
         wait_for("the end", || !speaker.is_reading());
-        assert_eq!(said(&log), ["It is at eight", "It is booked."]);
 
         // A running turn takes the next request in, and has said something before that.
         speaker.start(9, "");
