@@ -15,8 +15,6 @@ internal class Beat(val mood: Mood, val millis: Long, val gaze: Gaze = Gaze.AtYo
 
 /** The ones of every platform are in `face.json`. */
 internal object Reactions {
-    val Cheer = listOf(Beat(Mood.BEAMING, 650), Beat(Mood.HAPPY, 900))
-
     /** For what goes on at once. */
     val Nod = shared("nod")
 

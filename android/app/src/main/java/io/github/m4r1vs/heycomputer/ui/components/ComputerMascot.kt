@@ -106,8 +106,6 @@ internal class MascotState(private val scope: CoroutineScope) {
         private set
     var isShapeUrgent = false
         private set
-    var pops by mutableIntStateOf(0)
-        private set
 
     /** Where it was touched last, in units of its size. */
     var pressPoint by mutableStateOf(Offset.Zero)
@@ -183,13 +181,6 @@ internal class MascotState(private val scope: CoroutineScope) {
 
     /** The next shape, along with a beat of something else. */
     fun beat() = changeShape(LivelyShapes)
-
-    /** Something worked out. */
-    fun cheer(beats: List<Beat> = Reactions.Cheer) {
-        pops++
-        changeShape(HappyShapes)
-        react(beats)
-    }
 
     fun react(beats: List<Beat>) {
         reacting?.cancel()
@@ -282,13 +273,6 @@ internal fun ComputerMascot(
     val tilt = follow(Float.VectorConverter, motion.slowSpatialSpec()) { state.face.look.tilt }
     val press = follow(Float.VectorConverter, motion.fastSpatialSpec()) { state.press }
 
-    val pop = remember { Animatable(0f) }
-    val known = remember { state.pops }
-    LaunchedEffect(state.pops) {
-        // A push, not a new size: it comes back by itself, also out of the middle of the last one.
-        if (state.pops != known) pop.animateTo(0f, motion.defaultSpatialSpec(), initialVelocity = 8f)
-    }
-
     var body by remember { mutableStateOf(BodyMorph(outline(state.shape), outline(state.shape))) }
     LaunchedEffect(state.shape) {
         val next = BodyMorph(from = body.now(), to = outline(state.shape))
@@ -329,10 +313,8 @@ internal fun ComputerMascot(
         val away = pushedTo / pushedTo.getDistance().coerceAtLeast(0.01f) * (-0.035f * press.value)
         val leaning = look(lean.value, 0.6f)
         val bodyLean = leaning * 0.018f + away
-        val scale = 1f + 0.13f * pop.value
 
         withTransform({
-            scale(scale, scale)
             translate(bodyLean.x * unit, bodyLean.y * unit)
             rotate(pushedDegrees)
             scale(1f - 0.13f * press.value, 1f + 0.07f * press.value)
@@ -349,8 +331,7 @@ internal fun ComputerMascot(
         // The face lies in front of the body, so it goes further. It is the app's icon: it is moved, never bent.
         val faceLean = leaning * 0.05f + away
         withTransform({
-            scale(scale, scale)
-            translate(faceLean.x * unit, faceLean.y * unit - pop.value * 0.03f * unit)
+            translate(faceLean.x * unit, faceLean.y * unit)
             rotate(tilt.value + leaning.x * 3.5f)
             val glyph = unit * Glyph.part / Glyph.width
             translate(center.x, center.y)
@@ -511,9 +492,6 @@ private val LivelyShapes = listOf(
 /** Each clearly another one than the last, and still round enough for the eyes to stay inside. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val PokedShapes = listOf(MaterialShapes.Cookie6Sided, MaterialShapes.Sunny, MaterialShapes.Pentagon)
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-private val HappyShapes = listOf(MaterialShapes.Sunny)
 
 private const val STEPS = 240
 private const val TURN = (2 * PI).toFloat()

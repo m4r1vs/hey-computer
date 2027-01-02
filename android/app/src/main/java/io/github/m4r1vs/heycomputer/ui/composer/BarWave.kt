@@ -65,7 +65,7 @@ internal class BarWave(val mascot: MascotState) {
     var isUnder by mutableStateOf(false)
         private set
 
-    /** Where the bar is in the root, or the card that the overlay has instead of it. */
+    /** Where the bar is in the root. */
     var corner by mutableStateOf(Offset.Zero)
 
     /** Where the writing goes on, in the root. */

@@ -333,17 +333,19 @@ fun AssistantOverlayRoot(
 
         if (!isAtEdge) {
             key(sessionEpoch) {
-                MascotLayer(
-                    state = state,
-                    wave = wave,
-                    morph = morph,
-                    hasInput = state.hasInput,
-                    notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
-                    isWriting = isWriting,
-                    haptics = haptics,
-                    // The same small tick as for a row of the picker.
-                    onPoke = { haptics.play(HapticCue.PICKER_TICK) },
-                )
+                // Without an input bar there is no face, as it sits behind that.
+                if (state.hasInput) {
+                    MascotLayer(
+                        state = state,
+                        wave = wave,
+                        morph = morph,
+                        notice = (state as? OverlayUiState.Editing)?.infoBanner?.takeIf { it.isNotBlank() },
+                        isWriting = isWriting,
+                        haptics = haptics,
+                        // The same small tick as for a row of the picker.
+                        onPoke = { haptics.play(HapticCue.PICKER_TICK) },
+                    )
+                }
             }
             Column(
                 modifier = Modifier
@@ -365,7 +367,6 @@ fun AssistantOverlayRoot(
                         cardTargetRect = morph.cardTarget,
                         pickerMorphProgress = morph.flowed,
                         onCardBounds = { morph.cardTarget = it },
-                        wave = wave,
                         modifier = Modifier.weight(1f, fill = false),
                     ) { current ->
                         when (current) {
@@ -500,7 +501,6 @@ private fun OverlayCard(
     cardTargetRect: Rect?,
     pickerMorphProgress: Float,
     onCardBounds: (Rect) -> Unit,
-    wave: BarWave,
     modifier: Modifier = Modifier,
     content: @Composable (OverlayUiState) -> Unit,
 ) {
@@ -533,12 +533,7 @@ private fun OverlayCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = if (current.hasInput) 8.dp else 0.dp)
-                .onGloballyPositioned {
-                    val bounds = it.boundsInRoot()
-                    onCardBounds(bounds)
-                    // Without an input bar the face looks over this one. The card that goes has no say in it.
-                    if (!state.hasInput && state::class == current::class) wave.corner = bounds.topLeft
-                },
+                .onGloballyPositioned { onCardBounds(it.boundsInRoot()) },
         ) {
             val morphingModifier = when {
                 isMorphingFromPicker && pickerMorphRect != null && cardTargetRect != null -> {

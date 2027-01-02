@@ -30,7 +30,7 @@ import kotlinx.coroutines.delay
 
 /**
  * Computer itself, behind the input bar as in the app. What listened in the orb comes along in the drop, and from then
- * on looks over the upper edge of the bar. A card that has no input bar below it is what it looks over instead.
+ * on looks over the upper edge of the bar.
  *
  * It belongs above the cards and the input bar, which its edge and the water of the bar cut off from it.
  */
@@ -39,8 +39,7 @@ internal fun MascotLayer(
     state: OverlayUiState,
     wave: BarWave,
     morph: EdgeMorphState,
-    /** Whether the input bar is there, and what it shakes its head about. */
-    hasInput: Boolean,
+    /** What the input bar shakes its head about. */
     notice: String?,
     /** Whether the input bar has the focus. */
     isWriting: Boolean,
@@ -63,14 +62,11 @@ internal fun MascotLayer(
         // Another request in the middle of one moves the water as well.
         Waves(wave, state.waveState(isWriting), step = streaming?.progressStatus?.let { it to streaming.promptText }, haptics)
     }
-    LaunchedEffect(wave, state::class) {
-        wave.mascot.wake()
-        if (state is OverlayUiState.LocalActionConfirmed && !state.isError) wave.mascot.cheer()
-    }
+    LaunchedEffect(wave, state::class) { wave.mascot.wake() }
 
     val sway = remember { Animatable(0f) }
-    var hasArrived by remember(hasInput) { mutableStateOf(false) }
-    LaunchedEffect(hasInput) {
+    var hasArrived by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
         delay(BAR_ARRIVAL_MS)
         hasArrived = true
     }
@@ -85,10 +81,9 @@ internal fun MascotLayer(
     val isWanted by remember {
         derivedStateOf { !morph.isPickerMorphing && (launchedAt != null || morph.flowed >= 0.9f) }
     }
-    // With an input bar or without, it comes up anew.
-    val rise = remember(hasInput) { Animatable(if (launchedAt != null && !hasLanded) 1f else 0f) }
+    val rise = remember { Animatable(if (launchedAt != null && !hasLanded) 1f else 0f) }
     val spec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
-    LaunchedEffect(rise, isWanted) { rise.animateTo(if (isWanted) 1f else 0f, spec) }
+    LaunchedEffect(isWanted) { rise.animateTo(if (isWanted) 1f else 0f, spec) }
 
     BarFace(
         wave = wave,

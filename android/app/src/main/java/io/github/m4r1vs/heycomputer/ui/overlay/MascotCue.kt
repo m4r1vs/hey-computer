@@ -23,12 +23,6 @@ internal fun OverlayUiState.waveState(isWriting: Boolean): WaveBar.State {
     )
 }
 
-/** The face for what is not a turn that goes well, or null. */
+/** The face for a turn that did not go well, or null. */
 internal val OverlayUiState.ownMood: Mood?
-    get() = when (this) {
-        OverlayUiState.PermissionNeeded -> Mood.ASKING
-        is OverlayUiState.LocalActionConfirmed -> if (isError) Mood.RUEFUL else Mood.HAPPY
-        is OverlayUiState.Error -> Mood.RUEFUL
-        is OverlayUiState.Completed -> Mood.RUEFUL.takeIf { errorDetail != null }
-        else -> null
-    }
+    get() = Mood.RUEFUL.takeIf { (this as? OverlayUiState.Completed)?.errorDetail != null }
