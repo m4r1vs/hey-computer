@@ -2869,7 +2869,7 @@ in {
           kinds = mkIf (cfg.toolIcons.kinds != {}) (mkDefault cfg.toolIcons.kinds);
           commands = mkIf (cfg.toolIcons.commands != {}) (mkDefault cfg.toolIcons.commands);
         };
-        speak = mkMerge [
+        speak = lib.mkMerge [
           # The overlay plays them without the rest
           {sounds = mkDefault cfg.speak.sounds;}
           (mkIf cfg.speak.enable {
