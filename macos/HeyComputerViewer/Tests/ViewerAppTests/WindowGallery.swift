@@ -64,7 +64,7 @@ final class WindowGallery: XCTestCase {
                     let state = try await Self.state(file, scene, in: folder)
                     let window = WindowView(appState: state)
                     try await draw(scene.rawValue, window)
-                    if scene == .thread, name == "olive" || name == "yellow" { try await Self.speak(state) { try await draw($0, window, NSSize(width: 1_120, height: 1_250)) } }
+                    if scene == .thread || scene == .list, name == "olive" { try await Self.speak(state) { try await draw("\(scene.rawValue)-\($0)", window, NSSize(width: 1_120, height: 1_250)) } }
                     // Down to the one that failed.
                     if scene == .list, name == "olive" {
                         try await draw("list-tall", window, NSSize(width: 1_120, height: 1_250))
@@ -182,8 +182,9 @@ final class WindowGallery: XCTestCase {
         let words = OSAllocatedUnfairLock(initialState: "Which one is less crowded?")
         let voice = VoiceController(
             window: state, prompt: AppState(isPrompt: true),
-            surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _ in }),
-            settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice()
+            surroundings: .init(places: { (nil, nil) }, show: { _ in }, settle: {}, hasKeyboard: { true }, explain: { _, _ in }),
+            settings: settings, source: ReadySource(), makeEar: { ToldEar(words) }, voice: SilentVoice(),
+            tap: HoldKeyTap(isAllowed: { false })
         )
         try await draw("voice")
         voice.toggleDictation(into: state)
@@ -191,7 +192,10 @@ final class WindowGallery: XCTestCase {
         voice.reader.read(["It leaves at nine."], in: .en, of: SpokenAnswers.name(ofTurn: 3), isWhole: true)
         try await draw("dictating")
         _ = voice.escape()
-        voice.reader.stop()
+        voice.start()
+        state.conversation.view.scroll(to: .y(150))
+        try await draw("no-key")
+        voice.stop()
     }
 
     private static func card(_ fixture: String) throws -> some View {

@@ -329,9 +329,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         show: { [weak self] in self?.prompt.show($0) },
         settle: { [weak self] in await self?.prompt.settle() },
         hasKeyboard: { NSApp.keyWindow != nil },
-        explain: { [weak self] kind in
+        explain: { [weak self] kind, notNow in
             guard let self else { return }
-            permissions.explain(kind, copy: appState.copy, accent: appState.themeManager.accent)
+            permissions.explain(kind, copy: appState.copy, accent: appState.themeManager.accent, notNow: notNow)
         }
     ))
 

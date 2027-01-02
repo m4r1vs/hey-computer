@@ -20,7 +20,8 @@ final class VoiceController {
         var settle: () async -> Void
         /// A window of this app has the keyboard.
         var hasKeyboard: () -> Bool
-        var explain: (VoicePermissions.Kind) -> Void
+        /// `notNow` is for who does not want to hear of it again.
+        var explain: (_ kind: VoicePermissions.Kind, _ notNow: @escaping () -> Void) -> Void
     }
 
     /// What is seen of a hold.
@@ -57,6 +58,8 @@ final class VoiceController {
 
     private(set) var hold = HoldState()
     private(set) var dictation: Dictation?
+    /// macOS does not let the app see the key while another one is in front.
+    private(set) var lacksKey = false
 
     let reader: Reader
     @ObservationIgnored let sounds: Sounds
@@ -67,7 +70,7 @@ final class VoiceController {
     @ObservationIgnored private let microphone: Microphone?
     @ObservationIgnored private let surroundings: Surroundings
     @ObservationIgnored private let settings: UserDefaults
-    @ObservationIgnored private let tap = HoldKeyTap()
+    @ObservationIgnored private let tap: HoldKeyTap
     @ObservationIgnored private var destination = Destination.new
     @ObservationIgnored private var press = (began: ContinuousClock.now, isSpace: false, isShort: false)
     @ObservationIgnored private var observers: [(NotificationCenter, any NSObjectProtocol)] = []
@@ -77,7 +80,7 @@ final class VoiceController {
     /// Dictation can be longer than a request: nobody has to keep a key down.
     private static let longestDictation: Duration = .seconds(300)
     nonisolated private static let language = "voiceLanguage"
-    private static let toldOfKey = "holdKeyExplained"
+    private static let declinedKey = "holdKeyDeclined"
 
     convenience init(window: AppState, prompt: AppState, surroundings: Surroundings) {
         let microphone = Microphone()
@@ -89,10 +92,11 @@ final class VoiceController {
 
     init(
         window: AppState, prompt: AppState, surroundings: Surroundings, settings: UserDefaults,
-        source: any SoundSource, makeEar: @escaping () -> any Ear, voice: any Voice, microphone: Microphone? = nil
+        source: any SoundSource, makeEar: @escaping () -> any Ear, voice: any Voice, microphone: Microphone? = nil,
+        tap: HoldKeyTap = HoldKeyTap()
     ) {
         (self.window, self.prompt, self.surroundings, self.settings) = (window, prompt, surroundings, settings)
-        self.microphone = microphone
+        (self.microphone, self.tap) = (microphone, tap)
         listener = Listener(source: source, makeEar: makeEar)
         reader = Reader(voice: voice)
         sounds = Sounds(areOn: { [weak window] in window?.bootFlags.hasSounds == true }) { [weak window] in
@@ -141,10 +145,9 @@ final class VoiceController {
             for await press in presses { self?.take(press) }
         }
         if !startTap() {
-            // Given and taken back: then it is worth saying again.
-            if !settings.bool(forKey: Self.toldOfKey) {
-                settings.set(true, forKey: Self.toldOfKey)
-                surroundings.explain(.key)
+            // At each start, until the reader says no: the key does something else in the app in front.
+            if !settings.bool(forKey: Self.declinedKey) {
+                surroundings.explain(.key) { [settings] in settings.set(true, forKey: Self.declinedKey) }
             }
             waitForPermission()
         }
@@ -167,9 +170,10 @@ final class VoiceController {
     }
 
     private func startTap() -> Bool {
-        guard tap.start() else { return false }
-        settings.removeObject(forKey: Self.toldOfKey)
-        return true
+        lacksKey = !tap.start()
+        // Given and taken back: then it is worth saying again.
+        if !lacksKey { settings.removeObject(forKey: Self.declinedKey) }
+        return !lacksKey
     }
 
     /// macOS tells when the list of allowed apps changes, and a slow look makes up for a message that is lost.
@@ -214,13 +218,15 @@ final class VoiceController {
             if startTap() { waits?.cancel() }
         } else {
             tap.stop()
+            lacksKey = true
             waitForPermission()
         }
     }
 
     private func revive() {
         microphone?.prepareAgain()
-        if !tap.revive() { waitForPermission() }
+        lacksKey = !tap.revive()
+        if lacksKey { waitForPermission() }
     }
 
     private func abandon() {
@@ -299,7 +305,7 @@ final class VoiceController {
     private func explain(_ reason: HoldFailure) -> String? {
         guard reason == .microphone, !Microphone.isAllowed, microphone != nil else { return prompt.copy.voice.failed }
         guard Microphone.isUndecided else {
-            surroundings.explain(.microphone)
+            surroundings.explain(.microphone) {}
             return prompt.copy.voice.microphoneTitle
         }
         Task { if await Microphone.ask() { warmUp() } }

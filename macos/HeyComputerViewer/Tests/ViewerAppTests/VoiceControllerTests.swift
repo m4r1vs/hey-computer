@@ -74,6 +74,7 @@ final class VoiceControllerTests: XCTestCase {
     private var places: (prompt: Destination.Place?, window: Destination.Place?) = (nil, nil)
     private var moments: [VoiceController.Moment] = []
     private var explained: [VoicePermissions.Kind] = []
+    private var notNow: () -> Void = {}
 
     override func setUp() async throws {
         daemon = try ScratchDaemon(script: [
@@ -112,9 +113,10 @@ final class VoiceControllerTests: XCTestCase {
                 },
                 settle: {},
                 hasKeyboard: { true },
-                explain: { [unowned self] in explained.append($0) }
+                explain: { [unowned self] in (explained, notNow) = (explained + [$0], $1) }
             ),
-            settings: settings, source: microphone, makeEar: { [heard, deaf] in ToldEar(heard, isDeaf: deaf) }, voice: voice
+            settings: settings, source: microphone, makeEar: { [heard, deaf] in ToldEar(heard, isDeaf: deaf) }, voice: voice,
+            tap: HoldKeyTap(isAllowed: { false })
         )
         await window.boot()
         await prompt.boot()
@@ -418,14 +420,15 @@ final class VoiceControllerTests: XCTestCase {
         XCTAssertEqual(moments, [.held, .handedOver])
     }
 
-    func testTheMissingPermissionIsExplainedOnce() async throws {
-        // Nobody is asked for a permission while tests run: there is none here, or this is no place to try.
-        try XCTSkipIf(AXIsProcessTrusted(), "the tests may see the keys")
-        controller.start()
-        try await until("it says so") { explained == [.key] }
-        controller.stop()
-        controller.start()
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(explained, [.key])
+    func testTheMissingPermissionIsExplainedUntilItIsDeclined() {
+        XCTAssertFalse(controller.lacksKey)
+        for start in 1...3 {
+            controller.start()
+            // Only an answer counts, and not that it was shown.
+            XCTAssertEqual(explained.count, min(start, 2))
+            XCTAssertTrue(controller.lacksKey, "the window says so")
+            if start == 2 { notNow() }
+            controller.stop()
+        }
     }
 }
