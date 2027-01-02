@@ -15,7 +15,7 @@ use std::f64::consts::TAU;
 
 use super::data::{self, Mood};
 use super::face::{Drawn, Face, Idle, Look};
-use super::motion::{Chance, Spring, Tween, bell, lerp, smooth, standard};
+use super::motion::{Chance, SPEED, Spring, Tween, bell, lerp, smooth, standard};
 use super::path::{Affine, Path, Point};
 use super::surface::{BOX, Clock, Moment, Surface};
 use super::{Pace, Rgba};
@@ -573,7 +573,7 @@ impl Bar {
                 self.face.look_at(Some(Look::Toward(0.6, 0.5)));
                 self.caught
                     .go([data::turn().splash.catch.height], self.reduced);
-                self.later = Some((self.began + 0.3, Later::Enjoy));
+                self.later = Some((self.began + 0.3 / SPEED, Later::Enjoy));
             }
             Phase::Under => self.caught.go([0.0], self.reduced),
             Phase::Rise => {
@@ -599,7 +599,7 @@ impl Bar {
     /// Puts the face where it belongs at this moment.
     fn settle(&mut self) {
         let size = self.shape.face;
-        let t = self.clock.now() - self.began;
+        let t = (self.clock.now() - self.began) * SPEED;
         let squash = self.squash.now();
         let seat = Place {
             x: self.shape.seat,
@@ -974,9 +974,10 @@ impl Bar {
         for spring in [&mut self.hop, &mut self.squash, &mut self.caught] {
             spring.step(dt);
         }
-        self.give.step(dt);
-        self.flood.step(dt);
-        self.tint.step(dt);
+        // The walls and the color go with the wave, which keeps its own pace
+        self.give.step(dt / SPEED);
+        self.flood.step(dt / SPEED);
+        self.tint.step(dt / SPEED);
         self.face.step(dt);
         if !self.reduced {
             self.surface.step(dt);

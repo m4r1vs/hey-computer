@@ -18,7 +18,7 @@ use wayland_shell_daemon::theme;
 use super::edge::{self, BALL, Drop, TEAR_MS, TEARS_AT};
 use crate::look::Rgba;
 use crate::look::bar::{Carried, Phase};
-use crate::look::motion::{Kind, Spring, Tween, lerp, smooth};
+use crate::look::motion::{Kind, SPEED, Spring, Tween, lerp, smooth, sped_up};
 use crate::look::path::Path;
 use crate::viewer::composer::LARGE;
 use crate::viewer::motion::animated;
@@ -385,7 +385,7 @@ impl Stage {
         self.add_tick_callback(move |stage, clock| {
             let now = clock.frame_time();
             let passed = last.replace(Some(now)).map_or(0, |last: i64| now - last);
-            if stage.frame((passed as f64 / 1e6).min(0.1)) {
+            if stage.frame((passed as f64 / 1e6).min(0.1 / SPEED)) {
                 glib::ControlFlow::Continue
             } else {
                 stage.imp().clock.set(false);
@@ -410,7 +410,7 @@ impl Stage {
             imp.float.set(imp.float.get() + dt * TAU / edge::FLOAT);
         }
         let landed = imp.flight.borrow_mut().as_mut().is_some_and(|flight| {
-            flight.passed += dt;
+            flight.passed += dt * SPEED;
             flight.passed >= flight.time
         });
         if landed {
@@ -681,7 +681,7 @@ impl Stage {
         self.move_past();
         if open && animated() {
             let stage = self.clone();
-            self.after(210, move || stage.pack());
+            self.after(sped_up(210), move || stage.pack());
         } else {
             self.pack();
         }
@@ -718,7 +718,7 @@ impl Stage {
             go_as(&mut motion.flow, 0.0, PACK);
         });
         let stage = self.clone();
-        self.after(290, move || stage.leave());
+        self.after(sped_up(290), move || stage.leave());
     }
 
     /// The drop goes back over the edge. Look for [`Moment::Gone`].

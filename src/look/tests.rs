@@ -4,6 +4,7 @@
 use super::bar::{Bar, Phase, Shape as BarShape, State, Tones};
 use super::data::{self, Mood};
 use super::face::{Face, Idle};
+use super::motion::SPEED;
 use super::path::{Piece, Point};
 use super::{Pace, Rgba};
 
@@ -129,7 +130,7 @@ fn without_motion_it_stays_on_its_seat_and_says_it_with_its_mood() {
 fn motion_that_is_switched_off_halfway_ends_on_the_seat() {
     let mut bar = bar();
     bar.set_state(State::Thinking);
-    bar.advance(0.4);
+    bar.advance(0.4 / SPEED);
     assert_eq!(bar.phase(), Phase::Dive);
     bar.set_reduced(true);
     let [x, y] = middle(&bar).expect("it is on its seat");
@@ -141,12 +142,12 @@ fn motion_that_is_switched_off_halfway_ends_on_the_seat() {
 fn it_ends_the_jump_it_is_in_before_it_turns_round() {
     let mut bar = bar();
     bar.set_state(State::Thinking);
-    bar.advance(0.3);
+    bar.advance(0.3 / SPEED);
     bar.set_state(State::Rest);
     let mut before = middle(&bar);
     let mut seen = vec![bar.phase()];
     for _ in 0..360 {
-        bar.advance(1.0 / 120.0);
+        bar.advance(1.0 / 120.0 / SPEED);
         let after = middle(&bar);
         if let (Some(before), Some(after)) = (before, after) {
             let far = (after[0] - before[0]).hypot(after[1] - before[1]);

@@ -34,6 +34,7 @@ use super::stage::{Moment, Parts, Stage, role};
 use crate::config::Config;
 use crate::copy;
 use crate::look::bar::{Phase as FacePhase, State, Tones};
+use crate::look::motion::{SPEED, sped_up};
 use crate::menus::context::{self, Context, Places};
 use crate::menus::daemon::Daemon;
 use crate::menus::settings::Settings;
@@ -61,7 +62,7 @@ const WORD_MS: u64 = 1600;
 /// How long a question waits for the files that it is about.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// The answer never waits longer for the face.
-const FACE_MS: u64 = 420;
+const FACE_MS: u64 = sped_up(420);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
@@ -380,8 +381,10 @@ impl Flow {
         let palette = load_wallpaper_palette();
         let roles = app_roles(DesktopTheme::load().as_ref(), palette.as_ref(), dark);
         let css = build_css(&roles, palette.as_ref(), dark);
-        self.css
-            .load_from_string(&format!("{css}\n{}", include_str!("overlay.css")));
+        self.css.load_from_string(&format!(
+            "{css}\n.hc-ask-foot {{ --hc-speed: {SPEED}; }}\n{}",
+            include_str!("overlay.css")
+        ));
         self.field.bar.set_tones(Tones::colored(role));
         self.answer.dress(dark);
     }
@@ -655,7 +658,7 @@ impl Flow {
         let (flow, text) = (Rc::clone(self), text.to_string());
         let (round, later) = (self.round.get(), Rc::clone(self));
         self.stage.when(Moment::Seated, move || {
-            later.stage.after(140, move || {
+            later.stage.after(sped_up(140), move || {
                 if flow.round.get() != round {
                     return;
                 }
@@ -1429,7 +1432,7 @@ impl Flow {
             self.take_words_back(sent);
         }
         // It often has just begun to dive
-        self.rise(1200);
+        self.rise(sped_up(1200));
     }
 
     // ---- The answer ----------------------------------------------------------

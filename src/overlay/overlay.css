@@ -23,7 +23,7 @@ window.hc-ask-window { background: transparent; }
 .hc-ask-answer .hc-question-card:first-child { margin-top: -20px; }
 .hc-ask-foot { padding: 6px 12px 0 0; }
 /* As the shell has them, but they are buttons */
-.hc-ask-foot .chip { min-height: 0; padding: 2px 4px 2px 10px; border: none; border-radius: 10px; box-shadow: none; transition: border-radius 200ms; }
+.hc-ask-foot .chip { min-height: 0; padding: 2px 4px 2px 10px; border: none; border-radius: 10px; box-shadow: none; transition: border-radius calc(200ms / var(--hc-speed)); }
 .hc-ask-foot .chip:hover { background: var(--surface-container-highest); }
 .hc-ask-foot .chip:active { border-radius: 6px; }
 

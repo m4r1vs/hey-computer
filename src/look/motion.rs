@@ -5,6 +5,15 @@
 
 use serde::Deserialize;
 
+/// Everything but the wave runs so many times faster than its numbers, as on a phone that is set to half
+/// the duration of animations.
+pub const SPEED: f64 = 2.0;
+
+/// How long something takes that would take `ms`, for those who wait for it.
+pub const fn sped_up(ms: u64) -> u64 {
+    (ms as f64 / SPEED) as u64
+}
+
 /// Damping ratio (1 does not bounce) and stiffness in 1/s², with a mass of 1.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct Kind {
@@ -38,7 +47,7 @@ impl Kind {
     }
 }
 
-/// One or several values on a spring.
+/// One or several values on a spring. Speeds are those before [`SPEED`].
 #[derive(Debug, Clone, Copy)]
 pub struct Spring<const N: usize = 1> {
     value: [f64; N],
@@ -111,6 +120,7 @@ impl<const N: usize> Spring<N> {
         if !self.moving {
             return;
         }
+        let dt = dt * SPEED;
         let mut moving = false;
         for i in 0..N {
             let distance = self.value[i] - self.target[i];
@@ -132,7 +142,7 @@ impl Spring {
     }
 }
 
-/// Values that reach their target after a fixed time and never go too far.
+/// Values that reach their target after a fixed time (see [`SPEED`]) and never go too far.
 #[derive(Debug, Clone, Copy)]
 pub struct Tween<const N: usize = 1> {
     from: [f64; N],
@@ -187,7 +197,7 @@ impl<const N: usize> Tween<N> {
             return;
         }
         // The steps of a clock do not add up exactly
-        self.passed = (self.passed + dt + 1e-9).min(self.time);
+        self.passed = (self.passed + dt * SPEED + 1e-9).min(self.time);
         let part = (self.ease)(self.passed / self.time);
         for i in 0..N {
             self.value[i] = lerp(self.from[i], self.target[i], part);
