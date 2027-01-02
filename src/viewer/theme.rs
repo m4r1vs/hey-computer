@@ -735,8 +735,6 @@ window.hc-window {
 .hc-act blob { color: var(--primary); transition: color 150ms linear; }
 .hc-act sign, .hc-act label { color: var(--on-primary); }
 .hc-act label { font-size: 14px; font-weight: 600; }
-.hc-act.hc-dictates blob { color: var(--primary-container); }
-.hc-act.hc-dictates sign { color: var(--on-primary-container); }
 .hc-act > overlay { transition: transform 200ms cubic-bezier(0.3, 1.5, 0.6, 1); }
 .hc-act:active > overlay { transform: scale(0.92); }
 .hc-act:disabled { opacity: 0.38; }

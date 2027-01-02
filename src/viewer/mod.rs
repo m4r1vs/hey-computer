@@ -1215,12 +1215,6 @@ fn build_ui(app: &gtk4::Application, state: &Rc<AppState>) {
         on_stop: with_ctrl(&ctrl_slot, |c| c.stop()),
         on_cycle_profile: with_ctrl(&ctrl_slot, |c| c.cycle_profile()),
         on_clear_card_changes: with_ctrl(&ctrl_slot, |c| c.clear_unsent_card_changes()),
-        on_dictation_failed: with_ctrl_arg(&ctrl_slot, |c, said: String| {
-            let said = Some(said).filter(|said| !said.is_empty());
-            let nothing = &copy::shared().composer.nothing_heard;
-            c.toasts
-                .show(said.as_ref().unwrap_or(nothing), ToastKind::Error);
-        }),
     });
 
     let find_pill = FindPillWidgets::build(FindCallbacks {

@@ -188,16 +188,6 @@ impl WaveBar {
         self.change(Bar::step);
     }
 
-    /// How loud the voice is, from 0 to 1, as often as there is a level.
-    pub fn hear(&self, level: f64) {
-        // A voice comes more often than a picture is due
-        if self.bar().borrow().state() == State::Listening && pulse::is_planned(self) {
-            self.bar().borrow_mut().hear(level);
-        } else {
-            self.change(|bar| bar.hear(level));
-        }
-    }
-
     /// What the face looks at in the states typing, question and answer.
     pub fn look_at(&self, state: State, look: Option<Look>) {
         self.change(|bar| bar.set_look(state, look));
