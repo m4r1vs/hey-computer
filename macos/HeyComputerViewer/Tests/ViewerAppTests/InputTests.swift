@@ -182,12 +182,10 @@ final class InputTests: XCTestCase {
         XCTAssertFalse(state.findVisible)
     }
 
-    /// The panel of the prompt, with the way of the drop from any moment to any other one.
-    func testThePrompt() async throws {
+    /// Of the prompt, out of sight. Its time is that of the test.
+    private func showPrompt(_ scene: PromptScene, onKey: @escaping (NSEvent) -> Bool = { _ in false }) async throws -> PromptPanel {
         state = try await WindowGallery.state(URL(fileURLWithPath: "/nowhere"), .list, in: FileManager.default.temporaryDirectory, isPrompt: true)
-        let scene = PromptScene()
-        var keys: [UInt16] = []
-        let panel = PromptPanel(title: "") { keys.append($0.keyCode); return $0.keyCode == 53 }
+        let panel = PromptPanel(title: "", onKey: onKey)
         let screens = NSScreen.screens.reduce(NSRect.zero) { $0.union($1.frame) }
         let frame = NSRect(x: screens.minX - 40_000, y: screens.minY - 40_000, width: 1_440, height: 860)
         panel.setFrame(frame, display: false)
@@ -199,7 +197,42 @@ final class InputTests: XCTestCase {
         panel.orderBack(nil)
         XCTAssertEqual(panel.frame, frame, "it stays out of sight")
         try await Task.sleep(for: .milliseconds(300))
-        let stage = scene.stage
+        return panel
+    }
+
+    /// Wrong: the glass has no room for the field when it is a drop, and a scale of 0 ends the app once the field
+    /// is to be drawn again, as it is when its words were just sent.
+    func testTheFieldIsEmptiedWhileThePromptLeaves() async throws {
+        let scene = PromptScene()
+        let panel = try await showPrompt(scene)
+        func wait(_ seconds: Double) async throws {
+            for _ in 0..<Int(seconds * 30) {
+                scene.stage.advance(1 / 30)
+                try await Task.sleep(for: .milliseconds(8))
+            }
+        }
+        for round in 0..<3 {
+            scene.listen()
+            try await wait(1)
+            scene.open(isQuick: false)
+            try await wait(1)
+            let field = try XCTUnwrap(find(ComposerNSTextView.self))
+            XCTAssertTrue(panel.makeFirstResponder(field))
+            field.insertText("Do I need an umbrella?", replacementRange: NSRange(location: NSNotFound, length: 0))
+            _ = scene.close()
+            try await wait(0.3 * Double(round + 1))
+            state.composerText = ""
+            try await wait(1.5)
+            XCTAssertEqual(field.string, "")
+            XCTAssertLessThan(scene.stage.way.part, 0.01, "it is a drop")
+        }
+    }
+
+    /// The panel of the prompt, with the way of the drop from any moment to any other one.
+    func testThePrompt() async throws {
+        let scene = PromptScene(), stage = scene.stage
+        var keys: [UInt16] = []
+        let panel = try await showPrompt(scene) { keys.append($0.keyCode); return $0.keyCode == 53 }
         func wait(_ seconds: Double) { for _ in 0..<Int(seconds * 60) { stage.advance(1 / 60) } }
         for pause in [0.05, 0.3, 1.2] {
             scene.listen()
